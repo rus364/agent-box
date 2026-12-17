@@ -185,23 +185,39 @@ LAUNCH_AGENTS = tuple(AGENT_LABELS)
 EXTERNAL_AGENTS = tuple(name for name in LAUNCH_AGENTS if name in CLI_MODEL_DEFAULTS)
 
 
+def telegram_id(value: str, *, chat: bool = False) -> int | None:
+    # Bot API numeric identifiers fit in 52 significant bits.
+    pattern = r"-?[1-9][0-9]{0,15}" if chat else r"[1-9][0-9]{0,15}"
+    return int(value) if re.fullmatch(pattern, value) and abs(int(value)) < 2**52 else None
+
+
 @dataclass
 class NotificationsConfig:
-    """Outbound-only Telegram notifications. No polling, no session control."""
+    """Control grants terminal access and starts disabled independently of delivery."""
 
     enabled: bool = False
     telegram_token: str = ""
     telegram_chat_id: str = ""
+    telegram_control: bool = False
+    telegram_user_id: str = ""
 
     @property
     def usable(self) -> bool:
         return bool(self.enabled and self.telegram_token and self.telegram_chat_id)
+
+    @property
+    def control_user(self) -> int | None:
+        if self.usable and self.telegram_control and telegram_id(self.telegram_chat_id, chat=True):
+            return telegram_id(self.telegram_user_id)
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
             "telegram_token": self.telegram_token,
             "telegram_chat_id": self.telegram_chat_id,
+            "telegram_control": self.telegram_control,
+            "telegram_user_id": self.telegram_user_id,
         }
 
     @classmethod
@@ -210,6 +226,8 @@ class NotificationsConfig:
             enabled=_bool(data, "enabled", False),
             telegram_token=_str(data, "telegram_token"),
             telegram_chat_id=_str(data, "telegram_chat_id"),
+            telegram_control=_bool(data, "telegram_control", False),
+            telegram_user_id=_str(data, "telegram_user_id"),
         )
 
 

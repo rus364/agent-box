@@ -20,6 +20,11 @@
   delivery. Stop running workspace boxes and `--host` sessions before
   relaunching to adopt the new event transport.
 
+- Telegram session control has a separate default-off switch under
+  **Host → Notifications**. With numeric chat and user IDs configured, relaunch
+  eligible sessions to list them, view a pane and reply to a recent report.
+  [Setup and supported prompts](docs/integrations/telegram.md#session-control)
+
 - Local interactive Codex uses `--no-daemon` where supported when Telegram
   notices are configured or the launch opts out. Those conversations are
   unavailable through the shared daemon's phone connection. For native daemon

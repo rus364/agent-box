@@ -1,0 +1,456 @@
+"""Guarded terminal access for host-registered Telegram sessions."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+from html import escape
+from pathlib import Path
+import re
+import secrets
+import subprocess
+from threading import Thread
+from typing import TYPE_CHECKING
+import time
+import unicodedata
+
+from . import host_podman, sessions
+from .config import telegram_id
+from .errors import AgentBoxError
+
+if TYPE_CHECKING:
+    from .notify_service import Prompt, Registration
+
+PANE_MARKER = "@agent-box-telegram-pane"
+REPLY_AGE = 300
+UPDATE_AGE = 90
+MAX_RECEIPTS = 512
+HELP = (
+    "/sessions lists enabled sessions. /select ID selects one. /status checks it. "
+    "/screen shows its current pane. Reply to a turn notice or its fresh screen to send text. "
+    "Reply /allow or /deny to a Claude approval notice. Use the terminal for other dialogs."
+)
+TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
+REFRESH = "Reply /screen to the same notice or screen. Reply to the new screen when it says Reply with text."
+
+
+# Numeric formats can be reused in tmux's final guard without parsing TUI content.
+_TURN_FIELDS = (
+    PANE_MARKER, "pid", "session_id", "window_id", "pane_id", "pane_pid",
+    "session_created", "session_activity",
+)
+# Output can advance window_activity without changing the captured editor.
+_FORMATS = (
+    *_TURN_FIELDS, "session_attached", "session_windows", "window_panes",
+    "pane_dead", "pane_in_mode", "pane_input_off", "bracket_paste_flag",
+    "cursor_x", "cursor_y", "pane_width", "pane_height", "history_size", "alternate_on",
+)
+_FORMAT = "|".join("#{" + name + "}" for name in _FORMATS)
+_FIELDS = re.compile(
+    r"[0-9a-f]{64}:[0-9]+:[0-9]+\|[0-9]+\|\$[0-9]+\|@[0-9]+\|%[0-9]+"
+    # tmux 3.6 leaves this format empty. Every other field must still verify.
+    + "".join(r"\|[0-9]*" if name == "bracket_paste_flag" else r"\|[0-9]+" for name in _FORMATS[5:])
+)
+
+
+def _tmux(origin, args, *, data=None):
+    root = Path(origin.host_root) if origin.host_root else None
+    if not origin.executable or not (root or origin.container):
+        return None
+    try:
+        command = sessions.tmux_argv(*args, host_root=root, desktop=origin.desktop)
+        if origin.container:
+            command = [origin.executable, "--remote=false", "exec",
+                       *(["-i"] if data is not None else []), origin.container, *command]
+            env = host_podman.local_environment()
+        else:
+            command[0] = origin.executable
+            env = sessions.host_tmux_env()
+        result = subprocess.run(command, input=data, capture_output=True, timeout=2, env=env)
+    except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def pane_fields(entry):
+    target = "=" + entry.origin.target + ":"
+    raw = _tmux(entry.origin, ("display-message", "-p", "-t", target, _FORMAT))
+    if not raw:
+        return None
+    line = raw.decode("ascii", errors="replace").strip()
+    if not _FIELDS.fullmatch(line):
+        return None
+    fields = dict(zip(_FORMATS, line.split("|")))
+    marker = f"{entry.control_marker}:{fields['pane_pid']}:{fields['pid']}"
+    if (fields[PANE_MARKER] != marker or fields["session_windows"] != "1"
+            or fields["window_panes"] != "1" or fields["pane_dead"] != "0"):
+        return None
+    return fields
+
+
+@dataclass(frozen=True)
+class Screen:
+    fields: dict = field(repr=False)
+    digest: bytes = field(repr=False)
+
+    @property
+    def accepts_text(self):
+        return (self.fields["session_attached"] == "0" and self.fields["pane_in_mode"] == "0"
+                and self.fields["pane_input_off"] == "0" and self.fields["bracket_paste_flag"] in {"", "1"})
+
+    @property
+    def single_line_only(self):
+        return self.fields["bracket_paste_flag"] == ""
+
+
+@dataclass
+class Turn:
+    fields: dict = field(repr=False)
+    expires: float
+    screen: Screen | None = field(default=None, repr=False)
+
+    @classmethod
+    def from_completion(cls, fields, received):
+        # tmux reports activity in whole seconds. Input or detach in the
+        # hook's second is ambiguous even when the editor looks idle.
+        if (fields and fields["session_attached"] == "0"
+                and int(fields["session_activity"]) < received[1]):
+            return cls({name: fields[name] for name in _TURN_FIELDS}, received[0] + REPLY_AGE)
+        return None
+
+    def matches(self, fields):
+        return fields is not None and all(fields[name] == value for name, value in self.fields.items())
+
+
+def capture(entry):
+    fields = pane_fields(entry)
+    if not fields or int(fields["pane_width"]) * int(fields["pane_height"]) > 100_000:
+        return None, b""
+    raw = _tmux(entry.origin, ("capture-pane", "-p", "-t", fields["pane_id"]))
+    if raw is not None and pane_fields(entry) == fields:
+        return Screen(fields, hashlib.sha256(raw).digest()), raw
+    return None, b""
+
+
+def read_screen(entry):
+    return capture(entry)[0]
+
+
+def send_text(entry, screen, value, *, commit):
+    # Telegram text travels on stdin. The parsed command contains only pinned
+    # tmux identifiers, numeric fields and our generated buffer name.
+    buffer = "agent-box-telegram-" + secrets.token_hex(8)
+    origin = entry.origin
+    if _tmux(origin, ("load-buffer", "-b", buffer, "-"), data=value.encode("utf-8")) is None:
+        return False
+    try:
+        if read_screen(entry) != screen or not screen.accepts_text:
+            return False
+        pane = screen.fields["pane_id"]
+        expected = "|".join(screen.fields[name] for name in _FORMATS)
+        test = "#{==:" + _FORMAT + "," + expected + "}"
+        sent = commit((
+            "if-shell", "-F", "-t", pane, test,
+            f"paste-buffer -dpr -b {buffer} -t {pane} ; send-keys -t {pane} Enter ; display-message -p sent",
+        ))
+        return sent == b"sent\n"
+    finally:
+        _tmux(origin, ("delete-buffer", "-b", buffer))
+
+
+@dataclass(frozen=True)
+class Receipt:
+    entry: Registration
+    generation: int
+    expires: float
+    screen: Screen | None = None
+    prompt: Prompt | None = None
+
+
+class Bot:
+    def __init__(self, service, token, chat, user, proxy, *, request=None):
+        from .notify import bot_request
+
+        self.service = service
+        self.token = token
+        self.chat = chat
+        self.user = user
+        self.proxy = proxy
+        self.request = request or bot_request
+        self.receipts = {}
+        self.selected = None
+        self.connected = False
+        self.last_message_id = 0
+
+    def start(self):
+        Thread(target=self.poll, daemon=True).start()
+
+    def entries(self):
+        with self.service.lock:
+            return self.entries_locked()
+
+    def entries_locked(self):
+        entries = [entry for entry in self.service.registrations.values()
+                   if entry.control_marker and entry.credentials[0] == self.token]
+        # Configuration changes can overlap old and new launches. Suspend
+        # access until the bot again has exactly one registration policy.
+        if any((telegram_id(entry.credentials[1], chat=True), entry.control_user, entry.proxy)
+               != (self.chat, self.user, self.proxy) for entry in entries):
+            return []
+        return entries
+
+    def current_locked(self, entry, generation):
+        return entry.generation == generation and any(entry is item for item in self.entries_locked())
+
+    def turn_locked(self, entry, generation):
+        if self.current_locked(entry, generation) and entry.prompt is None:
+            turn = entry.turn
+            if turn and turn.expires > time.monotonic():
+                return turn
+        return None
+
+    def remember(self, message_id, receipt):
+        with self.service.lock:
+            if self.current_locked(receipt.entry, receipt.generation):
+                self.receipts[message_id] = receipt
+                while len(self.receipts) > MAX_RECEIPTS:
+                    del self.receipts[next(iter(self.receipts))]
+
+    def say(self, text, *, screen=False):
+        body = {"chat_id": self.chat, "text": text, "link_preview_options": {"is_disabled": True}}
+        if screen:
+            body["parse_mode"] = "HTML"
+        payload = self.request(self.token, "sendMessage", body, proxy=self.proxy, timeout=5)
+        result = payload.get("result") if payload else None
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        return message_id if type(message_id) is int and message_id > 0 else None
+
+    def poll(self):
+        key = (self.token, self.chat, self.user, self.proxy)
+        offset = None
+        started = 0
+        try:
+            while not self.service.stopped.is_set():
+                with self.service.lock:
+                    if not self.entries_locked():
+                        # An extant conflicting policy may become usable again.
+                        self.connected = False
+                        offset = None
+                        if not any(entry.control_marker and entry.credentials[0] == self.token
+                                   and (telegram_id(entry.credentials[1], chat=True), entry.control_user, entry.proxy) == key[1:]
+                                   for entry in self.service.registrations.values()):
+                            if self.service.bots.get(key) is self:
+                                del self.service.bots[key]
+                            return
+                if not self.entries():
+                    self.service.stopped.wait(1)
+                    continue
+                initializing = offset is None
+                payload = self.request(self.token, "getUpdates", {
+                    "offset": -1 if initializing else offset,
+                    "limit": 1 if initializing else 8,
+                    "timeout": 0 if initializing else 4,
+                    "allowed_updates": ["message"],
+                }, proxy=self.proxy, timeout=7)
+                updates = payload.get("result") if payload else None
+                if not isinstance(updates, list):
+                    self.connected = False
+                    offset = None
+                    self.service.stopped.wait(2)
+                    continue
+                if initializing:
+                    started = int(time.time()) + 1
+                    offset = 0
+                self.connected = True
+                for update in updates:
+                    if self.service.stopped.is_set() or not self.entries():
+                        break
+                    update_id = update.get("update_id") if isinstance(update, dict) else None
+                    if type(update_id) is not int or update_id < offset:
+                        continue
+                    offset = update_id + 1
+                    if not initializing:
+                        self.handle(update, started=started)
+        finally:
+            with self.service.lock:
+                self.connected = False
+                if self.service.bots.get(key) is self:
+                    del self.service.bots[key]
+
+    def handle(self, update, *, started):
+        message = update.get("message")
+        if not isinstance(message, dict) or not self.entries():
+            return
+        chat, sender = message.get("chat"), message.get("from")
+        if not isinstance(chat, dict) or not isinstance(sender, dict):
+            return
+        if (type(chat.get("id")) is not int or chat["id"] != self.chat
+                or type(sender.get("id")) is not int or sender["id"] != self.user
+                or sender.get("is_bot") is not False or message.get("sender_chat") or message.get("forward_origin")):
+            return
+        date, value = message.get("date"), message.get("text")
+        now = time.time()
+        if type(date) is not int or not max(started, now - UPDATE_AGE) <= date <= now + 5:
+            return
+        message_id = message.get("message_id")
+        if (type(message_id) is not int or message_id <= self.last_message_id
+                or not isinstance(value, str) or not value.strip()):
+            return
+        self.last_message_id = message_id
+        # Telegram can include a reply to another chat or forum. It can
+        # never turn into a message for the selected local session.
+        if "reply_to_message" in message or "external_reply" in message:
+            original = message.get("reply_to_message")
+            original_chat = original.get("chat") if isinstance(original, dict) else None
+            message_id = original.get("message_id") if isinstance(original, dict) else None
+            if (not isinstance(original_chat, dict) or original_chat.get("id") != self.chat
+                    or type(message_id) is not int or "external_reply" in message):
+                self.say("This reply does not identify a local session. Use /sessions.")
+                return
+            self.reply(message_id, value)
+            return
+
+        command, _, arg = value.strip().partition(" ")
+        entries = self.entries()
+        if command == "/sessions" and not arg:
+            if not entries:
+                return
+            lines = [self.describe(entry) for entry in entries[:20]]
+            if len(entries) > 20:
+                lines.append("Showing the first 20 sessions.")
+            self.say("\n".join(lines)[:4000])
+        elif command == "/select":
+            entry = next((item for item in entries if item.control_marker[:12] == arg), None)
+            if entry is None or not pane_fields(entry):
+                self.say("That session is unavailable. Use /sessions.")
+                return
+            self.selected = entry
+            self.say(self.describe(entry))
+        elif command in {"/status", "/screen"} and not arg:
+            entry = self.selected
+            if not any(entry is item for item in entries):
+                self.say("Select a live session with /sessions and /select ID.")
+            elif command == "/status":
+                self.say(self.describe(entry))
+            else:
+                self.show(entry)
+        else:
+            self.say(HELP)
+
+    def describe(self, entry):
+        from .notify_service import AGENTS
+
+        origin = entry.origin
+        mode = ("workspace" if origin.container else "host") + (" · Desktop" if origin.desktop else "")
+        fields = pane_fields(entry)
+        status = "unavailable"
+        if fields:
+            status = "attached" if fields["session_attached"] != "0" else "detached"
+            if entry.prompt:
+                status += " · Claude prompt"
+        label = "".join(ch for ch in origin.project if ch.isprintable())[:100]
+        return f"{entry.control_marker[:12]}  {label} · {AGENTS[origin.agent]} · {mode} · {status}"
+
+    def show(self, entry, *, generation=None):
+        with self.service.lock:
+            generation = entry.generation if generation is None else generation
+            if not self.current_locked(entry, generation):
+                return
+        screen, raw = capture(entry)
+        with self.service.lock:
+            if not self.current_locked(entry, generation):
+                screen = None
+            turn = self.turn_locked(entry, generation)
+            ready = bool(turn and screen and screen.accepts_text and turn.matches(screen.fields))
+            expires = time.monotonic() + REPLY_AGE
+            if turn:
+                # Only this new Telegram message can use the refreshed frame.
+                turn.screen = screen if ready else None
+                if ready:
+                    expires = turn.expires
+        if screen is None:
+            self.say("The pane is unavailable or changed during capture. Try /screen again.")
+            return
+        body = raw.decode("utf-8", errors="replace")
+        body = "".join(c for c in body if c == "\n" or not unicodedata.category(c).startswith("C"))
+        if len(body) > 3600:
+            body = "…\n" + body[-3600:]
+        note = "Input is unavailable for this screen. " + TERMINAL
+        if ready:
+            note = "Reply with text (one line only)." if screen.single_line_only else "Reply with text."
+        if (message_id := self.say(f"{escape(note)}\n<pre>{escape(body or ' ')}</pre>", screen=True)):
+            self.remember(message_id, Receipt(entry, generation, expires, screen if ready else None))
+
+    def reply(self, message_id, value):
+        with self.service.lock:
+            receipt = self.receipts.get(message_id)
+            current = receipt and receipt.expires > time.monotonic() and self.current_locked(
+                receipt.entry, receipt.generation,
+            )
+        if not current:
+            self.say("This reply target expired, changed or has no controllable session. Use /sessions.")
+            return
+        entry = receipt.entry
+        if value == "/screen":
+            self.show(entry, generation=receipt.generation)
+            return
+        if receipt.prompt:
+            self.answer_prompt(receipt, value)
+            return
+        if (value.lstrip().startswith(("/", "!")) or len(value) > 4096
+                or any(c != "\n" and unicodedata.category(c).startswith("C") for c in value)):
+            self.say("This reply cannot be entered at the current prompt. " + TERMINAL)
+            return
+        attempted = False
+
+        def commit(args):
+            nonlocal attempted
+            with self.service.lock:
+                turn = self.turn_locked(entry, receipt.generation)
+                if turn and turn.screen is receipt.screen:
+                    # Consume the turn even if tmux accepts the paste and the
+                    # acknowledgement is lost.
+                    entry.generation += 1
+                    entry.turn = None
+                    attempted = True
+                    return _tmux(entry.origin, args)
+            return None
+
+        with self.service.lock:
+            turn = self.turn_locked(entry, receipt.generation)
+            ready = bool(turn and receipt.screen and turn.screen is receipt.screen)
+        if ready and receipt.screen.single_line_only and value.splitlines() != [value]:
+            self.say("Reply to the same notice or screen with one line. " + TERMINAL)
+            return
+        if ready and send_text(entry, receipt.screen, value, commit=commit):
+            self.say("Text sent.")
+        elif attempted:
+            self.say("Input could not be confirmed. Check /screen or the terminal before retrying.")
+        else:
+            fields = pane_fields(entry) if turn else None
+            with self.service.lock:
+                turn = self.turn_locked(entry, receipt.generation)
+                if turn and turn.screen is receipt.screen:
+                    turn.screen = None
+                refresh = turn and turn.matches(fields) and fields["session_attached"] == "0"
+            self.say("Text is unavailable for this reply. " + (REFRESH if refresh else TERMINAL))
+
+    def answer_prompt(self, receipt, value):
+        prompt = receipt.prompt
+        if prompt.kind == "native-permission":
+            if value not in {"/allow", "/deny"}:
+                self.say("Reply /allow or /deny to this approval notice.")
+                return
+            value = value[1:]
+        elif value.startswith("/") or len(value) > 1000:
+            self.say("Reply with a text answer to this question.")
+            return
+        entry = receipt.entry
+        fields = pane_fields(entry)
+        with self.service.lock:
+            valid = (fields is not None and entry.prompt is prompt
+                     and self.current_locked(entry, receipt.generation))
+            ok = valid and prompt.finish(value)
+            if valid:
+                entry.generation += 1
+                entry.prompt = None
+        self.say("Response sent to Claude." if ok else "Claude's prompt is no longer available. " + TERMINAL)

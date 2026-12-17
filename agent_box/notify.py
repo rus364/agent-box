@@ -102,16 +102,14 @@ class _TelegramProxyHandler(urllib.request.HTTPSHandler):
 _delivery = ContextVar("telegram_delivery", default=(None, None))
 
 
-def _telegram_post(method: str, body: dict[str, Any], *, credentials=None, proxy=None) -> bool:
-    """POST one Bot API request. Never raises or exposes the bot token."""
-    registered_credentials, registered_proxy = _delivery.get()
-    credentials = credentials or registered_credentials or load_credentials()
-    proxy = registered_proxy if proxy is None else proxy
-    if credentials is None:
-        return True
-    token, chat_id = credentials
+_message_receipt = ContextVar("telegram_message_receipt", default=None)
+
+
+def bot_request(token, method, body, *, proxy=None, timeout=20):
+    """Return a successful Bot API envelope without exposing request details."""
+
     url = f"https://{TELEGRAM_HOST}/bot{token}/{method}"
-    body = json.dumps({**body, "chat_id": chat_id}).encode()
+    body = json.dumps(body).encode()
     try:
         request = urllib.request.Request(
             url, data=body, headers={"Content-Type": "application/json"}, method="POST",
@@ -122,11 +120,28 @@ def _telegram_post(method: str, body: dict[str, Any], *, credentials=None, proxy
             if proxy:
                 handlers.append(_TelegramProxyHandler(proxy))
             open_request = urllib.request.build_opener(*handlers).open
-        with open_request(request, timeout=20) as response:
-            payload = json.load(response)
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
-        return False
-    return bool(isinstance(payload, dict) and payload.get("ok"))
+        with open_request(request, timeout=timeout) as response:
+            raw = response.read(1024 * 1024 + 1)
+        payload = json.loads(raw) if len(raw) <= 1024 * 1024 else None
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RecursionError):
+        return None
+    return payload if isinstance(payload, dict) and payload.get("ok") is True else None
+
+
+def _telegram_post(method: str, body: dict[str, Any], *, credentials=None, proxy=None) -> bool:
+    registered_credentials, registered_proxy = _delivery.get()
+    credentials = credentials or registered_credentials or load_credentials()
+    proxy = registered_proxy if proxy is None else proxy
+    if credentials is None:
+        return True
+    token, chat_id = credentials
+    payload = bot_request(token, method, {**body, "chat_id": chat_id}, proxy=proxy)
+    if payload and (receipt := _message_receipt.get()):
+        # Both sendMessage and sendRichMessage return the sent message.
+        result = payload.get("result")
+        if isinstance(result, dict) and type(result.get("message_id")) is int and result["message_id"] > 0:
+            receipt(result["message_id"])
+    return bool(payload)
 
 
 def telegram_send(text: str, *, credentials=None, proxy=None) -> bool:
@@ -542,6 +557,8 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
 
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
+    "native-permission": ("🔐", "Reply /allow or /deny to decide this Claude request"),
+    "native-input": ("💬", "Reply with an answer to this Claude question"),
     "terminal-permission": ("🔐", "Permission required in the terminal"),
     "input": ("💬", "Waiting for input"),
     "terminal-input": ("💬", "Waiting for input in the terminal"),
@@ -566,11 +583,13 @@ def _render_event(agent, project, kind, detail):
         telegram_send(telegram_notice(icon, agent, project, title, detail[:1000]))
 
 
-def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project=""):
+def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None):
     marker = _delivery.set((credentials, proxy))
+    observer = _message_receipt.set(receipt)
     try:
         _render_event(agent, display_project or origin.project, kind, detail)
     finally:
+        _message_receipt.reset(observer)
         _delivery.reset(marker)
 
 
@@ -592,7 +611,9 @@ def notify_claude() -> None:
     event = obj.get("hook_event_name")
     kind = obj.get("notification_type")
     project = notify_project(str(obj.get("cwd") or ""))
-    if event == "Notification":
+    if event in {"PermissionRequest", "Elicitation"}:
+        _claude_prompt(event, obj)
+    elif event == "Notification":
         # These notifications correspond to visible prompts. PermissionRequest
         # can also run in print mode, and idle_prompt follows ordinary replies.
         if kind == "permission_prompt":
@@ -606,6 +627,47 @@ def notify_claude() -> None:
     elif event == "StopFailure":
         detail = str(obj.get("message") or obj.get("error") or "Claude stopped because of an API error.")
         emit("claude", project, "failed", detail)
+
+
+def _claude_prompt(event, obj):
+    route = notify_service.route_environment(os.environ)
+    if not route or route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX):
+        return
+    if event == "PermissionRequest":
+        tool = obj.get("tool_name")
+        if not isinstance(tool, str) or not tool or not isinstance(obj.get("tool_input"), dict):
+            return
+        detail = json.dumps(tool) + "\n" + json.dumps(obj["tool_input"])
+        field = ""
+        kind = "native-permission"
+    else:
+        # A URL, structured form, enum or constrained string still needs the native dialog.
+        schema = obj.get("requested_schema")
+        message = obj.get("message")
+        if obj.get("mode", "form") != "form" or not isinstance(schema, dict) or not isinstance(message, str):
+            return
+        properties = schema.get("properties")
+        if (schema.get("type") != "object" or not isinstance(properties, dict) or len(properties) != 1
+                or schema.keys() - {"type", "properties", "required", "additionalProperties", "$schema"}):
+            return
+        field, spec = next(iter(properties.items()))
+        if (not field or not isinstance(spec, dict) or spec.get("type") != "string"
+                or spec.keys() - {"type", "title", "description"}):
+            return
+        detail = message + "\n" + field + " " + json.dumps(spec, ensure_ascii=False)
+        kind = "native-input"
+    if len(detail) > 900:
+        return
+    result = notify_service.submit_prompt(route, kind, detail)
+    if kind == "native-permission" and result in ("allow", "deny"):
+        output = {"decision": {"behavior": result}}
+        if result == "deny":
+            output["decision"]["message"] = "Denied by the user in Telegram."
+    elif kind == "native-input" and result:
+        output = {"action": "accept", "content": {field: result}}
+    else:
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, **output}}))
 
 
 def notify_mcode(event: str, project: str, detail: str = "") -> None:
@@ -779,7 +841,7 @@ def hook_entry(matcher: str | None = None) -> dict[str, Any]:
     return item
 
 
-def reconcile_claude_notify_hooks(settings, enabled, path, report):
+def reconcile_claude_notify_hooks(settings, enabled, path, report, *, control=False):
     from .claude_settings import reconcile_exact_hook
 
     changed = False
@@ -791,6 +853,11 @@ def reconcile_claude_notify_hooks(settings, enabled, path, report):
         ("StopFailure", None, enabled),
     ):
         changed = reconcile_exact_hook(settings, event, hook_entry(matcher), install,
+                                       path, report, "Claude") or changed
+    for event in ("PermissionRequest", "Elicitation"):
+        entry = hook_entry()
+        entry["hooks"][0]["timeout"] = notify_service.PROMPT_TIMEOUT + 2
+        changed = reconcile_exact_hook(settings, event, entry, enabled and control,
                                        path, report, "Claude") or changed
     return changed
 

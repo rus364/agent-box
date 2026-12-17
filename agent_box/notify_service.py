@@ -1,10 +1,11 @@
-"""Host registration and outbound notice delivery for agent-box sessions."""
+"""Host registration and Telegram transport for agent-box sessions."""
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum, auto
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 from queue import Full, Queue
@@ -15,10 +16,14 @@ import stat
 import subprocess
 import sys
 from threading import Event, Lock, Thread
+from typing import TYPE_CHECKING
 import time
 
 from . import host_k3s, host_podman, paths, sessions
 from .errors import AgentBoxError
+
+if TYPE_CHECKING:
+    from .telegram_control import Turn
 
 ROUTE_ENV = "AGENT_BOX_NOTIFY_ROUTE"
 SOCKET_ENV = "AGENT_BOX_NOTIFY_SOCKET"
@@ -27,6 +32,7 @@ SOCKET_NAME = "events.sock"
 EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
 TARGET_PROBE_GRACE = 60
+PROMPT_TIMEOUT = 35
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
@@ -53,6 +59,32 @@ class Registration:
     proxy: str = field(default="", repr=False)
     unverified_since: float | None = None
     event_socket: Path | None = None
+    control_user: int | None = None
+    control_marker: str = ""
+    generation: int = 0
+    turn: Turn | None = field(default=None, repr=False)
+    prompt: Prompt | None = field(default=None, repr=False)
+    prompt_overlap: bool = False
+
+
+@dataclass
+class Prompt:
+    peer: socket.socket
+    kind: str
+    deadline: float
+
+    def finish(self, response=None):
+        with self.peer, suppress(OSError):
+            if response is not None and time.monotonic() < self.deadline:
+                # A returned or canceled native hook cannot accept a decision.
+                self.peer.setblocking(False)
+                try:
+                    self.peer.recv(1, socket.MSG_PEEK)
+                except BlockingIOError:
+                    self.peer.settimeout(0.1)
+                    self.peer.sendall(json.dumps(response).encode() + b"\n")
+                    return True
+        return False
 
 
 class TargetState(Enum):
@@ -88,6 +120,37 @@ def submit(route, agent, kind, detail, *, display_project=""):
             client.recv(1)
     except (OSError, ValueError):
         pass
+
+
+def submit_prompt(route, kind, detail):
+    """Wait only when the host accepted this exact native hook request."""
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(0.5)
+            client.connect(route[SOCKET_ENV])
+            client.sendall(json.dumps([route[ROUTE_ENV], "claude", kind, detail]).encode() + b"\n")
+            if client.recv(1) == b"1":
+                client.settimeout(PROMPT_TIMEOUT)
+                with client.makefile("rb") as stream:
+                    result = json.loads(stream.readline(CONTROL_LIMIT))
+                    return result if isinstance(result, str) else None
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def pane_marker(token):
+    return sha256(token.encode("ascii")).hexdigest()
+
+
+def mark_pane(command, session, credentials, grant):
+    if credentials and len(credentials) == 3 and (token := grant.get(ROUTE_ENV)):
+        from .telegram_control import PANE_MARKER
+
+        # Mark the original pane only. A window split or respawn must not
+        # inherit a session-wide control grant.
+        marker = pane_marker(token) + ":#{pane_pid}:#{pid}"
+        command.extend([";", "set-option", "-pF", "-t", "=" + session + ":", PANE_MARKER, marker])
 
 
 def _check_event_directory(directory):
@@ -264,6 +327,7 @@ class Service:
         self.lock = Lock()
         self.stopped = Event()
         self.deliveries = Queue(maxsize=32)
+        self.bots = {}
 
     def receive_events(self, listener):
         from .notify import NOTICE_KINDS
@@ -294,8 +358,52 @@ class Service:
                             label = project[0]
                             if len(label) <= 255 and label.isprintable() and "/" not in label:
                                 display_project = label
-                        self.deliveries.put_nowait((entry, agent, kind, detail, display_project))
-                if entry:
+                        native = kind in {"native-permission", "native-input"}
+                        controlled = entry.control_marker and entry.origin.target
+                        if native and not (
+                            controlled and not entry.prompt_overlap and entry.origin.agent == agent == "claude"
+                            and (bot := self.bots.get(bot_key(entry))) and bot.connected
+                            and bot.current_locked(entry, entry.generation)
+                        ):
+                            continue
+                        received = time.monotonic(), int(time.time())
+                        # Claude's Notification hook can report the same dialog
+                        # while the accepted native request is still waiting.
+                        if (controlled and entry.prompt and received[0] < entry.prompt.deadline
+                                and (kind, entry.prompt.kind) in {
+                                    ("permission", "native-permission"), ("input", "native-input"),
+                                }):
+                            peer.sendall(b"1")
+                            continue
+                        generation = entry.generation + 1
+                        prompt = None
+                        if controlled and entry.prompt:
+                            entry.prompt.finish()
+                            entry.prompt = None
+                            # Concurrent native requests have no unique dialog.
+                            entry.generation = generation
+                            if native:
+                                entry.prompt_overlap = True
+                                continue
+                        if native:
+                            peer.sendall(b"1")
+                            prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT)
+                        try:
+                            self.deliveries.put_nowait((entry, agent, kind, detail, display_project, generation, prompt, received))
+                        except Full:
+                            if prompt:
+                                prompt.finish()
+                            if controlled:
+                                entry.generation = generation
+                                entry.turn = None
+                            continue
+                        if controlled:
+                            entry.generation = generation
+                            entry.turn = None
+                            entry.prompt = prompt
+                            if kind in {"finished", "failed", "oversized"}:
+                                entry.prompt_overlap = False
+                if entry and not native:
                     peer.sendall(b"1")
 
     def send_events(self):
@@ -303,18 +411,59 @@ class Service:
             job = self.deliveries.get()
             if job is None:
                 return
-            entry, agent, kind, detail, display_project = job
+            entry, agent, kind, detail, display_project, *control = job
             try:
                 with suppress(OSError, ValueError, RecursionError):
+                    receipt = self.notice_receipt(entry, kind, *control) if control and entry.control_marker and entry.origin.target else None
                     self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials,
-                                 proxy=entry.proxy, display_project=display_project)
+                                 proxy=entry.proxy, display_project=display_project,
+                                 **({"receipt": receipt} if receipt else {}))
             finally:
                 self.deliveries.task_done()
+
+    def notice_receipt(self, entry, kind, generation, prompt, received):
+        from .telegram_control import REPLY_AGE, Receipt, Turn, pane_fields, read_screen
+
+        with self.lock:
+            bot = self.bots.get(bot_key(entry))
+            if not bot or not bot.current_locked(entry, generation):
+                return None
+        turn = None
+        if kind in {"finished", "oversized"}:
+            turn = Turn.from_completion(pane_fields(entry), received)
+            if turn and time.monotonic() - received[0] < 2:
+                # Save the pane identity even when the first editor frames
+                # disagree. Only a settled frame permits a direct reply.
+                if self.stopped.wait(0.4):
+                    return None
+                first = read_screen(entry)
+                if (first and first.accepts_text and turn.matches(first.fields)
+                        and not self.stopped.wait(0.2) and read_screen(entry) == first):
+                    turn.screen = first
+        elif prompt is not None and not pane_fields(entry):
+            with self.lock:
+                if entry.prompt is prompt:
+                    prompt.finish()
+                    entry.prompt = None
+            return None
+        with self.lock:
+            if not bot.current_locked(entry, generation):
+                return None
+            entry.turn = turn
+        expires = received[0] + REPLY_AGE if turn else time.monotonic() + REPLY_AGE
+        if prompt:
+            expires = min(expires, prompt.deadline)
+        receipt = Receipt(entry, generation, expires, turn.screen if turn else None, prompt)
+        return lambda message_id: bot.remember(message_id, receipt)
 
     def retire_closed(self):
         while not self.stopped.wait(1):
             with self.lock:
                 registrations = list(self.registrations.items())
+                for _, entry in registrations:
+                    if entry.prompt and time.monotonic() >= entry.prompt.deadline:
+                        entry.prompt.finish()
+                        entry.prompt = None
             cache = {}
             for token, entry in registrations:
                 if entry.owner and host_k3s.alive(entry.owner):
@@ -336,6 +485,9 @@ class Service:
 
     def _drop_registration(self, token):
         entry = self.registrations.pop(token, None)
+        if entry and entry.prompt:
+            entry.prompt.finish()
+            entry.prompt = None
         if entry and entry.event_socket and not any(
                 other.event_socket == entry.event_socket for other in self.registrations.values()):
             with suppress(OSError):
@@ -362,7 +514,18 @@ class Service:
             elif action == "register":
                 origin_data, credentials, owner, proxy, workspace_events = args
                 origin = Origin(**origin_data)
-                entry = Registration(origin, tuple(credentials), owner, proxy)
+                if (not isinstance(credentials, list) or len(credentials) not in (2, 3)
+                        or any(not isinstance(value, str) or not value for value in credentials[:2])):
+                    return
+                entry = Registration(origin, tuple(credentials[:2]), owner, proxy)
+                if len(credentials) == 3 and origin.target:
+                    from .config import telegram_id
+
+                    user = credentials[2]
+                    if (type(user) is int and telegram_id(str(user))
+                            and telegram_id(entry.credentials[1], chat=True)):
+                        entry.control_user = user
+                        entry.control_marker = pane_marker(token)
                 if origin.container:
                     directory = Path(workspace_events)
                     if (directory.name != origin.workspace or not paths.is_workspace_private_root(
@@ -381,6 +544,8 @@ class Service:
                 elif workspace_events:
                     return
                 self.registrations[token] = entry
+                if entry.control_marker:
+                    self.start_bot(entry)
             elif action == "release" and not args:
                 entry = self.registrations.get(token)
                 if entry and entry.origin.target:
@@ -390,6 +555,15 @@ class Service:
             else:
                 return
         peer.sendall(b"1")
+
+    def start_bot(self, entry):
+        from .telegram_control import Bot
+
+        key = bot_key(entry)
+        if key not in self.bots:
+            bot = Bot(self, *key)
+            self.bots[key] = bot
+            bot.start()
 
     def serve(self, control, events):
         receiver = Thread(target=self.receive_events, args=(events,), daemon=True)
@@ -422,6 +596,10 @@ class Service:
             receiver.join()
             self.deliveries.put(None)
             sender.join()
+
+
+def bot_key(entry):
+    return (entry.credentials[0], int(entry.credentials[1]), entry.control_user, entry.proxy)
 
 
 @contextmanager

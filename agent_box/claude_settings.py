@@ -173,6 +173,7 @@ def reconcile_hook_entries(
     herdr_desktop: bool | None = None,
     codex_notify: bool | None = None,
     claude_notify: bool | None = None,
+    telegram_control: bool = False,
     report: list[str] | None = None,
     snapshot: tuple[bytes | None, os.stat_result | None] | None = None,
 ) -> bool:
@@ -207,7 +208,8 @@ def reconcile_hook_entries(
                                        settings_path, report, "Codex") or changed
     if claude_notify is not None:
         from .notify import reconcile_claude_notify_hooks
-        changed = reconcile_claude_notify_hooks(settings, claude_notify, settings_path, report) or changed
+        changed = reconcile_claude_notify_hooks(settings, claude_notify, settings_path, report,
+                                                control=telegram_control) or changed
     changed = _remove_hook_commands(settings, owned) or changed
     changed = _install_hook_entries(settings, entries) or changed
     if statusline is not None:
@@ -296,7 +298,7 @@ def reconcile_statusline(settings_path: Path, enabled: bool) -> bool:
 
 def reconcile_claude_settings(
     settings_path: Path, *, notifications: bool, statusline: bool | None, herdr_desktop: bool | None = None,
-    report: list[str] | None = None, shared: bool = False,
+    report: list[str] | None = None, shared: bool = False, telegram_control: bool = False,
 ) -> bool:
     """Everything agent-box owns in ``settings.json``, in one read and write.
 
@@ -310,7 +312,7 @@ def reconcile_claude_settings(
         return reconcile_hook_entries(settings_path, {"Stop": ("agent-box flow-next stop",)}, [],
                                       statusline=statusline, shared=shared or herdr_desktop is not None,
                                       herdr_desktop=herdr_desktop, claude_notify=notifications,
-                                      report=report, protecting=b"agent-box _herdr-identity")
+                                      report=report, protecting=b"agent-box _herdr-identity", telegram_control=telegram_control)
     except (LinkedHookFile, SharedFileConflict):
         raise
     except (AgentBoxError, OSError, ValueError) as exc:

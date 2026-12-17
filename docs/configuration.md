@@ -203,10 +203,12 @@ shipped skills and the configured agent profiles — and leaves host-only parts
 (notifications, hooks, status line, credentials, PATH, Claude's skill links)
 alone. The interactive menu refuses in a box.
 
-**Telegram.** The global bot token and chat ID stay in the saved host
-configuration. Session snapshots carry launch overrides such as `--no-notify`.
+**Telegram.** The global bot token, chat ID and control user ID stay in the
+saved host configuration. Telegram session control has a separate switch in
+**Host → Notifications** and defaults to off. Session snapshots carry launch overrides such as `--no-notify`.
 An enabled launch receives an event route from the host service.
-See [Telegram notifications](integrations/telegram.md#notifications).
+See [Telegram notifications](integrations/telegram.md#notifications) and
+[session control setup](integrations/telegram.md#session-control).
 
 ## Defaults
 

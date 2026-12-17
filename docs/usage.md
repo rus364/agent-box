@@ -265,8 +265,9 @@ pasted images stay in the box across detach, until that container is removed.
 
 A detached session keeps its box alive and can continue sending configured
 [Telegram notices](integrations/telegram.md#notifications) until the session
-closes. Only real terminals are wrapped:
-pipes, redirects and CI write straight to stdout. In the box, a batch command
+closes. [Telegram session control](integrations/telegram.md#session-control)
+has a separate opt-in for interactive tmux launches. Only real terminals are
+wrapped. Pipes, redirects and CI write straight to stdout. In the box, a batch command
 such as `claude -p` started from a terminal is wrapped too; pass `--no-tmux`
 to get its output directly, as for any one launch. A wrapped session that fails reports only its
 exit status, because its pane is destroyed with it; rerun with `--no-tmux` to

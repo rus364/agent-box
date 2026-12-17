@@ -22,7 +22,7 @@ the [MiniMax Code guide](minimax.md) for its profile controls and native scout.
 | [k3s cluster](k3s.md) | off | A per-project Kubernetes cluster in a rootless sidecar next to the box |
 | [Host audio](audio.md) | off | The host microphone and speakers in the box. See also [Antigravity’s remote microphone](audio.md#antigravity-remote-microphone) |
 | [Clipboard images](clipboard.md) | built in | Explicit Ctrl+V PNG paste into interactive container agent terminals |
-| [Telegram](telegram.md) | off | Outbound notices for supported CLI turns and prompts |
+| [Telegram](telegram.md) | off | Notices for supported CLI turns and prompts, with optional guarded session control |
 | [Herdr Desktop](herdr.md) | automatic in Desktop | Launch an agent on the host or in Podman, see when it needs input and return to a live pane |
 | [Remote Control](remote-control.md) | off | Native Claude, Codex and Antigravity remote access for new interactive sessions |
 | [Git and GitHub](git.md) | identity on, credentials off | What of your Git and GitHub setup reaches a session |

@@ -4004,7 +4004,10 @@ def session_notifications(config, agent, rest, *, host_env=None):
     # Rendered settings omit host notification and agent proxy settings.
     if env.get("AGENT_BOX_RUNTIME_CONFIG"):
         config = load_config()
-    credentials = notify_module.configured_credentials(config.host.notifications)
+    settings = config.host.notifications
+    credentials = notify_module.configured_credentials(settings)
+    if credentials and interactive_terminal(agent, rest) and (user := settings.control_user):
+        credentials = (*credentials, user)
     return credentials, notify_module.telegram_proxy(config.agents.proxy, env) if credentials else ""
 
 
@@ -4725,6 +4728,7 @@ def _runtime_main(
                     mode = [] if agent in {"mcode", "agy"} else ["--overlay-git" if pane_git else "--overlay"]
                     command = ["/usr/bin/python3", "-I", "-S", str(runner), *mode, source, *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
+                notify_service.mark_pane(command, session.name, credentials, notification_env)
             return command, invocation, process_env, pane_env
 
         def box_invocation():
@@ -5539,6 +5543,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
                 claude_settings.reconcile_claude_settings(
                     settings, notifications=config.host.notifications.enabled, statusline=statusline,
+                    telegram_control=bool(config.host.notifications.control_user),
                     herdr_desktop=enabled if manage else None, report=report, shared=True)
         except SharedFileConflict:
             raise
@@ -6394,6 +6399,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
             origin, notification_credentials, proxy=notification_proxy,
         ))
         environment = environment | grant
+        notify_service.mark_pane(wrapped, name, notification_credentials, grant)
         if on_started:
             # A successful detached creation is tmux's acknowledgement. Stop can
             # now see and kill the pane even if it runs before the client attaches.

@@ -1,7 +1,8 @@
 # Telegram
 
-Agent-box sends outbound Telegram notices. To follow and drive a session from
-its provider app or web interface, see [Remote Control](remote-control.md).
+Agent-box sends Telegram notices and can control opted-in sessions from the
+same chat. For access through a provider app or web interface, see
+[Remote Control](remote-control.md).
 
 ## Notifications
 
@@ -59,8 +60,8 @@ selected project's name. Disabled hooks stay disabled. The local observer
 receives events from its own MiniMax process and removes unchanged commands
 after the last launch exits. It keeps the bot
 credentials out of the MiniMax process, browser and hook settings. Respond
-to prompts in the terminal. Phone control is unavailable with MiniMax Code
-0.8.8 on Linux.
+to MiniMax dialogs in the terminal. Telegram can send follow-up text after
+a supported turn. MiniMax Code 0.8.8 on Linux has no native phone control.
 
 Antigravity uses the `agent-box notify agy` command from its native `Stop`
 hook. Canceled turns are silent. Interactive terminal status reports also send
@@ -70,8 +71,9 @@ A standalone native `agy` session can use the configured host credentials.
 Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
 
 **Delivery and lifetime.** The bot token and chat ID stay in the host
-configuration. The first eligible agent-box launch starts an outbound-only
-host service. Other launches reuse it across host and workspace sessions,
+configuration. The first eligible agent-box launch starts the host
+service. Polling starts only with [session control](#session-control) enabled.
+Other launches reuse the service across host and workspace sessions,
 including Herdr Desktop. A detached tmux session keeps its route until that
 session closes. If tmux temporarily fails to answer, the service keeps the route
 for up to a minute while it retries. A confirmed paused box keeps its routes
@@ -99,3 +101,56 @@ terminal for independent detach and delivery. Management commands, guided
 setup for MiniMax and Antigravity, and managed workflow roles have no event
 grant. Stop all existing workspace boxes and `--host` sessions before
 relaunching to adopt the new transport and clear the old notification environment.
+
+## Session control
+
+1. Set up [notifications](#notifications) and use a private chat with your bot
+   for terminal contents. Send the bot `/start`. Before launching the poller,
+   read your chat ID and user ID from `message.chat.id` and `message.from.id`
+   in [Telegram getUpdates](https://core.telegram.org/bots/api#getupdates).
+   Keep the bot token private. A shared chat can expose responses to its members.
+2. In **Host → Notifications**, enable **Telegram session control**
+   (`host.notifications.telegram_control`) and set **Telegram user ID**
+   (`host.notifications.telegram_user_id`). Control requires a numeric chat
+   ID and a positive numeric user ID. Both must match on every action.
+   Run `agent-box config check` after saving.
+3. Relaunch your sessions to pick up the grant. Stop and relaunch workspace
+   boxes started before host event routing was available. Close existing
+   control-enabled sessions to revoke their grants after turning control off
+   or changing the IDs. Use one poller per bot token.
+
+Send `/help` or `/sessions`. For example, send `/select 7e28d91c052a`
+with an ID from the list, then `/status` or `/screen`. A screen shows
+visible pane text. Reply to a notification with `/screen` to see its origin
+without changing selection. A reply to any part of a recent report goes to
+that report's session, including when another session is selected.
+
+For a follow-up, detach the terminal before the turn finishes. Reply directly
+to the turn notice with your text if its saved editor frame still matches.
+If the editor was still drawing or has redrawn, reply `/screen` to the notice
+and send your text as a reply to the new screen when it says **Reply with
+text**. This works for up to five minutes after a detached completion, while
+the original pane has had no local activity or newer turn. The pane must be
+detached, out of copy mode and accepting input. If tmux reports bracketed paste
+enabled, replies can span multiple lines. If tmux leaves the paste state
+unreported, as tmux 3.6 does, send a single line. If tmux reports bracketed
+paste disabled, enter text in the terminal. Each screen authorizes its own
+reply. Asking for a fresh frame replaces earlier text targets for that turn,
+and sending text consumes the turn.
+For an expired or used turn, local activity or an unsupported prompt, return
+to the terminal. Text starting with `/` or `!` is reserved for commands.
+Unquoted Telegram text shows help.
+
+When an eligible Claude hook reports a native permission request, reply
+`/allow` or `/deny` to that notice. Claude waits up to 35 seconds for that
+specific hook. A native Claude MCP form requesting one unconstrained string
+can receive a text reply in the same way. Complex forms, sign-in, choice
+menus and prompts with no supported native response need the terminal. The
+usual terminal dialog can continue when the hook times out. Use
+`agent-box attach`, `agent-box --host attach` or Herdr Desktop to return.
+
+Direct launches, independently launched hooks, nested `--host` and
+reports from a different CLI can deliver notices without a controllable
+reply target. Desktop panes support screen capture and native decisions while
+attached. Text entry needs a detached pane and a completion frame.
+Polling discards queued updates at startup and after a connection failure.
