@@ -1,6 +1,7 @@
 """The host broker admits launch targets and accepts only scoped outbound notices."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, contextmanager, nullcontext
+from dataclasses import replace
 import http.client
 from io import BytesIO, StringIO
 import json
@@ -26,9 +27,12 @@ def telegram_response(stream):
     return response
 
 
-def fixture_route(*, container=False):
+def fixture_route(*, container=False, inherited=False):
     root = paths.CONTAINER_NOTIFY_EVENTS if container else Path("/fixture/notify")
-    return {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: str(root / "events.sock")}
+    token = "a" * 64
+    if inherited:
+        token += notify_service.INHERITED_ROUTE_SUFFIX
+    return {notify_service.ROUTE_ENV: token, notify_service.SOCKET_ENV: str(root / "events.sock")}
 
 
 @contextmanager
@@ -49,7 +53,7 @@ def planned_notification_launch(call):
 
 class NotificationServiceTests(unittest.TestCase):
     def test_concurrent_launches_deliver_with_trusted_origins_and_keep_detached_panes(self):
-        """One service keeps both tmux targets after release and exits when the last closes."""
+        """Detached panes keep their grants, and nested notices cannot target them."""
         with TemporaryDirectory(prefix="ab-notify-") as tmp:
             root = Path(tmp)
             live = {"claude-" + "a" * 12, "agy-" + "b" * 32}
@@ -169,6 +173,16 @@ class NotificationServiceTests(unittest.TestCase):
                 self.assertIn(r"trusted\-direct", markdown)
                 self.assertIn("**Complete**", markdown)
                 self.assertNotIn("forged", markdown)
+
+                inherited = notify_service.route_environment(box_route, inherited=True)
+                with mock.patch.dict(os.environ, snapshot | inherited, clear=True):
+                    notify.notify_agy(event="blocked", kind="auth")
+                    notify.notify_codex(json.dumps({**payload, "last_assistant_message": "Nested turn."}))
+                for label, kind in (("Antigravity", "auth"), ("Codex", "finished")):
+                    origin, agent, event, _, credentials = delivered.get(timeout=4)
+                    self.assertEqual((origin, agent, event, credentials),
+                                     (replace(box, target=""), label, kind, ("bot-box", "box-chat")))
+                    self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "box-chat")
 
                 direct_ctx.__exit__(None, None, None)
                 with mock.patch.dict(os.environ, snapshot | box_route | {notify.NOTIFY_OFF_ENV: "1"}, clear=True):

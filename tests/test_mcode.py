@@ -1235,10 +1235,11 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             call.assert_called_once()
 
     def test_nested_sessions_reuse_only_the_whole_parent_notification_grant(self):
-        """A rendered box has no host settings. An overlay cannot supply or redirect the parent's grant."""
+        """A nested launch can downgrade only the grant it inherited from the box."""
         notify = runtime.notify_module
         parent = fixture_route(container=True)
-        token, chat = parent
+        nested = fixture_route(container=True, inherited=True)
+        token, socket = parent
         bot = self.config.host.notifications
         bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "fixture-token", "fixture-chat"
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1255,14 +1256,15 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             for agent in ("claude", "codex", "mcode"):
                 batch = ["-p", "prompt"] if agent == "claude" else ["exec", "prompt"]
                 for inherited, flags, args, expected in (
-                        (parent, [], [], parent),
-                        (parent, [], batch, parent),
-                        (parent, ["--env", chat + "=other"], [], parent),
+                        (parent, [], [], nested),
+                        (parent, [], batch, nested),
+                        (parent, ["--env", socket + "=other"], [], nested),
+                        (nested, ["--env", token + "=" + parent[token]], [], nested),
                         (parent | {notify.NOTIFY_OFF_ENV: "1"}, [], [], {}),
                         (parent, ["--no-notify", "--env", notify.NOTIFY_OFF_ENV + "="], [], {}),
                         (parent, ["--env", notify.NOTIFY_OFF_ENV + "=1"], [], {}),
-                        ({token: parent[token]}, ["--env", chat + "=other"], [], {}),
-                        ({}, ["--env", token + "=other", "--env", chat + "=other"], [], {}),
+                        ({token: parent[token]}, ["--env", socket + "=other"], [], {}),
+                        ({}, ["--env", token + "=other", "--env", socket + "=other"], [], {}),
                         (parent, [], ["--version"], {})):
                     source = dict(inherited, AGENT_BOX_RUNTIME_CONFIG=str(snapshot))
                     with self.subTest(agent=agent, flags=flags, args=args), mock.patch.dict(os.environ, source, clear=True):

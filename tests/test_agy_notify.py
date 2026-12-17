@@ -241,17 +241,18 @@ class AgyHostNotifyTests(IsolatedRuntimeTest):
             yield
 
     def test_nested_host_reuses_admitted_route_for_interactive_and_batch_sessions(self):
-        """A nested Antigravity process can report events through the parent box's grant."""
+        """The observer uses a route that can deliver notices without targeting the parent pane."""
         observer = [*runtime.helper(False), "_session", "agy", "--notify-only"]
         _, parent = self.launch()
         self.assertEqual({key: parent[key] for key in fixture_route()}, fixture_route())
         overrides = [(key, "replacement") for key in (*notify.BOT_KEYS, *self.grant)]
+        nested = fixture_route(container=True, inherited=True)
         with self.box_session(parent | self.grant):
             for args, prefix in (([], observer), (["-p", "prompt"], [])):
                 with self.subTest(args=args):
                     command, child = self.launch(args, env=overrides)
                     self.assertEqual(command, [*prefix, runtime.agy.BINARY, *args])
-                    self.assertEqual({key: child.get(key) for key in self.grant}, self.grant)
+                    self.assertEqual({key: child.get(key) for key in nested}, nested)
                     self.assertTrue(set(notify.BOT_KEYS).isdisjoint(child))
 
             for agent, args in (("agy", ["login"]), ("codex", ["--version"])):
@@ -260,6 +261,18 @@ class AgyHostNotifyTests(IsolatedRuntimeTest):
                     expected = runtime.agy.BINARY if agent == "agy" else f"/fixture/{agent}"
                     self.assertEqual(command, [expected, *args])
                     self.assertTrue(self.grant.keys().isdisjoint(child))
+
+    def test_nested_host_tmux_keeps_the_parent_delivery_lifetime(self):
+        """An inner tmux pane carries the inherited route without a registration of its own."""
+        _, parent = self.launch()
+        with (self.box_session(parent | self.grant),
+              mock.patch.object(runtime, "host_tmux_launch", return_value=0) as tmux):
+            self.assertEqual(runtime.host_main("agy", [], LaunchOptions(tmux=True)), 0)
+        tmux.assert_called_once()
+        env = tmux.call_args.args[3]
+        nested = fixture_route(container=True, inherited=True)
+        self.assertEqual({key: env.get(key) for key in nested}, nested)
+        self.assertIsNone(tmux.call_args.kwargs["notification_credentials"])
 
     def test_nested_host_cannot_reconstruct_a_missing_or_suppressed_grant(self):
         """Launch overrides cannot enable Telegram or replace a missing part of its grant."""

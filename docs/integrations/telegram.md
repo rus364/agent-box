@@ -89,7 +89,9 @@ and workspace environment overrides cannot change it.
 A workspace box gets a read-only event socket directory and each eligible
 launch gets its own event grant. The host launcher selects the destination
 and records the originating session. A nested `--host` agent in a managed
-workspace can use its parent's route while it remains live. Management
-commands, guided setup for MiniMax and Antigravity, and managed workflow roles
-have no event grant. Stop and relaunch boxes started before this change to
-pick up the new transport and discard their old notification environment.
+workspace can send outbound notices only while its parent session lives, even
+if the nested agent has its own tmux pane. Launch separately from a host
+terminal for independent detach and delivery. Management commands, guided
+setup for MiniMax and Antigravity, and managed workflow roles have no event
+grant. Stop all existing workspace boxes and `--host` sessions before
+relaunching to adopt the new transport and clear the old notification environment.

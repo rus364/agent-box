@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum, auto
 import json
 import os
@@ -28,6 +28,7 @@ EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
 TARGET_PROBE_GRACE = 60
 TOKEN = re.compile(r"[0-9a-f]{64}")
+INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
 
 
@@ -61,10 +62,12 @@ class TargetState(Enum):
     UNKNOWN = auto()
 
 
-def route_environment(environment):
+def route_environment(environment, *, inherited=False):
     token = environment.get(ROUTE_ENV, "")
     path = environment.get(SOCKET_ENV, "")
-    if TOKEN.fullmatch(token) and os.path.isabs(path):
+    if TOKEN.fullmatch(token.removesuffix(INHERITED_ROUTE_SUFFIX)) and os.path.isabs(path):
+        if inherited and not token.endswith(INHERITED_ROUTE_SUFFIX):
+            token += INHERITED_ROUTE_SUFFIX
         return {ROUTE_ENV: token, SOCKET_ENV: path}
     return {}
 
@@ -247,9 +250,12 @@ class Service:
                 token, agent, kind, detail = event
                 if agent not in AGENTS or kind not in NOTICE_KINDS:
                     continue
+                registered_token = token.removesuffix(INHERITED_ROUTE_SUFFIX)
                 with self.lock:
-                    entry = self.registrations.get(token)
+                    entry = self.registrations.get(registered_token)
                     if entry:
+                        if token != registered_token:
+                            entry = replace(entry, origin=replace(entry.origin, target=""))
                         self.deliveries.put_nowait((entry, agent, kind, detail))
                 if entry:
                     peer.sendall(b"1")
@@ -260,8 +266,6 @@ class Service:
             if job is None:
                 return
             entry, agent, kind, detail = job
-            # A nested CLI can report through its parent route. The reporter label
-            # is event content. The registered origin remains the outer session.
             try:
                 with suppress(OSError, ValueError, RecursionError):
                     self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials, proxy=entry.proxy)

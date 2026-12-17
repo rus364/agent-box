@@ -14,8 +14,11 @@
 
 - Telegram delivery uses one on-demand host service for agent-box sessions.
   Bot credentials stay on the host. The service tracks detached sessions and
-  exits after the last session and queued deliveries finish. Restart running
-  workspace boxes to adopt the new event transport.
+  exits after the last session and queued deliveries finish. Nested `--host`
+  launches in a managed workspace can send notices while their parent session
+  lives. Launch separately from a host terminal for independent detach and
+  delivery. Stop running workspace boxes and `--host` sessions before
+  relaunching to adopt the new event transport.
 
 - Local interactive Codex uses `--no-daemon` where supported when Telegram
   notices are configured or the launch opts out. Those conversations are

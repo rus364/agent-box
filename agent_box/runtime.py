@@ -5999,7 +5999,8 @@ def _host_main(
         env[PRESSURE_REAP_OPT_OUT] = "1"
         proxy = agent_proxy_environment(config, inherited_proxy)
         credentials, notification_proxy = session_notifications(config, agent, rest, host_env=env)
-        inherited_route = (notify_service.route_environment(env)
+        # The parent grant cannot address the nested CLI's pane, even for the same agent.
+        inherited_route = (notify_service.route_environment(env, inherited=True)
                            if managed and notification_invocation(config, agent, rest, env) else {})
         notifications = bool(credentials or inherited_route)
         if bundled_agy:
