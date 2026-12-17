@@ -833,7 +833,7 @@ def config_check() -> None:
     if not notifications.usable:
         die("Set the Telegram bot token and chat ID under Host > Notifications in agent-box config")
     print("Telegram notifications are configured. Run agent-box notify test to check delivery.")
-    print("In Codex, open /hooks and trust the agent-box Stop hook if prompted.")
+    print("Codex notices require native hooks to be enabled. Open /hooks in Codex and trust the agent-box Stop hook if prompted.")
 
 
 def config_interactive(project=False, *, baseline=None) -> None:
