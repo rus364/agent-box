@@ -1191,10 +1191,9 @@ input()
         with (mock.patch.object(bridge, "peer_pid", return_value=1),
               mock.patch.object(herdr_identity, "parent_pid", return_value=os.getppid()),
               mock.patch.object(bridge.select, "select", side_effect=[([server], [], []), ([9], [], [])]),
-              mock.patch("concurrent.futures.ThreadPoolExecutor") as pool):
+              mock.patch.object(notify, "notify_mcode") as send):
             bridge.serve(os.getppid(), 9, server, {}, bridge.NOTICE_EVENTS)
-        pool.return_value.submit.assert_called_once_with(notify.notify_mcode, "Stop", "другой проект",
-                                                        "Finished <b>work</b>")
+        send.assert_called_once_with("Stop", "другой проект", "Finished <b>work</b>")
 
     def test_minimax_sanitizes_assistant_text_and_keeps_permission_notices_generic(self):
         """A foreground permission is actionable and raw assistant markup is unsafe."""
