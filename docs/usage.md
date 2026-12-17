@@ -434,11 +434,12 @@ agent-box usage agy --json
 
 The unlabelled segments show Claude, Codex, MiniMax and Antigravity in order, each in
 its own colour. Single-provider output is plain. In `agent-box config`, open
-**Usage** to toggle Claude, Codex, MiniMax, Antigravity and custom usage. These switches control both the status line and `usage all` (including
-`--json` and `--no-cache`): disabled blocks collect no data, make no API calls
-and do not run their custom command. All start disabled. An empty custom
-command adds no block. Explicit `usage claude`, `usage codex`, `usage mcode` and `usage agy`
-still query the chosen provider. `--no-cache` requests live usage for the selected providers.
+**Usage** to toggle Claude, Codex, MiniMax, Antigravity and custom usage.
+The status line and plain `usage all` collect enabled blocks, including custom
+usage when a command is set. `usage all --json` and `usage all --no-cache`
+aggregate only enabled built-in providers. `--no-cache` requests live usage.
+All blocks start disabled. Explicit `usage claude`, `usage codex`, `usage mcode`
+and `usage agy` query the chosen provider regardless of its switch.
 Claude tokens are renewed on demand, only after expiry or HTTP 401 and at most
 once per call; there is no background refresh.
 

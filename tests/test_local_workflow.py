@@ -408,10 +408,44 @@ class LocalLandTests(LandingCase):
             self.assertEqual(preview["status"], expected)
             self.assertEqual(preview, early["base_change"]["preview"])
             if expected == "conflicts":
-                self.assertIn("'change.py'", preview["paths"])
+                self.assertEqual(preview["paths"], ["'change.py'"])
                 self.assertIn("change.py", result["blockers"][0])
             self.assertEqual((gw.git(self.root, "for-each-ref"), (self.root / "change.py").read_bytes()), before)
             self.assertEqual(sorted((self.root / ".git/objects").rglob("*")), objects)
+
+    def test_preview_is_unavailable_for_a_submodule_conflict(self):
+        """Only the real checkout can prove the two dependency updates are compatible."""
+        directory = Path(self.temporary.name) / "module-source"
+        directory.mkdir()
+        source = repository(directory, remote=False)
+        original = gw.head_sha(source)
+        gw.git(source, "commit", "--allow-empty", "-m", "first dependency bump")
+        older = gw.head_sha(source)
+        gw.git(source, "commit", "--allow-empty", "-m", "second dependency bump")
+        newer = gw.head_sha(source)
+
+        branch = "ab/7-parent"
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", source, "module")
+        module = self.root / "module"
+        gw.git(module, "switch", "--detach", original)
+        gw.git(self.root, "add", "module")
+        gw.git(self.root, "commit", "-m", "record original dependency")
+        gw.git(self.root, "switch", branch)
+        gw.git(self.root, "merge", "--no-edit", "main")
+        gw.git(module, "switch", "--detach", older)
+        gw.git(self.root, "commit", "-am", "record first dependency bump")
+        gw.git(self.root, "switch", "main")
+        gw.git(module, "switch", "--detach", newer)
+        gw.git(self.root, "commit", "-am", "record second dependency bump")
+        gw.git(self.root, "switch", branch)
+        gw.git(module, "switch", "--detach", older)
+
+        change = self.operate("inspect")["base_change"]
+        self.assertEqual(change["status"], "diverged")
+        self.assertEqual(change["preview"], {"status": "unavailable"})
+        gw.git(self.root, "merge", "--no-edit", "main")
+        self.assertEqual(gw.git(self.root, "rev-parse", "HEAD:module"), newer)
 
     def test_partial_clone_inspection_never_fetches_missing_diff_blobs(self):
         """Both aggregate and incremental statistics block until their promised objects are local."""

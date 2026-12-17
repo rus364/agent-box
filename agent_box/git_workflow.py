@@ -260,8 +260,7 @@ def _integration_preview(root, head, base_head):
             return {"status": "unavailable"}
         env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate
         result = subprocess.run(
-            ["git", "-c", f"core.attributesFile={os.devnull}", "merge-tree", "--write-tree", "--name-only",
-             "-z", head, base_head],
+            ["git", "-c", f"core.attributesFile={os.devnull}", "merge-tree", "--write-tree", "-z", head, base_head],
             cwd=scratch, env=env, timeout=10, capture_output=True,
         )
     tree, _, tail = result.stdout.partition(b"\0")
@@ -270,10 +269,17 @@ def _integration_preview(root, head, base_head):
     if result.returncode == 0:
         return {"status": "clean"}
     if result.returncode == 1:
-        paths = tail.partition(b"\0\0")[0].split(b"\0")
-        paths = [os.fsdecode(path) for path in paths if path]
+        paths = {}
+        for entry in tail.split(b"\0"):
+            if not entry:
+                break
+            metadata, _, path = entry.partition(b"\t")
+            # Submodule ancestry unavailable in the scratch repository can change the result.
+            if not path or metadata.startswith(b"160000 "):
+                return {"status": "unavailable"}
+            paths[path] = None
         if paths:
-            return {"status": "conflicts", "paths": [ascii(path)[:160] for path in paths[:10]],
+            return {"status": "conflicts", "paths": [ascii(os.fsdecode(path))[:160] for path in list(paths)[:10]],
                     "additional_paths": max(0, len(paths) - 10)}
     return {"status": "unavailable"}
 
