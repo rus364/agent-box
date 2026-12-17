@@ -283,8 +283,9 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   tier; changed eligible weights reset that rotation. Route reasons name the
   choice and weights. Inspection consumes no turn and reports `balanced: true`
   when weights can change the opener. For a detected CLI,
-  `for_this_session: balanced` means selection can still return an eligible
-  native handoff. Lists containing `agy` for any role or `mcode` for a worker
+  `for_this_session: balanced` means candidate selection waits until launch.
+  A native handoff still requires a pick matching the session CLI and its
+  installed profile. Lists containing `agy` for any role or `mcode` for a worker
   always run managed. With a detected CLI they show
   `for_this_session: managed` even with `balanced: true`. Run the command
   shown in `managed` without `--native`. For worker lists containing `agy` or

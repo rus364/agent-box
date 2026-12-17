@@ -1,7 +1,7 @@
 """Opt-in real CLI smoke with disposable Git, tracker, forge and model fixtures."""
 import argparse
 from collections import Counter
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -22,6 +22,7 @@ ROOT = SCRIPT.parent.parent
 PROVIDERS = ("agy", "claude", "codex", "mcode")
 PUBLIC_LAUNCH = ("agy", "claude")
 COORDINATOR_STOP_GRACE = 5
+CANCEL_POLL_INTERVAL = 0.1
 STAGES = ("claim", "delegate", "validate", "review", "sync", "finish", "land")
 TASK = """## Goal
 
@@ -117,28 +118,74 @@ def process(args, *, timeout=125, label, check=True, **kwargs):
     return out
 
 
+@contextmanager
+def cancellation_signal():
+    # Defer cancellation across process creation and cleanup, even on a second Ctrl+C.
+    received = None
+
+    def remember(signum, frame):
+        nonlocal received
+        received = received or signum
+
+    previous = {sig: signal.signal(sig, remember)
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield lambda: received
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def stop_coordinator(child):
+    with suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGTERM)
+    # Keep the leader unreaped while nested runners tear down scoped roles.
+    try:
+        time.sleep(COORDINATOR_STOP_GRACE)
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+
+
 def coordinator_process(command, *, input, env, cwd, label, timeout=240):
-    # Only the outer launch owns a group. Nested stage helpers must stay in it
-    # so SIGTERM reaches the workflow runners that clean up managed role groups.
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, start_new_session=True,
-                          env=env, cwd=cwd) as child:
-        try:
-            child.communicate(input, timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-            with suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGTERM)
-            # Keep the leader unreaped while signaling its group. Give the
-            # nested runners time to tear down scoped roles before forcing exit.
+    # Nested stage helpers share the coordinator's group so they receive SIGTERM.
+    with cancellation_signal() as cancelled, subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True, env=env, cwd=cwd,
+    ) as child:
+        deadline = time.monotonic() + timeout
+        while not cancelled():
+            remaining = max(0, deadline - time.monotonic())
             try:
-                time.sleep(COORDINATOR_STOP_GRACE)
-            finally:
-                with suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGKILL)
-            if isinstance(exc, subprocess.TimeoutExpired):
-                raise SmokeError(f"{label} timed out after {timeout}s") from None
-            raise
-        require(child.returncode == 0, f"{label} exited {child.returncode}")
+                child.communicate(input, timeout=min(remaining, CANCEL_POLL_INTERVAL))
+            except subprocess.TimeoutExpired:
+                input = None
+                if time.monotonic() >= deadline:
+                    break
+            else:
+                if signum := cancelled():
+                    raise SystemExit(128 + signum)
+                require(child.returncode == 0, f"{label} exited {child.returncode}")
+                return
+        stop_coordinator(child)
+        if signum := cancelled():
+            raise SystemExit(128 + signum)
+        raise SmokeError(f"{label} timed out after {timeout}s")
+
+
+def fixture_process(home, env, cancelled):
+    # The terminal signals the public command. Keep the supervisor alive to
+    # finish teardown before the public command releases the fixture directory.
+    with subprocess.Popen(launch_script("_fixture"), env=env, cwd=home,
+                          start_new_session=True) as supervisor:
+        while not cancelled():
+            try:
+                return supervisor.wait(timeout=CANCEL_POLL_INTERVAL)
+            except subprocess.TimeoutExpired:
+                pass
+        with suppress(ProcessLookupError):
+            os.killpg(supervisor.pid, signal.SIGTERM)
+        return supervisor.wait()
 
 
 def git(repo, *args, env=None):
@@ -748,29 +795,33 @@ def main(argv):
     # Anchor lookup before changing working directories. Child processes receive only
     # the private fixture inputs, including a PATH chosen by the caller.
     search = os.pathsep.join(str(Path(entry).absolute()) for entry in os.get_exec_path())
-    home_context = (nullcontext(box_agy_home(args.agy_home)) if args.agy_home else
-                    tempfile.TemporaryDirectory(prefix="ab-flow-", dir="/tmp"))
-    with home_context as directory:
-        home = Path(directory)
-        state = home / "workflow"
-        if args.work_store is not None:
-            import pwd
+    with cancellation_signal() as cancelled:
+        home_context = (nullcontext(box_agy_home(args.agy_home)) if args.agy_home else
+                        tempfile.TemporaryDirectory(prefix="ab-flow-", dir="/tmp"))
+        with home_context as directory:
+            home = Path(directory)
+            state = home / "workflow"
+            if args.work_store is not None:
+                import pwd
 
-            store = args.work_store.resolve(strict=True)
-            passwd_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
-            require(store.is_dir() and store.stat().st_uid == os.getuid() and not store.stat().st_mode & 0o077,
-                    "--work-store requires a private directory owned by the current user")
-            require(passwd_home == Path("/") or not store.is_relative_to(passwd_home),
-                    "--work-store must be outside the account's home")
-            require(not any(store.iterdir()), "--work-store must be empty before the smoke starts")
-            state = store
-        write_json(home / "smoke.json", dict(
-            mode=args.mode, landing=args.landing, coordinator=args.coordinator,
-            reviewer=args.reviewer or ("agy" if args.coordinator == "agy" else "codex"),
-            state=str(state), search=search,
-        ))
-        env = fixture_env(home, state, search)
-        return subprocess.run(launch_script("_fixture"), env=env, cwd=home, check=False).returncode
+                store = args.work_store.resolve(strict=True)
+                passwd_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+                require(store.is_dir() and store.stat().st_uid == os.getuid() and not store.stat().st_mode & 0o077,
+                        "--work-store requires a private directory owned by the current user")
+                require(passwd_home == Path("/") or not store.is_relative_to(passwd_home),
+                        "--work-store must be outside the account's home")
+                require(not any(store.iterdir()), "--work-store must be empty before the smoke starts")
+                state = store
+            write_json(home / "smoke.json", dict(
+                mode=args.mode, landing=args.landing, coordinator=args.coordinator,
+                reviewer=args.reviewer or ("agy" if args.coordinator == "agy" else "codex"),
+                state=str(state), search=search,
+            ))
+            env = fixture_env(home, state, search)
+            if signum := cancelled():
+                return 128 + signum
+            result = fixture_process(home, env, cancelled)
+        return 128 + signum if (signum := cancelled()) else result
 
 
 if __name__ == "__main__":

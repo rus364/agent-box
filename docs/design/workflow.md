@@ -107,10 +107,11 @@ with existing-only branch switching. It never recreates lost work from base.
   without consuming a turn. Lists containing `agy` for any role or `mcode`
   for a worker always run managed. A detected CLI sees
   `for_this_session: managed` for those lists, and `for_this_session: balanced`
-  for other lists whose weights can change the opener. Run the command shown
-  in `managed` without `--native`. For worker lists containing `agy` or
-  `mcode`, add `--write-path PATH` for each assigned file or subtree on every
-  launch, whichever vendor is picked.
+  for other lists whose weights can change the opener. That value defers
+  selection to launch, where the chosen candidate's native eligibility is
+  checked. Run the command shown in `managed` without `--native`. For worker
+  lists containing `agy` or `mcode`, add `--write-path PATH` for each assigned
+  file or subtree on every launch, whichever vendor is picked.
 - The plain `managed` command (no `--native`, no `--managed`) of a delegate,
   review or plan sync selects once after reserve filtering and any balancing.
   A `launch: native` handoff requires a list that allows native execution and
