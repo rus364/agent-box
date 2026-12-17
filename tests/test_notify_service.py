@@ -1,6 +1,6 @@
 """The host broker admits launch targets and accepts only scoped outbound notices."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import chdir, contextmanager, nullcontext
 import http.client
 from io import BytesIO, StringIO
 import json
@@ -188,6 +188,20 @@ class NotificationServiceTests(unittest.TestCase):
                 self.assertFalse(notify_service.control_path(root).exists())
                 self.assertFalse((paths.notify_events_root(root) / "events.sock").exists())
                 self.assertTrue(delivered.empty())
+
+    def test_relative_host_origin_addresses_same_tmux_server_from_service_cwd(self):
+        """The service must find the launcher's private tmux server after detach."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = Workspace(root, root)
+            session = runtime.TmuxSession("claude-" + "a" * 12, root / "pane.status")
+            host_root = Path("host-sessions")
+            with chdir(root):
+                origin = runtime.notification_origin(workspace, "claude", session, host_root=host_root)
+                launch_probe = sessions.tmux_argv("list-sessions", host_root=host_root)
+            with chdir("/"):
+                service_probe = sessions.tmux_argv("list-sessions", host_root=Path(origin.host_root))
+            self.assertEqual(service_probe, launch_probe)
 
     def test_truncated_telegram_response_does_not_drop_next_notice(self):
         """A short response must leave the shared sender available for queued notices."""

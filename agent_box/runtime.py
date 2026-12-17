@@ -3981,7 +3981,7 @@ def notification_origin(workspace, agent, session=None, *, host_root=None, conta
     return notify_service.Origin(
         agent, notify_module.notify_project(str(workspace.host_root)), workspace_identity(workspace),
         target=session.name if session else "", desktop=bool(session and desktop_session(session.name)),
-        host_root=str(host_root) if session and host_root else "", container=container, executable=executable,
+        host_root=str(host_root.resolve()) if session and host_root else "", container=container, executable=executable,
     )
 
 
