@@ -206,6 +206,10 @@ class NotificationServiceTests(unittest.TestCase):
                 snapshot = {"AGENT_BOX_RUNTIME_CONFIG": "/fixture/config.json"}
                 payload = {"hook_event_name": "Stop", "cwd": "/untrusted/forged",
                            "last_assistant_message": "**Complete**\n\n" + "x" * 4096}
+                with mock.patch.dict(os.environ, snapshot | host_route, clear=True):
+                    notify.notify_codex(json.dumps({**payload, "last_assistant_message": "Nested turn."}))
+                self.assertEqual(delivered.get(timeout=4)[0], replace(host, target=""))
+                self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "host-chat")
                 with (mock.patch.dict(os.environ, snapshot | host_route, clear=True),
                       mock.patch.object(notify.sys, "stdin", StringIO(json.dumps(payload)))):
                     notify.notify_claude()

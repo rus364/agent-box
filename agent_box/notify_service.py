@@ -281,7 +281,7 @@ class Service:
                     entry = self.registrations.get(registered_token)
                     if entry:
                         inherited = token != registered_token
-                        if inherited:
+                        if inherited or agent != entry.origin.agent:
                             entry = replace(entry, origin=replace(entry.origin, target=""))
                         # MiniMax exec can select a different cwd within the registered session.
                         display_project = ""
