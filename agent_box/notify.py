@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import html
+import http.client
 import json
 import os
 import re
@@ -79,7 +80,7 @@ def _telegram_post(method: str, body: dict[str, Any], *, credentials=None) -> bo
         )
         with urllib.request.urlopen(request, timeout=20) as response:
             payload = json.load(response)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
         return False
     return bool(isinstance(payload, dict) and payload.get("ok"))
 

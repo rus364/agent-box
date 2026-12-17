@@ -1,6 +1,7 @@
 """The host broker admits launch targets and accepts only scoped outbound notices."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import http.client
 from io import BytesIO, StringIO
 import json
 import os
@@ -150,6 +151,30 @@ class NotificationServiceTests(unittest.TestCase):
                 self.assertFalse(notify_service.control_path(root).exists())
                 self.assertFalse((paths.notify_events_root(root) / "events.sock").exists())
                 self.assertTrue(delivered.empty())
+
+    def test_truncated_telegram_response_does_not_drop_next_notice(self):
+        """A short response must leave the shared sender available for queued notices."""
+        service = notify_service.Service()
+        entry = notify_service.Registration(
+            notify_service.Origin("claude", "project", "id"), ("token", "chat"), None,
+        )
+        service.deliveries.put((entry, "claude", "failed", "first error"))
+        service.deliveries.put((entry, "claude", "failed", "second error"))
+        service.deliveries.put(None)
+
+        short_response = mock.MagicMock(spec=BytesIO)
+        short_response.__enter__.return_value = short_response
+        short_response.read.side_effect = http.client.IncompleteRead(b'{"ok":', 5)
+        with mock.patch.object(
+            notify.urllib.request, "urlopen", side_effect=[short_response, BytesIO(b'{"ok":true}')],
+        ) as urlopen:
+            service.send_events()
+
+        self.assertEqual(
+            [json.loads(call.args[0].data)["text"].splitlines()[-1]
+             for call in urlopen.call_args_list],
+            ["first error", "second error"],
+        )
 
     def test_disabled_launch_leaves_no_socket_and_does_not_start_service(self):
         """A missing destination or opt-out requires only the normal launch path."""
