@@ -275,6 +275,25 @@ class SessionPrecedenceTests(IsolatedLaunchTest):
 
 
 class PinnedRouteTests(unittest.TestCase):
+    def test_agy_pins_share_named_connection_and_managed_model_checks(self):
+        """Built-in and named pins use their own model and effort constraints."""
+        for effort in ("default", "none", "low", "medium", "high", "xhigh", "max"):
+            with self.subTest(effort=effort):
+                spec, = launch_options.parse_spec("--model", f"agy:gemini-test:{effort}")
+                self.assertEqual((spec["provider"], spec["model"], spec["effort"], spec["api_provider"]),
+                                 ("agy", "gemini-test", effort, ""))
+        spec, = launch_options.parse_spec("--scout", "agy@lab:gemini-test:max")
+        self.assertEqual((spec["api_provider"], spec["model"], spec["effort"]), ("lab", "gemini-test", "max"))
+        for text, message in (
+            ("agy@lab:gemini-test:none", "does not support effort none"),
+            ("agy@lab:models/gemini-test", "invalid Antigravity model ID"),
+            ("agy:gemini-pro-orchestrator-argon", "Orchestrator models cannot run managed roles"),
+            ("agy:gemini-test:ultra", "does not support effort ultra"),
+            ("agy:--help", "invalid Antigravity model ID"),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(AgentBoxError, message):
+                launch_options.parse_spec("--scout", text)
+
     def pinned(self, **overrides):
         return launch_options.apply(workflow_config(), overrides).workflow
 

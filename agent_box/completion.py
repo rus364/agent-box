@@ -81,7 +81,7 @@ def text_parser():
 
 
 def external_command(args):
-    """``ext API [claude|codex] [AGENT ARGS...]``; API names are the enabled external providers."""
+    """Complete enabled API names and the CLIs that support named connections."""
     if len(args) == 1:
         from .config import effective_config
         config = effective_config(include_project=False)

@@ -2008,7 +2008,7 @@ def github_env(config: Config) -> list[str]:
 #: Codex authenticate through the mounted ~/.claude / ~/.codex directories,
 #: so a container normally needs none of these.
 PROVIDER_API_KEY_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-AGY_API_KEY_ENV = "GEMINI_API_KEY"
+AGY_API_KEY_ENV = agy.API_KEY_ENV
 #: Endpoint and plumbing settings -- where requests go and how. Without them
 #: a container behind a proxy or on a third-party endpoint cannot reach the
 #: network at all, so these default on.
@@ -3912,10 +3912,10 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     if agent == "agy":
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "HOME"]
         forwarded.append(f"--env=HOME={HOST_HOME}")
-    named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV, AGY_API_KEY_ENV)
+    named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV)
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
-        if sep and name in named_assignments:
+        if sep and (name in named_assignments or agy.api_environment_name(name)):
             env[name] = value
             forwarded[index] = f"--env={name}"
     if proxy and not tmux:

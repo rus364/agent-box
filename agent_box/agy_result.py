@@ -1,0 +1,209 @@
+"""Validate the Antigravity turn and its tool events before accepting a response."""
+import json
+import re
+
+from .provider_runner import RESPONSE_LIMIT, ProviderFailure, invalid, json_events, response_metadata
+
+
+COUNTERS = {
+    "input_tokens": "input_tokens", "output_tokens": "output_tokens", "total_tokens": "total_tokens",
+    "thinking_tokens": "reasoning_output_tokens", "cache_read_tokens": "cached_input_tokens",
+    "cache_write_tokens": "cache_write_input_tokens",
+}
+REJECTIONS = {
+    (401, "UNAUTHENTICATED"): "authentication", (403, "PERMISSION_DENIED"): "authentication",
+    (404, "NOT_FOUND"): "model-unavailable", (429, "RESOURCE_EXHAUSTED"): "quota",
+}
+HTTP_ERROR = re.compile(r"^agent executor error: generating and executing: Error (\d{3}), "
+                        r"Message: .*?, Status: ([A-Z_]+), Details: ", re.S)
+
+
+def _reported_error(stderr):
+    lines = [line.removeprefix("AGY_ERROR: ") for line in stderr.splitlines() if line.startswith("AGY_ERROR: ")]
+    if len(lines) == 1:
+        try:
+            error = json.loads(lines[0])
+            if isinstance(error, dict):
+                return error
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
+def _failure(result, stderr, turns):
+    error = result.get("error")
+    if result.get("finished_reason") == "print_timeout":
+        return "timeout", False
+    if not isinstance(error, str) or result.get("finished_reason") != "error":
+        return "provider-error", False
+    if turns == 0 and error.startswith("invalid model selection ("):
+        detail = error.partition("): ")[2]
+        if re.match(r"model \S+ is not recognized as a known model or custom model in settings", detail):
+            return "model-unavailable", True
+        if (re.match(r"--model \S+ conflicts with --effort=", detail)
+                or re.match(r"--effort=\S+ is not supported for model ", detail)
+                or detail.startswith("invalid effort ")):
+            return "unsupported", True
+    if turns == 1 and (match := HTTP_ERROR.match(error)):
+        code, status = int(match[1]), match[2]
+        evidence = _reported_error(stderr)
+        if (type(evidence.get("error_code")) is int and evidence["error_code"] == code
+                and evidence.get("code_kind") == "http" and evidence.get("status") == status
+                and evidence.get("short_error") == error):
+            if category := REJECTIONS.get((code, status)):
+                return category, True
+    return "provider-error", False
+
+
+def _zero_usage(usage):
+    required = set(COUNTERS) - {"cache_write_tokens"}
+    return isinstance(usage, dict) and required <= usage.keys() and all(
+        type(count) is int and count == 0 for count in usage.values())
+
+
+def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, denial=False, on_denied_report=None):
+    status = result.get("status")
+    usage = result.get("usage")
+    metadata.update(response_source=source, **response_metadata({"usage": {
+        normalized: usage.get(native) for native, normalized in COUNTERS.items()
+    } if isinstance(usage, dict) else None}))
+    response = result.get("response")
+    if denial or result.get("permission_denials"):
+        if on_denied_report and not exit_code and status == "SUCCESS" and isinstance(response, str):
+            on_denied_report(response)
+        raise ProviderFailure("Antigravity attempted or failed a tool operation outside the role contract", "denied")
+    if exit_code or status != "SUCCESS":
+        category, recognized = _failure(result, stderr, result.get("num_turns"))
+        initial = (exit_code > 0 and status == "ERROR" and recognized and initial_turns is not None
+                   and type(result.get("num_turns")) is int and result["num_turns"] == initial_turns
+                   and response == "" and "structured_output" not in result and _zero_usage(usage))
+        reason = "model and effort combination rejected" if category == "unsupported" else category
+        raise ProviderFailure(f"Antigravity failed ({reason}, exit {exit_code}); no task verdict", category,
+                              stage="initial-rejection" if initial else "execution", reason=reason)
+    if (result.get("error") or result.get("finished_reason") in ("error", "print_timeout")
+            or any(line.startswith("AGY_ERROR: ") for line in stderr.splitlines())
+            or type(result.get("num_turns")) is not int or result["num_turns"] != 1):
+        invalid("envelope", "inconsistent Antigravity terminal status")
+    structured = result.get("structured_output")
+    if structured is not None and response in ("", None):
+        try:
+            response = json.dumps(structured, ensure_ascii=False, allow_nan=False)
+        except (ValueError, RecursionError):
+            invalid("response", "invalid Antigravity structured output")
+    if not isinstance(response, str) or not response.strip():
+        invalid("response", "Antigravity result has no response text")
+    try:
+        size = len(response.encode("utf-8"))
+    except UnicodeEncodeError:
+        invalid("response", "invalid Antigravity text")
+    if size > RESPONSE_LIMIT:
+        invalid("response", "response exceeds 4 MiB limit")
+    return response
+
+
+def json_message(output, exit_code, stderr, metadata, *, on_denied_report=None):
+    """The non-streaming envelope cannot attest to pre-work rejection after initialization."""
+    try:
+        result = json.loads(output)
+    except (ValueError, RecursionError):
+        result = None
+    if not isinstance(result, dict):
+        invalid("envelope", "Antigravity did not return a JSON result")
+    return _accept(result, exit_code, stderr, metadata, source="stdout.response",
+                   initial_turns=0 if result.get("conversation_id") == "" else None,
+                   on_denied_report=on_denied_report)
+
+
+def _scoped_tool(step, allowed):
+    info = step.get("tool_info")
+    if (step.get("tool_name") != "call_mcp_tool" or not isinstance(info, dict)
+            or info.get("name") != "call_mcp_tool" or info.get("error") is not None):
+        return None
+    args = info.get("parameters")
+    if not isinstance(args, dict):
+        return None
+    name = args.get("ToolName")
+    if (args.get("ServerName") != "scope" or not isinstance(name, str) or name not in allowed
+            or not isinstance(args.get("Arguments"), dict)):
+        return None
+    output = info.get("output")
+    if isinstance(output, dict) and (output.get("isError") or output.get("error")):
+        return None
+    return name
+
+
+def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None):
+    """Bind one terminal result to the assigned agent, model and private directory."""
+    conversation = result = None
+    activity = user_done = initial_error = failed_step = response_done = denial = False
+    active_tools = {}
+    active_responses = set()
+    for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
+        kind = event.get("event")
+        if result is not None:
+            invalid("stream", "events after the Antigravity terminal result")
+        if kind == "init" and number == 1:
+            conversation = event.get("conversation_id")
+            init = event.get("init")
+            if (not isinstance(conversation, str) or not conversation or not isinstance(init, dict)
+                    or init.get("model") != model or init.get("cwd") != str(cwd) or init.get("agent") != "scope"):
+                invalid("stream", "Antigravity did not start the assigned model, directory and scope agent")
+        elif kind == "result":
+            result = event.get("result")
+            if not isinstance(result, dict) or result.get("conversation_id") != (conversation or ""):
+                invalid("stream", "Antigravity result has the wrong conversation")
+            if conversation is None and result.get("status") == "SUCCESS":
+                invalid("stream", "Antigravity success has no matching initialization")
+        elif kind == "step_update" and conversation:
+            step = event.get("step_update")
+            if not isinstance(step, dict) or step.get("conversation_id") != conversation:
+                invalid("stream", "Antigravity step has the wrong conversation")
+            step_type, state = step.get("step_type"), step.get("state")
+            if step_type == "user_input" and not (user_done or activity or failed_step) and state == "DONE":
+                user_done = True
+            elif step_type == "error_message" and state == "DONE":
+                # agy can retry a rejected request inside one turn. A bare
+                # pre-output error step can precede a completed response.
+                if (user_done and not activity and type(step.get("step_index")) is int
+                        and not (step.get("text_delta") or step.get("thinking_delta"))
+                        and ("usage" not in step or _zero_usage(step["usage"]))
+                        and step.keys() <= {"conversation_id", "step_index", "step_type", "state",
+                                            "duration_seconds", "text_delta", "thinking_delta", "usage"}):
+                    initial_error = True
+                else:
+                    failed_step = True
+            elif step_type == "agent_response":
+                activity = True
+                index = step.get("step_index")
+                if type(index) is not int or state not in ("ACTIVE", "DONE"):
+                    failed_step = True
+                elif state == "ACTIVE":
+                    active_responses.add(index)
+                else:
+                    active_responses.discard(index)
+                    response_done = True
+            elif step_type in ("tool", "subagent"):
+                activity = True
+                index = step.get("step_index")
+                name = _scoped_tool(step, allowed) if step_type == "tool" else None
+                if name is None or type(index) is not int or state not in ("ACTIVE", "DONE"):
+                    denial = True
+                elif state == "ACTIVE":
+                    if active_tools.setdefault(index, name) != name:
+                        denial = True
+                elif active_tools.pop(index, None) != name:
+                    denial = True
+            else:
+                invalid("stream", "unrecognized Antigravity step")
+        else:
+            invalid("stream", "unrecognized Antigravity event")
+    if result is None:
+        if denial:
+            raise ProviderFailure("Antigravity attempted an unauthorized role tool", "denied")
+        invalid("stream", "missing Antigravity terminal result")
+    if not denial and result.get("status") == "SUCCESS" and (
+            active_tools or active_responses or not user_done or not response_done or failed_step):
+        invalid("stream", "incomplete or failed Antigravity turn")
+    initial_turns = 0 if conversation is None else 1 if initial_error and not (activity or failed_step) else None
+    return _accept(result, exit_code, stderr, metadata, source="stdout.result.response", initial_turns=initial_turns,
+                   denial=denial, on_denied_report=on_denied_report).encode("utf-8")

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import tomllib
 
+from . import agy
 from .atomicio import atomic_write_json
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_VARIABLES, EXTERNAL_AGENTS
 from .errors import AgentBoxError
@@ -32,7 +33,7 @@ _AUTH_NAMES = {
 
 
 def auth_name(name):
-    return name in _AUTH_NAMES or name.startswith(('ANTHROPIC_', 'AGENT_BOX_EXTERNAL_HEADER_'))
+    return name in _AUTH_NAMES or name.startswith(('ANTHROPIC_', 'AGENT_BOX_EXTERNAL_HEADER_')) or agy.api_environment_name(name)
 
 
 def toml_value(value):
@@ -163,6 +164,9 @@ def invocation_settings(cli, args, *, managed=False):
         from .mcode_launch import arguments
         model, effort, rest = arguments(args)
         return model, effort, 'exec' in rest
+    if cli == 'agy':
+        model, effort, _, headless = agy.external_arguments(args)
+        return model, effort, headless
     model, effort = None, None
     commands = ({'agents', 'login', 'logout', 'mcp', 'plugin',
                 'app-server', 'remote-control', 'completion', 'update', 'doctor', 'sandbox',
@@ -271,8 +275,11 @@ def selected_model(config, name, cli, args):
 
 
 def choose_model(endpoint, cli, model):
-    model = model or endpoint.default_model or next(iter(endpoint.models), None)
+    if model is None:
+        model = endpoint.default_model or next(iter(endpoint.models), None)
     if not valid_model(model, cli):
+        if cli == 'agy':
+            raise AgentBoxError('Antigravity ext requires a plain model ID: configure models or pass --model ID')
         raise AgentBoxError('External launch requires a model ID: configure models or pass --model ID')
     return model
 
@@ -307,8 +314,14 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
             if len(args) >= 3 and args[0] == '_mcode-start':
                 wrapper, command = command[:len(command) - len(args) + 2], args[2:]
                 break
+    elif cli == 'agy':
+        from .agy_bridge import split_command
+        wrapper, command = split_command(command)
     managed = model is not None
-    explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
+    if cli == 'agy':
+        explicit_model, effort, agy_args, headless = agy.external_arguments(command[1:])
+    else:
+        explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
     model = choose_model(endpoint, cli, model or explicit_model)
     settings = model_settings(endpoint.models, model, endpoint.fallback)
     error = model_effort_error(endpoint, model, cli, effort)
@@ -374,6 +387,15 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     env = {k: v for k, v in original.items() if not auth_name(k)}
     env[BASELINE_ENV] = str(baseline)
     env.update(custom_env)
+    if cli == 'agy':
+        path = directory / 'agy-settings.json'
+        atomic_write_json(path, agy.external_settings(model), 0o600)
+        env.update({agy.API_KEY_ENV: spec.api_key, agy.API_URL_ENV: endpoint.url})
+        flags = ['--settings', str(path), '--model', agy.EXTERNAL_MODEL]
+        level = default_effort if effort in (None, 'default') else effort
+        if level:
+            flags.extend(['--effort', level])
+        return [*wrapper, command[0], *flags, *agy_args], env
     if cli == 'mcode':
         from .mcode_launch import arguments, external
         _, _, args = arguments(command[1:])

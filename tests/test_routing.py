@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import launch_options, project_config, routing, workflow, workflow_state
+from agent_box import launch_options, project_config, routing, usage, workflow, workflow_state
 from agent_box.config import BalanceConfig, Config, WorkflowConfig, model_entry
 from agent_box.errors import AgentBoxError
 
@@ -106,6 +106,40 @@ class RoutingTests(unittest.TestCase):
                                             {"remaining": 1, "reset_at": reset, "models": models}]}}
             with self.subTest(models=models, reset=reset):
                 self.assertEqual(routing.select(c, "worker", None, usage, now=1000)["model"], expected)
+
+    def test_agy_models_use_disjoint_subscription_pools(self):
+        """An exhausted pool must never block a model in another pool or a future unknown family."""
+        config = WorkflowConfig()
+        models = ["gemini-4-neon-low", "gemini-3-pro-high", "claude-sonnet-5-5-low", "gpt-5.5", "new-family"]
+        config.worker.models = [candidate("agy", model) for model in models] + [candidate("codex", "gpt-5.5")]
+        for pool, excluded in (("gemini", models[:2]), ("3p", models[2:4])):
+            with self.subTest(pool=pool):
+                windows = usage.agy_usage_windows({"quota": {
+                    f"{pool}-5h": {"remaining_fraction": 0.05, "reset_time": 2000},
+                    "gemini-weekly": {"remaining_fraction": 1},
+                    "3p-weekly": {"remaining_fraction": 0, "reset_time": 1000},
+                }}, 1000)
+                route = routing.select(config, "worker", None, {"agy": {"windows": windows}}, now=1000)
+                self.assertEqual([entry["model"] for entry in [route, *route["fallbacks"]]],
+                                 [model for model in models if model not in excluded] + ["gpt-5.5"])
+
+    def test_agy_scope_survives_availability_and_reserve_filtering(self):
+        """The assigned file grants survive when only candidates from other vendors can run."""
+        config = WorkflowConfig(use_tiers=True, balance=BalanceConfig(mode="weighted", weights={"agy": 3, "codex": 1}))
+        config.worker.models = [candidate("claude", "opus")]
+        config.worker.tiers["2"] = [candidate("codex", "fixture"), candidate("agy", "gemini-pro-test")]
+        balance = Mock(return_value="agy")
+        result = routing.select(config, "worker", 2, balance=balance)
+        self.assertEqual((result["provider"], result["tier"], result["scope_required"]), ("agy", 2, True))
+        balance.assert_called_once_with("worker", 2, {"codex": 1, "agy": 3})
+        exhausted = {"agy": {"windows": [{"models": [], "remaining": 0, "reset_at": 2000}]}}
+        for filters in ({"available": ["codex"]}, {"usage": exhausted, "now": 1000}):
+            with self.subTest(filters=filters):
+                result = routing.select(config, "worker", 2, **filters)
+                self.assertEqual((result["provider"], result["scope_required"], result["fallbacks"]), ("codex", True, []))
+        config.pins["worker"] = config.worker.tiers["2"][1:]
+        result = routing.select(config, "worker", 2, usage=exhausted, now=1000)
+        self.assertEqual((result["provider"], result["scope_required"]), ("agy", True))
 
     def test_zero_reserve_preserves_the_exhaustion_rule(self):
         """Zero permits any positive remainder and excludes exhaustion only until its reset."""

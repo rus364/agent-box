@@ -144,6 +144,44 @@ class CatalogTests(unittest.TestCase):
         self._probe.return_value = "not json\n" + valid
         self.assertEqual(model_catalog.load_models("claude"), model_catalog.BUNDLED_MODELS["claude"])
 
+    def test_agy_probes_the_resolved_cli_and_reads_tab_delimited_ids(self):
+        """Hints and malformed rows cannot become model suggestions or launch arguments."""
+        executable = str(self.root / "verified-agy")
+        self._probe.side_effect = [
+            "1.5.30\n",
+            "Gemini Models\ngemini-pro-orchestrator\tGemini Pro\n"
+            "claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n"
+            "gemini-pro-orchestrator\tDuplicate\n--unsafe\tOption\n"
+            "gpt-5.5\t\nmodel\tLabel\tExtra Field\n",
+        ]
+        with patch.object(model_catalog.agy, "in_managed_workspace", return_value=False), \
+             patch.object(model_catalog.agy, "executable", return_value=executable) as resolve:
+            self.assertEqual(model_catalog.load_models("agy"), ("gemini-pro-orchestrator", "claude-sonnet-5-5-low"))
+        resolve.assert_called_once_with(bundled=False)
+        version, catalog = self._probe.call_args_list
+        self.assertEqual(version.args, ([executable, "--version"],))
+        self.assertEqual(catalog.args, ([executable, "models"],))
+        self.assertNotIn("timeout", version.kwargs)
+        self.assertEqual(catalog.kwargs["timeout"], 12)
+        self.assertEqual(catalog.kwargs["env"]["HOME"], str(model_catalog.paths.HOST_HOME))
+        self.assertEqual(catalog.kwargs["cwd"], version.kwargs["cwd"])
+
+    def test_agy_no_catalog_leaves_manual_ids_available(self):
+        """Unknown versions and failed or empty lists must never offer a guessed subscription catalog."""
+        with patch.object(model_catalog.agy, "in_managed_workspace", return_value=False), \
+             patch.object(model_catalog.agy, "executable") as resolve:
+            for executable, output in (
+                (None, []), ("/fixture/agy", ["1.5.29\n"]),
+                ("/fixture/agy", ["invalid version"]), ("/fixture/agy", ["1.5.30", ""]),
+                ("/fixture/agy", ["1.5.30", subprocess.TimeoutExpired("agy models", 3)]),
+            ):
+                with self.subTest(executable=executable, output=output):
+                    resolve.return_value = executable
+                    self._probe.reset_mock(side_effect=True)
+                    self._probe.side_effect = output
+                    self.assertEqual(model_catalog.load_models("agy"), ())
+                    self.assertEqual(self._probe.call_count, len(output))
+
     def test_live_catalogs_refresh_once_concurrently_alongside_the_bundled_minimax_list(self):
         """One unavailable provider must not spend the other provider's timeout budget."""
         barrier = threading.Barrier(2)
@@ -155,8 +193,9 @@ class CatalogTests(unittest.TestCase):
             return claude_response([{"value": "claude-new"}])
 
         self._probe.side_effect = probe
-        self.assertEqual(model_catalog.load_model_catalogs(), {"codex": ("codex-new",), "claude": ("claude-new",),
-                                                             "mcode": model_catalog.BUNDLED_MODELS["mcode"]})
+        with patch.object(model_catalog.agy, "executable", return_value=None):
+            self.assertEqual(model_catalog.load_model_catalogs(), {"codex": ("codex-new",), "claude": ("claude-new",),
+                                                                 "mcode": model_catalog.BUNDLED_MODELS["mcode"], "agy": ()})
         self.assertEqual(self._probe.call_count, 2)
         self.assertCountEqual([call.args[0] for call in self.which.call_args_list], ["codex", "claude"])
 

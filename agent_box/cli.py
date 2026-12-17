@@ -59,7 +59,9 @@ and '--' ends them early. Without an agent name the default agent starts
 so an unknown word is refused as a command instead of becoming a prompt. Launch options shape only this launch. Options in the
 "for this session" groups travel with the session, are never saved, and
 'agent-box config show' inside the session lists them.
-SPEC is {SPEC}, for example claude:opus:high.
+SPEC is {SPEC}, for example claude:opus:high or agy@lab:gemini-test:low.
+Managed agy roles need CLI 1.5.30 or newer. For built-in agy roles, start the
+box with agy or --agy-state. Gemini billing also needs --env GEMINI_API_KEY.
 
 {help_text()}
 

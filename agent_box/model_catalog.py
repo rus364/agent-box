@@ -9,15 +9,18 @@ import signal
 import subprocess
 import tempfile
 
+from . import agy, paths
+from .errors import AgentBoxError
 from .mcode import BUILTIN_MODELS
 from .paths import CLAUDE_HOME, CODEX_HOME
 
 
-# Offline fallback from the providers' model configuration documentation.
+# Offline fallback where the CLI has a known catalog.
 BUNDLED_MODELS = {
     "mcode": tuple(name + suffix for name in BUILTIN_MODELS for suffix in ("", "#thinking")),
     "codex": ("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex-spark"),
     "claude": ("opus", "sonnet", "haiku", "claude-opus-5", "claude-sonnet-5"),
+    "agy": (),
 }
 
 
@@ -55,13 +58,13 @@ def _claude_models(output):
     return []
 
 
-def _probe(command, *, env, cwd=None, request=None):
+def _probe(command, *, env, cwd=None, request=None, timeout=3):
     # npm launchers can leave a child holding stdout open after the parent dies.
     with subprocess.Popen(command, env=env, cwd=cwd, text=True, start_new_session=True,
                           stdin=subprocess.PIPE if request is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
-            output, _ = process.communicate(request, timeout=3)
+            output, _ = process.communicate(request, timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -74,11 +77,44 @@ def _probe(command, *, env, cwd=None, request=None):
         return output
 
 
+def _agy_models():
+    from . import runtime
+    from .external_launch import builtin_environment
+
+    bundled = agy.in_managed_workspace()
+    executable = agy.executable(bundled=bundled)
+    if not executable:
+        return []
+    env = agy.native_environment(builtin_environment(os.environ))
+    if bundled:
+        agy.check_local_image_mounts()
+        config = runtime.runtime_config_base()
+        if not getattr(config, "_agy_state_mounted", False) or not agy.state_mounted():
+            return []
+        runtime.strip_unforwarded_agy_credentials(config, env)
+    env["PATH"] = paths.coordinator_path(env)
+    env = paths.anchor_ca_paths(env)
+    # Project-local settings have no role in picking a built-in workflow model.
+    with tempfile.TemporaryDirectory(prefix="agent-box-models-") as cwd:
+        version = agy.version_tuple(_probe([executable, "--version"], env=env, cwd=cwd).strip())
+        if version is None or version < agy.MIN_VERSION:
+            return []
+        output = _probe([executable, "models"], env=env, cwd=cwd, timeout=12)
+    models = []
+    for line in output.splitlines():
+        model, tab, label = line.partition("\t")
+        if tab and label.strip() and "\t" not in label and agy.valid_model(model):
+            models.append(model)
+    return models
+
+
 def load_models(provider):
     """Each probe is bounded and failures stay quiet so the editor remains usable."""
     try:
         if provider == "mcode":
             return BUNDLED_MODELS[provider]
+        if provider == "agy":
+            return tuple(dict.fromkeys(_agy_models()))
         executable = shutil.which(provider)
         if not executable:
             return BUNDLED_MODELS[provider]
@@ -110,11 +146,11 @@ def load_models(provider):
                     cwd=directory, env=env)
                 models = _claude_models(output)
         return tuple(dict.fromkeys(models)) or BUNDLED_MODELS[provider]
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError):
         return BUNDLED_MODELS[provider]
 
 
 def load_model_catalogs():
     """Refresh once at menu entry, without adding the clients' timeout budgets."""
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=3) as executor:
         return dict(zip(BUNDLED_MODELS, executor.map(load_models, BUNDLED_MODELS)))

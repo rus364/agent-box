@@ -31,7 +31,8 @@ for name in map(str.strip, sys.stdin):
     print(json.dumps([result.returncode, result.stdout, result.stderr]), flush=True)
 """
 BROWSER = """
-import json, sys
+import json, os, sys
+assert not {"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGENT_BOX_API_BASELINE"} & os.environ.keys()
 for line in sys.stdin:
     print(json.dumps({"id": json.loads(line)["id"], "result": {"tools": [{"name": sys.argv[1]}]}}), flush=True)
 """
@@ -53,7 +54,9 @@ class AgyBridgeTests(unittest.TestCase):
             launch = [sys.executable, "-B", "-c", code, str(self.root), json.dumps(options), *launch]
         process = subprocess.Popen(launch, cwd=paths.PACKAGE_ROOT.parent, text=True,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   env={"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"})
+                                   env={"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1",
+                                        "GEMINI_API_KEY": "fixture-key", "GOOGLE_GEMINI_BASE_URL": "https://fixture.invalid",
+                                        "AGENT_BOX_API_BASELINE": "/fixture-baseline.json"})
         self.addCleanup(self._finish, process)
         self.assertEqual(self._read(process).strip(), "ready")
         return process

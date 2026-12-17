@@ -137,6 +137,9 @@ Interactive and resume sessions can detach. Print, JSON and ACP protocol
 commands run directly with separate stdout and stderr. Use
 `agent-box update` and restart the box to refresh the bundled CLI.
 
+For managed Antigravity workers, scouts, reviewers and Plan sync, see
+[workflow billing and prerequisites](integrations/workflow.md#managed-antigravity-roles).
+
 ## The workspace box
 
 The first command in a project creates its box from the current settings and
@@ -216,7 +219,7 @@ agent-box --host --no-tmux codex exec "run the tests"
 | Access | `--[no-]gh-token`, `--[no-]gh-config`, `--[no-]glab-config`, `--[no-]git-config`, `--[no-]registries`, `--[no-]kubeconfigs`, `--[no-]cloud-profiles`, `--[no-]k3s`, `--[no-]links`, `--[no-]api-keys`, `--no-browser`, `--[no-]remote-control`, `--[no-]notify` |
 
 `SPEC` is `PROVIDER[@API]:MODEL[:EFFORT]`, for example `codex:gpt-5.5:high`
-or `claude@deepseek:deepseek-v4`. `--worker`, `--reviewer`, `--scout` and
+or `agy@lab:gemini-test:low`. `--worker`, `--reviewer`, `--scout` and
 `--sync` pin that model outright: the role's candidate lists and task tiers
 choose no other. `--[no-]tiers` decides whether a task's tier selects the
 worker, sync and reviewer lists. Workflow options need the workflow

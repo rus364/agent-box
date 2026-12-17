@@ -483,6 +483,15 @@ def agy_usage_windows(data, observed_at):
     return [window for _, window in _agy_quota_observations(data, observed_at)]
 
 
+def agy_model_windows(windows, model):
+    # An empty models list represents the Gemini pool for agy, rather than a shared window.
+    if model.startswith("gemini-"):
+        return [window for window in windows if window.get("models") == []]
+    if model.startswith(("claude-", "gpt-")):
+        return [window for window in windows if window.get("models") == ["3p"]]
+    return []
+
+
 def _agy_file_identity():
     root = paths.CONTAINER_AGY_ROOT
     if root.is_symlink() or paths.agy_settings_path(root).parent.is_symlink():
@@ -559,6 +568,8 @@ def _agy_snapshot(no_cache, allow_refresh):
         executable = agy.executable(bundled=bundled)
         if not executable:
             raise AgentBoxError("'agy' not found on PATH")
+        if bundled:
+            agy.check_local_image_mounts()
         env.update(agent_proxy_environment(config, inherited))
         status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
         if identity is None and status is None:

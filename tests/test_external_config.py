@@ -20,6 +20,13 @@ def external_config():
         'codex': {'url': 'https://api.example/v1'}, 'claude': {'url': 'https://api.example/anthropic'}}}}})
 
 
+def agy_config():
+    return Config.from_dict({'agents': {'external_apis': {'lab': {
+        'enabled': True, 'api_key': 'private-agy-key', 'models': {'actor': {'effort': 'low'}},
+        'agy': {'url': 'https://api.example/gateway', 'default_model': 'actor'},
+    }}}})
+
+
 class ExternalTomlRenderingTests(unittest.TestCase):
     def test_strings_render_as_toml_a_codex_override_can_carry(self):
         """JSON's escaping is not TOML's, and Codex parses -c values as TOML.
@@ -66,6 +73,24 @@ class ExternalTomlRenderingTests(unittest.TestCase):
 
 
 class ExternalConfigTests(unittest.TestCase):
+    def test_agy_uses_an_explicit_gemini_endpoint_with_a_plain_model(self):
+        """The route owns the credentials and version prefix and uses shared model defaults."""
+        config = agy_config()
+        self.assertFalse(validate_connections(config))
+        draft = config.to_dict()
+        lab = draft['agents']['external_apis']['lab']
+        self.assertEqual(Config.from_dict(draft).agents.external_apis, config.agents.external_apis)
+        for fields, message in (
+            ({'url': 'https://api.example/gateway/v1beta/'}, 'versionless'),
+            ({'default_model': 'actor/other'}, 'configured model'),
+            ({'env': {'GEMINI_API_KEY': 'unexpected'}}, 'launcher-owned'),
+            ({'env': {'PATH': '/unexpected'}}, 'leave env empty'),
+            ({'api_format': 'openai-responses'}, r'external_apis\.lab\.agy'),
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(AgentBoxError, message):
+                Config.from_dict({'agents': {'external_apis': {'lab': {**lab, 'agy': lab['agy'] | fields}}}})
+        self.assertIn('Versionless Gemini-compatible', config_menu.help_for(('agents', 'external_apis', 'lab', 'agy', 'url')))
+
     def test_endpoint_and_model_settings_cannot_split_worker_locks_or_profile_roots(self):
         """Nested commands import integration paths before they restore the parent provider environment."""
         for provider in ("claude", "codex"):
@@ -96,7 +121,7 @@ class ExternalConfigTests(unittest.TestCase):
 
     def test_a_named_key_must_fit_the_environment_before_any_role_runs(self):
         """A JSON escape must neither break process creation nor expose the key in the error."""
-        for provider in ("mcode", "codex", "claude"):
+        for provider in ("mcode", "codex", "claude", "agy"):
             api = {"enabled": True, "api_key": "synthetic\0key", provider: {"url": "https://example.org"}}
             with self.subTest(provider=provider):
                 with self.assertRaisesRegex(AgentBoxError, r"fixture\.api_key") as caught:

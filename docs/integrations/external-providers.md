@@ -18,6 +18,7 @@ discovery uses the same prefix as MiniMax Code 0.8.8 inference. Both
 `/tenant/anthropic` and `/tenant/anthropic/v1` select
 `/tenant/anthropic/v1/models` for listing and
 `/tenant/anthropic/v1/messages` for inference.
+Antigravity follows with `GET {agy URL}/v1beta/models` using `x-goog-api-key`.
 The first successful list is shared. DeepSeek's Anthropic URL has none, while its
 OpenAI-compatible one does. Pages are followed only on the configured host.
 Browsing reuses the list for the same key and URLs during the menu session.
@@ -162,6 +163,21 @@ and xhigh (Google supports up to high). Select `#thinking` or `#none-thinking`
 on a launch ID where supported. The latter suppresses inherited effort and conflicts
 with explicit effort or required reasoning. The shared catalog uses base IDs without a variant.
 
+For Antigravity, set `agy.url` to a versionless Gemini-compatible HTTP(S)
+base URL, such as `https://gateway.example/gemini`. The CLI appends
+`/v1beta`. Leave the endpoint environment empty and set the key on the named
+connection. Use a plain Gemini model ID such as `gemini-test`.
+
+```bash
+agent-box --host ext lab agy --model gemini-test --effort low -p 'Read README.md'
+```
+
+Each launch uses a disposable profile and supplies the named key through the
+environment. Use the regular Antigravity launch for account and conversation
+management. Named launches support conversation options including print and
+structured output. Resume, Remote Control, custom settings and explicit modes
+are unavailable on this route.
+
 ```bash
 agent-box ext deepseek                 # when the default is Claude or Codex
 agent-box ext deepseek codex
@@ -272,6 +288,12 @@ wins over the model default. Set workflow effort to `default` to use the
 model's settings. The provider's `model_defaults` holds shared fallbacks.
 A null or omitted model field inherits. The model's `discovered` object
 records published fields separately from explicit overrides.
+
+Antigravity named routes use the selected model ID and effort.
+Use `default`, `low`, `medium`, `high`, `xhigh` or `max`. With workflow
+`default`, the connection's effective model effort applies. If that effort
+is also `default`, the CLI chooses. Shared context and token limits can be
+recorded in the catalog for other CLIs.
 
 Settings one CLI alone uses live in the entry's `codex` and `claude` objects.
 Both accept `auto_compact_token_limit` (default: `0`, CLI default) and `env` (a
@@ -428,7 +450,7 @@ Correct the candidate ID or add that model under **External APIs → Models**.
 An explicit unlisted model remains allowed and uses the connection defaults;
 agent-box never guesses an alias or copies another model's metadata.
 
-Open **Model** for a Codex, Claude Code or MiniMax Code candidate in any
+Open **Model** for a Codex, Claude Code, MiniMax Code or Antigravity CLI candidate in any
 role's `models` list or a worker, reviewer or sync `tiers.N` list. The picker includes
 built-in models and configured models from enabled API connections, labeled
 with their API. Selecting a row saves API and model together; project overrides
@@ -456,15 +478,16 @@ remove the candidate. For example, a project may select this global connection:
 
 A native subagent runs on its parent's API. Codex and Claude Code send the child's
 requests to the session's endpoint with the session's credentials. A candidate on
-another API therefore runs as a separate managed `codex exec`, `claude -p` or `mcode exec`
-process, and a built-in candidate called from an external session uses one with
+another API therefore runs in a separate managed CLI process, and a built-in
+candidate called from an external session uses one with
 the original API environment restored. Configured candidates for
 `workflow delegate`, `workflow review` and `workflow sync` run managed from
 external sessions, including launch-time picks of the session's own CLI.
 A changed endpoint, a deleted or disabled connection or a missing key fails
 before anything runs. With an empty reviewer list, Codex and Claude Code
-can launch a fresh native reviewer on the coordinator's own API. MiniMax
-coordinators require a configured managed reviewer, including on named APIs.
+can launch a fresh native reviewer on the coordinator's own API. MiniMax and
+Antigravity coordinators require a configured managed reviewer, including on
+named APIs. Antigravity candidates always run [managed](workflow.md#managed-antigravity-roles).
 
 Pinned native profiles use only built-in candidates and are removed when none
 remain. With configured candidates, the project Codex reviewer profile requires

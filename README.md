@@ -123,11 +123,12 @@ current directory and your agent state; any other host path, credential or
 device only when you enable it.
 
 **Host mode.** `--host` runs your installed `claude`, `codex`, `mcode` or `agy` directly with
-your own environment and credentials. Claude, Codex and MiniMax support the optional
-[isolated browser](docs/integrations/browser.md) and [workflow model routing](docs/integrations/workflow.md#models-and-routing)
-in both modes. MiniMax Code runs [managed roles](docs/integrations/minimax.md#managed-workflow-roles)
-for workers, scouts, reviewers and Plan sync. A MiniMax coordinator needs
-configured managed candidates to delegate work.
+your own environment and credentials. All four support
+[workflow model routing](docs/integrations/workflow.md#models-and-routing)
+on the host and in a box. Claude, Codex and MiniMax also support the optional
+[isolated browser](docs/integrations/browser.md). See managed role setup for
+[MiniMax](docs/integrations/minimax.md#managed-workflow-roles) and
+[Antigravity](docs/integrations/workflow.md#managed-antigravity-roles).
 Extra workspace mounts remain container-only.
 
 **Configuration.** Built-in defaults, then your global

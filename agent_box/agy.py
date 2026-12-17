@@ -16,6 +16,11 @@ from .errors import AgentBoxError
 BINARY = "/usr/local/bin/agy"
 INSTALL_ROOT = Path("/opt/agent-box-agy")
 MIN_VERSION = (1, 5, 30)
+EFFORTS = ("default", "none", "low", "medium", "high", "xhigh", "max")
+EXTERNAL_EFFORTS = tuple(level for level in EFFORTS if level != "none")
+EXTERNAL_MODEL = "agent-box-external"
+API_KEY_ENV = "GEMINI_API_KEY"
+API_URL_ENV = "GOOGLE_GEMINI_BASE_URL"
 STATE_UNAVAILABLE = ("This box has no Antigravity CLI state. Save active sessions, run agent-box stop on the host, "
                      "then create the box with agent-box agy or agent-box --agy-state shell.")
 
@@ -318,6 +323,82 @@ def executable(*, bundled):
     return shutil.which("agy", path=paths.coordinator_path(builtin_environment(os.environ)))
 
 
+def valid_model(model):
+    return isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", model) is not None
+
+
+def valid_external_model(model):
+    return isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", model) is not None
+
+
+def managed_model_error(model, *, external=False):
+    valid = valid_external_model(model) if external else valid_model(model)
+    if not valid:
+        return "invalid Antigravity model ID"
+    name = model.rsplit("/", 1)[-1].lower()
+    if name == "gemini-pro-orchestrator" or name.startswith("gemini-pro-orchestrator-"):
+        return "Antigravity Orchestrator models cannot run managed roles"
+    return None
+
+
+def api_environment_name(name):
+    return (name.startswith(("GEMINI_", "GOOGLE_GEMINI_", "GOOGLE_GENAI_"))
+            or name in {"GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+                        "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_VERTEX_BASE_URL",
+                        "GOOGLE_OAUTH_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"})
+
+
+def external_settings(model):
+    if not valid_external_model(model):
+        raise AgentBoxError("Antigravity external models require a plain model ID")
+    return {"modelProvider": "gemini", "customModelsConfig": {"customModels": {
+        EXTERNAL_MODEL: {"modelName": f"gemini-api://{model}", "label": EXTERNAL_MODEL},
+    }}}
+
+
+def external_arguments(args):
+    """Accept conversation options only, using the CLI's one- and two-dash spellings."""
+    values = {"model", "effort", "add-dir", "input-format", "output-format", "json-schema", "print-timeout"}
+    switches = {"p", "print", "prompt", "json", "sandbox", "dangerously-skip-permissions",
+                "disable-slash-commands", "no-browser"}
+    selected, clean = {}, []
+    print_mode = False
+    options = iter(args)
+    for arg in options:
+        if arg == "--":
+            clean.extend((arg, *options))
+            break
+        if not arg.startswith("-") or arg == "-":
+            if arg in COMMANDS:
+                raise AgentBoxError("Antigravity ext launches conversations only. Use -- before literal prompt text.")
+            clean.append(arg)
+            continue
+        name, equal, value = arg.removeprefix("--" if arg.startswith("--") else "-").partition("=")
+        if name in values:
+            if not equal:
+                value = next(options, None)
+            if not value or value == "--":
+                raise AgentBoxError(f"Antigravity ext requires a value for --{name}")
+            if name in {"model", "effort"}:
+                if name in selected:
+                    raise AgentBoxError(f"Antigravity ext accepts --{name} only once")
+                selected[name] = value
+            else:
+                clean.append(f"--{name}={value}")
+        elif name in switches:
+            print_mode |= name in {"p", "print", "prompt"} and (not equal or value.lower() in {"1", "t", "true"})
+            clean.append(arg)
+        else:
+            raise AgentBoxError("Unsupported Antigravity ext option. The connection owns billing and settings, "
+                                "and ext cannot resume another session or use Remote Control.")
+    return selected.get("model"), selected.get("effort"), clean, print_mode
+
+
+def version_tuple(version):
+    match = re.fullmatch(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:[-+][0-9A-Za-z.+-]+)?", version)
+    return tuple(map(int, match.groups())) if match else None
+
+
 def version_command():
     return f"/usr/bin/env -i PATH=/usr/bin:/bin {shlex.quote(BINARY)} --version"
 
@@ -336,14 +417,15 @@ def probe_image(container=None, cwd=None):
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Could not check Antigravity CLI in the workspace: {exc}. {error}") from exc
-    version, _, environment = probe.stdout.partition(b"\0")
-    match = re.fullmatch(rb"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:[-+][0-9A-Za-z.+-]+)?", version)
-    if probe.returncode or not environment.endswith(b"\0") or not match:
+    raw_version, _, environment = probe.stdout.partition(b"\0")
+    version = os.fsdecode(raw_version)
+    parsed = version_tuple(version)
+    if probe.returncode or not environment.endswith(b"\0") or parsed is None:
         raise AgentBoxError(f"Workspace Antigravity CLI is missing or failed its version check. {error}")
-    if tuple(map(int, match.groups())) < MIN_VERSION:
+    if parsed < MIN_VERSION:
         minimum = ".".join(map(str, MIN_VERSION))
-        raise AgentBoxError(f"Workspace Antigravity CLI {os.fsdecode(version)} is older than {minimum}. {error}")
-    return os.fsdecode(version), dict(os.fsdecode(item).split("=", 1) for item in environment.split(b"\0") if item)
+        raise AgentBoxError(f"Workspace Antigravity CLI {version} is older than {minimum}. {error}")
+    return version, dict(os.fsdecode(item).split("=", 1) for item in environment.split(b"\0") if item)
 
 
 def check_image(container=None, cwd=None):

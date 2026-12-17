@@ -5,11 +5,18 @@ import time
 
 from .config import AGENT_PROVIDERS, TIERED_ROLES, TIERS, vendor
 from .errors import AgentBoxError
+from .usage import agy_model_windows, finite
 from .workflow_state import balance_vendor
 
 
-def applicable_windows(snapshot, model):
-    return [window for window in snapshot.get("windows", [])
+SCOPED_PROVIDERS = frozenset({"mcode", "agy"})
+
+
+def applicable_windows(snapshot, model, *, provider=None):
+    windows = snapshot.get("windows", [])
+    if (provider or snapshot.get("provider")) == "agy":
+        return agy_model_windows(windows, model)
+    return [window for window in windows
             if not window.get("models") or any(name in model for name in window["models"])]
 
 
@@ -17,8 +24,9 @@ def reserve_excluded(candidate, snapshot, reserve_percent, *, now=None):
     """External APIs and already-reset or unrelated windows cannot exclude a model."""
     now = time.time() if now is None else now
     return not candidate.get("api_provider") and any(
-        window["remaining"] <= reserve_percent and window["reset_at"] > now
-        for window in applicable_windows(snapshot, candidate["model"]))
+        finite(window.get("reset_at")) and window["reset_at"] > now
+        and finite(window.get("remaining")) and window["remaining"] <= reserve_percent
+        for window in applicable_windows(snapshot, candidate["model"], provider=candidate["provider"]))
 
 
 def eligible_weights(config, models):
@@ -89,5 +97,5 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     # Removing a candidate for availability, reserve or preflight must not
     # relax the configured assignment's tool grants or retry policy.
     return {**entry(allowed[0]), "role": role, "reason": f"{reason}; models from {path}",
-            **({"scope_required": True} if any(spec["provider"] == "mcode" for spec in models) else {}),
+            **({"scope_required": True} if any(spec["provider"] in SCOPED_PROVIDERS for spec in models) else {}),
             "fallbacks": [entry(spec) for spec in allowed[1:]]}

@@ -12,6 +12,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import agy
 from .config import AGENT_EFFORTS, AGENT_PROVIDERS, API_EFFORTS, TrackerConnection, model_entry, parse_env_spec, valid_name
 from .errors import AgentBoxError
 from .external_config import EFFORTS
@@ -125,12 +126,16 @@ def parse_spec(flag, text):
     model, colon, effort = rest.rpartition(":")
     allowed = (API_EFFORTS if api else AGENT_EFFORTS).get(provider, ())
     if colon and allowed and effort in EFFORTS and effort not in allowed:
-        raise AgentBoxError(f"{flag}: {head} does not support effort {effort}. "
-                            f"If the suffix is part of the model ID, append :default")
+        detail = (f"Use {', '.join(allowed)}" if provider == "agy"
+                  else "If the suffix is part of the model ID, append :default")
+        raise AgentBoxError(f"{flag}: {head} does not support effort {effort}. {detail}")
     if not colon or effort not in allowed:
         model, effort = rest, "default"
     if provider not in AGENT_PROVIDERS or not model or (at and not valid_name(api)):
         raise AgentBoxError(f"{flag} expects {SPEC}, for example claude:opus:high")
+    if provider == "agy":
+        if reason := agy.managed_model_error(model, external=bool(api)):
+            raise AgentBoxError(f"{flag}: {reason}")
     return [model_entry({"provider": provider, "model": model, "effort": effort, "api_provider": api})]
 
 

@@ -635,8 +635,11 @@ def claude_initial_rejection(result):
 
 
 def parse_result(provider, returncode, output, stderr, *, metadata=None, on_denied_report=None):
-    """An agent's final message as written; Claude wraps it in a JSON envelope."""
+    """Read the final message from plain output or a provider's JSON envelope."""
     metadata = metadata if metadata is not None else {}
+    if provider == "agy":
+        from .agy_result import json_message
+        return json_message(output, returncode, stderr, metadata, on_denied_report=on_denied_report)
     try:
         result = json.loads(output) if provider == "claude" else None
     except (ValueError, TypeError, RecursionError):
@@ -834,6 +837,16 @@ def check_settings(route):
                 raise ProviderFailure(reason, "unsupported")
         elif route["effort"] not in API_EFFORTS["mcode"]:
             raise ProviderFailure("Unsupported MiniMax effort", "unsupported")
+    if route["provider"] == "agy":
+        from . import agy
+        external = bool(route.get("api_provider"))
+        if reason := agy.managed_model_error(route["model"], external=external):
+            raise ProviderFailure(reason[0].upper() + reason[1:], "unsupported")
+        if route["effort"] not in (agy.EXTERNAL_EFFORTS if external else agy.EFFORTS):
+            raise ProviderFailure("Unsupported Antigravity effort", "unsupported")
+        if route.get("mode") not in (None, "default"):
+            raise ProviderFailure("Managed Antigravity requires the scoped agent and does not support --mode",
+                                  "unsupported")
     from .speed import configuration_error
     error = configuration_error(route["provider"], route)
     if error:
@@ -862,6 +875,20 @@ def preflight(route):
     from .mcode import managed_binary
     from .external_launch import builtin_environment
     env = builtin_environment(os.environ)
+    if route["provider"] == "agy":
+        from . import agy
+        from .agy_launch import role_environment
+        from .config import effective_config
+        try:
+            with private_api_temp({}, Path.cwd()) as directory:
+                role_environment(Path(directory), env, effective_config(include_project=False),
+                                 bundled=agy.in_managed_workspace(), external=bool(route.get("api_provider")))
+        except ProviderFailure:
+            raise
+        except (OSError, AgentBoxError):
+            raise ProviderFailure("Cannot prepare private Antigravity version or workspace mount check",
+                                  "configuration", stage="preflight") from None
+        return
     if not shutil.which(managed_binary(route["provider"]), path=coordinator_path(env)):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
     if route["provider"] == "mcode":
@@ -875,8 +902,8 @@ def preflight(route):
 
 def build_command(route, role, root, result_path, read_paths=()):
     check_settings(route)
-    if route["provider"] == "mcode":
-        raise ProviderFailure("MiniMax requires a private role profile", "unsupported")
+    if route["provider"] in ("mcode", "agy"):
+        raise ProviderFailure(f"{route['provider']} requires a private role profile", "unsupported")
     from . import role_tools
     scoped = role_tools.uses_scope(route, role)
     readonly = role != "worker" or scoped
@@ -1179,9 +1206,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     # Never publish raw captures for a route with a launcher-supplied secret.
     secret_names = {"ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
                     "OPENAI_API_KEY", "CODEX_API_KEY", API_ENV}
+    from .routing import SCOPED_PROVIDERS
+    antigravity = route["provider"] == "agy"
+    if antigravity:
+        from .runtime import AGY_API_KEY_ENV
+        secret_names.add(AGY_API_KEY_ENV)
     secrets = set()
     private_names = set()
-    confidential = bool(authenticated_urls or route.get("api_provider") or route["provider"] == "mcode"
+    confidential = bool(authenticated_urls or route.get("api_provider") or route["provider"] in SCOPED_PROVIDERS
                         or any(env.get(name) for name in secret_names))
     if confidential:
         if streams is not None and diagnostics is not None:
@@ -1285,13 +1317,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         cwd = root
         from . import role_tools
         mini = route["provider"] == "mcode"
+        private_profile = route["provider"] in SCOPED_PROVIDERS
         scoped = role_tools.uses_scope(route, role)
         listener = None
         assignment = route.get("assignment", {})
         summary = role == "scout" and assignment.get("pages_only")
         reading = assignment.get("required_reads")
         try:
-            if mini:
+            if private_profile:
                 check_settings(route)
             else:
                 command = build_command(route, role, Path(root), None if json_reply else result, read_paths)
@@ -1317,7 +1350,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             if scoped and summary:
                 root, = read_paths
                 read_paths = ()
-            if scoped and not mini:
+            if scoped and not private_profile:
                 cwd = private / "work"
                 cwd.mkdir(mode=0o700)
                 server, failed = role_tools.server(route, role, private, root, read_paths, config=api_config)
@@ -1343,15 +1376,22 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 from .mcode_result import final_message
                 command, env, cwd, expected, allowed, failed = managed(
                     route, role, api_config, private, env, root, read_paths, redactions=secrets)
+            elif antigravity:
+                from .agy_launch import managed
+                from .agy_result import final_message
+                command, env, cwd, expected, allowed, failed = managed(
+                    route, role, api_config, private, env, root, read_paths, redactions=secrets)
+                prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"], private_names=private_names)
-            if not mini:
+            if not private_profile:
                 env = managed_environment(env)
-            env.update(ORIGINAL_OBJECTS)
+            if not antigravity:
+                env.update(ORIGINAL_OBJECTS)
             for name in PRIVATE_ENV:
                 env.pop(name, None)
-            if role == "sync":
+            if role == "sync" and not antigravity:
                 env[SYNC_EXECUTOR_ENV] = "1"
                 if "parent" in route.get("assignment", {}):
                     env.update(role_tools.sync_environment(route["assignment"]))
@@ -1431,9 +1471,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         metadata["response_source"] = "stdout.turn.failed"
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
+                stderr.buffer.seek(0)
+                error = stderr.buffer.read(STDERR_LIMIT).decode("utf-8", errors="replace")
                 if mini:
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
                                            on_denied_report=checkpoint_report)
+                elif antigravity:
+                    output = final_message(stdout.buffer, process.returncode, error, expected, cwd, allowed,
+                                           metadata, on_denied_report=checkpoint_report)
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -1462,8 +1507,6 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         invalid("response", "response exceeds 4 MiB limit")
                     # A valid JSON prefix cannot attest to a complete failed attempt.
                     output = b""
-                stderr.buffer.seek(0)
-                error = stderr.buffer.read(STDERR_LIMIT)
                 try:
                     output = output.decode("utf-8")
                 except UnicodeDecodeError:
@@ -1471,9 +1514,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         output = ""
                     else:
                         invalid("response", "response is not valid UTF-8")
-                report = parse_result(route["provider"], process.returncode, output,
-                                      error.decode("utf-8", errors="replace"), metadata=metadata,
-                                      on_denied_report=checkpoint_report)
+                report = output if antigravity else parse_result(
+                    route["provider"], process.returncode, output, error, metadata=metadata,
+                    on_denied_report=checkpoint_report)
                 if checkpoint_report:
                     report = checkpoint_report(report)
                 elif confidential:

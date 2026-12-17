@@ -163,7 +163,7 @@ HELP = {
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
     "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. The launch command returns a native handoff when the pick matches the session CLI's own profile and built-in API; otherwise it runs managed.",
-    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode or configured external API names (prefix CLI names and unknown with @ for external APIs); values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
+    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode, agy or configured external API names (prefix CLI names and unknown with @ for external APIs); values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
     "workflow.merge_mode": "Finish parent work through a GitHub pull request or a local fast-forward into origin's default branch.",
     "workflow.scout": "Read-only scouts the coordinator dispatches for bounded questions, and the models they run.",
     "workflow.scout.limit": "Maximum number of concurrent read-only scouts, from 1 through 16.",
@@ -194,7 +194,7 @@ HELP = {
     "workflow.review.final_reviewer.effort": "Reasoning effort of the selected final reviewer.",
     "workflow.review.final_reviewer.speed": "Speed of the selected final reviewer.",
     "workflow.review.tiers": "Optional reviewer candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
-    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude, mcode). Prefix external API names matching CLI names or unknown with @. The coordinator names the authors with --author on workflow inspect and review. Only configured lists are reordered. MiniMax requires a configured reviewer. Pins and GitHub cloud review are unaffected.",
+    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude, mcode, agy). Prefix external API names matching CLI names or unknown with @. The coordinator names the authors with --author on workflow inspect and review. Only configured lists are reordered. Pins and GitHub cloud review are unaffected.",
     "workflow.review.policy": "Off skips workflow review. Auto triggers on file/line thresholds, sensitive paths, or the review label. Always requires review for every task and the complete parent diff. GitHub merge may still require independent approval.",
     "workflow.review.max_files": "Automatic-review threshold for changed file count. The Review preset action can set this together with max lines.",
     "workflow.review.max_lines": "Automatic-review threshold for changed line count. The Review preset action can set this together with max files.",
@@ -336,7 +336,7 @@ EFFORT_HELP = {
     "ultra": "Codex's highest reasoning level; the slowest and most expensive.",
 }
 SPEED_HELP = {
-    "inherit": "Keep the session's or provider's speed. Required for MiniMax Code, external APIs and native agents.",
+    "inherit": "Keep the session's or provider's speed. Required for MiniMax Code, Antigravity CLI, external APIs and native agents.",
     "standard": "Explicitly turn fast mode off; runs as a managed CLI.",
     "fast": "Request faster output at higher provider usage or cost; runs as a managed CLI.",
 }
@@ -425,9 +425,11 @@ def menu_keys(data, path=(), *, include_storage=False):
         data = {key: value for key, value in data.items() if key != "final_reviewer"}
     rel = external(path)
     if rel and len(rel) == 3 and rel[1] == 'models':
-        return [key for key in data if key != 'discovered' and (key != 'mcode' or include_storage)]
+        return [key for key in data if key != 'discovered' and (key not in ('mcode', 'agy') or include_storage)]
     if rel and len(rel) == 2 and rel[1] == 'mcode' and not include_storage:
         return ['url', 'api_format', 'default_model']
+    if rel and len(rel) == 2 and rel[1] == 'agy' and not include_storage:
+        return ['url', 'default_model']
     ordered = [key for _, keys in MENU_GROUPS.get(path, ()) for key in keys if key in data]
     return ordered + [key for key in data if key not in ordered]
 
@@ -526,9 +528,15 @@ def help_for(path):
         if len(rel) == 2 and path[-1] in EXTERNAL_AGENTS:
             if path[-1] == "mcode":
                 return "MiniMax Code endpoint, API format and default model for this connection."
+            if path[-1] == "agy":
+                return "Antigravity CLI endpoint and default model for this Gemini-compatible connection."
             return f"{path[-1].title()} endpoint of this API: its own URL, default model and environment, used only when {path[-1]} runs against it."
         if len(rel) == 3 and rel[1:] == ("mcode", "url"):
             return "HTTP(S) base URL for the selected MiniMax API format, without credentials, query or fragment."
+        if len(rel) == 3 and rel[1:] == ("agy", "url"):
+            return "Versionless Gemini-compatible base URL, without credentials, query or fragment. Antigravity adds /v1beta."
+        if len(rel) == 3 and rel[1:] == ("agy", "env"):
+            return "Leave empty. Agent-box supplies the Gemini URL and API key for this connection."
         if len(rel) == 3 and rel[1] == "models":
             return ("Settings for this model ID, shared by every CLI with a URL here. Workflow candidates select it through the "
                     "model picker; the ID sent to the API is the key itself.")
@@ -542,7 +550,7 @@ def help_for(path):
                         "Messages API, for example https://api.deepseek.com/anthropic or https://openrouter.ai/api."),
                 "model_defaults": "Fallback settings for models on this connection, including custom IDs. Model overrides and published values take precedence.",
                 "models": ("Shared model IDs. Discovery tries configured URLs in order, starting with Codex /models, "
-                           "then Claude /v1/models, then MiniMax using its selected API format. "
+                           "then Claude /v1/models, MiniMax using its selected API format, and Antigravity /v1beta/models. "
                            "Choose a suggested model or enter an ID. A listing does not guarantee account access."),
                 "default_model": "Configured model used without --model. Empty uses the first ID accepted by this CLI. Explicit selection is stable across file ordering.",
                 "display_name": "Optional model picker label; the model ID sent to the API stays unchanged.",
@@ -664,7 +672,7 @@ def effort_choices(model, vocabulary, current):
 def candidate_efforts(spec, tree):
     """Efforts a candidate may request: its CLI's, narrowed by a configured API model's declaration."""
     provider, api, value = spec["provider"], spec.get("api_provider"), spec["effort"]
-    if not api:
+    if not api or provider not in EXTERNAL_AGENTS:
         if provider == "mcode" and spec["model"].partition("#")[0] == "minimax/MiniMax-M3":
             return tuple(dict.fromkeys(["default", value]))
         return tuple(dict.fromkeys([*AGENT_EFFORTS.get(provider, ()), value]))
@@ -1175,17 +1183,22 @@ def edit(config, *, project=None):
         current = (spec["provider"], spec.get("api_provider", ""), spec["model"]) if spec else None
         apis = [(provider, '') for provider in AGENT_PROVIDERS]
         apis += [(provider, name) for name, connection in draft['agents']['external_apis'].items()
-                 for provider in AGENT_PROVIDERS if connection['enabled'] and connection[provider]['url']]
-        if current and current[:2] not in apis:
+                 for provider in AGENT_PROVIDERS
+                 if provider in EXTERNAL_AGENTS and connection['enabled'] and connection[provider]['url']]
+        if current and current[:2] not in apis and current[0] in EXTERNAL_AGENTS:
             # A deleted or disabled API stays editable by hand rather than silently moving the candidate.
             apis.insert(0, current[:2])
+        from .agy import managed_model_error
         suggestions = [(provider, '', model, f'{model} [{provider}]')
-                       for provider in AGENT_PROVIDERS for model in model_suggestions[provider]]
+                       for provider in AGENT_PROVIDERS for model in model_suggestions.get(provider, ())
+                       if provider != 'agy' or not managed_model_error(model)]
         for provider, api in apis:
             connection = draft['agents']['external_apis'].get(api)
             if connection:
                 for model, entry in connection['models'].items():
                     if not valid_model(model, provider):
+                        continue
+                    if provider == 'agy' and managed_model_error(model, external=True):
                         continue
                     label = effective_model(entry, connection['model_defaults'])['display_name'] or model
                     suggestions.append((provider, api, model, f'{label} [{provider}@{api}: {model}]'))
@@ -1193,14 +1206,20 @@ def edit(config, *, project=None):
         if unlisted:
             suggestions.insert(0, (*current, f'{current[2]} [{current[0]}{"@" + current[1] if current[1] else ""}]'))
         rows = [f'Enter a custom model ID... [{provider}{"@" + api if api else ""}]' for provider, api in apis]
-        details = [f'Type any model ID for the {provider} CLI '
-                   + (f'through the {api} external API.' if api else 'through its own login.') for provider, api in apis]
+        def api_source(provider, api):
+            if api:
+                return f'the {api} external API'
+            if provider == 'agy':
+                return 'Google sign-in or Gemini API-key billing'
+            return "the CLI's built-in account"
+
+        details = [f'Type a model ID for {provider} through {api_source(provider, api)}.' for provider, api in apis]
         offset = len(rows)
         rows += [row[3] + (' (current)' if row[:3] == current else '') for row in suggestions]
         details += [f'{model}: the saved ID, entered by hand; neither the {provider} CLI\'s model list nor a configured API lists it.'
                     if unlisted and number == 0
                     else f'{model}: configured under External APIs / {api} / {provider}, reached through that endpoint.' if api
-                    else f'{model}: a suggested {provider} model, run through the CLI\'s own login.'
+                    else f'{model}: a suggested {provider} model, run through {api_source(provider, api)}.'
                     for number, (provider, api, model, _) in enumerate(suggestions)]
         index = next((i + offset for i, row in enumerate(suggestions) if row[:3] == current), offset)
         about = ('Select the CLI, API and model together. A candidate of the other CLI than the coordinator\'s runs as a '
@@ -1257,6 +1276,9 @@ def edit(config, *, project=None):
                     # Standard tests CLI and API support without imposing the fast model allowlist.
                     if speed.configuration_error(spec["provider"], {**spec, "speed": "standard"}):
                         spec["speed"] = "inherit"
+                    vocabulary = API_EFFORTS if spec["api_provider"] else AGENT_EFFORTS
+                    if spec["provider"] == "agy" and spec["effort"] not in vocabulary["agy"]:
+                        spec["effort"] = "default"
                     changed = True
             elif action == 1:
                 options = candidate_efforts(spec, draft)

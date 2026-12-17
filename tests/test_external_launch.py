@@ -9,19 +9,60 @@ import tomllib
 import unittest
 from unittest.mock import ANY, patch, Mock
 
-from agent_box import cli as cli_module, external_launch as ext, runtime, provider_runner
+from agent_box import agy, agy_bridge, cli as cli_module, external_launch as ext, runtime, provider_runner
 from agent_box.config import AGENT_PROXY_ACTIVE, AgentProxyConfig, Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
-from test_external_config import external_config
+from test_external_config import agy_config, external_config
 from test_runtime import IsolatedRuntimeTest
 from workflow_fixtures import codex_reply
 
 
 class ExternalProcessTests(unittest.TestCase):
+    def test_agy_external_settings_and_environment_stay_bound_through_the_browser_bridge(self):
+        """Both launchers preserve the browser wrapper while the CLI receives its own endpoint and alias."""
+        original = {'GEMINI_API_KEY': 'built-in-gemini-key', 'GOOGLE_API_KEY': 'other-key',
+                    'GOOGLE_GENAI_USE_VERTEXAI': 'true', 'GOOGLE_GEMINI_BASE_URL': 'https://other.invalid',
+                    'ANTHROPIC_API_KEY': 'anthropic-key'}
+        for container in (False, True):
+            with self.subTest(container=container), tempfile.TemporaryDirectory() as temp:
+                config = agy_config()
+                raw = ['agy', '-p', '-model=alternate', '-effort', 'max', '--output-format', 'json', '--', '-settings']
+                wrapped = agy_bridge.command(raw, {'fixture': ['browser']}, container=container)
+                command, env = ext.prepare(wrapped, 'lab', 'agy', config, temp, original)
+                prefix, native = agy_bridge.split_command(command)
+                self.assertEqual(prefix, agy_bridge.split_command(wrapped)[0])
+                self.assertEqual(native[3:], ['--model', agy.EXTERNAL_MODEL, '--effort', 'max', '-p',
+                                              '--output-format=json', '--', '-settings'])
+                settings = Path(native[2])
+                self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(settings.read_text()), agy.external_settings('alternate'))
+                self.assertEqual(env['GOOGLE_GEMINI_BASE_URL'], 'https://api.example/gateway')
+                self.assertEqual(env['GEMINI_API_KEY'], 'private-agy-key')
+                self.assertFalse((set(original) - {'GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL'}) & env.keys())
+                self.assertNotIn('private-agy-key', str(command) + settings.read_text())
+                self.assertEqual(ext.builtin_environment(env), original)
+                other, second_env = ext.prepare(['codex', 'exec'], 'deepseek', 'codex', external_config(),
+                                                temp, env)
+                self.assertNotIn('GEMINI_API_KEY', second_env)
+                self.assertNotIn('private-agy-key', str(other) + str(second_env))
+                self.assertEqual(ext.builtin_environment(second_env), original)
+
+    def test_agy_named_launch_refuses_settings_switches_services_and_duplicate_flags(self):
+        """A named launch cannot change its billing source, reuse a session or inject a model path."""
+        config = agy_config()
+        for args in (['-settings=other.json'], ['--remote-agent=x'], ['-remote-agent=x'], ['-resume', 'id'],
+                     ['login'], ['logout'], ['models'], ['acp'], ['--project', 'project'],
+                     ['--model', 'first', '-model=second'], ['-effort=low', '--effort=high'], ['--effort', 'none'],
+                     ['--model', 'https://other.example/actor'], ['--model', '../actor'], ['--model=']):
+            with self.subTest(args=args), self.assertRaises(AgentBoxError):
+                ext.selected_model(config, 'lab', 'agy', args)
+        with self.assertRaisesRegex(AgentBoxError, 'missing or disabled'):
+            ext.selected_model(config, 'missing', 'agy', [])
+
     def test_box_helpers_ignore_workspace_python_configuration(self):
         """Named credentials and session control must use the image interpreter."""
-        for agent in ("claude", "codex", "mcode"):
+        for agent in ("claude", "codex", "mcode", "agy"):
             cmd = runtime.external_command([agent], agent, "fixture", container=True)
             self.assertEqual(cmd[:cmd.index("_external")],
                              ["/usr/bin/python3", "-I", "-S", str(runtime.CONTAINER_LAUNCHER)])
@@ -492,9 +533,12 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
     def test_container_snapshots_map_host_apis_without_changing_host_definitions(self):
         """A shared provider definition must reach the host service in either launch mode."""
         config = external_config()
+        config.agents.external_apis.update(agy_config().agents.external_apis)
         spec = config.agents.external_apis['deepseek']
         spec.codex.url = 'http://127.0.0.1:8123/v1'
         spec.claude.url = 'http://localhost:8124/anthropic'
+        agy_endpoint = config.agents.external_apis['lab'].agy
+        agy_endpoint.url = 'http://127.0.0.1:8125/gateway'
         with tempfile.TemporaryDirectory() as tmp:
             for container, mode in ((True, 'default'), (True, 'host'), (False, 'default')):
                 config.box.network.mode = mode
@@ -507,10 +551,16 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                         target = ('host.containers.internal' if container and mode != 'host' else
                                   '127.0.0.1' if cli == 'codex' else 'localhost')
                         self.assertIn(target, str(command) if cli == 'codex' else env['ANTHROPIC_BASE_URL'])
+                with tempfile.TemporaryDirectory() as invocation:
+                    _, env = ext.prepare(['agy', '-p'], 'lab', 'agy', loaded, invocation, {})
+                    target = 'host.containers.internal' if container and mode != 'host' else '127.0.0.1'
+                    self.assertEqual(env[agy.API_URL_ENV], f'http://{target}:8125/gateway')
         self.assertEqual(spec.codex.url, 'http://127.0.0.1:8123/v1')
         self.assertEqual(spec.claude.url, 'http://localhost:8124/anthropic')
+        self.assertEqual(agy_endpoint.url, 'http://127.0.0.1:8125/gateway')
         spec.codex.url = 'https://api.internal/v1'
         spec.claude.url = ''
+        agy_endpoint.url = ''
         with patch.object(runtime, 'is_host_local', return_value=True):
             config.box.network.mode = 'default'
             self.assertEqual(runtime.tracker_host_args(config), ['--add-host=api.internal:host-gateway'])

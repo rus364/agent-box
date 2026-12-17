@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .atomicio import read_json
-from . import migrations, networking
+from . import agy, migrations, networking
 from .paths import CONFIG_FILE
 from . import mcode
 from .external_config import API_EFFORTS, CLI_MODEL_DEFAULTS, ExternalProvider, parse_connections, valid_name
@@ -756,11 +756,12 @@ class ToolsConfig:
 TRACKER_PROVIDERS = ("vikunja", "jira", "github")
 #: Providers with an adapter; the rest are reserved names that tracker commands refuse.
 IMPLEMENTED_TRACKERS = ("vikunja", "jira", "github")
-AGENT_PROVIDERS = tuple(CLI_MODEL_DEFAULTS)
+AGENT_PROVIDERS = ("codex", "claude", "mcode", "agy")
 AGENT_EFFORTS = {
     "codex": ("default", "low", "medium", "high", "xhigh", "max", "ultra"),
     "mcode": mcode.EFFORTS,
     "claude": API_EFFORTS['claude'],
+    "agy": agy.EFFORTS,
 }
 WORKFLOW_SKILLS = ("ab-setup", "ab-adopt", "ab-normalize", "ab-interview", "ab-plan", "ab-work", "ab-sync", "ab-review", "ab-pr", "ab-land")
 REVIEW_PRESETS = {"thorough": (2, 80), "balanced": (5, 200), "light": (10, 500)}
@@ -846,7 +847,7 @@ def model_entry(data):
     data = _mapping(data)
     # Kept as written, not coerced: a wrong type must reach validate() at its path.
     return {"provider": data.get("provider", ""), "model": data.get("model", ""),
-            "effort": data.get("effort", "default" if data.get("provider") == "mcode" else "medium"),
+            "effort": data.get("effort", "default" if data.get("provider") in ("mcode", "agy") else "medium"),
             "speed": data.get("speed", "inherit"),
             "api_provider": data.get("api_provider", "")}
 
@@ -1194,15 +1195,20 @@ class WorkflowConfig:
         for path, spec in self.candidates():
             provider = spec.get("provider")
             if provider not in AGENT_PROVIDERS:
-                errors.append(f"{path}: provider must be codex, claude or mcode")
+                errors.append(f"{path}: provider must be one of {', '.join(AGENT_PROVIDERS)}")
                 continue
             if not isinstance(spec.get("model"), str) or not spec["model"].strip():
                 errors.append(f"{path}: model must be a nonempty string")
+            elif provider == "agy":
+                if reason := agy.managed_model_error(spec["model"], external=bool(spec.get("api_provider"))):
+                    errors.append(f"{path}: {reason}")
             if spec.get("api_provider", "") != "" and not valid_name(spec.get("api_provider")):
                 errors.append(f"{path}: invalid API provider name")
             efforts = API_EFFORTS if spec.get('api_provider') else AGENT_EFFORTS
-            if spec.get("effort") not in efforts.get(provider, ()):
-                errors.append(f"{path}: invalid effort")
+            levels = efforts[provider]
+            if spec.get("effort") not in levels:
+                detail = f" for agy; use {', '.join(levels)}" if provider == "agy" else ""
+                errors.append(f"{path}: invalid effort{detail}")
             if provider == "mcode" and isinstance(spec.get("model"), str):
                 if spec.get("api_provider"):
                     from .external_config import valid_model

@@ -1,12 +1,11 @@
 # Task workflow
 
 The workflow turns tracked tasks into reviewed, merged work. Your Claude Code,
-Codex CLI or MiniMax Code session coordinates the work using the `ab-*` skills
+Codex CLI, MiniMax Code or Antigravity CLI session coordinates the work using the `ab-*` skills
 shipped with agent-box. It clarifies the task, plans and implements the work
 on a task branch, runs validation, obtains an independent review and lands
 the changes. The [tracker](tracker.md) records the task lifecycle. Git and
-GitHub hold the code and branches. For MiniMax Code, configure
-[managed candidates](minimax.md#managed-workflow-roles) before delegating work.
+GitHub hold the code and branches.
 
 How the guarantees below are implemented is recorded in the
 [workflow design notes](../design/workflow.md).
@@ -168,8 +167,8 @@ and relevant paths, decisions and limitations. Every assignment gets a fresh
 agent with no conversation history. The coordinator checks the answer against
 the code and commits only what it accepts.
 
-When a [managed MiniMax worker](minimax.md) can run, including as a fallback,
-add `--write-path PATH` for each writable file or subtree to the delegate
+When a managed MiniMax or Antigravity worker is on the list, including as a
+fallback, add `--write-path PATH` for each writable file or subtree to the delegate
 command. For example, `--write-path docs --write-path README.md` permits
 documentation edits when `docs` is a directory. End a new directory
 with `/`, for example `--write-path docs/`. Other new paths and existing
@@ -180,15 +179,14 @@ supplying them. Every candidate uses the same file tools, including
 fallbacks. Without a path grant, ordinary Codex and Claude Code worker
 launches retain their existing tools.
 
-These roles are a contract, not credential isolation: a delegated agent works
-in the same workspace with the same credentials.
+Native agents inherit the coordinator's workspace and credentials.
 
 ## Models and routing
 
 Each role has its own ordered **candidate list** under **Workflow** in
 `agent-box config`: `workflow.worker`, `workflow.scout`, `workflow.sync` and
 `workflow.review`, each with `models`. A candidate names the CLI (`codex`,
-`claude` or `mcode`), the model, an effort, a speed and optionally an
+`claude`, `mcode` or `agy`), the model, an effort, a speed and optionally an
 [external API provider](external-providers.md#workflow). The lists start
 empty.
 
@@ -196,7 +194,7 @@ MiniMax uses [managed roles](minimax.md#managed-workflow-roles) and can run
 a [native read-only scout](minimax.md#native-scout) in eligible sessions.
 For example, pin a built-in scout with `--scout mcode:minimax/MiniMax-M4:high`
 or use `--reviewer mcode@lab:org/model:high` with an enabled external API.
-A MiniMax coordinator needs a configured managed reviewer.
+A MiniMax or Antigravity coordinator needs a configured managed reviewer.
 
 - **With balancing off, the first available candidate runs**; the rest are fallbacks, used only
   when a CLI or model is unavailable, subscription usage reaches the reserve,
@@ -207,16 +205,15 @@ A MiniMax coordinator needs a configured managed reviewer.
   tree is clean before switching. Pre-existing edits allow a retry when the
   provider rejected the attempt before work.
   Reviewers may also fall back after authentication, quota or timeout failures.
-  Stricter rules apply to any candidate list containing MiniMax, to Plan sync
+  Stricter rules apply to candidate lists containing MiniMax or Antigravity, to Plan sync
   and to scouts summarizing supplied pages. Every candidate in these lists
   needs evidence of unavailability or an initial rejection before work.
-  This still applies when CLI, reserve or version checks exclude MiniMax.
-  Managed candidates on a MiniMax list also share the same scope tools
-  in every order. Reviewers retain the evidence directory and recorded
-  head. Workers require explicit write paths even after filtering.
-  MiniMax can establish this only before launch. A tool call or timeout stops
-  the chain even if the next candidate uses a different CLI. Inspect the
-  attempt before starting a new round.
+  CLI, reserve and version filtering preserve these rules. Managed candidates
+  on such a list share the assigned scope across fallbacks. Workers retain the
+  same write paths and exclusive worker lock. Reviewers retain the evidence
+  directory and recorded head. A failed attempt after tool activity, an
+  ambiguous error or a timeout stops the chain. Inspect the attempt's
+  diagnostics and reconcile any changes before launching again.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
   applicable shared or model-specific window has that percentage or less
@@ -260,7 +257,7 @@ A MiniMax coordinator needs a configured managed reviewer.
 - **Vendor balancing.** Global `workflow.balance.mode` is `off` by default.
   Set it to `weighted` and set `workflow.balance.weights`, for example
   `{"claude": 3, "codex": 1}`, to spread launches in that proportion.
-  Keys are `codex`, `claude`, `mcode` or configured external API names.
+  Keys are `codex`, `claude`, `mcode`, `agy` or configured external API names.
   For weights and `--author`, prefix an external name matching a built-in CLI
   or `unknown` with `@`. For example, `codex@mcode` and `claude@mcode` share
   the vendor `@mcode`. Built-in MiniMax uses `mcode`.
@@ -284,7 +281,7 @@ A MiniMax coordinator needs a configured managed reviewer.
   launch pin or one-launch `--model` still delegates, and oversized-text
   summaries still use the scout models. With an empty reviewer list, Codex
   and Claude Code use a fresh native reviewer in a separate agent. MiniMax
-  requires a configured managed reviewer. On Codex, the empty-list route
+  and Antigravity require a configured managed reviewer. On Codex, the empty-list route
   requires the current owned `ab-reviewer-project` profile and leaves model
   and effort unpinned. To restore a missing or stale profile, move any custom
   profile aside, run `agent-box config apply` and start a new session. You can
@@ -298,8 +295,7 @@ A MiniMax coordinator needs a configured managed reviewer.
   candidates configured, use `agent-box workflow review TASK --managed` to run
   independently of native role definitions.
   Submit the unchanged native answer with the round's `result_command`
-  from Claude Code or Codex. A MiniMax session cannot attest to a raw
-  verdict from another CLI. A refused submission leaves the round pending.
+  from Claude Code or Codex. A refused submission leaves the round pending.
   Once workflow has recorded the answer, any coordinator can recover an
   interrupted application with
   `agent-box workflow review-result TASK --round=ROUND --reconcile`.
@@ -310,10 +306,10 @@ A MiniMax coordinator needs a configured managed reviewer.
   tracker evidence. Other native roles inherit the session setting. Other
   managed Codex roles keep their existing `--ignore-user-config` startup
   without a role-level memory override.
-- **Any CLI may serve any role.** A different CLI runs as a managed
-  `codex exec`, `claude -p` or `mcode exec` process; a
-  candidate of the coordinator's own CLI runs as a native subagent when
-  its profile and built-in API match. Configured candidates run managed from
+- **Execution follows the selected CLI and API.** Managed candidates run in
+  a separate CLI process. Eligible candidates can run as native subagents
+  when their profile and built-in API match. Lists containing Antigravity
+  use managed execution throughout. Configured candidates run managed from
   an external-API session so built-in picks can restore their API environment.
 - **Session pins** override the lists for one session:
   `--worker`, `--scout`, `--sync`, `--reviewer` with
@@ -346,7 +342,7 @@ A MiniMax coordinator needs a configured managed reviewer.
 - **Speed.** Each candidate's speed is `inherit` (default), `standard` or
   `fast`. An explicit speed always runs as a managed process, since native
   subagents inherit the session's speed. Fast is accepted only for models known
-  to support it, and external API candidates support only `inherit`.
+  to support it. MiniMax, Antigravity and external API candidates require `inherit`.
 - **Scouts** may run in parallel up to `workflow.scout.limit` (default 3).
   Each coordinator counts its managed and native scouts together through
   completion. Managed processes hold checkout slots while running. A native
@@ -356,6 +352,52 @@ A MiniMax coordinator needs a configured managed reviewer.
 
 A project can replace any role's list in `.agent-box.json`; a project list
 replaces the global one whole.
+
+### Managed Antigravity roles
+
+Use `agy` in worker, scout, reviewer and Plan sync lists, tiers and pins.
+Managed runs require Antigravity CLI 1.5.30 or newer on the host or in the
+workspace image. The built-in picker queries `agy models` for the selected
+account or billing mode. Enter an ID manually if the catalog is unavailable.
+Managed roles reject Orchestrator models. For an ID with effort already in its
+name, use `default` to let the CLI keep that effort. Explicit built-in
+levels are `none`, `low`, `medium`, `high`, `xhigh` and `max`, subject to
+the model's support. Speed must be `inherit`. The managed role selects its
+scope agent and permissions, so `--mode` is unavailable.
+
+- **Google sign-in.** Sign in with `agent-box --host agy login` or
+  `agent-box agy login` in the box. Managed execution checks sign-in using
+  its isolated profile. Subscription reserve applies to the model's
+  reported quota pool.
+- **Gemini API key.** Set `"modelProvider": "gemini"` in the native
+  Antigravity settings for that host or box, and supply `GEMINI_API_KEY`
+  in the environment. Forward the key by name with `--env GEMINI_API_KEY`
+  before the agent when launching a box. This opt-in is separate from
+  `--api-keys`. Gemini API-key billing has no subscription reserve.
+- **Named Gemini endpoint.** Use a candidate such as
+  `agy@lab:gemini-test:low`. It uses the [connection's endpoint and key](external-providers.md#launch)
+  in a private profile and needs only the CLI in the execution environment.
+
+For either built-in billing mode in a box, start it with `agy` or pass
+`--agy-state` before another agent. Save active sessions and stop the box
+before relaunching if the mount is absent.
+
+Assigned roles use `call_mcp_tool` with `ServerName: "scope"`,
+`ToolName` set to the bare name listed in the assignment and `Arguments`
+as a JSON object. Only a worker can edit its granted files. Only Plan sync
+can write to the bound tracker within its assignment. Shell access, native
+edits and child delegation are disabled. A reviewer runs in a fresh
+process and must read the round's required evidence before returning a
+verdict.
+
+The runner checks the CLI's events and terminal result, so a denied tool
+invalidates the answer even at exit zero. A CLI retry can finish within
+the same turn. A switch to another candidate requires a confirmed
+pre-work rejection or preflight unavailability. Correct unsupported
+model/effort combinations before retrying. Failure diagnostics identify
+the attempt and point to private captures when available. Keep raw streams
+private. Reported usage counters describe the completed call and do not
+verify billing.
 
 ### Delegation approvals
 
@@ -466,7 +508,7 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   code blocks, link titles, HTML comments and collapsible `<details>` examples.
   Keep decisions outside elements with `hidden`, `inert`, `aria-hidden`
   or inline `style`. The parser does not evaluate CSS or visibility values.
-  Managed reviewers on all three CLIs use the same read-only scope tools.
+  Managed reviewers use the same read-only scope tools across CLIs.
   They must fetch every required page in order with
   `inspect_path` using only `entry`. For nonempty changes they must also
   read the index or path inventory and relevant patch ranges from the
@@ -559,7 +601,7 @@ A tab-padded outcome next to another indented line counts as code. Missing,
 unknown, malformed or repeated outcomes are format errors; prose is never
 used to infer a status.
 
-Automatic summary scouts on all three CLIs use a private reader rooted at the
+Automatic summary scouts use a private reader rooted at the
 supplied pages. They receive no shell or checkout tool. Managed Codex roles
 disable child delegation and goals. Named connections retain transport and
 model settings but cannot register extra tools or MCP servers through
@@ -568,7 +610,8 @@ endpoint `config`.
 Scoped file tools exclude launcher configuration, runtime snapshots and
 dedicated CLI profiles inside the checkout. If a CLI home is the checkout
 itself, its credential and configuration files remain excluded. This includes
-MiniMax `config.yaml`, Codex `config.toml` and Claude Code `settings.json`.
+MiniMax `config.yaml`, Codex `config.toml`, Claude Code `settings.json` and
+Antigravity's native profile.
 Session snapshots retain private path exclusions across account overrides
 and nested launches without copying the environment. Selected kubeconfigs,
 YC credentials and AWS login and SSO caches retain these exclusions at
@@ -591,13 +634,12 @@ unchanged copies from other branches. A review refuses a diff containing these b
 cannot identify arbitrary edits to copied credentials.
 Keep secrets out of Git history and supplied evidence.
 
-Claude Code Plan sync always launches managed, including from a Claude Code
-session. Codex supports managed and native sync. Managed candidates use a
+Only Codex supports native Plan sync. Managed candidates use a
 private stdio MCP server for project reads, Git history and bound tracker
 operations. The tracker tool delivers the entire description or journal
 entry through stdin, so Bash heredoc length limits do not apply. Managed Codex
 runs read-only with shell access disabled.
-Its tracker calls use the same assignment checks as Claude Code and MiniMax,
+Tracker calls use the same assignment checks across CLIs,
 including when a fallback changes the CLI. Claude Code uses a private working directory,
 an empty built-in tool list, disabled setting sources and only this MCP
 server. Named Claude endpoints also use `--bare`. The tracker runs with

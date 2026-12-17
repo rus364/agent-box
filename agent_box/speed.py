@@ -18,6 +18,8 @@ def configuration_error(provider, spec):
         return "Explicit speed is not supported for external API candidates; use inherit"
     if provider == "mcode" and speed != "inherit":
         return "MiniMax Code has no service tier switch; use inherit"
+    if provider == "agy" and speed != "inherit":
+        return "Antigravity CLI has no service tier switch; use inherit"
     if speed == "fast" and spec.get("model") and spec["model"] not in MODELS.get(provider, ()):
         return "Fast requires a verified supported model ID: " + ", ".join(sorted(MODELS.get(provider, ())))
     return None

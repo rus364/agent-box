@@ -249,6 +249,42 @@ class ConfigShowTests(unittest.TestCase):
 
 
 class WorkflowConfigTests(unittest.TestCase):
+    def test_agy_candidates_round_trip_in_roles_tiers_and_final_review(self):
+        """The built-in Antigravity vendor remains eligible everywhere a saved candidate can run."""
+        model = {"provider": "agy", "model": "gemini-4-neon-low"}
+        config = Config.from_dict({"workflow": {
+            "worker": {"models": [model], "tiers": {"2": [model]}},
+            "sync": {"models": [model], "tiers": {"2": [model]}},
+            "scout": {"models": [model]},
+            "review": {"models": [model], "tiers": {"2": [model]}, "final_review": True, "final_reviewer": model},
+            "balance": {"mode": "weighted", "weights": {"agy": 1, "@agy": 2}},
+        }, "agents": {"external_apis": {"agy": {"enabled": False}}}})
+        saved = Config.from_dict(config.to_dict())
+        self.assertEqual(saved.workflow.validate(saved.agents.external_apis), [])
+        for path, candidate in saved.workflow.candidates():
+            with self.subTest(path=path):
+                self.assertEqual(candidate, {**model, "api_provider": "", "speed": "inherit", "effort": "default"})
+
+    def test_agy_configuration_rejects_unsupported_model_route_effort_or_speed(self):
+        """Unsafe IDs and settings should fail validation instead of reaching the CLI or changing billing."""
+        model = {"provider": "agy", "model": "gemini-4-neon-low"}
+        for changes, expected in (
+            ({"api_provider": "lab", "model": "models/actor"}, "invalid Antigravity model ID"),
+            ({"api_provider": "lab", "effort": "none"}, "invalid effort for agy"),
+            ({"model": "gemini-pro-orchestrator"}, "Orchestrator models cannot run managed roles"),
+            ({"model": "gemini-pro-orchestrator-neon"}, "Orchestrator models cannot run managed roles"),
+            ({"model": "gemini-pro-orchestrator-argon"}, "Orchestrator models cannot run managed roles"),
+            ({"model": ""}, "model must be a nonempty string"),
+            ({"model": "--help"}, "invalid Antigravity model ID"),
+            ({"model": "model\noption"}, "invalid Antigravity model ID"),
+            ({"effort": "ultra"}, "invalid effort for agy"),
+            ({"speed": "standard"}, "Antigravity CLI has no service tier switch"),
+            ({"speed": "fast"}, "Antigravity CLI has no service tier switch"),
+        ):
+            with self.subTest(changes=changes):
+                config = WorkflowConfig.from_dict({"worker": {"models": [model | changes]}})
+                self.assertIn(expected, " ".join(config.validate()))
+
     def test_role_models_survive_global_save_and_minimal_runtime(self):
         """Candidate lists, reserve and balancing reach the container without host secrets."""
         from agent_box import runtime

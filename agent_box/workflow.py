@@ -48,7 +48,7 @@ from .review_navigation import (
     NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
     verify_nav_ledger_for_cleanup, verify_review_navigation,
 )
-from .routing import eligible_weights, reserve_excluded, select
+from .routing import SCOPED_PROVIDERS, eligible_weights, reserve_excluded, select
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
@@ -1420,7 +1420,7 @@ def review_descriptor(identity, task, fingerprint, round_id, final_review=None):
             **({"final_reviewer": final_review["reviewer"], "review_stage": final_review["stage"]} if final_review else {})}
 
 
-AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude, mcode or an "
+AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude, mcode, agy or an "
                "agents.external_apis name, prefix CLI names and unknown with @ for external APIs), or --author unknown")
 
 
@@ -1459,9 +1459,11 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None):
     subscribed = {spec["provider"] for spec in models if not spec.get("api_provider")}
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
     from .external_launch import builtin_environment, check_model_effort
+    from .agy_launch import binary_name as agy_binary
     search = coordinator_path(builtin_environment(os.environ))
     result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
-                    available=[p for p in AGENT_PROVIDERS if shutil.which(mcode.managed_binary(p), path=search)],
+                    available=[p for p in AGENT_PROVIDERS
+                               if shutil.which(agy_binary() if p == "agy" else mcode.managed_binary(p), path=search)],
                     **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}))
     for candidate in [result, *result["fallbacks"]]:
         bind_api_route(candidate, config)
@@ -1508,7 +1510,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
     # Requiring evidence delivery does not change the retry policy for
     # read-only reviews on an ordinary Codex / Claude list.
     strict = (scoped_prompt is not None if role != "reviewer" else
-              any(c.get("scope_required") or c["provider"] == "mcode" for c in candidates))
+              any(c.get("scope_required") or c["provider"] in SCOPED_PROVIDERS for c in candidates))
     for candidate in candidates:
         try:
             diagnostics = {"usage": None}
@@ -1581,7 +1583,7 @@ def managed_review_route(selected):
     if not candidates:
         raise AgentBoxError("No managed review route can start: " + json.dumps(failures))
     route = {**candidates[0], "fallbacks": candidates[1:]}
-    if selected.get("scope_required") or any(f["provider"] == "mcode" for f in failures):
+    if selected.get("scope_required") or any(f["provider"] in SCOPED_PROVIDERS for f in failures):
         route["scope_required"] = True
     return route, failures
 
@@ -2328,7 +2330,7 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Grant a file or directory to managed workers. End new directories with /. Repeat or use . for project-wide work. Required for MiniMax")
+                             help="Grant a file or directory to managed workers. End new directories with /. Repeat or use . for project-wide work. Required for MiniMax and Antigravity")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when this session's installed profile runs exactly that model; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -2345,7 +2347,7 @@ def parser():
                 "Optional UTF-8 English note on what the tracker lacks: risks and validation limits. Keep it outside the working tree"))
         if name in ("inspect", "review"):
             cmd.add_argument("--author", nargs="+", metavar="VENDOR", help=(
-                "Vendors that wrote the reviewed code: codex, claude, mcode, an agents.external_apis name, or unknown. "
+                "Vendors that wrote the reviewed code: codex, claude, mcode, agy, an agents.external_apis name, or unknown. "
                 "Prefix external API names matching CLI names or unknown with @. Required with workflow.review.other_vendor_first to order reviewer candidates"))
         if name == "review":
             mode = cmd.add_mutually_exclusive_group()
@@ -2597,9 +2599,11 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
         if role != "reviewer":
             return {"mode": "unconfigured" if role == "sync" else "self", "models": path}
         route = {"mode": "native", "models": path}
-        if (provider or session_provider()) == "mcode":
-            route["native_limitation"] = "Configure a managed reviewer for a MiniMax session"
-        if (provider or session_provider()) == "codex":
+        session = provider or session_provider()
+        if session in SCOPED_PROVIDERS:
+            cli = "Antigravity" if session == "agy" else "MiniMax"
+            route["native_limitation"] = f"Configure a managed reviewer for a {cli} session"
+        if session == "codex":
             if installed_project_reviewer():
                 route["native"] = {"codex": PROJECT_REVIEWER_PROFILE}
             else:
@@ -2618,14 +2622,16 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
     weights = eligible_weights(config.workflow, models) if config.workflow.balance.mode == "weighted" else {}
     # A rotation, or a sole weighted vendor that does not open the list, changes the opener.
     balanced = not path.startswith("--") and (len(weights) > 1 or bool(weights) and vendor(first) not in weights)
-    limitation = native_candidate_limitation(first, role)
+    agy_scoped = any(candidate["provider"] == "agy" for candidate in models)
+    limitation = ("Candidate lists containing agy require managed scope tools" if agy_scoped else
+                  native_candidate_limitation(first, role))
     # All project model/effort pairs share one unpinned reviewer profile.
     project_reviewer = cache(installed_project_reviewer)
-    if not balanced and (profile := native_profile(config, role, tier, first, project_reviewer)):
+    if not balanced and not agy_scoped and (profile := native_profile(config, role, tier, first, project_reviewer)):
         native[first["provider"]] = profile
     provider = provider or session_provider()
     project_options = []
-    if role == "reviewer" and path in getattr(config, "_project_review_lists", ()):
+    if role == "reviewer" and not agy_scoped and path in getattr(config, "_project_review_lists", ()):
         project_options = [{"model": spec["model"], "reasoning_effort": spec["effort"]} for spec in models
                            if spec["provider"] == "codex"
                            and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
@@ -2640,7 +2646,7 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
                         f"agent-box workflow delegate {task_id} --role {role} --brief FILE --output reference")}
 
 
-SESSION_MARKERS = (("claude", "CLAUDECODE"), ("codex", "CODEX_THREAD_ID"))
+SESSION_MARKERS = (("claude", "CLAUDECODE"), ("codex", "CODEX_THREAD_ID"), ("agy", "ANTIGRAVITY_CONVERSATION_ID"))
 SESSION_PROVIDER_HELP = ("This session's CLI for --native, detected from the session when omitted; "
                          "a provider the route runs managed is refused")
 
@@ -2648,9 +2654,8 @@ SESSION_PROVIDER_HELP = ("This session's CLI for --native, detected from the ses
 def session_provider():
     """The CLI whose session runs this command, or None when it cannot be told.
 
-    Claude Code exports CLAUDECODE and Codex CODEX_THREAD_ID to the commands
-    they run. CODEX_HOME is no marker: agent-box sets it in every box. Both
-    markers mean one CLI runs inside the other, so neither is guessed.
+    Multiple CLI markers may indicate nesting. CODEX_HOME is set in every
+    box, so only markers set by the calling CLI can identify the session.
     """
     if os.environ.get(mcode.BROKER):
         return "mcode"
@@ -2712,6 +2717,9 @@ def launch_native_route(config, role, tier, task_id, selected, authors=None):
     discard that selection and bypass the reserve.
     """
     if session_provider() != selected["provider"]:
+        return None
+    if selected.get("scope_required") and any(candidate["provider"] == "agy" for candidate in
+                                               config.workflow.models_for(role, tier, authors or ())[1]):
         return None
     profile = native_profile(config, role, tier, selected)
     if not profile:
@@ -2836,8 +2844,8 @@ def delegate(args, root, binding, adapter, config):
         selected = candidates(config, args.role, tier)
         route = None if args.managed or writes else launch_native_route(config, args.role, tier, task.id, selected)
     if not route and args.role == "worker" and not writes and (selected.get("scope_required") or any(
-            item["provider"] == "mcode" for item in [selected, *selected["fallbacks"]])):
-        raise AgentBoxError("Supply --write-path PATH for each assigned file or subtree for a potential MiniMax worker")
+            item["provider"] in SCOPED_PROVIDERS for item in [selected, *selected["fallbacks"]])):
+        raise AgentBoxError("Supply --write-path PATH for each file or subtree assigned to a scoped worker")
     assignment = {"writes": writes}
     if not route:
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
@@ -3037,8 +3045,9 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                identity, brief, review_context)
     path, models = config.workflow.models_for("reviewer", tier)
     if not models and not final_reviewer:
-        if session_provider() == "mcode":
-            raise AgentBoxError(f"Configure a managed reviewer in {path} for a MiniMax session")
+        if (session := session_provider()) in SCOPED_PROVIDERS:
+            cli = "Antigravity" if session == "agy" else "MiniMax"
+            raise AgentBoxError(f"Configure a managed reviewer in {path} for a {cli} session")
         raise AgentBoxError(f"No reviewer candidates in {path}; configure them, or review natively with "
                             f"workflow review {task.id} --native")
     authors = author_vendors(config, getattr(args, "author", None))
@@ -3133,9 +3142,10 @@ def native_result(args, root, binding, adapter, config, task):
             raise AgentBoxError(f"No native review round is pending; choose a new round via agent-box workflow inspect {task.id}")
         if args.round is not None and args.round != round_id:
             raise AgentBoxError(f"Native review round {args.round} is no longer pending; use the command from the matching launch")
-    if session_provider() == "mcode":
+    if (session := session_provider()) in SCOPED_PROVIDERS:
+        cli = "Antigravity" if session == "agy" else "MiniMax"
         raise AgentBoxError(
-            "MiniMax cannot submit an unverified native verdict. Submit the original answer in Claude Code or "
+            f"{cli} cannot submit an unverified native verdict. Submit the original answer in Claude Code or "
             "Codex with the round's result_command. For an already recorded answer use agent-box workflow "
             f"review-result {task.id} --round={round_id} --reconcile. If no reviewer ran, use the managed route.")
     try:

@@ -4,7 +4,7 @@ import json
 from urllib.parse import urlencode, urlsplit
 import urllib.error
 
-from .external_config import EFFORTS, valid_model
+from .external_config import EFFORTS, agy_endpoint_base, valid_model
 from .usage import open_http
 
 TIMEOUT = 5
@@ -42,7 +42,7 @@ def _fetch(url, headers):
         raise ListError('response is not JSON') from None
 
 
-def _items(base, protocol, key, require_complete):
+def _items(base, protocol, key, require_complete, *, model_cli=None):
     """Every entry of the list at ``base``, paged by whichever cursor the response carries.
 
     OpenAI and OpenRouter page with a ``links.next`` URL, Anthropic with
@@ -81,7 +81,7 @@ def _items(base, protocol, key, require_complete):
                 if not isinstance(item, dict) or not _names(item.get('supportedGenerationMethods')):
                     raise ListError('invalid Google model capabilities')
                 name = item.get('name')
-                if not isinstance(name, str) or not name.startswith('models/') or not valid_model(name[7:]):
+                if not isinstance(name, str) or not name.startswith('models/') or not valid_model(name[7:], model_cli):
                     raise ListError('invalid Google model ID')
                 # The endpoint counts all models, including embeddings.
                 if require_complete and name in google_ids:
@@ -260,7 +260,7 @@ def load(provider, *, require_complete=False):
     key = provider.get('api_key', '')
     if not key.strip():
         return {}, 'set the API key to load the model list'
-    attempts = [(protocol, provider[cli]['url']) for protocol, cli in ((OPENAI, 'codex'), (ANTHROPIC, 'claude'))
+    attempts = [(protocol, provider[cli]['url'], cli) for protocol, cli in ((OPENAI, 'codex'), (ANTHROPIC, 'claude'))
                 if provider.get(cli, {}).get('url')]
     mini = provider.get('mcode', {})
     if mini.get('url'):
@@ -271,16 +271,24 @@ def load(provider, *, require_complete=False):
             return {}, 'choose a MiniMax API format'
         if protocol is ANTHROPIC:
             base = base.removesuffix('/v1')
-        attempts.append((protocol, base))
+        attempts.append((protocol, base, 'mcode'))
+    if url := provider.get('agy', {}).get('url'):
+        attempts.append((GOOGLE, url, 'agy'))
     if not attempts:
         return {}, 'set a CLI URL to load the model list'
     errors = []
-    for protocol, url in attempts:
+    for protocol, url, cli in attempts:
+        if cli == 'agy':
+            try:
+                url = agy_endpoint_base(url) + '/v1beta'
+            except ValueError as exc:
+                errors.append(f'Antigravity URL {exc}')
+                break
         try:
             # A draft URL is validated only on save, so a malformed one reaches here.
             if protocol is GOOGLE and not urlsplit(url).path:
                 url += '/v1beta'
-            items = _items(url, protocol, key, require_complete)
+            items = _items(url, protocol, key, require_complete, model_cli='agy' if cli == 'agy' else None)
         except ValueError:
             errors.append(f'{url}: malformed URL')
             if require_complete:

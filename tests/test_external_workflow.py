@@ -10,7 +10,7 @@ from unittest.mock import patch, Mock
 from agent_box import agent_profiles, external_launch, provider_runner, routing, workflow, workflow_state
 from agent_box.config import BalanceConfig
 from agent_box.errors import AgentBoxError
-from test_external_config import external_config
+from test_external_config import agy_config, external_config
 import workflow_fixtures
 
 
@@ -28,6 +28,30 @@ def configure(policy, role, tier, models):
 
 
 class ExternalRoutingTests(unittest.TestCase):
+    def test_named_agy_keeps_scope_and_api_identity_after_subscription_reserve(self):
+        """A separately billed route remains available in each role after the shared account reaches reserve."""
+        config = agy_config()
+        model = candidate('agy') | {'api_provider': 'lab', 'model': 'actor'}
+        native = model | {'api_provider': '', 'model': 'gemini-4-neon-low'}
+        policy = config.workflow
+        policy.use_tiers = True
+        for role, tier in (('scout', None), ('worker', 1), ('reviewer', 2), ('sync', 3)):
+            with self.subTest(role=role), patch.object(workflow.shutil, 'which', return_value='/bin/cli'), \
+                 patch.object(workflow, 'usage_snapshot', return_value={
+                     'windows': [dict(reset_at=99999999999, remaining=0, models=[])]
+                 }) as usage:
+                configure(policy, role, tier, [native, model])
+                selected = workflow.candidates(config, role, tier)
+                self.assertEqual(selected['api_provider'], 'lab')
+                self.assertEqual(selected['model'], 'actor')
+                self.assertTrue(selected['scope_required'])
+                self.assertIn('api_fingerprint', selected)
+                usage.assert_called_once_with('agy', no_cache=True)
+                configure(policy, role, tier, [model])
+                usage.reset_mock()
+                workflow.candidates(config, role, tier)
+                usage.assert_not_called()
+
     def test_managed_model_settings_cannot_select_a_different_git_checkout(self):
         """All managed Git commands must see the repository selected before endpoint preparation."""
         settings = external_config()

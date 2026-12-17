@@ -21,6 +21,7 @@ from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
 from agent_box.mounts import MountError, check_mount_boundaries
 from agent_box.workspace import Workspace
+from test_external_config import agy_config
 from test_runtime import IsolatedRuntimeTest
 
 
@@ -94,11 +95,11 @@ class InvocationTests(TestCase):
                 agy.check_bundled_command([command, "--help"])
                 agy.check_bundled_command(["--print", command])
 
-    def test_launch_registry_stops_at_the_launch_boundary(self):
-        """Default and explicit launch selection must leave workflow and external vendors unchanged."""
+    def test_standalone_agy_login_and_named_external_launch_dispatch(self):
+        """Ordinary auth commands retain the native route, while ext passes an explicit connection."""
         self.assertEqual(Config.from_dict({"agents": {"default": "agy"}}).agents.default, "agy")
-        self.assertNotIn("agy", EXTERNAL_AGENTS)
-        self.assertNotIn("agy", AGENT_PROVIDERS)
+        self.assertIn("agy", EXTERNAL_AGENTS)
+        self.assertIn("agy", AGENT_PROVIDERS)
         with (mock.patch.object(cli.sys, "argv", ["agent-box", "--host", "agy", "login", "--no-browser"]),
               mock.patch.object(project_config, "load", return_value={}),
               mock.patch.object(upgrades, "before_launch"),
@@ -107,6 +108,23 @@ class InvocationTests(TestCase):
             cli.main()
         self.assertEqual(result.exception.code, 19)
         self.assertEqual(launch.call_args.args[:2], ("agy", ["login", "--no-browser"]))
+        for host in (False, True):
+            argv = ["agent-box", *(["--host"] if host else []), "ext", "lab", "agy", "-p", "prompt"]
+            with (self.subTest(host=host), mock.patch.object(cli.sys, "argv", argv),
+                  mock.patch.object(project_config, "load", return_value={}),
+                  mock.patch.object(upgrades, "before_launch"),
+                  mock.patch.object(runtime, "host_main", return_value=0) as direct,
+                  mock.patch.object(runtime, "runtime_main") as container):
+                if host:
+                    with self.assertRaises(SystemExit) as result:
+                        cli.main()
+                    self.assertEqual(result.exception.code, 0)
+                    self.assertEqual(direct.call_args.args[:2], ("agy", ["-p", "prompt"]))
+                    self.assertEqual(direct.call_args.kwargs, {"api_provider": "lab"})
+                else:
+                    cli.main()
+                    self.assertEqual(container.call_args.args[0], ["agy", "-p", "prompt"])
+                    self.assertEqual(container.call_args.kwargs, {"api_provider": "lab"})
 
     def test_read_only_launches_skip_the_package_refresh(self):
         """A pending package update leaves profiles alone when Antigravity only displays information."""
@@ -163,11 +181,37 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         policy._box_policy = None
         return policy
 
-    def plan_launch(self, args, options=None, status=3):
+    def plan_launch(self, args, options=None, status=3, *, api_provider=""):
         with self.assertRaises(SystemExit) as result:
-            runtime.runtime_main(args, runtime.PACKAGE_ROOT, options or LaunchOptions(tmux=False))
+            runtime.runtime_main(args, runtime.PACKAGE_ROOT, options or LaunchOptions(tmux=False),
+                                 api_provider=api_provider)
         self.assertEqual(result.exception.code, status)
         return self.launch.call_args
+
+    def test_named_launch_retains_workspace_argv_and_never_routes_to_remote_control(self):
+        """Host and workspace commands dispatch the explicit endpoint before reaching the provider."""
+        self.config.agents.external_apis.update(agy_config().agents.external_apis)
+        self.config.agents.agy.remote_control = True
+        args = ["-p", "prompt"]
+        with (mock.patch.object(agy, "executable", return_value="/fixture/agy"),
+              mock.patch.object(runtime, "remote_control_command") as remote,
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            box = self.plan_launch(["agy", *args], api_provider="lab").args[2]
+            self.assertEqual(runtime.host_main("agy", args, LaunchOptions(tmux=False), api_provider="lab"), 0)
+            host = call.call_args.args[0]
+        for command, executable in ((box, agy.BINARY), (host, "/fixture/agy")):
+            self.assertEqual(command[command.index("_external"):],
+                             ["_external", "lab", "agy", executable, *args])
+            self.assertNotIn("private-agy-key", str(command))
+        remote.assert_not_called()
+
+    def test_explicit_google_credentials_are_forwarded_by_name(self):
+        """Other Gemini credential names do not put their values in Podman's arguments."""
+        self.config.box.env.set["GOOGLE_API_KEY"] = "fixture-google-key"
+        invocation, env = runtime.invocation_env(self.config, "agy")
+        self.assertIn("GOOGLE_API_KEY", invocation)
+        self.assertIn("GOOGLE_API_KEY", env)
+        self.assertNotIn("fixture-google-key", str(invocation))
 
     def test_default_and_explicit_dispatch_keep_state_and_subdirectory(self):
         """The package binary receives exact arguments with worktree-relative paths preserved."""

@@ -153,6 +153,29 @@ class LoadTests(unittest.TestCase):
         self.addCleanup(server.close)
         return server
 
+    def test_agy_model_discovery_adds_the_version_to_gateway_paths(self):
+        """The list and generation requests use the same Gemini endpoint and key header."""
+        draft = {'api_key': KEY, 'agy': {'url': 'https://api.example/gateway/'}}
+        row = {'name': 'models/actor', 'displayName': 'Actor', 'inputTokenLimit': 32,
+               'supportedGenerationMethods': ['generateContent']}
+        with patch.object(api_models, '_fetch', side_effect=[
+            {'models': [row], 'nextPageToken': 'next'}, {'models': []}
+        ]) as fetch:
+            self.assertEqual(api_models.load(draft, require_complete=True),
+                             ({'actor': {'display_name': 'Actor', 'context_window': 32}}, None))
+        first = 'https://api.example/gateway/v1beta/models?pageSize=1000'
+        self.assertEqual([call.args for call in fetch.call_args_list],
+                         [(first, {'x-goog-api-key': KEY}), (first + '&pageToken=next', {'x-goog-api-key': KEY})])
+        with patch.object(api_models, '_fetch', return_value={'models': [dict(row, name='models/sub/actor')]}):
+            self.assertIn('invalid Google model ID', api_models.load(draft)[1])
+        for url in ('https://api.example/v1beta', 'https://api.example/%76%31beta/.',
+                    'https://operator:private-password@api.example/gateway'):
+            with self.subTest(url=url), patch.object(api_models, '_fetch') as fetch:
+                _, error = api_models.load({'api_key': KEY, 'agy': {'url': url}})
+                self.assertIn('Antigravity URL', error)
+                self.assertNotIn('private-password', error)
+            fetch.assert_not_called()
+
     def test_google_sync_requires_a_complete_google_list_on_every_page(self):
         """Only an explicit empty catalog can clear saved models and defaults during sync."""
         routes = {}

@@ -1,0 +1,343 @@
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent_box import agy, agy_result, paths, provider_runner, workflow
+from agent_box.config import Config
+from agent_box.routing import select
+from test_external_config import agy_config
+
+
+USAGE = dict(input_tokens=0, output_tokens=0, thinking_tokens=0, cache_read_tokens=0, total_tokens=0)
+ROUTE = dict(provider="agy", model="gemini-4-neon-low", effort="default")
+
+
+def events(*, model=ROUTE["model"], steps=(), result=None):
+    frames = [dict(event="init", conversation_id="turn", init=dict(model=model, cwd="/private/work", agent="scope")),
+              dict(event="step_update", step_update=dict(conversation_id="turn", step_type="user_input", state="DONE"))]
+    frames.extend(dict(event="step_update", step_update=dict(conversation_id="turn", **step)) for step in steps)
+    frames.append(dict(event="result", result=dict(result or {}, conversation_id="turn")))
+    return io.BytesIO("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+
+
+class AntigravityResultTests(unittest.TestCase):
+    def test_only_one_bound_terminal_reply_can_establish_success(self):
+        """A wrong-model, plain or repeated answer cannot attest to the assigned turn."""
+        valid = dict(status="SUCCESS", response="Final\n", num_turns=1,
+                     usage=USAGE | dict(thinking_tokens=7, cache_read_tokens=2, auth_token="secret"))
+        steps = [dict(step_type="agent_response", state="DONE", step_index=1, text_delta="Final\n")]
+        meta = {}
+        self.assertEqual(agy_result.final_message(events(steps=steps, result=valid), 0, "", ROUTE["model"],
+                                                  "/private/work", set(), meta), b"Final\n")
+        self.assertEqual(meta["usage"]["reasoning_output_tokens"], 7)
+        self.assertEqual(meta["usage"]["cached_input_tokens"], 2)
+        self.assertNotIn("auth_token", meta["usage"])
+        replayed = events(steps=steps, result=valid).getvalue()
+        for stream in (events(model="another-model", steps=steps, result=valid), io.BytesIO(b"Final\n"),
+                       io.BytesIO(replayed + replayed.splitlines()[-1] + b"\n")):
+            with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                agy_result.final_message(stream, 0, "", ROUTE["model"], "/private/work", set(), {})
+            self.assertFalse(failure.exception.before_work)
+
+    def test_only_a_clean_early_error_can_precede_a_completed_success(self):
+        """A recovered CLI request still needs a complete turn and successful tools."""
+        early_error = dict(step_type="error_message", step_index=1, state="DONE", duration_seconds=0)
+        active = dict(step_type="agent_response", step_index=2, state="ACTIVE", text_delta="OK")
+        done = dict(active, state="DONE", text_delta="\n", usage=USAGE | {"output_tokens": 1})
+        tool = dict(step_type="tool", step_index=3, state="ACTIVE", tool_name="call_mcp_tool",
+                    tool_info=dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName="read_file",
+                                                                          Arguments={})))
+        terminal = dict(status="SUCCESS", response="OK\n", num_turns=1, usage=done["usage"])
+
+        def read(steps, result=terminal, exit_code=0):
+            return agy_result.final_message(events(steps=steps, result=result), exit_code, "", ROUTE["model"],
+                                            "/private/work", {"read_file"}, {})
+
+        self.assertEqual(read([early_error, active, done]), b"OK\n")
+        for label, steps in (
+            ("no response", [early_error]),
+            ("incomplete response", [early_error, active]),
+            ("wrong completion index", [early_error, active, dict(done, step_index=3)]),
+            ("usage before recovery", [dict(early_error, usage=done["usage"]), active, done]),
+            ("partial text before recovery", [dict(early_error, text_delta="partial"), active, done]),
+            ("error after activity", [active, early_error, done]),
+            ("response error", [early_error, dict(active, state="ERROR"), done]),
+            ("unfinished tool", [early_error, tool, done]),
+            ("failed tool", [early_error, dict(tool, state="ERROR"), done]),
+            ("child", [early_error, dict(tool, step_type="subagent"), done]),
+        ):
+            with self.subTest(label=label), self.assertRaises(provider_runner.ProviderFailure) as failure:
+                read(steps)
+            self.assertFalse(failure.exception.before_work)
+        with self.assertRaises(provider_runner.ProviderFailure) as failure:
+            read([early_error, active, done], dict(terminal, status="ERROR"), exit_code=1)
+        self.assertFalse(failure.exception.before_work)
+
+    def test_json_envelope_reads_structured_output_and_rejects_errors(self):
+        """JSON support preserves generated data and still honors the terminal status."""
+        report = dict(status="SUCCESS", response="", structured_output={"result": "value"}, num_turns=1)
+        self.assertEqual(json.loads(provider_runner.parse_result("agy", 0, json.dumps(report), "")),
+                         {"result": "value"})
+        with self.assertRaises(provider_runner.ProviderFailure):
+            provider_runner.parse_result("agy", 0, json.dumps(dict(report, status="ERROR")), "")
+
+    def test_only_matching_first_request_rejections_can_retry(self):
+        """Code and status alone cannot authorize a retry after output or tool activity."""
+        for code, status, category in ((401, "UNAUTHENTICATED", "authentication"), (404, "NOT_FOUND", "model-unavailable"),
+                                       (429, "RESOURCE_EXHAUSTED", "quota")):
+            detail = f"agent executor error: generating and executing: Error {code}, Message: Test, Status: {status}, Details: []"
+            result = dict(status="ERROR", response="", error=detail, num_turns=1, usage=USAGE, finished_reason="error")
+            diagnostic = "AGY_ERROR: " + json.dumps(dict(error_code=code, status=status, code_kind="http", short_error=detail))
+            first_error = dict(state="DONE", step_type="error_message", step_index=1)
+            for step, stderr, expected in ((first_error, diagnostic, True), (first_error, "", False),
+                                            (first_error, diagnostic.replace("Test", "Other"), False),
+                                            (dict(first_error, text_delta="partial"), diagnostic, False)):
+                with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                    agy_result.final_message(events(steps=[step], result=result), 1, stderr, ROUTE["model"],
+                                             "/private/work", set(), {})
+                self.assertEqual(failure.exception.before_work, expected)
+                if expected:
+                    self.assertEqual(failure.exception.category, category)
+
+    def test_local_model_and_effort_rejections_require_zero_usage(self):
+        """CLI selection failures carry no conversation, tool call or model request."""
+        for detail, category in (
+            ("model unknown is not recognized as a known model or custom model in settings", "model-unavailable"),
+            ("--model gemini-4-neon-low conflicts with --effort=high", "unsupported"),
+            ("--effort=high is not supported for model gemini-fixture", "unsupported"),
+        ):
+            result = dict(conversation_id="", status="ERROR", response="", num_turns=0, usage=USAGE,
+                          finished_reason="error", error=f"invalid model selection (--model \"id\" --effort \"high\"): {detail}")
+            for total in (0, 1):
+                stream = io.BytesIO(json.dumps(dict(event="result", result=dict(result, usage=USAGE | {
+                    "total_tokens": total,
+                }))).encode())
+                with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                    agy_result.final_message(stream, 1, "", ROUTE["model"], "/private/work", set(), {})
+                self.assertEqual((failure.exception.category, failure.exception.before_work), (category, total == 0))
+
+
+FAKE_AGY = r'''
+import json, os, pathlib, stat, subprocess, sys, time
+
+if sys.argv[1:] == ["--version"]:
+    print("1.5.30")
+    sys.exit()
+home = pathlib.Path(os.environ["HOME"])
+assert pathlib.Path.cwd() == home / "work"
+profile = home / ".gemini"
+native = profile / "antigravity-cli"
+settings = json.loads((native / "settings.json").read_text())
+assert settings["permissions"]["allow"] == ["mcp(scope/*)"]
+assert "command(*)" in settings["permissions"]["deny"]
+assert not {"GOOGLE_API_KEY", "ANTHROPIC_API_KEY",
+            "ANTIGRAVITY_CONVERSATION_ID", "DBUS_SESSION_BUS_ADDRESS"} & os.environ.keys()
+model = "gemini-4-neon-low"
+expected_key = "fixture-gemini-key"
+if settings.get("customModelsConfig"):
+    model = "agent-box-external"
+    expected_key = "private-agy-key"
+    assert settings["customModelsConfig"] == {"customModels": {
+        model: {"modelName": "gemini-api://actor", "label": model},
+    }}
+    assert os.environ["GOOGLE_GEMINI_BASE_URL"] == "https://api.example/gateway"
+    assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    assert not list(native.glob("*oauth*"))
+    assert sys.argv[10:] == ["--effort", "low"]
+    assert expected_key not in str(sys.argv) and expected_key not in str(settings)
+else:
+    assert "GOOGLE_GEMINI_BASE_URL" not in os.environ
+if sys.argv[1:] == ["login", "--status"]:
+    assert "GEMINI_API_KEY" not in os.environ and "modelProvider" not in settings
+    token = native / "antigravity-oauth-token"
+    assert token.read_text() == "fixture-oauth-token"
+    assert stat.S_IMODE(token.stat().st_mode) == 0o600
+    token.write_text("refreshed-disposable-copy")
+    sys.exit()
+assert sys.argv[1:10] == ["--input-format", "stream-json", "--output-format", "stream-json",
+                         "--disable-slash-commands", "--model", model, "--agent", "scope"]
+assert sys.argv[10:] in ([], ["--effort", "low"])
+if settings.get("modelProvider") == "gemini":
+    assert os.environ["GEMINI_API_KEY"] == expected_key
+lines = sys.stdin.readlines()
+assert len(lines) == 1
+request, = map(json.loads, lines)
+assert request["event"] == "user"
+action = request["message"]["content"].splitlines()[-1]
+def emit(event, payload, **fields):
+    print(json.dumps(dict({event: payload}, event=event, **fields)), flush=True)
+def step(kind, state, index=2, **fields):
+    emit("step_update", dict(conversation_id="test", step_type=kind, state=state, step_index=index, **fields))
+started_model = "actor" if action == "wrong-alias" else model
+emit("init", dict(model=started_model, cwd=os.getcwd(), agent="scope", tools=["run_command"]), conversation_id="test")
+step("user_input", "DONE", index=0)
+if action in ("allowed", "outside"):
+    scope = json.loads((profile/"config/mcp_config.json").read_text())["mcpServers"]["scope"]
+    assert "excludeDefaultComponents: true" in (profile/"config/agents/scope.md").read_text()
+    args = dict(entry="allowed.txt" if action == "allowed" else "../outside.txt", text="written")
+    info = dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName="save_file", Arguments=args))
+    step("tool", "ACTIVE", tool_name="call_mcp_tool", tool_info=info)
+    query = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="save_file", arguments=args))
+    completed = subprocess.run([scope["command"], *scope["args"]], input=json.dumps(query) + "\n",
+                               text=True, capture_output=True, check=True)
+    refused = json.loads(completed.stdout)["result"].get("isError", False)
+    assert refused is (action == "outside")
+    step("tool", "DONE", tool_name="call_mcp_tool", tool_info=info)
+elif action == "child":
+    step("subagent", "ERROR", tool_name="invoke_subagent")
+elif action in ("rejected", "resumed", "timeout"):
+    step("error_message", "DONE", index=1)
+    if action == "timeout":
+        time.sleep(30)
+    if action == "rejected":
+        error = "agent executor error: generating and executing: Error 429, Message: Test, Status: RESOURCE_EXHAUSTED, Details: []"
+        print("AGY_ERROR: " + json.dumps(dict(error_code=429, code_kind="http",
+                                              status="RESOURCE_EXHAUSTED", short_error=error)), file=sys.stderr)
+        usage = dict(input_tokens=0, output_tokens=0, thinking_tokens=0, cache_read_tokens=0, total_tokens=0)
+        emit("result", dict(conversation_id="test", status="ERROR", response="", error=error,
+                            finished_reason="error", num_turns=1, usage=usage))
+        sys.exit(1)
+    step("agent_response", "ACTIVE")
+output = "final " + os.environ.get("GEMINI_API_KEY", "")
+step("agent_response", "DONE", text_delta=output)
+emit("result", dict(conversation_id="test", status="SUCCESS", response=output, num_turns=1))
+'''
+
+
+class AntigravityManagedTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        self.native = self.base / ".gemini"
+        self.settings = paths.agy_settings_path(self.native)
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text('{"modelProvider":"gemini","customModels":[{"name":"should-not-load"}]}')
+        binary = self.base / "agy"
+        binary.write_text(f"#!{sys.executable}\n" + FAKE_AGY)
+        binary.chmod(0o700)
+        self.enterContext(patch.object(paths, "CONTAINER_AGY_ROOT", self.native))
+        self.enterContext(patch.object(agy, "in_managed_workspace", return_value=False))
+        self.enterContext(patch.dict(os.environ, dict(
+            PATH=str(self.base) + os.pathsep + os.defpath, GEMINI_API_KEY="fixture-gemini-key",
+            GOOGLE_API_KEY="other-key", GOOGLE_GEMINI_BASE_URL="https://example.invalid",
+            ANTHROPIC_API_KEY="other-provider-key", ANTIGRAVITY_CONVERSATION_ID="parent",
+            DBUS_SESSION_BUS_ADDRESS="fixture-session")))
+        self.route = dict(ROUTE, assignment={"writes": ["allowed.txt"]})
+
+    def test_named_agy_uses_private_billing_and_rejects_a_wrong_result_alias(self):
+        """The named route never opens native billing and only accepts its configured CLI alias."""
+        config = agy_config()
+        self.settings.write_text('{"modelProvider":"unsupported-live-profile"}')
+        token = paths.agy_oauth_paths(self.native)[0]
+        token.write_text("native-oauth-token")
+        route = dict(self.route, model="actor", api_provider="lab")
+        diagnostics = {}
+        with patch("agent_box.config.effective_config", return_value=config):
+            provider_runner.preflight(route)
+            self.assertEqual(provider_runner.run(route, "scout", self.repo, "named", timeout=10,
+                                                 diagnostics=diagnostics), "final <redacted credential>")
+            for action, category in (("wrong-alias", "invalid-report"), ("child", "denied")):
+                with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as failure:
+                    provider_runner.run(route, "scout", self.repo, action, timeout=10)
+                self.assertEqual(failure.exception.category, category)
+                self.assertFalse(failure.exception.before_work)
+        self.assertEqual(token.read_text(), "native-oauth-token")
+        self.assertIn("unsupported-live-profile", self.settings.read_text())
+        self.assertNotIn("private-agy-key", json.dumps(diagnostics))
+
+    def test_scope_server_shares_exclusive_worker_lock_and_enforces_paths(self):
+        """The private CLI may write its grant through MCP while an escape invalidates the answer."""
+        with (self.base / "writer-lock").open("w") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            options = dict(timeout=10, work_fds=(lock.fileno(),))
+            self.assertEqual(provider_runner.run(self.route, "worker", self.repo, "Glück\nallowed", **options),
+                             "final <redacted credential>")
+            self.assertEqual((self.repo / "allowed.txt").read_text(), "written")
+            with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                provider_runner.run(self.route, "worker", self.repo, "outside", **options)
+            self.assertEqual(failure.exception.category, "denied")
+            self.assertFalse((self.base / "outside.txt").exists())
+
+    def test_child_denial_and_timeout_cannot_fall_back(self):
+        """Exit zero after a child dispatch and an interrupted run have no usable verdict."""
+        for prompt, category in (("child", "denied"), ("timeout", "timeout")):
+            with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                provider_runner.run(self.route, "scout", self.repo, prompt, timeout=0.5)
+            self.assertEqual((failure.exception.category, failure.exception.before_work), (category, False))
+
+    def test_quota_rejection_switches_providers_but_cli_recovery_and_timeout_do_not(self):
+        """A retry inside agy and a timeout after rejection are distinct from a pre-work fallback."""
+        config = Config().workflow
+        config.scout.models = [ROUTE, dict(provider="codex", model="gpt-5.5", effort="default")]
+        selected = select(config, "scout", None)
+        for prompt, providers in (("rejected", ["agy", "codex"]), ("resumed", ["agy"]), ("timeout", ["agy"])):
+            with self.subTest(prompt=prompt):
+                def run(route, *args, **kwargs):
+                    if route["provider"] == "agy":
+                        kwargs["timeout"] = 0.5 if prompt == "timeout" else 10
+                        return provider_runner.run(route, *args, **kwargs)
+                    return "fallback"
+
+                with patch.object(workflow, "run", side_effect=run) as launch:
+                    if prompt == "timeout":
+                        with self.assertRaises(workflow.ProviderFailures) as failure:
+                            workflow.execute(config, selected, "scout", self.repo, prompt)
+                        self.assertEqual(failure.exception.failures[0]["category"], "timeout")
+                    else:
+                        reply = workflow.execute(config, selected, "scout", self.repo, prompt)
+                        self.assertEqual(reply["route"]["provider"], providers[-1])
+                        self.assertEqual([record["category"] for record in reply["failures"]],
+                                         ["quota"] if prompt == "rejected" else [])
+                self.assertEqual([call.args[0]["provider"] for call in launch.call_args_list], providers)
+                self.assertTrue(all(call.args[0]["scope_required"] for call in launch.call_args_list))
+
+    def test_missing_gemini_key_cannot_select_the_oauth_account(self):
+        """Explicit Gemini billing must fail before the prompt without its own key."""
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), self.assertRaises(provider_runner.ProviderFailure) as failure:
+            provider_runner.run(self.route, "scout", self.repo, "no prompt", timeout=10)
+        self.assertEqual((failure.exception.category, failure.exception.before_work), ("authentication", True))
+
+    def test_oauth_is_copied_without_modifying_native_files(self):
+        """A provider refresh in the disposable profile must leave native files intact."""
+        self.settings.write_text("{}")
+        token, _ = paths.agy_oauth_paths(self.native)
+        token.write_text("fixture-oauth-token")
+        self.assertEqual(provider_runner.run(self.route, "scout", self.repo, "oauth", timeout=10), "final ")
+        self.assertEqual(token.read_text(), "fixture-oauth-token")
+        with tempfile.NamedTemporaryFile(dir=self.base) as outside:
+            token.unlink()
+            token.symlink_to(outside.name)
+            with self.assertRaises(provider_runner.ProviderFailure) as failure:
+                provider_runner.run(self.route, "scout", self.repo, "oauth", timeout=10)
+            self.assertEqual(failure.exception.category, "configuration")
+
+    def test_mixed_candidate_list_keeps_scope_after_reserve_filter(self):
+        """An exhausted Antigravity candidate cannot relax another CLI's review grants."""
+        config = Config().workflow
+        config.review.models = [ROUTE, dict(provider="codex", model="gpt-5.5", effort="default"),
+                                dict(provider="claude", model="claude-sonnet-4-6", effort="default")]
+        window = dict(reset_at=20, remaining=0, models=[])
+        selected = select(config, "reviewer", None, {"agy": {"windows": [window]}}, now=10)
+        self.assertEqual(selected["provider"], "codex")
+        self.assertTrue(selected["scope_required"])
+        self.assertEqual(workflow.session_provider(), "agy")
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "nested"}):
+            self.assertIsNone(workflow.session_provider())
+        with patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "quota")) as run:
+            with self.assertRaises(workflow.ProviderFailures):
+                workflow.execute(config, selected, "reviewer", self.repo, "review")
+            self.assertEqual(run.call_count, 1)
+            self.assertTrue(run.call_args.args[0]["scope_required"])
+        with patch.object(workflow, "run", side_effect=[
+            provider_runner.ProviderFailure("initial rejection", "quota", stage="initial-rejection"), {"verdict": "PASS"}
+        ]) as run:
+            reply = workflow.execute(config, selected, "reviewer", self.repo, "review")
+            self.assertEqual(reply["route"]["provider"], "claude")
+            self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))

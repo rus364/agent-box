@@ -2,14 +2,17 @@
 import copy
 from dataclasses import asdict, dataclass, field
 import json
+import posixpath
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
+from . import agy
 from .errors import AgentBoxError
 
 EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 MCODE_FORMATS = ('openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai')
-API_EFFORTS = {'mcode': ('default', 'low', 'medium', 'high', 'xhigh'), 'codex': EFFORTS, 'claude': ('default', 'low', 'medium', 'high', 'xhigh', 'max')}
+API_EFFORTS = {'mcode': ('default', 'low', 'medium', 'high', 'xhigh'), 'codex': EFFORTS,
+               'claude': ('default', 'low', 'medium', 'high', 'xhigh', 'max'), 'agy': agy.EXTERNAL_EFFORTS}
 CODEX_OWNED_CONFIG = {'model', 'model_provider', 'model_providers', 'model_catalog_json',
                       'forced_login_method', 'cli_auth_credentials_store', 'chatgpt_base_url',
                       'profiles', 'profile'}
@@ -118,6 +121,8 @@ def valid_model(model, cli=None):
     """A configured ID never carries ``[1m]``; Claude accepts it on an explicit launch ID."""
     if cli == 'mcode':
         return isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*(?:#(?:thinking|none-thinking))?', model) is not None
+    if cli == 'agy':
+        return agy.valid_external_model(model)
     suffix = r'(?:\[1m\])?' if cli == 'claude' else ''
     return isinstance(model, str) and re.fullmatch(r'~?[A-Za-z0-9][A-Za-z0-9._:/-]*' + suffix, model) is not None
 
@@ -127,6 +132,7 @@ CLI_MODEL_DEFAULTS = {
                   supports_reasoning_summaries=False, metadata={}),
     'claude': dict(auto_compact_token_limit=0, env={}),
     'mcode': {},
+    'agy': {},
 }
 SHARED_DEFAULTS = dict(effort='default', supported_efforts=[], context_window=0,
                        max_output_tokens=0, input_modalities=['text'])
@@ -192,7 +198,7 @@ def cli_settings(spec, cli):
         flat['effort_unavailable'] = True
     if cli == 'codex':
         flat['input_modalities'] = spec['input_modalities']
-    elif cli == 'mcode':
+    elif cli in ('mcode', 'agy'):
         flat['input_modalities'] = spec['input_modalities']
         flat['env'] = {}
     else:
@@ -230,7 +236,7 @@ def parse_env(value, path, cli):
         raise AgentBoxError(f'Invalid external provider configuration: {path} must be an environment object')
     for key, item in value.items():
         if (not isinstance(key, str) or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key) is None
-                or not isinstance(item, str) or '\0' in item or key in reserved
+                or not isinstance(item, str) or '\0' in item or key in reserved or agy.api_environment_name(key)
                 or key.startswith(('AGENT_BOX_', 'ANTHROPIC_DEFAULT_', 'CLAUDE_CODE_OAUTH_',
                                    'CLAUDE_CODE_USE_', 'CLAUDE_CODE_API_KEY_'))
                 or 'REMOTE_CONTROL' in key):
@@ -251,7 +257,7 @@ def model_default_effort(endpoint, spec, cli, model):
         return None
     if spec['effort'] != 'default':
         return spec['effort']
-    if cli == 'mcode':
+    if cli in ('mcode', 'agy'):
         return None
     if cli == 'claude':
         if 'CLAUDE_CODE_EFFORT_LEVEL' in spec['env']:
@@ -273,6 +279,8 @@ def model_effort_error(endpoint, model, cli, effort):
                            or endpoint.api_format == 'google-generative-ai' and effort == 'xhigh'
                            or model.endswith('#none-thinking') and (effort or spec.get('reasoning_required'))):
         return 'MiniMax effort or variant conflicts with model settings'
+    if cli == 'agy' and effort is not None and effort not in API_EFFORTS[cli]:
+        return f'Unsupported Antigravity external effort; use {", ".join(API_EFFORTS[cli])}'
     if (spec.get('reasoning_required') and effort == 'none'
             or (spec['supported_efforts'] or spec.get('effort_unavailable'))
             and effort not in (None, 'default') and effort not in spec['supported_efforts']):
@@ -377,6 +385,7 @@ class ExternalProvider:
     codex: CodexEndpoint = field(default_factory=CodexEndpoint)
     claude: Endpoint = field(default_factory=Endpoint)
     mcode: MCodeEndpoint = field(default_factory=MCodeEndpoint)
+    agy: Endpoint = field(default_factory=Endpoint)
     model_defaults: dict = field(default_factory=lambda: copy.deepcopy(SHARED_DEFAULTS))
 
     def to_dict(self):
@@ -385,6 +394,33 @@ class ExternalProvider:
             del data[cli]['models']
             del data[cli]['fallback']
         return data
+
+
+def http_endpoint(url):
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        # urlsplit separates components but does not validate URI syntax.
+        if (parsed.scheme not in {"http", "https"} or not host
+                or parsed.username is not None or parsed.password is not None
+                or "?" in url or "#" in url or "\\" in url or "%" in host
+                or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+                or any(c in host for c in '<>"{}|^`')):
+            raise ValueError
+        parsed.port
+    except ValueError:
+        # urllib's error text can contain part of the original URL.
+        raise ValueError("must be HTTP(S), without credentials, query or fragment") from None
+    return parsed
+
+
+def agy_endpoint_base(url):
+    parsed = http_endpoint(url)
+    base = url.rstrip('/')
+    version = posixpath.basename(posixpath.normpath(unquote(parsed.path)))
+    if re.fullmatch(r'v[0-9]+(?:alpha[0-9]*|beta[0-9]*)?', version, re.I):
+        raise ValueError('must be versionless; Antigravity adds /v1beta')
+    return base
 
 
 def parse_connections(data):
@@ -432,25 +468,19 @@ def parse_connections(data):
                 invalid(f"{path}.{cli}.url")
             if url:
                 try:
-                    parsed = urlsplit(url)
-                    # urlsplit separates components but does not validate URI syntax.
-                    host = parsed.hostname or ""
-                    valid = (parsed.scheme in {"http", "https"} and host
-                             and parsed.username is None and parsed.password is None
-                             and "?" not in url and "#" not in url and "\\" not in url
-                             and "%" not in host
-                             and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
-                             and not any(c in host for c in '<>"{}|^`'))
-                    parsed.port
-                except ValueError:
-                    valid = False
-                if not valid:
-                    invalid(f"{path}.{cli}.url must be HTTP(S), without credentials, query or fragment")
+                    if cli == 'agy':
+                        url = agy_endpoint_base(url)
+                    else:
+                        http_endpoint(url)
+                except ValueError as exc:
+                    invalid(f'{path}.{cli}.url {exc}')
             models = cli_models(spec.models, cli, spec.model_defaults)
             default = endpoint.get('default_model', '')
             if not isinstance(default, str) or default and default not in models:
                 invalid(f'{path}.{cli}.default_model must name a configured model')
             env = parse_env(endpoint.get('env', {}), f'{path}.{cli}.env', cli)
+            if cli == 'agy' and env:
+                invalid(f'{path}.agy: leave env empty')
             if cli == 'codex':
                 parsed_endpoint = CodexEndpoint(url, models, default, env,
                     codex_options(endpoint.get('provider_options', {}), f'{path}.codex.provider_options', provider=True),
@@ -467,7 +497,7 @@ def parse_connections(data):
                         # Keep shared discovery intact for other CLIs and preserve
                         # the supported list for explicit requests on this route.
                         models[model]['effort'] = 'default'
-                if (url or cli != 'mcode') and model_effort_error(parsed_endpoint, model, cli, 'default'):
+                if (url or cli not in ('mcode', 'agy')) and model_effort_error(parsed_endpoint, model, cli, 'default'):
                     invalid(f'{path}.{cli}.models: default effort is not supported')
             setattr(spec, cli, parsed_endpoint)
         result[name] = spec
