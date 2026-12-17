@@ -285,20 +285,23 @@ esac
                     else:
                         self.assertEqual(explicit, automatic)
 
-    def test_only_desktop_probes_the_local_remote_control_fallback(self):
-        """Remote Control sees original options; a Desktop fallback can isolate its local daemon."""
+    def test_only_the_local_remote_control_fallback_uses_the_requested_daemon_probe(self):
+        """Remote Control receives the original options, and the local fallback can isolate Stop hooks."""
         config = Config()
         config.agents.codex.remote_control = True
         for container in (True, False):
-            for desktop in (True, False):
+            for isolate in (True, False):
                 command = ["codex", "--profile", "work"]
-                wrapped = runtime.remote_control_command(command, "codex", config, container=container, herdr_desktop=desktop)
-                with (mock.patch.object(rc, "wait_for_client", return_value=0) as launch,
+                wrapped = runtime.remote_control_command(
+                    command, "codex", config, container=container, codex_no_daemon=isolate)
+                with (mock.patch.object(rc, "codex_commands", side_effect=rc.Unavailable("fixture fallback")) as remote,
+                      mock.patch.object(rc, "wait_for_client", return_value=0) as launch,
                       mock.patch("agent_box.herdr.codex_args", return_value=["codex", "--no-daemon", *command[1:]]) as probe,
                       contextlib.redirect_stderr(io.StringIO())):
                     rc.main(wrapped[wrapped.index("_session") + 1:])
-                    self.assertEqual(probe.called, desktop)
-                    self.assertEqual("--no-daemon" in launch.call_args.args[0], desktop)
+                    remote.assert_called_once_with(command)
+                    self.assertEqual(probe.called, isolate)
+                    self.assertEqual("--no-daemon" in launch.call_args.args[0], isolate)
 
     def test_local_fallback_alone_receives_checkout_handoff_grants(self):
         """Failure to start Remote Control must preserve the privileges of the actual local session."""
@@ -971,7 +974,7 @@ class CodexLifecycleTests(unittest.TestCase):
         """An unpaired user keeps local checkout grants when the code request stalls."""
         release = self.home / 'pairing-release'
         roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
-        process = self.launch('fixture input', session_options=['--herdr-fallback', '--local-handoffs', *roots],
+        process = self.launch('fixture input', session_options=['--no-daemon-fallback', '--local-handoffs', *roots],
                               RC_TEST_PROBE_METHOD='remoteControl/pairing/start',
                               RC_TEST_PROBE_RELEASE_FILE=str(release))
         self.assertEqual(process.wait(timeout=8), 23)
@@ -1024,7 +1027,7 @@ class CodexLifecycleTests(unittest.TestCase):
     def test_explicit_remote_control_timeout_falls_back_with_checkout_grants(self):
         """A timed-out pairing request still gives the local CLI the verified workflow directories."""
         roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
-        process = self.launch('fixture input', session_options=['--herdr-fallback', '--wait-for-connection',
+        process = self.launch('fixture input', session_options=['--no-daemon-fallback', '--wait-for-connection',
                                                                 '--local-handoffs', *roots],
                               connect_timeout=0.5, RC_TEST_STATUSES='connecting', RC_TEST_BLOCK_STATUS='1')
         self.assertEqual(process.wait(timeout=8), 23)
@@ -1135,7 +1138,7 @@ class CodexLifecycleTests(unittest.TestCase):
                                   SESSION_TEMP_ROOT=self.home),
               mock.patch.object(rc.Thread, 'start', side_effect=RuntimeError('private diagnostic')) as start,
               contextlib.redirect_stderr(io.StringIO()) as stderr):
-            status = rc.run_codex([str(self.fake), 'fixture input'], roots, herdr_fallback=True)
+            status = rc.run_codex([str(self.fake), 'fixture input'], roots, no_daemon_fallback=True)
 
         self.assertEqual(status, 23)
         start.assert_called_once()
@@ -1180,7 +1183,7 @@ class CodexLifecycleTests(unittest.TestCase):
               mock.patch.object(rc.host_k3s, 'popen', side_effect=capture_server),
               mock.patch.object(rc, 'connected_status', side_effect=finish_initial_probe),
               contextlib.redirect_stderr(io.StringIO()) as stderr):
-            status = rc.run_codex([str(self.fake), 'fixture input'], roots, herdr_fallback=True)
+            status = rc.run_codex([str(self.fake), 'fixture input'], roots, no_daemon_fallback=True)
 
         self.assertEqual(status, 23)
         client, = [event for event in self.events() if event['kind'] == 'client']
@@ -1227,7 +1230,7 @@ class CodexLifecycleTests(unittest.TestCase):
                       mock.patch.object(rc.host_k3s, 'popen', side_effect=capture_server) as launch,
                       mock.patch.object(stderr, 'write', side_effect=write_notice),
                       contextlib.redirect_stderr(stderr)):
-                    status = rc.run_codex([str(self.fake), 'fixture input'], roots, herdr_fallback=True,
+                    status = rc.run_codex([str(self.fake), 'fixture input'], roots, no_daemon_fallback=True,
                                           wait_for_connection=wait_for_connection)
 
                 self.assertEqual(status, 23)
@@ -1247,7 +1250,7 @@ class CodexLifecycleTests(unittest.TestCase):
     def test_ineligible_transport_falls_back_with_desktop_and_checkout_grants(self):
         """An ineligible status must respect the selected local launch path on its first poll."""
         roots = [str(self.home / kind) for kind in ('workspaces', 'plan-sync')]
-        process = self.launch('fixture input', session_options=['--herdr-fallback', '--local-handoffs', *roots],
+        process = self.launch('fixture input', session_options=['--no-daemon-fallback', '--local-handoffs', *roots],
                               RC_TEST_STATUSES='disabled')
         self.assertEqual(process.wait(timeout=8), 23)
         self.assertEqual([event['state'] for event in self.events() if event['kind'] == 'status'], ['disabled'])

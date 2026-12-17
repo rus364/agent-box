@@ -95,26 +95,15 @@ class MixedEntryRemovalTests(unittest.TestCase):
             self.assertEqual(
                 [h["command"] for h in entries[0]["hooks"]], ["my-notification-hook"])
 
-    def test_entry_metadata_survives_partial_removal(self):
-        """matcher and any other unrelated fields on a surviving entry must
-        be preserved exactly, not reconstructed."""
+    def test_customized_group_survives_removal(self):
+        """Group metadata makes the notification entry user-owned."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
-            path.write_text(json.dumps({"hooks": {"Notification": [{
-                "matcher": "permission_prompt",
-                "timeout": 30,
-                "statusMessage": "Running checks...",
-                "once": True,
-                "hooks": [
-                    {"type": "command", "command": notify.NOTIFY_COMMAND},
-                    {"type": "command", "command": "my-user-handler"},
-                ],
-            }]}}))
+            group = notify.hook_entry("permission_prompt") | {"statusMessage": "Running checks..."}
+            settings = {"hooks": {"Notification": [group]}}
+            path.write_text(json.dumps(settings))
             notify.remove_claude_notify_hooks(path)
-            entry = json.loads(path.read_text())["hooks"]["Notification"][0]
-            self.assertEqual(entry["timeout"], 30)
-            self.assertEqual(entry["statusMessage"], "Running checks...")
-            self.assertEqual(entry["once"], True)
+            self.assertEqual(json.loads(path.read_text()), settings)
 
     def test_entry_dropped_entirely_when_every_handler_is_owned(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -303,6 +292,25 @@ class StatuslineReconcileTests(unittest.TestCase):
                 claude_settings.reconcile_claude_settings(self.path, notifications=True, statusline=True, herdr_desktop=True)
         self.assertEqual(writes.call_count, 1)
         self.assertEqual(self.read(), edit)
+
+    def test_customized_handlers_survive_apply_removal_and_reenable_without_duplicates(self):
+        """The settings reconciler used by apply and uninstall owns only the original handler shape."""
+        elicitation = notify.hook_entry("elicitation_dialog")
+        elicitation["hooks"][0]["timeout"] = 30
+        idle = notify.hook_entry("idle_prompt")
+        idle["hooks"][0]["timeout"] = 60
+        unchanged_idle = notify.hook_entry("idle_prompt")
+        permission = notify.hook_entry("permission_prompt")
+        self.write({"hooks": {"Notification": [elicitation, idle, unchanged_idle, permission]}})
+
+        for enabled in (True, False, True, True):
+            with self.subTest(enabled=enabled):
+                claude_settings.reconcile_claude_settings(
+                    self.path, notifications=enabled, statusline=None, herdr_desktop=False)
+                hooks = self.read()["hooks"]
+                self.assertEqual(hooks["Notification"], [elicitation, idle, permission] if enabled else [elicitation, idle])
+                self.assertEqual(hooks.get("Stop", []), [notify.hook_entry()] if enabled else [])
+                self.assertEqual(hooks.get("StopFailure", []), [notify.hook_entry()] if enabled else [])
 
     def test_the_combined_reconciler_can_take_both_back_out(self):
         self.write({"model": "opus"})

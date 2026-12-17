@@ -477,7 +477,10 @@ def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, cleanup_er
         blocked = blocked_hook_entry(snapshot[1])
         if blocked is not None:
             message = f"{label}: preserved non-regular hook file {path}"
-            if cleanup_errors is not None:
+            # With no Desktop registration or notification install, a user
+            # symlink need not be repaired for refresh to proceed.
+            unused_link = enabled is None and notifications is False and stat.S_ISLNK(snapshot[1].st_mode)
+            if cleanup_errors is not None and not unused_link:
                 cleanup_errors.append(message)
             return ([message] if enabled or notifications else []), blocked
         if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, codex_notify=notifications,

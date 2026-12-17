@@ -137,7 +137,7 @@ class ExternalProcessTests(unittest.TestCase):
                 _, env = ext.prepare([agent], 'deepseek', agent, external_config(), temp, inherited)
                 self.assertTrue(IDENTITY_ENV.isdisjoint(env))
 
-    def test_desktop_external_codex_probes_the_provider_executable_after_path_override(self):
+    def test_external_codex_daemon_probe_uses_the_provider_executable_after_path_override(self):
         """The provider's PATH may pick an older binary than the caller's PATH."""
         config = external_config()
         endpoint = config.agents.external_apis["deepseek"].codex
@@ -158,7 +158,7 @@ class ExternalProcessTests(unittest.TestCase):
                     f"else: Path({str(launched)!r}).write_text(json.dumps(sys.argv[1:]))\n")
                 provider.chmod(0o700)
                 endpoint.env["PATH"] = str(after)
-                command = runtime.external_command(["codex"], "codex", "deepseek", container=True, herdr_desktop=True)
+                command = runtime.external_command(["codex"], "codex", "deepseek", container=True, codex_no_daemon=True)
                 with (patch("agent_box.config.effective_config", return_value=config),
                       patch.dict(os.environ, {"PATH": str(before)})):
                     self.assertEqual(ext.main(command[command.index("_external") + 1:]), 0)

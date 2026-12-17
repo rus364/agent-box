@@ -3902,12 +3902,24 @@ def launch_in_workspace_container(
 PRESSURE_REAP_OPT_OUT = "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP"
 
 
+def notification_opt_out(config, environment):
+    off = notify_module.NOTIFY_OFF_ENV
+    return (getattr(config, "_launch", {}).get("notify") is False
+            or bool(config.box.env.set.get(off, environment.get(off))))
+
+
+def codex_notification_session(config, rest, env, *, granted):
+    """Codex Stop hooks inherit the shared server's first client environment."""
+    return interactive_terminal("codex", rest) and (
+        granted or config.host.notifications.usable or notification_opt_out(config, env)
+        or ("AGENT_BOX_RUNTIME_CONFIG" in env and NOTIFY_CREDENTIALS.is_file())
+    )
+
+
 def session_notifications(config, agent, rest, *, host_env=None):
     """Choose one complete grant before any literal session environment overrides."""
     env = os.environ if host_env is None else host_env
-    off = notify_module.NOTIFY_OFF_ENV
-    if (agent not in NOTIFICATION_AGENTS or getattr(config, "_launch", {}).get("notify") is False
-            or config.box.env.set.get(off, env.get(off))):
+    if agent not in NOTIFICATION_AGENTS or notification_opt_out(config, env):
         return {}
     session = (is_claude_session_invocation(rest) if agent == "claude"
                else host_interactive_invocation(agent, rest, batch=True))
@@ -4418,8 +4430,11 @@ def _runtime_main(
             warn(f"personal browser unavailable: {exc}")
             personal_dir = None
     extra_env = []
+    off = notify_module.NOTIFY_OFF_ENV
     if getattr(config, "_launch", {}).get("notify") is False:
-        extra_env += [f"{notify_module.NOTIFY_OFF_ENV}=1"]
+        extra_env.append(f"{off}=1")
+    elif agent == "codex" and off not in config.box.env.set and (inherited_off := os.environ.get(off)):
+        extra_env.append(f"{off}={inherited_off}")
     snapshot = session_runtime(config, runtime_state=runtime_state)
     snapshot_root, snapshot_destination, _ = tracker_mounts(config, runtime_state)[0]
     snapshot_target = snapshot_destination / snapshot.relative_to(snapshot_root)
@@ -4443,6 +4458,10 @@ def _runtime_main(
         proxy = {AGENT_PROXY_FILE: str(CONTAINER_LAUNCH_ENV / path.name)}
     try:
         notifications = session_notifications(config, agent, rest) if session_tools else {}
+        codex_no_daemon = agent == "codex" and (
+            herdr_terminal or codex_notification_session(config, rest, os.environ, granted=bool(notifications))
+        )
+        probe_local_codex = codex_no_daemon and not (codex_remote or api_provider)
         if agent == "shell":
             command = ["bash", "--login", *rest]
         elif agent == "doctor":
@@ -4522,10 +4541,10 @@ def _runtime_main(
             if api_provider:
                 # Restore pane or direct settings before resolving the named
                 # connection so a user overlay cannot replace its account.
-                command = external_command(command, agent, api_provider, container=True, herdr_desktop=herdr_terminal)
+                command = external_command(command, agent, api_provider, container=True, codex_no_daemon=codex_no_daemon)
             elif remote:
                 prefix = remote_control_command([], agent, config, container=True, fallback_roots=roots,
-                                                herdr_desktop=herdr_terminal,
+                                                codex_no_daemon=codex_no_daemon,
                                                 wait_for_connection=options.overrides.get("remote-control") is True)
             if agent == "agy" and notifications and interactive_terminal(agent, rest) and not (prefix or herdr_key):
                 prefix = [*BOX_HELPER, "_session", "agy", "--notify-only"]
@@ -4559,7 +4578,7 @@ def _runtime_main(
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
                 policy.append("TERM_PROGRAM=ghostty")
             invocation = [item for item in invocation + policy if item.partition("=")[0] not in herdr.PRIVATE_ENV]
-            if herdr_terminal and agent == "codex" and not codex_remote and not api_provider:
+            if probe_local_codex:
                 # Probe the admitted binary, including an explicit PATH, without
                 # staging or executing the box's Desktop code.
                 path_flags = [f"--env={item}" for item in invocation if item.partition("=")[0] == "PATH"]
@@ -4643,7 +4662,7 @@ def _runtime_main(
         if fresh_codex and not scoped_git:
             source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
             codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
-        if scoped_git or agy_git or herdr_terminal:
+        if scoped_git or agy_git or herdr_terminal or probe_local_codex:
             try:
                 rc = launch_in_workspace_container(spec, workspace, prepare_invocation=box_invocation, **launch_args)
             finally:
@@ -6056,13 +6075,16 @@ def _host_main(
             command = agy_bridge.command(command, browsers)
         for name in herdr.PRIVATE_ENV:
             env.pop(name, None)
-        if herdr_terminal and agent == "codex" and not api_provider and not (remote and config.agents.codex.remote_control):
+        codex_no_daemon = agent == "codex" and (
+            herdr_terminal or codex_notification_session(config, rest, env, granted=bool(notifications))
+        )
+        if codex_no_daemon and not api_provider and not (remote and config.agents.codex.remote_control):
             command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
         if api_provider:
-            command = external_command(command, agent, api_provider, container=False, herdr_desktop=herdr_terminal)
+            command = external_command(command, agent, api_provider, container=False, codex_no_daemon=codex_no_daemon)
         elif remote:
             command = remote_control_command(command, agent, config, container=False, fallback_roots=roots,
-                                             herdr_desktop=herdr_terminal,
+                                             codex_no_daemon=codex_no_daemon,
                                              wait_for_connection=options.overrides.get("remote-control") is True)
         detachable = tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest)
         tmux = shutil.which("tmux") if detachable else None
@@ -6120,22 +6142,22 @@ def _host_main(
             host_k3s.release_after_launch(*reservation, pending=True)
 
 
-def external_command(command: list[str], agent: str, name: str, *, container: bool, herdr_desktop=False) -> list[str]:
+def external_command(command: list[str], agent: str, name: str, *, container: bool, codex_no_daemon=False) -> list[str]:
     launcher = helper(container)
-    probe = ["--herdr-desktop"] if herdr_desktop and agent == "codex" else []
+    probe = ["--codex-no-daemon"] if codex_no_daemon and agent == "codex" else []
     return [*launcher, "_external", *probe, name, agent, *command]
 
 
 def remote_control_command(command: list[str], agent: str, config: Config, *, container: bool, fallback_roots=(),
-                           herdr_desktop=False, wait_for_connection: bool = False) -> list[str]:
+                           codex_no_daemon=False, wait_for_connection: bool = False) -> list[str]:
     if not getattr(config.agents, agent).remote_control:
         return command
     launcher = helper(container)
     # Codex adds these directories only when it falls back to a local session.
     local = ["--local-handoffs", *map(str, fallback_roots)] if agent == "codex" and fallback_roots else []
-    desktop = ["--herdr-fallback"] if herdr_desktop and agent == "codex" else []
+    probe = ["--no-daemon-fallback"] if codex_no_daemon and agent == "codex" else []
     wait = ["--wait-for-connection"] if wait_for_connection and agent == "codex" else []
-    return [*launcher, "_session", agent, *desktop, *wait, *local, *command]
+    return [*launcher, "_session", agent, *probe, *wait, *local, *command]
 
 
 def remote_control_invocation(agent: str, rest: list[str], options: LaunchOptions | None = None) -> bool:

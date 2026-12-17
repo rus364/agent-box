@@ -621,7 +621,7 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
     return result
 
 
-def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wait_for_connection: bool = False) -> int:
+def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False, wait_for_connection: bool = False) -> int:
     client_started = False
 
     def mark_client_started() -> None:
@@ -671,7 +671,7 @@ def run_codex(command: list[str], fallback_roots=(), *, herdr_fallback=False, wa
         if client_started:
             raise
         notice(str(exc) if isinstance(exc, Unavailable) else "Codex Remote Control startup failed")
-    if herdr_fallback:
+    if no_daemon_fallback:
         from .herdr import codex_args
         command = codex_args(command)
     if fallback_roots:
@@ -702,8 +702,8 @@ def main(arguments: list[str]) -> int:
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, interrupted)
         if provider == "codex":
-            desktop = command[:1] == ["--herdr-fallback"]
-            if desktop:
+            no_daemon = command[:1] == ["--no-daemon-fallback"]
+            if no_daemon:
                 command = command[1:]
             wait = command[:1] == ["--wait-for-connection"]
             if wait:
@@ -711,7 +711,7 @@ def main(arguments: list[str]) -> int:
             roots = ()
             if command[:1] == ["--local-handoffs"] and len(command) >= 4:
                 roots, command = command[1:3], command[3:]
-            return run_codex(command, roots, herdr_fallback=desktop, wait_for_connection=wait)
+            return run_codex(command, roots, no_daemon_fallback=no_daemon, wait_for_connection=wait)
         if provider == "agy":
             notify_only = command[:1] == ["--notify-only"]
             if notify_only:

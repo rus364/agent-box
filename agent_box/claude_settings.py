@@ -1,13 +1,8 @@
 """Everything agent-box manages inside Claude's ``~/.claude/settings.json``.
 
-Two kinds of setting live here. **Hook entries**: ``agent_box.notify``
-(outbound notifications)
-install and remove their own managed commands independently of each other and
-without disturbing any hook the user configured by hand, using the generic
-"append this entry if missing" / "remove entries using these commands"
-mechanics below; each caller still owns its own command strings and entry
-shapes. And the **status line**, which is agent-box's own and so is owned
-outright by this module.
+Notification and Herdr hooks share this file with user hooks. Each integration
+supplies its own command strings and entry shapes so reconciliation can retain
+user edits. This module also owns agent-box's status line.
 
 Everything here reconciles rather than overwrites, and every write goes
 through the atomic writer, because this file belongs to Claude Code and to the
@@ -177,7 +172,7 @@ def reconcile_hook_entries(
     protecting: bytes = b"",
     herdr_desktop: bool | None = None,
     codex_notify: bool | None = None,
-    retire_claude_idle: bool = False,
+    claude_notify: bool | None = None,
     report: list[str] | None = None,
     snapshot: tuple[bytes | None, os.stat_result | None] | None = None,
 ) -> bool:
@@ -188,7 +183,9 @@ def reconcile_hook_entries(
     file is created only when there are entries or integrations to install.
     A status-line value of ``None`` leaves that slot untouched.
     """
-    creates_file = bool(entries) or statusline is True or herdr_desktop is True or codex_notify is True
+    creates_file = bool(entries) or any(intent is True for intent in (
+        statusline, herdr_desktop, codex_notify, claude_notify,
+    ))
     original, original_stat = read_hook_file(settings_path) if snapshot is None else snapshot
     if original is None and not creates_file:
         return False
@@ -208,10 +205,9 @@ def reconcile_hook_entries(
         from .codex_settings import STOP_HOOK
         changed = reconcile_exact_hook(settings, "Stop", STOP_HOOK, codex_notify,
                                        settings_path, report, "Codex") or changed
-    if retire_claude_idle:
-        from .notify import hook_entry
-        changed = reconcile_exact_hook(settings, "Notification", hook_entry("idle_prompt"), False,
-                                       settings_path, report, "Claude") or changed
+    if claude_notify is not None:
+        from .notify import reconcile_claude_notify_hooks
+        changed = reconcile_claude_notify_hooks(settings, claude_notify, settings_path, report) or changed
     changed = _remove_hook_commands(settings, owned) or changed
     changed = _install_hook_entries(settings, entries) or changed
     if statusline is not None:
@@ -309,13 +305,11 @@ def reconcile_claude_settings(
     separate reconciliations would parse and rewrite the same file twice; this
     composes both plans and hands them to the single writer above.
     """
-    from .notify import claude_notify_plan
-    owned, entries = claude_notify_plan(notifications)
-    # Applying the current integration also removes its retired owned handler.
-    owned["Stop"] = (*owned.get("Stop", ()), "agent-box flow-next stop")
+    # Applying the current integration also removes the retired workflow hook.
     try:
-        return reconcile_hook_entries(settings_path, owned, entries, statusline=statusline, shared=shared or herdr_desktop is not None,
-                                      herdr_desktop=herdr_desktop, retire_claude_idle=notifications,
+        return reconcile_hook_entries(settings_path, {"Stop": ("agent-box flow-next stop",)}, [],
+                                      statusline=statusline, shared=shared or herdr_desktop is not None,
+                                      herdr_desktop=herdr_desktop, claude_notify=notifications,
                                       report=report, protecting=b"agent-box _herdr-identity")
     except (LinkedHookFile, SharedFileConflict):
         raise

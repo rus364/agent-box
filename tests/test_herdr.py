@@ -745,6 +745,33 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(hooks["SessionStart"][0]["hooks"][0]["command"], herdr.HOOK)
         self.assertEqual(target.read_text(), "{}\n")
 
+    def test_unregistered_desktop_refresh_preserves_a_user_codex_link_and_reports_cleanup_errors(self):
+        """A user link should not block refresh when regular owned hooks can still be removed."""
+        from agent_box import claude_settings, codex_settings
+        from agent_box.errors import HerdrApplyError
+
+        cfg = Config()
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root / "state"))
+        self.enterContext(mock.patch.object(runtime, "CODEX_HOME", self.root / "codex"))
+        self.enterContext(mock.patch.object(runtime, "CLAUDE_HOME", self.root / "claude"))
+        runtime.CODEX_HOME.mkdir()
+        path, target = runtime.CODEX_HOME / "hooks.json", self.root / "user-hooks.json"
+        target.write_text("{}\n")
+        path.symlink_to(target)
+        runtime.apply_desktop_settings(cfg)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(target.read_text(), "{}\n")
+
+        path.unlink()
+        original = json.dumps({"hooks": {"Stop": [codex_settings.STOP_HOOK]}})
+        path.write_text(original)
+        with mock.patch.object(claude_settings, "write_shared_json", side_effect=PermissionError("fixture denied write")):
+            with self.assertRaisesRegex(HerdrApplyError, "fixture denied write"):
+                runtime.apply_desktop_settings(cfg)
+        self.assertEqual(path.read_text(), original)
+        runtime.apply_desktop_settings(cfg)
+        self.assertEqual(json.loads(path.read_text()), {})
+
     def test_disabling_registered_profile_reports_symlinks_and_keeps_cleanup_retryable(self):
         """Disabling preserves user links and retains ownership until a repair can be applied."""
         from agent_box.errors import HerdrApplyError

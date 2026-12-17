@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import paths, runtime
+from agent_box import notify, paths, runtime
 from agent_box.config import Config, effective_config
 from agent_box.launch_options import LaunchOptions
 from test_k3s_runtime import K3sRuntimeTest, k3s_config
@@ -19,12 +19,16 @@ class NestedLaunchTests(K3sRuntimeTest):
     off it failed on the outer broker's socket directory."""
 
     def launch(self, inside: bool, config: Config | None = None, project: dict | None = None,
-               options: LaunchOptions | None = None):
+               options: LaunchOptions | None = None, args=("doctor",)):
         captured = {}
 
-        def fake_launch(spec, workspace, command, extra_env, process_env=None):
+        def fake_launch(spec, workspace, command=None, extra_env=None, process_env=None, *, prepare_invocation=None,
+                        **kwargs):
+            if prepare_invocation is not None:
+                command, extra_env, _, _ = prepare_invocation()
             # Box creation prepares or starts a broker only for creation_config's links.
-            captured.update(argv=spec.create_argv, env=extra_env, links=spec.creation_config.box.links.enabled)
+            captured.update(argv=spec.create_argv, env=extra_env, links=spec.creation_config.box.links.enabled,
+                            command=command)
             return 0
 
         with mock.patch.object(runtime, "inside_box", return_value=inside), \
@@ -40,12 +44,31 @@ class NestedLaunchTests(K3sRuntimeTest):
                 mock.patch.object(runtime, "warn") as warn, \
                 self.assertRaises(SystemExit):
             sidecar["api_port"].return_value = 41234
-            runtime.runtime_main(["doctor"], runtime.PACKAGE_ROOT, options)
+            runtime.runtime_main(list(args), runtime.PACKAGE_ROOT, options)
         target = Path(next(item.split("=", 1)[1] for item in captured["env"]
                            if item.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
         source, destination, _ = runtime.tracker_mounts(Config(), runtime.workspace_runtime_state(self.workspace))[0]
         snapshot = source / target.relative_to(destination)
         return captured, sidecar["ensure"], [call.args[0] for call in warn.call_args_list], snapshot
+
+    def test_codex_box_probes_its_own_cli_and_forwards_an_inherited_notification_opt_out(self):
+        """Withholding credentials cannot clear an earlier client's app-server environment."""
+        off = notify.NOTIFY_OFF_ENV
+        options = LaunchOptions(tmux=False, env=[("PATH", "/opt/codex/bin")])
+        with (mock.patch.dict(os.environ, {off: "1"}),
+              mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True),
+              mock.patch.object(runtime, "desktop_launch", return_value=None),
+              mock.patch.object(runtime.herdr, "codex_args",
+                                side_effect=lambda command, **_: [command[0], "--no-daemon", *command[1:]]) as probe):
+            captured, _, _, _ = self.launch(inside=False, config=Config(), options=options, args=("codex",))
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.kwargs["probe_prefix"], [
+            "podman", "exec", f"--workdir={self.workspace.container_cwd}", "--env=PATH=/opt/codex/bin",
+            runtime.workspace_container_name(self.workspace),
+        ])
+        self.assertIn(f"{off}=1", captured["env"])
+        self.assertIn("--no-daemon", captured["command"])
 
     def test_a_nested_box_gets_no_cluster_of_its_own_and_says_so(self):
         captured, ensure, warnings, snapshot = self.launch(inside=True)

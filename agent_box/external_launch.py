@@ -484,8 +484,8 @@ def model_option(args, cli):
 
 
 def main(args):
-    desktop = args[:1] == ['--herdr-desktop']
-    if desktop:
+    no_daemon = args[:1] == ['--codex-no-daemon']
+    if no_daemon:
         args = args[1:]
     if len(args) < 3:
         raise AgentBoxError('Invalid internal external launch')
@@ -495,7 +495,7 @@ def main(args):
     config = effective_config(include_project=False)
     with tempfile.TemporaryDirectory(prefix='ab-api-', dir=SESSION_TEMP_ROOT) as temp:
         command, env = prepare(command, name, cli, config, temp, os.environ, terminal=sys.stdout.isatty())
-        if desktop and cli == 'codex':
+        if no_daemon and cli == 'codex':
             from .herdr import codex_args
             command = codex_args(command, env=env)
         process = host_k3s.popen(command, env=env)

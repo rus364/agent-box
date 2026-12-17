@@ -25,13 +25,19 @@ native subagents and Claude's generic idle notifications are silent.
 `--notify` enables configured notifications for one launch from the host,
 even when the shell or saved environment sets `AGENT_BOX_NOTIFY_OFF=1`.
 `--no-notify` or an explicit `--env AGENT_BOX_NOTIFY_OFF=1` on that launch
-keeps them off. The next launch uses its own environment and saved settings.
+keeps them off. Each launch reevaluates the shell environment and saved settings.
+For interactive Codex launches with configured notifications or an opt-out,
+agent-box uses `--no-daemon` when the installed CLI supports it. The shared
+Codex server can otherwise reuse the first client's environment for later
+Stop hooks. This also applies when a Remote Control launch falls back to the
+local terminal.
 
 Saving or running `agent-box config apply` registers Claude hooks in
 `~/.claude/settings.json` and the Codex `Stop` hook in `~/.codex/hooks.json`.
 This also covers native CLI launches with `agent-box` on PATH. For headless
 Codex, review the hook in the interactive CLI first. Disabling notifications
-or uninstalling removes agent-box's hooks. Apply and uninstall also remove the
+or uninstalling removes unchanged agent-box hooks. Customized Claude handlers
+stay in place and can still run. Apply and uninstall also remove the
 previous marked Codex TOML block when unchanged. A custom Codex `notify` setting
 can still send separately.
 

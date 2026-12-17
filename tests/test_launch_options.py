@@ -36,6 +36,7 @@ class IsolatedLaunchTest(unittest.TestCase):
         for patcher in (patch.dict(os.environ, {}, clear=True),
                         patch.object(runtime, "TRACKER_RUNTIME_DIR", self.root / "tracker"),
                         patch.object(runtime, "POLICY_RUNTIME_DIR", self.root / "policy"),
+                        patch.object(runtime, "NOTIFY_CREDENTIALS", self.root / "notify.json"),
                         patch.object(runtime, "container_tracker_url", side_effect=lambda url: url),
                         patch.object(project_config, "load", return_value={})):
             patcher.start()
@@ -356,6 +357,39 @@ class PinnedRouteTests(unittest.TestCase):
 
 
 class NotifyOffTests(IsolatedLaunchTest):
+    def test_interactive_codex_uses_the_launch_environment_for_stop_hooks(self):
+        """The shared server can keep either an earlier opt-out or an earlier grant."""
+        off = notify.NOTIFY_OFF_ENV
+        for enabled, flags, env, isolate, effective_off in (
+            (True, [], {}, True, None),
+            (False, ["--no-notify"], {}, True, "1"),
+            (False, [], {off: "1"}, True, "1"),
+            (True, ["--notify"], {off: "1"}, True, ""),
+            (False, [], {}, False, None),
+            (True, ["exec", "prompt"], {}, False, None),
+        ):
+            with self.subTest(enabled=enabled, flags=flags, env=env):
+                config = Config()
+                bot = config.host.notifications
+                bot.enabled, bot.telegram_token, bot.telegram_chat_id = enabled, "t", "c"
+                options, rest = launch_options.parse(flags)
+                with (patch.dict(os.environ, env),
+                      patch.object(runtime, "load_config", return_value=config),
+                      patch.object(runtime, "resolve_workspace", return_value=Workspace(self.root, self.root)),
+                      patch.object(runtime, "desktop_launch", return_value=None),
+                      patch.object(runtime.host_k3s, "reserve", return_value=None),
+                      patch.object(runtime.sys.stdin, "isatty", return_value=True),
+                      patch.object(runtime.sys.stdout, "isatty", return_value=True),
+                      patch.object(runtime.shutil, "which", return_value="/usr/bin/codex"),
+                      patch.object(runtime, "tmux_enabled", return_value=False),
+                      patch.object(runtime.herdr, "codex_args",
+                                   side_effect=lambda command, **_: [command[0], "--no-daemon", *command[1:]]) as probe,
+                      patch.object(runtime.subprocess, "call", return_value=0) as call):
+                    self.assertEqual(runtime.host_main("codex", rest, options), 0)
+                self.assertEqual(probe.call_count, int(isolate))
+                self.assertEqual("--no-daemon" in call.call_args.args[0], isolate)
+                self.assertEqual(call.call_args.kwargs["env"].get(off), effective_off)
+
     def test_no_notify_withholds_credentials_even_where_a_credential_file_exists(self):
         """Host hooks read the credential file, so withholding the forwarded values is not enough."""
         path = self.root / "notify.json"

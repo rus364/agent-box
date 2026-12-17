@@ -725,38 +725,27 @@ def hook_entry(matcher: str | None = None) -> dict[str, Any]:
     return item
 
 
-def claude_notify_plan(
-    enabled: bool,
-) -> tuple[dict[str, tuple[str, ...]], list[tuple[str, dict[str, Any]]]]:
-    """The owned commands and managed entries for a notification state.
+def reconcile_claude_notify_hooks(settings, enabled, path, report):
+    from .claude_settings import reconcile_exact_hook
 
-    Returned rather than applied, so a caller reconciling several unrelated
-    parts of ``settings.json`` can write the file once instead of once per
-    concern.
-    """
-    events = ("Notification", "Stop", "StopFailure")
-    if not enabled:
-        # Disabling notifications removes all of their managed commands.
-        # While they are on, the managed command must NOT be listed as owned:
-        # reconciliation removes owned commands before installing the current
-        # entries, so claiming it here would strip and re-append the same
-        # handlers on every apply, rewriting the file each time and drifting
-        # their position among the user's own hooks.
-        return {event: (NOTIFY_COMMAND,) for event in events}, []
-    owned: dict[str, tuple[str, ...]] = {}
-    return owned, [
-        ("Notification", hook_entry("permission_prompt")),
-        ("Notification", hook_entry("elicitation_dialog")),
-        ("Stop", hook_entry()),
-        ("StopFailure", hook_entry()),
-    ]
+    changed = False
+    for event, matcher, install in (
+        ("Notification", "idle_prompt", False),
+        ("Notification", "permission_prompt", enabled),
+        ("Notification", "elicitation_dialog", enabled),
+        ("Stop", None, enabled),
+        ("StopFailure", None, enabled),
+    ):
+        changed = reconcile_exact_hook(settings, event, hook_entry(matcher), install,
+                                       path, report, "Claude") or changed
+    return changed
 
 
 def install_claude_notify_hooks(settings_path: Path) -> None:
     from .claude_settings import reconcile_hook_entries
-    reconcile_hook_entries(settings_path, *claude_notify_plan(True), retire_claude_idle=True)
+    reconcile_hook_entries(settings_path, {}, [], claude_notify=True)
 
 
 def remove_claude_notify_hooks(settings_path: Path) -> None:
     from .claude_settings import reconcile_hook_entries
-    reconcile_hook_entries(settings_path, *claude_notify_plan(False))
+    reconcile_hook_entries(settings_path, {}, [], claude_notify=False)

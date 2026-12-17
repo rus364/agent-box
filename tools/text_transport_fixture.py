@@ -369,7 +369,7 @@ def run(provider, mode, size, kind="ascii"):
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
         DISABLE_TELEMETRY="1",
         DISABLE_ERROR_REPORTING="1",
-        AGENT_BOX_SUPPRESS_NOTIFY="1",
+        AGENT_BOX_NOTIFY_OFF="1",
     )
     for key in (
         "ANTHROPIC_AUTH_TOKEN",

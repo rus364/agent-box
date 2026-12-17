@@ -201,7 +201,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch("agent_box.external_launch.selected_model"),
               mock.patch.object(runtime, "launch_in_workspace_container", side_effect=launch)):
             for desktop in (False, True):
-                for api, flag in (("", "--herdr-fallback"), ("fixture", "--herdr-desktop")):
+                for api, flag in (("", "--no-daemon-fallback"), ("fixture", "--codex-no-daemon")):
                     with (self.subTest(desktop=desktop, api=api),
                           mock.patch.object(runtime, "desktop_launch", return_value=123 if desktop else None),
                           self.assertRaises(SystemExit) as exited):
