@@ -357,8 +357,9 @@ class AgySettingsTests(unittest.TestCase):
                     self.assertTrue(any("preserved custom Antigravity statusLine" in line for line in report))
                     self.assertEqual(profile.read_bytes(), original)
                 report = []
+                self.assertFalse(paths.agy_permissions_marker_path().exists())
                 self.assertEqual(settings.cleanup(self.root, report=report), [])
-                self.assertTrue(any("preserved custom Antigravity statusLine" in line for line in report))
+                self.assertEqual(report, [])
                 self.assertEqual(profile.read_bytes(), original)
                 with mock.patch("agent_box.config.effective_config", return_value=Config()):
                     _, warnings, errors = settings.check_profile()

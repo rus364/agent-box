@@ -227,6 +227,15 @@ def _write_marker(path, added, original, info):
         retire_shared_file(path, original, info)
 
 
+def _receipt_exists(path):
+    """Only confirmed absence permits skipping cleanup. A dangling receipt still needs validation."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _read_ownership(path, validate=_string_list, empty=None):
     marker, original, info = _read(path)
     if original is None:
@@ -474,7 +483,7 @@ def reconcile_skills(root, skills_dir=None, *, uninstall=False, report=None):
     marker = paths.agy_skills_marker_path(root)
     custom = not uninstall and skills_dir is not None and skills_dir != paths.DEFAULT_AGENTS_DIR / "skills"
     wanted = (str(Path(skills_dir).absolute()),) if custom else ()
-    if not custom and not os.path.lexists(marker):
+    if not custom and not _receipt_exists(marker):
         return False
     with _locked(root, path, custom) as locked:
         if not locked:
@@ -513,12 +522,15 @@ def workspace_states(state_root):
 
 def cleanup(root, *, report=None):
     errors = []
-    for reconcile, options in (
-        (reconcile_settings, {"workflow_permissions": False, "uninstall": True}),
-        (reconcile_hooks, {"notify": False, "herdr_desktop": False}),
-        (reconcile_skills, {"uninstall": True}),
+    for receipt, reconcile, options in (
+        (paths.agy_permissions_marker_path(root), reconcile_settings,
+         {"workflow_permissions": False, "uninstall": True}),
+        (paths.agy_hooks_marker_path(root), reconcile_hooks, {"notify": False, "herdr_desktop": False}),
+        (paths.agy_skills_marker_path(root), reconcile_skills, {"uninstall": True}),
     ):
         try:
+            if not _receipt_exists(receipt):
+                continue
             if reconcile(root, report=report, **options) and report is not None:
                 report.append(f"removed Antigravity integration entries from {root}")
         except (AgentBoxError, OSError, ValueError) as exc:

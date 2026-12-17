@@ -11,6 +11,7 @@ about ownership as the installs were: only what agent-box put there.
 file, which is where the Telegram and Vikunja tokens live.
 """
 import contextlib
+import errno
 import io
 import json
 import os
@@ -224,6 +225,100 @@ class UninstallTests(UninstallTestCase):
             self.assertFalse(os.path.lexists(agy_bridge.pending_registration(registry)))
         personal_hooks = paths.agy_hooks_path(personal)
         self.assertEqual(personal_hooks.read_bytes(), snapshots[personal_hooks])
+
+    def test_uninstall_ignores_antigravity_profiles_without_receipts(self):
+        """A malformed native profile and its directory links cannot block uninstall or purge."""
+        self._installed_state()
+        native = (paths.agy_settings_path(), paths.agy_hooks_path(), paths.agy_skills_config_path(),
+                  paths.agy_mcp_path())
+        for path in native:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"{")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self._uninstall(), 0)
+            moved = self.agy.rename(self.agy.with_name("personal-profile"))
+            self.agy.symlink_to(moved, target_is_directory=True)
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertEqual(self.agy.readlink(), moved)
+        for path in native:
+            self.assertEqual(path.read_bytes(), b"{")
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.config_root.exists())
+
+    def test_uninstall_checks_antigravity_settings_and_hooks_receipts_independently(self):
+        """An unmanaged file cannot prevent retirement of its owned neighbor."""
+        settings, hooks = paths.agy_settings_path(), paths.agy_hooks_path()
+        for unmanaged, managed, receipt, reconcile in (
+            (settings, hooks, paths.agy_hooks_marker_path(),
+             lambda: agy_settings.reconcile_hooks(self.agy, notify=True)),
+            (hooks, settings, paths.agy_permissions_marker_path(),
+             lambda: agy_settings.reconcile_settings(self.agy, statusline=True)),
+        ):
+            with self.subTest(unmanaged=unmanaged):
+                unmanaged.parent.mkdir(parents=True, exist_ok=True)
+                unmanaged.write_bytes(b"{")
+                self.assertTrue(reconcile())
+                with contextlib.redirect_stdout(io.StringIO()):
+                    result = self._uninstall()
+                self.assertFalse(receipt.exists())
+                self.assertEqual(json.loads(managed.read_text()), {})
+                self.assertEqual(unmanaged.read_bytes(), b"{")
+                unmanaged.unlink()
+                self.assertEqual(result, 0)
+
+    def test_uninstall_reports_corrupt_or_redirected_owned_antigravity_profiles(self):
+        """Keep receipts and native files when owned cleanup requires a repair."""
+        self._installed_state()
+        agy_settings.reconcile_settings(self.agy, statusline=True)
+        agy_settings.reconcile_hooks(self.agy, notify=True)
+        agy_settings.reconcile_skills(self.agy, self.shared)
+        registry = paths.agy_mcp_path()
+        (registry.parent / agy_bridge.LOCK).touch()
+        agy_bridge.reconcile_servers(self.agy, (runtime.BROWSER_MCP_SERVER_NAME,), False)
+        receipts = (paths.agy_permissions_marker_path(), paths.agy_hooks_marker_path(),
+                    paths.agy_skills_marker_path(), agy_bridge.pending_registration(registry))
+        native = (paths.agy_settings_path(), paths.agy_hooks_path(), paths.agy_skills_config_path(), registry)
+        original = {path: path.read_bytes() for path in native}
+        for path in native:
+            path.write_bytes(b"{")
+        corrupt = {path: path.read_bytes() for path in (*native, *receipts)}
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        for path in native:
+            self.assertIn(str(path), report.getvalue())
+        self.assertEqual({path: path.read_bytes() for path in corrupt}, corrupt)
+
+        for path, contents in original.items():
+            path.write_bytes(contents)
+        moved = self.agy.rename(self.agy.with_name("personal-profile"))
+        self.agy.symlink_to(moved, target_is_directory=True)
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertEqual(report.getvalue().count(f"Redirected Antigravity directory {self.agy}"), len(receipts))
+        self.assertEqual(self.agy.readlink(), moved)
+        self.assertEqual({path: path.read_bytes() for path in native}, original)
+        self.assertEqual({path: path.read_bytes() for path in receipts}, {path: corrupt[path] for path in receipts})
+        self.assertTrue(self.state.is_dir())
+        self.assertTrue(self.config_root.is_dir())
+
+    def test_uninstall_reports_antigravity_receipts_it_cannot_check(self):
+        """An inaccessible receipt may still identify owned data that blocks purge."""
+        self._installed_state()
+        receipts = (paths.agy_permissions_marker_path(), paths.agy_hooks_marker_path(),
+                    paths.agy_skills_marker_path(), agy_bridge.pending_registration(paths.agy_mcp_path()))
+        lstat = Path.lstat
+
+        def denied(path):
+            if path in receipts:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+            return lstat(path)
+
+        with mock.patch.object(Path, "lstat", denied), contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        for path in receipts:
+            self.assertIn(str(path), report.getvalue())
+        self.assertTrue(self.state.is_dir())
+        self.assertTrue(self.config_root.is_dir())
 
     def test_uninstall_cleans_only_idle_owned_minimax_commands(self):
         """Cleanup after a box crash cannot touch active sessions, linked profiles or edited hooks."""

@@ -122,7 +122,7 @@ def reconcile_servers(root, names, retiring, *, check=False):
 
 def _reconcile(path, names, retiring, *, check=False):
     marker = pending_registration(path)
-    if not names and not os.path.lexists(marker):
+    if not names and not agy_settings._receipt_exists(marker):
         return []
     data, original, info, ownership = _read_registry(path, settle=not check)
     servers = data.get("mcpServers", {}).copy()
@@ -195,7 +195,7 @@ def cleanup(root, *, report=None):
     path = paths.agy_mcp_path(root)
     marker = pending_registration(path)
     try:
-        if not os.path.lexists(marker):
+        if not agy_settings._receipt_exists(marker):
             return []
         agy_settings._check_directory(root, path)
         folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
