@@ -1271,13 +1271,17 @@ def edit(config, *, project=None):
             was_final = spec == final
             if action == 0:
                 chosen = pick_model(screen, spec)
-                if chosen:
-                    spec["provider"], spec["api_provider"], spec["model"] = chosen
+                current = (spec["provider"], spec.get("api_provider", ""), spec["model"])
+                if chosen is not None and chosen != current:
+                    provider, api, model = chosen
+                    spec.update(provider=provider, api_provider=api, model=model)
                     # Standard tests CLI and API support without imposing the fast model allowlist.
-                    if speed.configuration_error(spec["provider"], {**spec, "speed": "standard"}):
+                    if speed.configuration_error(provider, {**spec, "speed": "standard"}):
                         spec["speed"] = "inherit"
-                    vocabulary = API_EFFORTS if spec["api_provider"] else AGENT_EFFORTS
-                    if spec["provider"] == "agy" and spec["effort"] not in vocabulary["agy"]:
+                    # agy models gives no per-model effort support. Check other routes
+                    # without including the old effort among the choices.
+                    if (provider == "agy" and not api
+                            or spec["effort"] not in candidate_efforts({**spec, "effort": "default"}, draft)):
                         spec["effort"] = "default"
                     changed = True
             elif action == 1:

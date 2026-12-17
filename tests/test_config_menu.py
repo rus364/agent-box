@@ -833,6 +833,66 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(result.config.workflow.scout.models[0],
                                  dict(provider="mcode", model=model, api_provider="", effort="default", speed="inherit"))
 
+    def test_switching_a_tier_final_reviewer_to_builtin_agy_resets_inherited_effort(self):
+        """A changed Antigravity model uses its default and remains the selected final reviewer."""
+        import curses
+        path = ("workflow", "review", "tiers")
+        opened = [*select("workflow"), "\n", *select("review", path[:1]), "\n",
+                  *select("tiers", path[:2]), "\n", curses.KEY_DOWN, "\n", "\n", "\n"]
+        save = [*["\x1b"] * 4, curses.KEY_END, curses.KEY_UP, "\n"]
+        catalogs = {**BUNDLED_MODELS, "agy": ("gemini-4-neon-low", "gemini-custom", "gemini-next")}
+        codex = dict(provider="codex", model="gpt-6-astra", api_provider="", effort="high", speed="inherit")
+        agy = dict(codex, provider="agy", model="gemini-4-neon-low")
+        explicit = dict(agy, model="gemini-custom")
+        for starting, picker_keys, expected in (
+            (codex, [*"gemini-4-neon-low", "\n"], dict(agy, effort="default")),
+            (explicit, [*"gemini-next", "\n"], dict(explicit, model="gemini-next", effort="default")),
+            (explicit, ["\n"], explicit),
+            (explicit, ["\x1b"], explicit),
+        ):
+            with self.subTest(starting=starting, picker_keys=picker_keys):
+                config = Config()
+                review = config.workflow.review
+                review.tiers["2"] = [starting.copy()]
+                review.final_review = True
+                review.final_reviewer = starting.copy()
+                result, _ = self.edit(config, [*opened, *picker_keys, *save], catalogs=catalogs)
+                saved = result.config.workflow.review
+                self.assertEqual(saved.tiers["2"], [expected])
+                self.assertEqual(saved.final_reviewer, expected)
+                self.assertEqual(review.final_reviewer, starting)
+
+    def test_switching_candidate_keeps_only_compatible_effort(self):
+        """Switching CLI or API preserves an effort only when the destination supports it."""
+        import curses
+        opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
+                  *select("models", ("workflow", "scout")), "\n", "\n", "\n"]
+        save = [*["\x1b"] * 3, curses.KEY_END, curses.KEY_UP, "\n", "\x1b"]
+        catalogs = {**BUNDLED_MODELS, "claude": ("opus",)}
+        config = Config.from_dict({"agents": {"external_apis": {"lab": {
+            "enabled": True, "api_key": "fixture",
+            "codex": {"url": "https://api.example.invalid/v1"},
+            "agy": {"url": "https://api.example.invalid/gemini"},
+            "models": {"gpt-6-astra": {"supported_efforts": ["low"]},
+                       "gemini-test": {"supported_efforts": ["high"]}},
+        }}}})
+        for provider, api, model, inherited, expected in (
+            ("claude", "", "opus", "ultra", "default"),
+            ("claude", "", "opus", "high", "high"),
+            ("mcode", "", "minimax/MiniMax-M3", "high", "default"),
+            ("codex", "lab", "gpt-6-astra", "high", "default"),
+            ("agy", "lab", "gemini-test", "high", "high"),
+        ):
+            with self.subTest(provider=provider, api=api, inherited=inherited):
+                config.workflow.scout.models = [dict(provider="codex", model="gpt-6-astra", api_provider="",
+                                                     effort=inherited, speed="inherit")]
+                search = f"[{provider}@{api}: {model}]" if api else f"{model} [{provider}]"
+                result, _ = self.edit(config, [*opened, *search, "\n", *save], catalogs=catalogs)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.config.workflow.scout.models,
+                                 [dict(provider=provider, model=model, api_provider=api,
+                                       effort=expected, speed="inherit")])
+
     def test_picker_offers_all_clis_keeps_an_unknown_current_model_and_refreshes_catalogs_once(self):
         """Any CLI's model may serve any role, so a Codex list offers Claude models too."""
         import curses
