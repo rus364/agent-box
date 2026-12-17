@@ -8,7 +8,8 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from agent_box import notify
+from agent_box import cli, notify, runtime
+from agent_box.config import Config
 
 
 class NotifyLogicTests(unittest.TestCase):
@@ -39,9 +40,9 @@ class NotifyLogicTests(unittest.TestCase):
             mock.patch.object(notify.urllib.request, "urlopen", side_effect=send_response),
         ):
             notify.notify_codex(json.dumps({
-                "type": "agent-turn-complete",
+                "hook_event_name": "Stop",
                 "cwd": f"/work/{project}",
-                "last-assistant-message": detail,
+                "last_assistant_message": detail,
             }))
         return sent
 
@@ -51,23 +52,12 @@ class NotifyLogicTests(unittest.TestCase):
             "Full report was too large for bounded Telegram delivery."
         )
 
-    def _claude_notices(
-        self, payload: dict, *, official_channel: bool = False, state_root: Path | None = None,
-    ) -> list[str]:
-        """The plain-message text bodies the Claude hook sent."""
-        return [body["text"] for _method, body in self._claude_requests(
-            payload, official_channel=official_channel, state_root=state_root)]
+    def _claude_notices(self, payload, *, off=False):
+        return [body["text"] for _method, body in self._claude_requests(payload, off=off)]
 
-    def _claude_requests(
-        self, payload: dict, *, official_channel: bool = False, state_root: Path | None = None,
-    ) -> list[tuple[str, dict]]:
-        """Run the real Claude hook sender and capture its Telegram requests."""
-        if state_root is None:
-            with tempfile.TemporaryDirectory() as tmp:
-                return self._claude_requests(
-                    payload, official_channel=official_channel, state_root=Path(tmp))
-
-        sent: list[tuple[str, dict]] = []
+    def _claude_requests(self, payload, *, off=False):
+        """Run the real Claude hook with a local Telegram sink."""
+        sent = []
 
         class Response(io.BytesIO):
             def __enter__(self):
@@ -83,21 +73,11 @@ class NotifyLogicTests(unittest.TestCase):
             ))
             return Response(b'{"ok": true}')
 
-        update_state = notify.update_claude_background_state
-        background_active = notify.claude_background_active
-        env = {notify.SUPPRESS_NOTIFY_ENV: "1"} if official_channel else {}
+        env = {notify.NOTIFY_OFF_ENV: "1"} if off else {}
         with (
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(notify, "load_credentials", return_value=("token", "chat")),
             mock.patch.object(notify.urllib.request, "urlopen", side_effect=send_response),
-            mock.patch.object(
-                notify, "update_claude_background_state",
-                side_effect=lambda session_id, tasks: update_state(session_id, tasks, state_root),
-            ),
-            mock.patch.object(
-                notify, "claude_background_active",
-                side_effect=lambda session_id: background_active(session_id, state_root),
-            ),
             mock.patch.object(notify.sys, "stdin", io.StringIO(json.dumps(payload))),
         ):
             notify.notify_claude()
@@ -116,27 +96,6 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual(notify.parse_payload("not json"), {})
         self.assertEqual(notify.parse_payload("[]"), {})
         self.assertEqual(notify.parse_payload('{"a": 1}'), {"a": 1})
-
-    def test_background_tasks_extraction(self):
-        self.assertIsNone(notify.claude_background_tasks({}))
-        self.assertEqual(notify.claude_background_tasks({"background_tasks": []}), [])
-        self.assertEqual(notify.claude_background_tasks({"background_tasks": [1, 2]}), [1, 2])
-        self.assertIsNone(notify.claude_background_tasks({"background_tasks": "nope"}))
-
-    def test_background_task_suppression_state(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.assertFalse(notify.claude_background_active("s1", root))
-            notify.update_claude_background_state("s1", [{"id": "x"}], root)
-            self.assertTrue(notify.claude_background_active("s1", root))
-            notify.update_claude_background_state("s1", [], root)
-            self.assertFalse(notify.claude_background_active("s1", root))
-
-    def test_background_state_ignores_none_tasks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            notify.update_claude_background_state("s1", None, root)
-            self.assertFalse(notify.claude_background_active("s1", root))
 
     def test_hook_install_and_remove_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,59 +117,33 @@ class NotifyLogicTests(unittest.TestCase):
             self.assertEqual(settings["model"], "opus")
             self.assertIn("PreToolUse", settings["hooks"])
 
-    def test_official_channel_still_sends_stop_completion(self):
-        notices = self._claude_notices({
-            "hook_event_name": "Stop", "cwd": "/work/project", "background_tasks": [],
-        }, official_channel=True)
-        self.assertEqual(notices, ["✅ <b>Claude · project</b>\nTurn finished"])
+    def test_claude_sends_only_foreground_actionable_notifications(self):
+        """Print-mode permission checks, idle redraws and child prompts must stay quiet."""
+        base = {"cwd": "/work/project", "message": "private tool input"}
+        for payload in (
+            {"hook_event_name": "PermissionRequest"},
+            {"hook_event_name": "Notification", "notification_type": "idle_prompt"},
+            {"hook_event_name": "Notification", "notification_type": "auth_success"},
+            {"hook_event_name": "Notification", "notification_type": "permission_prompt", "agent_id": "child"},
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(self._claude_notices(base | payload), [])
+        for kind, expected in (("permission_prompt", "Permission required"), ("elicitation_dialog", "Waiting for input")):
+            payload = base | {"hook_event_name": "Notification", "notification_type": kind}
+            with self.subTest(kind=kind):
+                notice, = self._claude_notices(payload)
+                self.assertIn(expected, notice)
+                self.assertNotIn("private tool input", notice)
+                self.assertEqual(self._claude_notices(payload, off=True), [])
 
-    def test_official_channel_still_sends_stop_failure(self):
-        notices = self._claude_notices({
-            "hook_event_name": "StopFailure", "cwd": "/work/project", "error": "API unavailable",
-        }, official_channel=True)
-        self.assertEqual(notices, [
-            "❌ <b>Claude · project</b>\nStopped with an error\nAPI unavailable",
-        ])
-
-    def test_official_channel_owns_interaction_notifications(self):
-        for notification_type in ("permission_prompt", "idle_prompt"):
-            with self.subTest(notification_type=notification_type):
-                notices = self._claude_notices({
-                    "hook_event_name": "Notification",
-                    "notification_type": notification_type,
-                    "cwd": "/work/project",
-                }, official_channel=True)
-                self.assertEqual(notices, [])
-
-    def test_official_channel_does_not_claim_unknown_notification_types(self):
-        with mock.patch.dict(os.environ, {notify.SUPPRESS_NOTIFY_ENV: "1"}, clear=True):
-            self.assertFalse(notify.claude_interaction_suppressed("Notification"))
-            self.assertFalse(notify.claude_interaction_suppressed("Notification", "future_prompt"))
-
-    def test_normal_claude_session_keeps_all_notification_behavior(self):
-        cases = [
-            (
-                {"hook_event_name": "Notification", "notification_type": "permission_prompt",
-                 "cwd": "/work/project", "message": "Approve this command"},
-                "🔐 <b>Claude · project</b>\nPermission required\nApprove this command",
-            ),
-            (
-                {"hook_event_name": "Notification", "notification_type": "idle_prompt",
-                 "cwd": "/work/project", "message": "What next?"},
-                "💬 <b>Claude · project</b>\nWaiting for input\nWhat next?",
-            ),
-            (
-                {"hook_event_name": "Stop", "cwd": "/work/project", "background_tasks": []},
-                "✅ <b>Claude · project</b>\nTurn finished",
-            ),
-            (
-                {"hook_event_name": "StopFailure", "cwd": "/work/project", "error": "API unavailable"},
-                "❌ <b>Claude · project</b>\nStopped with an error\nAPI unavailable",
-            ),
-        ]
-        for payload, expected in cases:
-            with self.subTest(event=payload["hook_event_name"]):
-                self.assertEqual(self._claude_notices(payload), [expected])
+    def test_claude_root_can_have_agent_type_but_children_cannot_send_results(self):
+        """A named root can finish or fail while its native subagents remain silent."""
+        for event, expected in (("Stop", "Turn finished"), ("StopFailure", "API unavailable")):
+            payload = {"hook_event_name": event, "agent_type": "custom-root", "error": "API unavailable"}
+            with self.subTest(event=event):
+                notice, = self._claude_notices(payload)
+                self.assertIn(expected, notice)
+                self.assertEqual(self._claude_notices(payload | {"agent_id": "child"}), [])
 
     def test_claude_stop_sends_the_assistant_message_as_rich_markdown(self):
         sent = self._claude_requests({
@@ -233,13 +166,6 @@ class NotifyLogicTests(unittest.TestCase):
                     "background_tasks": [], "last_assistant_message": message,
                 }), ["✅ <b>Claude · project</b>\nTurn finished"])
 
-    def test_claude_stop_report_survives_the_official_channel(self):
-        sent = self._claude_requests({
-            "hook_event_name": "Stop", "cwd": "/work/project", "background_tasks": [],
-            "last_assistant_message": "All green.",
-        }, official_channel=True)
-        self.assertEqual([method for method, _body in sent], ["sendRichMessage"])
-
     def test_claude_stop_message_is_sanitized_like_any_model_output(self):
         sent = self._claude_requests({
             "hook_event_name": "Stop", "cwd": "/work/project", "background_tasks": [],
@@ -249,26 +175,45 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertNotIn("<b>", markdown)
         self.assertNotIn("tg://", markdown)
 
-    def test_background_stop_is_silent(self):
-        notices = self._claude_notices({
-            "hook_event_name": "Stop",
-            "cwd": "/work/project",
-            "session_id": "session-1",
-            "background_tasks": [{"task_id": "background-1"}],
-        }, official_channel=True)
-        self.assertEqual(notices, [])
+    def test_codex_ignores_subagents_and_the_old_turn_callback(self):
+        """A child or automatic title callback must never race the root Stop hook."""
+        with (mock.patch.object(notify, "telegram_send_rich_report") as report,
+              mock.patch.object(notify, "telegram_send") as send):
+            for payload in (
+                {"hook_event_name": "SubagentStop", "agent_id": "child"},
+                {"hook_event_name": "Stop", "agent_id": "child"},
+                {"type": "agent-turn-complete", "client": "codex-tui"},
+            ):
+                notify.notify_codex(json.dumps(payload | {"last_assistant_message": "unused"}))
+            with mock.patch.dict(os.environ, {notify.NOTIFY_OFF_ENV: "1"}):
+                notify.notify_codex(json.dumps({"hook_event_name": "Stop", "last_assistant_message": "unused"}))
+        report.assert_not_called()
+        send.assert_not_called()
 
-    def test_codex_notification_is_not_suppressed_by_claude_channel_mode(self):
-        with (
-            mock.patch.dict(os.environ, {notify.SUPPRESS_NOTIFY_ENV: "1"}, clear=True),
-        ):
-            sent = self._codex_requests("Completed the task.", project="project")
-        self.assertEqual(sent, [("sendRichMessage", {
-            "chat_id": "chat",
-            "rich_message": {
-                "markdown": "✅ **Codex · project**\nTurn finished\n\nCompleted the task.",
-            },
-        })])
+    def test_codex_hook_reads_stdin_independently_of_project_configuration(self):
+        """The native Stop contract needs neither the old callback argv nor a valid project binding."""
+        payload = {"hook_event_name": "Stop", "cwd": "/fixture/project", "last_assistant_message": "Finished"}
+        with (mock.patch.object(cli.sys, "argv", ["agent-box", "notify", "codex"]),
+              mock.patch.object(cli.sys, "stdin", io.StringIO(json.dumps(payload))),
+              mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch("agent_box.project_config.load", side_effect=AssertionError("read project")),
+              mock.patch.object(notify, "telegram_send_rich_report") as report):
+            cli.main()
+        report.assert_called_once_with("Codex", "project", "Turn finished", "Finished")
+
+    def test_only_notification_capable_box_invocations_get_credentials(self):
+        """Management commands and shell launches have no provider notification grant."""
+        config = Config()
+        settings = config.host.notifications
+        settings.enabled = True
+        settings.telegram_token = "fixture"
+        settings.telegram_chat_id = "42"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for agent, args, expected in (("claude", [], True), ("codex", ["exec", "test"], True),
+                                          ("claude", ["plugin", "list"], False), ("shell", [], False)):
+                with self.subTest(agent=agent, args=args):
+                    grant = runtime.session_notifications(config, agent, args)
+                    self.assertEqual(grant, notify.bot_environment(settings) if expected else {})
 
     def test_a_reviewer_markdown_report_is_delivered_whole_and_sanitized(self):
         """The reviewer already answers in Markdown: its verdict line and every finding arrive as written."""
@@ -865,24 +810,18 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual([method for method, _body in sent], ["sendRichMessage", "sendMessage"])
         self.assertNotIn("secret-token", output.getvalue())
 
-    def test_background_work_stays_quiet_until_final_stop(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            notices = self._claude_notices({
-                "hook_event_name": "Stop", "cwd": "/work/project", "session_id": "session-1",
-                "background_tasks": [{"task_id": "background-1"}],
-            }, state_root=root)
-            notices += self._claude_notices({
-                "hook_event_name": "Notification", "notification_type": "idle_prompt",
-                "cwd": "/work/project", "session_id": "session-1",
-            }, state_root=root)
-            notices += self._claude_notices({
-                "hook_event_name": "Stop", "cwd": "/work/project", "session_id": "session-1",
-                "background_tasks": [],
-            }, state_root=root)
-        self.assertEqual(notices, [
-            "✅ <b>Claude · project</b>\nTurn finished",
-        ])
+    def test_background_work_and_duplicate_idle_stay_quiet(self):
+        """Only the final root Stop produces a notice, even if Claude later announces idle."""
+        base = {"cwd": "/work/project", "session_id": "session-1", "prompt_id": "prompt-1"}
+        notices = []
+        for event in (
+            {"hook_event_name": "Stop", "background_tasks": [{"task_id": "background-1"}]},
+            {"hook_event_name": "Notification", "notification_type": "idle_prompt"},
+            {"hook_event_name": "Stop", "background_tasks": []},
+            {"hook_event_name": "Notification", "notification_type": "idle_prompt"},
+        ):
+            notices.extend(self._claude_notices(base | event))
+        self.assertEqual(notices, ["✅ <b>Claude · project</b>\nTurn finished"])
 
 
 if __name__ == "__main__":

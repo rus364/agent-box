@@ -1134,8 +1134,8 @@ class SharedPolicyTests(K3sRuntimeTest):
     def test_process_exit_during_stat_read_drops_stale_owner(self):
         """An exit after opening proc stat is not corrupt cluster ownership."""
         self.reserve()
-        with mock.patch.object(host_k3s.channel, "_launcher_alive", return_value=True), \
-             mock.patch.object(host_k3s.channel, "_boot_id", return_value=host_k3s.channel._boot_id()):
+        with mock.patch.object(host_k3s.pidfd, "process_start_ticks",
+                               return_value=host_k3s.pidfd.process_start_ticks(os.getpid())):
             for error in (FileNotFoundError, ProcessLookupError):
                 with self.subTest(error=error.__name__):
                     stat_file = mock.mock_open()
@@ -1163,8 +1163,8 @@ class SharedPolicyTests(K3sRuntimeTest):
                 return stat_file(*args, **kwargs)
             return original_open(path, *args, **kwargs)
 
-        with mock.patch.object(host_k3s.channel, "_launcher_alive", return_value=True), \
-             mock.patch.object(host_k3s.channel, "_boot_id", return_value=host_k3s.channel._boot_id()), \
+        with mock.patch.object(host_k3s.pidfd, "process_start_ticks",
+                               return_value=host_k3s.pidfd.process_start_ticks(os.getpid())), \
              mock.patch.object(Path, "open", open_stat):
             with self.assertRaises(AgentBoxError) as raised:
                 host_k3s.has_owners(self.root)

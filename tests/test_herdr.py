@@ -1032,25 +1032,6 @@ class HerdrTests(unittest.TestCase):
             runtime.apply_desktop_settings(config, first_use=True)
         self.assertEqual(marker.read_bytes(), previous)
 
-    def test_recovery_of_local_claude_does_not_claim_a_newly_free_telegram_channel(self):
-        """The original non-owner keeps the plugin token empty and retains prompt notifications."""
-        from agent_box import channel
-        config = Config()
-        config.agents.claude.telegram_channel = True
-        token = herdr._replacing.set({"telegram": None})
-        self.addCleanup(herdr._replacing.reset, token)
-        with mock.patch.object(channel, "acquire_channel", side_effect=AssertionError("unexpected claim")):
-            self.assertEqual(runtime.claude_channel_args("claude", config, None, ["--resume", "test"]),
-                             ([], ["TELEGRAM_BOT_TOKEN="]))
-        self.enterContext(mock.patch.object(channel, "CLAUDE_HOME", self.root))
-        stored = self.root / channel.CHANNEL_STATE / ".env"
-        stored.parent.mkdir(parents=True)
-        stored.write_text("TELEGRAM_BOT_TOKEN=first")
-        bot = herdr.telegram_binding(True, {})
-        stored.write_text("TELEGRAM_BOT_TOKEN=other")
-        self.assertNotEqual(bot, herdr.telegram_binding(True, {}))
-        self.assertEqual(herdr.telegram_binding(True, {"TELEGRAM_BOT_TOKEN": ""}), "unverified")
-
     def test_registry_replaced_after_exchange_aborts_apply(self):
         """A successful refresh must still own the installed settings at verification."""
         self.path.write_text("{}")

@@ -281,7 +281,6 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.host_podman, 'require'),
               mock.patch.object(runtime, 'existing_workspace_spec', return_value=self.existing),
               mock.patch.object(runtime, 'tmux_enabled', return_value=False),
-              mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
               mock.patch.object(runtime, 'launch_in_workspace_container', return_value=0) as launch):
             for agent, inherited in (('claude', False), ('codex', False), ('codex', True), ('mcode', False),
                                      ('mcode', True), ('agy', False), ('agy', True), ('shell', False)):
@@ -402,7 +401,6 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'tmux_enabled', return_value=True),
               mock.patch.object(runtime, 'tmux_session_exists', return_value=False),
               mock.patch.object(runtime, 'announce_existing_sessions'),
-              mock.patch.object(runtime, 'claude_channel_args', return_value=([], [])),
               mock.patch.object(runtime, 'launch_in_workspace_container', side_effect=launch) as invoke):
             for enabled in (True, False):
                 self.proxy.enabled = enabled

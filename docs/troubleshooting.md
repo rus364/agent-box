@@ -80,7 +80,4 @@ exit status. Rerun with `--no-tmux` to see what the command printed.
 - Host audio needs a PulseAudio-compatible server on the host (PulseAudio or
   PipeWire's `pipewire-pulse`) at `/run/user/<uid>/pulse/native`, and exposes
   both microphone and speakers.
-- The official Claude Telegram plugin is outside agent-box's control and may
-  need compatibility updates when its internals change.
-- There is no remote equivalent of `--mount`, and Telegram cannot create a new
-  workspace box by itself.
+- Extra workspace mounts require a local `agent-box` launch.

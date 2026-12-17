@@ -27,7 +27,7 @@ from run_suite import reload_test_paths
 class Fixture(unittest.TestCase):
     def test_integration_writes(self):
         self.assertFalse(any(os.isatty(fd) for fd in (0, 1, 2)))
-        for name in ("AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_SUPPRESS_NOTIFY",
+        for name in ("AGENT_BOX_RUNTIME_CONFIG", "AGENT_BOX_NOTIFY_OFF",
                      "AGENT_BOX_PRIMARY_PROVIDER", "AGENT_BOX_NOTIFY_TOKEN", "TEST_PROVIDER_CREDENTIAL"):
             self.assertFalse(name in os.environ, name)
         root = paths.STATE_ROOT.parent
@@ -48,7 +48,7 @@ class Fixture(unittest.TestCase):
             env = isolated_environment(host)
             # A workspace session's own variables must not reach the tests.
             env.update(TEST_PROVIDER_CREDENTIAL="synthetic", AGENT_BOX_RUNTIME_CONFIG=str(sentinel), PATH=str(host),
-                       AGENT_BOX_SUPPRESS_NOTIFY="1", AGENT_BOX_PRIMARY_PROVIDER="codex",
+                       AGENT_BOX_NOTIFY_OFF="1", AGENT_BOX_PRIMARY_PROVIDER="codex",
                        AGENT_BOX_NOTIFY_TOKEN="session-token")
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tests/run_suite.py"), "discover", "-s", str(directory)],

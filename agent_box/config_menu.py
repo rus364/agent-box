@@ -53,7 +53,6 @@ HELP = {
                  "and existing tasks keep their language. A project may override it; no bulk translation."),
     "agents.default": "Agent started by `agent-box` without an agent name; an explicit name always wins. Global only; not a project setting.",
     "agents.claude": "Claude session settings, including --host, and its status line. Global only.",
-    "agents.claude.telegram_channel": "Start Claude with Anthropic's official Telegram channel plugin. This requires its host-side setup and exposes the session through that channel.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
     "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. Global only; never adds bypass in --host mode or changes managed workflow role policy.",
     "agents.claude.statusline": "Activate the agent-box renderer in Claude. Configure its usage blocks under Usage. Changes apply after Save and apply.",
@@ -80,8 +79,8 @@ HELP = {
     "agents.codex.native_agent_wait": "Cache-aware waiting for native Codex subagents in tracked workflow sessions. Global only.",
     "agents.codex.native_agent_wait.enabled": "Set the root coordinator's default wait interval for native subagents. Off leaves Codex's native wait default unchanged.",
     "agents.codex.native_agent_wait.interval_seconds": "Seconds between coordinator turns while native subagents are still running, from 10 through 3600. Default 1680 keeps each turn inside the 30-minute prompt-cache guarantee.",
-    "host.notifications": "Outbound Telegram completion notifications. The bot token and chat ID stay disabled until this section is enabled and fully configured.",
-    "host.notifications.enabled": "Send outbound completion notifications through Telegram when a bot token and chat ID are configured.",
+    "host.notifications": "Outbound Telegram notices for top-level turns and foreground prompts. A bot token and chat ID are required.",
+    "host.notifications.enabled": "Send Telegram notices when a bot token and chat ID are configured.",
     "host.notifications.telegram_token": "Telegram bot token used only for outbound notifications. The value is masked in the menu and saved in the protected config file.",
     "host.notifications.telegram_chat_id": "Telegram destination chat ID for outbound notifications. It has no effect while notifications are disabled.",
     "credentials.github": "Choose which host GitHub credentials, if any, are exposed inside workspace boxes.",
@@ -394,7 +393,7 @@ MENU_GROUPS = {
         ("Permissions", ("bypass_permissions",)),
     ),
     ("agents", "claude"): (
-        ("Remote access", ("remote_control", "telegram_channel")),
+        ("Remote access", ("remote_control",)),
         ("Permissions", ("bypass_permissions",)),
         ("Display", ("statusline",)),
     ),
@@ -618,12 +617,6 @@ def validate(config):
               + config.agents.proxy.validate(editing=True) + validate_connections(config))
     if not errors and (problem := config.workflow.review.final_selection_error()):
         errors.append(problem)
-    if config.agents.claude.telegram_channel:
-        from .channel import missing_requirements, setup_instructions
-        missing = missing_requirements()
-        if missing:
-            errors.append("Telegram channel setup required:\n" + "\n".join(missing)
-                          + "\n\n" + setup_instructions())
     return errors
 
 

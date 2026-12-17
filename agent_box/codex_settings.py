@@ -1,12 +1,11 @@
-"""Own one notification block without reserializing the user's TOML."""
-import stat
+"""Retire the unchanged Codex TOML callback and define its native Stop hook."""
 import tomllib
 from pathlib import Path
 
-from .atomicio import atomic_write_text
+from .atomicio import read_shared_file, write_shared_text
 from .errors import AgentBoxError
 
-NOTIFY_COMMAND = ["agent-box", "notify", "codex"]
+STOP_HOOK = {"hooks": [{"type": "command", "command": "agent-box notify codex"}]}
 NOTIFY_MARKER = "# BEGIN AGENT-BOX NOTIFY"
 NOTIFY_BLOCK = (
     f"{NOTIFY_MARKER}\n"
@@ -15,43 +14,30 @@ NOTIFY_BLOCK = (
 )
 
 
-def reconcile_notify(path: Path, enabled: bool) -> list[str]:
-    """Prepend only when vacant; remove only our exact leading block.
-
-    Leading placement guarantees a root key without parsing TOML source spans.
-    A moved or edited block belongs to the user; preserving it also avoids
-    mistaking marker text inside a multiline string for an owned setting.
-    """
-    if path.is_symlink() or path.parent.is_symlink():
+def retire_notify(path: Path) -> list[str]:
+    """Remove only the exact leading block that agent-box installed."""
+    if path.parent.is_symlink():
         return [f"warning: preserved symlinked Codex config: {path}"]
     try:
-        exists = path.exists()
-        source = path.read_bytes().decode("utf-8") if exists else ""
-        data = tomllib.loads(source)
-        mode = stat.S_IMODE(path.stat().st_mode) if exists else 0o600
+        original, info = read_shared_file(path, preserve_special=True)
     except OSError as exc:
         raise AgentBoxError(f"Cannot read Codex config {path}; fix file access and retry "
                             "the launch or agent-box config apply") from exc
+    if original is None:
+        return [f"warning: preserved non-regular Codex config: {path}"] if info is not None else []
+    try:
+        source = original.decode("utf-8")
+        data = tomllib.loads(source)
     except (UnicodeError, ValueError):
         raise AgentBoxError(f"Cannot parse Codex config {path}; file preserved; repair its TOML "
                             "and retry the launch or agent-box config apply") from None
-
-    owned = source.startswith(NOTIFY_BLOCK)
-    if owned:
-        if enabled:
-            return []
-        result = source[len(NOTIFY_BLOCK):]
-    elif "notify" in data or NOTIFY_MARKER in source:
-        if enabled and data.get("notify") == NOTIFY_COMMAND:
-            return []
-        return [f"warning: preserved user-owned or edited Codex notify in {path}; manage it manually"]
-    elif enabled:
-        result = NOTIFY_BLOCK + source
-    else:
+    if not source.startswith(NOTIFY_BLOCK):
+        if "notify" in data or NOTIFY_MARKER in source:
+            return [f"warning: preserved custom Codex notify in {path}; review it separately from the Stop hook"]
         return []
     try:
-        atomic_write_text(path, result, mode)
+        write_shared_text(path, source[len(NOTIFY_BLOCK):], original, info)
     except OSError as exc:
         raise AgentBoxError(f"Cannot update Codex notify in {path}; fix file access and retry "
                             "the launch or agent-box config apply") from exc
-    return [f"{'installed' if enabled else 'removed'} agent-box notify in {path}"]
+    return [f"removed agent-box notify in {path}"]

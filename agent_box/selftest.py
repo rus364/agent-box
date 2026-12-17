@@ -59,21 +59,12 @@ def _checks() -> int:
     check(notify.notify_project("/tmp/project"), "project", "project")
     check(notify.notify_project("/"), "unknown", "root project")
     check(notify.parse_payload("bad"), {}, "bad json")
-    check(notify.claude_background_tasks({}), None, "background tasks absent")
-    check(notify.claude_background_tasks({"background_tasks": []}), [], "background tasks empty")
     check(
         notify.telegram_notice("💬", "Claude", "a<b", "Waiting & ready"),
         "💬 <b>Claude · a&lt;b</b>\nWaiting &amp; ready",
         "telegram html",
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        notify.update_claude_background_state("session-1", [{"id": "task-1"}], root)
-        check(notify.claude_background_active("session-1", root), True, "background active")
-        notify.update_claude_background_state("session-1", [], root)
-        check(notify.claude_background_active("session-1", root), False, "background cleared")
 
-    check(Config.from_dict(None).agents.claude.telegram_channel, False, "channel off by default")
     check(Config.from_dict(None).credentials.github.token, False, "gh token passthrough off by default")
     check(Config.from_dict(None).agents.host_env.api_keys, False, "provider API keys off by default")
     check(Config.from_dict(None).agents.host_env.transport, True, "provider transport on by default")
@@ -121,37 +112,8 @@ def _checks() -> int:
     check(expand_user("~"), real_home, "tilde expands to the passwd home")
     check(expand_user("/abs"), Path("/abs"), "absolute path untouched by expand_user")
 
-    from .notify import SUPPRESS_NOTIFY_ENV
-    from . import notify as notify_module
-    os.environ[SUPPRESS_NOTIFY_ENV] = "1"
-    try:
-        check(notify_module.outbound_suppressed(), True, "official channel mode detected")
-        check(notify_module.claude_interaction_suppressed("Notification", "permission_prompt"), True,
-              "official channel suppresses interactive Claude notifications")
-        check(notify_module.claude_interaction_suppressed("Stop"), False,
-              "official channel keeps Claude completion notifications")
-    finally:
-        os.environ.pop(SUPPRESS_NOTIFY_ENV, None)
-    check(notify_module.outbound_suppressed(), False, "local runs still notify")
-
     from .mounts import MountSpec, plan_mounts
     check(len(plan_mounts([MountSpec(Path("/a"), False), MountSpec(Path("/a"), False)])), 1, "mount planning collapses duplicates")
-
-    from . import channel
-    with tempfile.TemporaryDirectory() as tmp:
-        claude_home = Path(tmp)
-        check(channel.plugin_installed(claude_home), False, "channel plugin absent")
-        check(len(channel.missing_requirements(claude_home)), 2, "channel reports both gaps")
-        lock = Path(tmp) / "runtime/telegram-channel.json"
-        check(channel.channel_owner(lock), None, "channel free when unlocked")
-        check(channel.acquire_channel("/p", lock), True, "channel acquired")
-        check(channel.acquire_channel("/p", lock), False, "channel not acquired twice")
-        check((channel.channel_owner(lock) or {}).get("project"), "/p", "owner records project")
-        # A record naming a process that never existed is stale, not a lock.
-        from .atomicio import atomic_write_json
-        atomic_write_json(lock, {"pid": 2 ** 30, "pid_start": "1", "boot_id": "x"})
-        check(channel.channel_owner(lock), None, "stale lock ignored")
-        channel.release_channel(lock)
 
     with tempfile.TemporaryDirectory() as tmp:
         creds = Path(tmp) / "notify.json"

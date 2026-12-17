@@ -42,12 +42,6 @@ from .external_config import API_EFFORTS, CLI_MODEL_DEFAULTS, ExternalProvider, 
 VERSION = migrations.GLOBAL_CONFIG.version
 SECRET_MODE = stat.S_IRUSR | stat.S_IWUSR
 
-#: The one Telegram integration agent-box supports for controlling Claude.
-#: Anthropic's official plugin owns pairing, access control, permissions and
-#: polling; agent-box only passes the flag that activates it.
-CLAUDE_TELEGRAM_CHANNEL = "plugin:telegram@claude-plugins-official"
-CLAUDE_TELEGRAM_PLUGIN = "telegram@claude-plugins-official"
-
 
 def _bool(data: Any, key: str, default: bool) -> bool:
     value = data.get(key, default) if isinstance(data, dict) else default
@@ -120,12 +114,10 @@ class ClaudeConfig:
     remote_control: bool = False
     #: Container isolation does not imply consent to bypass CLI permissions.
     bypass_permissions: bool = False
-    #: Start `agent-box claude` with --channels plugin:telegram@claude-plugins-official.
-    telegram_channel: bool = False
     statusline: StatuslineConfig = field(default_factory=StatuslineConfig)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"telegram_channel": self.telegram_channel, "remote_control": self.remote_control,
+        return {"remote_control": self.remote_control,
                 "bypass_permissions": self.bypass_permissions,
                 "statusline": self.statusline.to_dict()}
 
@@ -134,7 +126,6 @@ class ClaudeConfig:
         return cls(
             remote_control=_bool(data, "remote_control", False),
             bypass_permissions=_bool(data, "bypass_permissions", False),
-            telegram_channel=_bool(data, "telegram_channel", False),
             statusline=StatuslineConfig.from_dict(_mapping(data).get("statusline")),
         )
 

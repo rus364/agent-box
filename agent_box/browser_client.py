@@ -9,6 +9,10 @@ import sys
 import threading
 
 
+MCODE_EVENT_LINE_LIMIT = 512 * 1024
+MCODE_REPLY_LIMIT = 32768
+
+
 def main():
     if sys.argv[1:] in (["--mcode-event"], ["--mcode-event", "--preserve-empty"]):
         return event()
@@ -121,7 +125,13 @@ def event():
             if parent_pid(peer_pid(sock)) == provider:
                 cwd = payload.get("cwd")
                 project = Path(cwd).name if isinstance(cwd, str) and os.path.isabs(cwd) else Path.cwd().name
-                sock.sendall(f"{kind} {session} {json.dumps(project)}\n".encode("ascii"))
+                reply = payload.get("last_assistant_message") if kind == "Stop" else None
+                if not isinstance(reply, str):
+                    reply = ""
+                elif len(reply) > MCODE_REPLY_LIMIT:
+                    reply = "Assistant reply omitted because it was too large."
+                data = json.dumps([project, reply])
+                sock.sendall(f"{kind} {session} {data}\n".encode("ascii"))
                 sock.recv(1)
 
 

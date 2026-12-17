@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import claude_settings, external_launch, notify, paths, runtime
+from agent_box import claude_settings, codex_settings, external_launch, notify, paths, runtime
 from agent_box.config import Config, HostConfig, NotificationsConfig, TrackerConnection
 from agent_box.errors import AgentBoxError
 from agent_box.mounts import MountSpec
@@ -22,7 +22,6 @@ class IsolatedRuntimeTest(unittest.TestCase):
             mock.patch.object(runtime, "STATE_ROOT", state),
             mock.patch.object(runtime, "BUILD_STATE", state / "build"),
             mock.patch.object(runtime, "TOOLS_REFRESH_FILE", state / "build/tools-refresh"),
-            mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state / "notify"),
             mock.patch.object(runtime, "NOTIFY_CREDENTIALS", state / "runtime/notify.json"),
             mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"),
             mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"),
@@ -109,8 +108,7 @@ class ContainerStatePreparationTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as tmp:
             state_root = Path(tmp) / "state"
             with mock.patch.object(runtime, "STATE_ROOT", state_root), \
-                 mock.patch.object(runtime, "BUILD_STATE", state_root / "build"), \
-                 mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state_root / "notify"):
+                 mock.patch.object(runtime, "BUILD_STATE", state_root / "build"):
                 self.assertFalse(state_root.exists())
                 runtime.prepare_container_lifetime_state(Config(), mount_notifications=False)
                 self.assertFalse((state_root / "cache").exists())
@@ -119,7 +117,6 @@ class ContainerStatePreparationTests(IsolatedRuntimeTest):
                 self.assertTrue((state_root / "mise-config").is_dir())
                 self.assertTrue((state_root / "cargo").is_dir())
                 self.assertTrue((state_root / "rustup").is_dir())
-                self.assertTrue((state_root / "notify").is_dir())
 
 
 class MiseStateAcrossBoxesTests(IsolatedRuntimeTest):
@@ -711,7 +708,6 @@ class CodexRuntimeOverridesTests(IsolatedRuntimeTest):
                  mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"), \
                  mock.patch.object(runtime, "sync_managed_skills"), \
                  mock.patch.object(runtime, "claude_skill_links"), \
-                 mock.patch.object(runtime, "claude_channel_args", return_value=([], [])), \
                  mock.patch.object(runtime, "launch_in_workspace_container", return_value=0), \
                  mock.patch.object(runtime, "codex_runtime_overrides") as overrides, \
                  self.assertRaises(SystemExit):
@@ -732,7 +728,6 @@ class CodexRuntimeOverridesTests(IsolatedRuntimeTest):
                  mock.patch.object(runtime, "load_config", return_value=config), \
                  mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"), \
                  mock.patch.object(runtime, "tmux_enabled", return_value=False), \
-                 mock.patch.object(runtime, "claude_channel_args", return_value=([], [])), \
                  mock.patch.object(runtime, "codex_command", return_value=["codex"]), \
                  mock.patch.object(runtime, "launch_in_workspace_container", return_value=0) as launch, \
                  self.assertRaises(SystemExit):
@@ -794,12 +789,11 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
 
     def test_apply_and_disable_reconcile_codex_alongside_claude(self):
         """Both providers must gain and lose notifications at the apply boundary."""
-        import tomllib
         runtime.apply_config(self._notifying())
-        path = runtime.CODEX_HOME / "config.toml"
-        self.assertEqual(tomllib.loads(path.read_text())["notify"], ["agent-box", "notify", "codex"])
+        path = runtime.CODEX_HOME / "hooks.json"
+        self.assertIn(codex_settings.STOP_HOOK, json.loads(path.read_text())["hooks"]["Stop"])
         runtime.apply_config(Config())
-        self.assertNotIn("notify", tomllib.loads(path.read_text()))
+        self.assertNotIn("Stop", json.loads(path.read_text()).get("hooks", {}))
 
     def test_apply_installs_the_managed_hooks_and_disturbs_nothing_else(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -837,7 +831,7 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
         """Idempotence, asserted at the write rather than at the content."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._configured_settings(root)
+            settings_path = self._configured_settings(root)
             with mock.patch.object(runtime, "CLAUDE_HOME", root / "claude"), \
                  mock.patch.object(runtime, "sync_managed_skills"), \
                  mock.patch.object(runtime, "claude_skill_links"), \
@@ -848,7 +842,10 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
                      claude_settings, "write_shared_json",
                      wraps=claude_settings.write_shared_json) as write_json:
                 runtime.apply_config(self._notifying())
-                self.assertEqual(write_json.call_count, 1)
+                self.assertCountEqual(
+                    [call.args[0] for call in write_json.call_args_list],
+                    [settings_path, runtime.CODEX_HOME / "hooks.json"],
+                )
                 write_json.reset_mock()
                 runtime.apply_config(self._notifying())
                 write_json.assert_not_called()
@@ -865,7 +862,6 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
                 mock.patch.object(runtime, "ensure_refresh_token"),
                 mock.patch.object(runtime, "load_config", return_value=self._notifying()),
                 mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"),
-                mock.patch.object(runtime, "claude_channel_args", return_value=([], [])),
                 mock.patch.object(runtime, "launch_in_workspace_container", return_value=0),
                 mock.patch.object(runtime, "CLAUDE_HOME", root / "claude"),
                 self.assertRaises(SystemExit),

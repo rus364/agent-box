@@ -282,9 +282,6 @@ In-flight commands and unsubmitted input belong to the lost process.
   process loss, select the conversation manually. An older provider may offer
   fewer terminal states. Codex gets `--no-daemon` only when the executable in
   the selected environment supports it.
-- A boxed Claude session started without the Telegram channel stays local on
-  recovery. A session that owned the channel needs the same bot and an available
-  channel to resume automatically.
 - Claude launches using Bedrock, Vertex AI, Foundry or a credential helper can
   reattach to a live pane. Resume the conversation manually after process loss
   when agent-box cannot verify the account from the launch and saved settings.

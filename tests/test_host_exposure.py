@@ -33,7 +33,6 @@ def _argv(config, env=None, gh_token="gho_secrettoken", agent="claude"):
         with mock.patch.dict(os.environ, base, clear=True), \
              mock.patch.object(runtime, "STATE_ROOT", state), \
              mock.patch.object(runtime, "BUILD_STATE", state / "build"), \
-             mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state / "notify"), \
              mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"), \
              mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"), \
              mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"), \
@@ -174,7 +173,6 @@ class GitSeedingTests(unittest.TestCase):
         state = root / "state"
         with mock.patch.object(runtime, "STATE_ROOT", state), \
              mock.patch.object(runtime, "BUILD_STATE", state / "build"), \
-             mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state / "notify"), \
              mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"), \
              mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"), \
              mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"), \
@@ -371,7 +369,6 @@ class NotificationCredentialMountTests(unittest.TestCase):
         config_file.write_text('{"host": {"notifications": {"telegram_token": "123:SECRETTOKEN"}}}')
         with mock.patch.object(runtime, "STATE_ROOT", state), \
              mock.patch.object(runtime, "BUILD_STATE", state / "build"), \
-             mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state / "notify"), \
              mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"), \
              mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"), \
              mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"), \
@@ -408,7 +405,6 @@ class NotificationCredentialMountTests(unittest.TestCase):
         self.assertIn("123:SECRETTOKEN", contents)
         # Only the two keys the hook needs; no host-integration switches.
         self.assertNotIn("gh_token", contents)
-        self.assertNotIn("telegram_channel", contents)
 
     def test_callers_that_cannot_send_notifications_can_skip_the_credential(self):
         config = Config()
@@ -425,7 +421,6 @@ class NotificationCredentialMountTests(unittest.TestCase):
         project.mkdir()
         with mock.patch.object(runtime, "STATE_ROOT", state), \
              mock.patch.object(runtime, "BUILD_STATE", state / "build"), \
-             mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state / "notify"), \
              mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"), \
              mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"), \
              mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"), \

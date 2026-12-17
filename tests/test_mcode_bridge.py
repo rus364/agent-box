@@ -1163,18 +1163,25 @@ input()
         observer.assert_not_called()
         self.assertTrue(marker.is_symlink())
 
-    def test_event_forwards_only_the_effective_project_name(self):
-        """A provider can select a different working directory for each exec or ACP request."""
+    def test_event_forwards_the_effective_project_and_only_assistant_text(self):
+        """An exec event can have its own working directory and tool inputs stay local."""
         from agent_box import browser_client
         session = "mvs_" + "1" * 32
         payload = {"hook_event_name": "Stop", "cwd": "/private/другой проект",
-                   "session_id": session, "prompt": "private"}
+                   "session_id": session, "turn_id": "turn", "tool_input": {"command": "private"},
+                   "last_assistant_message": "Finished <b>work</b>"}
         with (mock.patch.object(sys, "stdin", buffer=io.BytesIO(json.dumps(payload).encode())),
               mock.patch.object(browser_client, "parent_pid", return_value=os.getppid()),
               mock.patch.object(browser_client, "peer_pid", return_value=1),
               mock.patch.object(browser_client.socket, "socket") as connect):
             browser_client.event()
-        message = connect.return_value.__enter__.return_value.sendall.call_args.args[0]
+            peer = connect.return_value.__enter__.return_value
+            message = peer.sendall.call_args.args[0]
+            peer.sendall.reset_mock()
+            payload["agent_id"] = "child"
+            sys.stdin.buffer = io.BytesIO(json.dumps(payload).encode())
+            browser_client.event()
+            peer.sendall.assert_not_called()
         self.assertNotIn(b"private", message)
         server, peer = mock.Mock(), mock.MagicMock()
         server.accept.return_value = peer, None
@@ -1184,17 +1191,34 @@ input()
               mock.patch.object(bridge.select, "select", side_effect=[([server], [], []), ([9], [], [])]),
               mock.patch("concurrent.futures.ThreadPoolExecutor") as pool):
             bridge.serve(os.getppid(), 9, server, {}, bridge.NOTICE_EVENTS)
-        pool.return_value.submit.assert_called_once_with(notify.notify_mcode, "Stop", "другой проект")
+        pool.return_value.submit.assert_called_once_with(notify.notify_mcode, "Stop", "другой проект",
+                                                        "Finished <b>work</b>")
 
-    def test_notifications_report_status_only(self):
-        """An approval remains local and unknown event names never send anything."""
-        with mock.patch.object(notify, "telegram_send") as send:
-            for event in ("PermissionRequest", "Stop", "SessionStart"):
-                notify.notify_mcode(event, "/private/work<&>")
-        self.assertEqual(send.call_count, 2)
-        self.assertIn("Permission required in the terminal", send.call_args_list[0].args[0])
+    def test_minimax_sanitizes_assistant_text_and_keeps_permission_notices_generic(self):
+        """A foreground permission is actionable and raw assistant markup is unsafe."""
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(notify, "telegram_send") as send,
+              mock.patch.object(notify, "_telegram_post", return_value=True) as post):
+            notify.notify_mcode("PermissionRequest", "work<&>", "private")
+            notify.notify_mcode("Stop", "work<&>", "Finished <tg-button>work</tg-button>")
+            notify.notify_mcode("SessionStart", "work<&>")
+        send.assert_called_once()
+        self.assertIn("Permission required in the terminal", send.call_args.args[0])
         self.assertIn("work&lt;&amp;&gt;", send.call_args.args[0])
-        self.assertNotIn("private", str(send.call_args_list))
+        self.assertNotIn("private", send.call_args.args[0])
+        post.assert_called_once()
+        self.assertNotIn("<tg-button>", post.call_args.args[1]["rich_message"]["markdown"])
+
+    def test_headless_permissions_are_never_registered_with_the_session_observer(self):
+        """MiniMax exec can continue immediately after requesting permission."""
+        settings = {"notifications": True}
+        grants = dict.fromkeys(notify.BOT_KEYS, "fixture")
+        with mock.patch.dict(os.environ, grants, clear=True):
+            self.assertEqual(bridge.session_events(settings, os.getpid()), ("Stop",))
+            settings["interactive"] = True
+            self.assertEqual(bridge.session_events(settings, os.getpid()), bridge.NOTICE_EVENTS)
+            os.environ[notify.NOTIFY_OFF_ENV] = "1"
+            self.assertEqual(bridge.session_events(settings, os.getpid()), ())
 
     def test_disabled_or_conflicting_server_is_not_replaced(self):
         """An existing server name is not authorization to start an agent-box browser."""

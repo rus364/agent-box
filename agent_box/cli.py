@@ -7,14 +7,12 @@ import sys
 from pathlib import Path
 from typing import NoReturn
 
-from . import channel as channel_module
 from . import claude_settings, herdr
 from . import notify as notify_module
 from . import statusline as statusline_module
 from . import usage as usage_module
 from .atomicio import read_json
 from .config import (
-    CLAUDE_TELEGRAM_CHANNEL,
     EXTERNAL_AGENTS,
     LAUNCH_AGENTS,
     effective_config,
@@ -94,7 +92,7 @@ Configuration:
   config set --global     Record checked global changes as this checkout's proposal; credentials stay in the menu
   config proposal         Show the proposal; apply saves and applies it on the host after a y/N confirmation
   config ai [AGENT]       Configure agent-box with an agent session in the box; offers global proposals after it
-  config check            Check the Claude Telegram channel setup
+  config check            Check notification settings and show setup guidance
   config check mcode      Check MiniMax hooks, browsers and shared skills without starting tools
   config check agy        Check Antigravity settings, hooks, MCP and skills without starting tools
   config apply            Apply the saved file after editing it by hand
@@ -211,9 +209,8 @@ def notify_command(args: list[str]) -> None:
         notify_module.notify_claude()
     elif action == "codex":
         if len(rest) > 1:
-            die("agent-box notify codex accepts at most one payload argument")
-        payload_text = rest[0] if rest else sys.stdin.read()
-        notify_module.notify_codex(payload_text)
+            die("agent-box notify codex expects a single hook payload")
+        notify_module.notify_codex(rest[0] if rest else sys.stdin.read())
     elif action == "agy":
         if not rest:
             notify_module.notify_agy()
@@ -828,36 +825,15 @@ def config_show() -> None:
 
 
 def config_check() -> None:
-    """Report on the official Claude Telegram channel, without changing anything."""
-    config = load_config()
-    enabled = config.agents.claude.telegram_channel
-    ready = not channel_module.missing_requirements()
-    owner = channel_module.channel_owner()
-
-    print(f"Claude Telegram channel: {'enabled' if enabled else 'disabled'} in agent-box config")
-    print(f"Plugin installed:        {'yes' if channel_module.plugin_installed() else 'no'}")
-    print(f"Bot token configured:    {'yes' if channel_module.token_configured() else 'no'}")
-    if owner:
-        print(f"Currently active:        yes ({channel_module.describe_owner(owner)})")
-    else:
-        print("Currently active:        no")
-    print()
-
-    if not ready:
-        print(channel_module.setup_instructions())
-        raise SystemExit(1)
-    if not enabled:
-        # Saying "agent-box claude will use the channel" here would be a lie:
-        # the prerequisites are in place but the setting is off, so nothing
-        # passes --channels.
-        print("Prerequisites are ready, but the channel is disabled.")
-        print("Enable it with:  agent-box config")
-        raise SystemExit(1)
-    if owner:
-        print("Ready. Another Claude session currently owns the channel; a new")
-        print("'agent-box claude' will start normally, without Telegram.")
+    """Report notification setup without loading hooks or exposing the bot token."""
+    notifications = load_config().host.notifications
+    if not notifications.enabled:
+        print("Telegram notifications are disabled. Enable Host > Notifications in agent-box config.")
         return
-    print(f"Ready. The next 'agent-box claude' will pass --channels {CLAUDE_TELEGRAM_CHANNEL}")
+    if not notifications.usable:
+        die("Set the Telegram bot token and chat ID under Host > Notifications in agent-box config")
+    print("Telegram notifications are configured. Run agent-box notify test to check delivery.")
+    print("In Codex, open /hooks and trust the agent-box Stop hook if prompted.")
 
 
 def config_interactive(project=False, *, baseline=None) -> None:
@@ -1110,8 +1086,8 @@ def main() -> None:
         from . import completion
         completion.main(sys.argv[2:])
         return
-    if sys.argv[1:3] == ["notify", "agy"]:
-        # A Stop hook needs its JSON reply even in a project with broken configuration.
+    if sys.argv[1:2] == ["notify"] and sys.argv[2:3] in (["agy"], ["claude"], ["codex"]):
+        # Native hooks use their payload and rendered credentials even in a project with broken configuration.
         notify_command(sys.argv[2:])
         return
     from . import launch_options, mcode, project_config

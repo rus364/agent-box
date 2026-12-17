@@ -120,6 +120,49 @@ def _remove_hook_commands(settings: dict[str, Any], owned: dict[str, tuple[str, 
     return changed
 
 
+def reconcile_exact_hook(settings, event, entry, enabled, path, report, label):
+    """Preserve customized groups and handlers while removing unchanged commands."""
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("hooks must be a JSON object")
+    groups = hooks.get(event, [])
+    if not isinstance(groups, list):
+        raise ValueError(f"hooks.{event} must be a list")
+    if any(not isinstance(group, dict) or not isinstance(group.get("hooks"), list)
+           or any(not isinstance(handler, dict) for handler in group["hooks"]) for group in groups):
+        raise ValueError(f"hooks.{event} must contain groups with lists of hook objects")
+    original, = entry["hooks"]
+    command = original["command"]
+    matcher = entry.get("matcher")
+    present = False
+    kept = []
+    for group in groups:
+        if (matcher is not None and group.get("matcher") != matcher) or not uses_command(group, command):
+            kept.append(group)
+            continue
+        present = True
+        handlers = group["hooks"]
+        owned_group = group.keys() == entry.keys()
+        if not owned_group or any(h != original and uses_command({"hooks": [h]}, command) for h in handlers):
+            if report is not None:
+                report.append(f"{label}: preserved customized {event} hook in {path}")
+        if enabled or not owned_group:
+            kept.append(group)
+        elif remaining := [h for h in handlers if h != original]:
+            kept.append({**group, "hooks": remaining})
+    if enabled and not present:
+        return _install_hook_entries(settings, [(event, entry)])
+    if groups == kept:
+        return False
+    if kept:
+        hooks[event] = kept
+    else:
+        del hooks[event]
+        if not hooks:
+            settings.pop("hooks")
+    return True
+
+
 def read_hook_file(path):
     return read_shared_file(path, allow_link=True)
 
@@ -133,18 +176,19 @@ def reconcile_hook_entries(
     shared: bool = False,
     protecting: bytes = b"",
     herdr_desktop: bool | None = None,
+    codex_notify: bool | None = None,
+    retire_claude_idle: bool = False,
     report: list[str] | None = None,
     snapshot: tuple[bytes | None, os.stat_result | None] | None = None,
 ) -> bool:
     """Reconcile everything agent-box manages, with at most one file write.
 
     The file is parsed once, every removal and addition is made in memory, and
-    its atomic writer runs only when the resulting data differs.  An empty
-    ``entries`` list is a removal-only operation, so a missing file remains
-    untouched.  ``statusline`` is tri-state: ``None`` leaves the status line
-    alone entirely, which is what a caller that only owns hooks wants.
+    its atomic writer runs only when the resulting data differs. A missing
+    file is created only when there are entries or integrations to install.
+    A status-line value of ``None`` leaves that slot untouched.
     """
-    creates_file = bool(entries) or statusline is True or herdr_desktop is True
+    creates_file = bool(entries) or statusline is True or herdr_desktop is True or codex_notify is True
     original, original_stat = read_hook_file(settings_path) if snapshot is None else snapshot
     if original is None and not creates_file:
         return False
@@ -160,6 +204,14 @@ def reconcile_hook_entries(
     if herdr_desktop is not None:
         from .herdr import reconcile_identity_hooks
         changed = reconcile_identity_hooks(settings, herdr_desktop, settings_path, report)
+    if codex_notify is not None:
+        from .codex_settings import STOP_HOOK
+        changed = reconcile_exact_hook(settings, "Stop", STOP_HOOK, codex_notify,
+                                       settings_path, report, "Codex") or changed
+    if retire_claude_idle:
+        from .notify import hook_entry
+        changed = reconcile_exact_hook(settings, "Notification", hook_entry("idle_prompt"), False,
+                                       settings_path, report, "Claude") or changed
     changed = _remove_hook_commands(settings, owned) or changed
     changed = _install_hook_entries(settings, entries) or changed
     if statusline is not None:
@@ -263,7 +315,8 @@ def reconcile_claude_settings(
     owned["Stop"] = (*owned.get("Stop", ()), "agent-box flow-next stop")
     try:
         return reconcile_hook_entries(settings_path, owned, entries, statusline=statusline, shared=shared or herdr_desktop is not None,
-                                      herdr_desktop=herdr_desktop, report=report, protecting=b"agent-box _herdr-identity")
+                                      herdr_desktop=herdr_desktop, retire_claude_idle=notifications,
+                                      report=report, protecting=b"agent-box _herdr-identity")
     except (LinkedHookFile, SharedFileConflict):
         raise
     except (AgentBoxError, OSError, ValueError) as exc:

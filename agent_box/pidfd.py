@@ -2,6 +2,7 @@
 import errno
 import os
 import signal
+from pathlib import Path
 
 
 def _libc(name, *args):
@@ -28,3 +29,20 @@ def send_signal(fd, sig, *, flags=0):
         signal.pidfd_send_signal(fd, sig, None, flags)
     else:
         _libc("pidfd_send_signal", fd, sig, None, flags)
+
+
+def boot_id() -> str:
+    """Identify this boot before trusting a persisted PID."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
+def process_start_ticks(pid: int) -> str:
+    """Pair a PID with field 22 of proc stat to detect PID reuse."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return fields[19]
+    except (OSError, IndexError):
+        return ""

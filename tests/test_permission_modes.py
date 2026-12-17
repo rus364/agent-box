@@ -59,7 +59,6 @@ class PermissionModesTests(IsolatedRuntimeTest):
              mock.patch.object(runtime, "launch_config", return_value=config), \
              mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:fixture"), \
              mock.patch.object(runtime, "tmux_enabled", return_value=False), \
-             mock.patch.object(runtime, "claude_channel_args", return_value=([], [])), \
              mock.patch.object(runtime, "codex_runtime_overrides", return_value=[]), \
              mock.patch.object(runtime.sys.stdin, "isatty", return_value=True), \
              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True), \
@@ -85,6 +84,20 @@ class PermissionModesTests(IsolatedRuntimeTest):
                         self.assertEqual(flag in command, enabled)
                         self.assertEqual("_session" in command, route == "remote")
                         self.assertEqual(command[0] == "external", route == "external")
+
+    def test_claude_applies_permission_settings_only_to_session_commands(self):
+        """Management commands keep their native arguments with container bypass enabled."""
+        config = Config()
+        config.agents.claude.bypass_permissions = True
+        for args in (["plugin", "marketplace", "update", "example"], ["mcp", "list"],
+                     ["--model", "opus", "mcp", "list"], ["daemon", "status"], ["--init-only"],
+                     ["--bg", "--exec", "pytest -x"], ["--model", "opus", "--version"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.container_command("claude", config, args), ["claude", *args])
+        for args in (["import", "--dry-run", "codex"], ["--model", "opus", "daemon", "status"],
+                     ["--model", "opus", "review this change"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.container_command("claude", config, args), ["claude", FLAGS["claude"], *args])
 
     def test_disabled_mode_preserves_explicit_cli_permissions_and_resume_arguments(self):
         """Off removes only agent-box's override, never the user's own permission request."""

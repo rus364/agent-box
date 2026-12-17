@@ -453,47 +453,11 @@ AGY_EVENTS = ("SessionStart", "PreInvocation")
 
 
 def reconcile_identity_hooks(settings, enabled, path, report):
-    from .claude_settings import uses_command, _install_hook_entries
-    hooks = settings.get("hooks", {})
-    if not isinstance(hooks, dict):
-        raise ValueError("hooks must be a JSON object")
-    original = {"type": "command", "command": HOOK}
+    from .claude_settings import reconcile_exact_hook
+    entry = {"hooks": [{"type": "command", "command": HOOK}]}
     changed = False
     for event in EVENTS:
-        groups = hooks.get(event, [])
-        if not isinstance(groups, list):
-            raise ValueError(f"hooks.{event} must be a list")
-        if any(not isinstance(group, dict) or not isinstance(group.get("hooks"), list)
-               or any(not isinstance(handler, dict) for handler in group["hooks"]) for group in groups):
-            raise ValueError(f"hooks.{event} must contain groups with lists of hook objects")
-        present = False
-        kept = []
-        for group in groups:
-            if not uses_command(group, HOOK):
-                kept.append(group)
-                continue
-            present = True
-            handlers = group["hooks"]
-            owned_group = group.keys() == {"hooks"}
-            if not owned_group or any(h != original and uses_command({"hooks": [h]}, HOOK) for h in handlers):
-                if report is not None:
-                    report.append(f"Herdr Desktop: preserved customized {event} hook in {path}")
-            if enabled or not owned_group:
-                kept.append(group)
-            else:
-                remaining = [h for h in handlers if h != original]
-                if remaining:
-                    kept.append({"hooks": remaining})
-        if enabled and not present:
-            changed |= _install_hook_entries(settings, [(event, {"hooks": [original.copy()]})])
-        elif groups != kept:
-            changed = True
-            if kept:
-                hooks[event] = kept
-            else:
-                del hooks[event]
-    if not enabled and changed and not hooks:
-        settings.pop("hooks")
+        changed = reconcile_exact_hook(settings, event, entry, enabled, path, report, "Herdr Desktop") or changed
     return changed
 
 
@@ -503,26 +467,30 @@ def blocked_hook_entry(entry):
     return [entry.st_dev, entry.st_ino, entry.st_mode, entry.st_mtime_ns, entry.st_ctime_ns]
 
 
-def reconcile_codex_hooks(enabled, codex_home, *, cleanup_errors=None):
+def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, cleanup_errors=None):
     from .claude_settings import reconcile_hook_entries
     path = codex_home / "hooks.json"
     report = []
+    label = "Codex hooks" if notifications is not None else "Herdr Desktop"
     try:
         snapshot = read_shared_file(path, preserve_special=True)
         blocked = blocked_hook_entry(snapshot[1])
         if blocked is not None:
-            message = f"Herdr Desktop: preserved non-regular hook file {path}"
+            message = f"{label}: preserved non-regular hook file {path}"
             if cleanup_errors is not None:
                 cleanup_errors.append(message)
-            return ([message] if enabled else []), blocked
-        if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, report=report, snapshot=snapshot):
-            report.append(f"updated Herdr session identity hooks in {path}")
+            return ([message] if enabled or notifications else []), blocked
+        if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, codex_notify=notifications,
+                                  report=report, snapshot=snapshot):
+            report.append(f"updated agent-box hooks in {path}")
+        if notifications:
+            report.append("Codex: review and trust the agent-box Stop hook with /hooks if prompted.")
     except SharedFileConflict:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:
-        if enabled:
-            raise AgentBoxError(f"Herdr Desktop: preserved {path} ({exc})") from exc
-        message = f"Herdr Desktop: preserved {path} ({exc})"
+        if enabled or notifications:
+            raise AgentBoxError(f"{label}: preserved {path} ({exc})") from exc
+        message = f"{label}: preserved {path} ({exc})"
         if cleanup_errors is None:
             report.append(message + "; repair the file and retry to finish cleanup")
         else:
@@ -592,8 +560,8 @@ def identity_bytes(session, policy):
 
 
 def process_stamp(pid):
-    from .channel import _pid_start_ticks
-    start = _pid_start_ticks(pid)
+    from .pidfd import process_start_ticks
+    start = process_start_ticks(pid)
     return f"\n@{pid}/{start}".encode("ascii") if start else b""
 
 
@@ -726,28 +694,6 @@ def admitted_access(config):
     # snapshots whose paths are identical whether credentials are present or not.
     values = [config.credentials.to_dict(), config.box.k3s.to_dict(), config.box.network.to_dict(), config.box.podman.to_dict()]
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
-
-
-def allows_telegram_claim():
-    previous = _replacing.get()
-    return previous is None or bool(previous["telegram"])
-
-
-def telegram_binding(enabled, environment):
-    """Pin the effective bot for a box that actually obtained the channel."""
-    from . import channel
-    if not enabled:
-        return None
-    if "TELEGRAM_BOT_TOKEN" in environment:
-        token = environment["TELEGRAM_BOT_TOKEN"]
-        return hashlib.sha256(token.encode()).hexdigest() if token else "unverified"
-    home = paths.env_path("CLAUDE_CONFIG_DIR", channel.CLAUDE_HOME, environment)
-    if home != channel.CLAUDE_HOME:
-        return "unverified"
-    try:
-        return hashlib.sha256((home / channel.CHANNEL_STATE / ".env").read_bytes()).hexdigest()
-    except OSError:
-        return "unverified"
 
 
 def check_admitted_access(config):
@@ -1791,7 +1737,7 @@ def workspace_recovery_scope(workspace_id, host, name):
 
 
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
-                 spec=None, workflow_dirs=(), route_env=None, telegram=False, allow_cold=True):
+                 spec=None, workflow_dirs=(), route_env=None, allow_cold=True):
     from . import runtime
     previous = _replacing.get()
     profile = None
@@ -1855,9 +1801,6 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                 if not actual or actual != previous["binding_policy"]:
                     label = "Codex" if agent == "codex" else "Antigravity"
                     raise manual(f"confirmed {label} project trust or settings changed")
-            bot = telegram_binding(telegram, route_env or {})
-            if previous and bot != previous["telegram"]:
-                raise manual("the original Telegram channel is unavailable or changed")
             route_names = set(config.box.env.forward) | set(config.box.env.set)
             if agent == "agy" and config.agents.agy.workflow_permissions:
                 route_names.add("AGENT_BOX_WORKFLOW_STATE")
@@ -1899,7 +1842,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
             agy_state = bool(spec) and private_provider_state(paths.CONTAINER_AGY_ROOT, paths.agy_state_root)
             # Cold recovery uses the ordinary launcher, which enables integrations skipped by guided setup.
             cold = (allow_cold and same_home and native is not None
-                    and not api_provider and bot != "unverified" and (plain or exact or selector)
+                    and not api_provider and (plain or exact or selector)
                     and not getattr(getattr(config.agents, agent, None), "remote_control", False)
                     and (agent != "agy" or options.host or agy_state)
                     and all(option.name in {"host", "workspace"}
@@ -1924,7 +1867,7 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "mcode_state": mcode_state, "agy_state": agy_state,
                       "recovery_config_hash": spec.recovery_config_hash if spec else None,
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
-                      "native_policy": native, "route": route, "telegram": bot, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
+                      "native_policy": native, "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
             if agent == "mcode":
                 record.update(picker)
             if profile is not None:

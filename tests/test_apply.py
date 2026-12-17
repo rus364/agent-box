@@ -60,7 +60,6 @@ class ApplyConfigTests(unittest.TestCase):
             STATE_ROOT=self.state,
             NOTIFY_CREDENTIALS=self.state / "runtime/notify.json",
             TRACKER_RUNTIME_DIR=self.state / "runtime/tracker",
-            NOTIFY_STATE_ROOT=self.state / "notify",
             BUILD_STATE=self.state / "build",
         )
         self.patches.start()
@@ -1230,20 +1229,29 @@ class ApplyConfigTests(unittest.TestCase):
 
     def test_failed_codex_notification_write_does_not_complete_package_application(self):
         """A transient integration write failure must retry on an unchanged package."""
+        from agent_box import claude_settings
         saved = self._enabled()
         saved.host.notifications.enabled = True
         saved.host.notifications.telegram_token = "123456:fixture"
         saved.host.notifications.telegram_chat_id = "42"
         config_module.save_config(saved)
         marker = upgrades.APPLIED_PACKAGE
+        writer = claude_settings.write_shared_json
+
+        def fail_codex(path, *args, **kwargs):
+            if path == runtime.CODEX_HOME / "hooks.json":
+                raise OSError("denied")
+            return writer(path, *args, **kwargs)
+
         with mock.patch.object(upgrades, "in_session", return_value=False):
-            with mock.patch.object(codex_settings, "atomic_write_text", side_effect=OSError("denied")):
-                with self.assertRaisesRegex(AgentBoxError, "Cannot update Codex notify"):
+            with mock.patch.object(claude_settings, "write_shared_json", side_effect=fail_codex):
+                with self.assertRaisesRegex(AgentBoxError, "preserved .*hooks.json"):
                     upgrades.reconcile()
             self.assertFalse(marker.exists())
             upgrades.reconcile()
             self.assertTrue(marker.exists())
-            self.assertTrue((runtime.CODEX_HOME / "config.toml").read_text().startswith(codex_settings.NOTIFY_BLOCK))
+            hooks = json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes())
+            self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.STOP_HOOK])
 
     def test_failed_codex_config_read_does_not_complete_package_application(self):
         """Read access recovery must trigger a retry without requiring another upgrade."""
@@ -1252,20 +1260,18 @@ class ApplyConfigTests(unittest.TestCase):
         config_module.save_config(saved)
         path = runtime.CODEX_HOME / "config.toml"
         path.parent.mkdir(parents=True)
-        path.write_text('model = "fixture"\n')
-        read = Path.read_bytes
-        def denied(target):
-            if target == path:
-                raise PermissionError("temporary read failure")
-            return read(target)
+        original = 'model = "fixture"\n'
+        path.write_text(codex_settings.NOTIFY_BLOCK + original)
         with mock.patch.object(upgrades, "in_session", return_value=False):
-            with mock.patch.object(Path, "read_bytes", denied):
+            with mock.patch.object(codex_settings, "read_shared_file", side_effect=PermissionError("denied")):
                 with self.assertRaisesRegex(AgentBoxError, "Cannot read Codex config"):
                     upgrades.reconcile()
             self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
             upgrades.reconcile()
             self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
-            self.assertTrue(path.read_text().startswith(codex_settings.NOTIFY_BLOCK))
+            self.assertEqual(path.read_text(), original)
+            hooks = json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes())
+            self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.STOP_HOOK])
 
     def test_ordinary_package_refresh_completes_with_an_unchanged_claude_settings_link(self):
         """A user-owned link requires no write when its target already matches the host settings."""
@@ -1363,7 +1369,8 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue((self.shared / "ab-tracker/.agent-box-managed.json").is_file())
         self.assertTrue((self.claude / "skills/ab-tracker").is_symlink())
         self.assertTrue((self.claude / "settings.json").is_file())
-        self.assertTrue((self.root / "home/.codex/config.toml").is_file())
+        codex_hooks = json.loads((self.root / "home/.codex/hooks.json").read_text())["hooks"]
+        self.assertIn(codex_settings.STOP_HOOK, codex_hooks["Stop"])
         self.assertTrue((self.root / "home/.codex/agents/ab-worker-1.toml").is_file())
         (self.shipped / "ab-tracker/SKILL.md").write_text("# vikunja v2\n")
         snapshot = self.root / "session/config.json"
@@ -1498,7 +1505,6 @@ class LaunchAppliesNothingTests(unittest.TestCase):
              mock.patch.object(runtime, "ensure_refresh_token"), \
              mock.patch.object(runtime, "load_config", return_value=config), \
              mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"), \
-             mock.patch.object(runtime, "claude_channel_args", return_value=([], [])), \
              mock.patch.object(runtime, "existing_workspace_spec", return_value=None), \
              mock.patch.object(runtime, "launch_in_workspace_container", return_value=0), \
              self.assertRaises(SystemExit):

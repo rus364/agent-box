@@ -414,8 +414,7 @@ and non-interactive commands such as `claude -p` also start directly.
 | k3s | Shared project cluster and kubeconfig; inherit the active project choice. |
 | Isolated browser | Separate managed container in both modes; opt-in and local Podman required. |
 
-Telegram control and notifications have their own rules; see
-[Telegram](integrations/telegram.md).
+See [Telegram notifications](integrations/telegram.md#notifications) for setup and launch overrides.
 
 ## Usage limits and the status line
 

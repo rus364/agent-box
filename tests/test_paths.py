@@ -146,7 +146,6 @@ class NestedLauncherStateTests(unittest.TestCase):
         self.assertEqual(root, values["HOST_HOME"] / ".local/share/agent-box-launcher-123")
         for key in ("BUILD_STATE", "HOST_SESSIONS_ROOT", "TRACKER_RUNTIME_DIR", "POLICY_RUNTIME_DIR"):
             self.assertTrue(values[key].is_relative_to(root), key)
-        self.assertEqual(values["NOTIFY_STATE_ROOT"], Path("/shared/data/agent-box/notify"))
         self.assertEqual(values["NOTIFY_CREDENTIALS"], Path("/shared/data/agent-box/runtime/notify.json"))
         self.assertEqual(values["WORKFLOW_STATE"], Path("/shared/workflow"))
 
@@ -159,7 +158,6 @@ class NestedLauncherStateTests(unittest.TestCase):
         self.assertEqual(self.load_paths(123, container=False)["STATE_ROOT"], Path("/shared/data/agent-box"))
         values = self.load_paths(123, {"AGENT_BOX_STATE_DIR": "/isolated"})
         self.assertEqual(values["STATE_ROOT"], Path("/isolated"))
-        self.assertEqual(values["NOTIFY_STATE_ROOT"], Path("/isolated/notify"))
 
     @unittest.skipIf(os.geteuid() == 0, "DAC denial requires an unprivileged test user")
     def test_state_creation_succeeds_beside_an_unwritable_shared_mount_parent(self):
@@ -167,11 +165,11 @@ class NestedLauncherStateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             shared = home / ".local/share/agent-box"
-            (shared / "notify").mkdir(parents=True)
+            shared.mkdir(parents=True)
             with mock.patch.object(paths.pwd, "getpwuid", return_value=mock.Mock(pw_dir=str(home))):
                 values = self.load_paths(123, {"XDG_DATA_HOME": str(home / ".local/share"),
                                                "XDG_CACHE_HOME": str(home / ".cache")})
-            names = ("STATE_ROOT", "BUILD_STATE", "NOTIFY_STATE_ROOT", "CODEX_HOME",
+            names = ("STATE_ROOT", "BUILD_STATE", "CODEX_HOME",
                      "CLAUDE_HOME", "XDG_CACHE_HOME")
             shared.chmod(0o555)
             try:

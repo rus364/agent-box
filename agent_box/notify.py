@@ -1,20 +1,4 @@
-"""Outbound-only Telegram notifications for interactive agents.
-
-Deliberately one-directional: this module only sends Telegram messages. There
-is no polling, no ``getUpdates``, no callback handling and
-no way to drive a session from Telegram -- controlling a live Claude session
-from Telegram is the job of Anthropic's official ``telegram`` plugin (see
-``agent_box.config.CLAUDE_TELEGRAM_CHANNEL``), and Codex users have the
-official ChatGPT remote-control experience. Notifications are a separate,
-much smaller feature: "something happened in a container you left running".
-
-Claude delivers events through hooks installed in its ``settings.json``
-(``agent-box notify claude``), Codex through its ``notify`` program setting
-(``agent-box notify codex``). Both are installed globally by config apply and
-work on the host and in containers. The agent-box config file is never mounted;
-persistent workspace boxes receive notification
-credentials only through the relevant exec environment.
-"""
+"""Outbound Telegram delivery and filters for native agent events."""
 from __future__ import annotations
 
 import html
@@ -23,34 +7,25 @@ import os
 import re
 import stat
 import sys
-import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
 from .markdown import LIST_MARKER, code_spans, escaped, list_content_column, thematic_break
-from .paths import NOTIFY_CREDENTIALS, NOTIFY_STATE_ROOT
+from .paths import NOTIFY_CREDENTIALS
 
-NOTIFY_STATE_TTL = 1800
 #: PATH-resolved so the same hook command works on the host and inside the
 #: container, where `agent-box` is mounted onto PATH rather than living at a
 #: host-specific path.
 NOTIFY_COMMAND = "agent-box notify claude"
-#: Set by ``agent_box.runtime`` on containers whose Claude session already
-#: talks to Telegram through the official channel plugin. Those sessions relay
-#: interactive replies, prompts and questions to the paired chat, so only the
-#: matching ``Notification`` hooks need to stand down.
-SUPPRESS_NOTIFY_ENV = "AGENT_BOX_SUPPRESS_NOTIFY"
 NOTIFY_TOKEN_ENV = "AGENT_BOX_NOTIFY_TOKEN"
 NOTIFY_CHAT_ID_ENV = "AGENT_BOX_NOTIFY_CHAT_ID"
 BOT_KEYS = (NOTIFY_TOKEN_ENV, NOTIFY_CHAT_ID_ENV)
 #: Set by ``agent-box --no-notify``. Host hooks would otherwise still find the
 #: credential file, so the session says "none" instead of withholding values.
 NOTIFY_OFF_ENV = "AGENT_BOX_NOTIFY_OFF"
-OFFICIAL_CHANNEL_NOTIFICATION_TYPES = frozenset({"permission_prompt", "idle_prompt"})
 # Bot API limits: sendMessage text is 1-4096 characters after entity parsing;
 # sendRichMessage accepts up to 32768 UTF-8 characters in the rich text.
 TELEGRAM_TEXT_LIMIT = 4096
@@ -66,25 +41,6 @@ MIN_FENCED_CODE_PAYLOAD = 256
 
 _FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n)?$")
 _MARKDOWN_PUNCTUATION_RE = re.compile(r"([\\`*_{}\[\]()#+.!|>~-])")
-
-
-def outbound_suppressed() -> bool:
-    return bool(os.environ.get(SUPPRESS_NOTIFY_ENV, "").strip())
-
-
-def claude_interaction_suppressed(event: str, kind: str = "") -> bool:
-    """Whether the official Claude Telegram channel already owns ``event``.
-
-    The channel relays interactive prompts to its paired chat, so agent-box's
-    Notification hooks would duplicate those messages.  Stop and StopFailure
-    are lifecycle signals, not interactive channel traffic; keep sending them
-    so the notification bot reports terminal success/failure reliably.
-    """
-    return (
-        outbound_suppressed()
-        and event == "Notification"
-        and kind in OFFICIAL_CHANNEL_NOTIFICATION_TYPES
-    )
 
 
 def sync_credentials(config: Any, path: Path = NOTIFY_CREDENTIALS) -> None:
@@ -499,13 +455,7 @@ def telegram_send_plain_report(
 def telegram_send_rich_report(
     agent: str, project: str, status: str, detail: str,
 ) -> bool:
-    """Send an agent's own Markdown richly, falling back to complete safe HTML.
-
-    Both agents hand agent-box the text they just wrote -- Codex through its
-    ``last-assistant-message`` notify field, Claude through the Stop hook's
-    ``last_assistant_message``. Neither is trusted markup: it is model output,
-    so it goes through the same sanitizer and the same bounded delivery plan.
-    """
+    """Sanitize assistant Markdown and bound delivery, including plain HTML fallback."""
     safe_agent = _escape_markdown_inline(agent)
     safe_project = _escape_markdown_inline(project)
     safe_status = _escape_markdown_inline(status)
@@ -567,136 +517,52 @@ def telegram_notice(icon: str, agent: str, project: str, status: str, detail: st
     return "\n".join(lines)
 
 
-# -- Claude background-task state -----------------------------------------
-#
-# Claude fires Stop for the visible turn even when background tasks keep
-# running, and then an idle_prompt Notification once it is genuinely waiting.
-# Recording the task count at Stop lets the idle notification be suppressed
-# while work is still in flight, so a long background run does not ping the
-# chat as if it needed input.
-
-def notify_session_path(session_id: str, root: Path = NOTIFY_STATE_ROOT) -> Path | None:
-    if not session_id:
-        return None
-    return root / f"{urllib.parse.quote(session_id, safe='')}.json"
-
-
-def claude_background_tasks(obj: dict[str, Any]) -> list[Any] | None:
-    if "background_tasks" not in obj:
-        return None
-    tasks = obj.get("background_tasks")
-    return tasks if isinstance(tasks, list) else None
-
-
-def cache_fresh(path: Path, ttl: int) -> bool:
-    try:
-        st = path.stat()
-        return st.st_size > 0 and time.time() - st.st_mtime < ttl
-    except OSError:
-        return False
-
-
-def update_claude_background_state(session_id: str, tasks: list[Any] | None, root: Path = NOTIFY_STATE_ROOT) -> None:
-    path = notify_session_path(session_id, root)
-    if path is None or tasks is None:
-        return
-    if tasks:
-        atomic_write_json(path, {"count": len(tasks)}, stat.S_IRUSR | stat.S_IWUSR)
+def turn_finished(agent: str, project: str, detail: Any = "") -> None:
+    if isinstance(detail, str) and detail.strip():
+        telegram_send_rich_report(agent, project, "Turn finished", detail)
     else:
-        path.unlink(missing_ok=True)
+        telegram_send(telegram_notice("✅", agent, project, "Turn finished"))
 
-
-def claude_background_active(session_id: str, root: Path = NOTIFY_STATE_ROOT) -> bool:
-    path = notify_session_path(session_id, root)
-    if path is None:
-        return False
-    if not cache_fresh(path, NOTIFY_STATE_TTL):
-        path.unlink(missing_ok=True)
-        return False
-    try:
-        state = read_json(path)
-        return isinstance(state, dict) and int(state.get("count", 0)) > 0
-    except (OSError, ValueError, TypeError):
-        path.unlink(missing_ok=True)
-        return False
-
-
-# -- hook entry points ----------------------------------------------------
 
 def notify_claude() -> None:
     obj = parse_payload(sys.stdin.read())
-    event = str(obj.get("hook_event_name") or "")
-    kind = str(obj.get("notification_type") or "")
-    session_id = str(obj.get("session_id") or "")
-    cwd = str(obj.get("cwd") or "")
-    project = notify_project(cwd)
-    message = str(obj.get("message") or obj.get("error") or "")
-    tasks = claude_background_tasks(obj) if event == "Stop" else None
-
-    if event == "Stop":
-        # Older/unusual payloads do not expose task state. Clear any stale
-        # marker rather than risk suppressing a real prompt indefinitely.
-        update_claude_background_state(session_id, [] if tasks is None else tasks)
-    elif event == "StopFailure":
-        update_claude_background_state(session_id, [])
-
-    # The official channel owns prompt/input messages, but not the mechanical
-    # lifecycle hooks below.  Decide that at the Claude-event boundary rather
-    # than silently dropping every notification in telegram_send(), which is
-    # also shared with Codex.
-    if claude_interaction_suppressed(event, kind):
+    if os.environ.get(NOTIFY_OFF_ENV) or obj.get("agent_id"):
         return
-
-    if (event, kind) == ("Notification", "permission_prompt"):
-        telegram_send(telegram_notice(
-            "🔐", "Claude", project, "Permission required",
-            message or "Claude is waiting for approval.",
-        ))
-    elif (event, kind) == ("Notification", "idle_prompt"):
-        if claude_background_active(session_id):
-            return
-        telegram_send(telegram_notice(
-            "💬", "Claude", project, "Waiting for input",
-            message or "Claude is waiting for your input.",
-        ))
+    event = obj.get("hook_event_name")
+    kind = obj.get("notification_type")
+    project = notify_project(str(obj.get("cwd") or ""))
+    if event == "Notification":
+        # These notifications correspond to visible prompts. PermissionRequest
+        # can also run in print mode, and idle_prompt follows ordinary replies.
+        if kind == "permission_prompt":
+            telegram_send(telegram_notice("🔐", "Claude", project, "Permission required"))
+        elif kind == "elicitation_dialog":
+            telegram_send(telegram_notice("💬", "Claude", project, "Waiting for input"))
     elif event == "Stop":
-        # A Stop with live background tasks is only a pause in the visible turn,
-        # not completion. Keep it silent; a later Stop with no tasks reports the
-        # actual terminal completion.
-        if not tasks:
-            # Claude attaches the text of the turn's final assistant message, so
-            # the notification can carry what Claude actually said instead of a
-            # bare "finished" ping. It is optional in the hook schema, and a
-            # turn can end on a tool result with no closing prose, so a missing
-            # or empty message still reports plain completion.
-            summary = str(obj.get("last_assistant_message") or "")
-            if summary.strip():
-                telegram_send_rich_report("Claude", project, "Turn finished", summary)
-            else:
-                telegram_send(telegram_notice("✅", "Claude", project, "Turn finished"))
+        tasks = obj.get("background_tasks")
+        if not isinstance(tasks, list) or not tasks:
+            turn_finished("Claude", project, obj.get("last_assistant_message"))
     elif event == "StopFailure":
-        telegram_send(telegram_notice(
-            "❌", "Claude", project, "Stopped with an error",
-            message or "Claude stopped because of an API error.",
-        ))
+        detail = str(obj.get("message") or obj.get("error") or "Claude stopped because of an API error.")
+        telegram_send(telegram_notice("❌", "Claude", project, "Stopped with an error", detail[:1000]))
 
 
-def notify_mcode(event: str, cwd: str) -> None:
-    """A permission prompt is a notice only. Tool input and hook content stay local."""
-    project = notify_project(cwd)
+def notify_mcode(event: str, project: str, detail: str = "") -> None:
+    if os.environ.get(NOTIFY_OFF_ENV):
+        return
     if event == "PermissionRequest":
         telegram_send(telegram_notice("🔐", "MiniMax", project, "Permission required in the terminal"))
     elif event == "Stop":
-        telegram_send(telegram_notice("✅", "MiniMax", project, "Turn finished"))
+        turn_finished("MiniMax", project, detail)
 
 
-def notify_codex(payload: str | None) -> None:
-    obj = parse_payload(payload if payload is not None else sys.stdin.read())
-    if obj.get("type") != "agent-turn-complete":
+def notify_codex(payload: str | None = None) -> None:
+    obj = parse_payload(sys.stdin.read() if payload is None else payload)
+    if (os.environ.get(NOTIFY_OFF_ENV) or obj.get("hook_event_name") != "Stop"
+            or obj.get("agent_id")):
         return
     project = notify_project(str(obj.get("cwd") or os.getcwd()))
-    detail = str(obj.get("last-assistant-message") or "Turn completed.")
-    telegram_send_rich_report("Codex", project, "Turn finished", detail)
+    turn_finished("Codex", project, obj.get("last_assistant_message"))
 
 
 def _agy_reply(path):
@@ -835,7 +701,7 @@ class AgyStatusWatcher:
                 output.extend(data[:length])
                 if end.group() in (END, b"\x07") and len(body) <= 8192:
                     fields = dict(part.split(b"=", 1) for part in body.split(b":") if b"=" in part)
-                    if fields.get(b"state") in STATES:
+                    if not fields.get(b"id") and fields.get(b"state") in STATES:
                         self._state(fields)
             data = data[length:]
         return bytes(output)
@@ -870,7 +736,7 @@ def claude_notify_plan(
     """
     events = ("Notification", "Stop", "StopFailure")
     if not enabled:
-        # Switching notifications off is the only state that removes anything.
+        # Disabling notifications removes all of their managed commands.
         # While they are on, the managed command must NOT be listed as owned:
         # reconciliation removes owned commands before installing the current
         # entries, so claiming it here would strip and re-append the same
@@ -880,7 +746,7 @@ def claude_notify_plan(
     owned: dict[str, tuple[str, ...]] = {}
     return owned, [
         ("Notification", hook_entry("permission_prompt")),
-        ("Notification", hook_entry("idle_prompt")),
+        ("Notification", hook_entry("elicitation_dialog")),
         ("Stop", hook_entry()),
         ("StopFailure", hook_entry()),
     ]
@@ -888,7 +754,7 @@ def claude_notify_plan(
 
 def install_claude_notify_hooks(settings_path: Path) -> None:
     from .claude_settings import reconcile_hook_entries
-    reconcile_hook_entries(settings_path, *claude_notify_plan(True))
+    reconcile_hook_entries(settings_path, *claude_notify_plan(True), retire_claude_idle=True)
 
 
 def remove_claude_notify_hooks(settings_path: Path) -> None:

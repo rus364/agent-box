@@ -1299,8 +1299,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         streams = None
     for name in (*CLAUDE_NATIVE_OVERRIDE_ENV, *SESSION_ENV):
         env.pop(name, None)
-    from .notify import NOTIFY_OFF_ENV, SUPPRESS_NOTIFY_ENV
-    env[SUPPRESS_NOTIFY_ENV] = env[NOTIFY_OFF_ENV] = "1"
+    from .notify import NOTIFY_OFF_ENV
+    env[NOTIFY_OFF_ENV] = "1"
     metadata = failure_metadata(route, role)
     started = time.monotonic()
     process = None

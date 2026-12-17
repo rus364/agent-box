@@ -270,7 +270,6 @@ def apply(config, overrides):
         elif key == "remote-control":
             config.agents.claude.remote_control = config.agents.codex.remote_control = value
             config.agents.agy.remote_control = value
-            config.agents.claude.telegram_channel = config.agents.claude.telegram_channel and value
         elif key == "notify" and not value:
             config.host.notifications.enabled = False
     used = [key for key in overrides if key in WORKFLOW_KEYS]

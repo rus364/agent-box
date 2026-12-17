@@ -270,22 +270,21 @@ class HostSessionDispatchTests(unittest.TestCase):
 
 
 class NotifyCodexDispatchTests(unittest.TestCase):
-    """Codex supports exactly one `notify` program, so `agent-box notify
-    codex` must drive both outbound notifications and the Flow-Next
-    auto-push turn-complete adapter from the same one payload read."""
+    """The Codex Stop hook payload reaches the notification handler unchanged."""
 
     def test_payload_argument_reaches_notify(self):
-        payload = json.dumps({"type": "agent-turn-complete", "cwd": "/work/project"})
+        payload = json.dumps({"hook_event_name": "Stop", "cwd": "/work/project"})
         with unittest.mock.patch.object(notify_module, "notify_codex") as notify_codex:
             notify_command(["codex", payload])
         notify_codex.assert_called_once_with(payload)
 
     def test_stdin_payload_reaches_notify(self):
-        payload = json.dumps({"type": "agent-turn-complete", "cwd": "/work/project"})
+        payload = json.dumps({"hook_event_name": "Stop", "cwd": "/work/project"})
         with unittest.mock.patch.object(notify_module, "notify_codex") as notify_codex, \
              unittest.mock.patch("sys.stdin") as stdin:
             stdin.read.return_value = payload
             notify_command(["codex"])
+        stdin.read.assert_called_once_with()
         notify_codex.assert_called_once_with(payload)
 
     def test_too_many_payload_arguments_dies(self):

@@ -16,7 +16,7 @@ import struct
 import subprocess
 import sys
 
-from .browser_client import address, peer_pid
+from .browser_client import MCODE_EVENT_LINE_LIMIT, address, peer_pid
 from . import atomicio, herdr, mcode, mcode_account, notify, paths, personal_browser, pidfd
 from .errors import AgentBoxError, SharedFileConflict
 
@@ -810,16 +810,19 @@ def serve(pid, life, server, browsers, events):
                 if parent_pid(peer_pid(peer)) != pid or os.getppid() != pid:
                     continue
                 with peer.makefile("rb") as stream:
-                    name = stream.readline(4096).rstrip(b"\n").decode("ascii")
+                    line = stream.readline(MCODE_EVENT_LINE_LIMIT + 1)
+                if len(line) > MCODE_EVENT_LINE_LIMIT or not line.endswith(b"\n"):
+                    continue
+                name = line[:-1].decode("ascii")
                 kind, _, detail = name.partition(" ")
-                session, _, project = detail.partition(" ")
+                session, _, body = detail.partition(" ")
                 if kind in events and herdr.conversation(session, "mcode"):
                     if kind in herdr.EVENTS:
                         herdr.save_conversation(os.environ[herdr.RUN_ENV].split("/"), session)
                     else:
-                        label = json.loads(project)
-                        if isinstance(label, str):
-                            sender.submit(notify.notify_mcode, kind, label)
+                        data = json.loads(body)
+                        if isinstance(data, list) and len(data) == 2 and all(isinstance(item, str) for item in data):
+                            sender.submit(notify.notify_mcode, kind, *data)
                     peer.sendall(b"1")
                 elif name in browsers:
                     peer.settimeout(None)
@@ -839,7 +842,11 @@ def serve(pid, life, server, browsers, events):
 
 
 def session_events(settings, pid):
-    events = NOTICE_EVENTS if settings["notifications"] and all(os.environ.get(k) for k in notify.BOT_KEYS) else ()
+    events = ()
+    if (settings["notifications"] and not os.environ.get(notify.NOTIFY_OFF_ENV)
+            and all(os.environ.get(k) for k in notify.BOT_KEYS)):
+        # Headless exec can emit PermissionRequest before continuing on its own.
+        events = NOTICE_EVENTS if settings.get("interactive") else ("Stop",)
     if (settings.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
             and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
         events += herdr.EVENTS
@@ -955,6 +962,7 @@ def start(options, argv):
             else:
                 os.environ["AGENT_BOX_AGENTS_DIR"] = settings["agents_dir"]
         session = mcode.interactive(argv[1:], batch=True)
+        settings["interactive"] = mcode.interactive(argv[1:]) and sys.stdin.isatty() and sys.stdout.isatty()
         skills = settings.get("skills")
         events = session_events(settings, os.getpid())
         os.environ.pop(mcode.SCOUT_PID, None)

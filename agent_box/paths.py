@@ -535,7 +535,6 @@ CONFIG_FILE = CONFIG_ROOT / "config.json"
 MIGRATION_STATE = STATE_ROOT / "migrations"
 APPLIED_PACKAGE = CONFIG_ROOT / "applied-package.json"
 PACKAGE_APPLY_LOCK = CONFIG_ROOT / "package-apply.lock"
-NOTIFY_STATE_ROOT = _SHARED_STATE_ROOT / "notify"
 # The only credential the container ever sees for notifications: a generated
 # two-key file (bot token + chat id), written solely when notifications are
 # usable and mounted read-only. Deliberately NOT the main config file, which
@@ -546,10 +545,6 @@ NOTIFY_CREDENTIALS = _SHARED_STATE_ROOT / "runtime/notify.json"
 # Where the container looks for it: agent-box inside the container gets no
 # AGENT_BOX_STATE_DIR/XDG_DATA_HOME, so it resolves the default location.
 CONTAINER_NOTIFY_CREDENTIALS = HOST_HOME / ".local/share/agent-box/runtime/notify.json"
-
-# Guards the "one live Claude session owns the Telegram channel" invariant
-# (see agent_box.channel).
-CHANNEL_LOCK = STATE_ROOT / "runtime/telegram-channel.json"
 
 DEFAULT_CLAUDE_HOME = HOST_HOME / ".claude"
 DEFAULT_CLAUDE_SIDECAR = HOST_HOME / ".claude.json"

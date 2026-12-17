@@ -1621,10 +1621,15 @@ Path(sys.argv[4]).write_text(str(root))
         path = runtime.CODEX_HOME / "config.toml"
         path.parent.mkdir(parents=True, exist_ok=True)
         original = '# user\nmodel = "example"\n'
-        path.write_text(original)
-        codex_settings.reconcile_notify(path, True)
+        path.write_text(codex_settings.NOTIFY_BLOCK + original)
+        from agent_box import herdr
+        hookfile = runtime.CODEX_HOME / "hooks.json"
+        custom = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "owner-stop"}]}]}}
+        hookfile.write_text(json.dumps(custom))
+        herdr.reconcile_codex_hooks(True, runtime.CODEX_HOME, notifications=True)
         self.assertEqual(self._uninstall(), 0)
         self.assertEqual(path.read_text(), original)
+        self.assertEqual(json.loads(hookfile.read_bytes()), custom)
 
     def test_rendered_session_refuses_uninstall_before_touching_shared_homes(self):
         """A boxed provider home is host-backed even if the box has no desktop state."""

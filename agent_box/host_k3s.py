@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 
-from . import channel, k3s, migrations, pidfd, runtime_bundle
+from . import k3s, migrations, pidfd, runtime_bundle
 from .atomicio import atomic_write_json
 from .config import Config
 from .errors import AgentBoxError
@@ -35,12 +35,16 @@ SCHEMA = migrations.Schema("host cluster ownership")
 
 def identity(pid=None):
     pid = os.getpid() if pid is None else pid
-    return {"pid": pid, "pid_start": channel._pid_start_ticks(pid),
-            "boot_id": channel._boot_id()}
+    return {"pid": pid, "pid_start": pidfd.process_start_ticks(pid),
+            "boot_id": pidfd.boot_id()}
 
 
 def alive(process):
-    if not (process.get("boot_id") == channel._boot_id() and channel._launcher_alive(process)):
+    pid = process.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or process.get("boot_id") != pidfd.boot_id():
+        return False
+    start = pidfd.process_start_ticks(pid)
+    if not start or start != process.get("pid_start"):
         return False
     try:
         # An orphan can remain as a zombie until its reaper runs; it uses no API.

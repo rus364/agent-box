@@ -36,7 +36,6 @@ import tomllib
 import urllib.parse
 
 from . import personal_browser, clipboard, herdr, workflow_state
-from . import channel as channel_module
 from . import claude_settings
 from . import notify as notify_module
 from . import agy, agy_bridge, agy_settings, browser, host_k3s, k3s, mcode, mcode_bridge, paths
@@ -56,7 +55,6 @@ from .mounts import (
     MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
     verify_mounted_object,
 )
-from .notify import SUPPRESS_NOTIFY_ENV
 from .paths import (
     AGENT_SKILLS_DIR,
     AGENTS_DIR,
@@ -92,7 +90,6 @@ from .paths import (
     HOST_SESSION_RUNNER,
     MANAGED_SKILLS_SOURCE,
     NOTIFY_CREDENTIALS,
-    NOTIFY_STATE_ROOT,
     STATE_ROOT,
     state_roots,
     TOOLS_REFRESH_FILE,
@@ -340,7 +337,7 @@ def codex_command(
 def ensure_state_dirs() -> None:
     for path in (
         BUILD_STATE, STATE_ROOT / "uv", STATE_ROOT / "mise", STATE_ROOT / "mise/state",
-        STATE_ROOT / "mise-config", STATE_ROOT / "cargo", STATE_ROOT / "rustup", NOTIFY_STATE_ROOT,
+        STATE_ROOT / "mise-config", STATE_ROOT / "cargo", STATE_ROOT / "rustup",
         STATE_ROOT / "runtime/workspaces", CODEX_HOME, CLAUDE_HOME,
     ):
         path.mkdir(parents=True, exist_ok=True)
@@ -1708,7 +1705,6 @@ def workspace_binds(
         (STATE_ROOT / "rustup", HOST_HOME / ".rustup", False),
         # Notification hook delivery state is intentionally host-global so
         # duplicate suppression and rate tracking work across agent sessions.
-        (NOTIFY_STATE_ROOT, HOST_HOME / ".local/share/agent-box/notify", False),
         (script_dir / "container-launcher", CONTAINER_LAUNCHER, True),
         (script_dir, CONTAINER_LAUNCHER_ROOT / "agent_box", True),
     ]
@@ -4089,11 +4085,6 @@ fi
 claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 printf "%-20s %s\n" "claude config:" "${claude_home}"
 printf "%-20s %s\n" "codex home:" "${CODEX_HOME:-$HOME/.codex}"
-if [[ -f "${claude_home}/channels/telegram/.env" ]]; then
-  echo "telegram channel:    token configured"
-else
-  echo "telegram channel:    no token (see 'agent-box config check')"
-fi
 echo
 if [[ -d "$HOME/.agents/skills" ]]; then
   broken=0; shared=0
@@ -4236,81 +4227,13 @@ def claude_safe_mode_invocation(agent: str, rest: list[str]) -> bool:
     return "--safe-mode" in flags and is_claude_session_invocation(rest)
 
 
-def claude_session_args(
-    rest: list[str], channel: list[str], browser: list[str] | None = None,
-) -> list[str]:
-    """Add Claude's variadic options after all ordinary Claude arguments.
-
-    Both ``--channels`` and ``--mcp-config`` consume every following
-    non-option argument.  By appending them after the session argv, a
-    positional prompt cannot become a channel entry or be mistaken for an MCP
-    config path -- ``claude --print --mcp-config FILE "hi"`` really does try
-    to load ``hi`` as a second config file.  Each option stops at the next
-    one because that starts with ``-``, and an explicit ``--`` ends Claude
-    option parsing, so both are inserted immediately before that separator
-    when present.
-    """
-    appended = [*channel, *(browser or [])]
+def claude_session_args(rest: list[str], browser: list[str]) -> list[str]:
+    """Insert variadic MCP options after the prompt and before any option separator."""
     try:
         separator = rest.index("--")
     except ValueError:
-        return [*rest, *appended]
-    return [*rest[:separator], *appended, *rest[separator:]]
-
-
-def claude_channel_args(
-    agent: str, config: Config, workspace: Workspace, rest: list[str] | None = None,
-    session: TmuxSession | None = None,
-) -> tuple[list[str], list[str]]:
-    """Decide whether this Claude session gets the official Telegram channel.
-
-    Three outcomes, none of which stops Claude from starting:
-
-    * not Claude, a management command, or the channel is switched off -- nothing to do.
-    * enabled but the plugin/token setup is incomplete -- warn and run without
-      it. ``agent-box config`` refuses to enable the channel before the
-      prerequisites exist, so this only happens if the plugin was uninstalled
-      or its token removed afterwards.
-    * enabled and another live session already owns the channel -- say so and
-      run without it. The bot has one conversation; two sessions answering
-      every inbound message is worse than the second one being local-only.
-
-    When the channel is taken, the Claude hook entry point suppresses only
-    interactive prompt notifications: the channel already relays those to the
-    paired chat.  Mechanical Stop/StopFailure lifecycle notifications remain
-    enabled so the notification bot still reports completion and errors.
-    """
-    if agent != "claude":
-        return [], []
-    # The official plugin is globally loaded by Claude Code and its MCP
-    # server can start even without --channels. Its source loads .env only
-    # when TELEGRAM_BOT_TOKEN is *undefined*, so an explicit empty value
-    # prevents fallback to the shared persisted token and exits before
-    # getUpdates. Every non-owner needs this, including when the channel is
-    # disabled, or a second normal Claude would steal the bot poller.
-    isolated = ["TELEGRAM_BOT_TOKEN="]
-    if not is_claude_session_invocation(rest or []):
-        return [], isolated
-    if not config.agents.claude.telegram_channel or not herdr.allows_telegram_claim():
-        return [], isolated
-    missing = channel_module.missing_requirements()
-    if missing:
-        warn("Telegram channel unavailable: " + " and ".join(missing))
-        warn("run 'agent-box config check' for setup steps; starting Claude without it")
-        return [], isolated
-    # Naming the session this launch is about to start is what keeps the claim
-    # standing if the terminal goes away: the detached Claude is still the one
-    # talking to the bot (see agent_box.channel).
-    if not channel_module.acquire_channel(
-        str(workspace.host_root),
-        container=workspace_container_name(workspace) if session is not None else "",
-        session=session.name if session is not None else "",
-    ):
-        owner = channel_module.channel_owner()
-        detail = f" ({channel_module.describe_owner(owner)})" if owner else ""
-        print(f"agent-box: Telegram channel already active in another Claude session{detail}", file=sys.stderr)
-        return [], isolated
-    return channel_module.channel_flag(), [f"{SUPPRESS_NOTIFY_ENV}=1"]
+        return [*rest, *browser]
+    return [*rest[:separator], *browser, *rest[separator:]]
 
 
 @contextmanager
@@ -4452,7 +4375,6 @@ def _runtime_main(
     # CLI dispatch handles package-update reconciliation once, before this
     # launch. This layer only reads the choices and prepares runtime state.
 
-    # Decided before the channel is claimed, because the claim records it.
     desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
     # A failed admission can indicate a writable launcher bundle. Retrying
     # must use the ordinary provider path without loading any Desktop helper.
@@ -4495,7 +4417,7 @@ def _runtime_main(
         except (AgentBoxError, OSError) as exc:
             warn(f"personal browser unavailable: {exc}")
             personal_dir = None
-    channel, extra_env = claude_channel_args(agent, config, workspace, rest, session)
+    extra_env = []
     if getattr(config, "_launch", {}).get("notify") is False:
         extra_env += [f"{notify_module.NOTIFY_OFF_ENV}=1"]
     snapshot = session_runtime(config, runtime_state=runtime_state)
@@ -4542,7 +4464,7 @@ def _runtime_main(
             if is_claude_session_invocation(rest):
                 command = [
                     "claude", *(["--dangerously-skip-permissions"] if config.agents.claude.bypass_permissions else []),
-                    *claude_session_args(rest, channel, [*browser_claude_args(browser_dir),
+                    *claude_session_args(rest, [*browser_claude_args(browser_dir),
                         *browser_claude_args(personal_dir, server_name=personal_browser.SERVER)]),
                 ]
             else:
@@ -4632,7 +4554,7 @@ def _runtime_main(
                         runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                         command = ["/usr/bin/python3", "-I", "-S", str(runner), "--overlay-direct",
                                    str(CONTAINER_LAUNCH_ENV / path.name), *command]
-            # Channel/workflow values are invocation policy, not box identity.
+            # Notification and workflow settings are per invocation.
             policy = [*extra_env, *pane_workflow]
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
                 policy.append("TERM_PROGRAM=ghostty")
@@ -4675,7 +4597,7 @@ def _runtime_main(
                     provider_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
                                                        created_ms=desktop_created, spec=spec,
                                                        workflow_dirs=(agy_dir,) if agy_dir else roots if not codex_remote else (),
-                                                       route_env=route_env, telegram=bool(channel),
+                                                       route_env=route_env,
                                                        allow_cold=apply_integrations)
                     herdr_rollback.callback(herdr.cancel_box_start, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
@@ -4750,16 +4672,11 @@ def _runtime_main(
                     release_k3s(workspace, config, runtime_state, failed_start=started_cluster)
             except (AgentBoxError, OSError, subprocess.SubprocessError) as cleanup_error:
                 warn(f"could not release the workspace cluster: {cleanup_error}")
-        # The lock names this PID and would go stale the moment we exit, but
-        # releasing it explicitly means a failed launch never leaves a record
-        # that `agent-box config check` would report as an active session.
-        channel_module.release_channel()
         # plan_mounts rejects contradictory --mount requests here; that is a
         # user error and must print as one, not as a traceback.
         if isinstance(exc, MountError):
             raise AgentBoxError(str(exc)) from exc
         raise
-    channel_module.release_channel()
     if session is not None and crashed:
         rc = herdr.recover_crash(herdr_key, rc)
     raise SystemExit(shell_status(rc))
@@ -5427,7 +5344,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     if not session:
         notify_module.sync_credentials(config, path=NOTIFY_CREDENTIALS)
         from . import codex_settings
-        report.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", config.host.notifications.enabled))
+        report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
         if config.agents.codex.remote_control:
             from . import remote_control
             report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
@@ -5530,14 +5447,19 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 for root, profile in agy_profiles.items():
                     if not enabled or profile is not None:
                         report.extend(herdr.reconcile_agy_hooks(enabled, root, cleanup_errors=agy_errors))
-            hooks, blocked_hooks = herdr.reconcile_codex_hooks(enabled, CODEX_HOME, cleanup_errors=None if enabled else errors)
+        if manage or not (first_use or hooks_only):
+            notifications = None if first_use or hooks_only else config.host.notifications.enabled
+            hooks, blocked_hooks = herdr.reconcile_codex_hooks(
+                enabled if manage else None, CODEX_HOME, notifications=notifications,
+                cleanup_errors=None if enabled and manage else errors)
+            report.extend(hooks)
+        if manage:
             if enabled:
                 report.extend(herdr.refresh_registrations(profiles, runtime_bundle.identity(PACKAGE_ROOT),
                                                          blocked_hooks, errors=errors))
             else:
                 app_dir = app_dir or herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
                 report.extend(herdr.remove_registrations(CODEX_HOME, CLAUDE_HOME, app_dir, cleanup_errors=errors))
-            report.extend(hooks)
             errors.extend(agy_mount_errors)
         if errors:
             raise AgentBoxError("; ".join(errors))
@@ -5783,7 +5705,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     from . import codex_settings
     app_dir = herdr.registration_app_dir(CODEX_HOME, CLAUDE_HOME)
-    hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, cleanup_errors=profile_errors)
+    hooks, _ = herdr.reconcile_codex_hooks(False, CODEX_HOME, notifications=False, cleanup_errors=profile_errors)
     done.extend(hooks)
     profile_errors.extend(agy_settings.cleanup(paths.CONTAINER_AGY_ROOT, report=done))
     profile_errors.extend(agy_settings.cleanup_workspace_states(STATE_ROOT, report=done))
@@ -5791,7 +5713,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, preserved=done))
     profile_errors.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=done))
     profile_errors.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=done))
-    done.extend(codex_settings.reconcile_notify(CODEX_HOME / "config.toml", False))
+    done.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
 
     disabled = Config()
     disabled.host.claude_skill_links = False
@@ -6096,7 +6018,7 @@ def _host_main(
         browser_args = browser_claude_args(browser_dir, browser_command) if agent == "claude" and is_claude_session_invocation(rest) else []
         if agent == "claude" and is_claude_session_invocation(rest):
             browser_args += browser_claude_args(personal_dir, personal_command, server_name=personal_browser.SERVER)
-        agent_args = claude_session_args(rest, [], browser_args) if agent == "claude" else rest
+        agent_args = claude_session_args(rest, browser_args) if agent == "claude" else rest
         command = [executable, *(arg for override in workflow_overrides for arg in ("-c", override)), *agent_args]
         if agent in {"mcode", "agy"}:
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),

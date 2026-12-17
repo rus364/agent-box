@@ -25,7 +25,6 @@ class RemoteControlTests(unittest.TestCase):
         config.agents.claude.remote_control = True
         config.agents.codex.remote_control = True
         config.agents.agy.remote_control = True
-        config.agents.claude.telegram_channel = True
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             runtime.sync_tracker_runtime(config, directory, policy=True)
@@ -450,7 +449,7 @@ class NativeCodexDaemonTests(unittest.TestCase):
                 sync_managed_skills=mock.DEFAULT, claude_skill_links=mock.DEFAULT,
             ))
             for module, name in ((runtime.notify_module, 'sync_credentials'),
-                                 (codex_settings, 'reconcile_notify'), (runtime, 'apply_desktop_settings'),
+                                 (codex_settings, 'retire_notify'), (runtime, 'apply_desktop_settings'),
                                  (runtime.mcode_bridge, 'cleanup_profiles'), (agent_profiles, 'sync')):
                 stack.enter_context(mock.patch.object(module, name, return_value=[]))
             stack.enter_context(mock.patch.dict(os.environ, {'CODEX_HOME': '/unused',

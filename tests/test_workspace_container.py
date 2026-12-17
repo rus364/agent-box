@@ -92,7 +92,6 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         for patch in (
             mock.patch.object(runtime, "STATE_ROOT", state),
             mock.patch.object(runtime, "BUILD_STATE", state / "build"),
-            mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state / "notify"),
             mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"),
             mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"),
             mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"),
@@ -286,7 +285,6 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                  mock.patch.object(runtime, "external_command", side_effect=lambda command, *args, **kwargs: command), \
                  mock.patch.object(runtime, "prepare_k3s") as prepare, \
                  mock.patch.object(runtime, "ensure_workspace_image", side_effect=AssertionError("join queried image tag")), \
-                 mock.patch.object(runtime, "claude_channel_args", return_value=([], [])), \
                  mock.patch.object(runtime, "browser_session", return_value=None), \
                  mock.patch.object(runtime, "tmux_enabled", return_value=False), \
                  mock.patch.object(runtime, "invocation_env", return_value=([], {})), \

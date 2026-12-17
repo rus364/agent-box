@@ -11,7 +11,7 @@ from unittest import mock
 
 from agent_box import cli, notify, runtime
 from agent_box.config import Config
-from agent_box.herdr_pane import CAPABILITIES, OPEN
+from agent_box.herdr_pane import CAPABILITIES, OPEN, Reports
 from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
@@ -158,6 +158,27 @@ class AgyNotifyTests(unittest.TestCase):
         self.assertEqual(watcher.feed(OPEN + b"?\x07" + working + question, incoming), working + question)
         self.assertEqual(incoming, CAPABILITIES)
         self.assertEqual(seen, ["permission", "question"])
+
+    def test_child_status_cannot_notify_or_reset_root_debounce(self):
+        """Direct and Herdr watchers ignore the same child frames for outbound notices."""
+        for desktop in (False, True):
+            with self.subTest(desktop=desktop):
+                seen = []
+                watcher = notify.AgyStatusWatcher(seen.append)
+                receiver = Reports("agy", watcher=watcher) if desktop else watcher
+                incoming = bytearray()
+                frames = (
+                    b"state=blocked:kind=question:id=root/child",
+                    b"state=blocked:kind=permission",
+                    b"state=clear:id=root/child",
+                    b"state=blocked:kind=permission",
+                    b"state=working",
+                    b"state=blocked:kind=auth:id=root/child",
+                    b"state=blocked:kind=question",
+                )
+                for body in frames:
+                    receiver.feed(OPEN + body + b"\x07", incoming)
+                self.assertEqual(seen, ["permission", "question"])
 
     def test_launch_notification_grants_skip_management_and_respect_notify_off(self):
         """Only opted-in session invocations receive an intact pair."""

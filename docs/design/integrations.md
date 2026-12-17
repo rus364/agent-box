@@ -104,17 +104,13 @@ host stays the source of truth; changes made in the box disappear with it.
   usable and deletes it when they are off. Persistent boxes receive the values
   through the notification-capable exec environment rather than a mount, so
   they never enter the box's metadata.
-- Claude's hooks and Codex's `notify` share one JSON formatter and Telegram
-  sender: model output is sanitized, delivery-limited and falls back to plain
-  text. Codex `notify` delivers only `agent-turn-complete`, needs no `/hooks`
-  trust and sees no approval requests.
-- The Codex block is prepended to `config.toml` without rewriting the rest and
-  removed only while unchanged. Managed delegates run with
-  `--ignore-user-config`, so they do not inherit it.
-- `agent-box config` refuses to save an enabled Telegram channel before the
-  plugin and token exist: the bootstrap order is necessarily run Claude,
-  install the plugin, come back, and storing it early would only produce a
-  setting every later run warns about.
+- Claude, Codex and MiniMax use native `Stop` hooks for root results with
+  sanitized, size-limited assistant text. Codex uses a trust-gated command in
+  `hooks.json` alongside Herdr's independently managed identity hooks. Apply
+  and uninstall remove the exact previous TOML block and preserve user settings.
+- Claude uses foreground notification types for prompts. MiniMax registers its
+  permission hook for interactive terminal sessions. Antigravity's terminal
+  watcher debounces root blocked episodes and ignores OSC frames with child IDs.
 
 ## Remote Control
 

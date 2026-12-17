@@ -45,8 +45,7 @@ shows. Account eligibility, policy and network access are Claude's own; see
 the [Claude requirements](https://code.claude.com/docs/en/remote-control).
 
 Resume or continue, explicit `--settings`, third-party endpoints and API-key or
-setup-token authentication use the ordinary launch. Existing settings,
-Telegram channels and browser arguments are not rewritten.
+setup-token authentication use the ordinary launch. Claude retains its existing settings and browser arguments.
 
 ## Codex
 

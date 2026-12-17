@@ -146,6 +146,20 @@ class InstallIdempotenceWithMixedEntriesTests(unittest.TestCase):
             self.assertEqual(commands.count(notify.NOTIFY_COMMAND), 1)
             self.assertIn("my-user-handler", commands)
 
+    def test_apply_retires_only_the_unchanged_idle_hook(self):
+        """An obsolete agent-box idle handler can share its matcher with a user command."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            user = {"type": "command", "command": "my-idle-hook"}
+            old = notify.hook_entry("idle_prompt")
+            old["hooks"].append(user)
+            path.write_text(json.dumps({"hooks": {"Notification": [old]}}))
+            notify.install_claude_notify_hooks(path)
+            entries = json.loads(path.read_bytes())["hooks"]["Notification"]
+            self.assertEqual(entries[0], {"matcher": "idle_prompt", "hooks": [user]})
+            self.assertEqual(entries[1:], [notify.hook_entry("permission_prompt"),
+                                          notify.hook_entry("elicitation_dialog")])
+
     def test_reinstall_after_normal_install_stays_single_handler(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
@@ -157,7 +171,7 @@ class InstallIdempotenceWithMixedEntriesTests(unittest.TestCase):
 
     def test_distinct_matchers_with_the_same_notify_command_both_survive_reinstall(self):
         """Notify installs two different Notification entries (matchers
-        permission_prompt / idle_prompt) that intentionally share the same
+        permission_prompt / elicitation_dialog) that intentionally share the same
         command string -- idempotence must be scoped by matcher, or the
         second entry would wrongly look like a duplicate of the first."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -167,7 +181,7 @@ class InstallIdempotenceWithMixedEntriesTests(unittest.TestCase):
             settings = json.loads(path.read_text())
             notification_entries = settings["hooks"]["Notification"]
             matchers = sorted(e["matcher"] for e in notification_entries)
-            self.assertEqual(matchers, ["idle_prompt", "permission_prompt"])
+            self.assertEqual(matchers, ["elicitation_dialog", "permission_prompt"])
             self.assertEqual(len(notification_entries), 2)
 
 

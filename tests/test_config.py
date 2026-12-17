@@ -25,7 +25,6 @@ class DefaultsAreSafeTests(unittest.TestCase):
         self.assertFalse(config.credentials.github.token)
         self.assertFalse(config.credentials.github.config)
         self.assertFalse(config.credentials.gitlab.config)
-        self.assertFalse(config.agents.claude.telegram_channel)
         self.assertFalse(config.host.notifications.enabled)
 
     def test_provider_api_keys_are_off_by_default(self):
@@ -53,9 +52,9 @@ class DefaultsAreSafeTests(unittest.TestCase):
         """Omitting an optional current setting must not enable credential exposure."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
-            path.write_text(json.dumps({"version": config_module.VERSION, "agents": {"claude": {"telegram_channel": True}}}))
+            path.write_text(json.dumps({"version": config_module.VERSION, "agents": {"claude": {"remote_control": True}}}))
             config = load_config(path)
-            self.assertTrue(config.agents.claude.telegram_channel)
+            self.assertTrue(config.agents.claude.remote_control)
             self.assertFalse(config.credentials.github.token)
             self.assertFalse(config.host.notifications.enabled)
             self.assertFalse(config.agents.host_env.api_keys)
@@ -194,7 +193,7 @@ class RoundTripTests(unittest.TestCase):
 
     def test_save_load_roundtrip_and_permissions(self):
         config = Config()
-        config.agents.claude.telegram_channel = True
+        config.agents.claude.remote_control = True
         config.host.notifications.enabled = True
         config.host.notifications.telegram_token = "123:abc"
         config.host.notifications.telegram_chat_id = "555"
@@ -210,7 +209,7 @@ class RoundTripTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(path.read_text())["version"], config_module.VERSION)
             loaded = load_config(path)
-        self.assertTrue(loaded.agents.claude.telegram_channel)
+        self.assertTrue(loaded.agents.claude.remote_control)
         self.assertEqual(loaded.host.notifications.telegram_token, "123:abc")
         self.assertEqual(loaded.host.notifications.telegram_chat_id, "555")
         self.assertTrue(loaded.credentials.github.token)

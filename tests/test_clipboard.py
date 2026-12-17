@@ -283,7 +283,7 @@ class ClipboardRoutingTests(IsolatedRuntimeTest):
                 with self.subTest(args=args, api=api, tmux=tmux, stdin=stdin, stdout=stdout, nested=nested), ExitStack() as stack:
                     settings = external_config() if api else config.Config()
                     for name, value in (("resolve_workspace", workspace), ("load_config", settings),
-                                        ("ensure_workspace_image", "sha256:test"), ("claude_channel_args", ([], [])),
+                                        ("ensure_workspace_image", "sha256:test"),
                                         ("codex_command", ["codex"]), ("tmux_enabled", tmux), ("inside_box", nested),
                                         ("nested_launch_options", (LaunchOptions(tmux=tmux), [])),
                                         ("withhold_from_nested_box", [])):

@@ -171,7 +171,6 @@ class AgentTreeMountTests(unittest.TestCase):
             with self._home(home), \
                  mock.patch.object(runtime, "STATE_ROOT", state), \
                  mock.patch.object(runtime, "BUILD_STATE", state / "build"), \
-                 mock.patch.object(runtime, "NOTIFY_STATE_ROOT", state / "notify"), \
                  mock.patch.object(runtime, "TRACKER_RUNTIME_DIR", state / "runtime/tracker"), \
                  mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"), \
                  mock.patch.object(runtime, "WORKFLOW_STATE", state / "workflow"), \

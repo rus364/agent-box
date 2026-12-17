@@ -1,88 +1,85 @@
-"""Global notify belongs to apply, while the rest of Codex TOML belongs to the user."""
+import json
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from agent_box import codex_settings
+from agent_box import codex_settings, herdr
 from agent_box.errors import AgentBoxError
 
 
-class CodexNotifySettingsTests(unittest.TestCase):
+class CodexNotificationsTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / 'config.toml'
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = self.home / "config.toml"
+        self.hooks = self.home / "hooks.json"
 
-    def test_install_roundtrip_preserves_toml_bytes_and_permissions(self):
-        """Root placement must not turn notify into a key of the last table."""
-        original = b'# personal\r\nmodel = "example"\r\n[features]\r\nhooks = false'
-        self.path.write_bytes(original)
-        self.path.chmod(0o640)
-        codex_settings.reconcile_notify(self.path, True)
-        data = tomllib.loads(self.path.read_text())
-        self.assertEqual(data['notify'], ['agent-box', 'notify', 'codex'])
-        self.assertEqual(data['features'], {'hooks': False})
-        self.assertTrue(self.path.read_bytes().endswith(original))
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
-        with mock.patch.object(codex_settings, 'atomic_write_text') as write:
-            codex_settings.reconcile_notify(self.path, True)
-            write.assert_not_called()
-        codex_settings.reconcile_notify(self.path, False)
-        self.assertEqual(self.path.read_bytes(), original)
+    def test_retirement_removes_only_the_exact_prefix(self):
+        """Leave the user's TOML byte-for-byte intact, including line endings."""
+        config = b'# comment\r\nmodel = "example"\r\n'
+        self.config.write_bytes(codex_settings.NOTIFY_BLOCK.encode() + config)
+        self.config.chmod(0o640)
+        self.assertIn("removed", codex_settings.retire_notify(self.config)[0])
+        self.assertEqual(self.config.read_bytes(), config)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(codex_settings.retire_notify(self.config), [])
 
-    def test_disabled_missing_config_creates_nothing_and_enabled_creates_root_setting(self):
-        """An opt-out must not create a new user configuration."""
-        codex_settings.reconcile_notify(self.path, False)
-        self.assertFalse(self.path.exists())
-        codex_settings.reconcile_notify(self.path, True)
-        self.assertEqual(tomllib.loads(self.path.read_text())['notify'], codex_settings.NOTIFY_COMMAND)
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+    def test_custom_notify_and_disabled_hooks_setting_are_preserved(self):
+        """A moved or edited block and user-supplied commands belong to the user."""
+        for text in ('notify = ["my-hook"]\n[features]\nhooks = false\n',
+                     '# user preface\n' + codex_settings.NOTIFY_BLOCK,
+                     codex_settings.NOTIFY_BLOCK.replace('"notify"', '"different"')):
+            with self.subTest(text=text):
+                self.config.write_text(text)
+                self.assertIn("preserved", codex_settings.retire_notify(self.config)[0])
+                self.assertEqual(self.config.read_text(), text)
 
-    def test_user_notify_is_preserved_with_a_conflict_diagnostic(self):
-        """Even an explicit empty command is a user choice, not a vacant slot."""
-        for source in ('notify = ["my-notifier"]\n', '"notify" = []\n',
-                       'notify = [\n "another", # keep\n "argument"\n]\n'):
-            for enabled in (True, False):
-                with self.subTest(source=source, enabled=enabled):
-                    self.path.write_text(source)
-                    messages = codex_settings.reconcile_notify(self.path, enabled)
-                    self.assertIn('preserved', messages[0])
-                    self.assertIn(str(self.path), messages[0])
-                    self.assertEqual(self.path.read_text(), source)
+    def test_invalid_config_and_symlink_are_preserved(self):
+        """An unsafe target must never be overwritten to remove a callback."""
+        self.config.write_text("broken = [")
+        with self.assertRaisesRegex(AgentBoxError, "Cannot parse Codex config"):
+            codex_settings.retire_notify(self.config)
+        self.assertEqual(self.config.read_text(), "broken = [")
+        self.config.unlink()
+        other = self.home / "owner.toml"
+        other.write_text(codex_settings.NOTIFY_BLOCK)
+        self.config.symlink_to(other)
+        self.assertIn("preserved", codex_settings.retire_notify(self.config)[0])
+        self.assertEqual(other.read_text(), codex_settings.NOTIFY_BLOCK)
+        self.assertTrue(self.config.is_symlink())
 
-    def test_manual_matching_command_is_never_adopted_or_removed(self):
-        """Matching command text does not transfer ownership to agent-box."""
-        source = 'notify = ["agent-box", "notify", "codex"]\n'
-        self.path.write_text(source)
-        self.assertEqual(codex_settings.reconcile_notify(self.path, True), [])
-        self.assertIn('preserved', codex_settings.reconcile_notify(self.path, False)[0])
-        self.assertEqual(self.path.read_text(), source)
+    def test_stop_hook_and_desktop_hooks_reconcile_independently(self):
+        """Toggling either integration leaves the other and custom Stop hooks usable."""
+        user = {"hooks": [{"type": "command", "command": "user-stop"}]}
+        self.hooks.write_text(json.dumps({"hooks": {"Stop": [user]}}))
+        report, _ = herdr.reconcile_codex_hooks(True, self.home, notifications=True)
+        self.assertTrue(any("/hooks" in message for message in report))
+        installed = json.loads(self.hooks.read_bytes())["hooks"]
+        self.assertEqual(installed["Stop"], [user, codex_settings.STOP_HOOK])
+        self.assertTrue(set(herdr.EVENTS).issubset(installed))
+        inode = self.hooks.stat().st_ino
+        herdr.reconcile_codex_hooks(True, self.home, notifications=True)
+        self.assertEqual(self.hooks.stat().st_ino, inode)
+        herdr.reconcile_codex_hooks(False, self.home, notifications=True)
+        self.assertEqual(json.loads(self.hooks.read_bytes())["hooks"], {"Stop": installed["Stop"]})
+        herdr.reconcile_codex_hooks(True, self.home, notifications=False)
+        remaining = json.loads(self.hooks.read_bytes())["hooks"]
+        self.assertEqual(remaining["Stop"], [user])
+        self.assertTrue(set(herdr.EVENTS).issubset(remaining))
 
-    def test_edited_moved_or_quoted_blocks_are_not_removed(self):
-        """Marker-looking text is insufficient proof of an owned root setting."""
-        block = codex_settings.NOTIFY_BLOCK
-        for source in (block.replace('codex"]', 'custom"]'), '# moved\n' + block,
-                       'instructions = """\n' + block + '"""\n', block.replace('notify =', '# notify =')):
-            for enabled in (True, False):
-                with self.subTest(source=source, enabled=enabled):
-                    self.path.write_text(source)
-                    codex_settings.reconcile_notify(self.path, enabled)
-                    self.assertEqual(self.path.read_text(), source)
-
-    def test_invalid_or_symlinked_config_is_preserved(self):
-        """Never repair broken TOML or replace a user's linked configuration."""
-        for source in (b'notify = [', b'\xff'):
-            self.path.write_bytes(source)
-            for enabled in (True, False):
-                with self.assertRaisesRegex(AgentBoxError, 'preserved'):
-                    codex_settings.reconcile_notify(self.path, enabled)
-                self.assertEqual(self.path.read_bytes(), source)
-        self.path.unlink()
-        target = self.path.with_name('target.toml')
-        target.write_text('model = "example"\n')
-        self.path.symlink_to(target)
-        self.assertIn('symlink', codex_settings.reconcile_notify(self.path, True)[0])
-        self.assertTrue(self.path.is_symlink())
-        self.assertEqual(target.read_text(), 'model = "example"\n')
+    def test_customized_stop_and_non_regular_hook_files_are_preserved(self):
+        """Cleanup leaves a customized handler and never follows a user's link."""
+        handler, = codex_settings.STOP_HOOK["hooks"]
+        custom = {"hooks": {"Stop": [{"hooks": [{**handler, "timeout": 7}, handler]}]}}
+        self.hooks.write_text(json.dumps(custom))
+        herdr.reconcile_codex_hooks(False, self.home, notifications=False)
+        self.assertEqual(json.loads(self.hooks.read_bytes()), {
+            "hooks": {"Stop": [{"hooks": [{**handler, "timeout": 7}]}]},
+        })
+        self.hooks.unlink()
+        target = self.home / "owned.json"
+        target.write_text(json.dumps(custom))
+        self.hooks.symlink_to(target)
+        report, blocked = herdr.reconcile_codex_hooks(None, self.home, notifications=True)
+        self.assertTrue(blocked)
+        self.assertIn("non-regular", report[0])
+        self.assertEqual(json.loads(target.read_bytes()), custom)

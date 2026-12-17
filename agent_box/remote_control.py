@@ -72,7 +72,7 @@ def claude_command(command: list[str]) -> list[str]:
                 "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"))):
         raise Unavailable("Claude endpoint/authentication is not eligible")
     # The trailing optional-name flag cannot consume the user's prompt, and it
-    # terminates --channels/--mcp-config values without reordering their contents.
+    # terminates native variadic options without reordering their contents.
     return [command[0], *args, "--remote-control", *tail]
 
 

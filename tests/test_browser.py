@@ -234,7 +234,7 @@ class CodexBrowserInjectionTests(IsolatedRuntimeTest):
 class ClaudeBrowserInjectionTests(unittest.TestCase):
     def test_disabled_adds_no_arguments(self):
         self.assertEqual(runtime.browser_claude_args(None), [])
-        self.assertEqual(runtime.claude_session_args(["hi"], [], []), ["hi"])
+        self.assertEqual(runtime.claude_session_args(["hi"], []), ["hi"])
 
     def test_enabled_writes_an_invocation_scoped_mcp_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -265,23 +265,15 @@ class ClaudeBrowserInjectionTests(unittest.TestCase):
         """--mcp-config is variadic: placed before a prompt it would swallow
         it and try to load the prompt as a second config file."""
         argv = runtime.claude_session_args(
-            ["--print", "explain this"], [], ["--mcp-config", "/state/mcp.json"])
+            ["--print", "explain this"], ["--mcp-config", "/state/mcp.json"])
         self.assertEqual(argv, ["--print", "explain this", "--mcp-config", "/state/mcp.json"])
 
-    def test_channel_and_browser_options_compose(self):
-        argv = runtime.claude_session_args(
-            ["hi"], ["--channels", "plugin:telegram@x"], ["--mcp-config", "/state/mcp.json"])
-        self.assertEqual(argv, [
-            "hi", "--channels", "plugin:telegram@x", "--mcp-config", "/state/mcp.json"])
-        # The channel option is variadic too, and stops at the next option.
-        self.assertLess(argv.index("--channels"), argv.index("--mcp-config"))
-
-    def test_both_are_inserted_before_an_explicit_separator(self):
+    def test_mcp_config_is_inserted_before_an_explicit_separator(self):
         argv = runtime.claude_session_args(
             ["--model", "opus", "--", "a prompt --with-dashes"],
-            ["--channels", "plugin:telegram@x"], ["--mcp-config", "/state/mcp.json"])
+            ["--mcp-config", "/state/mcp.json"])
         self.assertEqual(argv, [
-            "--model", "opus", "--channels", "plugin:telegram@x",
+            "--model", "opus",
             "--mcp-config", "/state/mcp.json", "--", "a prompt --with-dashes"])
 
 

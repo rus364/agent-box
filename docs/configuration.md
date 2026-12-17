@@ -21,7 +21,7 @@ agent-box config            # global menu: save and apply
 agent-box config --project  # the same menu for .agent-box.json
 agent-box config show       # effective settings, tokens redacted
 agent-box config apply      # apply the saved file without questions
-agent-box config check      # verify the Claude Telegram channel setup
+agent-box config check      # check notification setup
 agent-box config check mcode  # inspect the selected MiniMax profile for hook and MCP conflicts
 agent-box config check agy    # inspect Antigravity settings, hooks, MCP and skill sources
 agent-box config ai         # set things up together with an agent

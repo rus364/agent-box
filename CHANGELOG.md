@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Telegram notices report top-level results and foreground prompts. Codex now
+  uses a native `Stop` hook. Review and trust the agent-box hook with `/hooks`
+  after applying the update. The official Claude Telegram channel integration
+  has been removed. Close old CLI sessions and disable the plugin in Claude
+  if it was installed for this integration. To receive notices, configure
+  **Host → Notifications** and run `agent-box notify test`. Restart any
+  running workspace to adopt the updated launcher. [Setup](docs/integrations/telegram.md#notifications)
+
 - MiniMax limits appear in yellow. Explicit usage queries ask the native CLI
   to renew expired Token Plan logins. Status-line redraws remain read-only
   with respect to credentials.
