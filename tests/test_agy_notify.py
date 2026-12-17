@@ -32,6 +32,12 @@ class AgyNotifyTests(unittest.TestCase):
         self.payload = {"hookEventName": "Stop", "conversationId": "root", "rootConversationId": "root",
                         "cwd": "/home/fixture/project", "transcriptPath": str(self.transcript),
                         "terminationReason": "NO_TOOL_CALL"}
+        credentials = root / "notify.json"
+        credentials.write_text(json.dumps({"token": "host-fixture", "chat_id": "43"}))
+        read_json = notify.read_json
+        self.read_credentials = self.enterContext(mock.patch.object(
+            notify, "read_json", side_effect=lambda _: read_json(credentials),
+        ))
         self.send = self.enterContext(mock.patch.object(notify, "telegram_send"))
         self.report = self.enterContext(mock.patch.object(notify, "telegram_send_rich_report"))
 
@@ -54,6 +60,39 @@ class AgyNotifyTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO()) as output):
             cli.main()
         self.assertEqual(output.getvalue(), "{}\n")
+
+    def test_rendered_launch_without_complete_grant_cannot_use_host_file(self):
+        """Omitted or partial grants leave both notification paths silent before any local reads."""
+        snapshot = {"AGENT_BOX_RUNTIME_CONFIG": "/fixture/session/config.json"}
+        token, chat = notify.BOT_KEYS
+        with mock.patch.object(notify, "_agy_reply") as reply:
+            for grant in ({}, {token: "fixture"}, {chat: "42"}):
+                with (self.subTest(grant=grant),
+                      mock.patch.dict(os.environ, snapshot | grant, clear=True)):
+                    self.hook()
+                    cli.notify_command(["agy", "--event", "blocked", "--kind", "auth"])
+            reply.assert_not_called()
+        self.read_credentials.assert_not_called()
+        self.report.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_rendered_launch_with_complete_grant_can_notify(self):
+        """Both event routes use the launch's token and chat without opening the host file."""
+        with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": "/fixture/session/config.json"}):
+            self.hook()
+            cli.notify_command(["agy", "--event", "blocked", "--kind", "auth"])
+        self.read_credentials.assert_not_called()
+        self.report.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_independent_native_launch_can_use_host_file(self):
+        """Native Antigravity can still use configured host notifications without a rendered session."""
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.hook()
+            cli.notify_command(["agy", "--event", "blocked", "--kind", "auth"])
+        self.assertEqual(self.read_credentials.call_count, 2)
+        self.report.assert_called_once()
+        self.send.assert_called_once()
 
     def test_error_uses_workspace_fallback_and_never_replays_prior_reply(self):
         """Errors take precedence over text from a previously complete turn."""
@@ -88,7 +127,9 @@ class AgyNotifyTests(unittest.TestCase):
     def test_child_and_disabled_launches_acknowledge_without_notifying(self):
         """Subagents and explicitly silent sessions never notify Telegram."""
         self.hook(conversationId="child")
-        with mock.patch.dict(os.environ, {notify.NOTIFY_OFF_ENV: "1"}):
+        with mock.patch.dict(os.environ, {
+            "AGENT_BOX_RUNTIME_CONFIG": "/fixture/session/config.json", notify.NOTIFY_OFF_ENV: "1",
+        }):
             self.hook()
             cli.notify_command(["agy", "--event", "blocked", "--kind", "auth"])
         self.report.assert_not_called()

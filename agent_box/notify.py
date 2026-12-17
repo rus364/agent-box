@@ -737,10 +737,17 @@ AGY_BLOCKED_NOTICES = {
 }
 
 
+def _agy_notification_allowed() -> bool:
+    # A rendered launch inherits only the pair admitted by its launcher.
+    if os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
+        return not os.environ.get(NOTIFY_OFF_ENV) and all(os.environ.get(key) for key in BOT_KEYS)
+    return load_credentials() is not None
+
+
 def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
     """Acknowledge every hook invocation, including disabled and child events."""
     if event is not None:
-        if event == "blocked" and kind in AGY_BLOCKED_NOTICES and load_credentials():
+        if event == "blocked" and kind in AGY_BLOCKED_NOTICES and _agy_notification_allowed():
             icon, title = AGY_BLOCKED_NOTICES[kind]
             telegram_send(telegram_notice(icon, "Antigravity", notify_project(os.getcwd()), title,
                                           (message or "")[:1000]))
@@ -748,7 +755,7 @@ def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
     try:
         obj = parse_payload(sys.stdin.read() if stdin_text is None else stdin_text)
         if (obj.get("hookEventName") != "Stop" or obj.get("terminationReason") == "USER_CANCELED"
-                or not load_credentials()):
+                or not _agy_notification_allowed()):
             return
         if obj.get("rootConversationId") and obj["rootConversationId"] != obj.get("conversationId"):
             return

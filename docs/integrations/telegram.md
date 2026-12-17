@@ -85,8 +85,12 @@ to prompts in the terminal. Phone control is unavailable with MiniMax Code
 0.8.8 on Linux.
 
 Antigravity uses the `agent-box notify agy` command from its native `Stop`
-hook. Canceled turns are silent. Interactive terminal status reports also send one notice per blocked
-episode. Herdr Desktop forwards the same OSC 7501 status to Desktop.
+hook. Canceled turns are silent. Interactive terminal status reports also send
+one notice per blocked episode. Herdr Desktop forwards the same OSC 7501 status
+to Desktop. For agent-box launches, both kinds of notice require a token and
+chat ID passed to the session, including for `--host agy` inside another
+agent-box session.
+A standalone native `agy` session can use the configured host credentials.
 Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
 
 **Where the token goes.** The bot token stays in
