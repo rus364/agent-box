@@ -42,7 +42,7 @@ from . import notify as notify_module
 from . import agy, agy_bridge, agy_settings, browser, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
-from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, write_shared_text
+from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
@@ -2915,6 +2915,7 @@ def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
                         "kubernetes": config.credentials.kubernetes.to_dict(),
                         "cloud": config.credentials.cloud.to_dict()},
         "workflow_mount": config.tracker.enabled or config.workflow.enabled,
+        "agy_mount": paths.CONTAINER_AGY_ROOT in spec.binds,
         "session_mount": [str(source), str(destination), read_only],
         "browser_mounts": [[str(m.path), m.read_only] for m in spec.browser_mounts],
     }
@@ -5235,6 +5236,34 @@ def running_agy_box_profiles(profile_dir, containers, errors):
     return profiles, unverified
 
 
+def agy_box_policy_needs_inventory():
+    """A box can keep a private bind after its profile tree moves."""
+    ordinary = set()
+    try:
+        for path in workspace_state_root("").glob("*/box-*.json"):
+            workspace = path.parent.name
+            if workspace in ordinary or path.parent.is_symlink():
+                return True
+            content, _ = read_shared_file(path)
+            policy = migrations.BOX_POLICY.prepare(json.loads(content))
+            source, destination, read_only = policy["session_mount"]
+            # Released policies without this field predate the managed Antigravity bind.
+            if (policy.get("agy_mount", False) is not False
+                    or not re.fullmatch(r"[0-9a-f]{32}", policy["policy_id"])
+                    or not isinstance(policy["box"], dict) or not isinstance(policy["credentials"], dict)
+                    or not isinstance(policy["browser_mounts"], list) or type(policy["workflow_mount"]) is not bool
+                    or not Path(source).is_absolute() or not Path(destination).is_absolute()
+                    or type(read_only) is not bool):
+                return True
+            ordinary.add(workspace)
+        # A retained launch bind still points to a box if its policy disappeared.
+        launch = workspace_launch_root(STATE_ROOT, "")
+        return any(re.fullmatch(r"[0-9a-f]{16}", path.name) and path.name not in ordinary
+                   for path in launch.glob("*"))
+    except (AgentBoxError, OSError, TypeError, ValueError, KeyError, RecursionError):
+        return True
+
+
 def agy_box_apply_targets(errors):
     try:
         directory = agy_state_root(STATE_ROOT, "")
@@ -5243,9 +5272,7 @@ def agy_box_apply_targets(errors):
         errors.append(f"{exc}. Stop any boxes using the profile before retrying apply")
         return {}
     try:
-        # A box can keep its private bind after the entire agy tree moves.
-        # Retained box policy is independent of that tree and unrelated private state.
-        if not (existing or os.path.lexists(directory) or any(workspace_state_root("").glob("*/box-*.json"))):
+        if not (existing or os.path.lexists(directory) or agy_box_policy_needs_inventory()):
             return {}
         containers = agy_workspace_inventory()
     except (AgentBoxError, OSError, RecursionError, ValueError, subprocess.TimeoutExpired) as exc:

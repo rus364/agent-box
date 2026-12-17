@@ -729,15 +729,62 @@ class ApplyConfigTests(unittest.TestCase):
             runtime.apply_config(config)
         self.assertIn("statusLine", json.loads(paths.agy_settings_path().read_text()))
 
+    def _box_policy(self, *, agy_mounted=False):
+        checkout = self.root / "checkout"
+        checkout.mkdir(exist_ok=True)
+        workspace = Workspace(checkout, checkout)
+        config = Config()
+        config._agy_state = agy_mounted
+        spec = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config, kvm=False)
+        with mock.patch.object(runtime, "image_tool_groups", return_value=None):
+            policy = runtime.workspace_box_policy(spec)
+        path = runtime.box_policy_path(spec.runtime_state.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path, policy
+
+    def test_saved_apply_with_ordinary_box_policy_does_not_require_podman(self):
+        """A retained policy for a box without Antigravity must allow offline host apply."""
+        saved = Config()
+        saved.agents.agy.statusline = True
+        config_module.save_config(saved)
+        path, current = self._box_policy()
+        self.assertIs(current["agy_mount"], False)
+        released = {key: value for key, value in current.items() if key != "agy_mount"}
+        with mock.patch.object(runtime.host_podman, "mount_inspector", side_effect=AssertionError("Podman lookup")):
+            for record in (released, current):
+                with self.subTest(record=record.get("agy_mount")):
+                    path.write_text(json.dumps(record))
+                    cli.config_apply()
+        self.assertIn("statusLine", json.loads(paths.agy_settings_path().read_text()))
+
+    def test_unverifiable_box_policy_still_requires_local_inventory(self):
+        """A missing, ambiguous or damaged policy cannot rule out a displaced Antigravity bind."""
+        config_module.save_config(Config())
+        path, ordinary = self._box_policy()
+        for content in (b"", b"{", b'{"format_version":2,"agy_mount":false}',
+                        json.dumps(dict(ordinary, agy_mount=0)).encode()):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                with self.assertRaisesRegex(AgyRefreshError, "Podman is unavailable"):
+                    cli.config_apply()
+        path.write_text(json.dumps(ordinary))
+        other = path.with_name("box-duplicate.json")
+        other.write_bytes(path.read_bytes())
+        with self.assertRaisesRegex(AgyRefreshError, "Podman is unavailable"):
+            cli.config_apply()
+        other.unlink()
+        path.unlink()
+        runtime.workspace_launch_root(self.state, path.parent.name).mkdir(parents=True)
+        with self.assertRaisesRegex(AgyRefreshError, "Podman is unavailable"):
+            cli.config_apply()
+
     def test_missing_antigravity_profile_keeps_refresh_pending_until_inventory_is_clear(self):
         """Moving a bound profile or its parent cannot make missed revocations look complete."""
         saved = Config()
         config_module.save_config(saved)
-        workspace_id = "0123456789abcdef"
-        root = paths.agy_state_root(self.state, workspace_id)
-        policy = runtime.box_policy_path(runtime.workspace_state_root(workspace_id))
-        policy.parent.mkdir(parents=True)
-        policy.touch()
+        policy, bound = self._box_policy(agy_mounted=True)
+        self.assertIs(bound["agy_mount"], True)
+        root = paths.agy_state_root(self.state, policy.parent.name)
         with self.inspect_agy_box(root) as container:
             container["Config"]["CreateCommand"] = [
                 "bash", str(runtime.KEEPER_PATH), str(policy.parent / runtime.WORKSPACE_LOCK_FILE),
@@ -745,6 +792,7 @@ class ApplyConfigTests(unittest.TestCase):
             podman_response = runtime.subprocess.run.side_effect
             for moved in (root, root.parent):
                 with self.subTest(moved=moved):
+                    policy.write_text("" if moved == root else json.dumps(bound))
                     agy_settings.reconcile_settings(root, workflow_permissions=True, container=True)
                     before = _tree(root)
                     self.assertIn("permissions", json.loads(paths.agy_settings_path(root).read_text()))

@@ -181,13 +181,15 @@ agent-box `33ade1a` also verified one tracker description edit each.
 
 | Coordinator | Worker | Independent reviewer | Sync | Host local | Host simulated PR | Rootless local | Rootless simulated PR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Antigravity | Claude | Separate Antigravity | Codex | `4a413fc` | `9e10b6a` | `037cf43` | `014179f` |
+| Antigravity | Claude | Separate Antigravity | Codex | `4a413fc` | `9e10b6a` | `bb38a88` | `dbc991d` |
 | Claude | Antigravity | Codex | Antigravity | `3989131` | `28ea66e` | `d82f0f5` | `3f0f46d` |
-| Antigravity | Claude | MiniMax | Codex | — | `27343fe` | — | `0e93da7` |
+| Antigravity | Claude | MiniMax | Codex | — | `27343fe` | — | `2a14bc5` |
 | Codex | Antigravity | Separate Codex | Antigravity | `63935eb` | `395fce8` | `9224044` | `9dc5f40` |
 | MiniMax | Antigravity | Separate Codex | Antigravity | `23064ba` | `cace486` | `bdd15c5` | `8dca499` |
 
-The commit IDs identify the heads from the direct CLI transport fixture.
+The commit IDs identify the reviewed heads from the fixture. For the three
+Antigravity-coordinated rootless runs, the real passwd home matched the fixture
+home and the native CLI wrote the coordinator transcript to the `.gemini` bind.
 Those runs verify workflow transport, scope, acceptance and landing with
 scripted decisions. Live provider judgment, public GitHub PR integration
 and account billing remain unverified for these mixed-provider paths.
@@ -246,7 +248,10 @@ Run from the checkout root.
   fixture=$(mktemp -d)
   trap 'rm -rf -- "$fixture"' EXIT
   mkdir -m 700 "$fixture/workflow" "$fixture/home" "$fixture/gemini"
-  podman run --rm --pull=never --network none --userns=keep-id \
+  printf 'root:x:0:0:root:/root:/bin/bash\nfixture:x:%s:%s:fixture:/tmp/ab-flow-agy:/bin/bash\n' \
+    "$(id -u)" "$(id -g)" > "$fixture/passwd"
+  podman run --rm --pull=never --network none --userns=keep-id --passwd=false \
+    --volume "$fixture/passwd:/etc/passwd:ro" \
     -v "$PWD/agent_box:/usr/local/lib/agent-box/agent_box:ro" \
     -v "$PWD/tests:/usr/local/lib/agent-box/tests:ro" \
     -v "$fixture/workflow:/workstore:rw" \
@@ -259,9 +264,11 @@ Run from the checkout root.
 )
 ```
 
-Repeat with each coordinator and landing path to cover the main table. Reserve
-the two home mounts and `--agy-home` for the Antigravity coordinator. It uses
-the nested `--host` path, the bundled binary and a private `.gemini` mount.
+Repeat with each coordinator and landing path to cover the main table. Use the
+fixture passwd override, the two home mounts and `--agy-home` for the
+Antigravity coordinator only. It uses the nested `--host` path and the bundled
+binary. The smoke requires the actual passwd home to match `--agy-home` and
+checks for the coordinator's native transcript on the private `.gemini` mount.
 The dedicated workflow bind holds workflow state and review receipts. The
 shell removes the fixture files after the container exits. The container has
 only loopback networking.

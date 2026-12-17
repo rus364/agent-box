@@ -328,7 +328,12 @@ def stage_step(home, stage):
             }, "Workflow inspect did not use the launcher snapshot")
             backend = report["execution"]["worker"].get("for_this_session")
             require(backend == "managed", "Workflow inspect did not select a managed worker")
-            write_json(home / "session.json", {"provider": provider, "configuration": "runtime", "worker": backend})
+            session = {"provider": provider, "configuration": "runtime", "worker": backend}
+            if provider == "agy" and settings["mode"] == "box":
+                from agent_box.sessions import SESSION_MARKERS
+
+                session["conversation"] = env[SESSION_MARKERS["agy"]]
+            write_json(home / "session.json", session)
     elif stage == "delegate":
         result = wf("delegate", "--role", "worker", "--brief", str(home / "task.md"), "--write-path",
                     "total.txt", "--output", "reference")
@@ -660,7 +665,7 @@ def launch_coordinator(home, env, provider, executable, settings):
                         cwd=home / "repo", label=f"{provider} coordinator")
 
 
-def verify(fixture, env, repo_id, landing):
+def verify(fixture, env, repo_id, landing, mode):
     home = fixture.home
     stages = home / "stages"
     require(stages.is_file(), "Coordinator exited without completing any workflow stage")
@@ -686,6 +691,13 @@ def verify(fixture, env, repo_id, landing):
           f"review={review['verdict']} tracker=Done/CLOSED head={head}", flush=True)
     if fixture.coordinator in PUBLIC_LAUNCH:
         session = read_json(home / "session.json")
+        if fixture.coordinator == "agy" and mode == "box":
+            conversation = session.pop("conversation")
+            require(re.fullmatch(r"[A-Za-z0-9_-]+", conversation), "Invalid Antigravity conversation ID")
+            transcript = home / ".gemini/antigravity-cli/brain" / conversation / ".system_generated/logs/transcript.jsonl"
+            require(transcript.is_file() and transcript.stat().st_size > 0,
+                    "Antigravity did not write its conversation transcript to the fixture .gemini bind")
+            session["state"] = "native-transcript"
         require(not (home / "agent-config/config.json").exists(), "Fixture launch wrote a saved host configuration")
         print("LAUNCH", " ".join(f"{key}={value}" for key, value in session.items()), flush=True)
     else:
@@ -721,7 +733,7 @@ def run_fixture(home):
             settings = setup(home, os.environ, roles, landing, url)
             launch_coordinator(home, os.environ, actor, executables[actor], settings)
             require(not fixture.errors, fixture.errors[0] if fixture.errors else "")
-            verify(fixture, os.environ, REPO, landing)
+            verify(fixture, os.environ, REPO, landing, options["mode"])
         except (SmokeError, OSError, KeyError, ValueError, IndexError) as exc:
             stages = (home / "stages").read_text().split() if (home / "stages").exists() else []
             message = fixture.errors[0] if fixture.errors else str(exc) if isinstance(exc, SmokeError) else type(exc).__name__
@@ -733,6 +745,8 @@ def run_fixture(home):
 
 
 def box_agy_home(home):
+    import pwd
+
     def private(directory):
         return (directory.is_dir() and directory.resolve() == directory
                 and directory.stat().st_uid == os.getuid() and not directory.stat().st_mode & 0o077)
@@ -741,6 +755,11 @@ def box_agy_home(home):
     require(home.parent == Path("/tmp") and home.name.startswith("ab-flow-")
             and private(home) and private(gemini) and set(home.iterdir()) == {gemini}
             and not any(gemini.iterdir()), "--agy-home requires a private fixture directory with only an empty .gemini mount")
+    try:
+        passwd_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        passwd_home = None
+    require(passwd_home == home, "--agy-home must match the current user's passwd home; mount the fixture /etc/passwd")
     return home
 
 
@@ -779,7 +798,7 @@ def main(argv):
     parser.add_argument("--work-store", type=Path,
                         help="Empty private bind mount for disposable workflow state in box mode")
     parser.add_argument("--agy-home", type=Path,
-                        help="Private home bind with an empty writable .gemini bind for an agy box coordinator")
+                        help="Private passwd home with an empty writable .gemini bind for an agy box coordinator")
     args = parser.parse_args(argv)
     if not args.run:
         parser.error("--run is required to execute the smoke")
