@@ -3930,6 +3930,19 @@ def notification_opt_out(config, environment):
             or bool(config.box.env.set.get(off, environment.get(off))))
 
 
+def check_codex_remote_notifications(agent, rest, config, env):
+    if agent != "codex" or not (
+        getattr(config, "_launch", {}).get("notify") is True or notification_opt_out(config, env)
+    ):
+        return
+    if host_interactive_invocation(agent, rest) and any(
+        arg.partition("=")[0] == "--remote" for arg in codex_launch_tokens(rest)
+    ):
+        raise AgentBoxError("Codex --remote runs Stop hooks in the existing server's environment. "
+                            "Remove the notification overrides (--notify, --no-notify, or AGENT_BOX_NOTIFY_OFF) "
+                            "or omit --remote.")
+
+
 def codex_notification_session(config, rest, env, *, granted):
     """Codex Stop hooks inherit the shared server's first client environment."""
     return interactive_terminal("codex", rest) and (
@@ -4330,6 +4343,7 @@ def _runtime_main(
         agent, rest = args[0], args[1:]
     if agent not in BOX_COMMANDS:
         raise AgentBoxError(f"unsupported agent '{agent}'; expected {', '.join(LAUNCH_AGENTS)}")
+    check_codex_remote_notifications(agent, rest, config, os.environ)
     if api_provider:
         from .external_launch import selected_model
         selected_model(config, api_provider, agent, rest)
@@ -5907,6 +5921,7 @@ def _host_main(
     for problem in model_warnings(config):
         warn(problem)
     agent = agent or config.agents.default
+    check_codex_remote_notifications(agent, rest, config, env)
     from .external_launch import selected_model
     if api_provider:
         selected_model(config, api_provider, agent, rest)
@@ -6201,6 +6216,23 @@ def interactive_terminal(agent: str, rest: list[str]) -> bool:
     return host_interactive_invocation(agent, rest)
 
 
+_CODEX_VALUE_OPTIONS = {
+    "-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd",
+    "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
+    "--add-dir", "--enable", "--disable", "--local-provider", "--remote",
+    "--remote-auth-token-env",
+}
+
+
+def codex_launch_tokens(rest: list[str]):
+    """Option values and arguments after -- cannot select a command or a flag."""
+    tokens = iter(rest[:rest.index("--")] if "--" in rest else rest)
+    for arg in tokens:
+        yield arg
+        if arg in _CODEX_VALUE_OPTIONS:
+            next(tokens, None)
+
+
 def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fresh=False) -> bool:
     """Keep batch and management commands direct even at a real terminal."""
     flags = rest[:rest.index("--")] if "--" in rest else rest
@@ -6220,11 +6252,6 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
         return is_claude_session_invocation(rest) and (batch or not claude_batch_invocation(flags))
     if any(arg in {"--help", "-h", "--version", "-V"} for arg in flags):
         return False
-    # Skip option values so a model/profile named 'exec' remains interactive.
-    values = {"-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd",
-              "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
-              "--add-dir", "--enable", "--disable", "--local-provider", "--remote",
-              "--remote-auth-token-env"}
     commands = {"agents", "exec", "e", "review", "login", "logout", "mcp", "plugin",
                 "app-server", "remote-control", "completion", "update", "doctor", "sandbox",
                 "debug", "apply", "a", "queue", "archive", "delete", "migrate-rollouts",
@@ -6233,16 +6260,11 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
         commands -= {"exec", "e", "review"}
     if fresh:
         commands.update(("resume", "fork"))
-    skip = False
-    for arg in flags:
-        if skip:
-            skip = False
-        elif fresh and (arg.partition("=")[0] in ("--worktree", "--remote", "--cd")
-                        or arg.startswith(("-C", "-w"))):
+    for arg in codex_launch_tokens(rest):
+        if fresh and (arg.partition("=")[0] in ("--worktree", "--remote", "--cd")
+                      or arg.startswith(("-C", "-w"))):
             return False
-        elif arg in values:
-            skip = True
-        elif not arg.startswith("-"):
+        if not arg.startswith("-"):
             if arg in commands:
                 return False
             if not fresh:

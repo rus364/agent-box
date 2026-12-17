@@ -38,6 +38,11 @@ Codex server can otherwise reuse the first client's environment for later
 Stop hooks. This also applies when a Remote Control launch falls back to the
 local terminal. See [Codex phone access](remote-control.md#codex) for launch options.
 
+When you pass Codex's `--remote` to connect to an existing server, that server
+runs the Stop hook with its own environment. Agent-box rejects the connection
+if you pass `--notify` or opt out of notifications for that launch. To connect,
+clear the launch overrides and manage notifications on the server.
+
 Saving or running `agent-box config apply` registers Claude hooks in
 `~/.claude/settings.json` and the Codex `Stop` hook in `~/.codex/hooks.json`.
 This also covers native CLI launches with `agent-box` on PATH. For headless

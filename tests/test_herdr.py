@@ -735,7 +735,14 @@ class HerdrTests(unittest.TestCase):
             self.assertTrue(runtime.desktop_launch(cfg, agent, []))
         warn.assert_called_once()
         self.assertEqual(marker.stat().st_ino, initial)
-        self.assertIn(f"preserved non-regular hook file {path}", "\n".join(runtime.apply_desktop_settings(cfg)))
+        report = "\n".join(runtime.apply_desktop_settings(cfg))
+        self.assertIn(f"preserved non-regular hook file {path}", report)
+        self.assertNotIn("could not install Codex Stop notices", report)
+        with mock.patch.object(cfg.host.notifications, "enabled", True):
+            report = "\n".join(runtime.apply_desktop_settings(cfg))
+        for detail in ("could not install Codex Stop notices", "regular hooks.json", "agent-box config apply", "/hooks"):
+            self.assertIn(detail, report)
+        self.assertTrue(path.is_symlink())
         self.assertEqual(marker.stat().st_ino, initial)
         path.unlink()
         path.write_text("{}\n")
@@ -761,6 +768,14 @@ class HerdrTests(unittest.TestCase):
         runtime.apply_desktop_settings(cfg)
         self.assertTrue(path.is_symlink())
         self.assertEqual(target.read_text(), "{}\n")
+        with mock.patch.object(cfg.host.notifications, "enabled", True):
+            with self.assertRaisesRegex(HerdrApplyError, "could not install Codex Stop notices") as error:
+                runtime.apply_desktop_settings(cfg)
+        for detail in (str(path), "regular hooks.json", "agent-box config apply", "/hooks"):
+            self.assertIn(detail, str(error.exception))
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(target.read_text(), "{}\n")
+        runtime.apply_desktop_settings(cfg)
 
         path.unlink()
         original = json.dumps({"hooks": {"Stop": [codex_settings.STOP_HOOK]}})
@@ -771,6 +786,10 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(path.read_text(), original)
         runtime.apply_desktop_settings(cfg)
         self.assertEqual(json.loads(path.read_text()), {})
+        with mock.patch.object(cfg.host.notifications, "enabled", True):
+            report = "\n".join(runtime.apply_desktop_settings(cfg))
+        self.assertIn("review and trust the agent-box Stop hook with /hooks", report)
+        self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [codex_settings.STOP_HOOK])
 
     def test_disabling_registered_profile_reports_symlinks_and_keeps_cleanup_retryable(self):
         """Disabling preserves user links and retains ownership until a repair can be applied."""

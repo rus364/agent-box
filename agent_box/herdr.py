@@ -477,6 +477,9 @@ def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, cleanup_er
         blocked = blocked_hook_entry(snapshot[1])
         if blocked is not None:
             message = f"{label}: preserved non-regular hook file {path}"
+            if notifications:
+                message += (". Agent-box could not install Codex Stop notices. Use a regular hooks.json, "
+                            "run agent-box config apply, then review and trust the Stop hook in Codex with /hooks")
             # With no Desktop registration or notification install, a user
             # symlink need not be repaired for refresh to proceed.
             unused_link = enabled is None and notifications is False and stat.S_ISLNK(snapshot[1].st_mode)
