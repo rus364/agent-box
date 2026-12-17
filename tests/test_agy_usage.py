@@ -266,7 +266,7 @@ class AgyUsageTests(unittest.TestCase):
                 ({agy.API_KEY_ENV: "built-in-key"}, "has no Antigravity subscription quota"),
             ):
                 with self.subTest(native_key_present=agy.API_KEY_ENV in original):
-                    _, named_env = external_launch.prepare(["agy", "-p"], "lab", "agy", config, self.root, original)
+                    _, named_env = external_launch.prepare(["agy"], "lab", "agy", config, self.root, original)
                     self.assertEqual(named_env[agy.API_KEY_ENV], config.agents.external_apis["lab"].api_key)
                     with mock.patch.dict(os.environ, named_env, clear=True):
                         self.assertIn(error, usage.usage_snapshot("agy")["error"])

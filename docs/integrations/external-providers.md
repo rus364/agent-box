@@ -169,16 +169,20 @@ base URL, such as `https://gateway.example/gemini`. The CLI appends
 connection. Use a plain Gemini model ID such as `gemini-test`.
 
 ```bash
-agent-box --host ext lab agy --model gemini-test --effort low -p 'Read README.md'
+agent-box ext lab agy
+agent-box --host ext lab agy --model gemini-test --effort low --output-format json -p 'Read README.md'
 ```
 
 A standalone named launch uses temporary session settings and supplies the named
 key through the environment. It keeps the native Antigravity profile and
 conversation history. Use the regular Antigravity launch for account and
-conversation management. Named launches support print and structured output.
-Resume, Remote Control, custom settings and explicit modes are unavailable on
-this route. [Managed Antigravity roles](workflow.md#managed-antigravity-roles)
-use private profiles.
+conversation management. For print mode, put the prompt immediately after
+`-p`, `--print` or `--prompt`, or use `--print='text'`. For example, `-p login`
+sends the word `login` as the prompt. Use `--print=--help` or
+`--print=--version` to send those flags as literal prompt text. Standalone
+arguments and `--` separators are rejected. Resume, Remote Control, custom
+settings and explicit modes are unavailable on this route.
+[Managed Antigravity roles](workflow.md#managed-antigravity-roles) use private profiles.
 
 ```bash
 agent-box ext deepseek                 # when the default is Claude or Codex

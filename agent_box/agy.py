@@ -7,7 +7,6 @@ import shlex
 import shutil
 import stat
 import subprocess
-from itertools import takewhile
 from pathlib import Path
 from typing import NamedTuple
 
@@ -30,13 +29,16 @@ COMMANDS = frozenset({
     "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout",
     "mcp", "mic-serve", "models", "plugin", "plugins", "remote-control", "update", "usage",
 })
+PRINT_OPTIONS = frozenset({"p", "print", "prompt"})
+INFO_OPTIONS = frozenset({"h", "help", "version"})
+INFO_ARGUMENTS = frozenset({"-h", "--help", "--version"})
 VALUE_OPTIONS = frozenset({
     "add-dir", "agent", "conversation", "r", "resume", "effort", "input-format", "json-schema",
     "log-file", "mode", "model", "output-format", "print-timeout", "project", "i",
     "prompt-interactive", "settings", "dir", "addr", "app-data-dir", "app_data_dir", "cli_dir_name",
     "cli_log_file", "cloud_code_endpoint", "gemini-dir", "gemini_dir", "ide-mcp-port",
     "ide_mcp_port", "override_user_agent_name",
-})
+}) | PRINT_OPTIONS
 
 
 def _option(arg):
@@ -45,14 +47,33 @@ def _option(arg):
     return None
 
 
-def native_options(args):
-    """Inspect options without mistaking their values or literal prompts for flags."""
-    options = takewhile(lambda arg: arg != "--", args)
-    for arg in options:
-        if (option := _option(arg)) is not None:
+def _native_arguments(args):
+    """Keep command operands visible even after native option parsing stops."""
+    args = iter(args)
+    options = first_operand = True
+    for arg in args:
+        if arg == "--":
+            options = False
+            yield arg, None
+            continue
+        option = _option(arg) if options else None
+        if option is not None:
             name, equals, value = option
             if name in VALUE_OPTIONS and not equals:
-                value = next(options, None)
+                value = next(args, None)
+            option = name, equals, value
+        elif first_operand:
+            first_operand = False
+            # A command found after the separator can still take its own options.
+            options |= arg in COMMANDS
+        yield arg, option
+
+
+def native_options(args):
+    """Inspect options without mistaking their values or literal prompts for flags."""
+    for _, option in _native_arguments(args):
+        if option is not None:
+            name, _, value = option
             yield name, value
 
 
@@ -79,13 +100,14 @@ def invocation(args):
     command = subcommand = output_format = None
     info = batch = json_output = acp_login = positional = False
     login_status = no_browser = False
-    options = iter(args)
-    for arg in options:
+    for arg, option in _native_arguments(args):
         if arg == "--":
-            break
-        if (option := _option(arg)) is None:
+            continue
+        if option is None:
             if command is None:
-                if positional or batch or arg not in COMMANDS:
+                if not positional and arg in INFO_ARGUMENTS:
+                    info = True
+                elif positional or arg not in COMMANDS:
                     positional = True
                 else:
                     command = arg
@@ -96,14 +118,16 @@ def invocation(args):
                 subcommand = arg
             continue
         name, equals, value = option
-        if name in VALUE_OPTIONS:
-            if not equals:
-                value = next(options, None)
-            if name == "output-format":
-                output_format = value
+        if name in PRINT_OPTIONS:
+            batch = True
+            # Native help and version still win when passed as separate tokens.
+            info |= not equals and value in INFO_ARGUMENTS
+        elif name == "output-format":
+            output_format = value
+        elif name in VALUE_OPTIONS:
+            continue
         elif not equals or value in {"1", "t", "T", "true", "TRUE", "True"}:
-            info |= name in {"help", "h", "version"}
-            batch |= name in {"p", "print", "prompt"}
+            info |= name in INFO_OPTIONS
             json_output |= name == "json"
             acp_login |= command == "acp" and name == "login"
             login_status |= command == "login" and name == "status"
@@ -412,21 +436,24 @@ def external_settings(model):
 def external_arguments(args):
     """Accept conversation options only, using the CLI's one- and two-dash spellings."""
     values = {"model", "effort", "add-dir", "input-format", "output-format", "json-schema", "print-timeout"}
-    switches = {"p", "print", "prompt", "json", "sandbox", "dangerously-skip-permissions",
-                "disable-slash-commands", "no-browser"}
+    switches = {"json", "sandbox", "dangerously-skip-permissions", "disable-slash-commands", "no-browser"}
     selected, clean = {}, []
-    options = iter(args)
-    for arg in options:
-        if arg == "--":
-            clean.extend((arg, *options))
-            break
-        if (option := _option(arg)) is None:
-            clean.append(arg)
-            continue
-        name, equal, value = option
-        if name in values:
-            if not equal:
-                value = next(options, None)
+    headless = False
+    for arg, option in _native_arguments(args):
+        if option is None:
+            raise AgentBoxError("Antigravity ext launches conversations only. Pass prompt text as the value of --print.")
+        name, equals, value = option
+        if name in PRINT_OPTIONS:
+            if not value:
+                raise AgentBoxError("Antigravity ext requires a prompt value for --print")
+            if not equals and value in INFO_ARGUMENTS:
+                raise AgentBoxError("Antigravity ext requires --print=VALUE to send a help or version flag as prompt text")
+            if headless:
+                raise AgentBoxError("Antigravity ext accepts only one print prompt")
+            headless = True
+            # Bind the prompt to its flag so the CLI cannot interpret it as a command or an option.
+            clean.append(f"--print={value}")
+        elif name in values:
             if not value or value == "--":
                 raise AgentBoxError(f"Antigravity ext requires a value for --{name}")
             if name in {"model", "effort"}:
@@ -440,10 +467,7 @@ def external_arguments(args):
         else:
             raise AgentBoxError("Unsupported Antigravity ext option. The connection owns billing and settings, "
                                 "and ext cannot resume another session or use Remote Control.")
-    call = invocation(clean)
-    if call.command is not None:
-        raise AgentBoxError("Antigravity ext launches conversations only. Use -- before literal prompt text.")
-    return selected.get("model"), selected.get("effort"), clean, call.batch
+    return selected.get("model"), selected.get("effort"), clean, headless
 
 
 def version_tuple(version):

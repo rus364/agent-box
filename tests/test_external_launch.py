@@ -46,7 +46,7 @@ class ExternalProcessTests(unittest.TestCase):
 
                 nested = Path(temp) / 'nested'
                 nested.mkdir()
-                _, agy_env = ext.prepare(['agy', '-p'], 'lab', 'agy', config, nested, env)
+                _, agy_env = ext.prepare(['agy'], 'lab', 'agy', config, nested, env)
                 self.assertTrue(expected.keys().isdisjoint(agy_env))
                 self.assertNotIn('GOOGLE_CLOUD_QUOTA_PROJECT', agy_env)
                 self.assertEqual(agy_env[agy.API_KEY_ENV], 'private-agy-key')
@@ -61,13 +61,13 @@ class ExternalProcessTests(unittest.TestCase):
         for container in (False, True):
             with self.subTest(container=container), tempfile.TemporaryDirectory() as temp:
                 config = agy_config()
-                raw = ['agy', '-p', '-model=alternate', '-effort', 'max', '--output-format', 'json', '--', '-settings']
+                raw = ['agy', '-model=alternate', '-effort', 'max', '--output-format', 'json', '-p', 'login']
                 wrapped = agy_bridge.command(raw, {'fixture': ['browser']}, container=container)
                 command, env = ext.prepare(wrapped, 'lab', 'agy', config, temp, original)
                 prefix, native = agy_bridge.split_command(command)
                 self.assertEqual(prefix, agy_bridge.split_command(wrapped)[0])
-                self.assertEqual(native[3:], ['--model', agy.EXTERNAL_MODEL, '--effort', 'max', '-p',
-                                              '--output-format=json', '--', '-settings'])
+                self.assertEqual(native[3:], ['--model', agy.EXTERNAL_MODEL, '--effort', 'max',
+                                              '--output-format=json', '--print=login'])
                 settings = Path(native[2])
                 self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(json.loads(settings.read_text()), agy.external_settings('alternate'))
@@ -87,7 +87,12 @@ class ExternalProcessTests(unittest.TestCase):
         """A named launch cannot change its billing source, reuse a session or inject a model path."""
         config = agy_config()
         for args in (['-settings=other.json'], ['--remote-agent=x'], ['-remote-agent=x'], ['-resume', 'id'],
-                     ['login'], ['logout'], ['models'], ['acp'], ['--project', 'project'],
+                     ['login'], ['logout'], ['models'], ['acp'], ['hello'], ['--project', 'project'],
+                     ['--'], ['--', 'login'], ['--', '-settings=elsewhere'],
+                     ['-p', '--help'], ['-p', '-h'], ['-p', '--version'],
+                     ['-p'], ['--print='], ['-p', 'hello', 'models'], ['-p', 'hello', '--', 'login'],
+                     ['-p', '--', '-settings=elsewhere'], ['--print', '--output-format', 'json', 'hello'],
+                     ['--print=hello', '--settings=elsewhere'], ['-p', 'hello', '--print=other'],
                      ['models', '--prompt'], ['--json', 'models'], ['--prompt=false', 'models'],
                      ['--model', 'first', '-model=second'], ['-effort=low', '--effort=high'], ['--effort', 'none'],
                      ['--model', 'https://other.example/actor'], ['--model', '../actor'], ['--model=']):
@@ -101,10 +106,13 @@ class ExternalProcessTests(unittest.TestCase):
         config = agy_config()
         with tempfile.TemporaryDirectory() as temp:
             for args, expected in (
-                (['--prompt', '--output-format', 'stream-json', 'models'],
-                 ['--prompt', '--output-format=stream-json', 'models']),
-                (['-p', 'login'], ['-p', 'login']),
-                (['--', 'models'], ['--', 'models']),
+                (['--output-format', 'stream-json', '--prompt', 'models'],
+                 ['--output-format=stream-json', '--print=models']),
+                (['-p', 'login'], ['--print=login']),
+                (['--print=logout', '--output-format', 'json'], ['--print=logout', '--output-format=json']),
+                (['-print', '  text\nwith=spacing  '], ['--print=  text\nwith=spacing  ']),
+                (['--print=--help'], ['--print=--help']),
+                (['-p', '--'], ['--print=--']),
             ):
                 with self.subTest(args=args):
                     self.assertEqual(ext.selected_model(config, 'lab', 'agy', args), 'actor')
@@ -605,7 +613,7 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                                   '127.0.0.1' if cli == 'codex' else 'localhost')
                         self.assertIn(target, str(command) if cli == 'codex' else env['ANTHROPIC_BASE_URL'])
                 with tempfile.TemporaryDirectory() as invocation:
-                    _, env = ext.prepare(['agy', '-p'], 'lab', 'agy', loaded, invocation, {})
+                    _, env = ext.prepare(['agy'], 'lab', 'agy', loaded, invocation, {})
                     target = 'host.containers.internal' if container and mode != 'host' else '127.0.0.1'
                     self.assertEqual(env[agy.API_URL_ENV], f'http://{target}:8125/gateway')
         self.assertEqual(spec.codex.url, 'http://127.0.0.1:8123/v1')

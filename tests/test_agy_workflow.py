@@ -385,7 +385,7 @@ class AntigravityManagedTests(unittest.TestCase):
             config.box.env.set = {"UNRELATED_SETTING": "private", agy.API_URL_ENV: "https://wrong.example"}
             if saved is not None:
                 config.box.env.set[agy.API_KEY_ENV] = saved
-            _, env = external_launch.prepare(["agy", "-p"], "lab", "agy", named, parent, original | restored)
+            _, env = external_launch.prepare(["agy"], "lab", "agy", named, parent, original | restored)
             with (self.subTest(bundled=bundled, saved=saved, grants=grants, prefix=prefix),
                   patch("agent_box.config.effective_config", return_value=config),
                   patch.object(agy, "in_managed_workspace", return_value=bundled),

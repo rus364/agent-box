@@ -105,7 +105,7 @@ agent-box --links agy login
 agent-box agy login --status
 agent-box agy conversations list
 agent-box agy --conversation ID
-agent-box agy --print --output-format json "inspect this repository"
+agent-box agy --output-format json --print "inspect this repository"
 ```
 
 Follow the sign-in instructions printed by the CLI. For browser login with
@@ -137,8 +137,9 @@ enable the separate workflow permissions setting. Antigravity also accepts
 its native `--settings`, `--mode` and `--sandbox` options.
 
 Interactive and resume sessions can detach. Print, JSON and ACP protocol
-commands run directly with separate stdout and stderr. Use
-`agent-box update` and restart the box to refresh the bundled CLI.
+commands run directly with separate stdout and stderr. Give `-p`, `--print`
+or `--prompt` its prompt immediately, as in `-p 'inspect this repository'`.
+Use `agent-box update` and restart the box to refresh the bundled CLI.
 
 For managed Antigravity workers, scouts, reviewers and Plan sync, see
 [workflow billing and prerequisites](integrations/workflow.md#managed-antigravity-roles).

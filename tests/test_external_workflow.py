@@ -311,7 +311,7 @@ class ExternalRoutingTests(unittest.TestCase):
         original = {'OPENAI_API_KEY': 'original-key', 'PATH': os.environ['PATH'],
                     'GOOGLE_APPLICATION_CREDENTIALS': '/fixture/adc.json'}
         with tempfile.TemporaryDirectory() as tmp:
-            _, env = external_launch.prepare(['agy', '-p'], 'lab', 'agy', agy_config(), tmp, original)
+            _, env = external_launch.prepare(['agy'], 'lab', 'agy', agy_config(), tmp, original)
             self.assertIn(agy.API_KEY_ENV, env)
             self.assertNotIn('GOOGLE_APPLICATION_CREDENTIALS', env)
 

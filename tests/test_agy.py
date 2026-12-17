@@ -32,16 +32,20 @@ class InvocationTests(TestCase):
             ([], (None, False, False, False, False)),
             (["-r", "--help"], (None, False, False, False, False)),
             (["--model=update", "--settings", "login", "--continue"], (None, False, False, False, False)),
-            (["--", "--help"], (None, False, False, False, False)),
-            (["--", "--version"], (None, False, False, False, False)),
+            (["--", "--help"], (None, True, False, False, False)),
+            (["--", "--version"], (None, True, False, False, False)),
             (["-p", "login", "--help"], (None, True, True, False, False)),
+            (["-p", "--help"], (None, True, True, False, False)),
+            (["-p=--help"], (None, False, True, False, False)),
             (["-p", "hello", "--output-format", "json"], (None, False, True, True, False)),
             (["hello", "--version"], (None, True, False, False, False)),
             (["hello", "-h"], (None, True, False, False, False)),
             (["hello", "login"], (None, False, False, False, False)),
             (["hello", "--json"], (None, False, False, True, False)),
-            (["--print", "--output-format=json", "--", "update"], (None, False, True, True, False)),
-            (["--prompt", "--output-format", "stream-json", "models"], (None, False, True, True, False)),
+            (["--print", "hello", "--", "update"], ("update", False, True, False, False)),
+            (["--output-format", "stream-json", "--prompt", "models"], (None, False, True, True, False)),
+            (["--", "login"], ("login", False, False, False, False)),
+            (["--", "update", "--help"], ("update", True, False, False, False)),
             (["conversations", "--json"], ("conversations", False, False, True, False, True)),
             (["update", "--settings", "--help"], ("update", False, False, False, False)),
             (["login", "--no-browser"], ("login", False, False, False, False, False, True)),
@@ -61,7 +65,8 @@ class InvocationTests(TestCase):
                 self.assertEqual(agy.invocation(args), agy.Invocation(*expected))
         for flag in ("-p", "--print", "--prompt"):
             with self.subTest(flag=flag):
-                self.assertTrue(agy.invocation(["hello", flag]).batch)
+                self.assertTrue(agy.invocation([flag, "hello"]).batch)
+                self.assertTrue(agy.invocation([f"{flag}=hello"]).batch)
 
     def test_tty_and_cluster_ownership_follow_different_requirements(self):
         """Machine output needs separate streams even when a workload owns local resources."""
@@ -70,7 +75,7 @@ class InvocationTests(TestCase):
             (["-p", "prompt"], False, True, False),
             (["-p", "hello", "--output-format", "json"], False, True, False),
             (["hello", "login"], True, True, True),
-            (["--print", "--output-format", "stream-json", "prompt"], False, True, False),
+            (["--output-format", "stream-json", "--print", "prompt"], False, True, False),
             (["--json"], False, False, False),
             (["models", "--json"], False, False, False),
             (["acp"], False, True, False),
@@ -94,15 +99,19 @@ class InvocationTests(TestCase):
                 with self.subTest(args=args):
                     self.assertFalse(agy.workflow_git_candidate(args))
         self.assertTrue(agy.workflow_git_candidate(["-log-file", "-settings=other.json", "--", "-project"]))
+        self.assertTrue(agy.workflow_git_candidate(["-p", "--settings=other.json"]))
+        self.assertFalse(agy.workflow_git_candidate(["-p", "--", "--settings=other.json"]))
 
     def test_linked_worktree_grant_recognizes_explicit_add_dir(self):
         """Only a matching native add-dir option already grants the common Git directory."""
         directory = Path("/fixture/.git")
         for args in (["-add-dir", str(directory)], [f"-add-dir={directory}"],
-                     ["--add-dir", str(directory)], [f"--add-dir={directory}"]):
+                     ["--add-dir", str(directory)], [f"--add-dir={directory}"],
+                     ["-p", "--", f"--add-dir={directory}"]):
             with self.subTest(args=args):
                 self.assertIs(agy.workflow_git_args(args, directory), args)
-        for args in (["-prompt-interactive", f"-add-dir={directory}"], ["--", f"-add-dir={directory}"]):
+        for args in (["-prompt-interactive", f"-add-dir={directory}"], ["--", f"-add-dir={directory}"],
+                     ["--print", f"--add-dir={directory}"], [f"--print=--add-dir={directory}"]):
             with self.subTest(args=args):
                 self.assertEqual(agy.workflow_git_args(args, directory), ["--add-dir", str(directory), *args])
 
@@ -110,9 +119,11 @@ class InvocationTests(TestCase):
         """Image maintenance uses the launcher while informational invocations still pass through."""
         for command in ("update", "install"):
             with self.subTest(command=command):
-                with self.assertRaisesRegex(AgentBoxError, "agent-box update.*agent-box build"):
-                    agy.check_bundled_command([command])
+                for prefix in ([], ["--"], ["-p", "hello", "--"]):
+                    with self.assertRaisesRegex(AgentBoxError, "agent-box update.*agent-box build"):
+                        agy.check_bundled_command([*prefix, command])
                 agy.check_bundled_command([command, "--help"])
+                agy.check_bundled_command(["--", command, "--help"])
                 agy.check_bundled_command(["--print", command])
 
     def test_standalone_agy_login_and_named_external_launch_dispatch(self):
