@@ -79,19 +79,26 @@ def _probe(command, *, env, cwd=None, request=None, timeout=3):
 
 def _agy_models():
     from . import runtime
+    from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES
     from .external_launch import builtin_environment
 
     bundled = agy.in_managed_workspace()
     executable = agy.executable(bundled=bundled)
     if not executable:
         return []
+    config = runtime.runtime_config_base()
     env = agy.native_environment(builtin_environment(os.environ))
     if bundled:
         agy.check_local_image_mounts()
-        config = runtime.runtime_config_base()
         if not getattr(config, "_agy_state_mounted", False) or not agy.state_mounted():
             return []
         runtime.strip_unforwarded_agy_credentials(config, env)
+    proxy = runtime.agent_proxy_environment(config, env)
+    if env.pop(AGENT_PROXY_ACTIVE, None) == "1":
+        for name in AGENT_PROXY_VARIABLES:
+            env.pop(name, None)
+    env.pop(AGENT_PROXY_FILE, None)
+    env.update(proxy)
     env["PATH"] = paths.coordinator_path(env)
     env = paths.anchor_ca_paths(env)
     # Project-local settings have no role in picking a built-in workflow model.

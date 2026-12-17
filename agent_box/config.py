@@ -845,6 +845,9 @@ def model_entry(data):
     external API model (DeepSeek through Claude's CLI) names no provider.
     """
     data = _mapping(data)
+    if data.get("provider") == "agy" and data.get("mode") not in (None, "default"):
+        from .errors import AgentBoxError
+        raise AgentBoxError("Managed Antigravity requires the scoped agent and does not support --mode")
     # Kept as written, not coerced: a wrong type must reach validate() at its path.
     return {"provider": data.get("provider", ""), "model": data.get("model", ""),
             "effort": data.get("effort", "default" if data.get("provider") in ("mcode", "agy") else "medium"),

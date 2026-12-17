@@ -11,7 +11,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import MagicMock, patch
 
-from agent_box import model_catalog
+from agent_box import model_catalog, runtime
+from agent_box.config import AGENT_PROXY_FILE, AgentProxyConfig, Config
 
 
 def claude_response(models, **response_fields):
@@ -27,6 +28,8 @@ class CatalogTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         self.home = self.root / "claude"
         self.home.mkdir()
+        self.config = Config()
+        self.enterContext(patch.object(runtime, "runtime_config_base", return_value=self.config))
         for target, value in (("CLAUDE_HOME", self.home), ("CODEX_HOME", self.root / "codex")):
             patcher = patch.object(model_catalog, target, value)
             patcher.start()
@@ -181,6 +184,49 @@ class CatalogTests(unittest.TestCase):
                     self._probe.side_effect = output
                     self.assertEqual(model_catalog.load_models("agy"), ())
                     self.assertEqual(self._probe.call_count, len(output))
+
+    def test_agy_host_catalog_uses_current_proxy_in_place_of_parent_snapshot(self):
+        """A saved proxy can reach the catalog and disabling it must remove stale credentials."""
+        old = AgentProxyConfig(True, "http://old.example:8080").environment()
+        current = Config()
+        current.agents.proxy = AgentProxyConfig(True, "http://current.example:8082", "fixture", "private")
+        with (patch.dict(os.environ, {**old, "AGENT_BOX_RUNTIME_CONFIG": "/fixture/host.json"}, clear=True),
+              patch.object(runtime, "inside_box", return_value=False),
+              patch.object(runtime, "load_config", return_value=current),
+              patch.object(model_catalog.agy, "in_managed_workspace", return_value=False),
+              patch.object(model_catalog.agy, "executable", return_value="/fixture/agy")):
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    current.agents.proxy.enabled = enabled
+                    self._probe.side_effect = ["1.5.30", "gemini-test\tGemini"]
+                    self.assertEqual(model_catalog.load_models("agy"), ("gemini-test",))
+                    env = self._probe.call_args.kwargs["env"]
+                    expected = current.agents.proxy.environment()
+                    self.assertEqual({key: env[key] for key in old if key in env}, expected)
+                    self.assertEqual({key: os.environ[key] for key in old}, old)
+
+    def test_agy_workspace_catalog_consumes_proxy_handoff(self):
+        """A shell may have only the private proxy file and no credential forwarding grant."""
+        proxy = AgentProxyConfig(True, "http://box.example:3128", no_proxy="localhost,.example").environment()
+        handoff = self.root / "proxy.json"
+        handoff.write_text(json.dumps(proxy))
+        self.config._agy_state_mounted = True
+        self._probe.side_effect = ["1.5.30", "gemini-test\tGemini"]
+        workspace_env = {
+            "AGENT_BOX_RUNTIME_CONFIG": "/fixture/workspace.json", AGENT_PROXY_FILE: str(handoff),
+            "GEMINI_API_KEY": "unforwarded",
+        }
+        with (patch.dict(os.environ, workspace_env, clear=True),
+              patch.object(runtime, "inside_box", return_value=True),
+              patch.object(model_catalog.agy, "in_managed_workspace", return_value=True),
+              patch.object(model_catalog.agy, "executable", return_value="/fixture/agy"),
+              patch.object(model_catalog.agy, "check_local_image_mounts"),
+              patch.object(model_catalog.agy, "state_mounted", return_value=True)):
+            self.assertEqual(model_catalog.load_models("agy"), ("gemini-test",))
+            env = self._probe.call_args.kwargs["env"]
+        self.assertEqual({key: env[key] for key in proxy}, proxy)
+        self.assertNotIn(AGENT_PROXY_FILE, env)
+        self.assertNotIn("GEMINI_API_KEY", env)
 
     def test_live_catalogs_refresh_once_concurrently_alongside_the_bundled_minimax_list(self):
         """One unavailable provider must not spend the other provider's timeout budget."""

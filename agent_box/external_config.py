@@ -491,6 +491,11 @@ def parse_connections(data):
             else:
                 parsed_endpoint = Endpoint(url, models, default, env)
             parsed_endpoint.fallback = cli_settings(effective_model({}, spec.model_defaults), cli)
+            setattr(spec, cli, parsed_endpoint)
+            # Bare IDs can also belong to other CLIs. Antigravity checks the
+            # effort once a launch or workflow candidate selects a model.
+            if cli == 'agy':
+                continue
             for model in models:
                 if cli == 'mcode' and url and model_effort_error(parsed_endpoint, model, cli, 'default'):
                     entry = spec.models[model]
@@ -498,9 +503,8 @@ def parse_connections(data):
                         # Keep shared discovery intact for other CLIs and preserve
                         # the supported list for explicit requests on this route.
                         models[model]['effort'] = 'default'
-                if (url or cli not in ('mcode', 'agy')) and model_effort_error(parsed_endpoint, model, cli, 'default'):
+                if (url or cli != 'mcode') and model_effort_error(parsed_endpoint, model, cli, 'default'):
                     invalid(f'{path}.{cli}.models: default effort is not supported')
-            setattr(spec, cli, parsed_endpoint)
         result[name] = spec
     return result
 

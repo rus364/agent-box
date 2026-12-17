@@ -7,7 +7,7 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from agent_box import cli, config_menu, project_config
+from agent_box import cli, config_menu, external_launch, project_config
 from agent_box.config import Config, load_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.external_config import codex_options, toml_string, validate_connections
@@ -91,6 +91,36 @@ class ExternalConfigTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaisesRegex(AgentBoxError, message):
                 Config.from_dict({'agents': {'external_apis': {'lab': {**lab, 'agy': lab['agy'] | fields}}}})
         self.assertIn('Versionless Gemini-compatible', config_menu.help_for(('agents', 'external_apis', 'lab', 'agy', 'url')))
+
+    def test_agy_shares_the_catalog_and_checks_only_the_selected_model_effort(self):
+        """Adding a Gemini endpoint preserves Codex discovery for sibling models."""
+        draft = agy_config().to_dict()
+        lab = draft['agents']['external_apis']['lab']
+        lab['models']['codex-model'] = {'discovered': {'effort': 'minimal', 'supported_efforts': ['minimal', 'high']}}
+        lab['codex'] = {'url': 'https://api.example/v1', 'default_model': 'codex-model'}
+        draft['workflow']['worker']['models'] = [{'provider': 'agy', 'api_provider': 'lab', 'model': 'actor'}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            save_config(Config.from_dict(draft), path)
+            config = load_config(path)
+        self.assertEqual(validate_connections(config), [])
+        connection = config.agents.external_apis['lab']
+        self.assertEqual(connection.codex.models['codex-model']['effort'], 'minimal')
+        self.assertIn('codex-model', connection.agy.models)
+        self.assertEqual(external_launch.selected_model(config, 'lab', 'codex', []), 'codex-model')
+        self.assertEqual(external_launch.selected_model(config, 'lab', 'agy', []), 'actor')
+
+        candidate = config.workflow.worker.models[0]
+        candidate['model'] = 'codex-model'
+        self.assertEqual(config_menu.candidate_efforts(candidate, config.to_dict()), ('default', 'high'))
+        self.assertRegex(validate_connections(config)[0], r'workflow\.worker\.models\.0.*Unsupported Antigravity external effort')
+        args = ['--model', 'codex-model']
+        with self.assertRaisesRegex(AgentBoxError, 'Unsupported Antigravity external effort'):
+            external_launch.selected_model(config, 'lab', 'agy', args)
+        candidate['effort'] = 'high'
+        self.assertEqual(validate_connections(config), [])
+        external_launch.check_model_effort(config, candidate)
+        self.assertEqual(external_launch.selected_model(config, 'lab', 'agy', [*args, '--effort', 'high']), 'codex-model')
 
     def test_endpoint_and_model_settings_cannot_split_worker_locks_or_profile_roots(self):
         """Nested commands import integration paths before they restore the parent provider environment."""

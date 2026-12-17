@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_box.config import BalanceConfig, Config, WorkflowConfig
+from agent_box.errors import AgentBoxError
 
 
 def show_paths(text):
@@ -284,6 +285,18 @@ class WorkflowConfigTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 config = WorkflowConfig.from_dict({"worker": {"models": [model | changes]}})
                 self.assertIn(expected, " ".join(config.validate()))
+
+    def test_agy_candidate_parse_refuses_an_explicit_mode(self):
+        """The managed route must not silently discard a saved request for a different mode."""
+        candidate = {"provider": "agy", "model": "gemini-4-neon-low", "mode": "plan"}
+        for workflow in (
+            {"worker": {"models": [candidate]}},
+            {"sync": {"tiers": {"1": [candidate]}}},
+            {"review": {"final_reviewer": candidate}},
+            {"scout": {"models": [candidate | {"api_provider": "lab"}]}},
+        ):
+            with self.subTest(workflow=workflow), self.assertRaisesRegex(AgentBoxError, "does not support --mode"):
+                Config.from_dict({"workflow": workflow})
 
     def test_role_models_survive_global_save_and_minimal_runtime(self):
         """Candidate lists, reserve and balancing reach the container without host secrets."""

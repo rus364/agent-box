@@ -104,6 +104,11 @@
   setup, temporary isolated and personal browser MCP grants, Telegram notices,
   Google OAuth Remote Control, and Herdr live reattachment and exact recovery.
   [Antigravity CLI](docs/usage.md#antigravity-cli)
+- Use Antigravity for managed workers, scouts, reviewers and Plan sync. Bare
+  `agy` now identifies the built-in workflow vendor. If you have an external
+  connection named `agy`, change its `workflow.balance.weights` key to `@agy`
+  and pass `--author @agy` when attributing changes to that connection.
+  [Managed Antigravity roles](docs/integrations/workflow.md#managed-antigravity-roles)
 - Configure an optional shared HTTP proxy under **Agents → HTTP proxy** for
   Claude Code, Codex, MiniMax Code and Antigravity CLI in workspace and host mode.
   Existing sessions keep their launch environment. [Proxy settings](docs/usage.md#http-proxy-for-agent-clis)
