@@ -18,6 +18,7 @@ from .paths import STATE_ROOT, browser_user_data_dir
 SERVER = "agent_box_personal_browser"
 EXTENSION = "mmlmfjhmonkocbjadbfplnigmagldckm"
 STORE = f"https://chromewebstore.google.com/detail/playwright-extension/{EXTENSION}"
+OPENER_SHUTDOWN_TIMEOUT = 3
 
 # The pinned MCP runtime invokes this as its browser executable. Only the
 # connection URL crosses the socket; the host alone selects browser and profile.
@@ -208,4 +209,4 @@ def opener(argv, desktop):
         finally:
             stopped.set()
             listener.close()
-            thread.join(timeout=3)
+            thread.join(timeout=OPENER_SHUTDOWN_TIMEOUT)

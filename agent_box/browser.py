@@ -21,6 +21,9 @@ from .paths import PACKAGE_ROOT, STATE_ROOT
 
 IMAGE = "mcr.microsoft.com/playwright/mcp@sha256:690763cbb437ee7233f538a953bb5390bf03791eb5c965b471e59d17a6132fcb"
 LABEL = "io.agent-box.browser"
+CONTAINER_REMOVE_TIMEOUT = 20
+# Allow the opener and Podman to finish, with time for the worker itself to exit.
+SHUTDOWN_TIMEOUT = personal_browser.OPENER_SHUTDOWN_TIMEOUT + CONTAINER_REMOVE_TIMEOUT + 5
 
 
 def ensure_image():
@@ -67,7 +70,7 @@ def container_command(directory, project, cwd, mounts, *, container="", workspac
 def remove_container(argv):
     name = argv[argv.index("--name") + 1]
     subprocess.run(["podman", "rm", "--force", "--ignore", name],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=CONTAINER_REMOVE_TIMEOUT)
 
 
 def create_container(argv):
@@ -209,14 +212,22 @@ def run(argv, desktop=()):
     # Identity and cleanup must belong to this process, not the prepared command.
     argv = list(argv)
     argv[argv.index("--name") + 1] = "agent-box-browser-" + uuid.uuid4().hex[:20]
+    stopping = False
 
     def stop(_signum, _frame):
-        raise SystemExit(0)
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
     try:
         with personal_browser.opener(argv, desktop) as actual:
-            return subprocess.call(create_container(actual))
+            try:
+                return subprocess.call(create_container(actual))
+            finally:
+                # EOF can start cleanup just before the observer sends SIGTERM.
+                stopping = True
     except AgentBoxError as exc:
         print(f"agent-box: {exc}", file=sys.stderr)
         return 1

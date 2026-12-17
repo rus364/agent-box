@@ -354,6 +354,36 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(agy_settings.cleanup_workspace_states(runtime.STATE_ROOT), [])
         self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
 
+    def test_desktop_launch_propagates_guided_setup_recovery_restriction(self):
+        """Guided Antigravity and MiniMax still start Desktop panes without recovery or browser grants."""
+        self.config.box.browser.enabled = True
+
+        def launch(*_args, prepare_invocation, **_kwargs):
+            command, *_ = prepare_invocation()
+            self.assertIn("_herdr-pane", command)
+            return 0
+
+        self.launch.side_effect = launch
+        with (mock.patch.object(runtime, "desktop_launch", return_value=123),
+              mock.patch.object(runtime, "tmux_enabled", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime, "browser_session", return_value=None) as browser,
+              mock.patch.object(herdr, "start_record") as record,
+              mock.patch.object(herdr, "recorded_exit", return_value=0),
+              mock.patch.object(herdr, "clear_status"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            for agent in ("agy", "mcode"):
+                for guided in (True, False):
+                    browser.reset_mock()
+                    record.reset_mock()
+                    kwargs = {"apply_integrations": False} if guided else {}
+                    with self.subTest(agent=agent, guided=guided), self.assertRaises(SystemExit) as result:
+                        runtime.runtime_main([agent, "prompt"], runtime.PACKAGE_ROOT, **kwargs)
+                    self.assertEqual(result.exception.code, 0)
+                    self.assertEqual(record.call_args.args[1], agent)
+                    self.assertIs(record.call_args.kwargs["allow_cold"], not guided)
+                    self.assertEqual(browser.call_count, int(not guided))
+
     def test_herdr_box_recovery_leaves_removed_native_permission_for_policy_check(self):
         """Recovery leaves policy intact, and ordinary admission retires ownership of missing grants."""
         container, _ = self.agy_container_fixture()

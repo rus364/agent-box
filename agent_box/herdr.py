@@ -1752,7 +1752,7 @@ def workspace_recovery_scope(workspace_id, host, name):
 
 
 def start_record(key, agent, workspace, config, options, args, api_provider, *, created_ms,
-                 spec=None, workflow_dirs=(), route_env=None, telegram=False):
+                 spec=None, workflow_dirs=(), route_env=None, telegram=False, allow_cold=True):
     from . import runtime
     previous = _replacing.get()
     profile = None
@@ -1858,7 +1858,8 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
 
             mcode_state = bool(spec) and private_provider_state(paths.CONTAINER_MCODE_ROOT, paths.mcode_state_root)
             agy_state = bool(spec) and private_provider_state(paths.CONTAINER_AGY_ROOT, paths.agy_state_root)
-            cold = (same_home and native is not None
+            # Cold recovery uses the ordinary launcher, which enables integrations skipped by guided setup.
+            cold = (allow_cold and same_home and native is not None
                     and not api_provider and bot != "unverified" and (plain or exact or selector)
                     and not getattr(getattr(config.agents, agent, None), "remote_control", False)
                     and (agent != "agy" or options.host or agy_state)

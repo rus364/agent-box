@@ -4623,7 +4623,8 @@ def _runtime_main(
                     provider_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
                                                        created_ms=desktop_created, spec=spec,
                                                        workflow_dirs=(agy_dir,) if agy_dir else roots if not codex_remote else (),
-                                                       route_env=route_env, telegram=bool(channel))
+                                                       route_env=route_env, telegram=bool(channel),
+                                                       allow_cold=apply_integrations)
                     herdr_rollback.callback(herdr.cancel_box_start, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = [*BOX_HELPER, "_herdr-start", agent, herdr_key, *command]

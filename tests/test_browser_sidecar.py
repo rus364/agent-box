@@ -1,10 +1,11 @@
 """Sibling browser boundaries, independent of installed Podman."""
 from pathlib import Path
 import json
+import signal
 import tempfile
 import tomllib
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest.mock import Mock, patch
 
 from agent_box import browser, config, config_menu, herdr, paths, runtime
@@ -15,6 +16,47 @@ from test_runtime import IsolatedRuntimeTest
 
 
 class BrowserPolicyTests(unittest.TestCase):
+    def test_term_during_worker_cleanup_leaves_opener_and_container_cleanup_running(self):
+        """The observer can signal a browser during cleanup after EOF or an earlier SIGTERM."""
+        argv = ["podman", "run", "--name", "browser", "image"]
+        for ended in (True, False):
+            with self.subTest(ended=ended):
+                finished = []
+
+                def terminate():
+                    install.call_args.args[1](signal.SIGTERM, None)
+
+                @contextmanager
+                def opener(actual, _desktop):
+                    try:
+                        yield actual
+                    finally:
+                        terminate()
+                        finished.append("opener")
+
+                def remove(_actual):
+                    terminate()
+                    finished.append("container")
+
+                def wait(_command):
+                    if ended:
+                        return 0
+                    terminate()
+                    self.fail("SIGTERM must stop a live worker")
+
+                with (patch.object(browser.signal, "signal") as install,
+                      patch.object(browser.personal_browser, "opener", side_effect=opener),
+                      patch.object(browser, "create_container", return_value=["fixture"]),
+                      patch.object(browser, "remove_container", side_effect=remove),
+                      patch.object(browser.subprocess, "call", side_effect=wait)):
+                    if ended:
+                        self.assertEqual(browser.run(argv, ["desktop"]), 0)
+                    else:
+                        with self.assertRaises(SystemExit) as stopped:
+                            browser.run(argv, ["desktop"])
+                        self.assertEqual(stopped.exception.code, 0)
+                self.assertEqual(finished, ["opener", "container"])
+
     def test_reused_native_command_cannot_remove_a_neighbours_container_on_failure(self):
         """Codex resume can overlap two launches of the same prepared MCP command."""
         for personal in (False, True):

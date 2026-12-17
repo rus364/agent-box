@@ -13,7 +13,7 @@ from unittest import mock
 
 from agent_box import agy, agy_bridge, agy_settings, herdr, herdr_pane, host_k3s, notify, paths, runtime
 from agent_box.config import Config
-from agent_box.errors import HerdrStateUnavailable
+from agent_box.errors import AgentBoxError, HerdrStateUnavailable
 from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import Workspace
 
@@ -192,7 +192,7 @@ class AgyHerdrTests(unittest.TestCase):
                     self.assertNotIn(CONVERSATION, notice)
 
     def test_box_recovery_requires_the_private_state_and_rechecks_confirmed_policy(self):
-        """An exact replacement passes the original state flag and refuses policy drift before starting."""
+        """Ordinary recovery rechecks private state and policy. Guided setup can only reattach."""
         workspace = Workspace(self.cwd.parent, self.cwd)
         state = self.root / "state"
         private = self.root / "host-private"
@@ -245,6 +245,17 @@ class AgyHerdrTests(unittest.TestCase):
         self.assertTrue(record["agy_state"])
         self.assertTrue(record["cold"])
 
+        guided = "f" * 32
+        herdr.start_record(guided, "agy", workspace, config, options, ["guided prompt"], "",
+                           created_ms=23, spec=spec, allow_cold=False)
+        guided_record = herdr.read_receipt(herdr.private_root() / guided)
+        self.assertTrue(guided_record["agy_state"])
+        self.assertFalse(guided_record["cold"])
+        with (mock.patch.object(runtime, "runtime_main") as launch,
+              self.assertRaisesRegex(AgentBoxError, "cannot safely restore this conversation automatically")):
+            herdr.restore(guided)
+        launch.assert_not_called()
+
         def replace(args, package, restored_options):
             self.assertEqual(args, ["agy", "--conversation", CONVERSATION])
             self.assertTrue(restored_options.agy_state)
@@ -262,23 +273,23 @@ class AgyHerdrTests(unittest.TestCase):
         launch.assert_called_once()
         self.assertTrue(any(call.kwargs.get("confirmed") for call in native.call_args_list))
 
-        # As long as the original pane is present, recovery attaches without a new provider.
+        # Guided setup can also reattach without starting a new provider.
         labels = {runtime.WORKSPACE_CONTAINER_LABEL: "true",
                   runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: runtime.workspace_identity(workspace),
                   runtime.WORKSPACE_CONTAINER_BASE_CONFIG_LABEL: "base",
                   runtime.WORKSPACE_CONTAINER_EXTRA_MOUNTS_LABEL: spec.extra_mounts_hash}
         admitted["Config"] = {"Labels": labels}
         with (mock.patch.object(herdr, "box_running", return_value=True),
-              mock.patch("agent_box.sessions.tmux_sessions", return_value=["agy-" + key]),
+              mock.patch("agent_box.sessions.tmux_sessions", return_value=["agy-" + guided]),
               mock.patch.object(herdr, "observe"),
               mock.patch.object(herdr, "publish"),
               mock.patch.object(runtime, "attach_main", return_value=0) as attach,
               mock.patch.object(runtime.TmuxSession, "recorded_status", return_value=None),
               mock.patch.object(runtime, "runtime_main") as launch):
-            self.assertEqual(herdr.restore(key), 0)
+            self.assertEqual(herdr.restore(guided), 0)
             launch.assert_not_called()
-        attach.assert_called_once_with(["agy-" + key], "", observe_desktop=False, container_id=admitted["Id"],
-                                       recovery_scope=herdr.recovery_scope(record, key))
+        attach.assert_called_once_with(["agy-" + guided], "", observe_desktop=False, container_id=admitted["Id"],
+                                       recovery_scope=herdr.recovery_scope(guided_record, guided))
 
 
     def test_native_reports_are_forwarded_and_blocked_episodes_notify_once(self):

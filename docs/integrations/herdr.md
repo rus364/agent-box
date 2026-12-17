@@ -287,6 +287,8 @@ In-flight commands and unsubmitted input belong to the lost process.
   agent-box can reproduce. Start a new `agent-box [--host] ext NAME PROVIDER`
   session if its process ended. External providers have their own access policy.
   Herdr skips native sign-in inspection for `ext`.
+- `agent-box config ai` can reattach to the live pane. If the process ends,
+  run `agent-box config ai` again to keep the guided setup integration policy.
 - Host image paste uses the CLI's desktop clipboard. The box uses the
   [Ctrl+V image bridge](clipboard.md). A terminal shortcut that consumes Ctrl+V
   must allow the keystroke to reach the focused prompt.

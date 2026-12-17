@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from agent_box import agy_bridge, agy_settings, cli, herdr, paths, remote_control
+from agent_box import agy_bridge, agy_settings, browser, cli, herdr, paths, personal_browser, remote_control
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
@@ -80,6 +80,47 @@ class AgyBridgeTests(unittest.TestCase):
         code, stdout, stderr = json.loads(self._read(process))
         self.assertEqual(code, 0, stderr)
         return [tool["name"] for tool in json.loads(stdout.splitlines()[1])["result"]["tools"]]
+
+    def test_observer_allows_busy_browser_cleanup_with_one_deadline_for_all_workers(self):
+        """A slow opener and Podman removal can finish while stuck siblings share one grace period."""
+        workers = [mock.Mock(**{"poll.return_value": None}) for _ in range(3)]
+        busy, stuck, sibling = workers
+        server, peer = mock.Mock(), mock.MagicMock()
+        server.accept.return_value = peer, None
+        peer.makefile.return_value.__enter__.return_value.readline.return_value = (self.personal + "\n").encode()
+        life, pid = 4, 999
+        elapsed = 0
+        cleanup_time = personal_browser.OPENER_SHUTDOWN_TIMEOUT + browser.CONTAINER_REMOVE_TIMEOUT
+
+        def finish_cleanup(*, timeout=None):
+            nonlocal elapsed
+            if timeout is not None:
+                for worker in workers:
+                    worker.terminate.assert_called_once_with()
+                self.assertGreaterEqual(timeout, cleanup_time)
+                elapsed += cleanup_time
+
+        def still_running(*, timeout=None):
+            nonlocal elapsed
+            if timeout is not None:
+                elapsed += timeout
+                raise subprocess.TimeoutExpired("fixture", timeout)
+
+        busy.wait.side_effect = finish_cleanup
+        stuck.wait.side_effect = sibling.wait.side_effect = still_running
+        with (mock.patch.object(agy_bridge.os, "getppid", return_value=pid),
+              mock.patch.object(agy_bridge.browser_client, "peer_pid"),
+              mock.patch.object(agy_bridge.browser_client, "parent_pid", return_value=pid),
+              mock.patch.object(agy_bridge.select, "select", side_effect=[([server], [], [])] * 3 + [([life], [], [])]),
+              mock.patch.object(agy_bridge.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(agy_bridge.subprocess, "Popen", side_effect=workers)):
+            agy_bridge._serve(pid, life, server, {self.personal: ["fixture"]})
+
+        self.assertEqual(elapsed, browser.SHUTDOWN_TIMEOUT)
+        busy.kill.assert_not_called()
+        stuck.kill.assert_called_once_with()
+        sibling.kill.assert_called_once_with()
+        self.assertEqual(sibling.wait.call_args_list, [mock.call(timeout=0), mock.call()])
 
     def test_concurrent_providers_get_their_own_grants_until_last_exit(self):
         """Sibling access remains empty even while both servers are visible in the shared registry."""

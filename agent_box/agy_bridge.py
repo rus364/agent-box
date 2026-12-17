@@ -11,8 +11,9 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 
-from . import agy, agy_settings, browser_client, host_k3s, notify, paths, personal_browser, pidfd
+from . import agy, agy_settings, browser, browser_client, host_k3s, notify, paths, personal_browser, pidfd
 from .errors import AgentBoxError
 
 LOCK = ".agent-box-agy.lock"
@@ -274,12 +275,15 @@ def _serve(pid, life, server, browsers):
             if child.poll() is None:
                 with suppress(ProcessLookupError):
                     child.terminate()
+        deadline = time.monotonic() + browser.SHUTDOWN_TIMEOUT
         for child in children:
             try:
-                child.wait(timeout=1)
+                child.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
+                with suppress(ProcessLookupError):
+                    child.kill()
+        for child in children:
+            child.wait()
 
 
 def watch():
