@@ -99,11 +99,11 @@ host stays the source of truth; changes made in the box disappear with it.
 
 ## Notifications
 
-- The bot token lives in `config.json` (0600). agent-box derives a two-key
-  `~/.local/share/agent-box/runtime/notify.json` only while notifications are
-  usable and deletes it when they are off. Persistent boxes receive the values
-  through the notification-capable exec environment rather than a mount, so
-  they never enter the box's metadata.
+- The token stays on the host in `config.json` (0600). The launcher registers
+  each destination and proxy with the host service over a private socket.
+  Boxes receive a read-only event directory and a per-session grant.
+  Sessions sharing the service use the first launcher's local Podman store
+  and host TLS trust settings. Keep these consistent across launches.
 - Claude, Codex and MiniMax use native `Stop` hooks for root results with
   sanitized, size-limited assistant text. Codex uses a trust-gated command in
   `hooks.json` alongside Herdr's independently managed identity hooks. Apply
