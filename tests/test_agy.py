@@ -213,6 +213,19 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.assertIn("GOOGLE_API_KEY", env)
         self.assertNotIn("fixture-google-key", str(invocation))
 
+    def test_standalone_selection_keeps_native_model_arguments(self):
+        """Standalone launches leave model and Orchestrator selection to the native conversation."""
+        with (mock.patch.object(agy, "executable", return_value="/fixture/agy"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
+            for args in ([], ["--model", "claude-sonnet-5-5-low"],
+                         ["--model", "gemini-pro-orchestrator-neon"]):
+                with self.subTest(args=args):
+                    box = self.plan_launch(["agy", *args]).args[2]
+                    self.assertEqual(box[box.index(agy.BINARY):], [agy.BINARY, *args])
+                    self.assertEqual(runtime.host_main("agy", args, LaunchOptions(tmux=False)), 0)
+                    host = call.call_args.args[0]
+                    self.assertEqual(host[host.index("/fixture/agy"):], ["/fixture/agy", *args])
+
     def test_default_and_explicit_dispatch_keep_state_and_subdirectory(self):
         """The package binary receives exact arguments with worktree-relative paths preserved."""
         self.config.agents.default = "agy"

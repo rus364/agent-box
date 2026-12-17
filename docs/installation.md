@@ -66,16 +66,18 @@ Save applies the integrations you select; see [Configuration](configuration.md)
 and the [integrations](integrations/README.md). Package installation itself does
 not edit Claude or Codex settings.
 
-**3. Authenticate the agents on the host.** agent-box mounts your existing
+**3. Sign in to the agent you use.** agent-box mounts your existing
 `~/.claude` and `~/.codex` rather than keeping a second credential store, so
-log in with `claude` and `codex` before the first launch.
+log in with `claude` or `codex` before the first launch. For separate workspace
+accounts, see [MiniMax Code](usage.md#minimax-code) or
+[Antigravity CLI](usage.md#antigravity-cli).
 
 **4. Start a session.** The workspace image is built automatically on first
 use, which takes a few minutes once:
 
 ```bash
 cd ~/code/my-project
-agent-box claude          # or: agent-box codex
+agent-box claude          # or: agent-box codex, agent-box mcode, agent-box agy
 ```
 
 ## Arch Linux / AUR

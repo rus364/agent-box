@@ -1,0 +1,190 @@
+# Antigravity CLI and the four-CLI capability matrix
+
+Start with [Antigravity sign-in and workspace state](../usage.md#antigravity-cli).
+Use `agent-box agy` in a rootless workspace box or `agent-box --host agy`
+with the installed host CLI. `--host agy` inside a managed box still uses the
+box binary and requires its workspace state for built-in billing.
+
+## Orchestration in Antigravity
+
+**Standalone conversation.** Run raw `agy` outside agent-box, or run
+`agent-box [--host] agy` without taking a workflow assignment. Use `agy models`
+to see the account's catalog, `--model ID` to pin a single model, and `/model`
+in a new conversation to choose Orchestrator and its planner/executor pair
+when the account offers it. Both Orchestrator models work in the same
+conversation. Google also exposes separate subagents through `invoke_subagent`
+and custom profiles through `--agent` and `agy agents`. Native conversations
+use the CLI's own settings, history, tools and permission controls.
+[Orchestrator](https://antigravity.google/docs/models#orchestrator),
+[subagents](https://antigravity.google/docs/subagents.md).
+
+**Agent-box coordinator.** Enable Workflow, configure a reviewer for local
+review, and use the
+[`ab-*` workflow skills](workflow.md#enabling-it). To use workflow commands
+with the native sandbox, enable [Antigravity workflow permissions](../configuration.md#the-configuration-menu).
+The coordinator owns Git, tracker lifecycle and landing. Use
+`workflow delegate` for assigned work and wait for the writer to finish before
+continuing edits or starting another writer. When routing says `self`, the
+coordinator implements the change. Keep native child agents out of workflow
+writes and review. A native planner or sibling verdict has no standing in
+`workflow review`. A review uses a fresh assigned agent or a configured
+GitHub cloud reviewer, with acceptance tied to the reviewed head.
+
+**Assigned worker, scout, reviewer or sync.** All `agy` candidates run in a
+separate managed CLI process in both modes. Agent-box installs no native
+Antigravity workflow profiles. It renders a private `scope` profile for each
+run, starts in a private working directory, and exposes only the assignment's
+file, evidence or tracker tools. A worker needs `--write-path` grants and holds
+the checkout's exclusive managed-worker lock. A scout or reviewer has read
+tools. Sync may update descriptions and add journal comments through the
+bounded tracker tools. Shell, general file writes and child delegation are
+unavailable. A denied tool invalidates the result even at exit zero. For
+billing, model IDs, effort and fallback rules, see
+[managed Antigravity roles](workflow.md#managed-antigravity-roles).
+
+### Why workflow roles use managed execution
+
+- On Linux amd64 with `agy` 1.5.30 and one Google AI Pro account, `agy models`
+  returned 20 entries. A real managed scout pinned to Claude Sonnet 5.5 Low
+  returned `OK`. In a separate new conversation, `/model` saved Claude Opus 5.5
+  Low as planner and Claude Sonnet 5.5 Low as executor, labeled
+  `Orchestrator (Neon)`. The transcript recorded `claude-opus-5-5-low` followed
+  twice by `claude-sonnet-5-5-low`. The run wrote only `ok.txt` containing `OK`
+  and produced a single conversation result. A generic Neon, Carbon or Argon
+  catalog entry cannot establish the pair. A Gemini API-key fixture rejected
+  `gemini-pro-orchestrator-neon`.
+- `agy agents` listed an isolated custom profile. The model selector advertised
+  by the probed `invoke_subagent` tool offered only `inherit`, `flash_lite`,
+  `flash` and `pro`. This leaves exact child model and effort, context and memory
+  isolation, scope enforcement and complete result delivery unverified. The
+  standalone native features remain available. Agent-box uses managed roles
+  for the workflow contract and rejects Orchestrator pins in role lists.
+- In a managed profile with `excludeDefaultComponents: true` and `tools: []`,
+  the CLI initialization listed a broader registry than the actual fixture model
+  request. The latter exposed `call_mcp_tool`, `list_resources`, `read_resource`
+  and `manage_task`. The runner checks actual tool events and the final result.
+  A child tool attempt failed despite outer exit zero. Scoped roles rejected a
+  read-only write and an overlapping worker. Trials that retried HTTP 429 or 503
+  until timeout stopped instead of switching candidates.
+
+These checks establish the observed behavior on the tested version and account.
+[Native and managed probe record](https://github.com/rus364/agent-box/issues/153#issuecomment-7794319243).
+
+## Capability matrix
+
+The modes are Linux host (`--host`) and rootless workspace box. CLI columns
+describe supported interfaces. **Fixture** means a synthetic credential,
+local model/transport or test double as specified. **Offline CLI** means a
+real binary run without provider access. **Live host** means a real provider
+account. Tests named below are repository `unittest` modules. Operator-only
+checks listed here are accepted limitations. Evidence applies to the tested
+version, environment and account.
+
+### Launch, state and configuration
+
+| User action | Claude Code | Codex CLI | MiniMax Code | Antigravity CLI | Evidence and limits |
+| --- | --- | --- | --- | --- | --- |
+| [Select the default or start a session](../usage.md#starting-agents) | `claude` | `codex` | `mcode` | `agy`, or set `agents.default: "agy"` for bare launch | Offline CLI cold starts in both modes. `test_agy` covers explicit/default dispatch, native argument forwarding, nested `--host` and missing or old binaries. |
+| [Install, update, check versions](../image.md#building-and-refreshing) | Host installer or image | Host installer or image | Host installer or image npm pin | Host installer or image manifest and SHA-512. Check with `agent-box doctor` or `agy --version`. | Linux amd64 host Claude 2.1.346, Codex 0.178.0, MiniMax 0.8.8, Antigravity 1.5.30. Fresh rootless image Claude 2.1.351 and Antigravity 1.5.32 with the same Codex and MiniMax versions. Native arm64 image remains unverified. |
+| Sign in, select an account, sign out | `claude auth status` with host-backed `~/.claude` | `codex login status` with host-backed `~/.codex` | [Device login, region and named profile](../usage.md#minimax-code) with separate workspace state | [`agy login`, `login --status`, `logout`](../usage.md#antigravity-cli) for Google OAuth/SSO. Use the native host profile or private workspace `~/.gemini`. Gemini API-key billing is explicit. | Offline CLI sign-in results below. Live Google AI Pro account on host. Box OAuth and real MiniMax device sign-in remain unverified. |
+| Reuse a box or share state with another CLI | Compatible box with host-backed state | Same | Start with `mcode` or add `--mcode-state` on first launch | Start with `agy` or add `--agy-state` on first launch. Help and version work without that mount. | `test_agy`, `test_workspaces` and `test_workspace_container` cover bind admission, state persistence, immutable joins, stop and cleanup. Offline box `agy conversations list` retained a turn. |
+| Run an interactive, batch or protocol command | TUI, `-p` | TUI, `exec`, `app-server` | TUI, `exec --output-format json`, `acp`, `app-server` | TUI, `-p`/`--print`, JSON/stream JSON, `acp` with direct batch and protocol streams | Offline CLI and loopback turn results below. `test_agy` covers command classification and `test_agy_workflow` verifies terminal result and denied events. |
+| [Detach, attach and recover](../usage.md#detach-and-reattach) | `attach` or `claude --resume ID` | `attach` or `codex resume ID` | `attach` or `mcode --session ID` | `attach` for a live pane. For recovery, use `agy conversations list` then `agy --conversation ID` from the original mode, worktree and account. | `test_agy`, `test_agy_herdr` and the real box conversation listing cover mode and identity. `--no-tmux` is direct. Live Antigravity crash recovery remains unverified. |
+| [Configure, check and revoke](../configuration.md#layers) | Host apply for owned hooks, skills and status line | Host apply for owned hooks, skills and profiles | `config check mcode` for temporary profile integrations | `config check agy`. Host `config apply` reconciles owned settings, skills, hooks and stale browser entries | Real host and offline rootless apply/revoke checks preserved user settings. `test_agy_settings`, `test_agy_bridge` and `test_agy` cover conflicts, replaced mounts, interrupted apply and ownership. |
+| [Get guided setup](../configuration.md#guided-setup-with-config-ai) | `config ai claude` | `config ai codex` | `config ai mcode` | `config ai agy`. The next regular host launch can finish initializing a newly created box. | `test_agy` covers deferred initialization with the actual mounted skills tree selection. Live full guided setup conversation remains unverified. |
+| [Set permissions](../configuration.md#defaults) | Container bypass or native policy | Container bypass or native sandbox/approval policy | Native `/permission full`, profile setting or `exec --permission full` | Native `--settings`, `--mode`, `--sandbox`. Container bypass and workflow allow rules are separate settings. | Offline rootless `git status`, `git add`, `workflow --help` and `tracker --help` with sandbox on/off, generated rules and a named gateway. `test_agy` covers stale rules and linked worktree metadata. |
+| [Share Git identity and forge credentials](git.md) | Host environment or optional box Git/`gh`/`glab` grants | Same | Same | Same. Workflow permissions cover routine Git commands and verified linked-worktree metadata. | Local Git and simulated forge runs below. Box grants are opt-in except Git identity. Live PR and forge credential use remain unverified for Antigravity. |
+| [Forward environment, proxy and CA](../usage.md#extra-environment-variables) | Explicit credentials and shared agent proxy | Same | Same, with profile billing | Explicit `--env GEMINI_API_KEY` before `agy` in a box, separate from `--api-keys`. Named connections use their own key. | Real rootless launch forwarded a key by name. `test_agent_proxy`, `test_agy` and `test_agy_usage` cover direct, tmux and nested transport, and credential admission. No live named gateway billing evidence. |
+| [Open a named API conversation](external-providers.md#launch) | `ext NAME claude` | `ext NAME codex` | `ext NAME mcode` with the configured API format | `ext NAME agy` for a Gemini-compatible endpoint. This route supports print and structured output. Use the regular launch for login, listings and resume. | `test_agy` covers dispatch, native argument forwarding and Remote Control exclusion. Live named API billing remains unverified. |
+| Access projects, services and tooling | Host tools or [box mounts and networking](../usage.md#the-workspace-box) | Same | Same | Same. The launcher checks that mounts leave the bundled executable visible. | `test_mounts`, `test_networking`, `test_runtime_isolation`, `test_image_tools` and `test_k3s` cover admission/configuration. Optional [k3s](k3s.md), [kubeconfigs](kubeconfigs.md), [cloud profiles](cloud-profiles.md), [registries](registries.md) and [nested Podman](../nested-podman.md) have common launcher controls. Live external operations were outside the Antigravity probes. |
+
+### Everyday integrations
+
+| User action | Claude Code | Codex CLI | MiniMax Code | Antigravity CLI | Evidence and limits |
+| --- | --- | --- | --- | --- | --- |
+| [Load project instructions and shared skills](skills.md) | `CLAUDE.md`, managed skill links | `AGENTS.md`, shared skills | `AGENTS.md`, native skills or temporary links | `AGENTS.md`, `~/.agents/skills`, managed `skills.json` source for a verified custom mount | Real settings preservation and mount revocation. `test_agy_settings` and `test_agy` cover custom roots, links and stale mounts. |
+| [Use an isolated browser](browser.md) | Invocation MCP config | Invocation MCP overrides | Temporary profile server | Temporary `agent_box_browser` registration with a per-process grant | Host and offline box MCP observer initialize and list-tools probes. `test_agy_bridge` checks isolation and cleanup. Live Playwright navigation in Antigravity remains unverified. |
+| [Use the personal browser](browser.md#personal-desktop-browser) | Separate MCP grant | Separate MCP grant | Separate temporary profile server | Separate `agent_box_personal_browser` registration and grant | Host and offline box observer probes included safe retirement of both registrations. Live desktop extension consent and navigation remain unverified. |
+| [Open links and authenticate through a callback](links.md) | Host facility, optional box broker | Same | Same. Device sign-in can print a code. | `agent-box --links agy login` for a box browser callback, or `--no-browser` for terminal instructions | `test_links` and `test_agy` cover opt-in broker and display routing. Live desktop callback and box OAuth remain unverified. |
+| [Paste an image](clipboard.md) | Native host input or box Ctrl+V | Same | Same | Same, with a bracketed attachment path in the box | Offline real rootless CLI attached a 68-byte PNG. `test_clipboard` covers bounded transfer and direct/tmux PTYs. Physical clipboard gesture and provider-side receipt remain unverified. |
+| [Use audio or a remote microphone](audio.md) | Host audio or optional box PulseAudio socket | Same | Same | Same local audio path, plus native [`agy mic-serve`](audio.md#antigravity-remote-microphone) on the microphone host | Agent-box controls the local audio mount. Native microphone server is separate. Real microphone, speakers and remote microphone transport remain unverified. |
+| [Receive Telegram notices or drive a session](telegram.md) | Opt-in official channel and notices for permission, input and result | Completion notices | Permission/result notices | Native `Stop` hook and interactive OSC 7501 blocked notices. Respond in the terminal or via native Remote Control. | Offline Antigravity question/status observed. `test_agy_notify` covers root turns, grant and opt-out, blocked deduplication and cancel/error handling. Live bot delivery remains unverified. The official Telegram control channel is Claude-specific. |
+| [Pair a phone](remote-control.md) | Native Claude Remote Control | Native via private app-server | CLI 0.8.8 on Linux uses local attach and outbound notices | `agent-box --remote-control agy` for eligible Google OAuth sessions. Native `agy remote-control` also passes through. | `test_remote_control` covers support probe, login and ineligible routes. Live pairing remains unverified. The accepted MiniMax alternative uses same-machine attach. |
+| [Switch and recover terminals in Herdr](herdr.md) | Host/box menu, hooks, exact resume | Host/box menu, hooks, exact resume | Host/box menu, observer, exact session | Host/box menu, OSC 7501, root-ID hooks, exact conversation resume | Real Antigravity OSC question and status. `test_agy_herdr` covers same-account and policy checks and manual fallback. Full desktop gestures and live Antigravity Herdr recovery remain unverified. |
+| [See quota and the status line](../usage.md#usage-limits-and-the-status-line) | `usage claude`, shared renderer in a free native slot | `usage codex`, native UI | `usage mcode`, native `/statusline` | `usage agy --json`, optional shared renderer in a free native slot and Antigravity block in `usage all` | Live host Google OAuth reported Gemini and third-party pools. Offline box was signed out. `test_agy_usage` covers cache by account, transport and API-key exclusion. Live box quota remains unverified. |
+
+### Tracked workflow
+
+| User action | Claude Code | Codex CLI | MiniMax Code | Antigravity CLI | Evidence and limits |
+| --- | --- | --- | --- | --- | --- |
+| [Bind, plan, claim and validate](workflow.md#how-work-flows) | `ab-*`, `agent-box tracker` and `agent-box workflow` | Same | Same | Same, with saved workflow permissions when the sandbox needs them | Real CLI, agent-box and Git with fixture tracker in host and rootless runs below. Live Jira, Vikunja and GitHub Projects with Antigravity were outside the probes. |
+| [Pick a subscription or named API](external-providers.md#workflow) | Built-in account or `claude@NAME` | Built-in account or `codex@NAME` | Token Plan, native API key or `mcode@NAME` | Google OAuth, explicit Gemini key or `agy@NAME` for a versionless Gemini-compatible endpoint | Live host Google OAuth scout. Loopback named routes and `test_agy_workflow` cover distinct Gemini billing, missing key and selected model. Live named API and metered billing attribution remain unverified. |
+| [Pick model, effort and speed](workflow.md#models-and-routing) | Catalog, manual ID, supported effort/speed | Catalog, manual ID, supported effort/speed | Bundled suggestions, model effort, `inherit` speed | `agy models` or manual ID, with `none` through `max` as supported and `inherit` speed. Use `default` when the ID encodes effort. | `test_model_catalog`, `test_launch_options` and the real single pin/pair probe above. Managed aliases and Orchestrator are excluded. A catalog listing alone supplies no runtime or billing evidence. |
+| [Route by tier, pins, reserve or vendor weight](workflow.md#models-and-routing) | Built-in/vendor reserve and weighted routing | Same | Token Plan windows. API billing has no reserve. | Gemini/third-party OAuth pools. API-key routes have no subscription reserve. Set the `agy` or named vendor weight. | `test_routing`, `test_launch_options`, `test_agy_usage` and `test_agy_workflow` cover precedence, pool selection, eligible weights and scoped fallback. Live exhaustion and weighted scheduling remain unverified. |
+| [Delegate implementation or research](workflow.md#roles) | Eligible native profile or managed | Same | Managed worker and eligible [native scout](minimax.md#native-scout) or managed scout | Managed worker and scout, with `--write-path` for each worker grant | Both directions below. Real Antigravity scout on a host account and scoped fixture checks. Native Antigravity role delivery remains unverified. |
+| [Keep one writer and enforce role scope](workflow.md#roles) | Native role contract or scoped managed tools | Same | Scoped managed workers and a read-only scout | Private managed profile with exclusive worker lock, read-only scout/reviewer and scoped sync | `test_agy_workflow` and `test_workflow_delegate` cover out-of-scope writes, concurrent workers and fallback scope. A real CLI rejected a child attempt with a fixture response and exit zero. |
+| [Get a fresh independent review](workflow.md#review) | Eligible fresh native or separate managed reviewer | Same, with automatic memories disabled for owned reviewer profiles | Configured managed reviewer | Configured managed reviewer even from an Antigravity coordinator. Internal planner and sibling verdicts have no standing. | Real binaries consumed review evidence and produced fixture-driven `PASS` in both modes below. `test_agy_workflow` and `test_workflow_review` cover denied/incomplete results and review acceptance. Live Antigravity model judgment remains unverified. |
+| [Use GitHub cloud review](workflow.md#cloud-review-in-the-pull-request) | `@claude review` or configured `@codex review` | Same | Same cloud reviewer choices | Same cloud reviewer choices. Use `workflow review TASK --managed` to request configured local review for the PR. | `test_github_workflow` covers cloud review. The PR evidence below used local managed reviewers and a simulated forge. The cloud bot choices are Claude and Codex. Live cloud verdicts remain unverified in these runs. |
+| [Run Plan sync](workflow.md#plan-sync) | Managed | Eligible native profile or managed | Managed | Managed, with assigned tracker reads and updates | Sync ran in both directions below against a fixture tracker. `test_agy_workflow` and `test_provider_runner` cover scope and tool error boundaries. Live sync with a real tracker was outside the probes. |
+| [Land locally or through GitHub](workflow.md#landing) | `workflow land TASK merge` and `ab-pr` for GitHub | Same | Same | Same | Reviewed HEAD reached bare origin and the fixture tracker closed in both modes. See `test_local_workflow` and `test_github_workflow`. Public PR, public push and live CI or branch protection remain unverified. |
+
+## Verification records
+
+### Clean starts and representative turns
+
+The cold starts used real binaries and clean homes in disposable Git
+repositories on the amd64 host and in the rootless image. There was no operator
+login or network. Separate loopback workflow turns used synthetic credentials
+and scripted model responses delivered to the real CLIs.
+
+| CLI | Signed-out offline start | Representative isolated loopback turn |
+| --- | --- | --- |
+| Claude Code | Welcome then offline error. `claude auth status` exited 1 with `loggedIn: false` | Worker in an Antigravity-coordinated task produced `total.txt` containing `14` and a newline. |
+| Codex CLI | Login picker. `codex login status` exited 1 with `Not logged in` | Reviewer in a Claude-coordinated task read the required pages and diff and returned `PASS` under the fixture. |
+| MiniMax Code | Working-tree UI. Separate `mcode exec --output-format json OK` exited 3 and asked for login | Reviewer under an Antigravity coordinator read the evidence and returned `PASS` under the fixture in the simulated PR path. |
+| Antigravity CLI | Google/SSO prompt. `agy login --status` exited 1 and reported signed out | Worker under a Claude coordinator produced the expected `total.txt` change. A separate Antigravity review process returned `PASS` under the fixture in the reverse direction. |
+
+No further real prompt was submitted in the signed-out checks. For prior
+MiniMax host account and emulation evidence, see the
+[MiniMax verification record](minimax.md#what-has-been-checked).
+
+### Mixed-provider landing
+
+Each disposable run used real agent-box orchestration, CLI binaries and Git,
+with local API model aliases (`actor`, `worker`, `reviewer`, `sync`), synthetic
+credentials, loopback model responses and fixture tracker and forge services.
+The coordinator configured and claimed the task, dispatched the worker,
+validated the single `total.txt` change, ran the separate review and sync,
+and landed. The fixture required the reviewer to read the pages through the
+end marker and inspect the diff addition before returning `PASS`. Each run
+wrote one tracker journal comment, ended at `Done` with a `CLOSED` issue,
+and left the reviewed commit at the local bare origin's head.
+
+| Coordinator, worker, reviewer, sync | Host local | Host simulated PR | Rootless local | Rootless simulated PR |
+| --- | --- | --- | --- | --- |
+| Antigravity, Claude, Antigravity (separate managed reviewer), Codex | `4a413fc` | `9e10b6a` | `037cf43` | `014179f` |
+| Claude, Antigravity, Codex, Antigravity | `3989131` | `28ea66e` | `d82f0f5` | `3f0f46d` |
+| Antigravity, Claude, MiniMax, Codex | — | `27343fe` | — | `0e93da7` |
+
+Use the [workflow command sequence](workflow.md#how-work-flows) with a
+disposable bound tracker and a bare origin. For the PR path, use a disposable
+forge. Inspect effective routes before the run. Record the reviewed commit
+with `git rev-parse HEAD` and compare it with the landed origin ref. Inspect
+`agent-box tracker get TASK` and the journal. These runs exercised
+the local and PR orchestration paths with scripted model decisions. Live
+Antigravity delegation from Codex or MiniMax, live provider judgment, real PR
+integration and account billing remain unverified.
+[Mixed workflow record](https://github.com/rus364/agent-box/issues/124#issuecomment-7794365013),
+[rootless and PR record](https://github.com/rus364/agent-box/issues/124#issuecomment-7795742817).
+
+### Repeat focused checks
+
+```bash
+python3 tests/run_suite.py discover -s tests -p 'test_agy*.py'
+python3 tests/run_suite.py discover -s tests -p 'test_routing.py'
+python3 tests/run_suite.py discover -s tests -p 'test_model_catalog.py'
+```
+
+See also the [host and rootless setup record](https://github.com/rus364/agent-box/issues/124#issuecomment-7789336268),
+[offline CLI record](https://github.com/rus364/agent-box/issues/124#issuecomment-7776630676)
+and [integration probes](https://github.com/rus364/agent-box/issues/124#issuecomment-7777524130).

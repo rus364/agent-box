@@ -96,6 +96,9 @@ even when you supply it through `--api-key-env NAME`.
 
 ### Antigravity CLI
 
+See the [capability matrix and orchestration guide](integrations/antigravity.md)
+for provider-specific behavior and verification limits.
+
 ```bash
 agent-box agy login --no-browser
 agent-box --links agy login
@@ -208,12 +211,13 @@ dependencies and limits.
 ```bash
 agent-box --reviewer claude:opus:high --review always codex
 agent-box --worker codex:gpt-5.5:high --no-push claude
+agent-box --agy-state --reviewer agy:claude-sonnet-5-5-low codex
 agent-box --host --no-tmux codex exec "run the tests"
 ```
 
 | Group | Options |
 | --- | --- |
-| Launch | `--host`, `--workspace PATH`, `--mount PATH[:ro]`, `--env NAME[=VALUE]`, `--no-tmux`, `--no-kvm` |
+| Launch | `--host`, `--workspace PATH`, `--mount PATH[:ro]`, `--env NAME[=VALUE]`, `--no-tmux`, `--no-kvm`, `--mcode-state`, `--agy-state` |
 | Workflow | `--worker SPEC`, `--reviewer SPEC`, `--scout SPEC`, `--sync SPEC`, `--[no-]tiers`, `--review off\|auto\|always`, `--rounds N`, `--merge github\|local`, `--[no-]push`, `--no-workflow` |
 | Tracker | `--tracker URL`, `--project ID` ([details](configuration.md#session-tracker-override)) |
 | Access | `--[no-]gh-token`, `--[no-]gh-config`, `--[no-]glab-config`, `--[no-]git-config`, `--[no-]registries`, `--[no-]kubeconfigs`, `--[no-]cloud-profiles`, `--[no-]k3s`, `--[no-]links`, `--[no-]api-keys`, `--no-browser`, `--[no-]remote-control`, `--[no-]notify` |
@@ -226,6 +230,12 @@ worker, sync and reviewer lists. Workflow options need the workflow
 enabled in `agent-box config`. Options that only a container can honour
 (mounts, KVM, credential forwarding) are refused with `--host` rather than
 ignored.
+
+The Antigravity reviewer example uses managed execution. Choose a model from
+your account's `agy models` output and omit the effort when the ID already
+includes it. For local review, a coordinator running `agy` needs a reviewer
+from the configured candidate list or a session pin. See
+[workflow roles and native orchestration](integrations/antigravity.md#orchestration-in-antigravity).
 
 To select a model for only one worker or scout, use
 `agent-box workflow delegate TASK --role worker --brief FILE --model codex:gpt-6.1-sol:high`.

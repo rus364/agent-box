@@ -1,4 +1,4 @@
-"""Address private tmux servers and list their sessions without runtime imports.
+"""Identify agent sessions and address private tmux servers without runtime imports.
 
 Containers provide project separation; host servers use the project's state
 path instead. Neither shares a server with the user's ordinary tmux sessions.
@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import paths
+from . import mcode, paths
 from .errors import AgentBoxError
 from .paths import CONTAINER_LAUNCHER_ROOT, HOST_TMUX_CONFIG
 
@@ -29,6 +29,16 @@ TMUX_SOCKET = "agent-box"
 # confirmed native conversation and account for the provider.
 DESKTOP_PROGRAMS = {"claude": b"claude-code", "codex": b"codex", "mcode": b"mcode", "agy": b"antigravity"}
 DESKTOP_RECOVERY_AGENTS = frozenset(DESKTOP_PROGRAMS)
+
+# The native CLI sets these for its own session. A fresh process must not
+# inherit them from a parent CLI or another checkout.
+SESSION_MARKERS = {
+    "claude": "CLAUDECODE",
+    "codex": "CODEX_THREAD_ID",
+    "mcode": mcode.BROKER,
+    "agy": "ANTIGRAVITY_CONVERSATION_ID",
+}
+SESSION_ENV = frozenset((*SESSION_MARKERS.values(), mcode.SCOUT_PID))
 
 
 def shell_status(returncode: int) -> int:

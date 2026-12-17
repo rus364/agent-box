@@ -7,7 +7,9 @@ runtime with none of them enabled. Each page describes what you can turn on,
 what it exposes and what it costs. Clipboard image paste is built in and reads
 only after an explicit Ctrl+V.
 
-Switching agents? The [MiniMax Code matrix](minimax.md) compares MiniMax with Claude and Codex and identifies which checks still need a live account or desktop.
+The [four-CLI capability matrix](antigravity.md) compares Claude Code, Codex
+CLI, MiniMax Code and Antigravity CLI on the host and in rootless boxes. See
+the [MiniMax Code guide](minimax.md) for its profile controls and native scout.
 
 | Integration | Default | What it is |
 | --- | --- | --- |

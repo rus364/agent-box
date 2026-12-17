@@ -147,7 +147,7 @@ HELP = {
     "tracker.recursive": "Project tracker identity: include every project under the bound project in the workflow. Project setting only.",
     "tracker.connections": "Provider URLs and tokens rendered into minimal runtime credential files only when tracker integration is enabled.",
     "box.browser": "Isolated Playwright MCP + Chromium in a separate container per agent session. Requires local rootless Podman in host and workspace modes; first use downloads the pinned image. No personal browser/profile access.",
-    "box.browser.enabled": "Start the isolated browser for Claude/Codex. Host sessions use host networking; workspace sessions share their workspace network. Project, explicit extra mounts and session outputs only; private workspace /tmp files are not shared. No workspace image rebuild needed.",
+    "box.browser.enabled": "Start the isolated browser for Claude Code, Codex CLI, MiniMax Code and Antigravity CLI. Host sessions use host networking; workspace sessions share their workspace network. Access covers the project, explicit extra mounts and session outputs. No workspace image rebuild needed.",
     "box.podman": "Where nested Podman's images, build cache, containers and volumes live: the host Podman volume agent-box-podman-<workspace id>. The tool group itself is under Image tools.",
     "box.persistent_cache": "Keep tool caches on the host between boxes. Off leaves the usual cache in the workspace container's filesystem until it is removed; tools may need fresh downloads next time. Installed tools and agent state stay persistent. Changing this requires stop/relaunch and never deletes an existing host cache.",
     "box.podman.persistent_data": "Keep the volume after the box is gone, so pulls and build cache survive between sessions. Off deletes it whenever the box goes away, so each box starts empty. `agent-box stop --podman-data` deletes it on demand.",
@@ -162,19 +162,19 @@ HELP = {
     "workflow.use_tiers": "Let a task's tier 1-3 select worker, reviewer and sync models by tier. Off runs each role's own Models; tier lists and task tiers are kept. A project or --[no-]tiers may override it.",
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
-    "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. The launch command returns a native handoff when the pick matches the session CLI's own profile and built-in API; otherwise it runs managed.",
+    "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. After selection, eligible matches use the session's native profile. Other routes use a managed process.",
     "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode, agy or configured external API names (prefix CLI names and unknown with @ for external APIs); values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
     "workflow.merge_mode": "Finish parent work through a GitHub pull request or a local fast-forward into origin's default branch.",
     "workflow.scout": "Read-only scouts the coordinator dispatches for bounded questions, and the models they run.",
     "workflow.scout.limit": "Maximum number of concurrent read-only scouts, from 1 through 16.",
     "workflow.scout.delegate": "Send bounded research questions to the scout Models. Off: the coordinator researches itself in its own session and the Models stay saved; oversized texts still use them for a summary. A --scout launch pin or one-launch --model still delegates. A project may override it.",
-    "workflow.scout.models": "Scout candidates in preference order; Balance may choose another vendor's opener. The rest stay fallbacks. Empty, or Delegate off: the coordinator researches itself in its own session. Scouts have no tiers. A candidate of the other CLI than the coordinator's runs as a managed CLI process.",
+    "workflow.scout.models": "Scout candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator researches in its own session. Scouts have no tiers. Native scouting requires an eligible matching profile in Claude Code, Codex CLI or MiniMax Code. Lists containing Antigravity use managed scope tools.",
     "workflow.auto_push": "Within the opt-in workflow, publish the parent task in GitHub mode or the accepted base after a local fast-forward. Turning this off keeps completion local.",
     "workflow.pause_push": "On explicit workflow pause, publish and verify unfinished task branches in either merge mode. Off preserves locally only; --push/--no-push overrides one pause. Never changes task lifecycle.",
     "workflow.timeout_seconds": "Maximum delegated agent runtime in seconds, from 30 through 86400.",
-    "workflow.worker": "The models managed workers run when the coordinator delegates with workflow delegate.",
+    "workflow.worker": "Worker delegation and model selection for workflow delegate.",
     "workflow.worker.delegate": "Send implementation to the worker Models. Off: the coordinator implements in its own session and the Models and tiers stay saved. A --worker launch pin or one-launch --model still delegates. A project may override it.",
-    "workflow.worker.models": "Delegated worker candidates in preference order; Balance may choose another vendor's opener. The rest stay fallbacks. Empty, or Delegate off: the coordinator implements in its own session. Used unless Use tiers is on and the task's tier has its own list. A candidate of the other CLI than the coordinator's runs as a managed CLI process.",
+    "workflow.worker.models": "Worker candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator implements in its own session. An enabled task tier can supply its own list. Lists containing MiniMax Code or Antigravity require managed execution and explicit write paths.",
     "workflow.worker.tiers": "Optional worker candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
     "workflow.sync": "The sync agent reads project files and updates only tracker task descriptions and comments. Choose its models and when plan sync runs.",
     "workflow.sync.policy": "Off disables automatic runs. Always runs at every selected event; auto runs before work/after planning and after changes matching Paths. Manual plan sync works in every mode, independently of review.",
@@ -182,10 +182,10 @@ HELP = {
     "workflow.sync.scope": "Discovery boundary: source parent tree or bound project, respecting recursion. Read affected candidates, not every task.",
     "workflow.sync.references": "Repair references needed by affected tasks: repository path#heading and purpose. Never edit documents or backfill unrelated tasks.",
     "workflow.sync.paths": "Repository-relative globs for auto after-events; intact managed AGENTS.md workflow-block-only changes are skipped. Always ignores this filter.",
-    "workflow.sync.models": "Sync models in preference order, with effort and speed. Plan sync requires a configured model.",
+    "workflow.sync.models": "Sync candidates in preference order, with effort and speed. Plan sync requires a configured model. Native sync requires an eligible matching Codex profile. Lists containing Antigravity use managed scope tools.",
     "workflow.sync.tiers": "Optional sync models per source task tier, following Use tiers. Empty tier lists inherit Models.",
     "workflow.review": "Review thresholds, attempts, reviewer candidates and GitHub review.",
-    "workflow.review.models": "Reviewer candidates in preference order, skipping a missing CLI or subscription usage at or below Reserve percent. Balance may choose another vendor's opener; the rest stay fallbacks. A configured tier list takes precedence. An empty list uses a native reviewer in Codex or Claude Code. MiniMax requires a configured reviewer.",
+    "workflow.review.models": "Reviewer candidates in preference order. Unavailable CLIs and subscriptions at or below Reserve percent are skipped. Balance may change the opener. An enabled task tier can supply its own list. An empty local list needs a fresh native reviewer in Codex CLI or Claude Code. MiniMax and Antigravity sessions require a configured local reviewer.",
     "workflow.review.final_review": "Require a PASS from the final reviewer for every review triggered by the policy. Choose the final reviewer in Models. The second candidate is suggested when enabling this without a selection.",
     "workflow.review.final_reviewer": "Candidate selected using Use as final reviewer in the Models list.",
     "workflow.review.final_reviewer.provider": "CLI of the selected final reviewer.",
@@ -1222,8 +1222,8 @@ def edit(config, *, project=None):
                     else f'{model}: a suggested {provider} model, run through {api_source(provider, api)}.'
                     for number, (provider, api, model, _) in enumerate(suggestions)]
         index = next((i + offset for i, row in enumerate(suggestions) if row[:3] == current), offset)
-        about = ('Select the CLI, API and model together. A candidate of the other CLI than the coordinator\'s runs as a '
-                 'managed CLI process. Configured external models are not live discovery; availability depends on the provider account.')
+        about = ('Select the CLI, API and model together. Native routes need an eligible matching profile in the session CLI. '
+                 'Antigravity candidates and named external APIs use managed execution. Account access determines model availability.')
         picked = choose(screen, rows, 'Model', index, explanation=about, details=details, searchable=True)
         if picked is None:
             return None

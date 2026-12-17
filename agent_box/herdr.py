@@ -24,7 +24,7 @@ from pathlib import Path
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
 from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
 from . import agy, mcode, paths
-from .sessions import DESKTOP_RECOVERY_AGENTS, desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
+from .sessions import DESKTOP_RECOVERY_AGENTS, SESSION_MARKERS, desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
 
 
 CORE_ENV = frozenset({"OSC7577_TOKEN", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET", "HC_SESSION", "HC_SCOPE"})
@@ -245,7 +245,7 @@ def reconcile(enabled: bool, *, app_dir=None, removing=False, cleanup_errors=Non
 def terminal(enabled, *, on_unavailable=None):
     """Identify a top-level Core terminal without connecting to its control plane."""
     if not enabled or any(os.environ.get(name) for name in (
-            "AGENT_BOX_RUNTIME_CONFIG", "CODEX_THREAD_ID", "CLAUDECODE", "TMUX")):
+            "AGENT_BOX_RUNTIME_CONFIG", *SESSION_MARKERS.values(), "TMUX")):
         return False
     if not re.fullmatch(r"t[1-9][0-9bcdfghjkmnpqrstvwxyz]*", core_env().get("HC_TERMINAL_ID", "")):
         return False

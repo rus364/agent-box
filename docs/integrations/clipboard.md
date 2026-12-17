@@ -74,7 +74,8 @@ not make it detachable.
 Synthetic, isolated input probes with Codex 0.168.0 and Claude Code 2.1.322
 recognized a bracketed PNG path as `[Image #1]`, without submitting a prompt or
 reading a real clipboard. MiniMax Code 0.8.8 showed the PNG dimensions and
-confirmed the attachment was ready to send. Tests cover transfer bounds, private storage,
+confirmed the attachment was ready to send. Antigravity CLI 1.5.32 attached a
+68-byte PNG in an offline rootless workspace. Tests cover transfer bounds, private storage,
 the absence of a configuration switch, automatic launch/attach routing and
 native PTY input, resize and cleanup.
 Desktop clipboard → Podman → provider delivery still needs live acceptance in

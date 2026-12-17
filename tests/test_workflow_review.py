@@ -964,36 +964,46 @@ class ReviewWorkflowTests(WorkflowCase):
                                                       "--author", "codex", "--brief", str(brief), "--managed"])
                 self.assertEqual(self.native_result()["verdict"], "PASS")
 
-    def test_minimax_can_reconcile_a_saved_native_receipt_but_cannot_supply_its_verdict(self):
+    def test_managed_only_review_sessions_can_reconcile_but_cannot_supply_a_native_verdict(self):
         """A switch can recover a completed review, but matching labels cannot establish its origin."""
         with patch.object(workflow.secrets, "token_urlsafe", return_value="-" + "a" * 23):
             opened = self.native_round()
-        self.run_as("mcode")
-        with self.assertRaisesRegex(AgentBoxError, "MiniMax.*review-result"):
-            self.native_result(round_id=opened["round"])
-        self.assertEqual(self.budget()["used"], 0)
-        self.assertEqual(self.run_workflow("inspect", "1")["review"]["pending_round"]["round"], opened["round"])
+        for provider, name in (("mcode", "MiniMax"), ("agy", "Antigravity")):
+            with self.subTest(provider=provider):
+                self.run_as(provider)
+                with self.assertRaisesRegex(AgentBoxError, f"{name}.*review-result"):
+                    self.native_result(round_id=opened["round"])
+                self.assertEqual(self.budget()["used"], 0)
+                self.assertEqual(self.run_workflow("inspect", "1")["review"]["pending_round"]["round"], opened["round"])
         self.run_as("claude")
         with patch.object(workflow, "review_result", side_effect=OSError("interrupted")), self.assertRaises(OSError):
             self.native_result(round_id=opened["round"])
-        self.run_as("mcode")
-        self.report.write_text("Verdict: NEEDS_WORK\n")
-        result = self.run_workflow("review-result", "1", "--round=" + opened["round"], "--reconcile")
-        self.assertEqual(result["reconciliation"]["status"], "applied")
-        self.assertEqual(result["verdict"], "PASS")
-        self.assertEqual(result["route"]["provider"], "claude")
-        self.assertEqual(self.budget()["used"], 1)
+        for provider in ("mcode", "agy"):
+            with self.subTest(provider=provider):
+                self.run_as(provider)
+                self.report.write_text("Verdict: NEEDS_WORK\n")
+                result = self.run_workflow("review-result", "1", "--round=" + opened["round"], "--reconcile")
+                self.assertEqual(result["reconciliation"]["status"], "applied")
+                self.assertEqual(result["verdict"], "PASS")
+                self.assertEqual(result["route"]["provider"], "claude")
+                self.assertEqual(self.budget()["used"], 1)
 
-    def test_empty_list_in_minimax_requires_managed_review_before_opening_a_round(self):
+    def test_empty_list_requires_managed_review_in_minimax_and_antigravity(self):
         """A named API session cannot substitute the coordinator for an independent reviewer."""
         self.config.workflow.review.models = []
-        self.run_as("mcode")
         with patch.dict(os.environ, AGENT_BOX_API_BASELINE="named"):
-            route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
-            self.assertIn("managed reviewer", route["native_limitation"])
-            with self.assertRaisesRegex(AgentBoxError, "managed reviewer"):
-                self.native_round()
-            self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+            for provider, name in (("mcode", "MiniMax"), ("agy", "Antigravity")):
+                with self.subTest(provider=provider):
+                    self.run_as(provider)
+                    route = self.run_workflow("inspect", "1")["execution"]["reviewer"]
+                    self.assertIn(f"managed reviewer for {name} sessions", route["native_limitation"])
+                    with self.assertRaisesRegex(AgentBoxError, "managed reviewer"):
+                        self.native_round()
+                    with self.assertRaisesRegex(AgentBoxError, f"differs from this {provider} session"):
+                        self.native_round("--provider", "claude")
+                    with self.assertRaisesRegex(AgentBoxError, f"managed reviewer .*{name}"):
+                        self.run_workflow("review", "1", "--managed")
+                    self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
 
     def test_empty_list_codex_review_uses_the_unpinned_memory_free_profile(self):
         """Model selection stays free while the reviewer's role disables inherited memories."""

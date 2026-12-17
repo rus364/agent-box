@@ -13,6 +13,8 @@ template.
 The global `agents.default` setting accepts `claude`, `codex`, `mcode` or `agy`.
 Use `--agy-state` when creating a box with another agent or shell that will
 also run Antigravity. See [workspace sign-in and persistence](usage.md#antigravity-cli).
+The [four-CLI capability matrix](integrations/antigravity.md#capability-matrix)
+lists the integrations available to each CLI in both modes.
 
 ```bash
 agent-box config            # global menu: save and apply
@@ -136,7 +138,8 @@ the probe fails. MiniMax uses a bundled list. Antigravity queries `agy models`
 with the selected Google sign-in or Gemini API-key billing. Its managed picker
 excludes native custom aliases and Orchestrator. Enter a model ID manually
 if it is absent. Suggestions do not confirm account access, quota or supported
-effort. See [managed Antigravity roles](integrations/workflow.md#managed-antigravity-roles)
+effort. Antigravity role candidates always use a private managed profile that
+agent-box creates for the run. See [managed Antigravity roles](integrations/workflow.md#managed-antigravity-roles)
 for billing, model and effort requirements.
 
 **Engineering guidance.** Read the current instructions with

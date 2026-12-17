@@ -28,6 +28,28 @@ by default. For a built-in MiniMax workflow candidate in a box started by
 another CLI, check that the first launch included `--mcode-state`. See
 [sign-in and profile mounts](usage.md#minimax-code) before relaunching.
 
+**Antigravity cannot find its account in a box.** Run
+`agent-box agy login --status` in the original workspace. A box started with another agent or shell
+needs `--agy-state` on creation to use built-in Antigravity billing. Save
+active sessions and stop the box before adding the mount. For Gemini API-key
+billing in a box, also explicitly forward `GEMINI_API_KEY` by name. A named
+Gemini endpoint uses its configured connection key. See
+[sign-in and state](usage.md#antigravity-cli) and
+[managed billing](integrations/workflow.md#managed-antigravity-roles).
+
+**Antigravity reports a stale rule, hook or browser registration.** Run
+`agent-box config check agy` in the affected environment. Restore the profile
+or fix the conflict it reports before running `agent-box config apply` from
+a host terminal. If a running box still has the old directory mounted, save
+the sessions and restart the box. See
+[Antigravity settings](configuration.md#the-configuration-menu).
+
+**An Antigravity workflow role stops even though `agy` exited zero.** Check the
+attempt diagnostics. A denied tool, incompatible model or incomplete result
+can invalidate the role. Use the assignment's scope tools, supply explicit
+worker write paths, and select a single supported model. See
+[managed Antigravity roles](integrations/workflow.md#managed-antigravity-roles).
+
 **`gh` is unauthenticated inside the box.** That is the default; see
 [Git and GitHub](integrations/git.md).
 

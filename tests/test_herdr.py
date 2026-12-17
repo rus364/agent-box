@@ -140,7 +140,8 @@ class HerdrTests(unittest.TestCase):
             server.bind(str(endpoint))
             self.assertTrue(herdr.terminal(True))
             self.assertFalse(herdr.terminal(False))
-            for key in ("AGENT_BOX_RUNTIME_CONFIG", "CLAUDECODE", "CODEX_THREAD_ID", "TMUX"):
+            for key in ("AGENT_BOX_RUNTIME_CONFIG", "CLAUDECODE", "CODEX_THREAD_ID",
+                        "ANTIGRAVITY_CONVERSATION_ID", "__MAVIS_MCODE_TOOLS_BROKER_ENDPOINT", "TMUX"):
                 with mock.patch.dict(os.environ, {key: "nested"}):
                     self.assertFalse(herdr.terminal(True))
 

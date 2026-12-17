@@ -152,7 +152,9 @@ class ProviderRunnerTests(unittest.TestCase):
     def test_sync_marker_reaches_only_child_environment_after_provider_preparation(self):
         """Both CLIs and API routes must identify nested sync without marking the coordinator or other roles."""
         from agent_box import config, external_launch, provider_runner as r
+        from agent_box.sessions import SESSION_ENV
         marker = "AGENT_BOX_SYNC_EXECUTOR"
+        outer_session = dict.fromkeys(SESSION_ENV, "coordinator")
         for provider in ("codex", "claude"):
             for api in ("", "fixture"):
                 for role in ("sync", "worker"):
@@ -165,6 +167,7 @@ class ProviderRunnerTests(unittest.TestCase):
                         self.assertEqual(kwargs["env"]["AGENT_BOX_NOTIFY_OFF"], "1")
                         self.assertNotIn("BASH_ENV", kwargs["env"])
                         self.assertNotIn("SSLKEYLOGFILE", kwargs["env"])
+                        self.assertTrue(SESSION_ENV.isdisjoint(kwargs["env"]))
                         self.assertEqual(kwargs["env"]["NODE_EXTRA_CA_CERTS"], str(Path.cwd() / "fixture/ca"))
                         self.assertEqual(kwargs["env"]["SSL_CERT_DIR"], str(Path.cwd() / "trust") + ":/etc/ssl")
                         self.assertEqual(kwargs["env"].get(marker), "1" if role == "sync" else None)
@@ -179,11 +182,14 @@ class ProviderRunnerTests(unittest.TestCase):
                             kwargs["stdout"].flush()
                         return unittest.mock.Mock(returncode=0)
                     def prepare(command, name, cli, cfg, directory, env, **kwargs):
+                        self.assertTrue(SESSION_ENV.isdisjoint(env))
                         return command, {**{key: value for key, value in env.items() if key != marker},
+                                         **outer_session,
                                          "AGENT_BOX_HERDR_RUN": "coordinator", "BASH_ENV": "injected",
                                          "SSLKEYLOGFILE": "model.log"}
                     with self.subTest(provider=provider, api=api, role=role), tempfile.TemporaryDirectory() as directory, \
                             patch.dict(os.environ, {**{key: value for key, value in os.environ.items() if key != marker},
+                                                    **outer_session,
                                                     "AGENT_BOX_HERDR_RUN": "coordinator", "NODE_OPTIONS": "--require=project",
                                                     "AGENT_BOX_NOTIFY_TOKEN": "bot", "AGENT_BOX_NOTIFY_CHAT_ID": "id",
                                                     "NODE_EXTRA_CA_CERTS": "./fixture/ca", "SSL_CERT_DIR": "trust:/etc/ssl",

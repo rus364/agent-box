@@ -439,6 +439,50 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual((forced["route"]["model"], forced["response"]), ("opus", ANSWER))
             run.assert_called_once()
 
+    def test_scoped_worker_list_keeps_grants_after_the_reserve_skips_its_opener(self):
+        """Filtering MiniMax or Antigravity must not turn a scoped worker into an unscoped Claude child."""
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800},
+                                 {"remaining": 0, "reset_at": 4102444800, "models": ["3p"]}]}
+        variants = (candidate("mcode", "minimax/MiniMax-M3", "default"),
+                    candidate("agy", "claude-sonnet-5-5-low", "default"))
+        for opener in variants:
+            with self.subTest(provider=opener["provider"]), routing_session("claude"), \
+                    patch.object(workflow, "usage_snapshot", side_effect=lambda provider, **_: (
+                        exhausted if provider == opener["provider"] else {})), \
+                    patch.object(workflow, "run", return_value=ANSWER) as run:
+                self.config.workflow.worker.models = [opener, candidate("claude", "worker-model", "high")]
+                install_profiles(self.config)
+                with self.assertRaisesRegex(AgentBoxError, "Supply --write-path"):
+                    self.delegate("worker")
+                with self.assertRaisesRegex(AgentBoxError, "requires? managed"):
+                    self.delegate("worker", "--native")
+                run.assert_not_called()
+                self.assertEqual(self.delegate("worker", "--write-path", "change.py")["response"], ANSWER)
+                selected = run.call_args.args[0]
+                self.assertEqual((selected["provider"], selected["fallbacks"]), ("claude", []))
+                self.assertTrue(selected["scope_required"])
+                self.assertEqual(selected["assignment"], {"writes": ["change.py"]})
+                # A one-call model pin replaces the scoped list entirely.
+                result = self.delegate("worker", "--model", "claude:worker-model:high")
+                self.assertEqual(result["launch"], "native")
+                run.assert_called_once()
+
+    def test_antigravity_scout_pin_requires_managed_execution_and_rejects_orchestrator(self):
+        """Workflow pins choose one model, even in an Antigravity coordinator conversation."""
+        pin = "agy:claude-sonnet-5-5-low"
+        with routing_session("agy"), patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "coordinator"}), \
+                patch.object(workflow, "run", return_value=ANSWER) as run:
+            with self.assertRaisesRegex(AgentBoxError, "matches no installed native profile"):
+                self.delegate("scout", "--model", pin, "--native")
+            with self.assertRaisesRegex(AgentBoxError, "Orchestrator models cannot run managed roles"):
+                self.delegate("scout", "--model", "agy:gemini-pro-orchestrator-neon")
+            run.assert_not_called()
+            self.assertEqual(self.delegate("scout", "--model", pin)["response"], ANSWER)
+            selected = run.call_args.args[0]
+            self.assertEqual((selected["provider"], selected["model"], selected["effort"]),
+                             ("agy", "claude-sonnet-5-5-low", "default"))
+            self.assertTrue(selected["scope_required"])
+
     def test_claude_overrides_keep_the_worker_pick_managed(self):
         """An inherited model or effort setting defeats exact native routing, even if its value matches the pick."""
         opener = candidate("codex", "opener", "high")
@@ -689,6 +733,10 @@ class DelegateCommandTests(WorkflowCase):
                         with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
                             with workflow_state.lock(self.root, "work", handoff=handoff):
                                 self.fail("A second writer acquired the checkout")
+                    with routing_session("claude"):
+                        for options in (("--managed", "--write-path", "change.py"), ("--native",)):
+                            with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                                self.delegate("worker", *options)
                 with workflow_state.lock(self.root, "work"):
                     pass
                 with workflow_state.lock(self.root, "work", handoff=True):

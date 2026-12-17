@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from agent_box import launch_options, mcode, mcode_launch, paths, runtime
+from agent_box import agy, launch_options, mcode, mcode_launch, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.provider_runner import ProviderFailure
@@ -48,6 +48,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         """A TTY must not redirect a machine-readable result through tmux or use ambient host data."""
         args = ["--profile", "work", "exec", "--permission", "full", "--output-format", "json", "--", "--profile=prompt"]
         self.config.box.env.forward = ["MCODE_PROVIDER_API_KEY"]
+        self.config.box.env.set["ANTIGRAVITY_CONVERSATION_ID"] = "parent"
         with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR="/private", MCODE_PROVIDER_API_KEY="private-key"),
               mock.patch("sys.stdin.isatty", return_value=True), mock.patch("sys.stdout.isatty", return_value=True),
               self.assertRaises(SystemExit) as status):
@@ -58,6 +59,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(self.guarded_argv(command), [mcode.BINARY, *args])
         self.assertIn("MCODE_PROVIDER_API_KEY", flags)
         self.assertNotIn("private-key", str(flags))
+        self.assertIsNone(self.launch.call_args.kwargs.get("pane_env"))
         self.assertEqual(env["MINIMAX_DATA_DIR"], str(runtime.CONTAINER_MCODE_ROOT / "work"))
 
     def test_unrequested_minimax_directory_cannot_block_unrelated_boxes(self):
@@ -240,21 +242,30 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertIn(str(paths.CONTAINER_LAUNCH_ENV / path.name), command)
                 self.assertEqual(spec.binds[paths.CONTAINER_LAUNCH_ENV], (path.parent, False))
 
-    def test_host_cli_started_from_minimax_does_not_inherit_its_broker(self):
-        """A new native session must identify itself even after Codex → MiniMax → Claude."""
-        with (mock.patch.dict(os.environ, {mcode.BROKER: "outer", "CODEX_THREAD_ID": "old"}, clear=True),
+    def test_nested_launches_start_with_fresh_session_markers(self):
+        """The child CLI supplies its own identity, even when multiple parent markers were forwarded."""
+        from agent_box import workflow
+
+        markers = {"claude": "CLAUDECODE", "codex": "CODEX_THREAD_ID",
+                   "mcode": mcode.BROKER, "agy": "ANTIGRAVITY_CONVERSATION_ID"}
+        inherited = dict.fromkeys([*markers.values(), mcode.SCOUT_PID], "outer")
+        self.config.box.env.forward = list(inherited)
+        self.config.box.env.set = {markers["agy"]: "configured"}
+        with (mock.patch.dict(os.environ, inherited, clear=True),
               mock.patch.object(runtime.shutil, "which", return_value="/usr/bin/fixture"),
+              mock.patch.object(agy, "executable", return_value="/usr/bin/fixture"),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
-            for agent, args in (("codex", ["exec", "hello"]), ("claude", ["-p", "hello"])):
-                runtime.host_main(agent, args)
-                env = call.call_args.kwargs["env"]
-                self.assertNotIn(mcode.BROKER, env)
-                self.assertNotIn("CODEX_THREAD_ID", env)
-                self.assertIn(mcode.BROKER, os.environ)
-                self.config.box.env.forward = [mcode.BROKER]
-                flags, child = runtime.invocation_env(self.config, agent)
-                self.assertNotIn(mcode.BROKER, flags)
-                self.assertNotIn(mcode.BROKER, child)
+            for agent in markers:
+                with self.subTest(agent=agent):
+                    self.assertEqual(runtime.host_main(agent, ["--version"]), 0)
+                    env = call.call_args.kwargs["env"]
+                    self.assertTrue(inherited.keys().isdisjoint(env))
+                    with mock.patch.dict(os.environ, env | {markers[agent]: "child"}, clear=True):
+                        self.assertEqual(workflow.session_provider(), agent)
+                    self.assertEqual(dict(os.environ), inherited)
+                    flags, child = runtime.invocation_env(self.config, agent)
+                    self.assertTrue(inherited.keys().isdisjoint(flag.partition("=")[0] for flag in flags))
+                    self.assertTrue(inherited.keys().isdisjoint(child))
 
     def test_nested_box_without_profiles_refuses_implicit_login(self):
         """A shell-first box may use a custom directory but cannot silently lose a login."""

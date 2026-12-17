@@ -49,6 +49,7 @@ from .review_navigation import (
     verify_nav_ledger_for_cleanup, verify_review_navigation,
 )
 from .routing import SCOPED_PROVIDERS, eligible_weights, reserve_excluded, select
+from .sessions import SESSION_MARKERS
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
@@ -2574,6 +2575,16 @@ def delegation_off(settings, role, path):
     return role in ("worker", "scout") and not path.startswith("--") and not settings.role(role).delegate
 
 
+def native_list_limitation(role, models):
+    """A native handoff has no way to enforce the assignment's managed grants."""
+    providers = {candidate["provider"] for candidate in models}
+    if "agy" in providers:
+        return "Candidate lists containing agy require managed scope tools"
+    if role == "worker" and "mcode" in providers:
+        return "Worker lists containing mcode require managed write paths"
+    return None
+
+
 def execution(config, role, tier, task_id, authors=None, *, provider=None):
     """How the coordinator launches a configured role.
 
@@ -2605,7 +2616,7 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
         session = provider or session_provider()
         if session in SCOPED_PROVIDERS:
             cli = "Antigravity" if session == "agy" else "MiniMax"
-            route["native_limitation"] = f"Configure a managed reviewer for a {cli} session"
+            route["native_limitation"] = f"Configure a managed reviewer for {cli} sessions"
         if session == "codex":
             if installed_project_reviewer():
                 route["native"] = {"codex": PROJECT_REVIEWER_PROFILE}
@@ -2625,16 +2636,15 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
     weights = eligible_weights(config.workflow, models) if config.workflow.balance.mode == "weighted" else {}
     # A rotation, or a sole weighted vendor that does not open the list, changes the opener.
     balanced = not path.startswith("--") and (len(weights) > 1 or bool(weights) and vendor(first) not in weights)
-    agy_scoped = any(candidate["provider"] == "agy" for candidate in models)
-    limitation = ("Candidate lists containing agy require managed scope tools" if agy_scoped else
-                  native_candidate_limitation(first, role))
+    list_limitation = native_list_limitation(role, models)
+    limitation = list_limitation or native_candidate_limitation(first, role)
     # All project model/effort pairs share one unpinned reviewer profile.
     project_reviewer = cache(installed_project_reviewer)
-    if not balanced and not agy_scoped and (profile := native_profile(config, role, tier, first, project_reviewer)):
+    if not balanced and not list_limitation and (profile := native_profile(config, role, tier, first, project_reviewer)):
         native[first["provider"]] = profile
     provider = provider or session_provider()
     project_options = []
-    if role == "reviewer" and not agy_scoped and path in getattr(config, "_project_review_lists", ()):
+    if role == "reviewer" and not list_limitation and path in getattr(config, "_project_review_lists", ()):
         project_options = [{"model": spec["model"], "reasoning_effort": spec["effort"]} for spec in models
                            if spec["provider"] == "codex"
                            and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
@@ -2649,7 +2659,6 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
                         f"agent-box workflow delegate {task_id} --role {role} --brief FILE --output reference")}
 
 
-SESSION_MARKERS = (("claude", "CLAUDECODE"), ("codex", "CODEX_THREAD_ID"), ("agy", "ANTIGRAVITY_CONVERSATION_ID"))
 SESSION_PROVIDER_HELP = ("This session's CLI for --native, detected from the session when omitted; "
                          "a provider the route runs managed is refused")
 
@@ -2662,7 +2671,7 @@ def session_provider():
     """
     if os.environ.get(mcode.BROKER):
         return "mcode"
-    found = [provider for provider, name in SESSION_MARKERS if os.environ.get(name)]
+    found = [provider for provider, name in SESSION_MARKERS.items() if os.environ.get(name)]
     return found[0] if len(found) == 1 else None
 
 
@@ -2721,8 +2730,8 @@ def launch_native_route(config, role, tier, task_id, selected, authors=None):
     """
     if session_provider() != selected["provider"]:
         return None
-    if selected.get("scope_required") and any(candidate["provider"] == "agy" for candidate in
-                                               config.workflow.models_for(role, tier, authors or ())[1]):
+    _, models = config.workflow.models_for(role, tier, authors or ())
+    if native_list_limitation(role, models):
         return None
     profile = native_profile(config, role, tier, selected)
     if not profile:
@@ -2861,8 +2870,6 @@ def delegate(args, root, binding, adapter, config):
     text_delivery.prepare(config)
     if args.role == "scout":
         slot = scout_slot(root, config.workflow.scout.limit)
-    elif route:
-        slot = contextlib.nullcontext()
     else:
         slot = lock(root, "work", handoff=True)
     if route:
@@ -2870,7 +2877,7 @@ def delegate(args, root, binding, adapter, config):
         if "mcode" in route["native"]:
             from . import mcode_scout
             issuer = mcode_scout.handoff_issuer(config, root)
-        # Do not issue a handoff on a saturated checkout. The coordinator
+        # Refuse issuance while the managed slot is busy. The coordinator
         # controls native lifetime, including whether a child starts at all.
         with slot:
             artifact = text_delivery.publish(prompt, config, issuer=issuer)
@@ -3050,7 +3057,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     if not models and not final_reviewer:
         if (session := session_provider()) in SCOPED_PROVIDERS:
             cli = "Antigravity" if session == "agy" else "MiniMax"
-            raise AgentBoxError(f"Configure a managed reviewer in {path} for a {cli} session")
+            raise AgentBoxError(f"Configure a managed reviewer in {path} for {cli} sessions")
         raise AgentBoxError(f"No reviewer candidates in {path}; configure them, or review natively with "
                             f"workflow review {task.id} --native")
     authors = author_vendors(config, getattr(args, "author", None))

@@ -60,13 +60,15 @@ so an unknown word is refused as a command instead of becoming a prompt. Launch 
 "for this session" groups travel with the session, are never saved, and
 'agent-box config show' inside the session lists them.
 SPEC is {SPEC}, for example claude:opus:high or agy@lab:gemini-test:low.
-Managed agy roles need CLI 1.5.30 or newer. For built-in agy roles, start the
-box with agy or --agy-state. Gemini billing also needs --env GEMINI_API_KEY.
+Antigravity workflow roles always run managed and need CLI 1.5.30 or newer.
+For built-in agy roles, start the box with agy or --agy-state. Gemini API-key
+billing in a box also needs --env GEMINI_API_KEY.
 
 {help_text()}
 
 Sessions:
-  {", ".join(LAUNCH_AGENTS):<24}Start the agent in this workspace's box, or on the host with --host
+  {", ".join(LAUNCH_AGENTS)}
+                          Start the agent in this workspace's box, or on the host with --host
   shell, doctor           A shell in the box; check the box and its integrations
                           Create from current settings, or enter the running box;
                           explicit shared-access conflicts require agent-box stop

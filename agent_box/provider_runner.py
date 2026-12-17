@@ -30,6 +30,7 @@ from .markdown import (BLOCK_TAG_NAME, INLINE_TARGET, OPEN_TAG_END, code_spans, 
                        report_fences, standalone_controls)
 from .paths import SESSION_TEMP_ROOT, WORKFLOW_STATE, coordinator_path
 from .plan_sync import SYNC_LINE, outcome, recovery_path
+from .sessions import SESSION_ENV
 from .workflow_state import open_directory, owned_storage_directory, storage_directories
 
 
@@ -1057,7 +1058,7 @@ def managed_environment(env):
     from .paths import anchor_ca_paths, anchored_launch_paths
     anchored = anchor_ca_paths(env) | anchored_launch_paths(env, include_profiles=True)
     return {k: v for k, v in anchored.items()
-            if k not in {*BOT_KEYS, "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
+            if k not in {*SESSION_ENV, *BOT_KEYS, "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "OPENSSL_CONF", "OPENSSL_MODULES",
                          "SSLKEYLOGFILE", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"}
             and not k.startswith(("LD_", "DYLD_", "BASH_FUNC_"))
             and (not k.startswith("NODE_") or k in {"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_USE_ENV_PROXY"})}
@@ -1221,8 +1222,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         if streams is not None and diagnostics is not None:
             diagnostics["raw_streams"] = "temporary"
         streams = None
-    from .mcode import BROKER
-    for name in (*CLAUDE_NATIVE_OVERRIDE_ENV, "CLAUDECODE", BROKER):
+    for name in (*CLAUDE_NATIVE_OVERRIDE_ENV, *SESSION_ENV):
         env.pop(name, None)
     from .notify import NOTIFY_OFF_ENV, SUPPRESS_NOTIFY_ENV
     env[SUPPRESS_NOTIFY_ENV] = env[NOTIFY_OFF_ENV] = "1"

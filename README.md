@@ -33,7 +33,7 @@ agent-box runs agents inside a reusable rootless Podman container while keeping 
 - **Same paths as the host** — `/home/you/code/project` is `/home/you/code/project` inside the box too.
 - **Persistent agent state** — logins, settings and history stay in the host's `~/.claude` and `~/.codex` or in workspace-specific MiniMax and Antigravity state.
 - **Detachable sessions** — sessions run under tmux and survive a closed terminal or a dropped SSH connection.
-- **Herdr Desktop** — Run Claude, Codex or MiniMax in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when an agent needs input and reconnect to the session, on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md) and [MiniMax verification status](docs/integrations/minimax.md#what-has-been-checked).
+- **Herdr Desktop** — Run any of the four CLIs in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when an agent needs input and reconnect to the session, on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md).
 - **Nothing exposed by accident** — every credential, host directory and optional capability is a switch you turn on.
 
 > [!IMPORTANT]
@@ -148,6 +148,7 @@ supported; unchanged launches leave them alone. See the
 | [Workspace image](docs/image.md) | Included tools, optional groups, building and refreshing |
 | [Security model](docs/security.md) | What a box can reach and how it is hardened |
 | [Integrations](docs/integrations/README.md) | Tracker and workflow, browser, k3s, Telegram, credentials and more — all optional |
+| [Four-CLI capability matrix](docs/integrations/antigravity.md) | Host and rootless box support, Antigravity orchestration and verification limits |
 | [Troubleshooting](docs/troubleshooting.md) | Diagnostics, common problems, known limitations |
 
 The full index, including design records for contributors, is in

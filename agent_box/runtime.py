@@ -101,7 +101,7 @@ from .paths import (
     WORKFLOW_STATE,
     XDG_CACHE_HOME,
 )
-from .sessions import (DESKTOP_RECOVERY_AGENTS, desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
+from .sessions import (DESKTOP_RECOVERY_AGENTS, SESSION_ENV, desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
                        shell_status, tmux_argv, tmux_session_exists, tmux_sessions)
 from .workspace import Workspace, resolve_workspace
 
@@ -3920,9 +3920,10 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
     else:
         forwarded.extend(user_env(config, environment=env))
-    if agent in ("codex", "claude", "agy"):
-        env.pop(mcode.BROKER, None)
-        forwarded = [item for item in forwarded if item[6:].partition("=")[0] != mcode.BROKER]
+    if agent in LAUNCH_AGENTS:
+        for name in SESSION_ENV:
+            env.pop(name, None)
+        forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in SESSION_ENV]
     if agent == "agy":
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "HOME"]
         forwarded.append(f"--env=HOME={HOST_HOME}")
@@ -4345,7 +4346,7 @@ def _runtime_main(
         mcode.check_bundled_command(rest)
         # Reject invalid profiles before preparing any box-scoped resources.
         literals = {k: v for k, v in config.box.env.set.items()
-                    if k not in herdr.PRIVATE_ENV and k not in notify_module.BOT_KEYS}
+                    if k not in herdr.PRIVATE_ENV and k not in notify_module.BOT_KEYS and k not in SESSION_ENV}
         settings = forwarded_user_values(config, os.environ) | literals
         data = {} if api_provider else mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
                                            explicit=mcode_explicit_env(config, options))
@@ -5933,10 +5934,6 @@ def _host_main(
             env["PATH"] = coordinator_path(env)
         if bundled_agy and config.box.links.enabled:
             env = agy.login_environment(rest, env)
-        if agent in ("codex", "claude", "agy") and env.pop(mcode.BROKER, None):
-            # MiniMax's Bash may itself have inherited the outer CLI markers.
-            env.pop("CODEX_THREAD_ID", None)
-            env.pop("CLAUDECODE", None)
         if nested:
             env.pop(host_k3s.ENV, None)
             env.pop(host_k3s.CHILD_ENV, None)
@@ -5965,6 +5962,10 @@ def _host_main(
                     data = {}
                 env.pop("MAVIS_DATA_DIR", None)
                 env.update(data)
+        # Account selection above can use the parent's broker. The new CLI
+        # must publish its own identity, including on a same-CLI relaunch.
+        for name in SESSION_ENV:
+            env.pop(name, None)
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))

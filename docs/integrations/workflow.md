@@ -22,7 +22,8 @@ How the guarantees below are implemented is recorded in the
    tracker's own GitHub token does not cover it. Local merge mode needs only
    working Git transport.
 3. Configure model lists for the roles you want to delegate (optional; see
-   [models and routing](#models-and-routing)).
+   [models and routing](#models-and-routing)). MiniMax and Antigravity
+   coordinators need a configured managed reviewer for local review.
 
 | Skill | Use it to |
 | --- | --- |
@@ -359,8 +360,13 @@ replaces the global one whole.
 
 Use `agy` in worker, scout, reviewer and Plan sync lists, tiers and pins.
 Managed runs require Antigravity CLI 1.5.30 or newer on the host or in the
-workspace image. The built-in picker queries `agy models` for the selected
-account or billing mode. Enter an ID manually if the catalog is unavailable.
+workspace image. Each run starts a fresh private profile. Agent-box installs
+no native Antigravity workflow roles. Keep native child agents out of workflow
+writes and review when coordinating from Antigravity. For the single-model
+and Orchestrator comparison and the native probe results, see
+[Antigravity orchestration](antigravity.md#orchestration-in-antigravity).
+The built-in picker queries `agy models` for the selected account or billing
+mode. Enter an ID manually if the catalog is unavailable.
 The private profiles used by built-in managed runs omit native custom model
 aliases. The picker filters aliases by their exact IDs, and entering one by
 hand fails before execution. Use a named `agy@NAME` route with the underlying
@@ -576,10 +582,10 @@ GitHub and everyone who can read the PR in the
 the same budget. `workflow review PARENT --managed` runs configured local reviewer
 candidates in that same budget and saves the local result. With [final review](#final-reviewer)
 enabled, the bot's PASS starts the local final stage. Subtasks keep their
-local rounds. Silence is never acceptance:
-after `wait_seconds` (default 3600) the round fails without spending an
-attempt and you decide what to do. With `auto` or `local`, every round is
-local.
+local rounds. Antigravity can coordinate either PR review path or act as a
+local managed reviewer. The cloud bot options are Codex and Claude. If the bot
+stays silent past `wait_seconds` (default 3600), the round fails without spending
+an attempt and you decide what to do. With `auto` or `local`, every round is local.
 
 ## Plan sync
 
