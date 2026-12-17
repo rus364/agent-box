@@ -56,15 +56,19 @@ class NotificationServiceTests(unittest.TestCase):
         """Detached panes keep their grants, and nested notices cannot target them."""
         with TemporaryDirectory(prefix="ab-notify-") as tmp:
             root = Path(tmp)
+            locks = root / "locks"
+            locks.mkdir(mode=0o700)
+            state = root / "state"
             live = {"claude-" + "a" * 12, "agy-" + "b" * 32}
             delivered = Queue()
             probes = Queue()
             box_probe_fails = Event()
             processes = []
 
-            def sink(origin, agent, kind, detail, credentials, *, proxy):
+            def sink(origin, agent, kind, detail, credentials, *, proxy, display_project):
                 delivered.put((origin, agent, kind, detail, credentials))
-                notify.deliver_event(origin, agent, kind, detail, credentials, proxy=proxy)
+                notify.deliver_event(origin, agent, kind, detail, credentials,
+                                     proxy=proxy, display_project=display_project)
 
             def https_open(_handler, request):
                 wire.put((request.host, json.loads(request.data), request.get_header("Proxy-authorization")))
@@ -77,7 +81,7 @@ class NotificationServiceTests(unittest.TestCase):
                 return live.copy()
 
             def start(*_args, **_kwargs):
-                server = Thread(target=notify_service.run, args=(root,), daemon=True)
+                server = Thread(target=notify_service.run, args=(locks,), daemon=True)
                 processes.append(server)
                 server.start()
                 return mock.Mock(poll=lambda: None if server.is_alive() else 0)
@@ -88,6 +92,8 @@ class NotificationServiceTests(unittest.TestCase):
             box = notify_service.Origin("agy", "trusted-box", "b" * 16, "agy-" + "b" * 32,
                                         desktop=True, container="1" * 64, executable="/fixture/podman")
             direct = notify_service.Origin("codex", "trusted-direct", "c" * 16)
+            other = replace(box, workspace="e" * 16, container="2" * 64, target="")
+            mounted = root / "notify-events"
 
             configured = AgentProxyConfig(True, "http://host-proxy:8888", "test@user", "p: s")
             ambient = {"HTTPS_PROXY": "http://box-proxy:9999"}
@@ -103,8 +109,9 @@ class NotificationServiceTests(unittest.TestCase):
                 return context, context.__enter__()
 
             # The process stub runs the real socket service on an isolated path.
-            with (mock.patch.object(paths, "HOST_LOCK_ROOT", root),
-                  mock.patch.object(paths, "CONTAINER_NOTIFY_EVENTS", paths.notify_events_root(root)),
+            with (mock.patch.object(paths, "HOST_LOCK_ROOT", locks),
+                  mock.patch.object(paths, "CONTAINER_NOTIFY_EVENTS", mounted),
+                  mock.patch.object(runtime, "STATE_ROOT", state),
                   mock.patch.object(runtime, "inside_box", return_value=False),
                   mock.patch.object(notify_service.subprocess, "Popen", side_effect=start) as popen,
                   mock.patch.object(notify_service, "Service", return_value=notify_service.Service(deliver=sink)),
@@ -114,6 +121,23 @@ class NotificationServiceTests(unittest.TestCase):
                   mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://bootstrap-proxy", "NO_PROXY": "*",
                                                "SSL_CERT_FILE": "certs/telegram.pem"}),
                   ThreadPoolExecutor(max_workers=3) as pool):
+                box_directory = paths.workspace_notify_events_root(state, box.workspace)
+                other_directory = paths.workspace_notify_events_root(state, other.workspace)
+                box_endpoint = box_directory / notify_service.SOCKET_NAME
+                other_endpoint = other_directory / notify_service.SOCKET_NAME
+                listener = paths.notify_events_root(locks) / notify_service.SOCKET_NAME
+                # A short alias simulates the in-box destination for the deep host path.
+                mounted.symlink_to(box_directory)
+                other_mount = root / "other-events"
+                other_mount.symlink_to(other_directory)
+                for directory in (box_directory, other_directory):
+                    notify_service.prepare_workspace_event_directory(directory)
+                    self.assertEqual(list(directory.iterdir()), [])
+                # A killed service can leave its hard link in a running box's directory.
+                stale = root / "stale.sock"
+                with notify_service._listener(stale, socket.SOCK_STREAM):
+                    os.link(stale, box_endpoint)
+                self.assertTrue(box_endpoint.is_socket())
                 destinations = ((host, ("bot-host", "host-chat")), (box, ("bot-box", "box-chat")),
                                 (direct, ("bot-direct", "direct-chat")))
                 futures = [pool.submit(enter, origin, credentials, proxy)
@@ -132,6 +156,34 @@ class NotificationServiceTests(unittest.TestCase):
                     self.assertTrue(set(route).isdisjoint(notify.BOT_KEYS))
                     self.assertNotIn("chat", str(route))
                     self.assertNotIn("proxy", str(route))
+
+                self.assertTrue(box_endpoint.samefile(listener))
+                with notify_service.launch(other, None) as denied:
+                    self.assertEqual(denied, {})
+                self.assertEqual(list(other_directory.iterdir()), [])
+
+                # Another grant in the same box shares its socket and can end first.
+                with notify_service.launch(replace(box, target=""), ("bot-second", "second-chat")) as second:
+                    self.assertNotEqual(second[notify_service.ROUTE_ENV], box_route[notify_service.ROUTE_ENV])
+                    self.assertTrue(box_endpoint.samefile(listener))
+                self.assertTrue(box_endpoint.samefile(listener))
+
+                # Relaunch after an old box is gone, while the service still has its grant.
+                with notify_service.launch(other, ("bot-old", "old-chat")) as old:
+                    self.assertTrue(other_endpoint.samefile(listener))
+                    notify_service.prepare_workspace_event_directory(other_directory)
+                    self.assertEqual(list(other_directory.iterdir()), [])
+                    self.assertTrue(box_endpoint.samefile(listener))
+                    replacement = replace(other, container="3" * 64)
+                    with notify_service.launch(replacement, ("bot-next", "next-chat")) as new:
+                        self.assertTrue(other_endpoint.samefile(listener))
+                        endpoint = {notify_service.SOCKET_ENV: str(other_mount / notify_service.SOCKET_NAME)}
+                        notify_service.submit(old | endpoint, "agy", "auth", "expired")
+                        notify_service.submit(new | endpoint, "agy", "auth", "current")
+                        self.assertEqual(delivered.get(timeout=4)[0], replacement)
+                        self.assertEqual(wire.get(timeout=4)[1]["chat_id"], "next-chat")
+                    self.assertEqual(list(other_directory.iterdir()), [])
+                    self.assertTrue(box_endpoint.samefile(listener))
 
                 # Even a registration-shaped message has no authority on the event socket.
                 with socket.socket(socket.AF_UNIX) as client:
@@ -174,6 +226,21 @@ class NotificationServiceTests(unittest.TestCase):
                 self.assertIn("**Complete**", markdown)
                 self.assertNotIn("forged", markdown)
 
+                # The observer forwards the MiniMax exec cwd independently of its origin.
+                minimax = notify_service.Origin("mcode", "launcher-workspace", "d" * 16,
+                                                "mcode-" + "d" * 12, host_root="/fixture/host")
+                minimax_ctx, minimax_route = enter(minimax, ("bot-mcode", "mcode-chat"), "")
+                with mock.patch.dict(os.environ, snapshot | minimax_route, clear=True):
+                    notify.notify_mcode("Stop", "другой проект", "**Finished**")
+                origin, agent, event, _, _ = delivered.get(timeout=4)
+                self.assertEqual((origin, agent, event), (minimax, "MiniMax", "finished"))
+                _, data, _ = wire.get(timeout=4)
+                self.assertEqual(data["chat_id"], "mcode-chat")
+                self.assertEqual(data["rich_message"]["markdown"],
+                                 "✅ **MiniMax · другой проект**\nTurn finished\n\n**Finished**")
+                notify_service.retire_host_target(minimax)
+                minimax_ctx.__exit__(None, None, None)
+
                 inherited = notify_service.route_environment(box_route, inherited=True)
                 with mock.patch.dict(os.environ, snapshot | inherited, clear=True):
                     notify.notify_agy(event="blocked", kind="auth")
@@ -199,8 +266,9 @@ class NotificationServiceTests(unittest.TestCase):
                 box_probe_fails.clear()
                 processes[0].join(6)
                 self.assertFalse(processes[0].is_alive())
-                self.assertFalse(notify_service.control_path(root).exists())
-                self.assertFalse((paths.notify_events_root(root) / "events.sock").exists())
+                self.assertFalse(notify_service.control_path(locks).exists())
+                self.assertFalse(listener.exists())
+                self.assertEqual(list(box_directory.iterdir()), [])
                 self.assertTrue(delivered.empty())
 
     def test_relative_host_origin_addresses_same_tmux_server_from_service_cwd(self):
@@ -223,8 +291,8 @@ class NotificationServiceTests(unittest.TestCase):
         entry = notify_service.Registration(
             notify_service.Origin("claude", "project", "id"), ("token", "chat"), None,
         )
-        service.deliveries.put((entry, "claude", "failed", "first error"))
-        service.deliveries.put((entry, "claude", "failed", "second error"))
+        service.deliveries.put((entry, "claude", "failed", "first error", ""))
+        service.deliveries.put((entry, "claude", "failed", "second error", ""))
         service.deliveries.put(None)
 
         class ShortResponse(BytesIO):

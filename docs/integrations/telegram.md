@@ -54,7 +54,8 @@ can still send separately.
 
 MiniMax registers temporary `PermissionRequest` and `Stop` commands in the
 selected profile's `hooks.json` for agent-box sessions. Headless launches
-register completion only. Disabled hooks stay disabled. The local observer
+register completion only. With `mcode exec --cwd`, the notice shows the
+selected project's name. Disabled hooks stay disabled. The local observer
 receives events from its own MiniMax process and removes unchanged commands
 after the last launch exits. It keeps the bot
 credentials out of the MiniMax process, browser and hook settings. Respond
@@ -86,9 +87,12 @@ precedence). The launcher resolves whether to bypass the proxy for
 `api.telegram.org` and gives the service its choice privately. Other sessions
 and workspace environment overrides cannot change it.
 
-A workspace box gets a read-only event socket directory and each eligible
-launch gets its own event grant. The host launcher selects the destination
-and records the originating session. A nested `--host` agent in a managed
+Every workspace box started from the host gets its own read-only event
+directory. It starts empty, so you can opt in on a later launch without
+restarting that box. The service publishes a socket there while the workspace
+has at least one live grant, including grants retained by detached panes.
+Each eligible launch gets its own grant. The host launcher selects the
+destination and records the originating session. A nested `--host` agent in a managed
 workspace can send outbound notices only while its parent session lives, even
 if the nested agent has its own tmux pane. Launch separately from a host
 terminal for independent detach and delivery. Management commands, guided

@@ -389,7 +389,7 @@ CONTAINER_NOTIFY_EVENTS = CONTAINER_LAUNCH_ENV.with_name("notify-events")
 
 
 def notify_events_root(root: Path | None = None) -> Path:
-    return (HOST_LOCK_ROOT if root is None else root) / "notify-events"
+    return (HOST_LOCK_ROOT if root is None else root) / "notify-host"
 
 
 def mcode_profile_home(profile: str) -> Path:
@@ -486,6 +486,10 @@ def workspace_launch_root(state_root: Path, workspace_id: str) -> Path:
     return _private_workspace_path(launch_state(state_root), "launch-env", workspace_id)
 
 
+def workspace_notify_events_root(state_root: Path, workspace_id: str) -> Path:
+    return _private_workspace_path(launch_state(state_root), CONTAINER_NOTIFY_EVENTS.name, workspace_id)
+
+
 def mcode_state_root(state_root: Path, workspace_id: str) -> Path:
     # A different profile may already have mounted state_root or a parent.
     return _private_workspace_path(host_private_state(state_root), "mcode", workspace_id)
@@ -500,7 +504,9 @@ def workspace_private_kind(destination: Path) -> str:
 
 
 def workspace_mount_boundary(destination: Path) -> Path:
-    return HOST_LOCK_ROOT if destination == CONTAINER_LAUNCH_ENV else HOST_PRIVATE_STATE_ROOT
+    if destination in (CONTAINER_LAUNCH_ENV, CONTAINER_NOTIFY_EVENTS):
+        return HOST_LOCK_ROOT
+    return HOST_PRIVATE_STATE_ROOT
 
 
 def is_workspace_private_root(source: Path, resolved: Path, destination: Path) -> bool:

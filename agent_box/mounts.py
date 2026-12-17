@@ -128,7 +128,8 @@ def shielded_read_only(target: Path | None, source: Path, protected_path: Path, 
     return False
 
 
-def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, protected_writable_sources=()):
+def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, protected_writable_sources=(),
+                           notify_workspace_source=None):
     """Check both directions of a bind overlap, including resolved aliases."""
     protected = set(protected_sources)
     executable = set(protected_writable_sources)
@@ -142,7 +143,6 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
     managed = {paths.CONTAINER_MCODE_ROOT: "MiniMax profile",
                paths.CONTAINER_LAUNCH_ENV: "launch environment",
                agy_root: "Antigravity CLI state"}
-    event_root = paths.notify_events_root()
     event_target = paths.CONTAINER_NOTIFY_EVENTS
     resolved_entries = []
     for destination, (source, read_only) in binds.items():
@@ -179,7 +179,8 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             private = paths.workspace_mount_boundary(target)
             allowed = (private, private.resolve())
         if target == event_target:
-            if not read_only or original != event_root or source != event_root:
+            if (not read_only or original != notify_workspace_source
+                    or not paths.is_workspace_private_root(original, source, event_target)):
                 raise MountError("invalid notification event mount")
             allowed = (paths.HOST_LOCK_ROOT, paths.HOST_LOCK_ROOT.resolve())
         if any(path not in allowed and (_is_within(path, source) or _is_within(source, path)) for path in protected):

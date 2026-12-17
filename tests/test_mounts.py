@@ -1,8 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from agent_box.mounts import MountError, MountSpec, parse_mount_arg, plan_mounts
+from agent_box import paths
+from agent_box.mounts import MountError, MountSpec, check_mount_boundaries, parse_mount_arg, plan_mounts
 
 
 class ParseMountArgTests(unittest.TestCase):
@@ -110,6 +112,35 @@ class PlanMountsTests(unittest.TestCase):
 
     def test_empty_input(self):
         self.assertEqual(plan_mounts([]), [])
+
+
+class NotificationMountTests(unittest.TestCase):
+    def test_event_bind_must_use_the_admitted_workspace_directory_read_only(self):
+        """A private path belonging to another workspace or profile grants no event mount."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_root = root / "locks"
+            workspace = "a" * 16
+            with mock.patch.object(paths, "HOST_LOCK_ROOT", lock_root):
+                expected = paths.workspace_notify_events_root(root / "state", workspace)
+                other_workspace = paths.workspace_notify_events_root(root / "state", "b" * 16)
+                other_profile = paths.workspace_notify_events_root(root / "other-state", workspace)
+                target = paths.CONTAINER_NOTIFY_EVENTS
+
+                def check(source, read_only=True):
+                    check_mount_boundaries({target: (source, read_only)}, protected_sources=(lock_root,),
+                                           reserved_destinations=(), notify_workspace_source=expected)
+
+                check(expected)
+                for source, read_only in ((expected, False), (other_workspace, True), (other_profile, True),
+                                          (paths.notify_events_root(), True), (expected.parent, True)):
+                    with self.subTest(source=source, read_only=read_only):
+                        with self.assertRaisesRegex(MountError, "invalid notification event mount"):
+                            check(source, read_only)
+                expected.parent.mkdir(parents=True)
+                expected.symlink_to(other_workspace)
+                with self.assertRaisesRegex(MountError, "invalid notification event mount"):
+                    check(expected)
 
 
 if __name__ == "__main__":

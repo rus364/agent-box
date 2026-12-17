@@ -355,7 +355,7 @@ class GitLabEnvironmentTests(unittest.TestCase):
 
 class NotificationExposureTests(unittest.TestCase):
     def test_box_binds_only_the_event_directory_and_never_renders_a_destination(self):
-        """Even a box created before notification use may expose only the read-only event endpoint."""
+        """An opted-out box starts with an empty private bind that a later launch can use."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state = root / "state"
@@ -374,23 +374,28 @@ class NotificationExposureTests(unittest.TestCase):
                   mock.patch.object(runtime, "POLICY_RUNTIME_DIR", state / "runtime/policy"),
                   mock.patch.object(runtime, "inside_box", return_value=False),
                   mock.patch.object(runtime.paths, "HOST_LOCK_ROOT", root / "locks")):
+                target = runtime.paths.CONTAINER_NOTIFY_EVENTS
                 spec = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config)
                 flags = runtime.build_mounts(workspace, [], runtime.PACKAGE_ROOT, config)
                 runtime.sync_tracker_runtime(config, root / "rendered", policy=True)
                 bot.enabled = False
                 disabled = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config)
-                runtime.protect_mounts(spec.binds)
+                directory = spec.runtime_state.notify_events
+                runtime.protect_mounts(spec.binds, notify_workspace_source=directory)
                 self.assertEqual(spec.base_config_hash, disabled.base_config_hash)
                 self.assertEqual(spec.binds, disabled.binds)
-                self.assertEqual(spec.binds[runtime.paths.CONTAINER_NOTIFY_EVENTS],
-                                 (runtime.paths.notify_events_root(), True))
-                self.assertFalse(any(str(runtime.paths.CONTAINER_NOTIFY_EVENTS) in flag for flag in flags))
+                self.assertEqual(disabled.binds[target], (directory, True))
+                self.assertIn(f"type=bind,src={directory},dst={target},ro=true", disabled.create_argv)
+                self.assertNotIn(str(runtime.paths.notify_events_root()), str(disabled.create_argv))
+                self.assertFalse(any(str(target) in flag for flag in flags))
+                self.assertFalse(directory.exists())
+                (root / "locks").mkdir(mode=0o700)
+                runtime.notify_service.prepare_workspace_event_directory(directory)
+                self.assertEqual(list(directory.iterdir()), [])
+                self.assertFalse(runtime.notify_service.control_path(root / "locks").exists())
                 with self.assertRaisesRegex(AgentBoxError, "private host state"):
                     control = runtime.notify_service.control_path(root / "locks")
                     runtime.protect_mounts({control: (control, True)})
-                with self.assertRaisesRegex(AgentBoxError, "invalid notification event mount"):
-                    runtime.protect_mounts({runtime.paths.CONTAINER_NOTIFY_EVENTS:
-                                            (runtime.paths.notify_events_root(), False)})
             rendered = (root / "rendered/config.json").read_text()
             for private in ("secret-token", "secret-chat", "notify-control.sock"):
                 self.assertNotIn(private, str((flags, spec.create_argv, rendered)))

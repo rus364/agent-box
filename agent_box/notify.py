@@ -566,10 +566,10 @@ def _render_event(agent, project, kind, detail):
         telegram_send(telegram_notice(icon, agent, project, title, detail[:1000]))
 
 
-def deliver_event(origin, agent, kind, detail, credentials, *, proxy=""):
+def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project=""):
     marker = _delivery.set((credentials, proxy))
     try:
-        _render_event(agent, origin.project, kind, detail)
+        _render_event(agent, display_project or origin.project, kind, detail)
     finally:
         _delivery.reset(marker)
 
@@ -579,7 +579,8 @@ def emit(agent, project, kind, detail="", *, environment=None):
     if env.get(NOTIFY_OFF_ENV):
         return
     if route := notify_service.route_environment(env):
-        notify_service.submit(route, agent, kind, detail if isinstance(detail, str) else "")
+        notify_service.submit(route, agent, kind, detail if isinstance(detail, str) else "",
+                              display_project=project if agent == "mcode" else "")
     elif not env.get("AGENT_BOX_RUNTIME_CONFIG"):
         _render_event(notify_service.AGENTS[agent], project, kind, detail)
 

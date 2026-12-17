@@ -52,6 +52,7 @@ class Registration:
     owner: dict | None
     proxy: str = field(default="", repr=False)
     unverified_since: float | None = None
+    event_socket: Path | None = None
 
 
 class TargetState(Enum):
@@ -72,12 +73,13 @@ def route_environment(environment, *, inherited=False):
     return {}
 
 
-def submit(route, agent, kind, detail):
-    message = [route[ROUTE_ENV], agent, kind, detail]
+def submit(route, agent, kind, detail, *, display_project=""):
+    project = [display_project] if display_project else []
+    message = [route[ROUTE_ENV], agent, kind, detail, *project]
     try:
         wire = json.dumps(message, ensure_ascii=False).encode("utf-8", errors="replace")
         if len(wire) >= EVENT_LIMIT:
-            wire = json.dumps([*message[:2], "oversized", ""]).encode()
+            wire = json.dumps([*message[:2], "oversized", "", *project]).encode()
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(0.5)
             client.connect(route[SOCKET_ENV])
@@ -88,15 +90,37 @@ def submit(route, agent, kind, detail):
         pass
 
 
+def _check_event_directory(directory):
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise AgentBoxError(f"unsafe notification event directory: {directory}")
+
+
 def prepare_event_directory():
     from .runtime import host_coordination_lock
 
     directory = paths.notify_events_root()
     with host_coordination_lock(paths.HOST_LOCK_ROOT / "notify-events.lock", timeout=2):
         directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise AgentBoxError(f"unsafe notification event directory: {directory}")
+        _check_event_directory(directory)
+
+
+def prepare_workspace_event_directory(directory):
+    """Prepare a fresh box's bind after the previous box is confirmed gone."""
+    try:
+        directory.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        _check_event_directory(directory)
+    else:
+        return
+    # The launcher holds the workspace transition lock. Retire old requests
+    # before reusing the bind, even if the service hasn't observed the exit yet.
+    try:
+        if not _control(paths.HOST_LOCK_ROOT, ["retire-workspace", str(directory)]):
+            raise AgentBoxError("host notification service could not retire the previous workspace box")
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    (directory / SOCKET_NAME).unlink(missing_ok=True)
 
 
 def control_path(root):
@@ -149,7 +173,7 @@ def _register(request):
 @contextmanager
 def launch(origin, credentials, *, proxy=""):
     """Hand the pane only its event capability after the host has admitted it."""
-    from .runtime import inside_box, warn
+    from .runtime import STATE_ROOT, inside_box, warn
 
     if not credentials or inside_box():
         yield {}
@@ -157,7 +181,8 @@ def launch(origin, credentials, *, proxy=""):
     token = secrets.token_hex(32)
     try:
         prepare_event_directory()
-        _register(["register", token, asdict(origin), credentials, host_k3s.identity(), proxy])
+        directory = paths.workspace_notify_events_root(STATE_ROOT, origin.workspace) if origin.container else ""
+        _register(["register", token, asdict(origin), credentials, host_k3s.identity(), proxy, str(directory)])
     except (AgentBoxError, OSError, ValueError):
         warn("Telegram notification service could not start; continuing without notices")
         yield {}
@@ -245,18 +270,26 @@ class Service:
                 continue
             with peer, suppress(OSError, ValueError, RecursionError, Full):
                 event = _read_event(peer)
-                if not (isinstance(event, list) and len(event) == 4 and all(isinstance(item, str) for item in event)):
+                if not (isinstance(event, list) and len(event) in (4, 5)
+                        and all(isinstance(item, str) for item in event)):
                     continue
-                token, agent, kind, detail = event
+                token, agent, kind, detail, *project = event
                 if agent not in AGENTS or kind not in NOTICE_KINDS:
                     continue
                 registered_token = token.removesuffix(INHERITED_ROUTE_SUFFIX)
                 with self.lock:
                     entry = self.registrations.get(registered_token)
                     if entry:
-                        if token != registered_token:
+                        inherited = token != registered_token
+                        if inherited:
                             entry = replace(entry, origin=replace(entry.origin, target=""))
-                        self.deliveries.put_nowait((entry, agent, kind, detail))
+                        # MiniMax exec can select a different cwd within the registered session.
+                        display_project = ""
+                        if project and agent == "mcode" and (entry.origin.agent == agent or inherited):
+                            label = project[0]
+                            if len(label) <= 255 and label.isprintable() and "/" not in label:
+                                display_project = label
+                        self.deliveries.put_nowait((entry, agent, kind, detail, display_project))
                 if entry:
                     peer.sendall(b"1")
 
@@ -265,10 +298,11 @@ class Service:
             job = self.deliveries.get()
             if job is None:
                 return
-            entry, agent, kind, detail = job
+            entry, agent, kind, detail, display_project = job
             try:
                 with suppress(OSError, ValueError, RecursionError):
-                    self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials, proxy=entry.proxy)
+                    self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials,
+                                 proxy=entry.proxy, display_project=display_project)
             finally:
                 self.deliveries.task_done()
 
@@ -293,9 +327,16 @@ class Service:
                             continue
                 with self.lock:
                     if self.registrations.get(token) is entry:
-                        self.registrations.pop(token)
+                        self._drop_registration(token)
 
-    def handle_control(self, peer):
+    def _drop_registration(self, token):
+        entry = self.registrations.pop(token, None)
+        if entry and entry.event_socket and not any(
+                other.event_socket == entry.event_socket for other in self.registrations.values()):
+            with suppress(OSError):
+                entry.event_socket.unlink(missing_ok=True)
+
+    def handle_control(self, peer, listener_path):
         peer.settimeout(0.25)
         action, token, *args = json.loads(peer.recv(CONTROL_LIMIT))
         with self.lock:
@@ -303,19 +344,44 @@ class Service:
                 root, target = token, args[0]
                 for key, entry in list(self.registrations.items()):
                     if not entry.origin.container and entry.origin.host_root == root and entry.origin.target == target:
-                        self.registrations.pop(key)
+                        self._drop_registration(key)
+            elif action == "retire-workspace" and not args:
+                directory = Path(token)
+                if not paths.is_workspace_private_root(directory, directory.resolve(), paths.CONTAINER_NOTIFY_EVENTS):
+                    return
+                for key, entry in list(self.registrations.items()):
+                    if entry.event_socket == directory / SOCKET_NAME:
+                        self._drop_registration(key)
             elif not TOKEN.fullmatch(token):
                 return
             elif action == "register":
-                origin_data, credentials, owner, proxy = args
+                origin_data, credentials, owner, proxy, workspace_events = args
                 origin = Origin(**origin_data)
-                self.registrations[token] = Registration(origin, tuple(credentials), owner, proxy)
+                entry = Registration(origin, tuple(credentials), owner, proxy)
+                if origin.container:
+                    directory = Path(workspace_events)
+                    if (directory.name != origin.workspace or not paths.is_workspace_private_root(
+                            directory, directory.resolve(), paths.CONTAINER_NOTIFY_EVENTS)):
+                        return
+                    _check_event_directory(directory)
+                    event_socket = directory / SOCKET_NAME
+                    existing = [entry for entry in self.registrations.values() if entry.event_socket == event_socket]
+                    if any(entry.origin.container != origin.container for entry in existing):
+                        return
+                    if not existing:
+                        # A crashed service can leave a dead socket name behind.
+                        event_socket.unlink(missing_ok=True)
+                        os.link(listener_path, event_socket)
+                    entry.event_socket = event_socket
+                elif workspace_events:
+                    return
+                self.registrations[token] = entry
             elif action == "release" and not args:
                 entry = self.registrations.get(token)
                 if entry and entry.origin.target:
                     entry.owner = None
                 else:
-                    self.registrations.pop(token, None)
+                    self._drop_registration(token)
             else:
                 return
         peer.sendall(b"1")
@@ -328,6 +394,7 @@ class Service:
         sender.start()
         reaper.start()
         idle_since = time.monotonic()
+        listener_path = Path(events.getsockname())
         try:
             while True:
                 try:
@@ -335,8 +402,8 @@ class Service:
                 except TimeoutError:
                     pass
                 else:
-                    with peer, suppress(OSError, ValueError, TypeError, RecursionError):
-                        self.handle_control(peer)
+                    with peer, suppress(AgentBoxError, OSError, ValueError, TypeError, RuntimeError):
+                        self.handle_control(peer, listener_path)
                 with self.lock:
                     if self.registrations or self.deliveries.unfinished_tasks:
                         idle_since = time.monotonic()
@@ -344,6 +411,9 @@ class Service:
                         return
         finally:
             self.stopped.set()
+            with self.lock:
+                for token in list(self.registrations):
+                    self._drop_registration(token)
             receiver.join()
             self.deliveries.put(None)
             sender.join()

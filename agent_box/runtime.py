@@ -948,6 +948,10 @@ class WorkspaceRuntimeState:
     def launch_env(self) -> Path:
         return workspace_launch_root(STATE_ROOT, self.root.name)
 
+    @property
+    def notify_events(self) -> Path:
+        return paths.workspace_notify_events_root(STATE_ROOT, self.root.name)
+
 
 def workspace_state_root(workspace_id: str) -> Path:
     return STATE_ROOT / "runtime/workspaces" / workspace_id
@@ -956,6 +960,7 @@ def workspace_state_root(workspace_id: str) -> Path:
 def workspace_private_mounts(workspace_id: str) -> dict[Path, Path]:
     """Per-workspace mounts outside the state tree also need shutdown checks."""
     return {CONTAINER_LAUNCH_ENV: workspace_launch_root(STATE_ROOT, workspace_id),
+             paths.CONTAINER_NOTIFY_EVENTS: paths.workspace_notify_events_root(STATE_ROOT, workspace_id),
             CONTAINER_MCODE_ROOT: mcode_state_root(STATE_ROOT, workspace_id),
             paths.CONTAINER_AGY_ROOT: agy_state_root(STATE_ROOT, workspace_id)}
 
@@ -1765,7 +1770,7 @@ def workspace_binds(
             target = paths.CONTAINER_NOTIFY_EVENTS
             if target in binds:
                 raise AgentBoxError("A mount overlaps the notification event directory")
-            binds[target] = (paths.notify_events_root(), True)
+            binds[target] = (runtime_state.notify_events, True)
     if mount_workspace_runtime_state and getattr(config, "_mcode_state", False):
         if any(dst.is_relative_to(CONTAINER_MCODE_ROOT) or CONTAINER_MCODE_ROOT.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the managed MiniMax profile directory")
@@ -2779,7 +2784,7 @@ def active_mount_reservations():
             raise AgentBoxError(f"could not verify mount reservation {path}: {exc}") from exc
 
 
-def protect_mounts(binds):
+def protect_mounts(binds, *, notify_workspace_source=None):
     from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
     sources, destinations = herdr.host_mount_boundaries()
     reservations = dict(herdr.recovery_reservations())
@@ -2792,11 +2797,24 @@ def protect_mounts(binds):
             )),
             reserved_destinations=destinations,
             protected_writable_sources=(*reservations, *active_mount_reservations()),
+            notify_workspace_source=notify_workspace_source,
         )
     except RecoveryOverlap as exc:
         raise AgentBoxError(f"{exc}. {herdr.reservation_hint(reservations, exc.dependency)}") from exc
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
+
+
+def inspected_notify_workspace_source(container, binds):
+    if str(paths.CONTAINER_NOTIFY_EVENTS) not in binds:
+        return None
+    labels = container.get("Config", {}).get("Labels") or {}
+    workspace_id = labels.get(WORKSPACE_CONTAINER_WORKSPACE_LABEL, "")
+    state = workspace_box_state(container)
+    if (state and isinstance(workspace_id, str) and re.fullmatch(r"[0-9a-f]{16}", workspace_id)
+            and _container_belongs_to_workspace(container, workspace_id)):
+        return paths.workspace_notify_events_root(state, workspace_id)
+    return None
 
 
 def protect_container_mounts(container, *, check_mcode: bool = False, check_agy: bool = False):
@@ -2814,7 +2832,7 @@ def protect_container_mounts(container, *, check_mcode: bool = False, check_agy:
         mcode.check_image_mounts(binds)
     if check_agy:
         agy.check_image_mounts(binds)
-    protect_mounts(binds)
+    protect_mounts(binds, notify_workspace_source=inspected_notify_workspace_source(container, binds))
 
 
 @contextmanager
@@ -2844,10 +2862,12 @@ def private_host_state(*, protected_writable_sources=()):
                     raise AgentBoxError("could not verify existing container mounts: unexpected response from Podman")
                 for name, current in zip(names, containers):
                     try:
-                        check_mount_boundaries(inspected_bind_mounts(current),
+                        binds = inspected_bind_mounts(current)
+                        check_mount_boundaries(binds,
                                                protected_sources=(HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT),
                                                reserved_destinations=(),
-                                               protected_writable_sources=protected_writable_sources)
+                                               protected_writable_sources=protected_writable_sources,
+                                               notify_workspace_source=inspected_notify_workspace_source(current, binds))
                     except MountError as exc:
                         raise AgentBoxError(f"container {name}: {exc}") from exc
                     mounts.extend(current.get("Mounts", []))
@@ -3286,14 +3306,15 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             mcode.check_image_mounts(spec.binds)
         if spec.check_agy:
             agy.check_image_mounts(spec.binds)
-        protect_mounts(spec.binds)
+        event_directory = spec.runtime_state.notify_events if paths.CONTAINER_NOTIFY_EVENTS in spec.binds else None
+        protect_mounts(spec.binds, notify_workspace_source=event_directory)
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
         retire_workspace_launch_files(spec.runtime_state)
         spec.runtime_state.launch_env.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if paths.CONTAINER_NOTIFY_EVENTS in spec.binds:
-            notify_service.prepare_event_directory()
+        if event_directory is not None:
+            notify_service.prepare_workspace_event_directory(event_directory)
         prepare_container_lifetime_state(
             spec.creation_config, runtime_state=spec.runtime_state, workflow_seed=spec.workflow_seed,
         )
@@ -3873,11 +3894,21 @@ def launch_in_workspace_container(
             if prepare_notifications is not None:
                 admitted = inspect_workspace_container(spec.name)
                 require_workspace_launchable(admitted)
-                if (not admitted.get("Id") or not _container_belongs_to_workspace(admitted, spec.workspace_id)
+                if (not admitted or not admitted.get("Id") or not _container_belongs_to_workspace(admitted, spec.workspace_id)
                         or spec.admitted_id and admitted["Id"] != spec.admitted_id):
                     raise AgentBoxError("workspace box changed before notification registration")
                 target = admitted["Id"]
-                handoffs.enter_context(prepare_notifications(target))
+                event_destination = paths.CONTAINER_NOTIFY_EVENTS
+                source = spec.runtime_state.notify_events
+                try:
+                    if inspected_bind_mounts(admitted).get(str(event_destination)) != (str(source), True):
+                        raise ValueError("the running box lacks the workspace event mount")
+                    verify_mounted_object(admitted, source, event_destination)
+                except (OSError, ValueError):
+                    warn("This workspace box has a missing or stale notification event mount. "
+                         "Stop it and relaunch to enable Telegram notices.")
+                else:
+                    handoffs.enter_context(prepare_notifications(target))
             if prepare_invocation is not None:
                 command, extra_env, process_env, pane_env = prepare_invocation()
             if image_probe:
@@ -4417,9 +4448,10 @@ def _runtime_main(
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
         binds = workspace_binds(workspace, extra_mounts, bundle, config, runtime_state,
                                 check_mcode=admits_mcode, check_agy=admits_agy)
-        protect_mounts(binds)
     else:
-        protect_mounts(existing.binds)
+        binds = existing.binds
+    event_directory = runtime_state.notify_events if paths.CONTAINER_NOTIFY_EVENTS in binds else None
+    protect_mounts(binds, notify_workspace_source=event_directory)
     # Joining a running workspace never consults or replaces its image.
     selected_image = existing.image if existing is not None else ensure_workspace_image(script_dir, config)
     if (config.box.network.mode != "default" or config.box.network.ports or config.box.network.host_ports
@@ -4722,7 +4754,7 @@ def _runtime_main(
             source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
             codex_workflow_storage(config, rest, workspace.cwd, source, destination=CONTAINER_WORKFLOW_STATE, writable=False)
         if credentials:
-            if spec.binds.get(paths.CONTAINER_NOTIFY_EVENTS) == (paths.notify_events_root(), True):
+            if spec.binds.get(paths.CONTAINER_NOTIFY_EVENTS) == (spec.runtime_state.notify_events, True):
                 launch_args["prepare_notifications"] = prepare_notifications
             else:
                 warn("This workspace box has no notification event socket. Stop it and relaunch to enable Telegram notices.")
