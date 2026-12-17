@@ -467,6 +467,30 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual(result["launch"], "native")
                 run.assert_called_once()
 
+    def test_balanced_scoped_worker_stays_managed_for_every_pick(self):
+        """Weighting changes the vendor while both picks still need the same explicit grant."""
+        for scoped in (candidate("mcode", "minimax/MiniMax-M3", "default"),
+                       candidate("agy", "claude-sonnet-5-5-low", "default")):
+            provider = scoped["provider"]
+            self.config.workflow.worker.models = [candidate("claude", "worker-model", "high"), scoped]
+            self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, provider: 1})
+            install_profiles(self.config)
+            with self.subTest(provider=provider), routing_session("claude"), \
+                    patch.object(workflow, "balance_vendor", side_effect=["claude", provider]) as turn, \
+                    patch.object(workflow, "run", return_value=ANSWER) as run:
+                route = self.run_workflow("inspect", "1")["execution"]["worker"]
+                self.assertEqual((route["balanced"], route["for_this_session"], route["native"]), (True, "managed", {}))
+                self.assertIn("--write-path", route["native_limitation"])
+                with self.assertRaisesRegex(AgentBoxError, "route is managed.*--write-path"):
+                    self.delegate("worker", "--native")
+                turn.assert_not_called()
+                run.assert_not_called()
+                for winner in ("claude", provider):
+                    result = self.delegate("worker", "--write-path", "change.py")
+                    self.assertEqual((result["route"]["provider"], result["response"]), (winner, ANSWER))
+                    self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["change.py"]})
+                self.assertEqual(turn.call_count, 2)
+
     def test_antigravity_scout_pin_requires_managed_execution_and_rejects_orchestrator(self):
         """Workflow pins choose one model, even in an Antigravity coordinator conversation."""
         pin = "agy:claude-sonnet-5-5-low"

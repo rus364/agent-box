@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import agy
 from .errors import AgentBoxError
+from .sessions import SESSION_ENV
 
 EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 MCODE_FORMATS = ('openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai')
@@ -225,7 +226,8 @@ def cli_models(models, cli, defaults):
 def parse_env(value, path, cli):
     # Nested commands import integration paths before restoring the parent
     # environment. A second XDG data root would give a worker its own lock.
-    reserved = {'HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDECODE',
+    # Session markers must come from the CLI that actually started.
+    reserved = {*SESSION_ENV, 'HOME', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
                 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
                 'HERDR_APP_HOME', 'MINIMAX_DATA_DIR', 'MAVIS_DATA_DIR', 'MINIMAX_PROFILE',
                 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_ORGANIZATION',

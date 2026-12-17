@@ -2578,10 +2578,10 @@ def delegation_off(settings, role, path):
 def native_list_limitation(role, models):
     """A native handoff has no way to enforce the assignment's managed grants."""
     providers = {candidate["provider"] for candidate in models}
+    if role == "worker" and (scoped := providers & SCOPED_PROVIDERS):
+        return f"Worker lists containing {' or '.join(sorted(scoped))} require managed --write-path grants"
     if "agy" in providers:
         return "Candidate lists containing agy require managed scope tools"
-    if role == "worker" and "mcode" in providers:
-        return "Worker lists containing mcode require managed write paths"
     return None
 
 
@@ -2600,11 +2600,11 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
     session pin has none. The session's provider is the coordinator's to
     know, so the route is named per provider. The sync agent always requires its own list.
     A reviewer order that needs the code's authors is not guessed: without
-    them inspect names the rerun instead of a route. Weights that can change
-    the opener defer native versus managed to launch; inspection never reads
-    usage or allocation counters, so a route reported managed here can still
-    hand a reserve fallback to the session's profile at launch
-    (launch_native_route).
+    them inspect names the rerun instead of a route. Unless the list always
+    runs managed, weights that can change the opener defer the route to launch.
+    Inspection never reads usage or allocation counters, so a route reported
+    managed here can still hand a reserve fallback to the session's profile at
+    launch (launch_native_route).
     """
     path, models = config.workflow.models_for(role, tier, authors or ())
     if delegation_off(config.workflow, role, path):
@@ -2637,7 +2637,8 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
     # A rotation, or a sole weighted vendor that does not open the list, changes the opener.
     balanced = not path.startswith("--") and (len(weights) > 1 or bool(weights) and vendor(first) not in weights)
     list_limitation = native_list_limitation(role, models)
-    limitation = list_limitation or native_candidate_limitation(first, role)
+    launch_decides = balanced and not list_limitation
+    limitation = list_limitation or (None if launch_decides else native_candidate_limitation(first, role))
     # All project model/effort pairs share one unpinned reviewer profile.
     project_reviewer = cache(installed_project_reviewer)
     if not balanced and not list_limitation and (profile := native_profile(config, role, tier, first, project_reviewer)):
@@ -2651,8 +2652,8 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
     return {"mode": "delegate", "models": path, "native": native,
             **({"project_spawn_options": project_options} if project_options else {}),
             **({"balanced": True} if balanced else {}),
-            **({"native_limitation": limitation} if limitation and not balanced else {}),
-            **({"for_this_session": "balanced" if balanced else "native" if provider in native else "managed"}
+            **({"native_limitation": limitation} if limitation else {}),
+            **({"for_this_session": "balanced" if launch_decides else "native" if provider in native else "managed"}
                if provider else {}),
             "managed": (f"agent-box workflow review {task_id}{named}" if role == "reviewer" else
                         f"agent-box workflow sync {task_id} --output reference" if role == "sync" else
@@ -2702,7 +2703,7 @@ def native_provider(route, provider):
     if route["mode"] == "authors-required":
         raise AgentBoxError(f"workflow.review.other_vendor_first orders reviewers by the code's authors; "
                             f"pass {AUTHOR_FORM}")
-    if route.get("balanced"):
+    if route.get("balanced") and not route.get("native_limitation"):
         raise AgentBoxError(f"Weighted vendor choice selects native or managed at launch; run {route['managed']}")
     provider = native_session_provider(provider)
     if provider not in route.get("native", {}):

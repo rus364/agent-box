@@ -1,17 +1,19 @@
 """Opt-in real CLI smoke with disposable Git, tracker, forge and model fixtures."""
 import argparse
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
 
@@ -19,6 +21,7 @@ SCRIPT = Path(__file__).resolve()
 ROOT = SCRIPT.parent.parent
 PROVIDERS = ("agy", "claude", "codex", "mcode")
 PUBLIC_LAUNCH = ("agy", "claude")
+COORDINATOR_STOP_GRACE = 5
 STAGES = ("claim", "delegate", "validate", "review", "sync", "finish", "land")
 TASK = """## Goal
 
@@ -112,6 +115,30 @@ def process(args, *, timeout=125, label, check=True, **kwargs):
     if check and out.returncode:
         raise SmokeError(f"{label} exited {out.returncode}")
     return out
+
+
+def coordinator_process(command, *, input, env, cwd, label, timeout=240):
+    # Only the outer launch owns a group. Nested stage helpers must stay in it
+    # so SIGTERM reaches the workflow runners that clean up managed role groups.
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, start_new_session=True,
+                          env=env, cwd=cwd) as child:
+        try:
+            child.communicate(input, timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGTERM)
+            # Keep the leader unreaped while signaling its group. Give the
+            # nested runners time to tear down scoped roles before forcing exit.
+            try:
+                time.sleep(COORDINATOR_STOP_GRACE)
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise SmokeError(f"{label} timed out after {timeout}s") from None
+            raise
+        require(child.returncode == 0, f"{label} exited {child.returncode}")
 
 
 def git(repo, *args, env=None):
@@ -571,8 +598,8 @@ def launch_coordinator(home, env, provider, executable, settings):
     if provider in PUBLIC_LAUNCH:
         command = launch_script("_cli", "--host", "--no-tmux", "ext", "fixture", provider, *args)
         environment = env | {"AGENT_BOX_RUNTIME_CONFIG": str(home / "seed/config.json")}
-        process(command, input="" if provider == "agy" else PROMPT.decode(), env=environment,
-                cwd=home / "repo", timeout=240, label=f"{provider} agent-box launch")
+        coordinator_process(command, input="" if provider == "agy" else PROMPT.decode(), env=environment,
+                            cwd=home / "repo", label=f"{provider} agent-box launch")
         return
 
     private = home / "coordinator"
@@ -582,8 +609,8 @@ def launch_coordinator(home, env, provider, executable, settings):
         server = launch_script("_mcp", home)
         write_json(private / "profile/mcp.json",
                    {"mcpServers": {"scope": dict(command=server[0], args=server[1:], enabled=True)}})
-    process(command, input="" if provider == "agy" else PROMPT.decode(), env=environment,
-            cwd=home / "repo", timeout=240, label=f"{provider} coordinator")
+    coordinator_process(command, input=PROMPT.decode(), env=environment,
+                        cwd=home / "repo", label=f"{provider} coordinator")
 
 
 def verify(fixture, env, repo_id, landing):

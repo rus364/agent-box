@@ -11,6 +11,7 @@ from agent_box import cli, config_menu, external_launch, project_config
 from agent_box.config import Config, load_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.external_config import codex_options, toml_string, validate_connections
+from agent_box.sessions import SESSION_ENV
 import test_config_menu as menu_tests
 
 
@@ -133,6 +134,19 @@ class ExternalConfigTests(unittest.TestCase):
                         with self.assertRaisesRegex(AgentBoxError, "launcher-owned") as caught:
                             Config.from_dict({"agents": {"external_apis": {"fixture": layer}}})
                         self.assertNotIn("private-value", str(caught.exception))
+
+    def test_named_connections_cannot_reintroduce_cleared_session_markers(self):
+        """A named API environment must preserve the launched CLI's workflow identity."""
+        for provider in ("claude", "codex", "mcode", "agy"):
+            for name in sorted(SESSION_ENV):
+                settings = {provider: {"env": {name: "private-value"}}}
+                endpoint_error = "leave env empty" if provider == "mcode" else "launcher-owned"
+                model_error = "invalid model settings" if provider in ("mcode", "agy") else "launcher-owned"
+                for layer, error in ((settings, endpoint_error), ({"models": {"small": settings}}, model_error)):
+                    with self.subTest(provider=provider, name=name, layer=next(iter(layer))), \
+                            self.assertRaisesRegex(AgentBoxError, error) as caught:
+                        Config.from_dict({"agents": {"external_apis": {"fixture": layer}}})
+                    self.assertNotIn("private-value", str(caught.exception))
 
     def test_named_codex_settings_cannot_replace_the_shell_environment_after_launch(self):
         """Either dropping or replacing the coordinator's state root can select a different lock."""
