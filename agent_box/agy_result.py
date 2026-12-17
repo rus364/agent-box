@@ -13,6 +13,7 @@ COUNTERS = {
 REJECTIONS = {
     (401, "UNAUTHENTICATED"): "authentication", (403, "PERMISSION_DENIED"): "authentication",
     (404, "NOT_FOUND"): "model-unavailable", (429, "RESOURCE_EXHAUSTED"): "quota",
+    (503, "UNAVAILABLE"): "unavailable",
 }
 HTTP_ERROR = re.compile(r"^agent executor error: generating and executing: Error (\d{3}), "
                         r"Message: .*?, Status: ([A-Z_]+), Details: ", re.S)

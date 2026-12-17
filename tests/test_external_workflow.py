@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-from agent_box import agent_profiles, external_launch, provider_runner, routing, workflow, workflow_state
+from agent_box import agent_profiles, agy, external_launch, provider_runner, routing, workflow, workflow_state
 from agent_box.config import BalanceConfig
 from agent_box.errors import AgentBoxError
 from test_external_config import agy_config, external_config
@@ -303,6 +303,32 @@ class ExternalRoutingTests(unittest.TestCase):
             with patch.dict(os.environ, env, clear=True), patch.object(provider_runner.subprocess, 'Popen', side_effect=popen):
                 self.assertEqual(provider_runner.run({'provider': 'codex', 'model': 'native-model', 'effort': 'high'},
                                                       'worker', Path.cwd(), 'work'), report)
+
+    def test_managed_codex_does_not_inherit_named_antigravity_billing(self):
+        """A named Antigravity launch owns its injected key and URL across nested managed roles."""
+        config = external_config()
+        report = '## Done\nWorked.'
+        original = {'OPENAI_API_KEY': 'original-key', 'PATH': os.environ['PATH'],
+                    'GOOGLE_APPLICATION_CREDENTIALS': '/fixture/adc.json'}
+        with tempfile.TemporaryDirectory() as tmp:
+            _, env = external_launch.prepare(['agy', '-p'], 'lab', 'agy', agy_config(), tmp, original)
+            self.assertIn(agy.API_KEY_ENV, env)
+            self.assertNotIn('GOOGLE_APPLICATION_CREDENTIALS', env)
+
+            def popen(command, **kwargs):
+                child = kwargs['env']
+                self.assertNotIn(agy.API_KEY_ENV, child)
+                self.assertNotIn(agy.API_URL_ENV, child)
+                self.assertEqual(child['GOOGLE_APPLICATION_CREDENTIALS'], original['GOOGLE_APPLICATION_CREDENTIALS'])
+                workflow_fixtures.codex_reply(kwargs['stdout'], report)
+                return Mock(returncode=0)
+
+            with (patch.dict(os.environ, env, clear=True), patch('agent_box.config.effective_config', return_value=config),
+                  patch.object(provider_runner.subprocess, 'Popen', side_effect=popen) as launch):
+                for route in ({'provider': 'codex', 'model': 'native-model', 'effort': 'high'}, candidate()):
+                    with self.subTest(route=route):
+                        self.assertEqual(provider_runner.run(route, 'worker', Path.cwd(), 'work'), report)
+                self.assertEqual(launch.call_count, 2)
 
 
 class ExternalDelegateTests(unittest.TestCase):

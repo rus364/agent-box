@@ -33,7 +33,7 @@ _AUTH_NAMES = {
 
 
 def auth_name(name):
-    return name in _AUTH_NAMES or name.startswith(('ANTHROPIC_', 'AGENT_BOX_EXTERNAL_HEADER_')) or agy.api_environment_name(name)
+    return name in _AUTH_NAMES or name.startswith(('ANTHROPIC_', 'AGENT_BOX_EXTERNAL_HEADER_'))
 
 
 def toml_value(value):
@@ -381,16 +381,20 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         # Bash drops the region even when the connection did not override it.
         if 'MAVIS_REGION' in original:
             custom_env.setdefault('MAVIS_REGION', original['MAVIS_REGION'])
+    elif cli == 'agy':
+        # Record both overrides even when absent originally so a nested launch
+        # drops the named credentials without filtering other CLIs' Google env.
+        custom_env.update({agy.API_KEY_ENV: spec.api_key, agy.API_URL_ENV: endpoint.url})
+    hidden = {k: v for k, v in original.items()
+              if auth_name(k) or (cli == 'agy' and agy.api_environment_name(k))}
     baseline = directory / 'api-baseline.json'
-    atomic_write_json(baseline, {**{k: v for k, v in original.items() if auth_name(k)},
-                                 **{k: original.get(k) for k in custom_env}}, 0o600)
-    env = {k: v for k, v in original.items() if not auth_name(k)}
+    atomic_write_json(baseline, {**hidden, **{k: original.get(k) for k in custom_env}}, 0o600)
+    env = {k: v for k, v in original.items() if k not in hidden}
     env[BASELINE_ENV] = str(baseline)
     env.update(custom_env)
     if cli == 'agy':
         path = directory / 'agy-settings.json'
         atomic_write_json(path, agy.external_settings(model), 0o600)
-        env.update({agy.API_KEY_ENV: spec.api_key, agy.API_URL_ENV: endpoint.url})
         flags = ['--settings', str(path), '--model', agy.EXTERNAL_MODEL]
         level = default_effort if effort in (None, 'default') else effort
         if level:

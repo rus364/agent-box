@@ -1,5 +1,5 @@
 """MiniMax's TUI and exec both read config.yaml in their selected data directory."""
-from . import mcode
+from . import agy, mcode
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import API_EFFORTS
@@ -189,7 +189,7 @@ def role_environment(private, env):
     env = managed_environment(env)
     original = {k: v for k, v in env.items() if k in ("HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                                                         "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
-    env = {k: v for k, v in env.items() if not auth_name(k)
+    env = {k: v for k, v in env.items() if not (auth_name(k) or agy.api_environment_name(k))
            and not k.startswith(("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "XDG_", "AGENT_BOX_MCODE_",
                                  "PYTHON", "GIT_"))}
     env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),

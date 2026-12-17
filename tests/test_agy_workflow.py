@@ -8,9 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_box import agy, agy_launch, agy_result, paths, provider_runner, workflow
+from agent_box import agy, agy_launch, agy_result, external_launch, paths, provider_runner, workflow
 from agent_box.config import Config
-from agent_box.external_launch import BASELINE_ENV
 from agent_box.routing import select
 from test_external_config import agy_config
 
@@ -91,19 +90,25 @@ class AntigravityResultTests(unittest.TestCase):
     def test_only_matching_first_request_rejections_can_retry(self):
         """Code and status alone cannot authorize a retry after output or tool activity."""
         for code, status, category in ((401, "UNAUTHENTICATED", "authentication"), (404, "NOT_FOUND", "model-unavailable"),
-                                       (429, "RESOURCE_EXHAUSTED", "quota")):
+                                       (429, "RESOURCE_EXHAUSTED", "quota"), (503, "UNAVAILABLE", "unavailable"),
+                                       (503, "INTERNAL", "provider-error")):
             detail = f"agent executor error: generating and executing: Error {code}, Message: Test, Status: {status}, Details: []"
             result = dict(status="ERROR", response="", error=detail, num_turns=1, usage=USAGE, finished_reason="error")
             diagnostic = "AGY_ERROR: " + json.dumps(dict(error_code=code, status=status, code_kind="http", short_error=detail))
             first_error = dict(state="DONE", step_type="error_message", step_index=1)
-            for step, stderr, expected in ((first_error, diagnostic, True), (first_error, "", False),
-                                            (first_error, diagnostic.replace("Test", "Other"), False),
-                                            (dict(first_error, text_delta="partial"), diagnostic, False)):
-                with self.assertRaises(provider_runner.ProviderFailure) as failure:
+            for label, step, stderr, expected in (
+                ("matched", first_error, diagnostic, category != "provider-error"),
+                ("missing", first_error, "", False),
+                ("wrong message", first_error, diagnostic.replace("Test", "Other"), False),
+                ("wrong status", first_error, diagnostic.replace(f'"status": "{status}"', '"status": "OTHER"'), False),
+                ("duplicate", first_error, f"{diagnostic}\n{diagnostic}", False),
+                ("partial output", dict(first_error, text_delta="partial"), diagnostic, False),
+            ):
+                with self.subTest(code=code, status=status, evidence=label), self.assertRaises(provider_runner.ProviderFailure) as failure:
                     agy_result.final_message(events(steps=[step], result=result), 1, stderr, ROUTE["model"],
                                              "/private/work", set(), {})
                 self.assertEqual(failure.exception.before_work, expected)
-                if expected:
+                if label == "matched":
                     self.assertEqual(failure.exception.category, category)
 
     def test_local_model_and_effort_rejections_require_zero_usage(self):
@@ -137,7 +142,7 @@ native = profile / "antigravity-cli"
 settings = json.loads((native / "settings.json").read_text())
 assert settings["permissions"]["allow"] == ["mcp(scope/*)"]
 assert "command(*)" in settings["permissions"]["deny"]
-assert not {"GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "UNRELATED_SETTING",
+assert not {"GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "ANTHROPIC_API_KEY", "UNRELATED_SETTING",
             "ANTIGRAVITY_CONVERSATION_ID", "DBUS_SESSION_BUS_ADDRESS"} & os.environ.keys()
 model = "gemini-4-neon-low"
 expected_key = "fixture-gemini-key"
@@ -192,17 +197,23 @@ if action in ("allowed", "outside"):
     step("tool", "DONE", tool_name="call_mcp_tool", tool_info=info)
 elif action == "child":
     step("subagent", "ERROR", tool_name="invoke_subagent")
-elif action in ("rejected", "resumed", "timeout"):
+elif action in ("rejected", "unavailable", "unavailable-after-tool", "print-timeout", "resumed", "timeout"):
     step("error_message", "DONE", index=1)
     if action == "timeout":
         time.sleep(30)
-    if action == "rejected":
-        error = "agent executor error: generating and executing: Error 429, Message: Test, Status: RESOURCE_EXHAUSTED, Details: []"
-        print("AGY_ERROR: " + json.dumps(dict(error_code=429, code_kind="http",
-                                              status="RESOURCE_EXHAUSTED", short_error=error)), file=sys.stderr)
+    if action != "resumed":
+        code, status = (429, "RESOURCE_EXHAUSTED") if action == "rejected" else (503, "UNAVAILABLE")
+        error = f"agent executor error: generating and executing: Error {code}, Message: Test, Status: {status}, Details: []"
+        if action == "unavailable-after-tool":
+            info = dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName="inspect_path", Arguments={}))
+            for state in ("ACTIVE", "DONE"):
+                step("tool", state, tool_name="call_mcp_tool", tool_info=info)
+        print("AGY_ERROR: " + json.dumps(dict(error_code=code, code_kind="http", status=status, short_error=error)),
+              file=sys.stderr)
         usage = dict(input_tokens=0, output_tokens=0, thinking_tokens=0, cache_read_tokens=0, total_tokens=0)
         emit("result", dict(conversation_id="test", status="ERROR", response="", error=error,
-                            finished_reason="error", num_turns=1, usage=usage))
+                            finished_reason="print_timeout" if action == "print-timeout" else "error",
+                            num_turns=1, usage=usage))
         sys.exit(1)
     step("agent_response", "ACTIVE")
 output = "final " + os.environ.get("GEMINI_API_KEY", "")
@@ -230,6 +241,7 @@ class AntigravityManagedTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, dict(
             PATH=str(self.base) + os.pathsep + os.defpath, GEMINI_API_KEY="fixture-gemini-key",
             GOOGLE_API_KEY="other-key", GOOGLE_GEMINI_BASE_URL="https://example.invalid",
+            GOOGLE_APPLICATION_CREDENTIALS="/fixture/adc.json",
             ANTHROPIC_API_KEY="other-provider-key", ANTIGRAVITY_CONVERSATION_ID="parent",
             DBUS_SESSION_BUS_ADDRESS="fixture-session")))
         self.route = dict(ROUTE, assignment={"writes": ["allowed.txt"]})
@@ -290,13 +302,19 @@ class AntigravityManagedTests(unittest.TestCase):
                 provider_runner.run(self.route, "scout", self.repo, prompt, timeout=0.5)
             self.assertEqual((failure.exception.category, failure.exception.before_work), (category, False))
 
-    def test_quota_rejection_switches_providers_but_cli_recovery_and_timeout_do_not(self):
-        """A retry inside agy and a timeout after rejection are distinct from a pre-work fallback."""
+    def test_only_confirmed_initial_http_rejections_switch_providers(self):
+        """An internal retry, tool activity or a timeout cannot authorize fallback."""
         config = Config().workflow
         config.scout.models = [ROUTE, dict(provider="codex", model="gpt-5.5", effort="default")]
         selected = select(config, "scout", None)
-        for prompt, providers in (("rejected", ["agy", "codex"]), ("resumed", ["agy"]), ("timeout", ["agy"])):
+        for prompt, category, outcome in (
+            ("rejected", "quota", "fallback"), ("unavailable", "unavailable", "fallback"), ("resumed", None, "success"),
+            ("unavailable-after-tool", "unavailable", "failure"), ("print-timeout", "timeout", "failure"),
+            ("timeout", "timeout", "failure"),
+        ):
             with self.subTest(prompt=prompt):
+                providers = ["agy", "codex"] if outcome == "fallback" else ["agy"]
+
                 def run(route, *args, **kwargs):
                     if route["provider"] == "agy":
                         kwargs["timeout"] = 0.5 if prompt == "timeout" else 10
@@ -304,15 +322,16 @@ class AntigravityManagedTests(unittest.TestCase):
                     return "fallback"
 
                 with patch.object(workflow, "run", side_effect=run) as launch:
-                    if prompt == "timeout":
+                    if outcome == "failure":
                         with self.assertRaises(workflow.ProviderFailures) as failure:
                             workflow.execute(config, selected, "scout", self.repo, prompt)
-                        self.assertEqual(failure.exception.failures[0]["category"], "timeout")
+                        self.assertEqual(failure.exception.failures[0]["category"], category)
+                        self.assertEqual(failure.exception.failures[0]["stage"], "execution")
                     else:
                         reply = workflow.execute(config, selected, "scout", self.repo, prompt)
                         self.assertEqual(reply["route"]["provider"], providers[-1])
                         self.assertEqual([record["category"] for record in reply["failures"]],
-                                         ["quota"] if prompt == "rejected" else [])
+                                         [category] if category else [])
                 self.assertEqual([call.args[0]["provider"] for call in launch.call_args_list], providers)
                 self.assertTrue(all(call.args[0]["scope_required"] for call in launch.call_args_list))
 
@@ -339,7 +358,10 @@ class AntigravityManagedTests(unittest.TestCase):
 
     def test_managed_gemini_uses_explicit_assignments_and_restored_grants(self):
         """Only the built-in key reaches the isolated role, even when its parent uses a named endpoint."""
-        baseline = self.base / "api-baseline.json"
+        parent = self.base / "named-parent"
+        parent.mkdir()
+        original = {name: value for name, value in os.environ.items() if name != agy.API_KEY_ENV}
+        named = agy_config()
         for bundled, saved, grants, prefix, restored, success in (
             (False, "fixture-gemini-key", (), {}, {}, True),
             (False, "stale-key", (), {"AGENT_BOX_ENV_GEMINI_API_KEY": "fixture-gemini-key"}, {}, True),
@@ -354,14 +376,14 @@ class AntigravityManagedTests(unittest.TestCase):
             config.box.env.set = {"UNRELATED_SETTING": "private", agy.API_URL_ENV: "https://wrong.example"}
             if saved is not None:
                 config.box.env.set[agy.API_KEY_ENV] = saved
-            baseline.write_text(json.dumps(restored))
+            _, env = external_launch.prepare(["agy", "-p"], "lab", "agy", named, parent, original | restored)
             with (self.subTest(bundled=bundled, saved=saved, grants=grants, prefix=prefix),
                   patch("agent_box.config.effective_config", return_value=config),
                   patch.object(agy, "in_managed_workspace", return_value=bundled),
                   patch.object(agy, "INSTALL_ROOT", self.base),
                   patch.object(agy, "check_local_image_mounts"),
                   patch.object(agy, "state_mounted", return_value=True),
-                  patch.dict(os.environ, {BASELINE_ENV: str(baseline), agy.API_KEY_ENV: "named-key", **prefix})):
+                  patch.dict(os.environ, env | prefix, clear=True)):
                 diagnostics = {}
                 if success:
                     result = provider_runner.run(self.route, "scout", self.repo, "probe", timeout=10,

@@ -21,21 +21,24 @@ from workflow_fixtures import codex_reply
 class ExternalProcessTests(unittest.TestCase):
     def test_codex_and_claude_keep_their_google_environment_on_shared_connections(self):
         """Endpoint and model settings apply to their own CLI and cannot affect nested Antigravity billing."""
-        original = {'GOOGLE_CLOUD_PROJECT': 'shell-project', 'GEMINI_API_KEY': 'built-in-key'}
+        original = {'GOOGLE_CLOUD_PROJECT': 'shell-project', 'GEMINI_API_KEY': 'built-in-key',
+                    'GOOGLE_APPLICATION_CREDENTIALS': '/shell/account.json', 'GOOGLE_CLOUD_QUOTA_PROJECT': 'shell-quota'}
         for cli in ('codex', 'claude'):
             with self.subTest(cli=cli), tempfile.TemporaryDirectory() as temp:
                 draft = agy_config().to_dict()
                 lab = draft['agents']['external_apis']['lab']
                 lab[cli].update(url='https://api.example/v1',
-                                env={'GOOGLE_CLOUD_PROJECT': 'endpoint-project', 'GOOGLE_CLOUD_LOCATION': 'global'})
+                                env={'GOOGLE_APPLICATION_CREDENTIALS': '/endpoint/account.json',
+                                     'GOOGLE_CLOUD_PROJECT': 'endpoint-project', 'GOOGLE_CLOUD_LOCATION': 'global'})
                 lab['models']['actor'][cli]['env'] = {'GOOGLE_CLOUD_PROJECT': 'model-project',
                                                      'GOOGLE_GENAI_USE_VERTEXAI': 'true'}
                 config = Config.from_dict(draft)
                 command, env = ext.prepare([cli], 'lab', cli, config, temp, original)
                 expected = {'GOOGLE_CLOUD_PROJECT': 'model-project', 'GOOGLE_CLOUD_LOCATION': 'global',
-                            'GOOGLE_GENAI_USE_VERTEXAI': 'true'}
+                            'GOOGLE_GENAI_USE_VERTEXAI': 'true', 'GOOGLE_APPLICATION_CREDENTIALS': '/endpoint/account.json'}
                 self.assertEqual({key: env[key] for key in expected}, expected)
-                self.assertNotIn(agy.API_KEY_ENV, env)
+                self.assertEqual(env['GOOGLE_CLOUD_QUOTA_PROJECT'], original['GOOGLE_CLOUD_QUOTA_PROJECT'])
+                self.assertEqual(env[agy.API_KEY_ENV], original[agy.API_KEY_ENV])
                 if cli == 'claude':
                     settings = json.loads(Path(command[command.index('--settings') + 1]).read_text())['env']
                     self.assertEqual({key: settings[key] for key in expected}, expected)
@@ -45,6 +48,7 @@ class ExternalProcessTests(unittest.TestCase):
                 nested.mkdir()
                 _, agy_env = ext.prepare(['agy', '-p'], 'lab', 'agy', config, nested, env)
                 self.assertTrue(expected.keys().isdisjoint(agy_env))
+                self.assertNotIn('GOOGLE_CLOUD_QUOTA_PROJECT', agy_env)
                 self.assertEqual(agy_env[agy.API_KEY_ENV], 'private-agy-key')
                 self.assertEqual(agy_env[agy.API_URL_ENV], 'https://api.example/gateway')
                 self.assertEqual(ext.builtin_environment(agy_env), original)
@@ -74,7 +78,8 @@ class ExternalProcessTests(unittest.TestCase):
                 self.assertEqual(ext.builtin_environment(env), original)
                 other, second_env = ext.prepare(['codex', 'exec'], 'deepseek', 'codex', external_config(),
                                                 temp, env)
-                self.assertNotIn('GEMINI_API_KEY', second_env)
+                self.assertEqual({key: second_env[key] for key in original if key != 'ANTHROPIC_API_KEY'},
+                                 {key: value for key, value in original.items() if key != 'ANTHROPIC_API_KEY'})
                 self.assertNotIn('private-agy-key', str(other) + str(second_env))
                 self.assertEqual(ext.builtin_environment(second_env), original)
 
