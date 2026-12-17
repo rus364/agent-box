@@ -181,6 +181,14 @@ fallbacks. Without a path grant, ordinary Codex and Claude Code worker
 launches retain their existing tools.
 
 Native agents inherit the coordinator's workspace and credentials.
+Use one coordinator per checkout. Wait for a worker to finish before editing
+or delegating another writer. Managed workers hold the checkout's work lock
+until execution completes. A native worker handoff checks that the lock is
+available at issuance and releases it when the handoff returns. Agent-box
+does not track the native worker after handoff, so a second session cannot
+detect it through the workflow. The coordinator serializes native work through
+completion. Choose managed workers for process-enforced exclusion between
+workflow operations. All assigned Antigravity roles run managed.
 
 ## Models and routing
 

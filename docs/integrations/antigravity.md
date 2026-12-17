@@ -23,10 +23,10 @@ review, and use the
 [`ab-*` workflow skills](workflow.md#enabling-it). To use workflow commands
 with the native sandbox, enable [Antigravity workflow permissions](../configuration.md#the-configuration-menu).
 The coordinator owns Git, tracker lifecycle and landing. Use
-`workflow delegate` for assigned work and wait for the writer to finish before
-continuing edits or starting another writer. When routing says `self`, the
-coordinator implements the change. Keep native child agents out of workflow
-writes and review. A native planner or sibling verdict has no standing in
+`workflow delegate` for assigned work and follow the
+[single-writer rules](workflow.md#roles). When routing says `self`, the
+coordinator implements the change. Keep native Antigravity child agents out
+of workflow writes and review. A native planner or sibling verdict has no standing in
 `workflow review`. A review uses a fresh assigned agent or a configured
 GitHub cloud reviewer, with acceptance tied to the reviewed head.
 
@@ -86,6 +86,7 @@ version, environment and account.
 | --- | --- | --- | --- | --- | --- |
 | [Select the default or start a session](../usage.md#starting-agents) | `claude` | `codex` | `mcode` | `agy`, or set `agents.default: "agy"` for bare launch | Offline CLI cold starts in both modes. `test_agy` covers explicit/default dispatch, native argument forwarding, nested `--host` and missing or old binaries. |
 | [Install, update, check versions](../image.md#building-and-refreshing) | Host installer or image | Host installer or image | Host installer or image npm pin | Host installer or image manifest and SHA-512. Check with `agent-box doctor` or `agy --version`. | Linux amd64 host Claude 2.1.346, Codex 0.178.0, MiniMax 0.8.8, Antigravity 1.5.30. Fresh rootless image Claude 2.1.351 and Antigravity 1.5.32 with the same Codex and MiniMax versions. Native arm64 image remains unverified. |
+| [Complete launch commands in Bash and Zsh](../installation.md#shell-completion) | `claude` | `codex` | `mcode`, `--mcode-state` | `agy`, `--agy-state` | [Completion tests](../../tests/test_completion.py) exercise the generated scripts in both shells and cover `agy`, `--agy-state` and file completion after `agy --settings`. |
 | Sign in, select an account, sign out | `claude auth status` with host-backed `~/.claude` | `codex login status` with host-backed `~/.codex` | [Device login, region and named profile](../usage.md#minimax-code) with separate workspace state | [`agy login`, `login --status`, `logout`](../usage.md#antigravity-cli) for Google OAuth/SSO. Use the native host profile or private workspace `~/.gemini`. Gemini API-key billing is explicit. | Offline CLI sign-in results below. Live Google AI Pro account on host. Box OAuth and real MiniMax device sign-in remain unverified. |
 | Reuse a box or share state with another CLI | Compatible box with host-backed state | Same | Start with `mcode` or add `--mcode-state` on first launch | Start with `agy` or add `--agy-state` on first launch. Help and version work without that mount. | `test_agy`, `test_workspaces` and `test_workspace_container` cover bind admission, state persistence, immutable joins, stop and cleanup. Offline box `agy conversations list` retained a turn. |
 | Run an interactive, batch or protocol command | TUI, `-p` | TUI, `exec`, `app-server` | TUI, `exec --output-format json`, `acp`, `app-server` | TUI, `-p`/`--print`, JSON/stream JSON, `acp` with direct batch and protocol streams | Offline CLI and loopback turn results below. `test_agy` covers command classification and `test_agy_workflow` verifies terminal result and denied events. |
@@ -122,10 +123,10 @@ version, environment and account.
 | [Pick model, effort and speed](workflow.md#models-and-routing) | Catalog, manual ID, supported effort/speed | Catalog, manual ID, supported effort/speed | Bundled suggestions, model effort, `inherit` speed | `agy models` or manual ID, with `none` through `max` as supported and `inherit` speed. Use `default` when the ID encodes effort. | `test_model_catalog`, `test_launch_options` and the real single pin/pair probe above. Managed aliases and Orchestrator are excluded. A catalog listing alone supplies no runtime or billing evidence. |
 | [Route by tier, pins, reserve or vendor weight](workflow.md#models-and-routing) | Built-in/vendor reserve and weighted routing | Same | Token Plan windows. API billing has no reserve. | Gemini/third-party OAuth pools. API-key routes have no subscription reserve. Set the `agy` or named vendor weight. | `test_routing`, `test_launch_options`, `test_agy_usage` and `test_agy_workflow` cover precedence, pool selection, eligible weights and scoped fallback. Live exhaustion and weighted scheduling remain unverified. |
 | [Delegate implementation or research](workflow.md#roles) | Eligible native profile or managed | Same | Managed worker and eligible [native scout](minimax.md#native-scout) or managed scout | Managed worker and scout, with `--write-path` for each worker grant | Both directions below. Real Antigravity scout on a host account and scoped fixture checks. Native Antigravity role delivery remains unverified. |
-| [Keep one writer and enforce role scope](workflow.md#roles) | Native role contract or scoped managed tools | Same | Scoped managed workers and a read-only scout | Private managed profile with exclusive worker lock, read-only scout/reviewer and scoped sync | `test_agy_workflow` and `test_workflow_delegate` cover out-of-scope writes, concurrent workers and fallback scope. A real CLI rejected a child attempt with a fixture response and exit zero. |
-| [Get a fresh independent review](workflow.md#review) | Eligible fresh native or separate managed reviewer | Same, with automatic memories disabled for owned reviewer profiles | Configured managed reviewer | Configured managed reviewer even from an Antigravity coordinator. Internal planner and sibling verdicts have no standing. | Real binaries consumed review evidence and produced fixture-driven `PASS` in both modes below. `test_agy_workflow` and `test_workflow_review` cover denied/incomplete results and review acceptance. Live Antigravity model judgment remains unverified. |
+| [Keep one writer and enforce role scope](workflow.md#roles) | Coordinator serializes native writers. Managed workers hold the work lock. | Same | Scoped managed workers hold the lock. Scouts are read-only. | Scoped managed workers hold the lock. Scouts and reviewers are read-only. Sync has scoped tracker tools. | Native issuance checks availability only. An active native worker is invisible to a second workflow session. `test_agy_workflow` and `test_workflow_delegate` cover denied writes, managed overlap and fallback scope. A real CLI rejected a child attempt with a fixture response and exit zero. |
+| [Get a fresh independent review](workflow.md#review) | Eligible fresh native or separate managed reviewer | Same, with automatic memories disabled for owned reviewer profiles | Configured managed reviewer | Assigned `agy` reviewers run managed. An Antigravity coordinator uses a configured managed reviewer for local review. | Real binaries consumed review evidence and produced fixture-driven `PASS` in both modes below. `test_agy_workflow` and `test_workflow_review` cover denied/incomplete results and review acceptance. Live Antigravity model judgment remains unverified. |
 | [Use GitHub cloud review](workflow.md#cloud-review-in-the-pull-request) | `@claude review` or configured `@codex review` | Same | Same cloud reviewer choices | Same cloud reviewer choices. Use `workflow review TASK --managed` to request configured local review for the PR. | `test_github_workflow` covers cloud review. The PR evidence below used local managed reviewers and a simulated forge. The cloud bot choices are Claude and Codex. Live cloud verdicts remain unverified in these runs. |
-| [Run Plan sync](workflow.md#plan-sync) | Managed | Eligible native profile or managed | Managed | Managed, with assigned tracker reads and updates | Sync ran in both directions below against a fixture tracker. `test_agy_workflow` and `test_provider_runner` cover scope and tool error boundaries. Live sync with a real tracker was outside the probes. |
+| [Run Plan sync](workflow.md#plan-sync) | Managed | Eligible native profile or managed | Managed | Managed, with assigned tracker reads and updates | Sync ran in both directions below against a fixture tracker. Codex- and MiniMax-coordinated runs each verified one description edit and one comment. `test_agy_workflow` and `test_provider_runner` cover scope and tool error boundaries. Live sync with a real tracker was outside the probes. |
 | [Land locally or through GitHub](workflow.md#landing) | `workflow land TASK merge` and `ab-pr` for GitHub | Same | Same | Same | Reviewed HEAD reached bare origin and the fixture tracker closed in both modes. See `test_local_workflow` and `test_github_workflow`. Public PR, public push and live CI or branch protection remain unverified. |
 
 ## Verification records
@@ -152,30 +153,86 @@ MiniMax host account and emulation evidence, see the
 
 Each disposable run used real agent-box orchestration, CLI binaries and Git,
 with local API model aliases (`actor`, `worker`, `reviewer`, `sync`), synthetic
-credentials, loopback model responses and fixture tracker and forge services.
-The coordinator configured and claimed the task, dispatched the worker,
-validated the single `total.txt` change, ran the separate review and sync,
-and landed. The fixture required the reviewer to read the pages through the
-end marker and inspect the diff addition before returning `PASS`. Each run
-wrote one tracker journal comment, ended at `Done` with a `CLOSED` issue,
-and left the reviewed commit at the local bare origin's head.
+credentials, scripted loopback model responses and fixture tracker and forge
+services. Reviewers read the assignment through the end marker and saw `+14`
+in the diff before returning `PASS`. Each run wrote one tracker journal comment,
+ended at `Done` with a `CLOSED` issue and left the reviewed commit at the local
+bare origin's `main` head. The eight Codex- and MiniMax-coordinated runs at
+agent-box `33ade1a` also verified one tracker description edit each.
 
-| Coordinator, worker, reviewer, sync | Host local | Host simulated PR | Rootless local | Rootless simulated PR |
-| --- | --- | --- | --- | --- |
-| Antigravity, Claude, Antigravity (separate managed reviewer), Codex | `4a413fc` | `9e10b6a` | `037cf43` | `014179f` |
-| Claude, Antigravity, Codex, Antigravity | `3989131` | `28ea66e` | `d82f0f5` | `3f0f46d` |
-| Antigravity, Claude, MiniMax, Codex | — | `27343fe` | — | `0e93da7` |
+| Coordinator | Worker | Independent reviewer | Sync | Host local | Host simulated PR | Rootless local | Rootless simulated PR |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Antigravity | Claude | Separate Antigravity | Codex | `4a413fc` | `9e10b6a` | `037cf43` | `014179f` |
+| Claude | Antigravity | Codex | Antigravity | `3989131` | `28ea66e` | `d82f0f5` | `3f0f46d` |
+| Antigravity | Claude | MiniMax | Codex | — | `27343fe` | — | `0e93da7` |
+| Codex | Antigravity | Separate Codex | Antigravity | `63935eb` | `395fce8` | `9224044` | `9dc5f40` |
+| MiniMax | Antigravity | Separate Codex | Antigravity | `23064ba` | `cace486` | `bdd15c5` | `8dca499` |
 
-Use the [workflow command sequence](workflow.md#how-work-flows) with a
-disposable bound tracker and a bare origin. For the PR path, use a disposable
-forge. Inspect effective routes before the run. Record the reviewed commit
-with `git rev-parse HEAD` and compare it with the landed origin ref. Inspect
-`agent-box tracker get TASK` and the journal. These runs exercised
-the local and PR orchestration paths with scripted model decisions. Live
-Antigravity delegation from Codex or MiniMax, live provider judgment, real PR
-integration and account billing remain unverified.
+The commit IDs identify the heads in the disposable runs. These runs verify
+workflow transport, scope, acceptance and landing with scripted decisions.
+Live provider judgment, public GitHub PR integration and account billing remain
+unverified for these mixed-provider paths.
 [Mixed workflow record](https://github.com/rus364/agent-box/issues/124#issuecomment-7794365013),
-[rootless and PR record](https://github.com/rus364/agent-box/issues/124#issuecomment-7795742817).
+[rootless and PR record](https://github.com/rus364/agent-box/issues/124#issuecomment-7795742817),
+[Codex and MiniMax coordinator record](https://github.com/rus364/agent-box/issues/153#issuecomment-7798057725).
+
+#### Reproduce with disposable fixtures
+
+Use a fresh repository with a bare `main` origin for each coordinator, launch
+mode and landing mode. Bind it to a fixture GitHub tracker seeded with one
+`Ready` task whose requirement is `total.txt` containing `14` and a newline.
+Route tracker requests to [`WritableGitHub`](../../tests/github_fixtures.py).
+For the simulated PR, enable the GitHub integration with a synthetic token and
+replace `github_workflow.gh` in the test process with a local adapter. Set
+`GitHubAdapter.repository` and `git_workflow.github_origin` to return the fixture
+repository ID. Keep Git's origin local. On PR creation, check the head against the pushed task
+branch in the bare origin. On merge, require the reviewed commit as the
+matching head before advancing `main`.
+
+Set up one [named API connection](external-providers.md#launch) called `fixture`
+with a synthetic key and loopback endpoints for each CLI. Serve Gemini through
+a versionless gateway, Claude through Messages, Codex through Responses with
+a `/v1` base URL and MiniMax through `openai-completions` with a `/v1` base URL.
+Launch the coordinator through the connection with `actor` as its model. Use
+one candidate per assigned role from the table, in `PROVIDER@fixture:ROLE:default`
+form. Use CLI names `agy`, `claude`, `codex` or `mcode` and the literal model
+IDs `worker`, `reviewer` or `sync`. Leave speed at `inherit`. Enable Workflow and set
+`workflow.review.policy` to `always`, `workflow.review.github_provider` to
+`local`, `workflow.sync.policy` to `always` with `events: ["plan"]`, and
+`workflow.auto_push` to `true`. Run a fresh `workflow.merge_mode: local` and
+`workflow.merge_mode: github` case on the host and in a rootless box. Check the
+effective settings with `config show` and the routes with `workflow inspect TASK`
+inside the coordinator session. Record the routes returned by the role commands
+alongside the inspected routes. Keep profiles and requests isolated from
+production accounts and model endpoints.
+
+The temporary harness gave the read-only Codex `exec` coordinator with shell
+disabled and the MiniMax `exec --permission smart --no-ptc` coordinator a
+local stdio MCP tool restricted to the seven ordered steps below. The initial
+Codex run could not ask for interactive approval. The repeat explicitly
+approved only the stage tool. Earlier Claude and Antigravity coordinators
+called the same steps through restricted `Bash` and `run_command`, respectively.
+The harness and stage tool were local to the runs.
+
+Run the seven steps with `agent-box workflow` unless otherwise noted.
+
+1. Run `begin TASK`. Check the task branch, claim and `In progress` state.
+2. Run `delegate TASK --role worker --brief FILE --write-path total.txt`. Put
+   the brief outside the checkout and require the exact contents above.
+3. Verify that `total.txt` is the only change and that its bytes are `b"14\n"`.
+   Check off the verified task item, commit the file, then run `validate TASK -- COMMAND` with the same content
+   check. Save `git rev-parse HEAD` as the commit to be reviewed.
+4. Run `review TASK` in a separate managed process. Script the fixture model to
+   return `PASS` only after reading through the end marker and seeing `+14`
+   in the diff. Confirm that the workflow accepted the verdict for that head.
+5. Run the explicit `sync TASK` step. Script `Sync: UPDATED` and verify one
+   description edit and one journal comment in the fixture tracker.
+6. Run `finish TASK`. In GitHub mode, also run
+   `pr TASK --title TITLE --body-file FILE` against the temporary `gh` adapter.
+7. Run `land TASK inspect` and `land TASK merge`. Check the `Done` state and
+   journal with `agent-box tracker get TASK`. Check the raw fixture issue for
+   `CLOSED`. Compare `git ls-remote origin refs/heads/main` with the reviewed
+   commit.
 
 ### Repeat focused checks
 
@@ -183,6 +240,8 @@ integration and account billing remain unverified.
 python3 tests/run_suite.py discover -s tests -p 'test_agy*.py'
 python3 tests/run_suite.py discover -s tests -p 'test_routing.py'
 python3 tests/run_suite.py discover -s tests -p 'test_model_catalog.py'
+python3 tests/run_suite.py discover -s tests -p 'test_completion.py'
+python3 tests/run_suite.py discover -s tests -p 'test_workflow_delegate.py'
 ```
 
 See also the [host and rootless setup record](https://github.com/rus364/agent-box/issues/124#issuecomment-7789336268),
