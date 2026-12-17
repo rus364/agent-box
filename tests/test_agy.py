@@ -86,6 +86,26 @@ class InvocationTests(TestCase):
         self.assertTrue(agy.use_tty(["--resume", "fixture"], stderr_terminal=False))
         self.assertFalse(agy.use_tty(["--help"], stderr_terminal=False))
 
+    def test_linked_worktree_options_preserve_native_settings_and_project_selection(self):
+        """Only the active checkout gets an automatic grant to its common Git directory."""
+        for dash in ("-", "--"):
+            for option in ("settings=other.json", "project", "remote-agent", "new-project"):
+                args = [dash + option, "fixture"] if option == "project" else [dash + option]
+                with self.subTest(args=args):
+                    self.assertFalse(agy.workflow_git_candidate(args))
+        self.assertTrue(agy.workflow_git_candidate(["-log-file", "-settings=other.json", "--", "-project"]))
+
+    def test_linked_worktree_grant_recognizes_explicit_add_dir(self):
+        """Only a matching native add-dir option already grants the common Git directory."""
+        directory = Path("/fixture/.git")
+        for args in (["-add-dir", str(directory)], [f"-add-dir={directory}"],
+                     ["--add-dir", str(directory)], [f"--add-dir={directory}"]):
+            with self.subTest(args=args):
+                self.assertIs(agy.workflow_git_args(args, directory), args)
+        for args in (["-prompt-interactive", f"-add-dir={directory}"], ["--", f"-add-dir={directory}"]):
+            with self.subTest(args=args):
+                self.assertEqual(agy.workflow_git_args(args, directory), ["--add-dir", str(directory), *args])
+
     def test_image_install_commands_get_an_actionable_diagnostic(self):
         """Image maintenance uses the launcher while informational invocations still pass through."""
         for command in ("update", "install"):
@@ -252,10 +272,15 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(command, [agy.BINARY, *args])
                 self.assertFalse(spec.agy_conversation)
         for args in ([], ["-p", "prompt"], ["acp"], ["--conversation", "fixture"],
-                     ["--settings", '{"theme":"dark"}'], [flag], [flag + "=false"]):
+                     ["--settings", '{"theme":"dark"}'], ["-log-file", flag], ["--", flag]):
             with self.subTest(args=args):
                 spec, _, command, *_ = self.plan_launch(["agy", *args]).args
-                self.assertEqual(sum(arg.partition("=")[0] == flag for arg in command), 1)
+                self.assertEqual(command, [agy.BINARY, flag, *args])
+                self.assertTrue(spec.agy_conversation)
+        for explicit in (flag, flag + "=false", flag[1:] + "=false"):
+            with self.subTest(explicit=explicit):
+                spec, _, command, *_ = self.plan_launch(["agy", explicit]).args
+                self.assertEqual(command, [agy.BINARY, explicit])
                 self.assertTrue(spec.agy_conversation)
 
     def test_login_link_bootstrap_is_scoped_to_login_and_a_live_broker(self):

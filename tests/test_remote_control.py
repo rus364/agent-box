@@ -91,14 +91,21 @@ class RemoteControlTests(unittest.TestCase):
 
     def test_agy_native_remote_control_preserves_prompt_and_explicit_flag(self):
         """The launch flag belongs before the separator and only on eligible new sessions."""
-        command = ["agy", "prompt", "--", "--resume"]
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(rc.agy_command(command), ["agy", "prompt", "--remote-control", "--", "--resume"])
-            explicit = ["agy", "--remote-control", "--settings", "user.json"]
-            self.assertIs(rc.agy_command(explicit), explicit)
-            for flag in ("--resume=id", "--conversation", "-r", "--continue", "-c", "--settings", "--remote-agent"):
-                with self.subTest(flag=flag), self.assertRaises(rc.Unavailable):
-                    rc.agy_command(["agy", flag])
+        with mock.patch.object(rc.agy, "api_key_billing", return_value=False):
+            for args in (["prompt"], ["-log-file", "-settings=other.json"], ["-log-file", "-remote-control=false"]):
+                command = ["agy", *args, "--", "-resume=id", "-remote-control=false"]
+                with self.subTest(command=command):
+                    self.assertEqual(rc.agy_command(command), ["agy", *args, "--remote-control", *command[-3:]])
+            for dash in ("-", "--"):
+                for option in ("remote-control", "remote-control=false"):
+                    explicit = ["agy", dash + option, "--settings", "user.json"]
+                    with self.subTest(explicit=explicit):
+                        self.assertIs(rc.agy_command(explicit), explicit)
+                for args in (["resume=id"], ["conversation", "id"], ["r", "id"], ["continue"], ["c"],
+                             ["settings", "user.json"], ["settings=other.json"], ["remote-agent"]):
+                    command = ["agy", dash + args[0], *args[1:]]
+                    with self.subTest(command=command), self.assertRaises(rc.Unavailable):
+                        rc.agy_command(command)
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(paths, "CONTAINER_AGY_ROOT", Path(temp)), \
                 mock.patch.dict(os.environ, {"GEMINI_API_KEY": "private"}, clear=True):
             settings = paths.agy_settings_path()

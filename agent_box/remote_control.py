@@ -93,10 +93,10 @@ def claude_preflight(executable: str) -> None:
 def agy_command(command: list[str]) -> list[str]:
     prefix, provider = agy_bridge.split_command(command)
     args, tail = options(provider)
-    flags = {arg.partition("=")[0] for arg in args}
-    if "--remote-control" in flags:
+    flags = {name for name, _ in agy.native_options(args)}
+    if "remote-control" in flags:
         return command
-    if flags & {"--conversation", "--resume", "-r", "--continue", "-c", "--remote-agent", "--settings"}:
+    if flags & {"conversation", "resume", "r", "continue", "c", "remote-agent", "settings"}:
         raise Unavailable("Antigravity resume, remote agents and explicit settings use native launch behavior")
     if agy.api_key_billing():
         raise Unavailable("Antigravity Remote Control requires Google OAuth")

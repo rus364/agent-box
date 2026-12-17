@@ -7,6 +7,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+from itertools import takewhile
 from pathlib import Path
 from typing import NamedTuple
 
@@ -38,6 +39,23 @@ VALUE_OPTIONS = frozenset({
 })
 
 
+def _option(arg):
+    if arg.startswith("-") and arg != "-":
+        return arg.removeprefix("--" if arg.startswith("--") else "-").partition("=")
+    return None
+
+
+def native_options(args):
+    """Inspect options without mistaking their values or literal prompts for flags."""
+    options = takewhile(lambda arg: arg != "--", args)
+    for arg in options:
+        if (option := _option(arg)) is not None:
+            name, equals, value = option
+            if name in VALUE_OPTIONS and not equals:
+                value = next(options, None)
+            yield name, value
+
+
 class Invocation(NamedTuple):
     command: str | None
     info: bool
@@ -65,7 +83,7 @@ def invocation(args):
     for arg in options:
         if arg == "--":
             break
-        if not arg.startswith("-") or arg == "-":
+        if (option := _option(arg)) is None:
             if command is None:
                 if positional or batch or arg not in COMMANDS:
                     positional = True
@@ -77,8 +95,7 @@ def invocation(args):
             elif subcommand is None:
                 subcommand = arg
             continue
-        option, equals, value = arg.partition("=")
-        name = option.removeprefix("--") if option.startswith("--") else option[1:]
+        name, equals, value = option
         if name in VALUE_OPTIONS:
             if not equals:
                 value = next(options, None)
@@ -156,19 +173,17 @@ def state_mounted(mountinfo=Path("/proc/self/mountinfo")):
 
 
 def container_args(args, *, bypass_permissions=False):
-    flags = args[:args.index("--")] if "--" in args else args
     if (bypass_permissions and invocation(args).conversation
-            and not any(arg.partition("=")[0] == "--dangerously-skip-permissions" for arg in flags)):
+            and not any(name == "dangerously-skip-permissions" for name, _ in native_options(args))):
         return ["--dangerously-skip-permissions", *args]
     return args
 
 
 def workflow_git_candidate(args):
     call = invocation(args)
-    flags = args[:args.index("--")] if "--" in args else args
     return (not call.info and call.command is None
-            and not any(arg.partition("=")[0] in {"--settings", "--project", "--remote-agent", "--new-project"}
-                        for arg in flags))
+            and not any(name in {"settings", "project", "remote-agent", "new-project"}
+                        for name, _ in native_options(args)))
 
 
 def linked_git_directory(marker, environment, *, visible=lambda path: True):
@@ -246,10 +261,8 @@ def linked_git_directory(marker, environment, *, visible=lambda path: True):
 
 def workflow_git_args(args, directory):
     flag = str(directory)
-    flags = args[:args.index("--")] if "--" in args else args
-    for index, arg in enumerate(flags):
-        if arg == f"--add-dir={flag}" or arg == "--add-dir" and flags[index + 1:index + 2] == [flag]:
-            return args
+    if ("add-dir", flag) in native_options(args):
+        return args
     return ["--add-dir", flag, *args]
 
 
@@ -407,10 +420,10 @@ def external_arguments(args):
         if arg == "--":
             clean.extend((arg, *options))
             break
-        if not arg.startswith("-") or arg == "-":
+        if (option := _option(arg)) is None:
             clean.append(arg)
             continue
-        name, equal, value = arg.removeprefix("--" if arg.startswith("--") else "-").partition("=")
+        name, equal, value = option
         if name in values:
             if not equal:
                 value = next(options, None)
