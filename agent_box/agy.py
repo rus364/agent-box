@@ -97,7 +97,7 @@ class Invocation(NamedTuple):
 
 def invocation(args):
     """Classify the launch without consuming the CLI's arguments."""
-    command = subcommand = output_format = None
+    command = subcommand = input_format = output_format = None
     info = batch = json_output = acp_login = positional = False
     login_status = no_browser = False
     for arg, option in _native_arguments(args):
@@ -122,6 +122,8 @@ def invocation(args):
             batch = True
             # Native help and version still win when passed as separate tokens.
             info |= not equals and value in INFO_ARGUMENTS
+        elif name == "input-format":
+            input_format = value
         elif name == "output-format":
             output_format = value
         elif name in VALUE_OPTIONS:
@@ -137,6 +139,7 @@ def invocation(args):
         or (command in {"models", "conversations", "agents", "changelog", "usage"} and subcommand in (None, "list"))
         or (command in {"mcp", "plugin", "plugins", "agent"} and subcommand == "list")
     )
+    batch |= command is None and input_format == output_format == "stream-json"
     return Invocation(command, info or command == "help", batch,
                       json_output or output_format in {"json", "stream-json"}, acp_login, listing, no_browser)
 

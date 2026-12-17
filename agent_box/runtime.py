@@ -5272,8 +5272,16 @@ def agy_box_apply_targets(errors):
         errors.append(f"{exc}. Stop any boxes using the profile before retrying apply")
         return {}
     try:
-        if not (existing or os.path.lexists(directory) or agy_box_policy_needs_inventory()):
-            return {}
+        if not (existing or agy_box_policy_needs_inventory()):
+            # Workspace removal leaves the private parent behind.
+            try:
+                parent = directory.lstat()
+            except FileNotFoundError:
+                return {}
+            if stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.getuid() and not parent.st_mode & 0o022:
+                with os.scandir(directory) as children:
+                    if next(children, None) is None:
+                        return {}
         containers = agy_workspace_inventory()
     except (AgentBoxError, OSError, RecursionError, ValueError, subprocess.TimeoutExpired) as exc:
         errors.append(f"Cannot verify Antigravity workspace profiles ({exc}). Restore access to local Podman")

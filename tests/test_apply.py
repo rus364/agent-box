@@ -729,6 +729,23 @@ class ApplyConfigTests(unittest.TestCase):
             runtime.apply_config(config)
         self.assertIn("statusLine", json.loads(paths.agy_settings_path().read_text()))
 
+    def test_saved_apply_skips_inventory_for_empty_antigravity_parent(self):
+        """Workspace removal leaves an empty profile parent that must allow offline host apply."""
+        saved = Config()
+        saved.agents.agy.statusline = True
+        config_module.save_config(saved)
+        profile = paths.agy_state_root(self.state, "0123456789abcdef")
+        profile.mkdir(mode=0o700, parents=True)
+        profile.rmdir()
+        with mock.patch.object(runtime.host_podman, "mount_inspector", side_effect=AssertionError("Podman lookup")):
+            cli.config_apply()
+        self.assertTrue(profile.parent.is_dir())
+        self.assertIn("statusLine", json.loads(paths.agy_settings_path().read_text()))
+
+        (profile.parent / "unexpected").touch()
+        with self.assertRaisesRegex(AgyRefreshError, "Podman is unavailable"):
+            cli.config_apply()
+
     def _box_policy(self, *, agy_mounted=False):
         checkout = self.root / "checkout"
         checkout.mkdir(exist_ok=True)

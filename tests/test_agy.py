@@ -76,6 +76,11 @@ class InvocationTests(TestCase):
             (["-p", "hello", "--output-format", "json"], False, True, False),
             (["hello", "login"], True, True, True),
             (["--output-format", "stream-json", "--print", "prompt"], False, True, False),
+            (["--input-format", "stream-json", "--output-format", "stream-json"], False, True, False),
+            (["--input-format=stream-json", "--output-format=stream-json"], False, True, False),
+            (["--output-format=stream-json"], False, False, False),
+            (["--input-format=stream-json", "--output-format=stream-json", "models"], False, False, False),
+            (["--input-format=stream-json", "--output-format=stream-json", "--help"], False, False, False),
             (["--json"], False, False, False),
             (["models", "--json"], False, False, False),
             (["acp"], False, True, False),
@@ -822,11 +827,16 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.personal_browser, "prepare") as personal):
             for agent in ("claude", "codex", "shell", "doctor"):
                 self.assertNotIn("--env=GEMINI_API_KEY", runtime.provider_env(self.config, agent))
-            for enabled, suppressed in ((False, False), (True, True), (True, False)):
-                with self.subTest(enabled=enabled, suppressed=suppressed):
+            for enabled, suppressed, args in (
+                (False, False, ["-p", "hello"]),
+                (True, True, ["-p", "hello"]),
+                (True, False, ["-p", "hello"]),
+                (True, False, ["--input-format=stream-json", "--output-format=stream-json"]),
+            ):
+                with self.subTest(enabled=enabled, suppressed=suppressed, args=args):
                     self.config.host.notifications.enabled = enabled
                     options, argv = launch_options.parse(
-                        [*(["--no-notify"] if suppressed else []), "agy", "-p", "hello"])
+                        [*(["--no-notify"] if suppressed else []), "agy", *args])
                     options.tmux = False
                     # The fixture replaces launch_config; apply the parsed override here.
                     launch_options.apply(self.config, options.overrides)
@@ -855,22 +865,33 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "record_workspace_path"),
               mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
               mock.patch.object(runtime.shutil, "which", return_value="/fixture/agy"),
+              mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stderr, "isatty", return_value=True),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
-            for flags, expected in (([], {isolated, personal}), (["--no-browser"], {personal}),
-                                    (["--no-personal-browser"], {isolated})):
-                with self.subTest(flags=flags):
+            print_args = ["-p", "hello"]
+            stream_args = ["--input-format", "stream-json", "--output-format", "stream-json"]
+            for flags, args, expected in (
+                ([], print_args, {isolated, personal}),
+                (["--no-browser"], print_args, {personal}),
+                (["--no-personal-browser"], print_args, {isolated}),
+                ([], stream_args, {isolated, personal}),
+            ):
+                with self.subTest(flags=flags, args=args):
                     self.config.box.browser.off = False
                     self.config.host.personal_browser.enabled = True
-                    options, argv = launch_options.parse([*flags, "agy", "-p", "hello"])
-                    options.tmux = False
+                    options, argv = launch_options.parse([*flags, "agy", *args])
                     # This fixture replaces launch_config with the supplied configuration.
                     launch_options.apply(self.config, options.overrides)
-                    boxed = self.plan_launch(argv, options).args[2]
+                    launch = self.plan_launch(argv, options)
+                    self.assertFalse(launch.kwargs["tty"])
+                    self.assertNotIn("pane_env", launch.kwargs)
+                    boxed = launch.args[2]
                     self.assertEqual(runtime.host_main("agy", argv[1:], options), 0)
                     hosted = call.call_args.args[0]
                     for command, executable in ((boxed, agy.BINARY), (hosted, "/fixture/agy")):
                         prefix, provider = runtime.agy_bridge.split_command(command)
-                        self.assertEqual(provider, [executable, "-p", "hello"])
+                        self.assertEqual(provider, [executable, *args])
                         self.assertEqual(prefix[-2], "_agy-start")
                         self.assertEqual(set(json.loads(prefix[-1])["browsers"]), expected)
 
@@ -1079,28 +1100,31 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
               mock.patch.dict(os.environ, {workflow_var: str(runtime.WORKFLOW_STATE)}, clear=True),
               mock.patch.object(paths, "WORKFLOW_STATE", runtime.WORKFLOW_STATE),
               mock.patch.object(runtime.shutil, "which", return_value="/usr/sbin/agy"),
-              mock.patch.object(runtime.host_k3s, "reserve", return_value=None),
+              mock.patch.object(runtime.host_k3s, "reserve", return_value=None) as reserve,
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
             agy_settings.reconcile_settings(self.target, workflow_permissions=True)
             permissions = paths.agy_settings_path(self.target).read_bytes()
             allowed = json.loads(permissions)["permissions"]["allow"]
-            for enabled, args, overrides in (
-                (True, [], {}),
-                (True, ["--print", "prompt"], explicit),
-                (True, ["acp"], {"AGENT_BOX_STATE_DIR": explicit["AGENT_BOX_STATE_DIR"]}),
-                (True, ["login", "--status"], explicit),
-                (True, ["conversations", "list"], explicit),
-                (False, [], explicit),
+            for workload, enabled, args, overrides in (
+                (True, True, [], {}),
+                (True, True, ["--print", "prompt"], explicit),
+                (True, True, ["--input-format=stream-json", "--output-format=stream-json"], explicit),
+                (True, True, ["acp"], {"AGENT_BOX_STATE_DIR": explicit["AGENT_BOX_STATE_DIR"]}),
+                (False, True, ["login", "--status"], explicit),
+                (False, True, ["conversations", "list"], explicit),
+                (True, False, [], explicit),
             ):
                 with self.subTest(enabled=enabled, args=args, overrides=overrides):
                     self.config.agents.agy.workflow_permissions = enabled
                     if not enabled:
                         agy_settings.reconcile_settings(self.target, workflow_permissions=False)
                         permissions = paths.agy_settings_path(self.target).read_bytes()
+                    reserve.reset_mock()
                     runtime.host_main("agy", args, LaunchOptions(tmux=False, env=list(overrides.items())))
+                    self.assertEqual(reserve.call_count, int(workload))
                     env = call.call_args.kwargs["env"]
                     state = paths.state_roots(env)[2]
-                    if enabled and agy.interactive(args, batch=True):
+                    if enabled and workload:
                         self.assertIn(f"read_file({state})", allowed)
                         self.assertIn(f"write_file({state})", allowed)
                     else:
