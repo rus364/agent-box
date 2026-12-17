@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_box import agy, agy_result, paths, provider_runner, workflow
+from agent_box import agy, agy_launch, agy_result, paths, provider_runner, workflow
 from agent_box.config import Config
 from agent_box.external_launch import BASELINE_ENV
 from agent_box.routing import select
@@ -219,7 +219,9 @@ class AntigravityManagedTests(unittest.TestCase):
         self.native = self.base / ".gemini"
         self.settings = paths.agy_settings_path(self.native)
         self.settings.parent.mkdir(parents=True)
-        self.settings.write_text('{"modelProvider":"gemini","customModels":[{"name":"should-not-load"}]}')
+        self.settings.write_text(json.dumps({"modelProvider": "gemini", "customModelsConfig": {"customModels": {
+            "fixture": {"modelName": "gemini-api://actor", "label": "fixture"},
+        }}}))
         binary = self.base / "agy"
         binary.write_text(f"#!{sys.executable}\n" + FAKE_AGY)
         binary.chmod(0o700)
@@ -235,7 +237,9 @@ class AntigravityManagedTests(unittest.TestCase):
     def test_named_agy_uses_private_billing_and_rejects_a_wrong_result_alias(self):
         """The named route never opens native billing and only accepts its configured CLI alias."""
         config = agy_config()
-        self.settings.write_text('{"modelProvider":"unsupported-live-profile"}')
+        self.settings.write_text(json.dumps({"modelProvider": "unsupported-live-profile", "customModelsConfig": {
+            "customModels": {"actor": {"modelName": "gemini-api://native-actor", "label": "Native actor"}},
+        }}))
         token = paths.agy_oauth_paths(self.native)[0]
         token.write_text("native-oauth-token")
         route = dict(self.route, model="actor", api_provider="lab")
@@ -252,6 +256,19 @@ class AntigravityManagedTests(unittest.TestCase):
         self.assertEqual(token.read_text(), "native-oauth-token")
         self.assertIn("unsupported-live-profile", self.settings.read_text())
         self.assertNotIn("private-agy-key", json.dumps(diagnostics))
+
+    def test_native_alias_refuses_managed_launch_before_a_model_request(self):
+        """Manual selections, including built-in-looking IDs, are checked against the pinned billing read."""
+        for alias in ("fixture", ROUTE["model"]):
+            self.settings.write_text(json.dumps({"modelProvider": "gemini", "customModelsConfig": {"customModels": {
+                alias: {"modelName": "gemini-api://actor", "label": "fixture"},
+            }}}))
+            with (self.subTest(alias=alias), patch.object(agy_launch, "_read_file", wraps=agy_launch._read_file) as read,
+                  self.assertRaisesRegex(provider_runner.ProviderFailure, "named agy@NAME route") as failure):
+                provider_runner.run(dict(self.route, model=alias), "scout", self.repo, "no prompt", timeout=10)
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual((failure.exception.category, failure.exception.stage), ("unsupported", "preflight"))
+            self.assertIsNone(failure.exception.diagnostic["exit_code"])
 
     def test_scope_server_shares_exclusive_worker_lock_and_enforces_paths(self):
         """The private CLI may write its grant through MCP while an escape invalidates the answer."""
@@ -304,6 +321,21 @@ class AntigravityManagedTests(unittest.TestCase):
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), self.assertRaises(provider_runner.ProviderFailure) as failure:
             provider_runner.run(self.route, "scout", self.repo, "no prompt", timeout=10)
         self.assertEqual((failure.exception.category, failure.exception.before_work), ("authentication", True))
+
+    def test_unsupported_initial_rejection_requires_correction_without_fallback(self):
+        """An initial model and effort conflict needs a settings change, with the same stop rule for every role."""
+        config = Config().workflow
+        selected = dict(self.route, fallbacks=[dict(provider="codex", model="gpt-5.5", effort="default")])
+        for role in ("worker", "scout", "reviewer", "sync"):
+            error = provider_runner.ProviderFailure("model and effort combination rejected", "unsupported",
+                                                    stage="initial-rejection")
+            failure_type = workflow.NoSyncProvider if role == "sync" else workflow.ProviderFailures
+            with (self.subTest(role=role), patch.object(workflow, "run", side_effect=error) as run,
+                  self.assertRaisesRegex(failure_type, f"Managed {role} failed before work started.*"
+                                         "Correct the candidate settings") as failure):
+                workflow.execute(config, selected, role, self.repo, "brief")
+            run.assert_called_once()
+            self.assertEqual(failure.exception.failures[0]["category"], "unsupported")
 
     def test_managed_gemini_uses_explicit_assignments_and_restored_grants(self):
         """Only the built-in key reaches the isolated role, even when its parent uses a named endpoint."""

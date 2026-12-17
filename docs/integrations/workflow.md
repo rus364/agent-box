@@ -359,6 +359,11 @@ Use `agy` in worker, scout, reviewer and Plan sync lists, tiers and pins.
 Managed runs require Antigravity CLI 1.5.30 or newer on the host or in the
 workspace image. The built-in picker queries `agy models` for the selected
 account or billing mode. Enter an ID manually if the catalog is unavailable.
+The private profiles used by built-in managed runs omit native custom model
+aliases. The picker filters aliases by their exact IDs, and entering one by
+hand fails before execution. Use a named `agy@NAME` route with the underlying
+model ID for a custom Gemini endpoint. Standalone Antigravity can use aliases
+from its native profile.
 Managed roles reject Orchestrator models. For an ID with effort already in its
 name, use `default` to let the CLI keep that effort. Explicit built-in
 levels are `none`, `low`, `medium`, `high`, `xhigh` and `max`, subject to

@@ -187,6 +187,21 @@ class CatalogTests(unittest.TestCase):
                     self.assertEqual(model_catalog.load_models("agy"), ())
                     self.assertEqual(self._probe.call_count, len(output))
 
+    def test_agy_catalog_omits_exact_native_aliases(self):
+        """A private managed profile cannot resolve native alias keys, even when they resemble built-in IDs."""
+        settings = paths.agy_settings_path()
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"modelProvider": "gemini", "customModelsConfig": {"customModels": {
+            "fixture": {"modelName": "gemini-api://actor", "label": "fixture"},
+            "gemini-4-neon-low": {"modelName": "gemini-api://actor", "label": "Custom Gemini"},
+        }}}))
+        self.config.box.env.set = {agy.API_KEY_ENV: "fixture-key"}
+        self._probe.side_effect = ["1.5.30", "fixture\tfixture\ngemini-4-neon-low\tCustom Gemini\n"
+                                   "gemini-4-neon\tGemini\nFixture\tSeparate ID\nactor\tfixture\n"]
+        with (patch.object(agy, "in_managed_workspace", return_value=False),
+              patch.object(agy, "executable", return_value="/fixture/agy")):
+            self.assertEqual(model_catalog.load_models("agy"), ("gemini-4-neon", "Fixture", "actor"))
+
     def test_agy_catalog_uses_only_the_selected_native_billing(self):
         """Saved, prefixed and granted keys select Gemini without carrying a gateway into the probe."""
         settings = paths.agy_settings_path()

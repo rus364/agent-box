@@ -1539,27 +1539,30 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                     failures) from None
             # Scope applies to the assignment, even when only a backup needs the tool server.
             retryable = exc.category in ("unavailable", "model-unavailable", "authentication", "quota")
+            before_work = exc.before_work
+            settings_error = (f"Managed {role} failed before work started ({exc.category}). "
+                              "Correct the candidate settings before rerunning." if before_work else None)
             if role == "sync":
-                if not exc.before_work:
+                if not before_work:
                     raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
                 if not retryable:
-                    raise NoSyncProvider("Could not configure the sync agent; no provider fallback", failures) from None
+                    raise NoSyncProvider(settings_error, failures) from None
                 continue
             if strict or exc.category == "denied":
-                if exc.before_work and retryable:
+                if before_work and retryable:
                     continue
-                raise ProviderFailures(f"Managed {role} failed ({exc.category}) without a confirmed pre-work "
-                                       "rejection; no provider fallback", failures) from None
+                raise ProviderFailures(settings_error or f"Managed {role} failed ({exc.category}) without a confirmed "
+                                       "pre-work rejection; no provider fallback", failures) from None
             if role == "reviewer" and exc.category not in (
                     "unavailable", "model-unavailable", "authentication", "quota", "timeout"):
-                raise ProviderFailures("Reviewer failure does not establish provider unavailability; "
+                raise ProviderFailures(settings_error or "Reviewer failure does not establish provider unavailability; "
                                        "no provider fallback", failures) from None
             # A worker may have edited files before an error; never restart it blindly.
             if (role == "worker" and exc.category not in ("unavailable", "model-unavailable", "quota")
-                    and not (exc.before_work and exc.category == "authentication")):
-                raise ProviderFailures(f"Worker failed ({exc.category}); reconcile files and task progress "
+                    and not (before_work and exc.category == "authentication")):
+                raise ProviderFailures(settings_error or f"Worker failed ({exc.category}); reconcile files and task progress "
                                        "before retrying", failures) from None
-            if role == "worker" and not exc.before_work and not gw._worktree_clean(root):
+            if role == "worker" and not before_work and not gw._worktree_clean(root):
                 raise ProviderFailures("Worker left changes before failure; reconcile before retrying",
                                        failures) from None
     if role == "sync":

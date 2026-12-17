@@ -105,13 +105,14 @@ def _redact_auth(data, redactions):
                 redactions.add(value)
 
 
-def _billing(profile, original, env, config, bundled, redactions):
+def _billing(profile, original, env, config, bundled, redactions, *, model):
     source = paths.CONTAINER_AGY_ROOT
     settings = paths.agy_settings_path(source)
     destination = paths.agy_settings_path(profile).parent
     destination.mkdir(mode=0o700, parents=True)
     credentials = {}
     provider = None
+    custom_alias = False
     try:
         with contextlib.ExitStack() as stack:
             try:
@@ -125,13 +126,18 @@ def _billing(profile, original, env, config, bundled, redactions):
                 if not isinstance(data, dict):
                     raise ValueError
                 provider = data.get("modelProvider")
-                if provider in (None, "antigravity"):
+                custom_alias = model in agy.custom_model_aliases(data)
+                if not custom_alias and provider in (None, "antigravity"):
                     for token in paths.agy_oauth_paths(source):
                         if content := _read_file(directory, token.name):
                             credentials[token.name] = content
     except (AgentBoxError, OSError, ValueError, RecursionError):
         raise ProviderFailure("Cannot safely read Antigravity billing settings or OAuth files",
                               "configuration", stage="preflight") from None
+    if custom_alias:
+        raise ProviderFailure(f"Native Antigravity model alias {model!r} is unavailable in built-in managed roles. "
+                              "Select its underlying model with a named agy@NAME route.",
+                              "unsupported", stage="preflight")
     if provider == "gemini":
         key = agy.native_api_key(config, original, bundled=bundled)
         if not key:
@@ -175,7 +181,7 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
                     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"})
         redactions.add(spec.api_key)
     else:
-        provider = _billing(profile, original, env, config, bundled, redactions)
+        provider = _billing(profile, original, env, config, bundled, redactions, model=model)
         if provider:
             settings["modelProvider"] = provider
     atomic_write_json(paths.agy_settings_path(profile), settings, 0o600)

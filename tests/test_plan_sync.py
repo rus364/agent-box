@@ -832,7 +832,7 @@ class PlanSyncTests(WorkflowCase):
         failures = [ProviderFailure("Initial quota rejection", "quota", stage="initial-rejection"),
                     ProviderFailure("Unsupported setting", "unsupported", stage="preflight")]
         with patch.object(workflow, "run", side_effect=failures) as run:
-            with self.assertRaisesRegex(AgentBoxError, "Could not configure the sync agent"):
+            with self.assertRaisesRegex(AgentBoxError, "Managed sync failed before work started.*Correct the candidate settings"):
                 self.run_workflow("sync", "1", "--managed")
         self.assertEqual(run.call_count, 2)
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")

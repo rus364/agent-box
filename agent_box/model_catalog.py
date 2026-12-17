@@ -93,8 +93,10 @@ def _agy_models():
         if not getattr(config, "_agy_state_mounted", False) or not agy.state_mounted():
             return []
         runtime.strip_unforwarded_agy_credentials(config, original)
+    settings = agy.native_settings()
+    aliases = agy.custom_model_aliases(settings)
     key = None
-    if agy.native_model_provider() == "gemini":
+    if agy.native_model_provider(settings) == "gemini":
         key = agy.native_api_key(config, original, bundled=bundled)
         if not key:
             return []
@@ -118,7 +120,7 @@ def _agy_models():
     models = []
     for line in output.splitlines():
         model, tab, label = line.partition("\t")
-        if tab and label.strip() and "\t" not in label and agy.valid_model(model):
+        if tab and label.strip() and "\t" not in label and agy.valid_model(model) and model not in aliases:
             models.append(model)
     return models
 

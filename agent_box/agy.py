@@ -253,7 +253,7 @@ def workflow_git_args(args, directory):
     return ["--add-dir", flag, *args]
 
 
-def native_model_provider():
+def native_settings():
     from .atomicio import parse_shared_json, read_shared_file
 
     path = paths.agy_settings_path()
@@ -264,10 +264,20 @@ def native_model_provider():
             raise ValueError
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read Antigravity billing mode from {path}") from exc
-    provider = data.get("modelProvider")
+    return data
+
+
+def native_model_provider(settings=None):
+    provider = (native_settings() if settings is None else settings).get("modelProvider")
     if provider not in (None, "antigravity", "gemini"):
         raise AgentBoxError("Unsupported Antigravity modelProvider; select Google sign-in or Gemini API-key billing")
     return provider
+
+
+def custom_model_aliases(settings):
+    custom = settings.get("customModelsConfig")
+    models = custom.get("customModels") if isinstance(custom, dict) else None
+    return frozenset(models) if isinstance(models, dict) else frozenset()
 
 
 def api_key_billing(environ=None):
