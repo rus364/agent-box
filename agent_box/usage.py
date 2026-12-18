@@ -576,13 +576,13 @@ def _current_claude_rates(rates, now):
 
 
 def claude_usage_from_payload(obj: dict[str, Any]) -> str:
-    """Use native windows together so a redraw represents one session observation."""
+    """Publish current native windows and format any general limits for the redraw."""
     rates = obj.get("rate_limits")
     if not isinstance(rates, dict):
         return ""
     now = time.time()
     current = _current_claude_rates(rates, now)
-    if "five_hour" not in current and "seven_day" not in current:
+    if not current:
         return ""
 
     from . import usage_refresh
@@ -596,6 +596,8 @@ def claude_usage_from_payload(obj: dict[str, Any]) -> str:
     if cached != normalized or now - observed >= publish_age:
         usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE,
                             payload={"data": normalized, "observed_at": now})
+    if "five_hour" not in current and "seven_day" not in current:
+        return ""
     return format_claude_usage(normalized, now)
 
 

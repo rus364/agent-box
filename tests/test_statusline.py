@@ -389,7 +389,6 @@ class RenderTests(unittest.TestCase):
             "absent": {},
             "empty": {"rate_limits": {}},
             "invalid": {"rate_limits": {"five_hour": {**active, "used_percentage": "unknown"}}},
-            "model-only": {"rate_limits": {"seven_day_sonnet": active}},
             "expired": {"rate_limits": {"five_hour": {**active, "resets_at": now}}},
         }
         warm = {"rate_limits": {"five_hour": active}}
@@ -413,6 +412,36 @@ class RenderTests(unittest.TestCase):
                         self.start_refresh.assert_called_once_with(
                             "claude", usage.CLAUDE_USAGE_CACHE.absolute(), environment=None,
                         )
+
+    def test_model_only_claude_payload_is_published_and_uses_passive_quota(self):
+        """Cache native model limits for JSON consumers and keep the redraw's general quota fallback."""
+        self.layout.builtins = ["claude"]
+        now = 1_800_000_000
+        active = {"used_percentage": 25, "resets_at": now + 3600}
+        native = {"rate_limits": {"seven_day_sonnet": active}}
+        warm = {"rate_limits": {"five_hour": active}}
+        publication = mock.call(
+            "claude-payload", usage.CLAUDE_USAGE_CACHE,
+            payload={"data": native, "observed_at": now},
+        )
+        refresh = mock.call("claude", usage.CLAUDE_USAGE_CACHE.absolute(), environment=None)
+        for cache, expected, calls in (
+            (warm, "75/— · 1h0m/—", [publication]),
+            ({}, usage.PLACEHOLDER_USAGE, [publication, refresh]),
+        ):
+            self.start_refresh.reset_mock()
+            with (
+                self.subTest(warm=bool(cache)),
+                mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
+                mock.patch.object(statusline, "git_branch", return_value=""),
+                mock.patch.object(usage.time, "time", return_value=now),
+                mock.patch.object(usage, "_read_usage_cache", return_value=(cache, now)),
+                mock.patch.object(usage, "http_json") as http,
+            ):
+                line = statusline.render(json.dumps(native), now="09:41")
+                self.assertTrue(line.endswith(f" │ {expected}"), line)
+                self.assertEqual(self.start_refresh.call_args_list, calls)
+                http.assert_not_called()
 
     def test_partial_claude_payload_leaves_a_placeholder_without_http_refresh(self):
         """Missing native windows stay empty even when a cached sibling is fresh."""
