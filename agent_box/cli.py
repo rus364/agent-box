@@ -363,6 +363,15 @@ def _hidden(at, value=None) -> bool:
             or at == ("agents", "claude", "statusline", "command") or at[:2] == ("box", "env"))
 
 
+def _hidden_parent(at) -> bool:
+    from . import config_menu
+    for depth in range(1, len(at)):
+        parent = at[:depth]
+        if config_menu.json_field(parent) and _hidden(parent):
+            return True
+    return False
+
+
 def _show_rows(data, path=(), tree=None):
     """``(depth, key, value or None for a heading, dotted path)`` in menu order.
 
@@ -420,6 +429,8 @@ def _masked(value, at):
     from .usage_config import STORAGE
     if at == STORAGE:
         return "<redacted>" if value else {}
+    if _hidden_parent(at):
+        return "<redacted>"
     if not _hidden(at, value) or isinstance(value, (bool, list)):
         # A switch is its own value, and a hidden list holds variable names (box.env.forward).
         return value
@@ -662,7 +673,7 @@ def _checked_global(baseline: dict, proposal: dict):
     for dotted in [*proposal["set"], *proposal["reset"]]:
         path = config_proposal.setting_path(baseline, dotted)
         current = _lookup(baseline, path)
-        if path == ("version",) or _hidden(path):
+        if path == ("version",) or _hidden(path) or _hidden_parent(path):
             raise AgentBoxError(f"config set --global: {dotted} is a credential, environment, installation or execution "
                                 "setting; change it in 'agent-box config'")
         rel = config_menu.external(path)

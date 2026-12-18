@@ -187,6 +187,28 @@ class ConfigDescribeTests(unittest.TestCase):
         self.assertEqual(fields["agents.external_apis.deepseek.claude.default_model"]["choices"], ["", "v4-flash", "v4-pro"])
         self.assertNotIn(config.agents.external_apis["deepseek"].api_key, output)
 
+    def test_external_provider_objects_keep_the_same_show_and_describe_redaction(self):
+        """Provider options and environment objects hide values while session settings stay visible."""
+        config = rich_config()
+        codex = config.agents.external_apis["deepseek"].codex
+        codex.provider_options = {"http_headers": {"X-Site": "private-header-value"}}
+        codex.config = {"web_search": "live"}
+        save_config(config, self.global_file)
+        output, fields = self.describe()
+        prefix = "agents.external_apis.deepseek.codex."
+        self.assertEqual(fields[prefix + "provider_options"]["effective"], {"http_headers": "<redacted>"})
+        self.assertEqual(fields[prefix + "env"]["effective"]["ENDPOINT_ONLY"], "<redacted>")
+        self.assertEqual(fields[prefix + "config"]["effective"], {"web_search": "live"})
+        self.assertNotIn("private-header-value", output)
+
+        with (patch.object(runtime, "k3s_warnings", return_value=[]),
+              patch.object(cli, "_show_notes", return_value={}),
+              contextlib.redirect_stdout(io.StringIO()) as shown):
+            cli.config_command(["show"])
+        self.assertIn('web_search="live"', shown.getvalue())
+        self.assertNotIn("private-header-value", shown.getvalue())
+        self.assertNotIn("private-value", shown.getvalue())
+
     def test_jira_cloud_username_is_discoverable_empty_and_configured(self):
         """Cloud setup needs a discoverable account email while the token stays masked."""
         _, fields = self.describe("tracker.connections.jira.username")

@@ -40,6 +40,7 @@ class Block:
     key: str
     members: dict[str, Segment]
     rotates: bool = False
+    slots: tuple[str, ...] = ()
 
 
 def color_enabled() -> bool:

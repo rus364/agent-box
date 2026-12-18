@@ -58,6 +58,14 @@ def _take_turn(members, previous):
     return available[order[0]], order
 
 
+def _take_slot(block, last):
+    # Keep disabled slots in the cycle so disabling the last member cannot move the cursor.
+    slots = [(key, _digest(key)) for key in block.slots]
+    start = next((index + 1 for index, (_, digest) in enumerate(slots) if digest == last), 0)
+    return next((block.members[key], digest) for key, digest in slots[start:] + slots[:start]
+                if key in block.members)
+
+
 def _advance(blocks, path):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
@@ -87,11 +95,17 @@ def _advance(blocks, path):
         for block in blocks:
             key = _digest(block.key)
             waiting = previous.get(key)
-            if block.rotates and block.members:
+            if block.slots:
+                if block.members:
+                    segment, state[key] = _take_slot(block, waiting)
+                    segments.append(segment)
+                elif isinstance(waiting, str) and len(waiting) == 64:
+                    state[key] = waiting
+            elif block.rotates and block.members:
                 segment, state[key] = _take_turn(block.members, waiting)
                 segments.append(segment)
             else:
-                if (block.rotates or block.key == "custom") and isinstance(waiting, list):
+                if block.key == "custom" and isinstance(waiting, list):
                     state[key] = [turn for turn in waiting[:_MAX_TURNS]
                                   if isinstance(turn, str) and len(turn) == 64]
                 if block.members:

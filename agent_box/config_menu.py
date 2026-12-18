@@ -712,6 +712,9 @@ def editor_mask(path, value):
         valid = not editor_value_error(path, value)
         return lambda text: not valid or text != value
     if field:
+        # Renaming a key must not reveal a prefilled literal header while editing.
+        if field == "provider_options" and "http_headers" in value:
+            return True
         return lambda text: codex_json_hidden(path, text)
     return path != ("agents", "proxy", "username") and secret(path, value)
 

@@ -302,11 +302,8 @@ def collect_usage_blocks(payload=None, *, report=None):
     blocks = []
     for key in layout.rows():
         if key.startswith(GROUP_PREFIX):
-            members = layout.groups[key[len(GROUP_PREFIX):]]
-            # Reordering a configured group takes effect immediately. Toggles
-            # leave the configured order and cursor key intact.
-            cursor = json.dumps([key, members], ensure_ascii=True)
-            blocks.append(Block(cursor, {m: values[m] for m in members if m in values}, rotates=True))
+            slots = tuple(layout.groups[key[len(GROUP_PREFIX):]])
+            blocks.append(Block(key, {m: values[m] for m in slots if m in values}, rotates=True, slots=slots))
         elif key == "custom":
             blocks.append(custom)
         elif key in values:

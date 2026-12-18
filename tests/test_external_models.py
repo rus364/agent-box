@@ -699,6 +699,24 @@ class ExternalModelTests(unittest.TestCase):
         self.assertNotIn('private-header-value', drawn)
         self.assertNotIn('SITE_HEADER', drawn)
 
+    def test_renaming_a_literal_header_key_does_not_unmask_the_editor_or_summary(self):
+        """A key typo must keep a prefilled credential private through cancel and acceptance."""
+        config = rich_config()
+        provider = config.agents.external_apis['deepseek']
+        headers = {'X-Site': 'private-header-value'}
+        provider.codex.provider_options = {'http_headers': headers}
+        path = ('agents', 'external_apis', 'deepseek', 'codex', 'provider_options')
+        remove_s = [curses.KEY_HOME, *[curses.KEY_RIGHT] * len('{"http_header'), curses.KEY_DC]
+        edited, screen = menu_tests.ConfigMenuTests().edit(config, [
+            *self.walk(config, path), *remove_s, '\x1b', '\n',
+            *remove_s, '\n', *['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n',
+        ])
+        self.assertEqual(edited.config.agents.external_apis['deepseek'].codex.provider_options, {'http_header': headers})
+        fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
+        self.assertTrue(fields)
+        self.assertTrue(all('****' in field for field in fields))
+        self.assertNotIn('private-header-value', '\n'.join(screen.drawn))
+
     def test_provider_options_keep_rejected_auth_fields_masked(self):
         """Pasted Codex auth options stay private and leave the previous draft value available."""
         config = rich_config()

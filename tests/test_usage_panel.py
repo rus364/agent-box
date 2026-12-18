@@ -345,6 +345,52 @@ class UsagePanelTests(unittest.TestCase):
             mock.call(self.blocks.command), mock.call("printf '<8&>'", structured=False),
         ])
 
+    def test_configured_groups_keep_their_place_when_slots_are_disabled_or_reordered(self):
+        """Rotating configured slots keeps each display's last position through layout changes."""
+        layout = {
+            "commands": {"command:reports": {"name": "Reports", "command": "printf D", "enabled": True}},
+            "groups": {
+                "Configured": ["claude", "codex", "mcode", "command:reports"],
+                "Pools": ["agy", "agy-third-party"],
+            },
+        }
+        self.blocks.usage_layout = layout
+        self.blocks.agy_usage = True
+        pools = {"agy": usage_display.Segment("X", ""), "agy-third-party": usage_display.Segment("Y", "")}
+        turns = (
+            ("ABCD", "claude quota", "Gemini X"),
+            ("ABD", "codex quota", "Third-party Y"),
+            ("ABCD", "mcode quota", "Gemini X"),  # C returns to its configured slot.
+            ("ABD", "Reports D", "Third-party Y"),  # The last slot, C, is now disabled.
+            ("", "", "Gemini X"),  # Only the pool group advances.
+            ("ABCD", "claude quota", "Third-party Y"),
+            ("ABCD", "codex quota", "Gemini X"),
+        )
+        with (mock.patch.object(usage, "_agy_display", return_value=pools),
+              mock.patch.dict(os.environ, {"NO_COLOR": "1"})):
+            for enabled, configured, pool in turns:
+                with self.subTest(enabled=enabled, configured=configured):
+                    self.blocks.claude_usage = "A" in enabled
+                    self.blocks.codex_usage = "B" in enabled
+                    self.blocks.mcode_usage = "C" in enabled
+                    layout["commands"]["command:reports"]["enabled"] = "D" in enabled
+                    expected = usage.join_segments(configured, pool)
+                    self.assertEqual(self.cli(), (expected, ""))
+                    self.assertEqual(self.cli("--panel"), (expected, ""))
+                    if not enabled:
+                        self.blocks.agy_usage = False
+                        self.assertEqual(self.cli(), ("", ""))
+                        self.assertEqual(self.cli("--panel"), ("", ""))
+                        self.blocks.agy_usage = True
+
+            layout["groups"]["Configured"] = ["claude", "mcode", "codex", "command:reports"]
+            for configured, pool in (("Reports D", "Third-party Y"), ("claude quota", "Gemini X"),
+                                     ("mcode quota", "Third-party Y"), ("codex quota", "Gemini X")):
+                with self.subTest(reordered=configured):
+                    expected = usage.join_segments(configured, pool)
+                    self.assertEqual(self.cli(), (expected, ""))
+                    self.assertEqual(self.cli("--panel"), (expected, ""))
+
     def test_named_cache_follows_its_command_id_across_layout_changes(self):
         """Only changing a command's text makes its warm result unusable."""
         command = {"name": "Z", "command": "printf A", "enabled": True}

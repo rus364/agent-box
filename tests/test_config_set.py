@@ -1,5 +1,6 @@
 """`config set --project` is how `config ai` agents write; a bad change must never reach the file."""
 import contextlib
+import copy
 import io
 import json
 import os
@@ -8,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import cli, completion, project_config, runtime
+from agent_box import cli, completion, config_proposal, project_config, runtime
+from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 
 
@@ -101,6 +103,50 @@ class ConfigSetTests(unittest.TestCase):
                     # Blaming the file on disk would send the user hunting for a secret that is not there.
                     self.assertIn("proposed change; file unchanged", str(error.exception))
                 self.assertEqual(self.file.read_text(), before)
+
+    def test_global_set_and_reset_refuse_descendants_of_protected_objects(self):
+        """Proposals inherit the redaction of whole provider and environment maps."""
+        config = Config.from_dict({"agents": {"external_apis": {"demo": {
+            "codex": {
+                "provider_options": {"http_headers": {"X-Site": "old-private"}},
+                "env": {"SITE": "old-private"},
+                "config": {"web_search": "live"},
+            },
+            "models": {"example": {"codex": {"env": {"SITE": "old-private"}}}},
+        }}}})
+        prefix = "agents.external_apis.demo."
+        protected = ("codex.provider_options.http_headers.X-Site", "codex.env.SITE",
+                     "models.example.codex.env.SITE")
+        with (patch.object(cli, "effective_config", return_value=config),
+              patch.object(cli, "effective_config_source", return_value={"kind": "host"}),
+              patch.object(config_proposal, "proposal_path", return_value=self.file.with_name("proposal.json")),
+              patch.object(config_proposal, "save") as save):
+            for field in protected:
+                path = prefix + field
+                for args in ((f'{path}="new-private"',), ("--reset", path)):
+                    with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as output:
+                        with self.assertRaisesRegex(AgentBoxError, "is a credential, environment"):
+                            cli.config_command(["set", "--global", *args])
+                        self.assertEqual(output.getvalue(), "")
+            path = prefix + "codex.config.web_search"
+            output = self.run_set("--global", "--dry-run", f'{path}="cached"')
+            self.assertIn(f'- {path} = "live"', output)
+            self.assertIn(f'+ {path} = "cached"', output)
+        save.assert_not_called()
+
+    def test_global_change_lines_redact_protected_descendants(self):
+        """Rendering a change directly cannot expose either version of a protected value."""
+        before = {"agents": {"external_apis": {"demo": {"codex": {
+            "provider_options": {"http_headers": {"X-Site": "old-private"}, "native_list": ["old-private"]},
+        }}}}}
+        after = copy.deepcopy(before)
+        options = after["agents"]["external_apis"]["demo"]["codex"]["provider_options"]
+        options.update(http_headers={"X-Site": "new-private"}, native_list=["new-private"])
+        header = "agents.external_apis.demo.codex.provider_options.http_headers.X-Site"
+        native_list = "agents.external_apis.demo.codex.provider_options.native_list"
+        proposal = {"reset": [header], "set": {native_list: ["new-private"]}}
+        self.assertEqual(cli._change_lines(before, after, proposal),
+                         [f'{sign} {path} = "<redacted>"' for path in (header, native_list) for sign in "-+"])
 
     def test_the_project_scope_is_required_and_the_command_is_documented(self):
         """Global writes arrive separately; a missing scope must not guess one."""
