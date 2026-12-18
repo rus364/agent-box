@@ -22,6 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from subprocess import TimeoutExpired
 from urllib.parse import unquote, urlsplit
 
 from . import pidfd
@@ -1695,7 +1696,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         stdout.flush()
                         stderr.flush()
                         _check_captures(stdout, stderr, result)
-                    except subprocess.TimeoutExpired:
+                    except TimeoutExpired:
                         raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
                     except OSError:
                         raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
