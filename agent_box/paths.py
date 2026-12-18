@@ -249,10 +249,9 @@ def usage_terminal_state() -> Path:
     return HOST_RUNTIME_DIR / "agent-box-usage-terminal"
 
 
-def usage_refresh_lock(cache: Path, *, payload=False) -> Path:
+def usage_refresh_lock(cache: Path) -> Path:
     # Use the cache's filesystem so callbacks sharing it also share refresh leases.
-    suffix = ".payload.lock" if payload else ".lock"
-    return cache.parent / ".agent-box-usage-refresh" / f"{cache.name}{suffix}"
+    return cache.parent / ".agent-box-usage-refresh" / f"{cache.name}.lock"
 
 
 def named_usage_cache(command_id: str) -> Path:

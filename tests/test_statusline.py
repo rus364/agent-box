@@ -373,7 +373,10 @@ class RenderTests(unittest.TestCase):
             line = statusline.render(payload, now="09:41")
         self.assertIn("88/66 · ", line)
         cached.assert_called_once_with("codex")
-        self.assertEqual(self.start_refresh.call_args.args[0], "claude-payload")
+        self.start_refresh.assert_called_once_with(
+            "claude-payload", usage.CLAUDE_USAGE_CACHE,
+            payload={"rate_limits": json.loads(payload)["rate_limits"]},
+        )
 
     def test_unusable_claude_payload_falls_back_to_passive_quota(self):
         """Empty or unusable native limits must leave a warm observation visible and a cold refresh eligible."""
@@ -403,39 +406,61 @@ class RenderTests(unittest.TestCase):
                     http.assert_not_called()
                     if cache:
                         self.start_refresh.assert_not_called()
+                    elif case == "expired":
+                        self.start_refresh.assert_called_once_with(
+                            "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
+                            payload={"windows": ["five_hour"], "native": None},
+                        )
                     else:
                         self.start_refresh.assert_called_once_with(
                             "claude", usage.CLAUDE_USAGE_CACHE.absolute(), environment=None,
                         )
 
-    def test_partial_claude_payload_preserves_current_cached_siblings(self):
-        """A partial payload protects siblings only while the cached observation is fresh."""
+    def test_partial_claude_payload_uses_each_fresh_cached_sibling_until_ttl(self):
+        """Native values win and a fresh sibling keeps its original age."""
         self.layout.builtins = ["claude"]
         now = 1_800_000_000
         short = {"used_percentage": 25, "resets_at": now + 3600}
         weekly = {"used_percentage": 40, "resets_at": now + 172800}
         model = {"used_percentage": 50, "resets_at": now + 172800}
-        native = {"five_hour": short, "seven_day": {**weekly, "resets_at": now}, "seven_day_sonnet": model}
-        cached = {"five_hour": {**short, "used_percentage": 15}, "seven_day": weekly,
-                  "seven_day_sonnet": model}
-        with (
-            mock.patch.dict(os.environ, {"NO_COLOR": "1", "CLAUDE_USAGE_CACHE_TTL": "20"}, clear=True),
-            mock.patch.object(statusline, "git_branch", return_value=""),
-            mock.patch.object(usage.time, "time", return_value=now),
-            mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now - 19)) as read,
-        ):
-            line = statusline.render(json.dumps({"rate_limits": native}), now="09:41")
-            self.assertTrue(line.endswith(" │ 75/— · 1h0m/—"), line)
-            self.start_refresh.assert_not_called()
-            fallback = statusline.render("{}", now="09:41")
-            self.assertTrue(fallback.endswith(" │ 85/60 · 1h0m/2d0h"), fallback)
+        cases = (
+            ("five_hour", short, "seven_day", "75/60 · 1h0m/2d0h", "75/— · 1h0m/—"),
+            ("seven_day", weekly, "five_hour", "75/60 · 1h0m/2d0h", "—/60 · —/2d0h"),
+        )
+        for active, value, expired, warm, cold in cases:
+            native = {active: value, expired: {"resets_at": now}, "seven_day_sonnet": model}
+            cached = {"five_hour": short, "seven_day": weekly, "seven_day_sonnet": model,
+                      active: {**value, "used_percentage": 15}}
+            normalized = {"rate_limits": {active: value, "seven_day_sonnet": model}}
+            payload = json.dumps({"rate_limits": native})
+            self.start_refresh.reset_mock()
+            with (
+                self.subTest(expired=expired),
+                mock.patch.dict(os.environ, {"NO_COLOR": "1", "CLAUDE_USAGE_CACHE_TTL": "20"}, clear=True),
+                mock.patch.object(statusline, "git_branch", return_value=""),
+                mock.patch.object(usage.time, "time", return_value=now),
+                mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now - 19)) as read,
+            ):
+                line = statusline.render(payload, now="09:41")
+                self.assertTrue(line.endswith(f" │ {warm}"), line)
+                self.start_refresh.assert_not_called()
 
-            read.return_value = (cached, now - 20)
-            statusline.render(json.dumps({"rate_limits": native}), now="09:41")
-            self.start_refresh.assert_called_once_with(
-                "claude-payload", usage.CLAUDE_USAGE_CACHE,
-                payload={"rate_limits": {"five_hour": short, "seven_day_sonnet": model}},
-            )
+                read.return_value = (cached, now - 20)
+                line = statusline.render(payload, now="09:41")
+                self.assertTrue(line.endswith(f" │ {cold}"), line)
+                self.start_refresh.assert_called_once_with(
+                    "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
+                    payload={"windows": [expired], "native": normalized},
+                )
+
+                self.start_refresh.reset_mock()
+                read.return_value = (normalized, now)
+                line = statusline.render(payload, now="09:41")
+                self.assertTrue(line.endswith(f" │ {cold}"), line)
+                self.start_refresh.assert_called_once_with(
+                    "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
+                    payload={"windows": [expired], "native": None},
+                )
 
     def test_unparseable_payload_still_renders_a_line(self):
         with (

@@ -165,6 +165,84 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertEqual(observed["windows"][0]["remaining"], 72)
         self.assertEqual(requests, [("/builtin", "Bearer fixture")] * 2)
 
+    def test_expired_native_claude_window_refreshes_behind_a_fresh_partial_cache(self):
+        """A stalled weekly lookup stays passive and cannot lose its result to a partial redraw."""
+        self.configure(enabled=("claude",))
+        now = time.time()
+        short = {"used_percentage": 25, "resets_at": now + 600}
+        partial = {"rate_limits": {"five_hour": short}}
+        expired = {"rate_limits": {**partial["rate_limits"], "seven_day": {"resets_at": now - 1}}}
+        live = {
+            "five_hour": {"utilization": 15, "resets_at": now + 600},
+            "seven_day": {"utilization": 40, "resets_at": now + 86400},
+        }
+        started = threading.Event()
+        release = threading.Event()
+        requests = []
+
+        class Quota(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("Authorization")))
+                started.set()
+                if not release.wait(timeout=10):
+                    self.send_error(504)
+                    return
+                data = json.dumps(live).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                requests.append((self.path, "POST"))
+                self.send_error(405)
+
+            def log_message(self, *args):
+                pass
+
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Quota))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        url = f"http://127.0.0.1:{server.server_port}"
+        original = Path(self.env["CLAUDE_CREDENTIALS_PATH"])
+        original.parent.mkdir()
+        credentials = '{"claudeAiOauth":{"accessToken":"fixture","refreshToken":"fixture","expiresAt":1}}'
+        original.write_text(credentials)
+        baseline = self.root / "baseline.json"
+        baseline.write_text(json.dumps({
+            "CLAUDE_CREDENTIALS_PATH": str(original), "CLAUDE_CODE_CUSTOM_OAUTH_URL": url + "/builtin",
+        }))
+        self.env.update({
+            BASELINE_ENV: str(baseline), "CLAUDE_CREDENTIALS_PATH": str(self.root / "named.json"),
+            "CLAUDE_CODE_CUSTOM_OAUTH_URL": url + "/named", "no_proxy": "127.0.0.1",
+        })
+
+        cache = self.root / "cache/claude-code/rate-limits.json"
+        lease = paths.usage_refresh_lock(cache)
+        self.assertIn("75/—", self.cli("statusline", payload=partial))
+        self.wait_until(lambda: cache.exists() and lease.stat().st_size == 0)
+        self.assertEqual(json.loads(cache.read_text()), partial)
+        self.assertEqual(requests, [])
+
+        self.assertIn("75/—", self.cli("statusline", payload=expired))
+        self.assertTrue(started.wait(timeout=5))
+        self.assertIn("75/—", self.cli("statusline", payload=expired))
+        newer_partial = {"rate_limits": {"five_hour": {**short, "used_percentage": 10}}}
+        self.assertIn("90/—", self.cli("statusline", payload=newer_partial))
+        self.assertEqual(json.loads(cache.read_text()), partial)
+        self.assertEqual(requests, [("/builtin/api/oauth/usage", "Bearer fixture")])
+
+        release.set()
+        self.wait_until(lambda: json.loads(cache.read_text()) == live)
+        observed = cache.stat().st_mtime_ns
+        self.assertIn("75/60", self.cli("statusline", payload=expired))
+        self.assertIn("85/60", self.cli("statusline"))
+        self.assertEqual(cache.stat().st_mtime_ns, observed)
+        self.assertEqual(requests, [("/builtin/api/oauth/usage", "Bearer fixture")])
+        self.assertEqual(original.read_text(), credentials)
+
     def test_native_claude_quota_renders_with_the_cache_directory_locked(self):
         """Publishing native quota must not wait on an atomic cache writer's lock."""
         import fcntl

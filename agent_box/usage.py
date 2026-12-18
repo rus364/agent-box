@@ -33,7 +33,8 @@ PROVIDERS = ("codex", "claude", "mcode", "agy")
 PLACEHOLDER_USAGE = "—/— · —/—"
 #: Where Claude usage is cached, whether it arrived over OAuth or in a
 #: status-line payload. Both writers and the reader share this one path.
-CLAUDE_USAGE_CACHE = XDG_CACHE_HOME / "claude-code/rate-limits.json"
+_CLAUDE_CACHE_FILE = "claude-code/rate-limits.json"
+CLAUDE_USAGE_CACHE = XDG_CACHE_HOME / _CLAUDE_CACHE_FILE
 STATUSLINE_SEPARATOR = usage_display.SEPARATOR
 CONTEXT_COLOR = usage_display.ansi_color(usage_display.CONTEXT)
 PROVIDER_COLORS = {provider: usage_display.ansi_color(color)
@@ -52,6 +53,7 @@ _CUSTOM_CACHE_MISS = object()
 CUSTOM_HEADER = "agent-box-usage-v1"
 CUSTOM_MINIMAX_ID = "minimax"
 _CUSTOM_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_CLAUDE_DISPLAY_WINDOWS = {"five_hour", "seven_day"}
 _CLAUDE_MODEL_WINDOW = re.compile(r"seven_day_[a-zA-Z0-9_-]{1,64}")
 
 
@@ -565,7 +567,7 @@ def codex_usage(*, report=None) -> str:
 def _current_claude_rates(rates, now):
     current = {}
     for name, window in rates.items():
-        supported = name in ("five_hour", "seven_day") or _CLAUDE_MODEL_WINDOW.fullmatch(name)
+        supported = name in _CLAUDE_DISPLAY_WINDOWS or _CLAUDE_MODEL_WINDOW.fullmatch(name)
         if not supported or not isinstance(window, dict):
             continue
         used = window.get("used_percentage", window.get("utilization"))
@@ -586,25 +588,63 @@ def _covers_cached_claude_rates(rates, cached, observed, now):
         return False
 
 
+def _fresh_claude_rates(cached, observed, now, *, environment=None):
+    try:
+        if now - observed < _usage_cache_ttl("claude", environment=environment):
+            return _current_claude_rates(normalize_claude_usage(cached)["rate_limits"], now)
+    except ValueError:
+        pass
+    return {}
+
+
 def claude_usage_from_payload(obj: dict[str, Any]) -> str:
-    """Show the running session's own quota and publish it outside the callback."""
+    """Resolve the two display windows independently and publish native observations."""
     rates = obj.get("rate_limits")
     if not isinstance(rates, dict):
         return ""
     now = time.time()
     current = _current_claude_rates(rates, now)
-    if "five_hour" not in current and "seven_day" not in current:
+    active = _CLAUDE_DISPLAY_WINDOWS & current.keys()
+    expired = {
+        name for name in _CLAUDE_DISPLAY_WINDOWS if isinstance(window := rates.get(name), dict)
+        and (reset := parse_epoch(window.get("resets_at"))) is not None and reset <= now
+    }
+    if not active and not expired:
         return ""
 
     from . import usage_refresh
+    from .external_launch import BASELINE_ENV, builtin_environment
 
     normalized = {"rate_limits": current}
     cached, observed = _read_usage_cache(CLAUDE_USAGE_CACHE, bounded=True)
-    # Keep current cached siblings at their original cache age.
-    if cached != normalized or now - observed >= 30:
-        if _covers_cached_claude_rates(current, cached, observed, now):
-            usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE, payload=normalized)
-    return format_claude_usage(normalized, now)
+    # Preserve fresh siblings and publish only data observed in the payload.
+    publish = active and (cached != normalized or now - observed >= 30) and (
+        _covers_cached_claude_rates(current, cached, observed, now)
+    )
+    displayed = current
+    if active != _CLAUDE_DISPLAY_WINDOWS:
+        try:
+            environment = builtin_environment(os.environ) if os.environ.get(BASELINE_ENV) else None
+        except AgentBoxError:
+            # A broken named connection baseline cannot authorize a lookup.
+            pass
+        else:
+            cache = CLAUDE_USAGE_CACHE
+            if environment is not None:
+                cache = env_path("XDG_CACHE_HOME", paths.HOST_HOME / ".cache", environment) / _CLAUDE_CACHE_FILE
+            if cache != CLAUDE_USAGE_CACHE:
+                cached, observed = _read_usage_cache(cache, bounded=True)
+            displayed = _fresh_claude_rates(cached, observed, now, environment=environment) | current
+            if missing := expired - displayed.keys():
+                # Keep the partial publication and its lookup under one lease.
+                native = normalized if publish and cache == CLAUDE_USAGE_CACHE else None
+                usage_refresh.start("claude", cache, environment=environment,
+                                    payload={"windows": sorted(missing), "native": native})
+                if native is not None:
+                    publish = False
+    if publish:
+        usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE, payload=normalized)
+    return format_claude_usage({"rate_limits": displayed}, now)
 
 
 def claude_usage(*, allow_refresh=True, report=None) -> str:
@@ -859,8 +899,9 @@ def current_window(window, now):
     return bool(window.get("unlimited") or window.get("unstarted") or window["reset_at"] > now)
 
 
-def _usage_cache_ttl(provider):
-    return int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
+def _usage_cache_ttl(provider, *, environment=None):
+    environment = os.environ if environment is None else environment
+    return int(environment.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
 
 
 def _read_usage_cache(cache, *, bounded=False):

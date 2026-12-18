@@ -26,7 +26,8 @@ def _expire(signum, frame):
 def start(source, cache, *, environment=None, payload=None):
     """Hand one nonblocking cache lease to a child with its own stdio."""
     cache = cache.absolute()
-    lock = paths.usage_refresh_lock(cache, payload=payload is not None)
+    # Serialize Claude's native publication with its quota lookup.
+    lock = paths.usage_refresh_lock(cache)
     fd = data_fd = None
     try:
         lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -79,6 +80,26 @@ def start(source, cache, *, environment=None, payload=None):
             os.close(fd)
 
 
+def _refresh_claude_windows(cache, payload_fd, queued_at):
+    def covered():
+        cached, observed = usage._read_usage_cache(cache, bounded=True)
+        return needed <= usage._fresh_claude_rates(cached, observed, time.time()).keys()
+
+    if cache != usage.CLAUDE_USAGE_CACHE.absolute():
+        return True
+    with os.fdopen(payload_fd) as stream:
+        request = json.load(stream)
+    needed = set(request["windows"])
+    if covered():
+        return True
+    if native := request["native"]:
+        usage._write_background_usage_cache(cache, native, queued_at, claude_payload=True)
+    # A recent partial observation can satisfy the generic freshness check.
+    usage.usage_snapshot("claude", no_cache=True, allow_refresh=False, _background=True)
+    # Back off if the provider still has no current value for the requested window.
+    return covered()
+
+
 def _refresh(source, cache, payload_fd, *, queued_at):
     layout = usage.configured_usage_layout()
     if source == "claude-payload":
@@ -96,6 +117,8 @@ def _refresh(source, cache, payload_fd, *, queued_at):
         usage._refresh_command_usage(cache, command, fingerprint, structured=structured)
         value, _ = usage._cached_command_usage(cache, fingerprint, structured=structured)
         return value is not usage._CUSTOM_CACHE_MISS
+    if source == "claude" and payload_fd is not None:
+        return _refresh_claude_windows(cache, payload_fd, queued_at)
     if source in ("claude", "codex", "mcode"):
         snapshot = usage.usage_snapshot(source, allow_refresh=False, _cache_only=True)
         if snapshot.get("refresh_cache") != str(cache):
@@ -107,7 +130,7 @@ def _refresh(source, cache, payload_fd, *, queued_at):
 
 def main(source, cache, lease, payload_fd=None):
     cache, fd = Path(cache), int(lease)
-    lock = paths.usage_refresh_lock(cache, payload=source == "claude-payload")
+    lock = paths.usage_refresh_lock(cache)
     lease_info = os.fstat(fd)
     if not os.path.samestat(os.stat(lock, follow_symlinks=False), lease_info):
         return
