@@ -162,6 +162,9 @@ def box_policy(root, workspace):
         raise AgentBoxError("running workspace has no readable creation policy; stop and relaunch")
     try:
         policy = runtime.read_box_policy(root, policy_id)["box"]
+        # Config parsing defaults a malformed flag to off, which would skip the runtime match.
+        if not isinstance(policy["k3s"]["enabled"], bool):
+            raise ValueError()
         shared = _shares_cluster(root, policy)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         raise AgentBoxError("cannot read the running workspace box's creation policy; stop and relaunch") from None
