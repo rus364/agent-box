@@ -532,10 +532,11 @@ values, strips nonprintable characters and trims values to 40 characters.
 A command can supply up to eight usable entries. Optional `color` values are
 `magenta`, `green`, `red`, `indigo`, `orange`, `cyan`, `olive` and
 `slate`. The first usable entry to request a color keeps it. Agent-box
-assigns the remaining colors in palette order to entries with missing,
-unknown or repeated colors. Cached values keep their assigned colors. A
-single plain value uses magenta. In plain output, structured values include
-their IDs.
+reuses assigned colors by ID for the same command when a color request is
+missing, unknown or repeated. It fills any gaps in palette order. The cache
+remembers up to eight IDs across refresh failures and missing rows, with
+current IDs taking priority when space runs out. A single plain value uses
+magenta. In plain output, structured values include their IDs.
 
 The command runs as a shell command in the environment drawing the display.
 It has five seconds and an 8 KiB stdout limit. Results, including failures,

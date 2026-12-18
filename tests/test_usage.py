@@ -416,6 +416,75 @@ class CustomUsageTests(unittest.TestCase):
         with mock.patch.object(usage, "run_custom_command", side_effect=AssertionError("missed warm cache")):
             self.assertEqual(self._custom(command), values)
 
+    def test_custom_colors_survive_missing_rows_failed_refresh_and_reordering(self):
+        """A missing value keeps its color across a refresh failure while there is room."""
+        import json
+        import shlex
+
+        source = self.root / "values"
+        command = f"cat {shlex.quote(str(source))}"
+        cache = usage.CUSTOM_USAGE_CACHE
+
+        def refresh(*ids):
+            if cache.exists():
+                os.utime(cache, (0, 0))
+            if not ids:
+                source.unlink()
+                self.assertEqual(self._custom(command), usage.CUSTOM_PLACEHOLDER)
+                self.assertEqual(self._custom(command), usage.CUSTOM_PLACEHOLDER)
+                return {}
+            rows = [{"id": key, "text": key} for key in ids]
+            source.write_text(f"{usage.CUSTOM_HEADER}\n{json.dumps(rows)}\n")
+            values = self._custom(command)
+            self.assertEqual([row["id"] for row in values], list(ids))
+            return {row["id"]: row["color"] for row in values}
+
+        original = refresh("builds", "reports")
+        self.assertEqual(refresh("reports"), {"reports": original["reports"]})
+        refresh()
+        self.assertEqual(refresh("logs", "reports"), {"logs": "red", "reports": original["reports"]})
+        self.assertEqual(refresh("reports", "builds", "logs"), {**original, "logs": "red"})
+
+        full = refresh("reports", *(f"job-{index}" for index in range(7)))
+        self.assertEqual(full["reports"], original["reports"])
+        self.assertEqual(len(set(full.values())), 8)
+        self.assertEqual(set(json.loads(cache.read_text())["colors"]), set(full))
+
+    def test_explicit_custom_color_overrides_cached_automatic_color(self):
+        """A later explicit request takes priority, and other assignments stay distinct."""
+        command = "quota fixture"
+        builds = {"id": "builds", "text": "builds"}
+        reports = {"id": "reports", "text": "reports"}
+        with mock.patch.object(usage, "run_custom_command", return_value=[builds, reports]):
+            self.assertEqual([row["color"] for row in self._custom(command)], ["magenta", "green"])
+
+        os.utime(usage.CUSTOM_USAGE_CACHE, (0, 0))
+        with mock.patch.object(usage, "run_custom_command",
+                               return_value=[builds, {**reports, "color": "magenta"}]):
+            expected = [{**builds, "color": "green"}, {**reports, "color": "magenta"}]
+            self.assertEqual(self._custom(command), expected)
+            self.assertEqual(self._custom(command), expected)
+
+    def test_expired_cache_ignores_invalid_custom_color_hints(self):
+        """Only valid, unique palette hints can reserve colors on refresh."""
+        import json
+
+        command = "quota fixture"
+        cache = usage.CUSTOM_USAGE_CACHE
+        cache.parent.mkdir()
+        cache.write_text(json.dumps({
+            "command": usage._command_key(command),
+            "values": [{"id": "reports", "text": "stale", "color": "slate"}],
+            "colors": {"INVALID": "magenta", "reports": ["red"], "empty": "#123456",
+                       "builds": "green", "other": "green"},
+        }))
+        os.utime(cache, (0, 0))
+        rows = [{"id": key, "text": key} for key in ("reports", "other")]
+        with mock.patch.object(usage, "run_custom_command", return_value=rows):
+            self.assertEqual(self._custom(command), [
+                {**rows[0], "color": "magenta"}, {**rows[1], "color": "red"},
+            ])
+
     def test_failures_are_cached_so_a_slow_command_does_not_stall_every_redraw(self):
         runs = self.root / "runs"
         command = f"echo run >> {runs}; exit 1"

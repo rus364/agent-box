@@ -50,6 +50,7 @@ CUSTOM_USAGE_CACHE = XDG_CACHE_HOME / "agent-box/usage-command.json"
 _CUSTOM_CACHE_MISS = object()
 CUSTOM_HEADER = "agent-box-usage-v1"
 CUSTOM_MINIMAX_ID = "minimax"
+_CUSTOM_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -78,14 +79,6 @@ def refresh_request(url, body):
         raise AgentBoxError("Claude token refresh failed: network error") from None
     except ValueError:
         raise AgentBoxError("Claude token refresh returned an invalid response") from None
-
-
-def cache_fresh(path: Path, ttl: int) -> bool:
-    try:
-        st = path.stat()
-        return st.st_size > 0 and time.time() - st.st_mtime < ttl
-    except OSError:
-        return False
 
 
 def compact_time(seconds: float) -> str:
@@ -326,35 +319,53 @@ def custom_usage(command=None, *, report=None):
         return ""
     cache = CUSTOM_USAGE_CACHE
     key = _command_key(command)
-    value = _cached_custom_usage(cache, key)
+    value, _ = _cached_custom_usage(cache, key)
     if value is _CUSTOM_CACHE_MISS:
         try:
             value = _refresh_custom_usage(cache, command, key)
         except TimeoutError:
-            value = _cached_custom_usage(cache, key)
+            value, _ = _cached_custom_usage(cache, key)
             if value is _CUSTOM_CACHE_MISS:
                 if report is not None:
                     report("Custom usage refresh is busy. Retry after the current command finishes.")
                 return CUSTOM_PLACEHOLDER
         except (OSError, AgentBoxError):
-            value = run_custom_command(command)
+            value, _ = _custom_values(run_custom_command(command), {})
     return _custom_result(value, report)
 
 
-def _cached_custom_usage(cache, key):
+def _cached_custom_usage(cache, key, *, keep_colors=False):
     try:
         with open(cache, encoding="utf-8",
                   opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
             info = os.fstat(stream.fileno())
-            if stat.S_ISREG(info.st_mode) and time.time() - info.st_mtime < CUSTOM_CACHE_TTL:
-                cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 2))
-                if isinstance(cached, dict) and cached.get("command") == key and "values" in cached:
-                    value = cached["values"]
-                    if value is None or (value := _custom_values(value)):
-                        return value
+            fresh = time.time() - info.st_mtime < CUSTOM_CACHE_TTL
+            if not stat.S_ISREG(info.st_mode) or not (fresh or keep_colors):
+                return _CUSTOM_CACHE_MISS, {}
+            cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 2))
+            if not isinstance(cached, dict) or cached.get("command") != key:
+                return _CUSTOM_CACHE_MISS, {}
+            if fresh and "values" in cached:
+                if cached["values"] is None:
+                    return None, {}
+                value, _ = _custom_values(cached["values"], {})
+                if value:
+                    return value, {}
+            if keep_colors:
+                return _CUSTOM_CACHE_MISS, _cached_custom_colors(cached.get("colors"))
     except (OSError, ValueError, RecursionError):
         pass
-    return _CUSTOM_CACHE_MISS
+    return _CUSTOM_CACHE_MISS, {}
+
+
+def _cached_custom_colors(hints):
+    colors = {}
+    if isinstance(hints, dict):
+        for key, color in hints.items():
+            if (_CUSTOM_ID.fullmatch(key) and isinstance(color, str)
+                    and color in usage_display.CUSTOM and color not in colors.values()):
+                colors[key] = color
+    return colors
 
 
 def _refresh_custom_usage(cache, command, key):
@@ -364,11 +375,11 @@ def _refresh_custom_usage(cache, command, key):
     # Cache publication replaces the data inode, so refreshes share a separate lock.
     lock = cache.with_name(f".{cache.name}.locks") / "refresh"
     with host_coordination_lock(lock, timeout=CUSTOM_TIMEOUT_SECONDS + 1):
-        value = _cached_custom_usage(cache, key)
+        value, colors = _cached_custom_usage(cache, key, keep_colors=True)
         if value is _CUSTOM_CACHE_MISS:
-            value = run_custom_command(command)
+            value, colors = _custom_values(run_custom_command(command), colors)
             try:
-                atomic_write_json(cache, {"command": key, "values": value}, 0o600)
+                atomic_write_json(cache, {"command": key, "values": value, "colors": colors}, 0o600)
             except OSError:
                 pass
         return value
@@ -389,36 +400,53 @@ def _custom_text(value):
     return text if len(text) <= CUSTOM_MAX_WIDTH else text[:CUSTOM_MAX_WIDTH - 1] + "…"
 
 
-def _custom_values(value):
+def _custom_values(value, colors):
     if isinstance(value, str):
-        return _custom_text(value)
+        return _custom_text(value) or None, colors
     if not isinstance(value, list):
-        return []
-    values, seen, reserved = [], set(), set()
+        return None, colors
+    values, assignments, reserved = [], {}, set()
     palette = usage_display.CUSTOM
     for row in value:
         if not isinstance(row, dict):
             continue
         key = row.get("id")
         text = _custom_text(row.get("text"))
-        if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", key) or key in seen or not text:
+        if not isinstance(key, str) or not _CUSTOM_ID.fullmatch(key) or key in assignments or not text:
             continue
         color = row.get("color")
         if isinstance(color, str) and color in palette and color not in reserved:
             reserved.add(color)
         else:
             color = None
-        values.append({"id": key, "text": text, "color": color})
-        seen.add(key)
+        values.append({"id": key, "text": text})
+        assignments[key] = color
         if len(values) == CUSTOM_MAX_SEGMENTS:
             break
 
-    # Reserve requested colors so automatic picks cannot override later requests.
+    if not values:
+        return None, colors
+
+    # Give live IDs first claim on cache slots, then carry missing IDs if they fit.
+    for key in colors:
+        if len(assignments) == CUSTOM_MAX_SEGMENTS:
+            break
+        assignments.setdefault(key, None)
+
+    # Explicit requests already hold their colors. Reuse the remaining hints
+    # before picking colors for new IDs or IDs displaced by a request.
+    for key, requested in assignments.items():
+        color = colors.get(key)
+        if requested is None and color is not None and color not in reserved:
+            assignments[key] = color
+            reserved.add(color)
     unused = (color for color in palette if color not in reserved)
+    for key, color in assignments.items():
+        if color is None:
+            assignments[key] = next(unused)
     for row in values:
-        if row["color"] is None:
-            row["color"] = next(unused)
-    return values
+        row["color"] = assignments[row["id"]]
+    return values, assignments
 
 
 def run_custom_command(command):
@@ -457,10 +485,10 @@ def run_custom_command(command):
     if line.strip() == CUSTOM_HEADER:
         try:
             records = json.loads(body[0] if body else "")
-            return (_custom_values(records) or None) if isinstance(records, list) else None
+            return records if isinstance(records, list) else None
         except (ValueError, RecursionError):
             return None
-    return _custom_text(line) or None
+    return line
 
 
 def parse_payload(payload: str) -> dict[str, Any]:
