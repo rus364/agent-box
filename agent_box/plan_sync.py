@@ -104,6 +104,10 @@ def last_result(root, task, scope):
         records = result.pop("tool_diagnostics")
         if isinstance(records, list) and (safe := [row for data in records if (row := diagnostic_fields(data))]):
             result["tool_diagnostics"] = safe
+    if "provider_tool_issues" in result:
+        from .provider_runner import tool_issue_fields
+        if issues := tool_issue_fields(result.pop("provider_tool_issues")):
+            result["provider_tool_issues"] = issues
     if result.get("status") not in (*PENDING, "UPDATED", "UNCHANGED", "REQUIRED"):
         # Preserve the file until the coordinator has checked any previous tracker writes.
         return {**result, "status": "ERROR", "record_error": "Missing or invalid plan sync status"}

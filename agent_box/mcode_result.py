@@ -83,7 +83,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                     call = item.get("toolCall")
                     name = call.get("name") if isinstance(call, dict) else None
                     if not isinstance(name, str) or name not in allowed_tools:
-                        note_tool_issue(metadata, "out_of_scope")
+                        note_tool_issue(metadata, "out_of_scope", name)
                         denial = "MiniMax attempted a tool outside the role"
                     elif kind == "item.completed" and call.get("status") != 2:
                         note_tool_issue(metadata, "operation_failed", name)

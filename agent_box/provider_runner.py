@@ -111,11 +111,13 @@ def note_tool_issue(metadata, category, name=None):
 
     if category not in ("out_of_scope", "operation_failed", "operation_incomplete", "permission_denied"):
         return
-    if isinstance(name, str):
-        name = name.removeprefix("mcp__scope__")
     item = {"category": category}
-    if name in DIAGNOSTIC_TOOLS:
-        item["tool"] = name
+    if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", name):
+        scoped_name = name.removeprefix("mcp__scope__")
+        if scoped_name in DIAGNOSTIC_TOOLS:
+            item["tool"] = scoped_name
+        elif category == "out_of_scope":
+            item["tool"] = name
     issues = metadata.setdefault("provider_tool_issues", [])
     if item not in issues and len(issues) < 20:
         issues.append(item)
@@ -762,18 +764,21 @@ def _extract_sync_report(provider, output, *, metadata=None):
     return report
 
 
+def tool_issue_fields(items):
+    safe = {}
+    if isinstance(items, list):
+        for item in items[:20]:
+            if isinstance(item, dict):
+                note_tool_issue(safe, item.get("category"), item.get("tool"))
+    return safe.get("provider_tool_issues")
+
+
 def recovered_tool_issues(private):
     """Read the bounded diagnostic receipt without opening a provider capture."""
     from .role_tools import open_private_file
 
-    safe = {}
     with contextlib.suppress(OSError, ValueError, RecursionError), open_private_file(private / "provider-tool-issues") as stream:
-        items = json.loads(stream.read(4096))
-        if isinstance(items, list):
-            for item in items[:20]:
-                if isinstance(item, dict):
-                    note_tool_issue(safe, item.get("category"), item.get("tool"))
-    return safe.get("provider_tool_issues")
+        return tool_issue_fields(json.loads(stream.read(4096)))
 
 
 def recovered_sync_report(recovery):
@@ -1115,7 +1120,7 @@ def codex_usage(stream, *, scope_tools=None):
             if kind == "item.completed" and isinstance(index, str):
                 active.pop(index, None)
             if item.get("server") != "scope":
-                note_tool_issue(issues, "out_of_scope")
+                note_tool_issue(issues, "out_of_scope", name)
             elif not isinstance(name, str):
                 note_tool_issue(issues, "operation_incomplete")
             elif f"mcp__scope__{name}" not in scope_tools:
@@ -1512,9 +1517,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             return evidence
 
         def record(exc, stdout=None, stderr=None):
-            if scoped and role == "worker" and (entries := role_tools.read_diagnostics(private)):
-                metadata["tool_diagnostics"] = [{key: item[key] for key in ("tool", "code")} for item in entries]
-                if exc.category == "denied":
+            if scoped and role != "sync" and (entries := role_tools.read_diagnostics(private)):
+                metadata["tool_diagnostics"] = [
+                    {key: item[key] for key in ("tool", "code", "path") if key in item} for item in entries
+                ]
+                if role == "worker" and exc.category == "denied":
                     refusals = dict.fromkeys(
                         item["message"] for item in entries
                         if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
@@ -1656,16 +1663,15 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             return issues.get("provider_tool_issues", [])
 
         recovery = None
-        capture_tool_issues = scoped and role in ("worker", "sync")
-        stream_diagnostics = capture_tool_issues and (mini or antigravity)
+        stream_diagnostics = scoped and (mini or antigravity)
         with capture("stdout") as stdout, capture("stderr") as stderr:
             counters = None
             parsed = False
             sampled_bytes, next_sample, saved_issues = 0, 0.0, []
 
             def checkpoint_tool_issues():
-                # Confidential captures are anonymous. Save only categories while
-                # the launcher is alive, and cap repeated parsing to a fixed prefix.
+                # Confidential captures are anonymous. Save bounded tool metadata
+                # while the launcher is alive and cap parsing to a fixed prefix.
                 nonlocal sampled_bytes, next_sample, saved_issues
                 now = time.monotonic()
                 if now < next_sample:
@@ -1840,7 +1846,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
-                if capture_tool_issues and not parsed:
+                if scoped and not parsed:
                     # A timeout or interruption can leave tool events without a validated response.
                     issues = saved_issues
                     with contextlib.suppress(OSError, UnicodeError):

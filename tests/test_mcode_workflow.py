@@ -162,13 +162,15 @@ class MiniMaxTests(unittest.TestCase):
                 mcode_result.final_message(io.BytesIO(data), code, model, set(), {})
 
     def test_successful_sync_envelope_does_not_erase_safe_failed_tool_evidence(self):
-        """MiniMax can exit zero after a failed operation even with an UPDATED answer."""
+        """Exit zero still preserves a denial, using tool identifiers without recording tool arguments."""
         model = {"modelId": "fixture"}
-        for name, status, category, reason in (
-                ("mcp__scope__tracker", 3, "operation_failed", "scoped tool operation failed"),
-                ("mcp__scope__tracker", None, "operation_incomplete", "scoped tool operation incomplete"),
-                ("secret-tool-name", 3, "out_of_scope", "tool outside role scope")):
-            with self.subTest(category=category):
+        for name, status, category, reason, reported in (
+                ("mcp__scope__tracker", 3, "operation_failed", "scoped tool operation failed", "tracker"),
+                ("mcp__scope__tracker", None, "operation_incomplete", "scoped tool operation incomplete", "tracker"),
+                ("ungranted.tool", 3, "out_of_scope", "tool outside role scope", "ungranted.tool"),
+                ("secret\nargument", 3, "out_of_scope", "tool outside role scope", None),
+                ("secret-" + "x" * 64, 3, "out_of_scope", "tool outside role scope", None)):
+            with self.subTest(name=name, category=category):
                 rows = events(model, "Sync: UPDATED")
                 seed = rows[3]
                 tool = dict(id="tool", type="tool_call", toolCall=dict(name=name, arguments="secret-input"))
@@ -188,8 +190,8 @@ class MiniMaxTests(unittest.TestCase):
                 self.assertFalse(caught.exception.before_work)
                 self.assertEqual(reports, ["Sync: UPDATED"])
                 expected = {"category": category}
-                if category != "out_of_scope":
-                    expected["tool"] = "tracker"
+                if reported:
+                    expected["tool"] = reported
                 self.assertEqual(metadata["provider_tool_issues"], [expected])
                 self.assertNotIn("secret", str(metadata))
 
@@ -336,6 +338,46 @@ class MiniMaxTests(unittest.TestCase):
             private = (root / "tool-diagnostics.jsonl").read_text()
             for secret in ("APP-42", "private error"):
                 self.assertNotIn(secret, private)
+
+    def test_scope_refusals_hide_protected_and_malformed_paths_and_report_move_destination(self):
+        """Denied operations reveal only a safe, base-relative path or a fixed reason."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "checkout"
+            root.mkdir()
+            evidence = base / "evidence"
+            evidence.mkdir()
+            source = root / "source.txt"
+            source.write_text("source contents")
+            protected = root / "private-directory"
+            nonprintable = "docs/private\nargument"
+            long_path = "docs/" + "é" * 81
+            calls = [
+                ("inspect_path", {"entry": str(root / ".git/private-ref")}, "protected path"),
+                ("inspect_path", {"entry": str(protected / "private-entry")}, "protected path"),
+                ("inspect_path", {"entry": "../private-neighbor"}, "protected path"),
+                ("save_file", {"entry": ".agent-box.json", "text": "private body"}, "protected path"),
+                ("save_file", {"entry": str(evidence / "page.txt"), "text": "private body"}, "page.txt"),
+                ("save_file", {"entry": "docs/café.txt", "text": "private body"}, "docs/café.txt"),
+                ("save_file", {"entry": nonprintable, "text": "private body"}, "invalid path"),
+                ("save_file", {"entry": long_path, "text": "private body"}, "invalid path"),
+                ("move_file", {"entry": "source.txt", "destination": "docs/denied.txt"}, "docs/denied.txt"),
+            ]
+            requests = "\n".join(json.dumps(dict(id=i, method="tools/call", params=dict(name=name, arguments=args)))
+                                 for i, (name, args, _) in enumerate(calls))
+            scope = dict(role="worker", root=str(root), paths=[str(evidence)], protected=[str(protected)],
+                         evidence_protected=[], failed=str(base / "tool-failed"), assignment={"writes": ["source.txt"]})
+            replies = io.StringIO()
+            with patch.multiple(role_tools.sys, stdin=io.StringIO(requests), stdout=replies):
+                role_tools.serve(scope)
+            self.assertTrue(all(json.loads(line)["result"]["isError"] for line in replies.getvalue().splitlines()))
+            self.assertEqual(source.read_text(), "source contents")
+            rows = role_tools.read_diagnostics(base)
+            self.assertEqual([(row["tool"], row["code"], row["path"]) for row in rows],
+                             [(name, "path_outside_scope", path) for name, _, path in calls])
+            private = (base / "tool-diagnostics.jsonl").read_text()
+            for hidden in (str(base), "private", ".agent-box.json", "source contents", "é" * 81):
+                self.assertNotIn(hidden, private)
 
     def test_scope_diagnostic_reader_rejects_links_and_untrusted_fields(self):
         """Even a malformed diagnostic file cannot expose arbitrary text or block on a FIFO."""

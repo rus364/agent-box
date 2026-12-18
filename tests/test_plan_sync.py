@@ -1154,7 +1154,9 @@ sys.exit(fixture["exit_code"])
                    "arguments": {"task": "private-test-id"}}
         history = dict(tracker, tool="history", id="second")
         save_file = dict(tracker, tool="save_file", id="third")
+        foreign = dict(tracker, server="other", tool="ungranted.tool", id="fourth")
         rows = [{"type": "item.started", "item": tracker},
+                {"type": "item.completed", "item": foreign},
                 {"type": "item.started", "item": history},
                 {"type": "item.started", "item": save_file},
                 {"type": "item.completed", "item": dict(save_file, status="failed")},
@@ -1164,11 +1166,45 @@ sys.exit(fixture["exit_code"])
         diagnostic = provider_runner.codex_usage(stream, scope_tools=names("sync"))
         self.assertTrue(diagnostic["scope_failed"])
         self.assertEqual(diagnostic["provider_tool_issues"], [
+            {"category": "out_of_scope", "tool": "ungranted.tool"},
             {"category": "out_of_scope", "tool": "save_file"},
             {"category": "operation_failed", "tool": "tracker"},
             {"category": "operation_incomplete", "tool": "history"},
         ])
         self.assertNotIn("private-test-id", repr(diagnostic))
+
+    def test_inspect_names_sync_refusals_without_saving_provider_streams(self):
+        """A failed sync remains diagnosable after its private provider captures are gone."""
+        base = Path(self.directory.name) / "scope-refusal"
+        outside = str(base / "private-location")
+        calls = [("inspect_path", {"entry": outside})]
+        denials = [
+            {"tool_name": "unknown.tool", "tool_input": {"text": "private tracker contents"}},
+            {"tool_name": "secret\nargument"},
+        ]
+        with self.claude_sync_fixture(base, calls, "Sync: UNCHANGED", denied=(0,),
+                                      result_fields={"permission_denials": denials}):
+            with self.assertRaises(AgentBoxError) as caught:
+                self.run_workflow("sync", "1", "--managed")
+            inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+        self.assertEqual(inspected["status"], "ERROR")
+        paths = [{"tool": "inspect_path", "code": "path_outside_scope",
+                  "message": "File operation is outside the assigned scope", "path": "outside the checkout"}]
+        issues = [{"category": "out_of_scope", "tool": "unknown.tool"}, {"category": "out_of_scope"}]
+        self.assertEqual(inspected["tool_diagnostics"], paths)
+        self.assertEqual(inspected["provider_tool_issues"], issues)
+        message = str(caught.exception)
+        self.assertIn('"path": "outside the checkout"', message)
+        self.assertIn('"tool": "unknown.tool"', message)
+        artifact, = (provider_runner.WORKFLOW_STATE / "provider-failures").glob("*.json")
+        archive = json.loads(artifact.read_text())
+        self.assertEqual(archive["streams"], {})
+        self.assertEqual(archive["metadata"]["tool_diagnostics"], paths)
+        self.assertEqual(archive["metadata"]["provider_tool_issues"], issues)
+        for hidden in (outside, "private-location", "private tracker contents", "secret"):
+            self.assertNotIn(hidden, message)
+            self.assertNotIn(hidden, json.dumps(inspected))
+            self.assertNotIn(hidden, json.dumps(archive))
 
     def test_success_report_after_confirmed_write_and_denial_requires_reconciliation(self):
         """An exit-zero report after a denied call retains exactly one confirmed journal."""
@@ -1181,7 +1217,7 @@ sys.exit(fixture["exit_code"])
                  ("save_file", dict(entry="private-arguments", text="private content"))]
         denials = [{"tool_name": "mcp__scope__save_file", "tool_input": {"entry": "private-arguments"}},
                    {"tool_name": "mcp__scope__tracker", "tool_input": {"action": "private-action"}},
-                   {"tool_name": "unexpected-private-name"}]
+                   {"tool_name": "unexpected-tool"}]
         with self.claude_sync_fixture(base, calls, "Sync: UPDATED", denied=(4,),
                                       result_fields={"permission_denials": denials}) as launches:
             with self.assertRaisesRegex(AgentBoxError, "tool_outside_scope"):
@@ -1193,9 +1229,9 @@ sys.exit(fixture["exit_code"])
             self.assertEqual(saved["provider_tool_issues"], [
                 {"category": "out_of_scope", "tool": "save_file"},
                 {"category": "permission_denied", "tool": "tracker"},
-                {"category": "out_of_scope"},
+                {"category": "out_of_scope", "tool": "unexpected-tool"},
             ])
-            for private in ("mcp__scope__", "private-arguments", "private-action", "unexpected-private-name"):
+            for private in ("mcp__scope__", "private-arguments", "private-action"):
                 self.assertNotIn(private, repr(saved))
             self.assertEqual((base / "description").read_text(), body)
             self.assertEqual((base / "journal").read_text(), journal)
@@ -1212,7 +1248,7 @@ sys.exit(fixture["exit_code"])
                  ("tracker", dict(action="update", task="1", text=body, revision="r1")),
                  ("tracker", dict(action="get", task="1", canonical_id=True)),
                  ("tracker", dict(action="comment", task="1", text=journal))]
-        denials = [{"tool_name": "secret-tool-name", "tool_input": {"token": "secret-tool-argument"}},
+        denials = [{"tool_name": "secret-tool-name\n", "tool_input": {"token": "secret-tool-argument"}},
                    {"tool_name": "mcp__scope__tracker", "tool_input": {"action": "secret-action"}}]
         for name, exit_code, fields, category in (
             ("exit", 1, {}, "quota"),
@@ -1310,13 +1346,29 @@ sys.exit(fixture["exit_code"])
         """Inspecting a saved failure keeps actionable codes and independent write receipts."""
         diagnostic = {"tool": "tracker", "code": "tracker_read_failed", "action": "get",
                       "message": "Tracker read failed. Retry the same read before proceeding."}
+        refused = {"tool": "inspect_path", "code": "path_outside_scope",
+                   "message": "File operation is outside the assigned scope"}
+        unsafe_paths = ["/private/file", "../private", "docs/.Git/config", "line\nbreak", "x" * 161, ["invalid"]]
         confirmed = [{"task": "1", "comment": "73"}]
         plan_sync.save(self.root, self.task, self.sync_scope, {
             "status": "ERROR", "confirmed_updates": confirmed,
-            "tool_diagnostics": [{**diagnostic, "task": "APP-91", "text": "private content"}],
+            "tool_diagnostics": [
+                {**diagnostic, "task": "APP-91", "text": "private content", "path": "docs/other.md"},
+                {**refused, "path": "docs/other.md"},
+                *({**refused, "path": path} for path in unsafe_paths),
+            ],
+            "provider_tool_issues": [
+                {"category": "out_of_scope", "tool": "unknown.tool", "arguments": "private content"},
+                {"category": "out_of_scope", "tool": "line\nbreak"},
+                {"category": "out_of_scope", "tool": "x" * 65},
+                {"category": "invalid", "tool": "unknown.tool"},
+            ],
         })
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
-        self.assertEqual(saved["tool_diagnostics"], [diagnostic])
+        self.assertEqual(saved["tool_diagnostics"],
+                         [diagnostic, {**refused, "path": "docs/other.md"}, *([refused] * len(unsafe_paths))])
+        self.assertEqual(saved["provider_tool_issues"],
+                         [{"category": "out_of_scope", "tool": "unknown.tool"}, {"category": "out_of_scope"}])
         self.assertEqual(saved["confirmed_updates"], confirmed)
 
     def test_managed_claude_denial_keeps_diagnostics_after_private_cleanup(self):
@@ -1888,11 +1940,11 @@ sys.exit(fixture["exit_code"])
                 self.assertFalse(caught.exception.before_work)
                 self.assertEqual(checkpoint["report"], report.replace(secret, "<redacted credential>"))
                 self.assertNotIn("Unverified work", str(caught.exception.diagnostic))
+                tool = {"claude": "Bash", "codex": "save_file", "mcode": "forbidden"}[provider]
+                expected = [{"category": "out_of_scope", "tool": tool}]
                 if provider == "codex":
-                    self.assertEqual(caught.exception.diagnostic["provider_tool_issues"], [
-                        {"category": "out_of_scope", "tool": "save_file"},
-                        {"category": "operation_failed", "tool": "tracker"},
-                    ])
+                    expected.append({"category": "operation_failed", "tool": "tracker"})
+                self.assertEqual(caught.exception.diagnostic["provider_tool_issues"], expected)
 
     def test_failed_verification_keeps_redacted_partial_writes_pending_without_replay(self):
         """An unresolved scope read must leave the coordinator enough evidence to reconcile."""

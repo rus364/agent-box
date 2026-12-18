@@ -381,7 +381,8 @@ DIAGNOSTIC_MESSAGES = {
     "tool_outside_scope": "Operation is outside the role",
     "tool_error": "Operation failed or outside scope",
 }
-DIAGNOSTIC_TOOLS = ("inspect_path", "history", "tracker", "save_file", "remove_file", "move_file")
+FILE_DIAGNOSTIC_TOOLS = ("inspect_path", "save_file", "remove_file", "move_file")
+DIAGNOSTIC_TOOLS = (*FILE_DIAGNOSTIC_TOOLS, "history", "tracker")
 TRACKER_ACTIONS = ("update", "comment", "get", "comments", "search")
 DIAGNOSTIC_FILE = "tool-diagnostics.jsonl"
 DIAGNOSTIC_COUNT = 50
@@ -391,8 +392,8 @@ DISPLAY_COMMENT_ID = re.compile(r"[\x21-\x7e]{1,256}")
 
 
 class ScopeRejection(ValueError):
-    def __init__(self, code: str):
-        self.code, self.message = code, DIAGNOSTIC_MESSAGES[code]
+    def __init__(self, code: str, *, path: str | None = None):
+        self.code, self.message, self.path = code, DIAGNOSTIC_MESSAGES[code], path
         super().__init__(self.message)
 
 
@@ -419,6 +420,15 @@ def open_private_file(path, *, append=False):
         os.close(directory)
 
 
+def _safe_diagnostic_path(value):
+    if not isinstance(value, str) or len(value) > 160 or not value.isprintable() or len(value.encode("utf-8")) > 160:
+        return False
+    path = Path(value)
+    return (bool(path.parts) and not path.is_absolute() and path.as_posix() == value
+            and "\\" not in value and not re.match(r"^[A-Za-z]:", value)
+            and {"..", ".git", ".agent-box.json"}.isdisjoint(value.casefold().split("/")))
+
+
 def diagnostic_fields(data):
     if not isinstance(data, dict):
         return None
@@ -428,16 +438,21 @@ def diagnostic_fields(data):
     record = dict(tool=tool if tool in DIAGNOSTIC_TOOLS else "unknown", code=code, message=message)
     if record["tool"] == "tracker" and action in TRACKER_ACTIONS:
         record["action"] = action
+    if code == "path_outside_scope" and record["tool"] in FILE_DIAGNOSTIC_TOOLS:
+        path = data.get("path")
+        if _safe_diagnostic_path(path):
+            record["path"] = path
     return record
 
 
-def _record_diagnostic(failed: Path, *, tool: str, code: str, message: str, action: str | None = None):
-    if record := diagnostic_fields(dict(tool=tool, code=code, message=message, action=action)):
+def _record_diagnostic(failed: Path, *, tool: str, code: str, message: str, action: str | None = None,
+                       path: str | None = None):
+    if record := diagnostic_fields(dict(tool=tool, code=code, message=message, action=action, path=path)):
         with contextlib.suppress(OSError), open_private_file(failed.with_name(DIAGNOSTIC_FILE), append=True) as stream:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
             stream.seek(0)
             contents = stream.read(DIAGNOSTIC_BYTES)
-            line = json.dumps(record, separators=(",", ":")).encode() + b"\n"
+            line = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
             if len(contents) + len(line) <= DIAGNOSTIC_BYTES and contents.count(b"\n") < DIAGNOSTIC_COUNT:
                 stream.write(line)
 
@@ -962,16 +977,18 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     target = root / path
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     write = name != "inspect_path"
-    base = next((base for base in ([root] if write else [root, *paths]) if target.is_relative_to(base)), None)
+    if ".." in path.parts:
+        raise ScopeRejection("path_outside_scope", path="protected path")
+    base = next((base for base in (root, *paths) if target.is_relative_to(base)), None)
     if base is None:
-        raise ScopeRejection("path_outside_scope")
-    parts = target.relative_to(base).parts
-    if ".." in parts or ".git" in parts or write and not parts:
-        raise ScopeRejection("path_outside_scope")
+        raise ScopeRejection("path_outside_scope", path="outside the checkout")
+    relative = target.relative_to(base)
+    parts = relative.parts
+    if (write and (not parts or ".agent-box.json" in parts)
+            or private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None)):
+        raise ScopeRejection("path_outside_scope", path="protected path")
     leaf = parts[-1] if parts else "."
     in_nav = not write and base in paths and parts[:1] == (NAV_DIR,)
-    if private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None):
-        raise ScopeRejection("path_outside_scope")
     if in_nav and (len(parts) != 2 or len(leaf) > 64 or not NAV_PAGE_PATTERN.fullmatch(leaf)):
         if len(parts) == 2 and leaf.endswith(".txt"):
             selector = ascii(leaf[:48])[1:-1] + ("..." if len(leaf) > 48 else "")
@@ -979,9 +996,10 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 f"Invalid navigation page selector: {selector}. Use exact filenames linked from nav/index-000001.txt."
             )
         raise ValueError
-    if write and (".agent-box.json" in parts or not any(
+    if write and (base != root or not any(
             root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):
-        raise ScopeRejection("path_outside_scope")
+        refused = relative.as_posix()
+        raise ScopeRejection("path_outside_scope", path=refused if _safe_diagnostic_path(refused) else "invalid path")
     # The same entry can have another spelling on a case-insensitive mount.
     # Compare identities before descending into a directory or changing a leaf.
     excluded = private_identities(protected)
@@ -1334,12 +1352,12 @@ def serve(config, work_fds=()):
             failed = Path(config["failed"])
             name, args = None, {}
 
-            def refuse(code):
+            def refuse(code, *, path=None):
                 failed.touch()
                 message = DIAGNOSTIC_MESSAGES[code]
                 fields = args if isinstance(args, dict) else {}
                 _record_diagnostic(failed, tool=name, code=code, message=message,
-                                   action=fields.get("action"))
+                                   action=fields.get("action"), path=path)
                 return {"isError": True, "content": [{"type": "text", "text": message}]}
 
             try:
@@ -1380,7 +1398,7 @@ def serve(config, work_fds=()):
                         text = "Not found"
                 result = {"content": [{"type": "text", "text": text}]}
             except ScopeRejection as exc:
-                result = refuse(exc.code)
+                result = refuse(exc.code, path=exc.path)
             except (NavigationEvidenceError, UnicodeDecodeError, SourcePermissionError) as exc:
                 if isinstance(exc, NavigationEvidenceError):
                     code = "unreadable_navigation"

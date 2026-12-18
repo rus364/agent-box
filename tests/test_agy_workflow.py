@@ -100,6 +100,26 @@ class AntigravityResultTests(unittest.TestCase):
                 self.assertEqual(reports, ["Sync: UPDATED"])
                 self.assertNotIn("private-test-id", repr(metadata))
 
+    def test_out_of_role_tool_steps_keep_only_short_tool_identifiers(self):
+        """A denied MCP or native call identifies the tool without storing its parameters."""
+        terminal = dict(status="SUCCESS", response="Sync: UNCHANGED", num_turns=1, usage=USAGE)
+        for wrapper, name, expected in (
+                ("call_mcp_tool", "missing.tool", {"tool": "missing.tool"}),
+                ("call_mcp_tool", "hidden\nargument", {}),
+                ("call_mcp_tool", "x" * 65, {}),
+                ("run_command", None, {"tool": "run_command"})):
+            with self.subTest(wrapper=wrapper, name=name):
+                params = dict(ServerName="scope", ToolName=name, Arguments={"task": "private tracker contents"})
+                step = dict(step_type="tool", state="ERROR", step_index=1, tool_name=wrapper,
+                            tool_info=dict(name=wrapper, parameters=params))
+                metadata = {}
+                with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                    agy_result.final_message(events(steps=[step], result=terminal), 0, "", ROUTE["model"],
+                                             "/private/work", {"tracker"}, metadata)
+                self.assertEqual(caught.exception.category, "denied")
+                self.assertEqual(metadata["provider_tool_issues"], [{"category": "out_of_scope", **expected}])
+                self.assertNotIn("private tracker contents", repr(metadata))
+
     def test_json_envelope_reads_structured_output_and_rejects_errors(self):
         """JSON support preserves generated data and still honors the terminal status."""
         report = dict(status="SUCCESS", response="", structured_output={"result": "value"}, num_turns=1)

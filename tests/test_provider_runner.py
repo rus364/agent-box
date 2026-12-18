@@ -104,7 +104,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual(failure.diagnostic["provider_tool_issues"],
                              [{"category": "operation_failed", "tool": "inspect_path"}])
             self.assertEqual(failure.diagnostic["tool_diagnostics"],
-                             [{"tool": "inspect_path", "code": "path_outside_scope"}])
+                             [{"tool": "inspect_path", "code": "path_outside_scope", "path": "protected path"}])
             self.assertLess(failure.diagnostic["stdout_bytes"], 8192)
             self.assertNotIn("private-path", json.dumps(failure.diagnostic))
             self.assertNotIn("private-path", str(failure))
@@ -300,7 +300,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     checkpoint.assert_not_called()
 
     def test_scoped_worker_can_correct_a_read_range_but_cannot_erase_a_denial(self):
-        """An oversized authorized read is correctable, even though a failed write or denied path remains fatal."""
+        """An authorized read can be retried. A scope refusal still fails the run and names a safe path."""
         import tomllib
         from agent_box import config, provider_runner as runner, role_tools, workflow
 
@@ -310,7 +310,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             scope = json.loads(Path(scope_path).read_bytes())
             calls = [dict(method="tools/list")]
             if rejection:
-                tool, args, _ = rejection
+                tool, args, _, _ = rejection
                 calls.append(dict(method="tools/call", params=dict(name=tool, arguments=args)))
             for tool, args in (
                     ("inspect_path", {"entry": "source.txt", "limit": 9000}),
@@ -349,12 +349,15 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             route = dict(provider="codex", model="fixture", effort="high",
                          fallbacks=[dict(provider="codex", model="fallback", effort="high")])
             assignment = {"writes": ["change.txt", "private-write.txt"]}
+            outside = str(root.parent / "private-read.txt")
             for rejection in (
                     None,
-                    ("inspect_path", {"entry": "../private-read.txt", "limit": 8000}, "path_outside_scope"),
+                    ("inspect_path", {"entry": outside}, "path_outside_scope", "outside the checkout"),
+                    ("save_file", {"entry": str(root / "docs/denied.txt"), "text": "private argument"},
+                     "path_outside_scope", "docs/denied.txt"),
                     ("save_file", {"entry": "private-write.txt", "text": "private argument", "executable": 17},
-                     "tool_error")):
-                with self.subTest(tool=rejection and rejection[0]):
+                     "tool_error", None)):
+                with self.subTest(rejection=rejection):
                     popen.reset_mock()
                     (root / "change.txt").unlink(missing_ok=True)
                     if rejection:
@@ -362,9 +365,15 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                             workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
                         diagnostic = workflow.diagnostic_path(failed.exception.failures[0])
                         self.assertEqual(diagnostic["category"], "denied")
-                        self.assertEqual(diagnostic["tool_diagnostics"], [{"tool": rejection[0], "code": rejection[2]}])
-                        for private in ("private-read.txt", "private-write.txt", "private argument", "worker report"):
+                        expected = {"tool": rejection[0], "code": rejection[2]}
+                        if rejection[3]:
+                            expected["path"] = rejection[3]
+                            self.assertIn(json.dumps(rejection[3]), str(failed.exception))
+                        self.assertEqual(diagnostic["tool_diagnostics"], [expected])
+                        for private in (outside, str(root / "docs/denied.txt"), "private-write.txt",
+                                        "private argument", "worker report"):
                             self.assertNotIn(private, json.dumps(diagnostic))
+                            self.assertNotIn(private, str(failed.exception))
                         self.assertFalse((root / "private-write.txt").exists())
                     else:
                         result = workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)

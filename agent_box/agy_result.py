@@ -124,18 +124,16 @@ def json_message(output, exit_code, stderr, metadata, *, on_denied_report=None):
 
 
 def _scoped_tool(step, allowed):
+    name = step.get("tool_name")
     info = step.get("tool_info")
-    if (step.get("tool_name") != "call_mcp_tool" or not isinstance(info, dict)
-            or info.get("name") != "call_mcp_tool"):
-        return None
+    if name != "call_mcp_tool" or not isinstance(info, dict) or info.get("name") != name:
+        return name, False
     args = info.get("parameters")
     if not isinstance(args, dict):
-        return None
+        return None, False
     name = args.get("ToolName")
-    if (args.get("ServerName") != "scope" or not isinstance(name, str) or name not in allowed
-            or not isinstance(args.get("Arguments"), dict)):
-        return None
-    return name
+    return name, (args.get("ServerName") == "scope" and isinstance(name, str) and name in allowed
+                  and isinstance(args.get("Arguments"), dict))
 
 
 def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None,
@@ -194,9 +192,10 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                 elif step_type in ("tool", "subagent"):
                     activity = True
                     index = step.get("step_index")
-                    name = _scoped_tool(step, allowed) if step_type == "tool" else None
-                    if name is None:
-                        note_tool_issue(metadata, "out_of_scope")
+                    name, scoped = (_scoped_tool(step, allowed) if step_type == "tool"
+                                    else (step.get("tool_name"), False))
+                    if not scoped:
+                        note_tool_issue(metadata, "out_of_scope", name)
                         denial = True
                     elif state == "ERROR":
                         note_tool_issue(metadata, "operation_failed", name)
