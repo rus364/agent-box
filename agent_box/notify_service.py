@@ -418,6 +418,8 @@ class Service:
                     peer.sendall(b"1")
 
     def send_events(self):
+        from .telegram_control import Receipt
+
         while True:
             job = self.deliveries.get()
             if job is None:
@@ -443,7 +445,8 @@ class Service:
                         if entry.prompt is prompt:
                             bot = self.bots.get(entry.credentials[0])
                             if not (prompt.pending() and bot and any(
-                                saved.prompt is prompt and bot.current_locked(entry, saved.generation)
+                                isinstance(saved, Receipt) and saved.prompt is prompt
+                                and bot.current_locked(entry, saved.generation)
                                 for saved in bot.receipts.values()
                             )):
                                 prompt.finish()

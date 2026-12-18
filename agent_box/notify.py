@@ -98,11 +98,9 @@ class _TelegramProxyHandler(urllib.request.HTTPSHandler):
         return super().https_open(request)
 
 
-# All parts of a rich report use the same registered destination and proxy.
+# Report chunks and fallbacks all belong to the same notification.
 _delivery = ContextVar("telegram_delivery", default=(None, None))
-
-
-_message_receipt = ContextVar("telegram_message_receipt", default=None)
+_message_controls = ContextVar("telegram_message_controls", default=(None, None))
 
 
 def bot_request(token, method, body, *, proxy=None, timeout=20):
@@ -128,6 +126,42 @@ def bot_request(token, method, body, *, proxy=None, timeout=20):
     return payload if isinstance(payload, dict) and payload.get("ok") is True else None
 
 
+def inline_keyboard(*buttons):
+    if buttons:
+        return {"inline_keyboard": [[{"text": label, "callback_data": data}] for label, data in buttons]}
+    return None
+
+
+def telegram_install_menu(credentials, *, proxy):
+    """Publish the merged unlocalized menu for the configured private chat."""
+    token, chat_id = credentials
+    chat_scope = {"type": "chat", "chat_id": int(chat_id)}
+    for scope in (chat_scope, {"type": "all_private_chats"}, {"type": "default"}):
+        payload = bot_request(token, "getMyCommands", {"scope": scope}, proxy=proxy)
+        commands = payload.get("result") if payload else None
+        if (not isinstance(commands, list)
+                or any(not isinstance(item, dict) or not isinstance(item.get("command"), str)
+                       or not isinstance(item.get("description"), str) for item in commands)):
+            raise AgentBoxError("Could not read Telegram commands. The menu was left unchanged.")
+        if commands:
+            break
+    merged = {item["command"]: item["description"] for item in commands}
+    for command, description in (
+        ("sessions", "List live agent-box sessions"),
+        ("status", "Check the selected session"),
+        ("screen", "Show the selected session's pane"),
+        ("help", "Show agent-box Telegram help"),
+    ):
+        merged.setdefault(command, description)
+    payload = bot_request(token, "setMyCommands", {
+        "scope": chat_scope,
+        "commands": [{"command": command, "description": description}
+                     for command, description in merged.items()],
+    }, proxy=proxy)
+    if not payload or payload.get("result") is not True:
+        raise AgentBoxError("Could not install the Telegram menu.")
+
+
 def _telegram_post(method: str, body: dict[str, Any], *, credentials=None, proxy=None) -> bool:
     registered_credentials, registered_proxy = _delivery.get()
     credentials = credentials or registered_credentials or load_credentials()
@@ -135,8 +169,11 @@ def _telegram_post(method: str, body: dict[str, Any], *, credentials=None, proxy
     if credentials is None:
         return True
     token, chat_id = credentials
+    receipt, markup = _message_controls.get()
+    if markup:
+        body = {**body, "reply_markup": markup}
     payload = bot_request(token, method, {**body, "chat_id": chat_id}, proxy=proxy)
-    if payload and (receipt := _message_receipt.get()):
+    if payload and receipt:
         # Both sendMessage and sendRichMessage return the sent message.
         result = payload.get("result")
         if isinstance(result, dict) and type(result.get("message_id")) is int and result["message_id"] > 0:
@@ -557,7 +594,7 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
 
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
-    "native-permission": ("🔐", "Reply /allow or /deny to decide this Claude request"),
+    "native-permission": ("🔐", "Reply /allow or /deny to decide this Claude request, or tap Deny"),
     "native-input": ("💬", "Reply with an answer to this Claude question"),
     "terminal-permission": ("🔐", "Permission required in the terminal"),
     "input": ("💬", "Waiting for input"),
@@ -585,11 +622,14 @@ def _render_event(agent, project, kind, detail):
 
 def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None):
     marker = _delivery.set((credentials, proxy))
-    observer = _message_receipt.set(receipt)
+    buttons = [("Screen", "screen")]
+    if kind == "native-permission":
+        buttons.append(("Deny", "deny"))
+    controls = _message_controls.set((receipt, inline_keyboard(*buttons) if receipt else None))
     try:
         _render_event(agent, display_project or origin.project, kind, detail)
     finally:
-        _message_receipt.reset(observer)
+        _message_controls.reset(controls)
         _delivery.reset(marker)
 
 

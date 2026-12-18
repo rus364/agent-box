@@ -47,6 +47,20 @@ class TelegramControlTests(unittest.TestCase):
             message["reply_to_message"] = {"chat": {"id": chat}, "message_id": reply}
         return {"message": message, "update_id": self.message_id}
 
+    def callback(self, data, message_id, *, user=202, chat=-101, date=1):
+        self.message_id += 1
+        return {
+            "update_id": self.message_id,
+            "callback_query": {
+                "id": str(self.message_id), "from": {"id": user, "is_bot": False}, "data": data,
+                "message": {"message_id": message_id, "chat": {"id": chat}, "date": date,
+                            "from": {"id": 901, "is_bot": True}},
+            },
+        }
+
+    def press(self, data, message_id, **kwargs):
+        self.bot.handle(self.callback(data, message_id, **kwargs), started=0)
+
     def handle(self, value, **kwargs):
         self.bot.handle(self.update(value, **kwargs), started=0)
 
@@ -204,30 +218,106 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("/select " + entries[-1].control_marker[:12])
             self.assertIs(self.bot.selected, entries[-1])
 
+    def test_session_page_buttons_and_selected_screen_follow_the_bot_message(self):
+        """A button can select only a live session offered by its page."""
+        self.two.origin = replace(self.two.origin, agent="codex")
+        fields = self.screen().fields
+        with mock.patch.object(control, "pane_fields", return_value=fields) as probe:
+            self.handle("/sessions")
+            first, second = self.api.call_args.args[2]["reply_markup"]["inline_keyboard"]
+            self.assertIn("one · Claude", first[0]["text"])
+            self.assertIn("two · Codex", second[0]["text"])
+            select = second[0]["callback_data"]
+            probe.reset_mock()
+            self.api.reset_mock()
+            self.press(select, 71, user=203)
+            self.press(select, 71, chat=-102)
+            self.api.assert_not_called()
+            self.press(select, 70)
+            self.press(select, 71, date=0)
+            self.assertIsNone(self.bot.selected)
+            probe.assert_not_called()
+
+            self.api.return_value = {"result": {"message_id": 72}}
+            update = self.callback(select, 71)
+            self.bot.handle(update, started=0)
+            self.assertIs(self.bot.selected, self.two)
+            self.assertIn(mock.call("fake", "answerCallbackQuery", {
+                "callback_query_id": update["callback_query"]["id"],
+            }, proxy="", timeout=5), self.api.call_args_list)
+            screen = self.api.call_args.args[2]["reply_markup"]["inline_keyboard"][0][0]
+            self.assertEqual(screen["text"], "Screen")
+
+            self.api.return_value = {"result": {"message_id": 73}}
+            self.handle("/select " + self.one.control_marker[:12])
+            with mock.patch.object(control, "capture", return_value=(self.screen(), b"Codex pane")) as capture:
+                self.press(screen["callback_data"], 72)
+                capture.assert_called_once_with(self.two)
+                self.assertIn("Codex pane", self.api.call_args.args[2]["text"])
+                self.assertIs(self.bot.selected, self.one)
+
+            self.registration("two")
+            self.press(select, 71)
+            self.assertIs(self.bot.selected, self.one)
+            self.assertIn("unavailable", self.api.call_args.args[2]["text"])
+
     def test_poll_discards_backlog_and_duplicate_updates(self):
-        """Starting or reconnecting consumes the backlog without executing commands."""
-        queued = self.update("/sessions")
-        valid = self.update("/help", date=int(time.time()) + 2)
-        reconnect = self.update("/sessions")
-        offsets = []
+        """Each negative offset discards the whole backlog, including the last queued update."""
+        with mock.patch.object(control.time, "time", return_value=1000):
+            self.receipt(self.one, 71)
+            old_command = self.update("/sessions", date=1000)
+            old_callback = self.callback("screen", 71)
+            fresh_message = self.update("/help", date=1000)
+            offline_callback = self.callback("screen", 71)
+            deleted_command = self.update("/status", date=1000)
+            fresh_callback = self.callback("screen", 71)
+            offsets, handled = [], []
+            pending = [old_command, old_callback]
 
-        def request(_token, method, body, **_kwargs):
-            self.assertEqual(method, "getUpdates")
-            offsets.append(body["offset"])
-            if len(offsets) == 4:
+            def request(_token, method, body, **_kwargs):
+                if method == "answerCallbackQuery":
+                    self.assertEqual(body["callback_query_id"], fresh_callback["callback_query"]["id"])
+                    return {"result": True}
+                self.assertEqual(method, "getUpdates")
+                self.assertEqual(body["allowed_updates"], ["message", "callback_query"])
+                offset = body["offset"]
+                offsets.append(offset)
+                if offset == -1:
+                    pending[:] = pending[-1:]
+                    return {"result": pending.copy()}
+                pending[:] = [item for item in pending if item["update_id"] >= offset]
+                self.assertEqual(pending, [])
+                if len(offsets) == 2:
+                    return {"result": [fresh_message, fresh_message]}
+                if len(offsets) == 3:
+                    # Deleting a message does not undo its already queued update.
+                    pending[:] = [offline_callback, deleted_command]
+                    return None
+                if len(offsets) == 5:
+                    return {"result": [fresh_callback]}
                 self.service.stopped.set()
-            answers = [[queued], [valid, valid], None, [reconnect]]
-            result = answers[len(offsets) - 1]
-            return {"result": result} if result is not None else None
+                return {"result": []}
 
-        self.bot.request = request
-        with (mock.patch.object(self.bot, "handle", wraps=self.bot.handle) as handle,
-              mock.patch.object(self.bot, "say") as say,
-              mock.patch.object(self.service.stopped, "wait", return_value=False)):
-            self.bot.poll()
-        self.assertEqual(offsets, [-1, queued["update_id"] + 1, valid["update_id"] + 1, -1])
-        handle.assert_called_once()
-        say.assert_called_once_with(control.HELP)
+            self.bot.request = request
+            handle = self.bot.handle
+
+            def record(update, **kwargs):
+                handled.append(update)
+                handle(update, **kwargs)
+
+            with (mock.patch.object(self.bot, "handle", side_effect=record),
+                  mock.patch.object(self.bot, "say") as say,
+                  mock.patch.object(control, "capture", return_value=(self.screen(), b"fresh pane")) as capture,
+                  mock.patch.object(self.service.stopped, "wait", return_value=False)):
+                self.bot.poll()
+        self.assertEqual(offsets, [
+            -1, old_callback["update_id"] + 1, fresh_message["update_id"] + 1,
+            -1, deleted_command["update_id"] + 1, fresh_callback["update_id"] + 1,
+        ])
+        self.assertEqual(handled, [fresh_message, fresh_callback])
+        self.assertEqual(say.call_args_list[0], mock.call(control.HELP))
+        self.assertIn("fresh pane", say.call_args.args[0])
+        capture.assert_called_once_with(self.one)
 
     def test_retired_and_expired_notice_cannot_select_a_different_pane(self):
         """Expired and retired receipts cannot fall through to the selected or replacement pane."""
@@ -304,7 +394,7 @@ class TelegramControlTests(unittest.TestCase):
             send.assert_not_called()
 
     def test_new_preview_supersedes_the_previous_confirmation(self):
-        """An older preview cannot submit its text or the newer proposal."""
+        """Only the newest accessible preview can send, and it consumes the turn once."""
         screen = self.screen()
         self.completion(screen.fields)
         with (mock.patch.object(control, "capture", return_value=(screen, b"visible")),
@@ -312,9 +402,17 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("first draft", reply=11)
             self.api.return_value = {"result": {"message_id": 72}}
             self.handle("second draft", reply=12)
-            self.handle("/send", reply=71)
+            key = self.api.call_args.args[2]["reply_markup"]["inline_keyboard"][0][0]
+            self.assertEqual(key["text"], "Send")
+            self.press(key["callback_data"], 71)
+            self.press(key["callback_data"], 72, user=203)
+            self.press(key["callback_data"], 72, chat=-102)
+            self.press(key["callback_data"], 72, date=0)
+            self.press(key["callback_data"], 12)
             tmux.assert_not_called()
-            self.handle("/send", reply=72)
+            self.press(key["callback_data"], 72)
+            self.press(key["callback_data"], 72)
+        self.assertEqual(tmux.call_count, 3)
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"second draft")
 
     def test_expired_or_replaced_confirmation_cannot_reach_tmux(self):
@@ -336,6 +434,7 @@ class TelegramControlTests(unittest.TestCase):
                     else:
                         self.one.prompt = object()
                     self.handle("/send", reply=71)
+                    self.press("send", 71)
                     capture.assert_called_once_with(self.one)
                     tmux.assert_not_called()
 
@@ -536,6 +635,10 @@ class TelegramControlTests(unittest.TestCase):
                                  receipt=receipt)
         self.assertEqual(receipt.call_args_list, [mock.call(11), mock.call(12), mock.call(13)])
         self.assertEqual(request.call_args.args[1], "sendMessage")
+        for call in request.call_args_list:
+            self.assertEqual(call.args[2]["reply_markup"], {
+                "inline_keyboard": [[{"text": "Screen", "callback_data": "screen"}]],
+            })
 
     def test_multipart_notice_keeps_its_origin_when_turn_changes_in_flight(self):
         """Every returned part ID can show the pane, including IDs returned after turnover."""
@@ -703,6 +806,37 @@ class TelegramControlTests(unittest.TestCase):
                     if replacement is not None:
                         replacement.finish.assert_not_called()
 
+    def test_permission_button_denies_once_and_never_targets_a_different_prompt(self):
+        """Only the authorized sender can reject the permission bound to the notice."""
+        self.bot.connected = True
+        hook, peer = socket.socketpair()
+        with hook, peer:
+            hook.settimeout(1)
+            now = time.monotonic()
+            prompt = notify_service.Prompt(peer, "native-permission", now + 20)
+            self.one.prompt = prompt
+            self.receipt(self.two, 87)
+            self.service.deliveries.put((self.one, "claude", prompt.kind, "detail", "", 0, prompt, (now, 11)))
+            self.service.deliveries.put(None)
+            with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields) as probe,
+                  mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api):
+                self.service.send_events()
+                keyboard = api.call_args.args[2]["reply_markup"]["inline_keyboard"]
+                self.assertEqual([row[0]["text"] for row in keyboard], ["Screen", "Deny"])
+                deny = keyboard[1][0]["callback_data"]
+                probe.reset_mock()
+                self.press(deny, 87)
+                self.press(deny, 88, user=203)
+                self.press(deny, 88, chat=-102)
+                self.press("allow", 88)
+                probe.assert_not_called()
+                self.assertIs(self.one.prompt, prompt)
+                self.press(deny, 88)
+                self.press(deny, 88)
+                probe.assert_called_once_with(self.one)
+                self.assertEqual(json.loads(hook.recv(1024)), "deny")
+                self.assertEqual(self.one.generation, 1)
+
     def test_native_notice_outlives_its_decision_window_for_screen_only(self):
         """The decision expires with the hook while the notification still identifies the pane."""
         self.bot.connected = True
@@ -719,6 +853,7 @@ class TelegramControlTests(unittest.TestCase):
                   mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")) as capture,
                   mock.patch.object(control, "pane_fields") as fields):
                 self.handle("/allow", reply=11)
+                self.press("deny", 11)
                 self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
                 fields.assert_not_called()
                 self.handle("/screen", reply=11)

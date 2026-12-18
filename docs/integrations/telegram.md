@@ -85,9 +85,10 @@ launcher is running. The service exits after its last registered session ends an
 queued notices finish. Standalone host hooks and `agent-box notify test` can
 send from the host configuration.
 
-Each launch and `agent-box notify test` use the host's **Agents → HTTP proxy**
-setting, including its bypass list. With that setting disabled, they use the
-launcher's `HTTPS_PROXY` and `NO_PROXY` (the lowercase variables take
+Launches and the host commands `agent-box notify test` and `agent-box notify menu`
+use the host's **Agents → HTTP proxy** setting, including its bypass list. With
+that setting disabled, they use the launcher's `HTTPS_PROXY` and `NO_PROXY`
+(the lowercase variables take
 precedence). The launcher resolves whether to bypass the proxy for
 `api.telegram.org` and gives the service its choice privately. Other sessions
 and workspace environment overrides cannot change a launch's delivery proxy.
@@ -126,26 +127,35 @@ relaunching to adopt the new transport and clear the old notification environmen
    control-enabled sessions to revoke their grants after turning control off
    or changing the IDs. Use one poller per bot token.
 
+Optionally run `agent-box notify menu` on the host. It requires session control
+and a positive private chat ID equal to your user ID. Telegram stores the menu
+for that chat across restarts. It adds any missing entries for `/sessions`,
+`/status`, `/screen` and `/help` to the first nonempty unlocalized menu found
+for the chat, private chats or the bot default, in that order. It preserves
+every existing command and description, including `/send`, `/allow` and
+`/deny` if present.
+
 Send `/help` or `/sessions`. The list shows up to 20 sessions per page and
-includes commands for adjacent pages, such as `/sessions 2`. Send
-`/select 7e28d91c052a` with an ID from the list, then `/status` or `/screen`. A screen shows
-visible pane text. Reply to a notification with `/screen` to see its origin
-without changing selection. Screens requested from an earlier turn are
-read-only. A reply to any part of a recent report goes to that report's
-session, including when another session is selected.
+includes commands for adjacent pages, such as `/sessions 2`. Tap a session or
+send `/select 7e28d91c052a` using its ID. Tap **Screen** after selecting a
+session or send `/screen` to see the visible pane text. Use `/status` to check
+the selected session. Tap **Screen** on a notice or reply to it with `/screen`
+to see its origin. The selection stays where it is. Screens requested from an
+earlier turn are read-only. A reply to any part of a recent report goes to that
+report's session, including when another session is selected.
 
 For a follow-up, detach the terminal before the turn finishes. Reply with your
 proposed text to the completion notice or to a screen that invites a preview.
 The bot shows the exact stored proposal under **Text to send** and the full
 snapshot under **Current pane**. Verify the text and check that the editor is
-empty and idle, then reply `/send` to that preview within 45 seconds. To change
-the proposal, send a new reply to the notice or screen. If the preview is too
-large or you see a draft or dialog, return to the terminal.
+empty and idle, then tap **Send** or reply `/send` to that preview within 45
+seconds. Send a new reply to the notice or screen to change the proposal.
+Return to the terminal if the preview is too large or you see a draft or dialog.
 
 You have up to five minutes after completion to submit text. The pane must
 stay detached, out of copy mode and accepting input, with no local activity or
 newer turn. The preview is valid for the captured frame and the most recent
-proposal. A successful `/send` consumes the turn. A stale confirmation cannot
+proposal. A successful send consumes the turn. A stale confirmation cannot
 refresh its preview. If the frame changes, review the pane before proposing
 the text again. Return to the terminal for an expired or used turn, local
 activity, or an unsupported prompt.
@@ -164,8 +174,9 @@ if provider setup falls back to a local session. For Telegram text, relaunch
 with `--no-remote-control` and omit native remote-control flags.
 
 When an eligible Claude hook reports a native permission request, reply
-`/allow` or `/deny` to that notice. Claude waits up to 35 seconds for that
-specific hook. A native Claude MCP form requesting one unconstrained string
+`/allow` to approve. Tap **Deny** or reply `/deny` to reject the request.
+Claude waits up to 35 seconds for that specific hook. A native Claude MCP form
+requesting one unconstrained string
 can receive a text reply in the same way. Complex forms, sign-in, choice
 menus and prompts with no supported native response need the terminal. The
 usual terminal dialog can continue when the hook times out. If a queued notice
@@ -177,4 +188,7 @@ Direct launches, independently launched hooks, nested `--host` and
 reports from a different CLI can deliver notices without a controllable
 reply target. Desktop panes support screen capture and native decisions while
 attached. Text entry needs a detached completion and a confirmed preview.
-Polling discards queued updates at startup and after a connection failure.
+Polling discards every queued command, reply and button press at startup and
+when reconnecting after a connection failure. This includes updates for
+messages deleted while the bot was offline. Send a fresh command or tap again
+after it reconnects. Old buttons remain subject to their original expiry.
