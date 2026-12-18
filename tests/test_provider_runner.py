@@ -1598,6 +1598,49 @@ class FailureDiagnosticsTests(unittest.TestCase):
                 self.assertRaisesRegex(self.r.ProviderFailure, "no final message"):
             self.r.run({**self.route, "provider": "codex"}, "reviewer", self.root, "Verdict: PASS")
 
+    def test_scoped_codex_reviewer_records_verdict_after_missing_history_entry(self):
+        """A clean verdict must survive a completed history call for an absent file."""
+        import tomllib
+        from agent_box import config, external_launch, git_workflow as gw, workflow_state
+
+        cli = """
+import json
+import subprocess
+import sys
+
+scope = json.loads(sys.argv[1])
+sys.stdin.read()
+arguments = {"entry": "missing.txt"}
+request = dict(id=1, method="tools/call", params=dict(name="history", arguments=arguments))
+response = subprocess.check_output([scope["command"], *scope["args"]], input=json.dumps(request) + "\\n", text=True)
+item = dict(id="history", type="mcp_tool_call", server="scope", tool="history", status="completed",
+            arguments=arguments, result=json.loads(response)["result"])
+print(json.dumps(dict(type="turn.started")))
+print(json.dumps(dict(type="item.completed", item=item)))
+print(json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=sys.argv[2]))))
+print(json.dumps(dict(type="turn.completed")))
+"""
+        popen = self.r.subprocess.Popen
+
+        def launch(command, **kwargs):
+            settings = "\n".join(value for value in command if value.startswith("mcp_servers.scope."))
+            scope = tomllib.loads(settings)["mcp_servers"]["scope"]
+            return popen([sys.executable, "-c", cli, json.dumps(scope), self.text], **kwargs)
+
+        gw.git(self.root, "init", "-q")
+        gw.git(self.root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+               "commit", "--allow-empty", "-qm", "Review head")
+        route = dict(self.route, provider="codex", scope_required=True,
+                     assignment={"review_head": gw.head_sha(self.root)})
+        completed = unittest.mock.Mock()
+        with (patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(external_launch, "builtin_environment", return_value={"PATH": os.defpath}),
+              patch.object(workflow_state, "checkout_key", return_value="a" * 24),
+              patch.object(self.r.subprocess, "Popen", side_effect=launch)):
+            report = self.r.run(route, "reviewer", self.root, "private prompt", timeout=20, on_completed=completed)
+        self.assertEqual(report, self.report)
+        completed.assert_called_once_with(self.report)
+
     def test_reserved_scoped_review_survives_a_readonly_raw_archive(self):
         """Lack of durable raw streams must not spend a reservation without running its reviewer."""
         from agent_box import workflow_state

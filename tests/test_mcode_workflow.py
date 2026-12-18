@@ -1894,36 +1894,55 @@ open('consumed', 'w').close()
                     self.assertIn(oid, role_tools.history(root, {"commit": oid}, selected))
 
     def test_review_history_pages_source_only_at_the_assigned_head(self):
-        """A moved checkout and a later empty patch cannot hide unchanged source from review."""
+        """A moved checkout cannot substitute source or turn a missing file into a review denial."""
         import subprocess
         from agent_box import workflow_state
-        source = self.root / "source"
+        source = self.root / "recorded" / "source"
         state = self.root / "local-state"
+        source.parent.mkdir()
         source.write_text("original\ncontext\n")
         state.mkdir()
         (state / "private").write_text("hidden")
-        workflow.gw.git(self.root, "add", "source", "local-state")
+        workflow.gw.git(self.root, "add", "recorded", "local-state")
         workflow.gw.git(self.root, "commit", "-m", "Initial source")
         workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Review head")
         head = workflow.gw.head_sha(self.root)
         source.write_text("replacement")
+        (source.parent / "later").write_text("new file")
+        workflow.gw.git(self.root, "add", "recorded/later")
         workflow.gw.git(self.root, "commit", "-am", "Later checkout")
         other = workflow.gw.head_sha(self.root)
+        entry = "recorded/source"
+
+        def invoke(server, calls):
+            payload = "".join(json.dumps(dict(id=i, method="tools/call",
+                              params=dict(name="history", arguments=args))) + "\n" for i, args in enumerate(calls))
+            output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
+            return [json.loads(line)["result"] for line in output.splitlines()]
+
         for role in ("reviewer", "sync"):
-            with (tempfile.TemporaryDirectory() as tmp, patch.object(workflow_state, "WORKFLOW_STATE", state)):
+            with (self.subTest(role=role), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(workflow_state, "WORKFLOW_STATE", state)):
                 route = {"assignment": {"review_head": head}}
-                server, _ = role_tools.server(route, role, Path(tmp), self.root, [])
-                calls = [dict(entry="source", limit=1), dict(entry="source", start=2),
-                         dict(entry="source", commit=other), dict(entry="source", head=other),
-                         dict(entry="../source"), dict(entry=str(source)), dict(entry="local-state/private")]
-                payload = "".join(json.dumps(dict(id=i, method="tools/call",
-                                  params=dict(name="history", arguments=args))) + "\n" for i, args in enumerate(calls))
-                output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
-                replies = [json.loads(line)["result"] for line in output.splitlines()]
+                server, failed = role_tools.server(route, role, Path(tmp), self.root, [])
+                lookups = invoke(server, [dict(entry="recorded/later", limit=1), dict(entry="recorded/source*"),
+                                          dict(entry=entry, limit=1), dict(entry=entry, start=2)])
                 if role == "reviewer":
-                    self.assertEqual(replies.pop(0)["content"][0]["text"], "1\toriginal\n[more at line 2]")
-                    self.assertEqual(replies.pop(0)["content"][0]["text"], "2\tcontext\n")
-                self.assertTrue(all(reply.get("isError") for reply in replies))
+                    self.assertTrue(all("isError" not in reply for reply in lookups))
+                    self.assertEqual([reply["content"][0]["text"] for reply in lookups],
+                                     ["Not found", "Not found", "1\toriginal\n[more at line 2]", "2\tcontext\n"])
+                    self.assertFalse(failed.exists())
+                    self.assertFalse(failed.with_name(role_tools.DIAGNOSTIC_FILE).exists())
+                else:
+                    self.assertTrue(all(reply.get("isError") for reply in lookups))
+
+                rejected = invoke(server, [dict(entry=entry, commit=other), dict(entry=entry, head=other),
+                                           dict(entry="../recorded/source"), dict(entry=str(source)),
+                                           dict(entry="recorded/later", start=0), dict(entry="recorded"),
+                                           dict(entry="local-state/private"), dict(entry="local-state/absent")])
+                self.assertTrue(all(reply.get("isError") for reply in rejected))
+                self.assertEqual(rejected[-2], rejected[-1])
+                self.assertTrue(failed.exists())
 
     def test_overridden_workflow_root_does_not_publish_old_reviews_to_another_role(self):
         """Switching stores must not grant a fresh reviewer or a project-wide worker access to old reports."""

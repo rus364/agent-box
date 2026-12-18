@@ -502,10 +502,14 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         # commits. Only ordinary project history may authorize either end.
         if read("rev-list", "-1", *requested, "--not", *gw.PROJECT_REFS, "--"):
             raise ValueError
+    selection = _page_selection(args)
     heads = [review_head] if "entry" in args else requested
     specs = list(gw.private_specs(root, protected, home, read, *heads))
     if "entry" in args:
         blobs = gw.private_blobs(read, review_head, specs)
+        # An empty tree listing distinguishes a missing path from a Git failure.
+        if not read("--literal-pathspecs", "ls-tree", "--full-tree", review_head, "--", str(path)):
+            return "Not found"
         if blobs and read("rev-parse", "--verify", options[-1]).strip() in blobs:
             raise ValueError
     else:
@@ -524,7 +528,7 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         timer.start()
         try:
             process.stdout.reconfigure(newline="")
-            text, more, _ = _read_page(process.stdout, args)
+            text, more, _ = _read_slice(process.stdout, *selection)
             if more and process.poll() is None:
                 return text
             if process.wait():
