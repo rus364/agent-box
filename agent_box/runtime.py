@@ -4624,7 +4624,7 @@ def _runtime_main(
         codex_environment = None
         ordinary_tmux = session is not None and not herdr_key
 
-        def prepare_local_codex(container_id):
+        def prepare_local_codex(container_id=None):
             nonlocal launch_command, codex_environment, credentials
             if not probe_local_codex or codex_environment is not None:
                 return
@@ -4634,7 +4634,7 @@ def _runtime_main(
             # Use the admitted box and the same PATH override as the pane.
             path_flags = [f"--env={item}" for item in invocation if item.partition("=")[0] == "PATH"]
             launch_command = herdr.codex_args(launch_command, env=process_env, probe_prefix=[
-                "podman", "exec", f"--workdir={workspace.container_cwd}", *path_flags, container_id,
+                "podman", "exec", f"--workdir={workspace.container_cwd}", *path_flags, container_id or spec.admitted_id or spec.name,
             ])
             credentials = codex_control_credentials(credentials, launch_command)
 
@@ -4651,7 +4651,7 @@ def _runtime_main(
 
         def invocation_for(roots, *, agy_dir=None):
             nonlocal provider_gate
-            prepare_local_codex(spec.admitted_id or spec.name)
+            prepare_local_codex()
             command = launch_command
             pane_env = None
             if roots and not codex_remote:
