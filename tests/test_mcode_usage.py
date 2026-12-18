@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, herdr, mcode_account, mcode_bridge, paths, usage
+from agent_box import cli, herdr, mcode_account, mcode_bridge, paths, usage, usage_refresh
 from agent_box.usage_config import Layout
 from agent_box.errors import SharedFileConflict
 
@@ -336,6 +336,15 @@ class MiniMaxUsageTests(unittest.TestCase):
                 self.assertEqual(usage.usage_snapshot("mcode")["source"], "cache")
                 self.http.assert_called_once()
                 clock.return_value = (self.now + 10000) / 1000
+                cache, = self.cache.rglob("*.json")
+                with mock.patch.object(usage_refresh, "start") as refresh:
+                    partial = usage._statusline_snapshot("mcode")
+                self.assertFalse(partial.get("fresh", False))
+                self.assertEqual(len(partial["windows"]), 1)
+                self.assertTrue(usage.format_snapshot(partial).startswith(stale_display))
+                refresh.assert_called_once_with("mcode", cache, environment=None)
+                self.http.assert_called_once()
+
                 for failure in (OSError("offline"), RecursionError(), None):
                     self.http.side_effect = failure
                     if failure is None:

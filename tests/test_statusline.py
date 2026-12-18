@@ -347,6 +347,68 @@ class RenderTests(unittest.TestCase):
         cached.assert_called_once_with("codex")
         self.assertEqual(self.start_refresh.call_args.args[0], "claude-payload")
 
+    def test_unusable_claude_payload_falls_back_to_passive_quota(self):
+        """Empty or unusable native limits must leave a warm observation visible and a cold refresh eligible."""
+        self.layout.builtins = ["claude"]
+        now = 1_800_000_000
+        active = {"used_percentage": 25, "resets_at": now + 3600}
+        rates = {
+            "empty": {},
+            "invalid": {"five_hour": {**active, "used_percentage": "unknown"}},
+            "model-only": {"seven_day_sonnet": active},
+            "expired": {"five_hour": {**active, "resets_at": now}},
+        }
+        warm = {"rate_limits": {"five_hour": active}}
+        for case, native in rates.items():
+            for cache, expected in ((warm, "75/— · 1h0m/—"), ({}, usage.PLACEHOLDER_USAGE)):
+                self.start_refresh.reset_mock()
+                with (
+                    self.subTest(case=case, warm=bool(cache)),
+                    mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
+                    mock.patch.object(statusline, "git_branch", return_value=""),
+                    mock.patch.object(usage.time, "time", return_value=now),
+                    mock.patch.object(usage, "_read_usage_cache", return_value=(cache, now)),
+                    mock.patch.object(usage, "http_json") as http,
+                ):
+                    line = statusline.render(json.dumps({"rate_limits": native}), now="09:41")
+                    self.assertTrue(line.endswith(f" │ {expected}"), line)
+                    http.assert_not_called()
+                    if cache:
+                        self.start_refresh.assert_not_called()
+                    else:
+                        self.start_refresh.assert_called_once_with(
+                            "claude", usage.CLAUDE_USAGE_CACHE.absolute(), environment=None,
+                        )
+
+    def test_partial_claude_payload_preserves_current_cached_siblings(self):
+        """A native short window may render while a valid cached week remains available to later redraws."""
+        self.layout.builtins = ["claude"]
+        now = 1_800_000_000
+        short = {"used_percentage": 25, "resets_at": now + 3600}
+        weekly = {"used_percentage": 40, "resets_at": now + 172800}
+        model = {"used_percentage": 50, "resets_at": now + 172800}
+        native = {"five_hour": short, "seven_day": {**weekly, "resets_at": now}, "seven_day_sonnet": model}
+        cached = {"five_hour": {**short, "used_percentage": 15}, "seven_day": weekly,
+                  "seven_day_sonnet": model}
+        with (
+            mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
+            mock.patch.object(statusline, "git_branch", return_value=""),
+            mock.patch.object(usage.time, "time", return_value=now),
+            mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now)) as read,
+        ):
+            line = statusline.render(json.dumps({"rate_limits": native}), now="09:41")
+            self.assertTrue(line.endswith(" │ 75/— · 1h0m/—"), line)
+            self.start_refresh.assert_not_called()
+            fallback = statusline.render("{}", now="09:41")
+            self.assertTrue(fallback.endswith(" │ 85/60 · 1h0m/2d0h"), fallback)
+
+            read.return_value = ({}, 0)
+            statusline.render(json.dumps({"rate_limits": native}), now="09:41")
+            self.start_refresh.assert_called_once_with(
+                "claude-payload", usage.CLAUDE_USAGE_CACHE,
+                payload={"rate_limits": {"five_hour": short, "seven_day_sonnet": model}},
+            )
+
     def test_unparseable_payload_still_renders_a_line(self):
         with (
             mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),

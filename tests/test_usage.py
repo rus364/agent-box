@@ -159,6 +159,36 @@ class UsageFormattingTests(unittest.TestCase):
                   mock.patch.object(usage, "http_json", return_value=data)):
                 self.assertEqual(usage.usage_snapshot("codex")["source"], "live")
 
+    def test_cache_only_keeps_current_claude_and_codex_windows_until_cache_ttl(self):
+        """A reset calls for refresh, while a surviving window stays displayable within the original TTL."""
+        now = 1_800_000_000
+        claude = {"five_hour": {"utilization": 25, "resets_at": now + 3600},
+                  "seven_day": {"utilization": 40, "resets_at": now}}
+        codex = {"rate_limit": {
+            "primary_window": {"used_percent": 25, "limit_window_seconds": 18000, "reset_at": now},
+            "secondary_window": {"used_percent": 40, "limit_window_seconds": 604800, "reset_at": now + 172800},
+        }}
+        for provider, data, expected in (("claude", claude, "75/— · 1h0m/—"),
+                                         ("codex", codex, "—/60 · —/2d0h")):
+            with (
+                self.subTest(provider=provider),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(usage.time, "time", return_value=now),
+                mock.patch.object(usage, "_read_usage_cache", return_value=(data, now - 59)) as read,
+                mock.patch.object(usage, "http_json") as http,
+            ):
+                partial = usage.usage_snapshot(provider, _cache_only=True)
+                self.assertFalse(partial.get("fresh", False))
+                self.assertEqual(len(partial["windows"]), 1)
+                self.assertEqual(usage.format_snapshot(partial), expected)
+
+                read.return_value = (data, now - 60)
+                expired = usage.usage_snapshot(provider, _cache_only=True)
+                self.assertEqual(expired["windows"], [])
+                self.assertTrue(partial["refresh_cache"])
+                self.assertEqual(partial["refresh_cache"], expired["refresh_cache"])
+                http.assert_not_called()
+
     def test_compact_time(self):
         self.assertEqual(usage.compact_time(3660), "1h1m")
         self.assertEqual(usage.compact_time(176400), "2d1h")

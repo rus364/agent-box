@@ -79,13 +79,13 @@ def start(source, cache, *, environment=None, payload=None):
             os.close(fd)
 
 
-def _refresh(source, cache, payload_fd):
+def _refresh(source, cache, payload_fd, *, queued_at):
     layout = usage.configured_usage_layout()
     if source == "claude-payload":
         if layout.enabled("claude") and cache == usage.CLAUDE_USAGE_CACHE.absolute():
             with os.fdopen(payload_fd) as stream:
                 payload = json.load(stream)
-            usage.atomic_write_json(cache, payload)
+            return usage._write_background_usage_cache(cache, payload, queued_at, claude_payload=True)
         return True
     if not layout.enabled(source):
         return True
@@ -108,7 +108,8 @@ def _refresh(source, cache, payload_fd):
 def main(source, cache, lease, payload_fd=None):
     cache, fd = Path(cache), int(lease)
     lock = paths.usage_refresh_lock(cache, payload=source == "claude-payload")
-    if not os.path.samestat(os.stat(lock, follow_symlinks=False), os.fstat(fd)):
+    lease_info = os.fstat(fd)
+    if not os.path.samestat(os.stat(lock, follow_symlinks=False), lease_info):
         return
     os.set_inheritable(fd, False)
     if payload_fd is not None:
@@ -118,7 +119,7 @@ def main(source, cache, lease, payload_fd=None):
     signal.alarm(30)
     done = False
     try:
-        done = _refresh(source, cache, payload_fd)
+        done = _refresh(source, cache, payload_fd, queued_at=lease_info.st_mtime)
     except (Exception, RefreshTimeout):
         pass
     finally:

@@ -562,26 +562,41 @@ def codex_usage(*, report=None) -> str:
     return format_snapshot(_display_snapshot("codex", report))
 
 
-def claude_usage_from_payload(obj: dict[str, Any]) -> str:
-    """Show the running session's own quota and publish it outside the callback."""
-    rates = obj.get("rate_limits")
-    if not isinstance(rates, dict):
-        return ""
-    normalized = {"rate_limits": {}}
-    now = time.time()
+def _current_claude_rates(rates, now):
+    current = {}
     for name, window in rates.items():
         supported = name in ("five_hour", "seven_day") or _CLAUDE_MODEL_WINDOW.fullmatch(name)
         if not supported or not isinstance(window, dict):
             continue
         used = window.get("used_percentage", window.get("utilization"))
         reset = parse_epoch(window.get("resets_at"))
-        if finite(used) and reset is not None:
-            normalized["rate_limits"][name] = {"used_percentage": used, "resets_at": reset}
-    if normalized["rate_limits"]:
-        from . import usage_refresh
+        if finite(used) and reset is not None and reset > now:
+            current[name] = {"used_percentage": used, "resets_at": reset}
+    return current
 
-        cached, observed = _read_usage_cache(CLAUDE_USAGE_CACHE, bounded=True)
-        if cached != normalized or now - observed >= 30:
+
+def _covers_cached_claude_rates(rates, cached, now):
+    cached_rates = normalize_claude_usage(cached)["rate_limits"]
+    return _current_claude_rates(cached_rates, now).keys() <= rates.keys()
+
+
+def claude_usage_from_payload(obj: dict[str, Any]) -> str:
+    """Show the running session's own quota and publish it outside the callback."""
+    rates = obj.get("rate_limits")
+    if not isinstance(rates, dict):
+        return ""
+    now = time.time()
+    current = _current_claude_rates(rates, now)
+    if "five_hour" not in current and "seven_day" not in current:
+        return ""
+
+    from . import usage_refresh
+
+    normalized = {"rate_limits": current}
+    cached, observed = _read_usage_cache(CLAUDE_USAGE_CACHE, bounded=True)
+    # Keep current cached siblings at their original cache age.
+    if cached != normalized or now - observed >= 30:
+        if _covers_cached_claude_rates(current, cached, now):
             usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE, payload=normalized)
     return format_claude_usage(normalized, now)
 
@@ -856,6 +871,26 @@ def _read_usage_cache(cache, *, bounded=False):
         return {}, 0
 
 
+def _write_background_usage_cache(cache, data, started, *, claude_payload=False):
+    def check_current():
+        # A writer may have published while this write waited on the directory lock.
+        cached, observed = _read_usage_cache(cache, bounded=True)
+        if observed >= started:
+            raise OSError("A newer usage observation is already cached")
+        if claude_payload:
+            now = time.time()
+            rates = data["rate_limits"]
+            if (_current_claude_rates(rates, now).keys() != rates.keys()
+                    or not _covers_cached_claude_rates(rates, cached, now)):
+                raise OSError("Claude payload no longer covers the current usage windows")
+
+    try:
+        atomic_write_json(cache, data, 0o600, before_replace=check_current)
+    except OSError:
+        return False
+    return True
+
+
 def _statusline_snapshot(provider):
     from . import usage_refresh
     from .external_launch import BASELINE_ENV, builtin_environment
@@ -937,12 +972,14 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
     cached_windows = usage_windows(provider, cached, observed)
     if not cached_windows:
         cached, observed = {}, 0
-    if (not no_cache and cached and now - observed < ttl
-            and all(current_window(window, now) for window in cached_windows)):
-        return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
-                "windows": cached_windows}
+    current_windows = []
+    if not no_cache and cached_windows and now - observed < ttl:
+        current_windows = [window for window in cached_windows if current_window(window, now)]
+        if len(current_windows) == len(cached_windows):
+            return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
+                    "windows": current_windows}
     if _cache_only:
-        return {"provider": provider, "windows": [], "refresh_cache": str(cache.absolute())}
+        return {"provider": provider, "windows": current_windows, "refresh_cache": str(cache.absolute())}
     try:
         if not _transport_ready:
             from .runtime import provider_transport_environment, runtime_config_base
@@ -1008,12 +1045,13 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             windows = [window for window in windows if current_window(window, now)]
             if not windows:
                 raise AgentBoxError("MiniMax returned only expired quota windows")
-        try:
-            # A native payload or an explicit command may publish while quota is in flight.
-            if request_started is None or _read_usage_cache(cache, bounded=True)[1] < request_started:
+        if request_started is not None:
+            _write_background_usage_cache(cache, data, request_started)
+        else:
+            try:
                 atomic_write_json(cache, data, 0o600)
-        except OSError:
-            pass  # A read-only cache does not invalidate a successful live observation.
+            except OSError:
+                pass  # A read-only cache does not invalidate a successful live observation.
         return {"provider": provider, "fresh": True, "source": "live", "observed_at": now, "windows": windows}
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, RecursionError, AgentBoxError) as exc:
         if isinstance(exc, AgentBoxError):
