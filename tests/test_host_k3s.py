@@ -1111,15 +1111,17 @@ class SharedPolicyTests(K3sRuntimeTest):
                 action()
         k3s.stop.assert_not_called()
 
-    def test_future_ownership_format_is_not_rewritten(self):
-        """An older launcher cannot erase newer consumers or their cleanup policy."""
+    def test_unreadable_and_future_ownership_formats_are_preserved(self):
+        """Admission must preserve records it cannot safely update."""
         self.root.mkdir(parents=True)
         path = self.root / host_k3s.FILE
-        original = '{"format_version":999,"owners":{}}'
-        path.write_text(original)
-        with self.assertRaisesRegex(AgentBoxError, "newer schema"):
-            self.reserve()
-        self.assertEqual(path.read_text(), original)
+        for original, error in (('{"format_version":999,"owners":{}}', "newer schema"),
+                                ("{", "cannot read host cluster ownership")):
+            with self.subTest(error=error):
+                path.write_text(original)
+                with self.assertRaisesRegex(AgentBoxError, error):
+                    self.reserve(Config())
+                self.assertEqual(path.read_text(), original)
 
     def test_pid_reuse_and_reboot_do_not_keep_stale_consumers(self):
         """PID reuse and reboot must not pin an idle cluster forever."""
@@ -1227,14 +1229,57 @@ class SharedPolicyTests(K3sRuntimeTest):
              mock.patch("agent_box.project_config.load", return_value={"box": {"k3s": {"enabled": False}}}):
             self.assertTrue(effective_config().box.k3s.enabled)
 
-    def test_incompatible_host_runtime_blocks_container_admission(self):
-        """An old consumer must be restarted rather than bypassing new cleanup ownership."""
-        self.reserve(Config())
-        data = host_k3s.load(self.root)
-        data["runtime"] = "older-package"
-        host_k3s.save(self.root, data)
+    def test_host_join_preserves_older_owner_when_k3s_is_disabled(self):
+        """A package update must allow another session when owners share no cluster."""
+        with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
+            _, old_token = self.reserve(Config())
+        path = self.root / host_k3s.FILE
+        original = json.loads(path.read_text())
+
+        joined = k3s_config()
+        _, new_token = self.reserve(joined)
+        self.assertFalse(joined.box.k3s.enabled)
+        host_k3s.verify(joined, self.root)
+
+        current = json.loads(path.read_text())
+        self.assertEqual(current["format_version"], 1)
+        self.assertNotEqual(old_token, new_token)
+        self.assertEqual(set(current["owners"]), {old_token, new_token})
+        del current["owners"][new_token]
+        self.assertEqual(current, original)
+        k3s.ensure.assert_not_called()
+
+    def test_incompatible_host_runtime_blocks_joining_enabled_k3s(self):
+        """Enabled k3s still requires matching runtimes if its local state goes missing."""
+        config = k3s_config()
+        with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
+            self.reserve(config)
+        shutil.rmtree(self.state)
+
+        with self.assertRaisesRegex(AgentBoxError, "incompatible runtime"):
+            self.reserve(Config())
+        with self.assertRaisesRegex(AgentBoxError, "project cluster policy changed"):
+            host_k3s.verify(config, self.root)
+
+    def test_incompatible_host_runtime_with_leftover_cluster_state_blocks_admission(self):
+        """An older owner can still clean up leftover cluster state under a disabled policy."""
+        with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
+            self.reserve(Config())
+        self.state.mkdir()
+
         with self.assertRaisesRegex(AgentBoxError, "incompatible runtime"):
             host_k3s.inherit(Config(), LaunchOptions(), self.root)
+        with self.assertRaisesRegex(AgentBoxError, "project cluster policy changed"):
+            host_k3s.verify(Config(), self.root)
+
+    def test_explicit_k3s_conflicts_with_disabled_policy_on_older_runtime(self):
+        """A package update does not let a new session enable k3s for existing owners."""
+        with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
+            self.reserve(Config())
+
+        with self.assertRaisesRegex(AgentBoxError, "explicit k3s choice conflicts"):
+            self.reserve(k3s_config(), LaunchOptions(overrides={"k3s": True}))
+        k3s.ensure.assert_not_called()
 
     def test_disabling_an_idle_cluster_preserves_its_data(self):
         """Withdrawing access cannot delete disposable data before explicit stop."""

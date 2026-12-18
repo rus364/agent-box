@@ -173,6 +173,13 @@ def apply(config, options, policy):
     config._cluster_policy = shared.box.k3s.to_dict()
 
 
+def _runtime_mismatch(root, data):
+    # Match runtimes when a cluster is enabled or an older owner could clean up
+    # leftover state. Checking every host project would block cluster-free joins.
+    return ((data["box"]["k3s"]["enabled"] or (root / "k3s").is_dir())
+            and data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT))
+
+
 def inherit(config, options, root):
     """Called under the workspace lock before a container's creation."""
     require_cluster_profile(root)
@@ -180,7 +187,7 @@ def inherit(config, options, root):
     if data and data.get("stopping"):
         raise AgentBoxError("host sessions are stopping; retry after agent-box --host stop finishes")
     if data and data["owners"]:
-        if data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT):
+        if _runtime_mismatch(root, data):
             raise AgentBoxError("host sessions use an incompatible runtime; end them and relaunch")
         apply(config, options, data["box"])
     return data
@@ -192,8 +199,7 @@ def verify(config, root):
     if not data or not data["owners"]:
         return
     expected = Config.from_dict({"box": data["box"]})
-    if (data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT)
-            or config.box.k3s.to_dict() != expected.box.k3s.to_dict()):
+    if _runtime_mismatch(root, data) or config.box.k3s.to_dict() != expected.box.k3s.to_dict():
         raise AgentBoxError("project cluster policy changed during startup; retry the launch")
     if config.box.k3s.enabled and not k3s.matches_running(root.name, config.box.k3s, root / "k3s", Path(data["project"])):
         raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
