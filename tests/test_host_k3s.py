@@ -1261,11 +1261,23 @@ class SharedPolicyTests(K3sRuntimeTest):
         with self.assertRaisesRegex(AgentBoxError, "project cluster policy changed"):
             host_k3s.verify(config, self.root)
 
-    def test_incompatible_host_runtime_with_leftover_cluster_state_blocks_admission(self):
-        """An older owner can still clean up leftover cluster state under a disabled policy."""
+    def test_host_join_ignores_data_retained_after_k3s_was_disabled(self):
+        """Disabling k3s keeps its data but withdraws admission, so no owner cleans it up."""
         with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
             self.reserve(Config())
         self.state.mkdir()
+
+        joined = Config()
+        self.reserve(joined)
+        host_k3s.verify(joined, self.root)
+        self.assertEqual(len(host_k3s.load(self.root)["owners"]), 2)
+
+    def test_incompatible_host_runtime_with_a_pending_cluster_admission_blocks_admission(self):
+        """An admitted cluster can still be cleaned up by an older owner under a disabled policy."""
+        with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
+            self.reserve(Config())
+        self.state.mkdir()
+        k3s._Admission("b" * 32, self.root.resolve(), None, "box").save(self.root.name)
 
         with self.assertRaisesRegex(AgentBoxError, "incompatible runtime"):
             host_k3s.inherit(Config(), LaunchOptions(), self.root)
