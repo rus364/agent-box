@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, paths, runtime, statusline, usage, usage_display, usage_panel
+from agent_box import cli, paths, runtime, statusline, usage, usage_display, usage_panel, usage_refresh
 from agent_box.usage_config import Layout
 
 
@@ -37,6 +37,13 @@ class UsagePanelTests(unittest.TestCase):
             for provider in ("claude", "codex", "mcode")
         }
         self.snapshot = self.enterContext(mock.patch.object(usage, "usage_snapshot"))
+        format_snapshot = usage.format_snapshot
+        self.enterContext(mock.patch.object(usage, "format_snapshot", side_effect=lambda snapshot:
+                          snapshot if isinstance(snapshot, str) else format_snapshot(snapshot)))
+        self.enterContext(mock.patch.object(usage, "_statusline_snapshot", side_effect=lambda provider:
+                          self.snapshot(provider, allow_refresh=False, _cache_only=True) if provider == "agy"
+                          else self.collectors[provider].return_value))
+        self.refresh = self.enterContext(mock.patch.object(usage_refresh, "start"))
         self.command = self.enterContext(mock.patch.object(usage, "run_usage_command", wraps=usage.run_usage_command))
 
     def custom(self, *rows):
@@ -113,7 +120,11 @@ class UsagePanelTests(unittest.TestCase):
         terminal, panel = paths.usage_terminal_state(), paths.usage_panel_state()
         status = "prompt │ a First A │ b First B │ a Second A │ b Second B"
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-            self.assertEqual(statusline.render("{}"), status)
+            self.assertEqual(statusline.render("{}"), "prompt │ Custom — │ Other —")
+            self.command.assert_not_called()
+            self.assertFalse(terminal.exists())
+            self.assertFalse(panel.exists())
+            self.assertEqual(self.cli("all"), (status.removeprefix("prompt │ "), ""))
             self.assertEqual(self.command.call_count, 2)
             self.assertFalse(terminal.exists())
             self.assertFalse(panel.exists())
@@ -426,7 +437,8 @@ class UsagePanelTests(unittest.TestCase):
         commands = {"command:z": command}
         self.layout = Layout({"commands": commands})
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-            self.assertEqual(statusline.render("{}"), "prompt │ Z A")
+            self.assertEqual(statusline.render("{}"), "prompt │ Z —")
+            self.command.assert_not_called()
             self.assertEqual(self.cli(), ("Z A", ""))
             self.command.assert_called_once_with("printf A", structured=False)
             self.command.reset_mock()
@@ -448,9 +460,10 @@ class UsagePanelTests(unittest.TestCase):
             self.command.assert_not_called()
 
             command["command"] = "printf B"
-            self.assertEqual(statusline.render("{}"), "prompt │ Z B")
-            self.command.assert_called_once_with("printf B", structured=False)
+            self.assertEqual(statusline.render("{}"), "prompt │ Z —")
+            self.command.assert_not_called()
             self.assertEqual(self.cli(), ("Z B", ""))
+            self.assertEqual(statusline.render("{}"), "prompt │ Z B")
             self.assertEqual(self.cli("--panel"), ("Z B", ""))
             self.command.assert_called_once_with("printf B", structured=False)
 
@@ -462,8 +475,8 @@ class UsagePanelTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertEqual(self.cli(), (f"Custom {usage.CUSTOM_HEADER}", ""))
             script["output"] = "multi"
-            self.assertEqual(statusline.render("{}"), "prompt │ builds A │ reports B")
-            self.assertEqual(self.command.call_count, 2)
+            self.assertEqual(statusline.render("{}"), "prompt │ Custom —")
+            self.assertEqual(self.command.call_count, 1)
             self.assertEqual(self.cli(), ("builds A", ""))
             self.assertEqual(statusline.render("{}"), "prompt │ builds A │ reports B")
             self.assertEqual(self.cli(), ("reports B", ""))
@@ -512,49 +525,37 @@ class UsagePanelTests(unittest.TestCase):
                 self.assertNotIn("fixture", cache.read_text())
             self.assertFalse(paths.named_usage_cache("command:off").exists())
 
-    def test_status_line_refreshes_both_script_modes_in_parallel_and_reuses_failures(self):
-        """Concurrent redraws share positive and negative results for both output modes."""
+    def test_status_line_queues_expired_scripts_in_both_modes(self):
+        """Cold or expired redraws show placeholders and leave the shell to the refresh worker."""
         self.layout.commands = {
-            "command:failed-line": {"name": "Failed line", "command": "fail line", "enabled": True},
-            "command:failed-multi": {"name": "Failed multi", "command": "fail multi", "enabled": True, "output": "multi"},
-            "command:line": {"name": "Line", "command": "line fixture", "enabled": True},
+            "command:line": {"name": "Line", "command": "printf 12", "enabled": True},
             "command:multi": {"name": "Multi", "command": "multi fixture", "enabled": True, "output": "multi"},
-            "command:off-line": {"name": "Off line", "command": "off line"},
-            "command:off-multi": {"name": "Off multi", "command": "off multi", "output": "multi"},
+            "command:off": {"name": "Off", "command": "off fixture", "enabled": False},
         }
-        active = [key for key, row in self.layout.commands.items() if row.get("enabled")]
+
+        def run(command, *, structured=True):
+            return [{"id": "quota", "text": "8"}] if structured else "12"
+
+        self.command.side_effect = run
+        active = ("command:line", "command:multi")
+        expected = [mock.call(key, paths.named_usage_cache(key)) for key in active]
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-            for expired, balance in ((False, "12"), (True, "8")):
+            for expired in (False, True):
                 with self.subTest(expired=expired):
                     if expired:
                         for key in active:
                             os.utime(paths.named_usage_cache(key), (0, 0))
-                    scripts = threading.Barrier(len(active), timeout=5)
-
-                    def run(command, *, structured=True):
-                        scripts.wait()
-                        if command.startswith("fail"):
-                            return None
-                        if structured:
-                            return [{"id": "quota", "text": balance}]
-                        return balance
-
                     self.command.reset_mock()
-                    self.command.side_effect = run
-                    expected = f"prompt │ Failed line — │ Failed multi — │ Line {balance} │ quota {balance}"
-                    with ThreadPoolExecutor(max_workers=2) as pool:
-                        redraws = [pool.submit(statusline.render, "{}") for _ in range(2)]
-                        self.assertEqual([call.result(timeout=8) for call in redraws], [expected] * 2)
-                    self.assertEqual(statusline.render("{}"), expected)
-                    self.assertCountEqual(self.command.call_args_list, [
-                        mock.call("fail line", structured=False), mock.call("fail multi"),
-                        mock.call("line fixture", structured=False), mock.call("multi fixture"),
-                    ])
+                    self.refresh.reset_mock()
+                    self.assertEqual(statusline.render("{}"), "prompt │ Line — │ Multi —")
+                    self.command.assert_not_called()
+                    self.assertEqual(self.refresh.call_args_list, expected)
 
-        self.assertFalse(paths.named_usage_cache("command:off-line").exists())
-        self.assertFalse(paths.named_usage_cache("command:off-multi").exists())
-        self.assertFalse(paths.usage_terminal_state().exists())
-        self.assertFalse(paths.usage_panel_state().exists())
+                    self.assertEqual(self.cli("all"), ("Line 12 │ quota 8", ""))
+                    self.refresh.reset_mock()
+                    self.assertEqual(statusline.render("{}"), "prompt │ Line 12 │ quota 8")
+                    self.refresh.assert_not_called()
+        self.assertFalse(paths.named_usage_cache("command:off").exists())
 
     def test_provider_machine_modes_skip_command_collection_and_leave_cursors(self):
         """Disabling both pools suppresses aggregate requests while explicit queries remain available."""
@@ -635,7 +636,7 @@ class UsagePanelTests(unittest.TestCase):
                     if selected:
                         self.snapshot.assert_not_called()
                     else:
-                        self.snapshot.assert_called_once_with("agy", allow_refresh=False)
+                        self.snapshot.assert_called_once_with("agy", allow_refresh=False, _cache_only=True)
 
                     plain_pools = [f"{label} {value}" for _, _, label, _, value, _ in selected]
                     plain = " │ ".join(("codex quota", *(f"{label} {value}" for label, _, value in compact), "reports A"))

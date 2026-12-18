@@ -1137,6 +1137,13 @@ def main() -> None:
             die("Invalid Herdr launcher arguments")
         except (AgentBoxError, OSError, ValueError) as exc:
             die(str(exc))
+    if sys.argv[1:2] in (["_usage_refresh"], ["_usage_snapshot"]):
+        from . import usage_refresh
+        if sys.argv[1] == "_usage_snapshot":
+            usage_refresh.snapshot_command()
+        else:
+            usage_refresh.main(*sys.argv[2:])
+        return
     if sys.argv[1:2] == ["_browser"]:
         from . import browser
         raise SystemExit(browser.main(sys.argv[2:]))

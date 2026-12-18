@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import statusline
-from agent_box import usage
+from agent_box import usage, usage_refresh
 
 
 def strip_color(text: str) -> str:
@@ -158,6 +158,27 @@ class GitProbeTests(unittest.TestCase):
         ):
             self.assertEqual(statusline.git_branch(self.repo), "")
 
+    def test_git_probes_share_one_prompt_budget(self):
+        """Several slow reads must leave room for quota caches and CLI startup."""
+        elapsed = 0.0
+
+        def git(argv, *, timeout, **options):
+            nonlocal elapsed
+            elapsed += min(0.6, timeout)
+            if timeout < 0.6:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            output = "true" if "--is-inside-work-tree" in argv else "main"
+            return subprocess.CompletedProcess(argv, 0, stdout=output)
+
+        with (mock.patch.object(statusline.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(statusline.subprocess, "run", side_effect=git) as run):
+            line = statusline.format_prompt(self.repo, now="09:41")
+
+        self.assertIn("git:", line)
+        self.assertNotIn(statusline.DIRTY_MARKER, line)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(elapsed, statusline.GIT_BUDGET)
+
 
 class PayloadTests(unittest.TestCase):
     def test_workspace_directory_wins_over_cwd(self):
@@ -180,6 +201,7 @@ class RenderTests(unittest.TestCase):
         patcher = mock.patch.object(usage, "configured_usage_layout", return_value=self.layout)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.start_refresh = self.enterContext(mock.patch.object(usage_refresh, "start"))
 
     PAYLOAD = json.dumps({
         "workspace": {"current_dir": "/srv/work/project"},
@@ -202,9 +224,10 @@ class RenderTests(unittest.TestCase):
             mock.patch.object(statusline, "git_branch", return_value="main"),
             mock.patch.object(statusline, "worktree_dirty", return_value=True),
             mock.patch.object(statusline, "worktree_diff", return_value="+42/−7"),
-            mock.patch.object(usage, "claude_usage", return_value="88/59 · 2h29m/4d15h"),
-            mock.patch.object(usage, "codex_usage", return_value="91/17 · 2h11m/4d9h"),
-            mock.patch.object(usage, "_command_usage", return_value=(custom, False)),
+            mock.patch.object(usage, "_statusline_snapshot", side_effect={"claude": "88/59 · 2h29m/4d15h",
+                                                                          "codex": "91/17 · 2h11m/4d9h"}.__getitem__),
+            mock.patch.object(usage, "format_snapshot", side_effect=lambda snapshot: snapshot),
+            mock.patch.object(usage, "_cached_command_usage", return_value=(custom, {})),
         ):
             return statusline.render(payload, now="09:41")
 
@@ -225,10 +248,20 @@ class RenderTests(unittest.TestCase):
     def test_render_disables_credential_refresh(self):
         """Repeated status-line callbacks must not rotate account tokens."""
         self.layout.builtins.append("agy")
-        with mock.patch.object(usage, "usage_snapshot", return_value={"windows": []}) as snapshot:
+        def cached(provider, **options):
+            result = {"windows": []}
+            if provider != "agy":
+                result["refresh_cache"] = f"/fixture/{provider}/usage.json"
+            return result
+
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(usage, "usage_snapshot", side_effect=cached) as snapshot):
             self._render_without_usage_stubs()
-        self.assertIn(mock.call("claude", allow_refresh=False), snapshot.call_args_list)
-        self.assertIn(mock.call("agy", allow_refresh=False), snapshot.call_args_list)
+        self.assertEqual(snapshot.call_args_list, [
+            mock.call(provider, allow_refresh=False, _cache_only=True)
+            for provider in ("claude", "codex", "agy")
+        ])
+        self.assertEqual([call.args[0] for call in self.start_refresh.call_args_list], ["claude", "codex"])
 
     def _render_without_usage_stubs(self):
         with mock.patch.object(statusline, "git_branch", return_value="main"), \
@@ -243,14 +276,18 @@ class RenderTests(unittest.TestCase):
     def test_console_and_status_line_share_distinct_colors_for_all_usage_blocks(self):
         """Both renderers use the same colors and NO_COLOR preserves the quota values."""
         self.layout.builtins = ["claude", "codex", "mcode", "agy", "agy-third-party"]
+        quotas = {"claude": "Claude quota", "codex": "Codex quota", "mcode": "MiniMax quota"}
         self.layout.commands = {"command:balance": {"name": "Balance", "command": "echo fixture", "enabled": True}}
         with (
               mock.patch.object(usage, "claude_usage", return_value="Claude quota"),
               mock.patch.object(usage, "codex_usage", return_value="Codex quota"),
               mock.patch.object(usage, "mcode_usage", return_value="MiniMax quota"),
               mock.patch.object(usage, "usage_snapshot", return_value={"windows": []}),
+              mock.patch.object(usage, "_statusline_snapshot", side_effect=lambda provider:
+                                {"windows": []} if provider == "agy" else {"fixture": quotas[provider]}),
+              mock.patch.object(usage, "format_snapshot", side_effect=lambda snapshot: snapshot["fixture"]),
               mock.patch.object(usage, "_command_usage", return_value=("custom balance", False)),
-              mock.patch.object(usage, "atomic_write_json"),
+              mock.patch.object(usage, "_cached_command_usage", return_value=("custom balance", {})),
               mock.patch.dict(os.environ, {}, clear=True)):
             console = usage.join_segments(*usage.usage_segments())
             line = self._render_without_usage_stubs()
@@ -281,8 +318,7 @@ class RenderTests(unittest.TestCase):
             mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
             mock.patch.object(usage.time, "localtime", time.gmtime),
             mock.patch.object(statusline, "git_branch", return_value=""),
-            mock.patch.object(usage, "claude_usage", side_effect=RuntimeError("offline")),
-            mock.patch.object(usage, "codex_usage", side_effect=RuntimeError("offline")),
+            mock.patch.object(usage, "_statusline_snapshot", side_effect=OSError("cache unavailable")),
         ):
             line = statusline.render(self.PAYLOAD, now="09:41")
         self.assertEqual(
@@ -303,19 +339,20 @@ class RenderTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
             mock.patch.object(statusline, "git_branch", return_value=""),
-            mock.patch.object(usage, "atomic_write_json"),
-            mock.patch.object(usage, "claude_usage", side_effect=AssertionError("no fallback")),
-            mock.patch.object(usage, "codex_usage", return_value="b"),
+            mock.patch.object(usage, "_read_usage_cache", return_value=({}, 0)),
+            mock.patch.object(usage, "_statusline_snapshot", return_value={"windows": []}) as cached,
         ):
             line = statusline.render(payload, now="09:41")
         self.assertIn("88/66 · ", line)
+        cached.assert_called_once_with("codex")
+        self.assertEqual(self.start_refresh.call_args.args[0], "claude-payload")
 
     def test_unparseable_payload_still_renders_a_line(self):
         with (
             mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
             mock.patch.object(statusline, "git_branch", return_value=""),
-            mock.patch.object(usage, "claude_usage", return_value="a"),
-            mock.patch.object(usage, "codex_usage", return_value="b"),
+            mock.patch.object(usage, "_statusline_snapshot", side_effect=["a", "b"]),
+            mock.patch.object(usage, "format_snapshot", side_effect=lambda snapshot: snapshot),
         ):
             self.assertIn(" │ a │ b", statusline.render("not json", now="09:41"))
 

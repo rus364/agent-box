@@ -249,6 +249,12 @@ def usage_terminal_state() -> Path:
     return HOST_RUNTIME_DIR / "agent-box-usage-terminal"
 
 
+def usage_refresh_lock(cache: Path, *, payload=False) -> Path:
+    # Use the cache's filesystem so callbacks sharing it also share refresh leases.
+    suffix = ".payload.lock" if payload else ".lock"
+    return cache.parent / ".agent-box-usage-refresh" / f"{cache.name}{suffix}"
+
+
 def named_usage_cache(command_id: str) -> Path:
     # The ID stays the same across command edits and never becomes a path component.
     digest = hashlib.sha256(command_id.encode()).hexdigest()

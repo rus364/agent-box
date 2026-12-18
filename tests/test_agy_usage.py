@@ -183,8 +183,11 @@ class AgyUsageTests(unittest.TestCase):
             run.assert_called_once()
             run.reset_mock()
 
-            with contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(statusline.render("{}"), f"prompt │ {line}")
+            with (contextlib.redirect_stderr(io.StringIO()) as err,
+                  mock.patch("agent_box.usage_refresh.start") as refresh,
+                  mock.patch.object(usage, "XDG_CACHE_HOME", self.root / "cold-cache")):
+                self.assertEqual(statusline.render("{}"), f"prompt │ {line.replace('Codex fixture', usage.PLACEHOLDER_USAGE)}")
+                self.assertEqual([call.args[0] for call in refresh.call_args_list], ["codex"])
             self.assertEqual(err.getvalue(), "")
             run.assert_not_called()
         self.assertFalse(self.cache.exists())

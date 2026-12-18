@@ -547,8 +547,9 @@ through environment variables and keep them out of stdout. Enabled scripts
 may run concurrently, with a five-second timeout and an 8 KiB stdout limit per
 command. Display text is stripped of nonprintable characters and limited to
 40 characters. Results and failures are cached by command fingerprint for
-60 seconds. A failed refresh displays a dash. Status-line redraws refresh
-enabled scripts of either output mode when their cache is missing or expired.
+60 seconds. A failed refresh displays a dash. Status-line redraws queue a
+background refresh for enabled scripts of either output mode when their cache
+is missing or expired. Each script still has five seconds to finish.
 
 #### Multiple values from one script
 
@@ -595,7 +596,15 @@ appears there too. Antigravity can use the same renderer when
 `agents.agy.statusline` is enabled and its native slot is available. The native
 footer stays enabled. The version of Antigravity and its terminal layout
 determine where its custom command appears. Antigravity's `/statusline`
-toggle controls visibility. Status-line reads never renew credentials.
+toggle controls visibility.
+
+On a cold redraw, the line shows the prompt, available native quota and
+placeholders for enabled indicators whose cache is missing or expired. Enabled
+Claude, Codex, MiniMax and script refreshes run independently in the background
+when eligible. A later redraw uses each result as soon as it is cached.
+Repeated redraws share in-progress refreshes. Status-line reads never renew
+credentials. Explicit usage and panel commands still wait for their results.
+
 `AGENT_BOX_STATUSLINE=0` leaves status-line settings alone while applying.
 `agent-box uninstall` removes the agent-box line from Claude. In Antigravity,
 uninstall removes the line when it matches a recorded addition.

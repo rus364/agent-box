@@ -36,36 +36,39 @@ ACCENT_COLOR = "22;33"
 
 ARROW = "➜"
 DIRTY_MARKER = "✗"
-#: A status line redraws constantly, so git may never stall it. Every call is
-#: bounded and a repository too slow to answer simply loses its segment.
+# Detached HEAD and a dirty worktree can take several Git calls on one redraw.
 GIT_TIMEOUT = 1.0
+GIT_BUDGET = 1.5
 
 
-def git_output(cwd: Path, *args: str) -> str:
+def git_output(cwd: Path, *args: str, deadline: float | None = None) -> str:
     """One bounded read-only git query. Returns "" for any kind of failure."""
+    timeout = GIT_TIMEOUT if deadline is None else min(GIT_TIMEOUT, deadline - time.monotonic())
+    if timeout <= 0:
+        return ""
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd), "--no-optional-locks", *args],
-            capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def git_branch(cwd: Path) -> str:
+def git_branch(cwd: Path, *, deadline: float | None = None) -> str:
     """The checked-out branch, or the short commit when HEAD is detached."""
-    if git_output(cwd, "rev-parse", "--is-inside-work-tree") != "true":
+    if git_output(cwd, "rev-parse", "--is-inside-work-tree", deadline=deadline) != "true":
         return ""
-    return git_output(cwd, "symbolic-ref", "--short", "HEAD") or git_output(
-        cwd, "rev-parse", "--short", "HEAD")
+    return git_output(cwd, "symbolic-ref", "--short", "HEAD", deadline=deadline) or git_output(
+        cwd, "rev-parse", "--short", "HEAD", deadline=deadline)
 
 
-def worktree_dirty(cwd: Path) -> bool:
-    return bool(git_output(cwd, "status", "--porcelain"))
+def worktree_dirty(cwd: Path, *, deadline: float | None = None) -> bool:
+    return bool(git_output(cwd, "status", "--porcelain", deadline=deadline))
 
 
-def worktree_diff(cwd: Path) -> str:
+def worktree_diff(cwd: Path, *, deadline: float | None = None) -> str:
     """Uncommitted tracked lines against HEAD, as ``+added/−removed``.
 
     This is the repository's state, deliberately not Claude Code's session
@@ -76,7 +79,7 @@ def worktree_diff(cwd: Path) -> str:
     No HEAD, no line changes or any git failure give "".
     """
     added = removed = 0
-    for row in git_output(cwd, "diff", "--numstat", "HEAD").splitlines():
+    for row in git_output(cwd, "diff", "--numstat", "HEAD", deadline=deadline).splitlines():
         counts = row.split("\t", 2)[:2]
         if len(counts) == 2 and all(count.isdigit() for count in counts):
             added += int(counts[0])
@@ -98,15 +101,16 @@ def format_prompt(cwd: Path, *, now: str, virtual_env: str = "") -> str:
     if virtual_env:
         parts.append(color(f"({Path(virtual_env).name})", ACCENT_COLOR))
     parts.append(color(format_directory(cwd), DIRECTORY_COLOR))
-    branch = git_branch(cwd)
+    deadline = time.monotonic() + GIT_BUDGET
+    branch = git_branch(cwd, deadline=deadline)
     if branch:
         segment = (
             f"{color('git:(', GIT_COLOR)}{color(branch, BRANCH_COLOR)}"
             f"{color(')', GIT_COLOR)}"
         )
-        if worktree_dirty(cwd):
+        if worktree_dirty(cwd, deadline=deadline):
             segment += f" {color(DIRTY_MARKER, ACCENT_COLOR)}"
-            diff = worktree_diff(cwd)
+            diff = worktree_diff(cwd, deadline=deadline)
             if diff:
                 segment += f" {color(diff, ACCENT_COLOR)}"
         parts.append(segment)

@@ -52,6 +52,7 @@ _CUSTOM_CACHE_MISS = object()
 CUSTOM_HEADER = "agent-box-usage-v1"
 CUSTOM_MINIMAX_ID = "minimax"
 _CUSTOM_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_CLAUDE_MODEL_WINDOW = re.compile(r"seven_day_[a-zA-Z0-9_-]{1,64}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -262,7 +263,7 @@ def configured_usage_layout():
 
 
 def collect_usage_blocks(payload=None, *, report=None):
-    """Apply one layout to live and passive reads, leaving cursor writes to the caller."""
+    """Apply one layout to explicit reads and cache-only redraws."""
     layout = configured_usage_layout()
     values = {}
     for provider, collect in (
@@ -271,11 +272,12 @@ def collect_usage_blocks(payload=None, *, report=None):
         if not layout.enabled(provider):
             continue
         options = {"report": report} if report is not None else {}
-        if payload is not None and provider != "codex":
-            options["allow_refresh"] = False
         try:
-            text = claude_usage_from_payload(payload) if provider == "claude" and payload is not None else ""
-            text = text or collect(**options)
+            if payload is None:
+                text = collect(**options)
+            else:
+                text = claude_usage_from_payload(payload) if provider == "claude" else ""
+                text = text or format_snapshot(_statusline_snapshot(provider))
         except Exception:
             if report is not None:
                 report(f"{provider}: Cannot read subscription usage. Check agent-box usage {provider} --json.")
@@ -294,7 +296,7 @@ def collect_usage_blocks(payload=None, *, report=None):
             segment = observed.get(key)
             values[key] = Segment(segment.text if segment else PLACEHOLDER_USAGE, layout.color(key), POOLS[key])
 
-    commands = _command_blocks(layout, report=report)
+    commands = _command_blocks(layout, report=report, redraw=payload is not None)
     values.update({key: block.members[key] for key, block in commands.items() if not block.rotates})
     blocks = []
     for key in layout.rows():
@@ -310,15 +312,27 @@ def collect_usage_blocks(payload=None, *, report=None):
     return blocks
 
 
-def _command_blocks(layout, *, report):
+def _command_source(layout, key):
+    command = layout.commands[key]["command"]
+    multiple = layout.multiple(key)
+    identity = f"{key}\0{OUTPUT_MULTIPLE}" if multiple else key
+    return paths.named_usage_cache(key), command, _command_key(f"{identity}\0{command}"), multiple
+
+
+def _command_blocks(layout, *, report, redraw):
     def named(key):
-        row = layout.commands[key]
-        multiple = layout.multiple(key)
-        identity = f"{key}\0{OUTPUT_MULTIPLE}" if multiple else key
-        fingerprint = _command_key(f"{identity}\0{row['command']}")
-        value, busy = _command_usage(paths.named_usage_cache(key), row["command"], fingerprint,
-                                     structured=multiple)
-        label = row["name"]
+        cache, command, fingerprint, multiple = _command_source(layout, key)
+        if redraw:
+            value, _ = _cached_command_usage(cache, fingerprint, structured=multiple)
+            if value is _CUSTOM_CACHE_MISS:
+                from . import usage_refresh
+
+                usage_refresh.start(key, cache)
+                value = None
+            busy = False
+        else:
+            value, busy = _command_usage(cache, command, fingerprint, structured=multiple)
+        label = layout.commands[key]["name"]
         placeholder = Segment(CUSTOM_PLACEHOLDER, layout.color(key), label)
         diagnostic = None
         if report is not None and not value:
@@ -333,7 +347,7 @@ def _command_blocks(layout, *, report):
         return Block(key, {key: segment}), diagnostic
 
     selected = [key for key in sorted(layout.commands) if layout.enabled(key)]
-    if len(selected) > 1:
+    if not redraw and len(selected) > 1:
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
             results = list(pool.map(named, selected))
     else:
@@ -528,7 +542,7 @@ def run_usage_command(command, *, structured=True):
 def parse_payload(payload: str) -> dict[str, Any]:
     try:
         obj = json.loads(payload)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return {}
     return obj if isinstance(obj, dict) else {}
 
@@ -549,18 +563,27 @@ def codex_usage(*, report=None) -> str:
 
 
 def claude_usage_from_payload(obj: dict[str, Any]) -> str:
-    """Claude's usage as the running session reported it, or "" if it did not.
-
-    A status-line payload carries the session's own ``rate_limits``, which are
-    fresher and cheaper than an HTTP call, so the numbers are taken from there
-    and written to the same cache ``claude_usage`` reads. An empty result means
-    the payload said nothing about rate limits and the caller should fall back.
-    """
-    if not isinstance(obj.get("rate_limits"), dict):
+    """Show the running session's own quota and publish it outside the callback."""
+    rates = obj.get("rate_limits")
+    if not isinstance(rates, dict):
         return ""
-    normalized = normalize_claude_usage(obj)
-    atomic_write_json(CLAUDE_USAGE_CACHE, normalized)
-    return format_claude_usage(normalized)
+    normalized = {"rate_limits": {}}
+    now = time.time()
+    for name, window in rates.items():
+        supported = name in ("five_hour", "seven_day") or _CLAUDE_MODEL_WINDOW.fullmatch(name)
+        if not supported or not isinstance(window, dict):
+            continue
+        used = window.get("used_percentage", window.get("utilization"))
+        reset = parse_epoch(window.get("resets_at"))
+        if finite(used) and reset is not None:
+            normalized["rate_limits"][name] = {"used_percentage": used, "resets_at": reset}
+    if normalized["rate_limits"]:
+        from . import usage_refresh
+
+        cached, observed = _read_usage_cache(CLAUDE_USAGE_CACHE, bounded=True)
+        if cached != normalized or now - observed >= 30:
+            usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE, payload=normalized)
+    return format_claude_usage(normalized, now)
 
 
 def claude_usage(*, allow_refresh=True, report=None) -> str:
@@ -674,11 +697,13 @@ def _agy_payload_windows(obj):
 def _agy_display(payload, *, allow_refresh=True, report=None):
     windows = _agy_payload_windows(payload) if payload is not None else []
     if not windows:
-        windows = _display_snapshot("agy", report, allow_refresh=allow_refresh)["windows"]
+        snapshot = (_statusline_snapshot("agy") if payload is not None else
+                    _display_snapshot("agy", report, allow_refresh=allow_refresh))
+        windows = snapshot["windows"]
     return _agy_segments(windows, time.time())
 
 
-def _agy_snapshot(no_cache, allow_refresh):
+def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
     from .runtime import (
         PROVIDER_API_KEY_ENV, provider_transport_environment, runtime_config_base,
         strip_unforwarded_agy_credentials,
@@ -700,7 +725,7 @@ def _agy_snapshot(no_cache, allow_refresh):
         cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else None
         if cache is not None:
             try:
-                saved = read_json(cache)
+                saved = _read_usage_cache(cache, bounded=True)[0] if cache_only else read_json(cache)
                 if isinstance(saved, dict) and finite(saved.get("observed_at")):
                     observed = saved["observed_at"]
                     cached_windows = agy_usage_windows(saved, observed)
@@ -813,39 +838,81 @@ def current_window(window, now):
     return bool(window.get("unlimited") or window.get("unstarted") or window["reset_at"] > now)
 
 
-def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transport_ready=False):
+def _read_usage_cache(cache, *, bounded=False):
+    try:
+        if bounded:
+            # A malformed cache must not turn the callback into a pipe reader.
+            with open(cache, encoding="utf-8",
+                      opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as stream:
+                info = os.fstat(stream.fileno())
+                if stat.S_ISREG(info.st_mode):
+                    content = stream.read(256 * 1024 + 1)
+                    if len(content) <= 256 * 1024:
+                        return json.loads(content), info.st_mtime
+            return {}, 0
+        with cache.open(encoding="utf-8") as stream:
+            return json.load(stream), os.fstat(stream.fileno()).st_mtime
+    except (OSError, ValueError, RecursionError):
+        return {}, 0
+
+
+def _statusline_snapshot(provider):
+    from . import usage_refresh
+    from .external_launch import BASELINE_ENV, builtin_environment
+
+    if os.environ.get(BASELINE_ENV):
+        environment = builtin_environment(os.environ)
+        snapshot = _builtin_snapshot(environment, provider, False, False, cache_only=True)
+    else:
+        environment = None
+        snapshot = usage_snapshot(provider, allow_refresh=False, _cache_only=True)
+    if "refresh_cache" in snapshot:
+        usage_refresh.start(provider, Path(snapshot["refresh_cache"]), environment=environment)
+    return snapshot
+
+
+def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transport_ready=False,
+                      cache_only=False, background=False):
     import agent_box
+    # worker_runtime pins the package before an editable checkout can change.
+    launcher = Path(agent_box.__path__[0]) / paths.HOST_LAUNCHER.name
     # urllib, TLS, OAuth renewal and import-time paths all read the process
     # environment. Keep the coordinator's endpoint settings out of those reads.
-    script = """import json, sys
-sys.path.insert(0, sys.argv[1])
-from agent_box.usage import usage_snapshot
-print(json.dumps(usage_snapshot(**json.load(sys.stdin))))
-"""
     request = dict(provider=provider, no_cache=no_cache, allow_refresh=allow_refresh)
     if transport_ready:
         request["_transport_ready"] = True
+    if cache_only:
+        request["_cache_only"] = True
+    if background:
+        request["_background"] = True
     try:
-        result = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", script, str(Path(agent_box.__path__[0]).parent)],
-                                env=environment, input=json.dumps(request), text=True, capture_output=True, check=True)
+        result = subprocess.run(
+            [sys.executable, "-B", "-I", "-S", str(launcher), "_usage_snapshot"],
+            env=environment, input=json.dumps(request), text=True, capture_output=True, check=True,
+            timeout=0.6 if cache_only else 22 if background else None,
+        )
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise AgentBoxError(f"Cannot read {provider} subscription usage in the original environment") from None
 
 
-def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_ready=False):
+def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_ready=False,
+                   _cache_only=False, _background=False):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
     # Only an explicit usage command should start mcode. Workflow reserve
     # checks and recovery continue to observe the existing login.
-    if allow_refresh is None:
+    if _cache_only or _background:
+        allow_refresh = False
+    elif allow_refresh is None:
         allow_refresh = provider != "mcode"
     if provider not in PROVIDERS:
         raise AgentBoxError("Unknown usage provider")
     from .external_launch import BASELINE_ENV, builtin_environment
     if os.environ.get(BASELINE_ENV):
-        return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh)
+        options = {"cache_only": True} if _cache_only else {"background": True} if _background else {}
+        return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh, **options)
     if provider == "agy":
-        return _agy_snapshot(no_cache, allow_refresh)
+        return _agy_snapshot(no_cache, allow_refresh, cache_only=_cache_only)
     config = None
     if provider == "mcode":
         from .runtime import runtime_config_base
@@ -865,12 +932,7 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
     else:
         cache = XDG_CACHE_HOME / "codex/usage.json" if provider == "codex" else CLAUDE_USAGE_CACHE
     now = time.time()
-    try:
-        with cache.open(encoding="utf-8") as stream:
-            cached = json.load(stream)
-            observed = os.fstat(stream.fileno()).st_mtime
-    except (OSError, ValueError, RecursionError):
-        cached, observed = {}, 0
+    cached, observed = _read_usage_cache(cache, bounded=_cache_only or _background)
     ttl = int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
     cached_windows = usage_windows(provider, cached, observed)
     if not cached_windows:
@@ -879,6 +941,8 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             and all(current_window(window, now) for window in cached_windows)):
         return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
                 "windows": cached_windows}
+    if _cache_only:
+        return {"provider": provider, "windows": [], "refresh_cache": str(cache.absolute())}
     try:
         if not _transport_ready:
             from .runtime import provider_transport_environment, runtime_config_base
@@ -887,7 +951,9 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             if environment != os.environ:
                 # A process-local environment keeps urllib proxy bypass and TLS
                 # defaults consistent across the quota request and OAuth renewal.
-                return _builtin_snapshot(environment, provider, no_cache, allow_refresh, transport_ready=True)
+                options = {"background": True} if _background else {}
+                return _builtin_snapshot(environment, provider, no_cache, allow_refresh,
+                                         transport_ready=True, **options)
         if provider == "mcode":
             url = login.quota_url
             headers = {"Authorization": "Bearer " + login.token, "Accept": "application/json"}
@@ -919,6 +985,7 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             headers = {"Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
                        "Content-Type": "application/json", "User-Agent": "claude-cli (external, cli)"}
             url = os.environ.get("CLAUDE_CODE_CUSTOM_OAUTH_URL", "https://api.anthropic.com").rstrip("/") + "/api/oauth/usage"
+        request_started = time.time() if _background else None
         try:
             if provider == "mcode":
                 response = http_json(url, headers=headers, timeout=3)
@@ -942,7 +1009,9 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             if not windows:
                 raise AgentBoxError("MiniMax returned only expired quota windows")
         try:
-            atomic_write_json(cache, data, 0o600)
+            # A native payload or an explicit command may publish while quota is in flight.
+            if request_started is None or _read_usage_cache(cache, bounded=True)[1] < request_started:
+                atomic_write_json(cache, data, 0o600)
         except OSError:
             pass  # A read-only cache does not invalidate a successful live observation.
         return {"provider": provider, "fresh": True, "source": "live", "observed_at": now, "windows": windows}

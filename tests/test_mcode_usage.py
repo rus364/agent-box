@@ -213,7 +213,11 @@ class MiniMaxUsageTests(unittest.TestCase):
                     self.assertEqual(run.call_args.kwargs["env"]["PATH"], launcher_path)
                     self.assertEqual(run.call_args.kwargs["timeout"], 10)
                     run.reset_mock()
-                    self.assertEqual(statusline.render("{}"), f"prompt │ Codex fixture │ {usage.PLACEHOLDER_USAGE}")
+                    with (mock.patch("agent_box.usage_refresh.start") as refresh,
+                          mock.patch.object(usage, "XDG_CACHE_HOME", self.root / "cold-cache")):
+                        empty = usage.PLACEHOLDER_USAGE
+                        self.assertEqual(statusline.render("{}"), f"prompt │ {empty} │ {empty}")
+                        self.assertEqual([call.args[0] for call in refresh.call_args_list], ["codex"])
                     run.assert_not_called()
         self.http.assert_not_called()
         self.assertFalse(self.cache.exists())

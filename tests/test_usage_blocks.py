@@ -38,27 +38,35 @@ class UsageBlockTests(unittest.TestCase):
                 with self.subTest(flags=flags, display=display), contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch('agent_box.config.effective_config', return_value=config))
                     stack.enter_context(mock.patch.dict(os.environ, {'NO_COLOR': '1'}))
-                    collectors = [stack.enter_context(mock.patch.object(usage, name, return_value=text))
-                                  for name, text in (('claude_usage', 'CLAUDE'), ('codex_usage', 'CODEX'),
-                                                     ('mcode_usage', 'MCODE'), ('agy_usage_windows', []),
-                                                     ('_command_usage', ('CUSTOM', False)))]
-                    payload = stack.enter_context(mock.patch.object(usage, 'claude_usage_from_payload', return_value=''))
-                    collectors[3].return_value = [dict(seconds=18000, remaining=91, reset_at=4102444800, models=[])]
+                    builtins = dict(claude="CLAUDE", codex="CODEX", mcode="MCODE")
+                    collectors = {key: stack.enter_context(mock.patch.object(usage, f"{key}_usage", return_value=value))
+                                  for key, value in builtins.items()}
+                    windows = [dict(seconds=18000, remaining=91, reset_at=4102444800, models=[])]
                     agy_snapshot = stack.enter_context(mock.patch.object(usage, 'usage_snapshot',
-                                                                        return_value={'windows': collectors[3].return_value}))
+                                                                        return_value={'windows': windows}))
+                    cache = stack.enter_context(mock.patch.object(
+                        usage, '_statusline_snapshot', side_effect=lambda provider:
+                        {'windows': []} if provider == "agy" else builtins[provider]))
+                    stack.enter_context(mock.patch.object(usage, "format_snapshot", side_effect=lambda value: value))
+                    custom = stack.enter_context(mock.patch.object(usage, "_command_usage", return_value=("CUSTOM", False)))
+                    cached_custom = stack.enter_context(mock.patch.object(usage, "_cached_command_usage", return_value=("CUSTOM", {})))
+                    payload = stack.enter_context(mock.patch.object(usage, "claude_usage_from_payload", return_value=""))
                     stack.enter_context(mock.patch.object(statusline, 'format_prompt', return_value='PROMPT'))
                     if display == 'cli':
                         out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                         cli.usage_command(['all'])
                         line = out.getvalue().strip()
                     else:
-                        line = statusline.render('{"rate_limits": {}, "quota": {}}')
-                    for index, label in enumerate(('CLAUDE', 'CODEX', 'MCODE', 'Gemini 91/', 'CUSTOM')):
-                        self.assertEqual(label in line, flags[index])
-                        if index != 3:
-                            self.assertEqual(collectors[index].call_count, int(flags[index]))
+                        line = statusline.render('{"quota": {"gemini-5h": {"remaining_fraction": 0.91, "reset_in_seconds": 3600}}}')
+                    for label, enabled in zip(('CLAUDE', 'CODEX', 'MCODE', 'Gemini 91/', 'CUSTOM'), flags):
+                        self.assertEqual(label in line, enabled)
+                    self.assertEqual([call.args[0] for call in cache.call_args_list],
+                                     [key for key, enabled in zip(builtins, flags) if enabled] if display == "statusline" else [])
+                    for collect, enabled in zip(collectors.values(), flags):
+                        self.assertEqual(collect.call_count, int(enabled and display == "cli"))
+                    self.assertEqual(custom.call_count, int(flags[4] and display == "cli"))
+                    self.assertEqual(cached_custom.call_count, int(flags[4] and display == "statusline"))
                     self.assertEqual(payload.call_count, int(flags[0] and display == 'statusline'))
-                    self.assertEqual(collectors[3].call_count, int(flags[3] and display == 'statusline'))
                     self.assertEqual(agy_snapshot.call_count, int(flags[3] and display == 'cli'))
                     self.assertEqual(f'Third-party {usage.PLACEHOLDER_USAGE}' in line, flags[3])
                     self.assertNotIn('│ │', line)
