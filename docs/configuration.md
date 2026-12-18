@@ -36,6 +36,11 @@ host settings. `agent-box config apply` remains available for manual edits and
 retry; `agent-box uninstall` removes owned integrations. See
 [experimental release policy](compatibility.md).
 
+Global configuration uses format 4 (`"version": 4`). Agent-box refuses all
+earlier global formats. Move the old `config.json` out of its active path and
+keep it as a private backup, then run `agent-box config` to recreate your
+global settings. Changing the version number alone leaves the old format intact.
+
 ## The configuration menu
 
 `agent-box config` is a standard-library curses menu that works down to 40×8
@@ -86,7 +91,8 @@ Gemini and third-party Antigravity usage are independent opt-ins. New scripts
 start disabled with a color unused by the other named scripts. Select
 **Default** to restore the built-in color. Script text is visible in its editor,
 with tabs shown as ⇥. Use environment variables for secrets. The editors
-leave quota collection and scripts idle.
+leave quota collection and scripts idle. Status-line redraws can refresh
+enabled multi-value scripts. One-line scripts appear there from cache.
 
 Press **R** on the root **Usage** row to restore the display defaults.
 **Save and apply** persists `usage` in the global file for the host and future

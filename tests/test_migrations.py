@@ -179,6 +179,21 @@ class MigrationTests(unittest.TestCase):
                         self.assertNotIn("preserve", str(caught.exception))
                         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_global_config_writes_version_four_and_preserves_version_three(self):
+        """Writers must distinguish the new global layout even when old settings look valid."""
+        current = config.Config(usage={"enabled": ["codex"]})
+        config.save_config(current, self.path)
+        self.assertEqual(json.loads(self.path.read_text()), {"version": 4, "usage": current.usage})
+        self.assertEqual(config.load_config(self.path), current)
+
+        original = b'{ "version": 3, "usage": {"enabled": ["codex"]} }\n'
+        self.path.write_bytes(original)
+        for operation in (config.load_config, lambda p: config.save_config(current, p), config.migrate_config):
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(AgentBoxError, "Unsupported global configuration schema 3; expected 4"):
+                    operation(self.path)
+                self.assertEqual(self.path.read_bytes(), original)
+
     def test_global_config_migrates_before_parsing_and_only_persists_when_applied(self):
         """Renamed known fields must not disappear through Config.from_dict first."""
         def step(data):

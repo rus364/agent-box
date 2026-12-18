@@ -102,20 +102,27 @@ class UsagePanelTests(unittest.TestCase):
                     self.assertEqual(self.cli("--panel"), (f"codex quota │ {expected.lower()} {expected}", ""))
         self.assertEqual(self.command.call_args_list, [mock.call(self.layout.commands["command:custom"]["command"])] * len(refreshes))
 
-    def test_multiple_scripts_rotate_independently_and_passive_reads_never_start_them(self):
-        """Status reads use both warm caches without claiming either script's next turn."""
+    def test_status_line_expands_each_script_without_claiming_a_turn(self):
+        """Cold and warm status reads leave both rotating displays on their own turns."""
         self.custom({"id": "a", "text": "First A"}, {"id": "b", "text": "First B"})
         rows = [{"id": "a", "text": "Second A"}, {"id": "b", "text": "Second B"}]
         script = f"printf '%s\\n' {usage.CUSTOM_HEADER} {shlex.quote(json.dumps(rows))}"
         self.layout.commands["command:other"] = {
             "name": "Other", "command": script, "enabled": True, "output": "multi",
         }
+        terminal, panel = paths.usage_terminal_state(), paths.usage_panel_state()
+        status = "prompt │ a First A │ b First B │ a Second A │ b Second B"
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-            self.assertEqual(statusline.render("{}"), "prompt │ Custom — │ Other —")
-            self.command.assert_not_called()
+            self.assertEqual(statusline.render("{}"), status)
+            self.assertEqual(self.command.call_count, 2)
+            self.assertFalse(terminal.exists())
+            self.assertFalse(panel.exists())
             self.assertEqual(self.cli("--panel"), ("a First A │ a Second A", ""))
-            self.assertEqual(statusline.render("{}"), "prompt │ a First A │ b First B │ a Second A │ b Second B")
             self.assertEqual(self.cli(), ("a First A │ a Second A", ""))
+            terminal_turn, panel_turn = terminal.read_bytes(), panel.read_bytes()
+            self.assertEqual(statusline.render("{}"), status)
+            self.assertEqual(terminal.read_bytes(), terminal_turn)
+            self.assertEqual(panel.read_bytes(), panel_turn)
             self.assertEqual(self.cli("--panel"), ("b First B │ b Second B", ""))
             self.assertEqual(self.cli(), ("b First B │ b Second B", ""))
             self.assertEqual(self.command.call_count, 2)
@@ -455,7 +462,8 @@ class UsagePanelTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertEqual(self.cli(), (f"Custom {usage.CUSTOM_HEADER}", ""))
             script["output"] = "multi"
-            self.assertEqual(statusline.render("{}"), "prompt │ Custom —")
+            self.assertEqual(statusline.render("{}"), "prompt │ builds A │ reports B")
+            self.assertEqual(self.command.call_count, 2)
             self.assertEqual(self.cli(), ("builds A", ""))
             self.assertEqual(statusline.render("{}"), "prompt │ builds A │ reports B")
             self.assertEqual(self.cli(), ("reports B", ""))
@@ -505,6 +513,49 @@ class UsagePanelTests(unittest.TestCase):
                 self.assertEqual(cache.stat().st_mode & 0o077, 0)
                 self.assertNotIn("fixture", cache.read_text())
             self.assertFalse(paths.named_usage_cache("command:off").exists())
+
+    def test_status_line_refreshes_structured_misses_in_parallel_and_reads_one_line_cache_only(self):
+        """A failing script shares the refresh window without stalling its peers on every redraw."""
+        self.layout.commands = {
+            "command:failed": {"name": "Failed", "command": "fail fixture", "enabled": True, "output": "multi"},
+            "command:healthy": {"name": "Healthy", "command": "healthy fixture", "enabled": True, "output": "multi"},
+            "command:line": {"name": "Line", "command": "line fixture", "enabled": True},
+            "command:off": {"name": "Off", "command": "off fixture", "output": "multi"},
+        }
+        keys = ("command:failed", "command:healthy", "command:line")
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            for expired, balance in ((False, "12"), (True, "8")):
+                with self.subTest(expired=expired):
+                    if expired:
+                        for key in keys:
+                            os.utime(paths.named_usage_cache(key), (0, 0))
+                    scripts = threading.Barrier(2, timeout=5)
+
+                    def run(command, *, structured=True):
+                        if command == "line fixture":
+                            self.assertFalse(structured)
+                            return "7"
+                        self.assertTrue(structured)
+                        scripts.wait()
+                        return None if command == "fail fixture" else [{"id": "quota", "text": balance}]
+
+                    self.command.reset_mock()
+                    self.command.side_effect = run
+                    expected = f"prompt │ Failed — │ quota {balance} │ Line —"
+                    self.assertEqual(statusline.render("{}"), expected)
+                    self.assertEqual(statusline.render("{}"), expected)
+                    self.assertCountEqual(self.command.call_args_list, [
+                        mock.call("fail fixture"), mock.call("healthy fixture"),
+                    ])
+
+                    if not expired:
+                        self.assertFalse(paths.named_usage_cache("command:line").exists())
+                        self.assertEqual(self.cli("all"), ("Failed — │ quota 12 │ Line 7", ""))
+                        self.assertEqual(statusline.render("{}"), "prompt │ Failed — │ quota 12 │ Line 7")
+                        self.assertEqual(self.command.call_count, 3)
+        self.assertFalse(paths.named_usage_cache("command:off").exists())
+        self.assertFalse(paths.usage_terminal_state().exists())
+        self.assertFalse(paths.usage_panel_state().exists())
 
     def test_provider_machine_modes_skip_command_collection_and_leave_cursors(self):
         """Disabling both pools suppresses aggregate requests while explicit queries remain available."""

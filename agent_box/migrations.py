@@ -68,7 +68,7 @@ class Schema:
         return result
 
 
-GLOBAL_CONFIG = Schema("global configuration", 3, key="version")
+GLOBAL_CONFIG = Schema("global configuration", 4, key="version")
 PROJECT_CONFIG = Schema("project configuration", 2, key="version")
 WORKFLOW_EVIDENCE = Schema("workflow evidence")
 REVIEW_BUDGET = Schema("review budget")

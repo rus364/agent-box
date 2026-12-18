@@ -317,7 +317,7 @@ def _command_blocks(layout, *, passive, report):
         identity = f"{key}\0{OUTPUT_MULTIPLE}" if multiple else key
         fingerprint = _command_key(f"{identity}\0{row['command']}")
         value, busy = _command_usage(paths.named_usage_cache(key), row["command"], fingerprint,
-                                     structured=multiple, refresh=not passive)
+                                     structured=multiple, refresh=multiple or not passive)
         label = row["name"]
         placeholder = Segment(CUSTOM_PLACEHOLDER, layout.color(key), label)
         diagnostic = None
@@ -333,7 +333,7 @@ def _command_blocks(layout, *, passive, report):
         return Block(key, {key: segment}), diagnostic
 
     selected = [key for key in sorted(layout.commands) if layout.enabled(key)]
-    if len(selected) > 1 and not passive:
+    if len(selected) > 1 and (not passive or sum(layout.multiple(key) for key in selected) > 1):
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
             results = list(pool.map(named, selected))
     else:

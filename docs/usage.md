@@ -546,10 +546,12 @@ editor shows tabs as ⇥. Use trusted commands, pass secrets through environment
 variables and keep them out of stdout. Enabled scripts may run concurrently,
 with a five-second timeout and an 8 KiB stdout limit per command. Display text
 is stripped of nonprintable characters and limited to 40 characters. Results
-and failures are cached by command fingerprint for 60 seconds. A failed or
-uncached script displays a dash. Status-line redraws read script results from
-cache. Run `agent-box usage`, `agent-box usage all` or `agent-box usage --panel`
-in the same environment to refresh them.
+and failures are cached by command fingerprint for 60 seconds. A failed
+refresh displays a dash. Status-line redraws refresh enabled multi-value
+scripts when their cache is missing or expired. Redraws only read the cache
+for one-line scripts and show a dash when a result is missing or expired.
+Run `agent-box usage`, `agent-box usage all` or `agent-box usage --panel`
+in the same environment to refresh one-line results.
 
 #### Multiple values from one script
 
@@ -576,12 +578,13 @@ current IDs taking priority. Plain output includes the row IDs. The
 indicator's own color applies to one-line output and the unavailable
 placeholder.
 
-Display preferences live in the global `usage` object. If the saved file
-contains obsolete Usage settings under `agents.claude.statusline`, keep a
-private backup of `config.json`, remove those fields from the active file
-and recreate your display in **Usage**. Keep `enabled` there for Claude's
-native status-line activation. Stop and relaunch existing sessions to pick up
-the updated runtime and layout.
+Display preferences live in the top-level `usage` object in global format 4.
+Agent-box refuses all earlier global formats. Move the old `config.json` out
+of its active path and keep it as a private backup. Run `agent-box config`
+to recreate your global settings, including the display under **Usage**.
+Changing the version number alone leaves the old format intact. Claude's
+native status-line activation uses `agents.claude.statusline.enabled`.
+Stop and relaunch existing sessions to pick up the updated runtime and layout.
 
 ### Status line
 

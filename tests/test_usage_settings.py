@@ -191,16 +191,19 @@ class UsageSettingsTests(unittest.TestCase):
         for private in ("private-value", "Builds", "command:builds"):
             self.assertNotIn(private, rows)
 
-    def test_obsolete_saved_usage_refuses_load_and_overwrite_without_echoing_data(self):
-        """Even a direct save must preserve a prior file carrying unsupported display choices."""
+    def test_invalid_current_usage_refuses_load_and_overwrite_without_echoing_data(self):
+        """Even a direct save must preserve a current file carrying invalid display choices."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
-            for obsolete in (
-                {"command": "echo private-value", "custom_usage": True},
-                {"agy_usage": True, "usage_layout": {"disabled_pools": ["agy"]}},
+            for invalid in (
+                {"agents": {"claude": {"statusline": {"command": "echo private-value", "custom_usage": True}}}},
+                {"agents": {"claude": {"statusline": {"agy_usage": True, "usage_layout": {"disabled_pools": ["agy"]}}}}},
+                {"usage": []},
+                {"usage": {"commands": {"command:builds": {
+                    "name": "Builds", "command": "echo private-value", "output": "unsupported",
+                }}}},
             ):
-                original = json.dumps({"version": Config().to_dict()["version"],
-                                       "agents": {"claude": {"statusline": obsolete}}})
+                original = json.dumps({"version": Config().to_dict()["version"], **invalid})
                 path.write_text(original)
                 for action in (lambda: load_config(path), lambda: save_config(Config(), path)):
                     with self.assertRaisesRegex(AgentBoxError, "Back up config.json") as error:

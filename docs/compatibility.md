@@ -42,18 +42,19 @@ or reset by changing the agent-box package.
 ## Stored formats
 
 Schema numbers identify representations, not product maturity. The package reset
-to `0.1.0` does not renumber them. Global configuration uses `version: 3`;
-project configuration uses `version: 2`; configuration proposals and workspace
-creation policies use `format_version: 2`. These schemas have no registered
-historical conversion steps. An omitted envelope denotes schema 1, never the
-current version; it therefore cannot make an old configuration readable.
-Writers stamp the current version. Reads do not rewrite their source.
+to `0.1.0` kept the schema numbers in use at the time. Global configuration
+uses `version: 4`. Project configuration uses `version: 2`. Configuration
+proposals and workspace creation policies use `format_version: 2`. These
+schemas have no registered historical conversion steps. An omitted envelope
+denotes schema 1. Writers stamp the current version. Reads do not rewrite
+their source.
 
-Global display settings use the top-level `usage` object within
-`version: 3`. If a saved file has obsolete Usage keys under
-`agents.claude.statusline`, agent-box refuses to overwrite it. Back up the
-file, remove those keys and recreate the display in **Usage**. Claude's
-activation still uses `agents.claude.statusline.enabled`.
+Global format 4 stores display settings in the top-level `usage` object.
+Claude activation uses `agents.claude.statusline.enabled`. Agent-box refuses
+all earlier global configurations and preserves the original file. Move the
+old `config.json` out of its active path and keep it as a private backup, then
+run `agent-box config` to recreate your global settings from defaults.
+Changing the version number alone leaves the stored settings in the old format.
 
 | Data | Boundary |
 | --- | --- |
