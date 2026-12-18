@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from agent_box import paths, usage, usage_refresh
+from agent_box import paths, statusline, usage, usage_refresh
 from agent_box.config import Config, save_config
 from agent_box.external_launch import BASELINE_ENV
 from run_suite import isolated_environment
@@ -213,6 +213,46 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertGreater(http_lease.stat().st_size, 0)
         self.assertEqual(requests, [("GET", "/api/oauth/usage", "Bearer fixture")])
         self.assertEqual(auth.read_text(), credentials)
+
+    def test_native_claude_quota_renders_and_publishes_without_memfd_create(self):
+        """A Python build missing memfd_create must still display and publish a partial native quota."""
+        self.configure(enabled=("claude",))
+        *python, launcher = self.launcher
+        self.launcher = [
+            *python, "-c",
+            "import os, runpy, sys\n"
+            "if hasattr(os, 'memfd_create'):\n"
+            "    del os.memfd_create\n"
+            "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+            launcher,
+        ]
+        native = {"rate_limits": {"five_hour": {"used_percentage": 21, "resets_at": time.time() + 600}}}
+        cache = self.root / "cache/claude-code/rate-limits.json"
+
+        self.assertIn("79/—", self.cli("statusline", payload=native))
+        self.wait_until(cache.exists)
+        self.assertEqual(json.loads(cache.read_text()), native)
+        self.assertIn("79/—", self.cli("statusline"))
+
+    def test_native_claude_quota_renders_after_an_unexpected_launch_error(self):
+        """A failed refresh launch must preserve the quota already available to the redraw."""
+        now = 1_800_000_000
+        cache = self.root / "cache/claude-code/rate-limits.json"
+        payload = json.dumps({
+            "cwd": str(self.root),
+            "rate_limits": {"five_hour": {"used_percentage": 21, "resets_at": now + 3600}},
+        })
+        with (
+            mock.patch.dict(os.environ, self.env, clear=True),
+            mock.patch.object(statusline, "git_branch", return_value=""),
+            mock.patch.object(usage, "CLAUDE_USAGE_CACHE", cache),
+            mock.patch.object(usage, "configured_usage_layout", return_value=usage.Layout({"enabled": ["claude"]})),
+            mock.patch.object(usage.time, "time", return_value=now),
+            mock.patch.object(usage_refresh.subprocess, "Popen", side_effect=AttributeError("cannot spawn")) as launch,
+        ):
+            line = statusline.render(payload, now="09:41")
+        launch.assert_called_once()
+        self.assertTrue(line.endswith(" │ 79/— · 1h0m/—"), line)
 
     def test_native_claude_quota_renders_with_the_cache_directory_locked(self):
         """Publishing native quota must not wait on an atomic cache writer's lock."""

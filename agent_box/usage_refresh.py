@@ -6,8 +6,10 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import paths, usage
@@ -25,58 +27,55 @@ def _expire(signum, frame):
 
 def start(source, cache, *, environment=None, payload=None):
     """Hand one nonblocking cache lease to a child with its own stdio."""
-    cache = cache.absolute()
-    lock = paths.usage_refresh_lock(cache, payload=source == "claude-payload")
-    fd = data_fd = None
     try:
-        lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        directory = os.open(lock.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
+        cache = cache.absolute()
+        lock = paths.usage_refresh_lock(cache, payload=source == "claude-payload")
+        with ExitStack() as resources:
+            lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory = os.open(lock.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            resources.callback(os.close, directory)
             info = os.fstat(directory)
             if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 return
             fd = os.open(lock.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                          0o600, dir_fd=directory)
-        finally:
-            os.close(directory)
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or info.st_nlink != 1):
-            return
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        info = os.fstat(fd)
-        if info.st_size and time.time() - info.st_mtime < _RETRY_SECONDS:
-            return
-        # A killed child still leaves a retry delay when startup or publication fails.
-        os.pwrite(fd, b"1", 0)
-
-        args = [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER),
-                "_usage_refresh", source, str(cache), str(fd)]
-        pass_fds = (fd,)
-        if payload is not None:
-            data = json.dumps(payload).encode()
-            if len(data) > 64 * 1024:
-                return
-            data_fd = os.memfd_create("agent-box-usage-payload", os.MFD_CLOEXEC)
-            if os.write(data_fd, data) != len(data):
-                return
-            os.lseek(data_fd, 0, os.SEEK_SET)
-            args.append(str(data_fd))
-            pass_fds += (data_fd,)
-        child = subprocess.Popen(
-            args, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True, pass_fds=pass_fds, start_new_session=True,
-        )
-        # render() also has in-process callers. Reap without joining on interpreter exit.
-        threading.Thread(target=child.wait, daemon=True).start()
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        pass
-    finally:
-        if data_fd is not None:
-            os.close(data_fd)
-        if fd is not None:
             # flock follows the open file description into the child.
-            os.close(fd)
+            resources.callback(os.close, fd)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            if info.st_size and time.time() - info.st_mtime < _RETRY_SECONDS:
+                return
+            # A killed child still leaves a retry delay when startup or publication fails.
+            os.pwrite(fd, b"1", 0)
+
+            args = [sys.executable, "-B", "-I", "-S", str(paths.HOST_LAUNCHER),
+                    "_usage_refresh", source, str(cache), str(fd)]
+            pass_fds = (fd,)
+            if payload is not None:
+                data = json.dumps(payload).encode()
+                if len(data) > 64 * 1024:
+                    return
+                # Use the verified directory even if its path is replaced.
+                stream = resources.enter_context(tempfile.TemporaryFile(dir=f"/proc/self/fd/{directory}"))
+                data_fd = stream.fileno()
+                if os.write(data_fd, data) != len(data):
+                    return
+                os.lseek(data_fd, 0, os.SEEK_SET)
+                args.append(str(data_fd))
+                pass_fds += (data_fd,)
+            child = subprocess.Popen(
+                args, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, close_fds=True, pass_fds=pass_fds, start_new_session=True,
+            )
+            # render() also has in-process callers. Reap without joining on interpreter exit.
+            threading.Thread(target=child.wait, daemon=True).start()
+    except Exception:
+        # A refresh failure must leave the redraw's current quota visible.
+        pass
 
 
 def _refresh(source, cache, payload_fd):
