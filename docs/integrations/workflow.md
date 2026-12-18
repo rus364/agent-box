@@ -751,6 +751,9 @@ Managed sync keeps confirmed task and comment IDs in `confirmed_updates`,
 unfinished task verification or journaling in `outstanding_updates` and
 a write awaiting confirmation in `unconfirmed_write` when available. The
 coordinator saves these IDs when the CLI exits, before parsing its answer.
+When the provider classifies a tool issue, the failure reason can identify a
+failed or incomplete scoped operation, a permission refusal or a tool outside
+the role. The reason omits tool inputs and provider error text.
 If the launcher is killed while a provider or tracker child is active,
 `workflow inspect` can read surviving receipts and safe tool diagnostics.
 A missing receipt still leaves the write outcome uncertain. The run stays
@@ -933,8 +936,12 @@ same session to verify the scout and retrieve the final text from its own turn. 
 agent-box Codex launch prunes each archive independently, including those of retired
 checkouts. Busy archives are retried on a later launch. Small reports retain the existing `inline` behavior; a summarized report adds `summary` metadata.
 Delegate CLI stdout remains the answer/instruction; metadata stays on stderr.
-Managed stdout/final-file capture and the saved original are unchanged. Managed
-review results add protected `report_text` pages above the reader’s default size. `result_path` keeps
+Scoped managed Codex workers discard successful `inspect_path` result content
+from the stdout capture as events arrive. The worker still receives the full
+tool reply. The capture retains tool identifiers, status, failures, usage and
+final answers. Diagnostic `stdout_bytes` measures the retained capture. Per-event
+and retained capture limits still apply. Managed review results add protected
+`report_text` pages above the reader’s default size. `result_path` keeps
 its original receipt meaning. Read the pages for the report instead of the raw receipt.
 
 **Input size and summaries.** Workflow → Delegation has positive global-only

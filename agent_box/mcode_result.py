@@ -3,6 +3,7 @@ import re
 
 from .provider_runner import (
     HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
+    tool_failure_reason,
 )
 
 
@@ -124,7 +125,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
         if (on_denied_report and not exit_code and turn["type"] == "turn.completed"
                 and result.get("status") == "succeeded" and isinstance(message, str) and message == result.get("output")):
             on_denied_report(message)
-        raise ProviderFailure(denial, "denied")
+        raise ProviderFailure(denial, "denied", reason=tool_failure_reason(metadata))
     status = result.get("status")
     if exit_code or turn["type"] != "turn.completed" or status != "succeeded":
         # The runtime's retryable flag and upstream error text do not prove
