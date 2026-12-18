@@ -37,7 +37,10 @@ For interactive Codex launches with configured notifications or an opt-out,
 agent-box uses `--no-daemon` when the installed CLI supports it. The shared
 Codex server can otherwise reuse the first client's environment for later
 Stop hooks. This also applies when a Remote Control launch falls back to the
-local terminal. See [Codex phone access](remote-control.md#codex) for launch options.
+local terminal. Telegram control requires a local Codex launch using
+`--no-daemon`. Local launches without confirmed isolation, API/external
+provider launches, and Codex phone-control launches can still send outbound
+notices. See [Codex phone access](remote-control.md#codex) for launch options.
 
 When you pass Codex's `--remote` to connect to an existing server, that server
 runs the Stop hook with its own environment. Agent-box rejects the connection
@@ -130,30 +133,32 @@ visible pane text. Reply to a notification with `/screen` to see its origin
 without changing selection. A reply to any part of a recent report goes to
 that report's session, including when another session is selected.
 
-For a follow-up, detach the terminal before the turn finishes. Reply directly
-to the turn notice with your text if its saved editor frame still matches.
-If the editor was still drawing or has redrawn, reply `/screen` to the notice
-and send your text as a reply to the new screen when it says **Reply with
-text**. This works for up to five minutes after a detached completion, while
-the original pane has had no local activity or newer turn. The pane must be
-detached, out of copy mode and accepting input. If tmux reports bracketed paste
-enabled, **Reply with text** accepts multiple lines. If tmux leaves the paste
-state unreported, as tmux 3.6 does, the screen says **Reply with text (one line
-only)**. If tmux reports bracketed paste disabled, enter text in the terminal.
-Each screen authorizes its own reply. Asking for a fresh frame replaces earlier
-text targets for that turn, and sending text consumes the turn.
-For an expired or used turn, local activity or an unsupported prompt, return
-to the terminal. Text starting with `/` or `!` is reserved for commands.
-Unquoted Telegram text shows help.
+For a follow-up, detach the terminal before the turn finishes. Reply with your
+proposed text to the completion notice or to a screen that invites a preview.
+The bot replies to your message with a fresh view of the pane. Verify that the
+editor is empty and idle. If it is, reply `/send` to that specific preview
+within 45 seconds. If you see a draft or a dialog, return to the terminal.
 
-Launches that request [provider Remote Control](remote-control.md), including
-Claude's native `--remote-control` or `--rc` and Antigravity's native
-`--remote-control`, allow selection, screen capture and eligible Claude hook
-responses. Send follow-up text through the provider app or the terminal. A
-phone can start a turn before tmux or the Stop hook reports any activity, so
-Telegram text stays disabled for that launch even if provider setup falls back
-to a local session. For Telegram text, relaunch with `--no-remote-control` and
-omit native remote-control flags. Keep provider phone control off in that session.
+You have up to five minutes after completion to submit text. The pane must
+stay detached, out of copy mode and accepting input, with no local activity or
+newer turn. The preview is valid for the captured frame and the most recent
+proposal. A successful `/send` consumes the turn. A stale confirmation cannot
+refresh its preview. If the frame changes, review the pane before proposing
+the text again. Return to the terminal for an expired or used turn, local
+activity, or an unsupported prompt.
+
+If tmux reports bracketed paste enabled, the bot accepts multiple lines. If
+tmux leaves the paste state unreported, as tmux 3.6 does, use one line. If it
+reports bracketed paste disabled, enter text in the terminal. Text starting
+with `/` or `!` is reserved for commands. Unquoted Telegram text shows help.
+
+Claude and Antigravity launches that request [provider Remote Control](remote-control.md),
+including native `--remote-control` and Claude's `--rc`, allow selection, screen
+capture and eligible Claude hook responses. Codex phone-control launches send
+outbound notices only. A phone can start a turn before tmux or the Stop hook
+reports any activity. Use the provider app or terminal for follow-up text, even
+if provider setup falls back to a local session. For Telegram text, relaunch
+with `--no-remote-control` and omit native remote-control flags.
 
 When an eligible Claude hook reports a native permission request, reply
 `/allow` or `/deny` to that notice. Claude waits up to 35 seconds for that
@@ -168,5 +173,5 @@ return.
 Direct launches, independently launched hooks, nested `--host` and
 reports from a different CLI can deliver notices without a controllable
 reply target. Desktop panes support screen capture and native decisions while
-attached. Text entry needs a detached pane and a completion frame.
+attached. Text entry needs a detached completion and a confirmed preview.
 Polling discards queued updates at startup and after a connection failure.

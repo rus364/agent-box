@@ -1144,34 +1144,39 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
                         else:
                             runtime.runtime_main(rest, runtime.PACKAGE_ROOT, options)
 
-    def test_host_and_box_mark_phone_control_on_the_notification_target(self):
-        """Record the launch policy without removing the pane's notification control grant."""
+    def test_host_and_box_grant_control_only_with_the_launch_policy_confirmed(self):
+        """Keep outbound notices when Codex cannot prove per-launch hook isolation."""
         from contextlib import ExitStack, nullcontext
-        from agent_box import launch_options, project_config
+        from agent_box import external_launch, launch_options, project_config
 
         root = Path(self._state_tmp.name) / "project"
         root.mkdir()
         workspace = Workspace(root, root)
         cases = (
-            ("claude", False, [], [], False),
-            ("claude", True, [], [], True),
-            ("claude", True, ["--no-remote-control"], [], False),
-            ("claude", False, ["--no-remote-control"], ["--rc=mobile"], True),
-            ("claude", False, [], ["--", "--remote-control"], False),
-            ("codex", False, ["--remote-control"], [], True),
-            ("agy", False, [], ["--remote-control"], True),
-            ("agy", False, [], ["--remote-control=false"], False),
+            ("claude", False, [], [], False, False, None, True),
+            ("claude", True, [], [], True, False, None, True),
+            ("claude", True, ["--no-remote-control"], [], False, False, None, True),
+            ("claude", False, ["--no-remote-control"], ["--rc=mobile"], True, False, None, True),
+            ("claude", False, [], ["--", "--remote-control"], False, False, None, True),
+            ("codex", False, ["--remote-control"], [], True, True, None, False),
+            ("codex", False, ["--no-remote-control"], [], False, True, "example", False),
+            ("codex", False, ["--no-remote-control"], [], False, True, None, True),
+            ("codex", False, ["--no-remote-control"], ["--", "--no-daemon"], False, False, None, False),
+            ("codex", False, ["--no-remote-control"], ["--no-daemon"], False, False, None, True),
+            ("agy", False, [], ["--remote-control"], True, False, None, True),
+            ("agy", False, [], ["--remote-control=false"], False, False, None, True),
         )
         for host in (False, True):
-            for agent, enabled, flags, args, expected in cases:
+            for agent, enabled, flags, args, remote, supported, provider, control in cases:
                 config = Config()
                 getattr(config.agents, agent).remote_control = enabled
                 config.host.notifications = NotificationsConfig(
                     enabled=True, telegram_token="fixture", telegram_chat_id="42",
                     telegram_control=True, telegram_user_id="43",
                 )
+                config.box.env.set["PATH"] = "/fixture/selected/bin"
                 options, rest = launch_options.parse([*flags, agent, *args])
-                with self.subTest(host=host, agent=agent, enabled=enabled, flags=flags, args=args), ExitStack() as stack:
+                with self.subTest(host=host, agent=agent, flags=flags, args=args, provider=provider), ExitStack() as stack:
                     stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
                     stack.enter_context(mock.patch.object(project_config, "load", return_value={}))
                     stack.enter_context(mock.patch.object(runtime, "load_config", return_value=config))
@@ -1187,6 +1192,8 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
                     )
                     stack.enter_context(mock.patch.object(runtime, "desktop_launch", return_value=None))
                     stack.enter_context(mock.patch.object(runtime, "prepare_repository_guidance"))
+                    stack.enter_context(mock.patch.object(runtime, "announce_existing_sessions"))
+                    stack.enter_context(mock.patch.object(external_launch, "selected_model"))
                     box = stack.enter_context(
                         mock.patch.object(runtime, "launch_in_workspace_container", return_value=0)
                     )
@@ -1196,26 +1203,43 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
                     )
                     stack.enter_context(mock.patch.object(runtime.agy, "executable", return_value="/fixture/agy"))
                     stack.enter_context(mock.patch.object(runtime.agy_settings, "verify_workflow_permissions"))
-                    stack.enter_context(
-                        mock.patch.object(runtime.herdr, "codex_args", side_effect=lambda command, **_: command)
-                    )
+                    probe = stack.enter_context(mock.patch.object(
+                        runtime.herdr, "codex_args",
+                        side_effect=lambda command, **_: [command[0], "--no-daemon", *command[1:]]
+                        if supported else command,
+                    ))
                     stack.enter_context(mock.patch.object(runtime.sys.stdin, "isatty", return_value=True))
                     stack.enter_context(mock.patch.object(runtime.sys.stdout, "isatty", return_value=True))
                     native = stack.enter_context(mock.patch.object(runtime, "host_tmux_launch", return_value=0))
+                    credentials = ("fixture", "42", 43) if control else ("fixture", "42")
+                    local_codex = agent == "codex" and not (remote or provider)
                     if host:
-                        self.assertEqual(runtime.host_main(agent, args, options), 0)
+                        self.assertEqual(runtime.host_main(agent, args, options, api_provider=provider), 0)
                         call = native.call_args
-                        self.assertIs(call.kwargs["provider_remote"], expected)
-                        self.assertEqual(call.kwargs["notification_credentials"], ("fixture", "42", 43))
+                        self.assertIs(call.kwargs["provider_remote"], remote)
+                        self.assertEqual(call.kwargs["notification_credentials"], credentials)
+                        if local_codex:
+                            self.assertEqual(call.args[2][0], probe.call_args.args[0][0])
+                            self.assertEqual("--no-daemon" in runtime.codex_launch_tokens(call.args[2][1:]), control)
                     else:
                         with self.assertRaises(SystemExit) as exited:
-                            runtime.runtime_main(rest, runtime.PACKAGE_ROOT, options)
+                            runtime.runtime_main(rest, runtime.PACKAGE_ROOT, options, api_provider=provider)
                         self.assertEqual(exited.exception.code, 0)
                         with box.call_args.kwargs["prepare_notifications"]("1" * 64):
                             call = runtime.notify_service.launch.call_args
-                            self.assertIs(call.args[0].provider_remote, expected)
+                            self.assertIs(call.args[0].provider_remote, remote)
                             self.assertTrue(call.args[0].target)
-                            self.assertEqual(call.args[1], ("fixture", "42", 43))
+                            self.assertEqual(call.args[1], credentials)
+                            if local_codex:
+                                probe.assert_called_once()
+                                self.assertEqual(probe.call_args.kwargs["probe_prefix"][-2:],
+                                                 ["--env=PATH=/fixture/selected/bin", "1" * 64])
+                                command, _, _, pane_env = box.call_args.kwargs["prepare_invocation"]()
+                                native_args = command[command.index("codex"):command.index(";") if control else len(command)]
+                                self.assertEqual("--no-daemon" in runtime.codex_launch_tokens(native_args[1:]), control)
+                                self.assertEqual(pane_env[2]["PATH"], "/fixture/selected/bin")
+                                self.assertIn(runtime.notify_service.ROUTE_ENV, pane_env[2])
+                    self.assertEqual(probe.call_count, int(local_codex))
 
     def test_box_marks_only_the_current_claude_safe_mode_session(self):
         """A shared workspace or tmux server may host safe-mode and ordinary Claude sessions together."""

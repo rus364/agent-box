@@ -3987,6 +3987,13 @@ def codex_notification_session(config, rest, env, *, granted):
     )
 
 
+def codex_control_credentials(credentials, command=()):
+    # A shared daemon may run a later client's hook with the first client's route.
+    if credentials and "--no-daemon" not in codex_launch_tokens(command[1:]):
+        return credentials[:2]
+    return credentials
+
+
 def notification_invocation(config, agent, rest, env):
     if agent not in NOTIFICATION_AGENTS or notification_opt_out(config, env):
         return False
@@ -4550,6 +4557,8 @@ def _runtime_main(
             herdr_terminal or codex_notification_session(config, rest, os.environ, granted=bool(credentials))
         )
         probe_local_codex = codex_no_daemon and not (codex_remote or api_provider)
+        if agent == "codex" and not probe_local_codex:
+            credentials = codex_control_credentials(credentials)
         if agent == "shell":
             command = ["bash", "--login", *rest]
         elif agent == "doctor":
@@ -4611,9 +4620,27 @@ def _runtime_main(
         git_env = box_git_environment(config) if scoped_git or pane_git else {}
 
         provider_gate = None
+        launch_command = command
+        codex_environment = None
+        ordinary_tmux = session is not None and not herdr_key
+
+        def prepare_local_codex(container_id):
+            nonlocal launch_command, codex_environment, credentials
+            if not probe_local_codex or codex_environment is not None:
+                return
+            codex_environment = invocation_env(config, agent, proxy=proxy, tmux=ordinary_tmux,
+                                               inherited_proxy=inherited_proxy)
+            invocation, process_env = codex_environment
+            # Use the admitted box and the same PATH override as the pane.
+            path_flags = [f"--env={item}" for item in invocation if item.partition("=")[0] == "PATH"]
+            launch_command = herdr.codex_args(launch_command, env=process_env, probe_prefix=[
+                "podman", "exec", f"--workdir={workspace.container_cwd}", *path_flags, container_id,
+            ])
+            credentials = codex_control_credentials(credentials, launch_command)
 
         @contextmanager
         def prepare_notifications(container_id):
+            prepare_local_codex(container_id)
             executable = shutil.which("podman")
             origin = notification_origin(workspace, agent, session, container=container_id,
                                          executable=str(Path(executable).resolve()) if executable else "",
@@ -4622,8 +4649,10 @@ def _runtime_main(
                 notification_env.update(grant)
                 yield
 
-        def invocation_for(roots, command=command, *, agy_dir=None):
+        def invocation_for(roots, *, agy_dir=None):
             nonlocal provider_gate
+            prepare_local_codex(spec.admitted_id or spec.name)
+            command = launch_command
             pane_env = None
             if roots and not codex_remote:
                 command = [command[0], *(arg for path in roots for arg in ("--add-dir", str(path))), *command[1:]]
@@ -4648,10 +4677,11 @@ def _runtime_main(
                 prefix = [*BOX_HELPER, "_session", "agy", "--notify-only"]
             handoff_dir = roots[0] if roots and not codex_remote else ""
             pane_workflow = [*workflow_env, f"{workflow_state.HANDOFF_DIR_ENV}={handoff_dir}"]
-            invocation, process_env = invocation_env(config, agent, proxy=proxy, tmux=session is not None and not herdr_key,
-                                                     inherited_proxy=inherited_proxy)
+            invocation, process_env = codex_environment or invocation_env(
+                config, agent, proxy=proxy, tmux=ordinary_tmux, inherited_proxy=inherited_proxy,
+            )
             process_env.update(notification_env)
-            invocation.extend(notification_env)
+            invocation = [*invocation, *notification_env]
             # The first client seeds the shared server. Only TERM belongs
             # there. Deliver the rest to this pane after tmux starts it.
             terminal_env = [item for item in invocation if item.startswith("TERM=")]
@@ -4676,13 +4706,6 @@ def _runtime_main(
             if herdr_terminal and os.environ.get("TERM_PROGRAM") == "ghostty":
                 policy.append("TERM_PROGRAM=ghostty")
             invocation = [item for item in invocation + policy if item.partition("=")[0] not in herdr.PRIVATE_ENV]
-            if probe_local_codex:
-                # Probe the admitted binary, including an explicit PATH, without
-                # staging or executing the box's Desktop code.
-                path_flags = [f"--env={item}" for item in invocation if item.partition("=")[0] == "PATH"]
-                command = herdr.codex_args(command, env=process_env, probe_prefix=[
-                    "podman", "exec", f"--workdir={workspace.container_cwd}", *path_flags, spec.admitted_id or spec.name,
-                ])
             command = [*prefix, *command]
             if claude_safe_mode_invocation(agent, rest):
                 marker = f"{CLAUDE_SAFE_MODE_ENV}=1"
@@ -6189,8 +6212,12 @@ def _host_main(
         codex_no_daemon = agent == "codex" and (
             herdr_terminal or codex_notification_session(config, rest, env, granted=bool(notifications))
         )
-        if codex_no_daemon and not api_provider and not remote:
-            command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
+        if agent == "codex":
+            if codex_no_daemon and not (api_provider or remote):
+                command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
+                credentials = codex_control_credentials(credentials, command)
+            else:
+                credentials = codex_control_credentials(credentials)
         if api_provider:
             command = external_command(command, agent, api_provider, container=False, codex_no_daemon=codex_no_daemon)
         elif remote:

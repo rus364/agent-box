@@ -446,7 +446,7 @@ class Service:
                 self.deliveries.task_done()
 
     def notice_receipt(self, entry, kind, generation, prompt, received):
-        from .telegram_control import REPLY_AGE, Receipt, Turn, pane_fields, read_screen
+        from .telegram_control import REPLY_AGE, Receipt, Turn, pane_fields
 
         if kind in TERMINAL_PROMPTS:
             live_pane = prompt is not None and pane_fields(entry) is not None
@@ -469,21 +469,12 @@ class Service:
         turn = None
         if not entry.origin.provider_remote and kind in {"finished", "oversized"}:
             turn = Turn.from_completion(pane_fields(entry), received)
-            if turn and time.monotonic() - received[0] < 2:
-                # Save the pane identity even when the first editor frames
-                # disagree. Only a settled frame permits a direct reply.
-                if self.stopped.wait(0.4):
-                    return None
-                first = read_screen(entry)
-                if (first and first.accepts_text and turn.matches(first.fields)
-                        and not self.stopped.wait(0.2) and read_screen(entry) == first):
-                    turn.screen = first
         with self.lock:
             if not bot.current_locked(entry, generation):
                 return None
             entry.turn = turn
         expires = received[0] + REPLY_AGE if turn else time.monotonic() + REPLY_AGE
-        receipt = Receipt(entry, generation, expires, turn.screen if turn else None)
+        receipt = Receipt(entry, generation, expires, can_propose=turn is not None)
         return lambda message_id: bot.remember(message_id, receipt)
 
     def retire_closed(self):

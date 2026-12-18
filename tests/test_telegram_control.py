@@ -50,9 +50,9 @@ class TelegramControlTests(unittest.TestCase):
     def handle(self, value, **kwargs):
         self.bot.handle(self.update(value, **kwargs), started=0)
 
-    def receipt(self, entry, message_id, *, screen=None, prompt=None):
+    def receipt(self, entry, message_id, *, can_propose=False, prompt=None):
         self.bot.remember(message_id, control.Receipt(
-            entry, entry.generation, time.monotonic() + 150, screen, prompt,
+            entry, entry.generation, time.monotonic() + 150, can_propose=can_propose, prompt=prompt,
         ))
 
     def screen(self, **overrides):
@@ -60,13 +60,13 @@ class TelegramControlTests(unittest.TestCase):
         fields.update(session_activity="10", bracket_paste_flag="1")
         return control.Screen(fields | overrides, b"editor")
 
-    def completion(self, fields, frames):
+    def completion(self, fields):
         with (mock.patch.object(control, "pane_fields", return_value=fields),
-              mock.patch.object(control, "read_screen", side_effect=frames),
-              mock.patch.object(self.service.stopped, "wait", return_value=False)):
+              mock.patch.object(control, "capture") as capture):
             remember = self.service.notice_receipt(
                 self.one, "finished", self.one.generation, None, (time.monotonic(), 11),
             )
+        capture.assert_not_called()
         remember(11)
         remember(12)
 
@@ -232,51 +232,76 @@ class TelegramControlTests(unittest.TestCase):
     def test_retired_and_expired_notice_cannot_select_a_different_pane(self):
         """An expired receipt or a reused session name keeps the old launch identity."""
         self.bot.selected = self.two
-        self.bot.remember(12, control.Receipt(self.one, 0, time.monotonic() - 1, object()))
-        self.receipt(self.one, 13, screen=object())
+        self.bot.remember(12, control.Receipt(self.one, 0, time.monotonic() - 1, can_propose=True))
+        self.receipt(self.one, 13, can_propose=True)
         with mock.patch.object(control, "send_text") as send:
             self.handle("expired", reply=12)
             self.registration("one")
             self.handle("replaced", reply=13)
             send.assert_not_called()
 
-    def test_reply_precedence_and_consumption_across_parts(self):
-        """Every report part points to its origin, and one successful input consumes them all."""
+    def test_reply_precedence_and_confirmed_input_across_report_parts(self):
+        """Only an explicit confirmation of the origin preview consumes the turn."""
         self.bot.selected = self.two
         screen = self.screen()
-        self.completion(screen.fields, [screen, screen])
-        with (mock.patch.object(control, "read_screen", return_value=screen),
+        self.completion(screen.fields)
+        with (mock.patch.object(control, "capture", return_value=(screen, b"visible editor")) as capture,
               mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
             self.handle("unknown reply", reply=31)
+            capture.assert_not_called()
             self.handle("prompt for the first pane", reply=12)
+            preview = self.api.call_args.args[2]
+            self.assertIn("visible editor", preview["text"])
+            self.assertIn("empty and idle", preview["text"])
+            self.assertEqual(preview["reply_parameters"], {"message_id": self.message_id})
+            capture.assert_called_once_with(self.one)
+            self.handle("/send", reply=12)
+            self.handle("another reply", reply=71)
+            self.handle("/send", reply=71, user=203)
+            self.handle("/send", reply=71, chat=-102)
+            tmux.assert_not_called()
+            self.handle("/send", reply=71)
+            self.handle("/send", reply=71)
             self.handle("again", reply=11)
         self.assertEqual([call.args[0] for call in tmux.call_args_list], [self.one.origin] * 3)
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"prompt for the first pane")
         self.assertIsNone(self.one.turn)
 
-    def test_unsettled_notice_requires_a_new_screen_reply(self):
-        """A failed initial frame capture retains the completion, with text authorized by a later screen."""
-        self.bot.selected = self.two
-        initial = self.screen()
-        current = control.Screen(initial.fields, b"redrawn")
-        self.completion(initial.fields, [initial, current])
-        self.assertIsNone(self.bot.receipts[11].screen)
-        with (mock.patch.object(control, "capture", return_value=(current, b"current editor")) as capture,
-              mock.patch.object(control, "pane_fields", return_value=current.fields),
-              mock.patch.object(control, "read_screen", return_value=current),
+    def test_new_preview_supersedes_the_previous_confirmation(self):
+        """An older preview cannot submit its text or the newer proposal."""
+        screen = self.screen()
+        self.completion(screen.fields)
+        with (mock.patch.object(control, "capture", return_value=(screen, b"visible")),
               mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
-            self.handle("too early", reply=11)
-            self.assertIn(control.REFRESH, self.api.call_args.args[2]["text"])
-            self.handle("/screen", reply=11)
-            capture.assert_called_once_with(self.one)
-            self.assertIn("Reply with text.", self.api.call_args.args[2]["text"])
-            self.handle("another stale reply", reply=12)
+            self.handle("first draft", reply=11)
+            self.api.return_value = {"result": {"message_id": 72}}
+            self.handle("second draft", reply=12)
+            self.handle("/send", reply=71)
             tmux.assert_not_called()
-            self.handle("fresh", reply=71)
-            self.handle("already used", reply=71)
-        self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
-                         ["load-buffer", "if-shell", "delete-buffer"])
-        self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"fresh")
+            self.handle("/send", reply=72)
+        self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"second draft")
+
+    def test_expired_or_replaced_confirmation_cannot_reach_tmux(self):
+        """A replay cannot refresh an expired preview or send to a newer turn or pane."""
+        screen = self.screen()
+        for case in ("expiration", "turnover", "replacement", "native prompt"):
+            with self.subTest(case=case):
+                self.one = self.registration("one")
+                self.completion(screen.fields)
+                with (mock.patch.object(control, "capture", return_value=(screen, b"editor")) as capture,
+                      mock.patch.object(control, "_tmux") as tmux):
+                    self.handle("proposal", reply=11)
+                    if case == "expiration":
+                        self.bot.receipts[71] = replace(self.bot.receipts[71], expires=time.monotonic() - 1)
+                    elif case == "turnover":
+                        self.one.generation += 1
+                    elif case == "replacement":
+                        self.registration("one")
+                    else:
+                        self.one.prompt = object()
+                    self.handle("/send", reply=71)
+                    capture.assert_called_once_with(self.one)
+                    tmux.assert_not_called()
 
     def test_screen_refresh_requires_untouched_live_editor(self):
         """A refresh cannot grant text after local input, pane changes, a prompt or expiry."""
@@ -292,7 +317,7 @@ class TelegramControlTests(unittest.TestCase):
         ]:
             with self.subTest(case=case):
                 old = self.screen()
-                self.completion(old.fields, [old, old])
+                self.completion(old.fields)
                 if case == "expired":
                     self.one.turn.expires = time.monotonic() - 1
                 if case == "native prompt":
@@ -310,7 +335,7 @@ class TelegramControlTests(unittest.TestCase):
     def test_screen_reply_stays_bound_to_its_generation(self):
         """A new turn invalidates both the earlier screen and the original notification."""
         old = self.screen()
-        self.completion(old.fields, [old, old])
+        self.completion(old.fields)
         with mock.patch.object(control, "capture", return_value=(self.screen(), b"ready")):
             self.handle("/screen", reply=11)
         self.one.generation += 1
@@ -339,18 +364,21 @@ class TelegramControlTests(unittest.TestCase):
     def test_unreported_bracketed_paste_allows_only_literal_one_line_reply(self):
         """A multiline or control-character reply cannot paste or consume an older tmux turn."""
         screen = self.screen(bracket_paste_flag="")
-        self.completion(screen.fields, [screen, screen])
+        self.completion(screen.fields)
         with (mock.patch.object(control, "capture", return_value=(screen, b"editor")),
               mock.patch.object(control, "read_screen", return_value=screen),
               mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
             self.handle("/screen", reply=11)
-            self.assertIn("Reply with text (one line only).", self.api.call_args.args[2]["text"])
+            self.assertIn("preview (one line only).", self.api.call_args.args[2]["text"])
+            self.api.return_value = {"result": {"message_id": 72}}
             for value in ("first\nsecond", "trailing newline\n", "first\u2028second", "escape\x1b", "return\r"):
                 with self.subTest(value=value):
                     self.handle(value, reply=71)
                     tmux.assert_not_called()
-                    self.assertIs(self.one.turn.screen, screen)
+                    self.assertIsNone(self.one.turn.confirmation)
             self.handle("$(echo literal); quoted", reply=71)
+            tmux.assert_not_called()
+            self.handle("/send", reply=72)
         self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
                          ["load-buffer", "if-shell", "delete-buffer"])
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"$(echo literal); quoted")
@@ -555,13 +583,13 @@ class TelegramControlTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("tmux"), "private tmux is required")
     def test_private_tmux_screen_literal_input_and_replacement(self):
-        """Passive output preserves origin routing, and only a fresh frame sends literal input."""
+        """A pending terminal draft stays untouched and a changed frame invalidates its preview."""
         script = (
-            "import os,sys,time,tty; tty.setraw(0); os.write(1,b'\\x1b[?2004hREADY')\n"
+            "import os,sys,time,tty; tty.setraw(0); os.write(1,b'\\x1b[?2004hREADY DRAFT')\n"
             "while not os.path.exists(sys.argv[1]+'.same'): time.sleep(.02)\n"
-            "os.write(1,b'\\rREADY')\n"
+            "os.write(1,b'\\rREADY DRAFT')\n"
             "while not os.path.exists(sys.argv[1]+'.redraw'): time.sleep(.02)\n"
-            "os.write(1,b'\\r\\nUPDATED')\n"
+            "os.write(1,b'\\r\\x1b[2KUPDATED')\n"
             "data=b''\n"
             "while not data.endswith(b'\\r'): data += os.read(0,64)\n"
             "open(sys.argv[1],'wb').write(data)\n"
@@ -587,13 +615,17 @@ class TelegramControlTests(unittest.TestCase):
                         screen = self.wait_screen(b"READY")
                         self.assertTrue(screen.accepts_text)
                         completion = (time.monotonic(), int(screen.fields["session_activity"]) + 1)
-                        with mock.patch.object(self.service.stopped, "wait", return_value=False):
-                            remember = self.service.notice_receipt(
-                                self.one, "finished", self.one.generation, None, completion,
-                            )
+                        remember = self.service.notice_receipt(
+                            self.one, "finished", self.one.generation, None, completion,
+                        )
                         remember(11)
                         remember(12)
-                        self.assertEqual(self.bot.receipts[11].screen, screen)
+                        self.assertTrue(self.bot.receipts[11].can_propose)
+                        self.bot.selected = self.two
+                        self.api.return_value = {"result": {"message_id": 71}}
+                        self.handle("proposed follow-up", reply=11)
+                        self.assertIn("READY DRAFT", self.api.call_args.args[2]["text"])
+                        self.assertFalse(output.exists())
                         activity = ("display-message", "-p", "-t", screen.fields["pane_id"], "#{window_activity}")
                         previous = int(control._tmux(self.one.origin, activity))
                         # Distinguish the two output events despite tmux's one-second timestamps.
@@ -607,23 +639,24 @@ class TelegramControlTests(unittest.TestCase):
 
                         (root / "input.redraw").touch()
                         refreshed = self.wait_screen(b"UPDATED")
-                        self.bot.selected = self.two
-                        self.handle("stale direct reply", reply=11)
-                        self.assertIn(control.REFRESH, self.api.call_args.args[2]["text"])
-                        self.handle("/screen", reply=11)
-                        instruction = "Reply with text (one line only)." if refreshed.single_line_only else "Reply with text."
-                        self.assertIn(instruction, self.api.call_args.args[2]["text"])
-                        self.assertIn("UPDATED", self.api.call_args.args[2]["text"])
-                        self.handle("stale report part", reply=12)
+                        self.handle("/send", reply=71)
+                        self.assertIn("pane changed", self.api.call_args.args[2]["text"])
                         self.assertFalse(output.exists())
+                        self.api.return_value = {"result": {"message_id": 72}}
+                        self.handle("/screen", reply=12)
+                        self.assertIn("Reply with text to request a preview", self.api.call_args.args[2]["text"])
+                        self.assertIn("UPDATED", self.api.call_args.args[2]["text"])
                         value = '$(echo literal); "quoted" \\ paths'
                         if refreshed.single_line_only:
-                            self.handle(value + "\nsecond line", reply=71)
+                            self.handle(value + "\nsecond line", reply=72)
                             self.assertIn("with one line", self.api.call_args.args[2]["text"])
-                            self.assertFalse(output.exists())
                         else:
                             value += "\nsecond line"
-                        self.handle(value, reply=71)
+                        self.api.return_value = {"result": {"message_id": 73}}
+                        self.handle(value, reply=72)
+                        self.assertIn("UPDATED", self.api.call_args.args[2]["text"])
+                        self.assertFalse(output.exists())
+                        self.handle("/send", reply=73)
                         self.wait_screen(b"RECEIVED")
                         self.assertEqual(output.read_bytes(), b"\x1b[200~" + value.encode() + b"\x1b[201~\r")
                         self.assertIsNone(self.one.turn)

@@ -1214,6 +1214,7 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(probe.call_count, 1)
             for literal in ("--remote", "--no-daemon"):
                 self.assertEqual(herdr.codex_args(["codex", "--", literal]), ["codex", "--no-daemon", "--", literal])
+                self.assertEqual(herdr.codex_args(["codex", "-m", literal]), ["codex", "--no-daemon", "-m", literal])
             with self.assertRaises(remote_control.Unavailable):
                 remote_control.codex_commands(isolated)
             server, client, _ = remote_control.codex_commands(command)
