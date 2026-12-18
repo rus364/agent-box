@@ -9,6 +9,7 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -46,6 +47,7 @@ CUSTOM_MAX_WIDTH = 40
 CUSTOM_MAX_BYTES = 8192
 CUSTOM_MAX_SEGMENTS = len(usage_display.CUSTOM)
 CUSTOM_USAGE_CACHE = XDG_CACHE_HOME / "agent-box/usage-command.json"
+_CUSTOM_CACHE_MISS = object()
 CUSTOM_HEADER = "agent-box-usage-v1"
 CUSTOM_MINIMAX_ID = "minimax"
 
@@ -322,23 +324,54 @@ def custom_usage(command=None, *, report=None):
         command = configured_custom_command()
     if not command:
         return ""
+    cache = CUSTOM_USAGE_CACHE
     key = _command_key(command)
+    value = _cached_custom_usage(cache, key)
+    if value is _CUSTOM_CACHE_MISS:
+        try:
+            value = _refresh_custom_usage(cache, command, key)
+        except TimeoutError:
+            value = _cached_custom_usage(cache, key)
+            if value is _CUSTOM_CACHE_MISS:
+                if report is not None:
+                    report("Custom usage refresh is busy. Retry after the current command finishes.")
+                return CUSTOM_PLACEHOLDER
+        except (OSError, AgentBoxError):
+            value = run_custom_command(command)
+    return _custom_result(value, report)
+
+
+def _cached_custom_usage(cache, key):
     try:
-        with CUSTOM_USAGE_CACHE.open(encoding="utf-8") as stream:
-            if time.time() - os.fstat(stream.fileno()).st_mtime < CUSTOM_CACHE_TTL:
+        with open(cache, encoding="utf-8",
+                  opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            info = os.fstat(stream.fileno())
+            if stat.S_ISREG(info.st_mode) and time.time() - info.st_mtime < CUSTOM_CACHE_TTL:
                 cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 2))
-                if isinstance(cached, dict) and cached.get("command") == key:
-                    value = cached.get("values")
-                    if "values" in cached and (value is None or (value := _custom_values(value))):
-                        return _custom_result(value, report)
+                if isinstance(cached, dict) and cached.get("command") == key and "values" in cached:
+                    value = cached["values"]
+                    if value is None or (value := _custom_values(value)):
+                        return value
     except (OSError, ValueError, RecursionError):
         pass
-    value = run_custom_command(command)
-    try:
-        atomic_write_json(CUSTOM_USAGE_CACHE, {"command": key, "values": value}, 0o600)
-    except OSError:
-        pass
-    return _custom_result(value, report)
+    return _CUSTOM_CACHE_MISS
+
+
+def _refresh_custom_usage(cache, command, key):
+    from .runtime import host_coordination_lock
+
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    # Cache publication replaces the data inode, so refreshes share a separate lock.
+    lock = cache.with_name(f".{cache.name}.locks") / "refresh"
+    with host_coordination_lock(lock, timeout=CUSTOM_TIMEOUT_SECONDS + 1):
+        value = _cached_custom_usage(cache, key)
+        if value is _CUSTOM_CACHE_MISS:
+            value = run_custom_command(command)
+            try:
+                atomic_write_json(cache, {"command": key, "values": value}, 0o600)
+            except OSError:
+                pass
+        return value
 
 
 def _custom_result(value, report):
@@ -418,11 +451,12 @@ def run_custom_command(command):
             return None
     if process.returncode:
         return None
-    lines = output.decode(errors="replace").lstrip().splitlines()
-    line = lines[0] if lines else ""
+    # Keep splitlines' delimiters for the first line and pass the JSON through unchanged.
+    line, *body = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]",
+                           output.decode(errors="replace").lstrip(), maxsplit=1)
     if line.strip() == CUSTOM_HEADER:
         try:
-            records = json.loads("\n".join(lines[1:]))
+            records = json.loads(body[0] if body else "")
             return (_custom_values(records) or None) if isinstance(records, list) else None
         except (ValueError, RecursionError):
             return None
@@ -868,21 +902,25 @@ def format_snapshot(snapshot):
     now = time.time()
     windows = snapshot["windows"]
     if snapshot.get("provider") == "agy":
-        return " / ".join(f"{s.label} {s.text}" for s in _agy_segments(windows, now)) or PLACEHOLDER_USAGE
-    return _format_usage_windows([w for w in windows if not w["models"]], now)
+        pools = _agy_segments(windows, now, include_expired_pools=True)
+        return " / ".join(f"{s.label} {s.text}" for s in pools) or PLACEHOLDER_USAGE
+    return _format_usage_windows([w for w in windows if not w["models"] and current_window(w, now)], now)
 
 
-def _agy_segments(windows, now):
-    return [Segment(_format_usage_windows(pool, now), color, label)
-            for label, color, pool in (
-                ("Gemini", usage_display.PROVIDERS["agy"], [w for w in windows if not w["models"]]),
-                ("Third-party", usage_display.AGY_THIRD_PARTY, [w for w in windows if w["models"] == ["3p"]]),
-            ) if pool]
+def _agy_segments(windows, now, *, include_expired_pools=False):
+    segments = []
+    for label, color, models in (
+        ("Gemini", usage_display.PROVIDERS["agy"], []),
+        ("Third-party", usage_display.AGY_THIRD_PARTY, ["3p"]),
+    ):
+        pool = [w for w in windows if w["models"] == models]
+        current = [w for w in pool if current_window(w, now)]
+        if current or (include_expired_pools and pool):
+            segments.append(Segment(_format_usage_windows(current, now), color, label))
+    return segments
 
 
 def _format_usage_windows(windows, now):
-    windows = [w for w in windows if current_window(w, now)]
-
     def segment(weekly):
         window = next((w for w in windows if (w["seconds"] > 86400) == weekly), None)
         if window and window.get("unlimited"):

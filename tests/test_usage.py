@@ -330,6 +330,25 @@ class CustomUsageTests(unittest.TestCase):
     def test_first_non_empty_line_is_the_segment(self):
         self.assertEqual(self._custom("printf '\\n  $4.20  \\nsecond\\n'"), "$4.20")
 
+    def test_plain_command_uses_first_nonempty_crlf_line(self):
+        """Blank Windows-style lines must not hide the first custom value."""
+        self.assertEqual(self._custom(r"printf '\r\n \t\r\n 12 left \r\nignored\r\n'"), "12 left")
+
+    def test_structured_json_keeps_literal_unicode_line_separators_inside_strings(self):
+        """Parse valid JSON before sanitizing each segment's nonprintable characters."""
+        import json
+        import shlex
+
+        rows = [{"id": "reports", "text": "a\u2028b\u2029c\u0085d"}, {"id": "builds", "text": "e"}]
+        body = json.dumps(rows, ensure_ascii=False, indent=2)
+        command = f"printf '\\r\\n%s\\r\\n%s\\r\\n' {usage.CUSTOM_HEADER} {shlex.quote(body)}"
+        expected = [
+            {"id": "reports", "text": "abcd", "color": "magenta"},
+            {"id": "builds", "text": "e", "color": "green"},
+        ]
+        self.assertEqual(self._custom(command), expected)
+        self.assertEqual(self._custom(command), expected)
+
     def test_failure_or_silence_shows_a_placeholder_instead_of_breaking_the_line(self):
         for command in ("echo partial; exit 3", "true", "exec /nonexistent/binary"):
             with self.subTest(command=command):
@@ -357,6 +376,21 @@ class CustomUsageTests(unittest.TestCase):
         self.assertEqual(runs.read_text().count("run"), 1)
         self.assertEqual(self._custom(f"echo run >> {runs}; echo two"), "two")
         self.assertNotIn("echo", usage.CUSTOM_USAGE_CACHE.read_text(), "command text must not be cached")
+
+    def test_unwritable_custom_cache_still_displays_the_command_result(self):
+        """An unusable cache directory cannot make an otherwise good command disappear."""
+        usage.CUSTOM_USAGE_CACHE.parent.write_text("There is no directory here.")
+        self.assertEqual(self._custom("echo balance"), "balance")
+
+    def test_custom_refresh_lock_timeout_never_starts_a_duplicate_command(self):
+        """A caller that cannot acquire the refresh lock must leave its holder's cache alone."""
+        from agent_box import runtime
+
+        with (mock.patch.object(runtime, "host_coordination_lock", side_effect=TimeoutError),
+              mock.patch.object(usage, "run_custom_command") as run):
+            self.assertEqual(self._custom("echo balance"), usage.CUSTOM_PLACEHOLDER)
+        run.assert_not_called()
+        self.assertFalse(usage.CUSTOM_USAGE_CACHE.exists())
 
     def test_custom_colors_reserve_explicit_choices_and_survive_cache_reads(self):
         """All eight values stay distinct, even when early automatic rows precede requested colors."""

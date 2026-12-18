@@ -38,6 +38,12 @@
   to renew expired Token Plan logins. Status-line redraws remain read-only
   with respect to credentials.
 
+- Use `agent-box usage --panel` for widget refreshes and clicks. Widgets rotate
+  structured custom values while enabled built-in quotas stay visible. Compact
+  displays use provider colors, with separate colors for Antigravity's Gemini
+  and third-party pools.
+  [Usage limits and panel setup](docs/usage.md#usage-limits-and-the-status-line)
+
 - Local reviewer handoffs now instruct reviewers to continue through remaining
   changed code areas after finding a defect, consolidate duplicate symptoms by
   root cause, disclose inspected and uninspected scope after the verdict, and

@@ -1,5 +1,6 @@
 """Exercise panel collection, rotation and the shared quota display."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -13,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, paths, statusline, usage, usage_display, usage_panel
+from agent_box import cli, paths, runtime, statusline, usage, usage_display, usage_panel
 from agent_box.config import StatuslineConfig
 
 
@@ -88,6 +89,54 @@ class UsagePanelTests(unittest.TestCase):
                 self.assertCountEqual([call.result(timeout=5) for call in calls], [("reports B", []), ("builds A", [])])
             self.assertEqual(self.cli("--panel"), ("reports B", ""))
         self.command.assert_called_once()
+
+    def test_concurrent_cold_and_expired_calls_share_one_refresh(self):
+        """A throttled duplicate must not replace a successful refresh or consume a panel turn."""
+        self.blocks.codex_usage = True
+        self.custom({"id": "builds", "text": "A"}, {"id": "reports", "text": "B"})
+        rows = self.command(self.blocks.command)
+        flock = fcntl.flock
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            for state, warm_turn in (("cold", "builds A"), ("expired", "reports B")):
+                with self.subTest(cache=state):
+                    if state == "expired":
+                        os.utime(usage.CUSTOM_USAGE_CACHE, (0, 0))
+                    refreshing, contending, release = (threading.Event() for _ in range(3))
+
+                    def refresh(command):
+                        if refreshing.is_set():
+                            contending.set()
+                            return None  # The second provider request would be throttled.
+                        refreshing.set()
+                        if not release.wait(5):
+                            raise AssertionError("No concurrent panel invocation")
+                        return rows
+
+                    def observe_lock(fd, mode):
+                        try:
+                            return flock(fd, mode)
+                        except BlockingIOError:
+                            contending.set()
+                            raise
+
+                    self.command.reset_mock()
+                    self.command.side_effect = refresh
+                    with (mock.patch.object(fcntl, "flock", side_effect=observe_lock),
+                          ThreadPoolExecutor(max_workers=2) as pool):
+                        first = pool.submit(usage_panel.render)
+                        try:
+                            self.assertTrue(refreshing.wait(5))
+                            second = pool.submit(usage_panel.render)
+                            self.assertTrue(contending.wait(5))
+                        finally:
+                            release.set()
+                        self.assertCountEqual([first.result(timeout=5), second.result(timeout=5)],
+                                              [("codex quota │ builds A", []), ("codex quota │ reports B", [])])
+                    self.command.assert_called_once_with(self.blocks.command)
+                    with mock.patch.object(runtime, "host_coordination_lock",
+                                           side_effect=AssertionError("Warm read took the refresh lock")):
+                        self.assertEqual(self.cli("--panel"), (f"codex quota │ {warm_turn}", ""))
+                    self.command.assert_called_once_with(self.blocks.command)
 
     def test_opt_outs_and_minimax_dedup_precede_rotation(self):
         """Only enabled sources run, and the custom MiniMax row enters rotation only on its own."""
@@ -223,3 +272,41 @@ class UsagePanelTests(unittest.TestCase):
                     self.assertEqual([w["models"] for w in antigravity["windows"]],
                                      [models for *_, models in selected])
                     self.assertEqual(json.loads(self.cli("agy", "--json")[0]), antigravity)
+
+    def test_compact_antigravity_hides_expired_pools_after_refresh_failure(self):
+        """Reset pools must not occupy compact segments when another pool still has quota."""
+        self.blocks.agy_usage = True
+        now = 10_000
+        expired = {
+            "gemini-5h": {"remaining_fraction": 0, "reset_time": now},
+            "3p-5h": {"remaining_fraction": 0, "reset_time": now - 1},
+        }
+        live = (
+            ("gemini-weekly", {"remaining_fraction": 1}, "Gemini", "#566de0", "—/100 · —/—"),
+            ("3p-weekly", {"remaining_fraction": 0.42, "reset_in_seconds": 600}, "Third-party", "#098469", "—/42 · —/10m"),
+        )
+        error = "agy: Antigravity usage command failed"
+        with mock.patch.object(usage.time, "time", return_value=now):
+            for indexes in ((0, 1), (0,), (1,), ()):
+                with self.subTest(current_pools=indexes):
+                    active = [live[i] for i in indexes]
+                    payload = {"quota": {**expired, **{key: bucket for key, bucket, *_ in active}}}
+                    windows = usage.agy_usage_windows(payload, now)
+                    snapshot = {"provider": "agy", "fresh": False, "source": "cache", "observed_at": now - 60,
+                                "windows": windows, "error": error}
+                    self.snapshot.return_value = snapshot
+                    compact = [(color, value) for _, _, _, color, value in active] or [("#566de0", usage.PLACEHOLDER_USAGE)]
+                    terminal = " │ ".join(self.ansi(value, color) for color, value in compact)
+                    panel = " │ ".join(f'<font color="{color}">{value}</font>' for color, value in compact)
+
+                    self.assertEqual(self.cli("all"), (terminal, ""))
+                    self.assertEqual(self.cli("--panel"), (panel, f"{error}\n"))
+                    self.snapshot.reset_mock()
+                    self.assertEqual(statusline.render(json.dumps(payload)), f"prompt │ {terminal}")
+                    self.snapshot.assert_not_called()
+
+                    labeled = {label: value for _, _, label, _, value in active}
+                    diagnostic = " / ".join(f"{label} {labeled.get(label, usage.PLACEHOLDER_USAGE)}"
+                                            for _, _, label, _, _ in live)
+                    self.assertEqual(self.cli("agy"), (diagnostic, ""))
+                    self.assertEqual(json.loads(self.cli("agy", "--json")[0]), snapshot)
