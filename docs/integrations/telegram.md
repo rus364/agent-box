@@ -130,8 +130,9 @@ Send `/help` or `/sessions`. The list shows up to 20 sessions per page and
 includes commands for adjacent pages, such as `/sessions 2`. Send
 `/select 7e28d91c052a` with an ID from the list, then `/status` or `/screen`. A screen shows
 visible pane text. Reply to a notification with `/screen` to see its origin
-without changing selection. A reply to any part of a recent report goes to
-that report's session, including when another session is selected.
+without changing selection. Screens requested from an earlier turn are
+read-only. A reply to any part of a recent report goes to that report's
+session, including when another session is selected.
 
 For a follow-up, detach the terminal before the turn finishes. Reply with your
 proposed text to the completion notice or to a screen that invites a preview.

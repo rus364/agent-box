@@ -222,8 +222,11 @@ class Bot:
             return []
         return entries
 
+    def has_entry_locked(self, entry):
+        return any(entry is item for item in self.entries_locked())
+
     def current_locked(self, entry, generation):
-        return entry.generation == generation and any(entry is item for item in self.entries_locked())
+        return entry.generation == generation and self.has_entry_locked(entry)
 
     def turn_locked(self, entry, generation):
         if not entry.origin.provider_remote and self.current_locked(entry, generation) and entry.prompt is None:
@@ -403,13 +406,15 @@ class Bot:
 
     def show(self, entry, *, generation=None):
         with self.service.lock:
-            generation = entry.generation if generation is None else generation
-            if not self.current_locked(entry, generation):
+            if not self.has_entry_locked(entry):
                 return
+            capture_generation = entry.generation
+            generation = capture_generation if generation is None else generation
         screen, raw = capture(entry)
         with self.service.lock:
-            if not self.current_locked(entry, generation):
+            if not self.current_locked(entry, capture_generation):
                 screen = None
+            # Input stays bound to the source receipt even when the capture shows a newer turn.
             turn = self.turn_locked(entry, generation)
             ready = bool(turn and screen and screen.accepts_text and turn.matches(screen.fields))
             expires = turn.expires if ready else time.monotonic() + REPLY_AGE
@@ -429,16 +434,19 @@ class Bot:
             self.remember(message_id, Receipt(entry, generation, expires, can_propose=ready))
 
     def reply(self, message_id, value, *, source_id):
+        is_screen = value == "/screen"
         with self.service.lock:
             receipt = self.receipts.get(message_id)
-            current = receipt and receipt.expires > time.monotonic() and self.current_locked(
-                receipt.entry, receipt.generation,
+            available = (
+                receipt and receipt.expires > time.monotonic()
+                and (self.has_entry_locked(receipt.entry) if is_screen
+                     else self.current_locked(receipt.entry, receipt.generation))
             )
-        if not current:
+        if not available:
             self.say("This reply target expired, changed or has no controllable session. Use /sessions.")
             return
         entry = receipt.entry
-        if value == "/screen":
+        if is_screen:
             self.show(entry, generation=receipt.generation)
         elif receipt.prompt:
             self.answer_prompt(receipt, value)

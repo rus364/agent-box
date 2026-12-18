@@ -60,15 +60,15 @@ class TelegramControlTests(unittest.TestCase):
         fields.update(session_activity="10", bracket_paste_flag="1")
         return control.Screen(fields | overrides, b"editor")
 
-    def completion(self, fields):
+    def completion(self, fields, *, message_ids=(11, 12)):
         with (mock.patch.object(control, "pane_fields", return_value=fields),
               mock.patch.object(control, "capture") as capture):
             remember = self.service.notice_receipt(
                 self.one, "finished", self.one.generation, None, (time.monotonic(), 11),
             )
         capture.assert_not_called()
-        remember(11)
-        remember(12)
+        for message_id in message_ids:
+            remember(message_id)
 
     def test_opt_in_and_identity(self):
         """Both IDs are required, and an unauthorized update cannot even probe the selected pane."""
@@ -230,15 +230,25 @@ class TelegramControlTests(unittest.TestCase):
         say.assert_called_once_with(control.HELP)
 
     def test_retired_and_expired_notice_cannot_select_a_different_pane(self):
-        """An expired receipt or a reused session name keeps the old launch identity."""
+        """Expired and retired receipts cannot fall through to the selected or replacement pane."""
         self.bot.selected = self.two
         self.bot.remember(12, control.Receipt(self.one, 0, time.monotonic() - 1, can_propose=True))
         self.receipt(self.one, 13, can_propose=True)
-        with mock.patch.object(control, "send_text") as send:
+        self.one.generation += 1
+        with mock.patch.object(control, "capture") as capture:
+            self.handle("/screen", reply=12)
+            self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
             self.handle("expired", reply=12)
+            with self.service.lock:
+                self.service._drop_registration("one")
+            self.handle("/screen", reply=13)
+            self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
             self.registration("one")
+            self.handle("/screen", reply=13)
+            self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
             self.handle("replaced", reply=13)
-            send.assert_not_called()
+            capture.assert_not_called()
+        self.assertIs(self.bot.selected, self.two)
 
     def test_reply_precedence_and_confirmed_input_across_report_parts(self):
         """The origin preview binds the exact text and pane to one explicit confirmation."""
@@ -358,19 +368,44 @@ class TelegramControlTests(unittest.TestCase):
                     send.assert_not_called()
                 self.one.prompt = None
 
-    def test_screen_reply_stays_bound_to_its_generation(self):
-        """A new turn invalidates both the earlier screen and the original notification."""
-        old = self.screen()
-        self.completion(old.fields)
-        with mock.patch.object(control, "capture", return_value=(self.screen(), b"ready")):
+    def test_old_notice_shows_newer_turn_without_granting_input(self):
+        """A reply can view the same pane after turnover while later input stays tied to its own turn."""
+        self.bot.selected = self.two
+        screen = self.screen()
+        self.completion(screen.fields)
+        with mock.patch.object(control, "capture", return_value=(screen, b"earlier pane")):
             self.handle("/screen", reply=11)
+        self.assertTrue(self.bot.receipts[71].can_propose)
+
         self.one.generation += 1
-        with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "send_text") as send):
+        self.completion(screen.fields, message_ids=(13,))
+        self.assertTrue(self.bot.receipts[13].can_propose)
+        self.api.return_value = {"result": {"message_id": 72}}
+        with mock.patch.object(control, "capture", return_value=(screen, b"current pane")) as capture:
             self.handle("/screen", reply=12)
-            self.handle("previous turn", reply=71)
-            capture.assert_not_called()
-            send.assert_not_called()
+            snapshot = self.api.call_args.args[2]["text"]
+            self.assertIn("current pane", snapshot)
+            self.assertIn("Input is unavailable", snapshot)
+            self.assertNotIn(72, self.bot.receipts)
+            for message_id in (11, 71, 72):
+                self.handle("stale text", reply=message_id)
+                self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
+            capture.assert_called_once_with(self.one)
+        self.assertIs(self.bot.selected, self.two)
+
+    def test_screen_reply_discards_capture_if_the_live_turn_changes(self):
+        """A read-only request still discards a frame captured across turn turnover."""
+        self.receipt(self.one, 11)
+        self.one.generation += 1
+
+        def capture(entry):
+            entry.generation += 1
+            return self.screen(), b"changed frame"
+
+        with mock.patch.object(control, "capture", side_effect=capture):
+            self.handle("/screen", reply=11)
+        self.assertIn("changed during capture", self.api.call_args.args[2]["text"])
+        self.assertNotIn("changed frame", self.api.call_args.args[2]["text"])
 
     def test_pane_fields_allow_only_bracketed_paste_to_be_unreported(self):
         """Older tmux can omit paste state, while missing identity or safety fields fail closed."""
@@ -477,8 +512,13 @@ class TelegramControlTests(unittest.TestCase):
                 self.receipt(self.one, 61, prompt=prompt)
                 self.one.generation += 1
                 self.receipt(self.one, 62, prompt=prompt)
-                with mock.patch.object(control, "pane_fields", return_value={"live": "1"}):
-                    self.handle(response, reply=61)
+                with (mock.patch.object(control, "pane_fields", return_value={"live": "1"}),
+                      mock.patch.object(control, "capture", return_value=(self.screen(), b"current prompt"))):
+                    self.handle("/screen", reply=61)
+                    self.assertIn("current prompt", self.api.call_args.args[2]["text"])
+                    for message_id in (61, 71):
+                        self.handle(response, reply=message_id)
+                        self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
                     self.handle(response, reply=62)
                     self.handle(response, reply=62)
                 self.assertEqual(json.loads(hook.recv(1024)), expected)
@@ -714,11 +754,22 @@ class TelegramControlTests(unittest.TestCase):
                         self.wait_screen(b"RECEIVED")
                         self.assertEqual(output.read_bytes(), b"\x1b[200~" + value.encode() + b"\x1b[201~\r")
                         self.assertIsNone(self.one.turn)
+                        self.api.return_value = {"result": {"message_id": 74}}
+                        self.handle("/screen", reply=12)
+                        snapshot = self.api.call_args.args[2]["text"]
+                        self.assertIn("RECEIVED", snapshot)
+                        self.assertIn("Input is unavailable", snapshot)
+                        self.assertIs(self.bot.selected, self.two)
+                        for message_id in (12, 74):
+                            self.handle("stale text", reply=message_id)
+                            self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
+
                         self.assertIsNotNone(control._tmux(self.one.origin, (
                             "respawn-pane", "-k", "-t", screen.fields["pane_id"], sys.executable,
                             "-c", script, str(output),
                         )))
-                        self.assertIsNone(control.read_screen(self.one))
+                        self.handle("/screen", reply=12)
+                        self.assertIn("pane is unavailable", self.api.call_args.args[2]["text"])
                     finally:
                         control._tmux(self.one.origin, ("kill-server",))
 
