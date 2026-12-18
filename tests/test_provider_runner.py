@@ -97,6 +97,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 runner.run(route, "worker", root, "brief", timeout=5)
             failure = caught.exception
             self.assertEqual(failure.category, "denied")
+            self.assertEqual(failure.reason, "File operation is outside the assigned scope")
+            self.assertEqual(failure.diagnostic["reason"], failure.reason)
             self.assertEqual(failure.diagnostic["exit_code"], 0)
             self.assertFalse(failure.before_work)
             self.assertEqual(failure.diagnostic["provider_tool_issues"],
@@ -105,6 +107,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                              [{"tool": "inspect_path", "code": "path_outside_scope"}])
             self.assertLess(failure.diagnostic["stdout_bytes"], 8192)
             self.assertNotIn("private-path", json.dumps(failure.diagnostic))
+            self.assertNotIn("private-path", str(failure))
             with patch.object(runner, "CAPTURE_LIMIT", 8192):
                 mode = "rejection"
                 with self.assertRaises(runner.ProviderFailure) as rejected:
@@ -140,6 +143,45 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 self.assertEqual(caught.exception.category, "invalid-report")
                 self.assertFalse(caught.exception.before_work)
                 self.assertLessEqual(caught.exception.diagnostic["stdout_bytes"], 4096)
+
+    def test_scoped_codex_capture_write_failure_stops_the_cli_and_records_diagnostics(self):
+        """A full stdout capture can prevent acceptance even after the CLI emits a valid report."""
+        from agent_box import config, external_launch, provider_runner as runner
+
+        events = io.StringIO()
+        codex_reply(events, "private-answer")
+        script = (
+            f"import os, sys, time; sys.stdin.read(); os.write(1, {events.getvalue().encode()!r}); time.sleep(60)"
+        )
+        popen = runner.subprocess.Popen
+
+        def launch(command, **kwargs):
+            return popen([sys.executable, "-c", script], **kwargs)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              Path("/dev/full").open("w+", encoding="utf-8") as stdout,
+              tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(external_launch, "builtin_environment",
+                           return_value={"PATH": os.defpath, "CODEX_API_KEY": "fixture"}),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner.tempfile, "TemporaryFile", side_effect=[stdout, stderr]),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["change.txt"]})
+            completed = unittest.mock.Mock()
+            with self.assertRaisesRegex(runner.ProviderFailure, "Cannot capture managed Codex stdout") as caught:
+                runner.run(route, "worker", root, "brief", timeout=5, on_completed=completed)
+            failure = caught.exception
+            self.assertEqual(failure.category, "provider-error")
+            self.assertEqual(failure.stage, "execution")
+            self.assertEqual(failure.diagnostic["reason"], "managed Codex stdout capture failed")
+            self.assertEqual(failure.diagnostic["exit_code"], -signal.SIGKILL)
+            self.assertEqual(failure.diagnostic["stdout_bytes"], 0)
+            self.assertTrue((runner.WORKFLOW_STATE / failure.diagnostic["artifact"]).is_file())
+            self.assertNotIn("private-answer", json.dumps(failure.diagnostic))
+            completed.assert_not_called()
 
     def test_scoped_worker_rejects_client_side_cancellation_even_with_a_success_message(self):
         """Codex exec can cancel a write before the scope server sees it and still exit zero."""

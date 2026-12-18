@@ -1195,10 +1195,18 @@ def _codex_worker_capture(stdout, enabled):
             retained += len(line)
             if retained > CAPTURE_LIMIT:
                 invalid("stream", "managed output exceeded the per-file capture limit")
-            stdout.buffer.write(line)
+            # Capture writes must fail here, before cleanup flushes the stream.
+            with memoryview(line) as view:
+                offset = 0
+                while offset < len(view):
+                    written = os.write(capture_fd, view[offset:])
+                    if not written:
+                        raise OSError(errno.EIO, "managed capture write made no progress")
+                    offset += written
             pending.clear()
 
         try:
+            capture_fd = stdout.fileno()
             poll = select.poll()
             poll.register(read_fd, select.POLLIN)
             while not stopped.is_set():
@@ -1217,8 +1225,11 @@ def _codex_worker_capture(stdout, enabled):
                 pending.extend(parts[-1])
                 if len(pending) > limit:
                     invalid("stream", "managed Codex event exceeded the capture limit")
-        except (ProviderFailure, OSError) as exc:
+        except ProviderFailure as exc:
             errors.append(exc)
+        except OSError:
+            errors.append(ProviderFailure("Cannot capture managed Codex stdout",
+                                          reason="managed Codex stdout capture failed"))
         finally:
             os.close(read_fd)
 
@@ -1503,6 +1514,14 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         def record(exc, stdout=None, stderr=None):
             if scoped and role == "worker" and (entries := role_tools.read_diagnostics(private)):
                 metadata["tool_diagnostics"] = [{key: item[key] for key in ("tool", "code")} for item in entries]
+                if exc.category == "denied":
+                    refusals = dict.fromkeys(
+                        item["message"] for item in entries
+                        if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
+                    if refusals:
+                        if exc.reason not in ("denied", "scoped tool operation failed"):
+                            refusals[exc.reason] = None
+                        exc.reason = ", ".join(refusals)
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
@@ -1824,7 +1843,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         size = os.fstat(stdout.fileno()).st_size
                         if stream_diagnostics and size <= CAPTURE_LIMIT:
                             issues = stream_tool_issues(stdout.buffer)
-                        elif route["provider"] == "codex" and counters is None and size <= CAPTURE_LIMIT:
+                        elif route["provider"] == "codex" and counters is None and 0 < size <= CAPTURE_LIMIT:
                             issues = codex_usage(stdout.buffer, scope_tools=scope_tools).get("provider_tool_issues")
                         elif route["provider"] == "claude" and not checkpoint_report and size <= RESPONSE_LIMIT:
                             stdout.buffer.seek(0)
