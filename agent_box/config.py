@@ -36,6 +36,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from .atomicio import read_json
 from . import agy, migrations, networking
 from .paths import CONFIG_FILE
+from .usage_config import checked_layout
 from . import mcode
 from .external_config import API_EFFORTS, CLI_MODEL_DEFAULTS, ExternalProvider, parse_connections, valid_name
 
@@ -91,12 +92,13 @@ class StatuslineConfig:
     mcode_usage: bool = False
     custom_usage: bool = False
     agy_usage: bool = False
+    usage_layout: dict = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {"enabled": self.enabled, "command": self.command,
                 "claude_usage": self.claude_usage, "codex_usage": self.codex_usage,
                 "mcode_usage": self.mcode_usage, "agy_usage": self.agy_usage,
-                "custom_usage": self.custom_usage}
+                "custom_usage": self.custom_usage, "usage_layout": checked_layout(self.usage_layout)}
 
     @classmethod
     def from_dict(cls, data: Any) -> "StatuslineConfig":
@@ -105,7 +107,8 @@ class StatuslineConfig:
                    codex_usage=_bool(data, "codex_usage", False),
                    mcode_usage=_bool(data, "mcode_usage", False),
                    agy_usage=_bool(data, "agy_usage", False),
-                   custom_usage=_bool(data, "custom_usage", False))
+                   custom_usage=_bool(data, "custom_usage", False),
+                   usage_layout=checked_layout(data.get("usage_layout", {}) if isinstance(data, dict) else {}))
 
 
 @dataclass

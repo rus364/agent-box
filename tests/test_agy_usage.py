@@ -160,7 +160,7 @@ class AgyUsageTests(unittest.TestCase):
         )
         diagnostic = ("agy: Antigravity usage timed out after 10 seconds. "
                       "Check connectivity and run agy usage --json directly.")
-        line = f"Codex fixture │ {usage.PLACEHOLDER_USAGE}"
+        line = f"Codex fixture │ Gemini {usage.PLACEHOLDER_USAGE} │ Third-party {usage.PLACEHOLDER_USAGE}"
         with (mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
               mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
               mock.patch.object(statusline, "format_prompt", return_value="prompt"),

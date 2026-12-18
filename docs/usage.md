@@ -424,8 +424,9 @@ See [Telegram notifications](integrations/telegram.md#notifications) for setup a
 ## Usage limits and the status line
 
 ```bash
-agent-box usage                  # enabled usage blocks
-agent-box usage --panel          # widget refresh or click
+agent-box usage                  # advance terminal rotation
+agent-box usage --panel          # advance widget rotation
+agent-box usage all              # expand all enabled indicators
 agent-box usage claude
 agent-box usage all --no-cache   # ask enabled providers
 agent-box usage codex --json
@@ -439,15 +440,18 @@ agent-box usage agy --json
 
 The compact color display uses terracotta for Claude, sky blue for Codex,
 amber for MiniMax, indigo blue for Antigravity's Gemini pool and teal green
-for its third-party pool, in that order. Each available Antigravity pool gets
-its own segment and keeps its color when shown alone. Single-provider output
-is plain. Set `NO_COLOR=1` to turn off color. The plain display names the
-Antigravity pools, and JSON identifies them in each window's `models` field.
+for its third-party pool, in that order. Each enabled Antigravity pool keeps
+its own slot and color when its quota is unavailable. Named commands and the
+plain custom block default to magenta. Under **Usage → Indicators and order**,
+choose a palette color or enter a hex value such as `#247A91`. Single-provider
+output is plain. Set `NO_COLOR=1` to turn off color. Plain displays name the
+Antigravity pools and named commands. JSON identifies the pools in each
+window's `models` field.
 
-In `agent-box config`, open **Usage** to toggle Claude, Codex, MiniMax,
-Antigravity and custom usage. All blocks start disabled. The status line,
-`usage all` and `usage --panel` show enabled sources. `usage all --json` and
-`usage all --no-cache` collect only enabled built-in providers. `--no-cache`
+All usage collection starts disabled. The **Antigravity usage** switch gates
+both pools. Edit either pool under **Indicators and order** to control it
+individually. `usage all --json` and `usage all --no-cache` collect enabled
+built-in providers and use the provider snapshot format. `--no-cache`
 requests live usage. Explicit `usage claude`, `usage codex`, `usage mcode` and
 `usage agy` query the chosen provider regardless of its switch.
 Claude tokens are renewed on demand, only after expiry or HTTP 401 and at most
@@ -487,19 +491,17 @@ payload stays local to that redraw because the pane can outlive a profile login.
 
 ### Panel widgets and custom usage
 
-Use `agent-box usage --panel` as both the refresh and click command. Every
-invocation uses the normal quota caches. When structured values are available,
-each invocation advances to the next value, including clicks within the cache
-lifetime. Waiting IDs that are still available keep their order. Newly
-available IDs join them in command output order, followed by the last displayed
-ID if it is still available. Switching to a different structured command or
-refreshing with no overlapping IDs starts at the first available value. Plain
-commands and calls with no selectable structured values leave the cursor in
-place. Returning to the previous structured command after a plain one resumes
-its rotation. Enabled built-in quotas stay visible. The cursor lives in the
-UID's Linux login runtime directory and is shared by panel invocations in
-that session. Terminal and status-line displays show all available custom
-values in order.
+Bare `agent-box usage` and `agent-box usage --panel` each advance every
+rotation group by one member on every call, including cache hits. Standalone
+indicators appear on every call. The existing structured custom command
+rotates as its own group. Its waiting IDs keep their turns across refreshes,
+and new IDs join them in command output order. The terminal and panel have
+separate cursors in the private login runtime directory. Processes without
+a login runtime directory use private state in their shared-memory namespace.
+`agent-box usage all` and status-line redraws expand every group in display
+order without advancing either cursor.
+
+Use `agent-box usage --panel` as both the refresh and click command.
 
 For a widget that supports Qt Quick Text AutoText, map the fields in this
 generic example to the widget's refresh, click and output settings.
@@ -521,6 +523,37 @@ diagnostics go to stderr while other blocks stay visible. The launcher needs
 least 15 seconds for MiniMax renewal and its quota request, and allow time for
 other enabled sources. Check stderr or run `agent-box usage mcode --json --no-cache`
 in the launcher's environment to diagnose a missing MiniMax quota.
+
+### Named shell commands
+
+Under **Usage → Indicators and order**, use **Add named command** to create
+**Builds** with `printf '%s\n' '12 builds'` and **Reports** with
+`printf '%s\n' '8 reports'`. New commands start disabled. Enable them and pick
+a color for each. In **Builds**, choose **Rotation group → New group** and name
+it **Team quota**. Open that group and choose **Add member** to add **Reports**.
+You can also add a standalone built-in indicator or Antigravity pool. Leave
+other indicators standalone to keep them visible.
+
+Use **Move up** and **Move down** to order enabled indicators, groups or group
+members. Disabling an indicator keeps its position for when you re-enable it.
+Choose **Standalone** in a member's rotation settings to remove it from the
+group. Open a group and confirm **Dissolve group** to replace it with all its
+members in order, including disabled ones. Dissolving preserves the members'
+commands and colors. Save from the main menu.
+
+You can configure up to eight named commands. Each supplies the first
+nonempty line and runs with the permissions and environment of the process
+drawing the display. Command text is visible in the create and edit fields.
+Use trusted commands, pass secrets through environment variables and keep
+them out of stdout. Enabled commands run concurrently, with up to
+five seconds and 8 KiB of stdout per command. Display text is stripped of
+nonprintable characters and limited to 40 characters. Results and failures
+are cached for 60 seconds. A failed or uncached command displays a dash.
+Status-line redraws read named command results from cache. Run
+`agent-box usage`, `agent-box usage all` or `agent-box usage --panel` in
+the same environment to refresh them.
+
+### Structured custom command
 
 Enable **Custom usage** and set its **Command** under **Usage**. A normal
 command supplies its first nonempty line. To supply several values, print

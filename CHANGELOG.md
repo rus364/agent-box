@@ -38,10 +38,11 @@
   to renew expired Token Plan logins. Status-line redraws remain read-only
   with respect to credentials.
 
-- Use `agent-box usage --panel` for widget refreshes and clicks. Widgets rotate
-  structured custom values while enabled built-in quotas stay visible. Compact
-  displays use provider colors, with separate colors for Antigravity's Gemini
-  and third-party pools.
+- Under **Usage → Indicators and order**, add default-off one-line commands,
+  set colors and order enabled indicators. Mix named commands, built-in quotas
+  and individual Antigravity pools in rotation groups. Bare `agent-box usage`
+  and `agent-box usage --panel` advance separate cursors. `agent-box usage all`
+  and status lines show every enabled value in order.
   [Usage limits and panel setup](docs/usage.md#usage-limits-and-the-status-line)
 
 - Local reviewer handoffs now instruct reviewers to continue through remaining

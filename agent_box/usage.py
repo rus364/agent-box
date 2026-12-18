@@ -15,6 +15,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,8 @@ from .errors import AgentBoxError
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
 from . import agy, mcode_account, paths, usage_auth, usage_display
 from .usage_display import COLOR_OFF as COLOR_OFF, colorize as colorize
-from .usage_display import Segment
+from .usage_config import COLORS, GROUP_PREFIX, POOLS, Layout
+from .usage_display import Block, Segment
 
 PROVIDERS = ("codex", "claude", "mcode", "agy")
 
@@ -46,7 +48,7 @@ CUSTOM_CACHE_TTL = 60
 CUSTOM_MAX_WIDTH = 40
 CUSTOM_MAX_BYTES = 8192
 CUSTOM_MAX_SEGMENTS = len(usage_display.CUSTOM)
-CUSTOM_USAGE_CACHE = XDG_CACHE_HOME / "agent-box/usage-command.json"
+CUSTOM_USAGE_CACHE = paths.CUSTOM_USAGE_CACHE
 _CUSTOM_CACHE_MISS = object()
 CUSTOM_HEADER = "agent-box-usage-v1"
 CUSTOM_MINIMAX_ID = "minimax"
@@ -261,46 +263,108 @@ def configured_usage_blocks():
 
 
 def collect_usage_blocks(payload=None, *, report=None):
-    """Use the same opt-ins for terminal, passive status-line and panel reads."""
+    """Apply one layout to live and passive reads, leaving cursor writes to the caller."""
     config = configured_usage_blocks()
-    segments = []
+    switches = vars(config)
+    layout = Layout(config.usage_layout)
+    values = {}
     for provider, collect in (
-        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage), ("agy", _agy_display),
+        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage),
     ):
-        if not getattr(config, f"{provider}_usage"):
+        if not layout.enabled(provider, switches):
             continue
         options = {"report": report} if report is not None else {}
         if payload is not None and provider != "codex":
             options["allow_refresh"] = False
         try:
-            if provider == "agy":
-                segments.extend(collect(payload, **options))
-                continue
             text = claude_usage_from_payload(payload) if provider == "claude" and payload is not None else ""
             text = text or collect(**options)
         except Exception:
             if report is not None:
                 report(f"{provider}: Cannot read subscription usage. Check agent-box usage {provider} --json.")
             text = PLACEHOLDER_USAGE
-        segments.append(Segment(text, usage_display.PROVIDERS[provider]))
+        values[provider] = Segment(text, layout.color(provider))
 
-    custom, key = [], ""
-    if config.custom_usage:
-        value = custom_usage(config.command, report=report)
-        palette = usage_display.CUSTOM
+    pools = [key for key in POOLS if layout.enabled(key, switches)]
+    if pools:
+        try:
+            observed = _agy_display(payload, allow_refresh=payload is None, report=report)
+        except Exception:
+            if report is not None:
+                report("agy: Cannot read subscription usage. Check agent-box usage agy --json.")
+            observed = {}
+        for key in pools:
+            segment = observed.get(key)
+            values[key] = Segment(segment.text if segment else PLACEHOLDER_USAGE, layout.color(key), POOLS[key])
+
+    commands, custom = _command_blocks(config, layout, passive=payload is not None, report=report)
+    values.update(commands)
+    blocks = []
+    for key in layout.rows():
+        if key.startswith(GROUP_PREFIX):
+            members = layout.groups[key[len(GROUP_PREFIX):]]
+            # Reordering a configured group takes effect immediately. Toggles
+            # leave the configured order and cursor key intact.
+            cursor = json.dumps([key, members], ensure_ascii=True)
+            blocks.append(Block(cursor, {m: values[m] for m in members if m in values}, rotates=True))
+        elif key == "custom":
+            blocks.append(custom)
+        elif key in values:
+            blocks.append(Block(key, {key: values[key]}))
+    return blocks
+
+
+def _command_blocks(config, layout, *, passive, report):
+    def named(item):
+        slot, key = item
+        row = layout.commands[key]
+        path = paths.named_usage_cache(slot)
+        fingerprint = _command_key(f"{key}\0{row['command']}")
+        value, busy = _command_usage(path, row["command"], fingerprint, structured=False, refresh=not passive)
+        label = row["name"]
+        diagnostic = None
+        if not value and not passive:
+            reason = "refresh is busy" if busy else "check exit status, output and the five-second timeout"
+            diagnostic = f"{label}: Usage unavailable ({reason})."
+        return key, Segment(value or CUSTOM_PLACEHOLDER, layout.color(key), label), diagnostic
+
+    def structured():
+        messages = []
+        value = custom_usage(config.command, report=messages.append if report else None)
         if isinstance(value, list):
-            custom = [Segment(row["text"], palette[row["color"]], row["id"]) for row in value
-                      if not (config.mcode_usage and row["id"] == CUSTOM_MINIMAX_ID)]
-            if custom:
-                key = _command_key(config.command)
-        elif value:
-            custom = [Segment(value, next(iter(palette.values())))]
-    return segments, custom, key
+            fingerprint = _command_key(config.command)
+            members = {f"{fingerprint}:{row['id']}":
+                       Segment(row["text"], usage_display.CUSTOM[row["color"]], row["id"])
+                       for row in value if not (config.mcode_usage and row["id"] == CUSTOM_MINIMAX_ID)}
+            return Block("custom", members, rotates=True), messages
+        members = {"custom": Segment(value, layout.color("custom"))} if value else {}
+        return Block("custom", members), messages
+
+    # Fixed cache slots bound disk usage even when users repeatedly replace
+    # commands. The fingerprint includes the indicator ID and command text.
+    selected = [(slot, key) for slot, key in enumerate(sorted(layout.commands))
+                if layout.commands[key].get("enabled", False)]
+    custom, diagnostics = Block("custom", {}), []
+    count = len(selected) + int(config.custom_usage)
+    if count > 1 and (not passive or config.custom_usage):
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            pending = pool.submit(structured) if config.custom_usage else None
+            results = list(pool.map(named, selected))
+            if pending:
+                custom, diagnostics = pending.result()
+    else:
+        results = [named(item) for item in selected]
+        if config.custom_usage:
+            custom, diagnostics = structured()
+    if report:
+        for message in [*(diagnostic for _, _, diagnostic in results if diagnostic), *diagnostics]:
+            report(message)
+    return {key: segment for key, segment, _ in results}, custom
 
 
 def usage_segments(payload=None):
-    builtins, custom, _ = collect_usage_blocks(payload)
-    return [usage_display.render_segment(segment) for segment in (*builtins, *custom)]
+    return [usage_display.render_segment(segment) for block in collect_usage_blocks(payload)
+            for segment in block.members.values()]
 
 
 def configured_custom_command() -> str:
@@ -317,24 +381,30 @@ def custom_usage(command=None, *, report=None):
         command = configured_custom_command()
     if not command:
         return ""
-    cache = CUSTOM_USAGE_CACHE
-    key = _command_key(command)
-    value, _ = _cached_custom_usage(cache, key)
-    if value is _CUSTOM_CACHE_MISS:
-        try:
-            value = _refresh_custom_usage(cache, command, key)
-        except TimeoutError:
-            value, _ = _cached_custom_usage(cache, key)
-            if value is _CUSTOM_CACHE_MISS:
-                if report is not None:
-                    report("Custom usage refresh is busy. Retry after the current command finishes.")
-                return CUSTOM_PLACEHOLDER
-        except (OSError, AgentBoxError):
-            value, _ = _custom_values(run_custom_command(command), {})
+    value, busy = _command_usage(CUSTOM_USAGE_CACHE, command, _command_key(command))
+    if busy:
+        if report is not None:
+            report("Custom usage refresh is busy. Retry after the current command finishes.")
+        return CUSTOM_PLACEHOLDER
     return _custom_result(value, report)
 
 
-def _cached_custom_usage(cache, key, *, keep_colors=False):
+def _command_usage(cache, command, key, *, structured=True, refresh=True):
+    value, _ = _cached_custom_usage(cache, key, structured=structured)
+    if value is not _CUSTOM_CACHE_MISS:
+        return value, False
+    if not refresh:
+        return None, False
+    try:
+        return _refresh_custom_usage(cache, command, key, structured=structured), False
+    except TimeoutError:
+        value, _ = _cached_custom_usage(cache, key, structured=structured)
+        return (None, True) if value is _CUSTOM_CACHE_MISS else (value, False)
+    except (OSError, AgentBoxError):
+        return _command_values(command, {}, structured)[0], False
+
+
+def _cached_custom_usage(cache, key, *, keep_colors=False, structured=True):
     try:
         with open(cache, encoding="utf-8",
                   opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
@@ -342,13 +412,16 @@ def _cached_custom_usage(cache, key, *, keep_colors=False):
             fresh = time.time() - info.st_mtime < CUSTOM_CACHE_TTL
             if not stat.S_ISREG(info.st_mode) or not (fresh or keep_colors):
                 return _CUSTOM_CACHE_MISS, {}
+            if not structured and (info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1):
+                return _CUSTOM_CACHE_MISS, {}
             cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 2))
             if not isinstance(cached, dict) or cached.get("command") != key:
                 return _CUSTOM_CACHE_MISS, {}
             if fresh and "values" in cached:
                 if cached["values"] is None:
                     return None, {}
-                value, _ = _custom_values(cached["values"], {})
+                value, _ = (_custom_values(cached["values"], {}) if structured
+                            else (_custom_text(cached["values"]), {}))
                 if value:
                     return value, {}
             if keep_colors:
@@ -368,16 +441,22 @@ def _cached_custom_colors(hints):
     return colors
 
 
-def _refresh_custom_usage(cache, command, key):
+def _command_values(command, colors, structured):
+    if structured:
+        return _custom_values(run_custom_command(command), colors)
+    return _custom_text(run_custom_command(command, structured=False)) or None, {}
+
+
+def _refresh_custom_usage(cache, command, key, *, structured):
     from .runtime import host_coordination_lock
 
     cache.parent.mkdir(parents=True, exist_ok=True)
     # Cache publication replaces the data inode, so refreshes share a separate lock.
     lock = cache.with_name(f".{cache.name}.locks") / "refresh"
     with host_coordination_lock(lock, timeout=CUSTOM_TIMEOUT_SECONDS + 1):
-        value, colors = _cached_custom_usage(cache, key, keep_colors=True)
+        value, colors = _cached_custom_usage(cache, key, keep_colors=structured, structured=structured)
         if value is _CUSTOM_CACHE_MISS:
-            value, colors = _custom_values(run_custom_command(command), colors)
+            value, colors = _command_values(command, colors, structured)
             try:
                 atomic_write_json(cache, {"command": key, "values": value, "colors": colors}, 0o600)
             except OSError:
@@ -449,7 +528,7 @@ def _custom_values(value, colors):
     return values, assignments
 
 
-def run_custom_command(command):
+def run_custom_command(command, *, structured=True):
     """Bound stdout and elapsed time even if a child inherits the shell's pipe."""
     try:
         process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -482,7 +561,7 @@ def run_custom_command(command):
     # Keep splitlines' delimiters for the first line and pass the JSON through unchanged.
     line, *body = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]",
                            output.decode(errors="replace").lstrip(), maxsplit=1)
-    if line.strip() == CUSTOM_HEADER:
+    if structured and line.strip() == CUSTOM_HEADER:
         try:
             records = json.loads(body[0] if body else "")
             return records if isinstance(records, list) else None
@@ -641,7 +720,7 @@ def _agy_display(payload, *, allow_refresh=True, report=None):
     windows = _agy_payload_windows(payload) if payload is not None else []
     if not windows:
         windows = _display_snapshot("agy", report, allow_refresh=allow_refresh)["windows"]
-    return _agy_segments(windows, time.time()) or [Segment(PLACEHOLDER_USAGE, usage_display.PROVIDERS["agy"])]
+    return _agy_segments(windows, time.time())
 
 
 def _agy_snapshot(no_cache, allow_refresh):
@@ -935,20 +1014,17 @@ def format_snapshot(snapshot):
     windows = snapshot["windows"]
     if snapshot.get("provider") == "agy":
         pools = _agy_segments(windows, now, include_expired_pools=True)
-        return " / ".join(f"{s.label} {s.text}" for s in pools) or PLACEHOLDER_USAGE
+        return " / ".join(f"{s.label} {s.text}" for s in pools.values()) or PLACEHOLDER_USAGE
     return _format_usage_windows([w for w in windows if not w["models"] and current_window(w, now)], now)
 
 
 def _agy_segments(windows, now, *, include_expired_pools=False):
-    segments = []
-    for label, color, models in (
-        ("Gemini", usage_display.PROVIDERS["agy"], []),
-        ("Third-party", usage_display.AGY_THIRD_PARTY, ["3p"]),
-    ):
+    segments = {}
+    for key, models in (("agy", []), ("agy-third-party", ["3p"])):
         pool = [w for w in windows if w["models"] == models]
         current = [w for w in pool if current_window(w, now)]
         if current or (include_expired_pools and pool):
-            segments.append(Segment(_format_usage_windows(current, now), color, label))
+            segments[key] = Segment(_format_usage_windows(current, now), COLORS[key], POOLS[key])
     return segments
 
 

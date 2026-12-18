@@ -51,18 +51,36 @@ terminals and keeps the terminal's background.
 | R | Reset the field or section to its default |
 | F1 | Keyboard help inside an editor |
 
-Secret values stay masked in editors. **Cancel** writes nothing. **Save and
-apply** saves the file and performs the selected changes: installing the skills your integrations need, linking them for Claude,
+API keys, tracker and Telegram tokens, proxy passwords and external provider
+environment maps stay masked. The proxy username is visible in its editor. The
+proxy URL editor shows a valid prefilled URL and masks edits until accepted.
+Use the separate username and password fields for proxy credentials.
+
+**Cancel** writes nothing. **Save and apply** saves the file and performs the
+selected changes, including installing the skills your integrations need, linking them for Claude,
 rendering credential files and reconciling Claude's `settings.json`.
 `agent-box config apply` does the same from the saved file, which is what you
 want after editing `config.json` by hand. Package upgrades through uv/pipx apply
 on the next host launch; PATH and package updates belong to that installer.
 
-**Usage.** Toggle Claude, Codex, MiniMax, Antigravity and the custom command
-under **Usage**. These choices feed `agent-box usage all`,
-`agent-box usage --panel` and the agent-box status lines. Global usage
-choices also apply to new workspaces. Each CLI's activation setting is under
-**Agents**. See [usage displays and custom commands](usage.md#usage-limits-and-the-status-line).
+**Usage.** All usage collection starts off. Open **Indicators and order**
+under **Usage** to enable indicators, add or edit named shell commands, and
+pick colors. Antigravity's Gemini and third-party pools have separate
+controls. Create a group from an indicator's **Rotation group → New group**.
+Open the group to **Add member** from the standalone list, edit or reorder its
+members, or move the whole group. Choose **Standalone** in an indicator's
+rotation settings to leave its group. To make every member standalone, choose
+**Dissolve group** and confirm. Members replace that group in their current
+order, including disabled members.
+
+**Move up** and **Move down** skip disabled entries and preserve their slots.
+Pick **Default** in a color editor to restore its original color. Press
+**R** on the top-level **Usage** row to restore the display defaults.
+Shell command text is visible in its editor. Use environment variables for
+secrets. The editors never run commands or fetch quotas. **Save and apply**
+keeps the global changes for the host and future sessions. **Cancel** discards
+the draft. Native status-line activation is under **Agents**.
+[Usage displays and shell command examples](usage.md#usage-limits-and-the-status-line)
 
 **Antigravity CLI.** Under **Agents → Antigravity CLI**, enable
 `agents.agy.workflow_permissions` to add the workflow and tracker commands,
@@ -402,8 +420,9 @@ proposal in the checkout's `.git/agent-box/`. You review it with
 against the saved configuration, shows the changes and applies them only after
 you answer yes. `config ai` offers a pending proposal before the session and
 again when it ends or detaches. Credentials, tokens, API keys, environment and
-installation settings are never proposed this way; set them in
-`agent-box config`.
+installation settings are never proposed this way. Use `agent-box config`
+for these settings and for changes to the Usage layout and shell commands.
+`config describe` reports the Usage layout as one redacted field.
 
 ## Networking
 

@@ -149,7 +149,7 @@ def usage_command(args: list[str]) -> None:
     if args in (["--help"], ["-h"]):
         print("Usage: agent-box usage [codex|claude|mcode|agy|all] [--no-cache] [--json]\n"
               "       agent-box usage --panel\n"
-              "Use --panel for both widget refreshes and clicks. Each call advances custom usage.")
+              "Bare usage and --panel each advance their own rotation. Use all to see every value.")
         return
     if "--panel" in args:
         if args != ["--panel"]:
@@ -174,7 +174,9 @@ def usage_command(args: list[str]) -> None:
         providers = usage_module.PROVIDERS if provider == "all" else (provider,)
         if provider == "all":
             blocks = usage_module.configured_usage_blocks()
-            providers = tuple(p for p in providers if getattr(blocks, f"{p}_usage"))
+            from .usage_config import Layout
+            layout = Layout(blocks.usage_layout)
+            providers = tuple(p for p in providers if layout.provider_enabled(p, vars(blocks)))
         snapshots = [usage_module.usage_snapshot(p, no_cache="--no-cache" in rest, allow_refresh=True)
                      for p in providers]
         if "--json" in rest:
@@ -197,8 +199,14 @@ def usage_command(args: list[str]) -> None:
             print(snapshot["error"], file=sys.stderr)
     elif provider != "all":
         print(getattr(usage_module, f"{provider}_usage")())
-    else:
+    elif positional:
         print(usage_module.join_segments(*usage_module.usage_segments()))
+    else:
+        from . import usage_panel
+        line, diagnostics = usage_panel.render(panel=False)
+        print(line)
+        for diagnostic in diagnostics:
+            print(diagnostic, file=sys.stderr)
 
 
 # -- notify ----------------------------------------------------------------
@@ -327,7 +335,11 @@ def _show_notes(config) -> dict[str, str]:
     return notes
 
 
-def _show_value(value, hidden: bool) -> str:
+def _show_value(value, at) -> str:
+    from .usage_config import STORAGE
+    if at == STORAGE:
+        return "(set)" if value else "(not set)"
+    hidden = _hidden(at, value)
     if isinstance(value, bool):
         return "on" if value else "off"
     if isinstance(value, list):
@@ -346,7 +358,9 @@ def _hidden(at, value=None) -> bool:
     from . import config_menu
     # A command line routinely carries a bearer token and a literal env value
     # may be one despite its help; the menu shows both for editing.
-    return config_menu.secret(at, value) or at == ("agents", "claude", "statusline", "command") or at[:2] == ("box", "env")
+    from .usage_config import STORAGE
+    return (config_menu.secret(at, value) or at[:len(STORAGE)] == STORAGE
+            or at == ("agents", "claude", "statusline", "command") or at[:2] == ("box", "env"))
 
 
 def _show_rows(data, path=(), tree=None):
@@ -366,12 +380,12 @@ def _show_rows(data, path=(), tree=None):
     for key in config_menu.menu_keys(data, path, include_storage=True):
         value, at = data[key], (*path, key)
         if leaf(value, at):
-            shown = _show_value(model_values[key] if model_values is not None else value, _hidden(at, value))
+            shown = _show_value(model_values[key] if model_values is not None else value, at)
             if model_values is not None and value is None:
                 shown += f" [{config_menu.model_source(data, key, model_values[key], path, tree)}]"
             yield len(path), key, shown, at
         elif len(at) > 2 and all(leaf(item, (*at, name)) for name, item in value.items()):
-            yield len(path), key, "; ".join(f"{name} {_show_value(item, _hidden((*at, name), item))}"
+            yield len(path), key, "; ".join(f"{name} {_show_value(item, (*at, name))}"
                                              for name, item in value.items()), at
         else:
             yield len(path), key, None, at
@@ -401,9 +415,12 @@ def _snapshot_sections(source) -> dict:
 _DESCRIBED_TYPES = {bool: "boolean", int: "integer", float: "number", str: "string", list: "list", dict: "object"}
 
 
-def _masked(value, hidden: bool):
+def _masked(value, at):
     """Whether a secret is set, without the secret."""
-    if not hidden or isinstance(value, (bool, list)):
+    from .usage_config import STORAGE
+    if at == STORAGE:
+        return "<redacted>" if value else {}
+    if not _hidden(at, value) or isinstance(value, (bool, list)):
         # A switch is its own value, and a hidden list holds variable names (box.env.forward).
         return value
     if isinstance(value, dict):
@@ -485,7 +502,7 @@ def config_description(prefix: str = "") -> dict:
                               (("default", defaults), ("global", known), ("project", project))}
                     for layer, found in layers.items():
                         if found is not _MISSING:
-                            entry[layer] = _masked(found, _hidden(full, found))
+                            entry[layer] = _masked(found, full)
                     layered = layers["project"] if layers["project"] is not _MISSING else layers["global"]
                     # Project identity has no Config field: the file sets it, or the session's --project.
                     underlying, effective = _lookup(unlaunched, full), _lookup(actual, full)
@@ -503,12 +520,12 @@ def config_description(prefix: str = "") -> dict:
                     elif effective is _MISSING:
                         entry["source"] = "unset"
                     elif effective is None and model_values is not None:
-                        entry["effective"] = _masked(shown, _hidden(full, shown))
+                        entry["effective"] = _masked(shown, full)
                         source = config_menu.model_source(data, key, shown, at, tree)
                         entry["source"] = {"API": "model list", "inherited": "model defaults",
                                            "adjusted": "effort settings", "API limits": "model list limits"}[source]
                     else:
-                        entry["effective"] = _masked(effective, _hidden(full, effective))
+                        entry["effective"] = _masked(effective, full)
                         if effective != underlying or bound:
                             entry["source"] = "session"
                         elif layers["project"] is not _MISSING:
@@ -635,10 +652,9 @@ def _lookup(data, path):
 def _checked_global(baseline: dict, proposal: dict):
     """The configuration a global proposal makes of ``baseline``, or an error naming the setting.
 
-    Credentials, environment policy and installation stay with the menu, so an
-    agent can neither read nor propose them. Each value must keep the
-    baseline's type and the menu's choices, and the whole result must pass the
-    menu's validation. Nothing here writes.
+    Credentials, environment policy, installation and shell commands stay
+    with the menu. Each value must keep the baseline's type and the menu's
+    choices, and the whole result must pass the menu's validation.
     """
     from . import config_menu, config_proposal
     from .config import Config
@@ -647,7 +663,7 @@ def _checked_global(baseline: dict, proposal: dict):
         path = config_proposal.setting_path(baseline, dotted)
         current = _lookup(baseline, path)
         if path == ("version",) or _hidden(path):
-            raise AgentBoxError(f"config set --global: {dotted} is a credential, environment or installation "
+            raise AgentBoxError(f"config set --global: {dotted} is a credential, environment, installation or execution "
                                 "setting; change it in 'agent-box config'")
         rel = config_menu.external(path)
         if (current is _MISSING or isinstance(current, dict) and not config_menu.json_field(path)
@@ -690,8 +706,8 @@ def _change_lines(before: dict, after: dict, proposal: dict) -> list[str]:
         path = config_proposal.setting_path(before, dotted)
         old, new = _lookup(before, path), _lookup(after, path)
         if old != new:
-            lines += [f"- {dotted} = {json.dumps(_masked(old, _hidden(path, old)), ensure_ascii=False)}",
-                      f"+ {dotted} = {json.dumps(_masked(new, _hidden(path, new)), ensure_ascii=False)}"]
+            lines += [f"- {dotted} = {json.dumps(_masked(old, path), ensure_ascii=False)}",
+                      f"+ {dotted} = {json.dumps(_masked(new, path), ensure_ascii=False)}"]
     return lines
 
 
@@ -838,8 +854,8 @@ def config_show() -> None:
     data.pop("version")
     if source["kind"] == "runtime":
         print("Rendered container configuration; host-only settings are not included.")
-        # A setting the snapshot omits would otherwise print as its default,
-        # at any depth: `agents.claude` carries only remote_control and the status line command.
+        # Omitted settings would otherwise print as defaults, including
+        # host-only switches within rendered sections.
         data = _rendered_only(data, _snapshot_sections(source))
     if getattr(config, "_launch", None):
         from .launch_options import describe

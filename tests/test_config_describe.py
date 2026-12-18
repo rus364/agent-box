@@ -11,6 +11,7 @@ from unittest.mock import patch
 from agent_box import cli, config as config_module, config_menu, project_config, runtime
 from agent_box.config import Config, TrackerConnection, save_config
 from agent_box.errors import AgentBoxError
+from agent_box.usage_config import STORAGE
 from test_external_models import rich_config
 
 
@@ -220,6 +221,35 @@ class ConfigDescribeTests(unittest.TestCase):
         self.assertEqual(fields["box.env.forward"]["global"], ["FORWARDED_NAME"])
         # A token-named switch stores no credential; masking it would hide the setting itself.
         self.assertIs(fields["credentials.github.token"]["effective"], True)
+
+    def test_usage_layout_is_one_fully_redacted_schema_field_on_host_and_in_session(self):
+        """Discovery exposes menu help and configuration state without exposing the layout's contents."""
+        path = ".".join(STORAGE)
+        _, fields = self.describe(path)
+        self.assertEqual(fields[path]["effective"], {})
+        self.assertEqual(fields[path]["source"], "default")
+
+        config = Config()
+        config.workflow.enabled = True
+        key = "command:private-reports"
+        config.agents.claude.statusline.usage_layout = {
+            "commands": {key: {"name": "Private reports", "command": "echo named-command-secret-value"}},
+            "groups": {"Private group": ["codex", key]},
+            "order": ["group:Private group"],
+            "colors": {key: "#2468BC"},
+        }
+        save_config(config, self.global_file)
+        for output, fields in (self.describe(), self.in_session(config)):
+            self.assertEqual([field for field in fields if field.startswith(path)], [path])
+            self.assertEqual(fields[path], {
+                "path": path, "type": "object", "project_allowed": False, "default": {},
+                "global": "<redacted>", "effective": "<redacted>", "source": "global",
+                "help": config_menu.help_for(STORAGE),
+            })
+            for private in (key, "Private reports", "named-command-secret-value", "Private group", "#2468BC"):
+                self.assertNotIn(private, output)
+        with self.assertRaisesRegex(AgentBoxError, "no setting"):
+            self.describe(f"{path}.commands")
 
     def test_antigravity_settings_are_described_as_opt_in_global_settings(self):
         """Guided setup must see the new switches without proposing repository permission policy."""

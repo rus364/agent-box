@@ -213,15 +213,21 @@ The Codex endpoint has two JSON objects with native Codex option names:
   retries, timeouts and transport options.
 - `config` supplies session settings such as `web_search` and reasoning behavior.
 
-Both are editable in the configuration menu. For example, under a named
-connection's `codex` endpoint:
+Both are editable in the configuration menu. The `provider_options` editor
+shows complete JSON objects, including `query_params` and environment variable
+names in `env_http_headers`. It masks incomplete or invalid JSON and any object
+with literal `http_headers`. A named connection's `codex` endpoint can use this
+configuration.
 
 ```json
 {
   "provider_options": {
     "query_params": {"api-version": "YOUR_API_VERSION"},
-    "http_headers": {"X-Tenant": "YOUR_TENANT"},
+    "env_http_headers": {"X-Tenant": "TENANT_HEADER"},
     "stream_idle_timeout_ms": 300000
+  },
+  "env": {
+    "TENANT_HEADER": "YOUR_TENANT"
   },
   "config": {
     "web_search": "live"
@@ -372,8 +378,9 @@ Endpoint `env` applies to that CLI only; the model's `env` for that CLI
 overrides matching names.
 `ANTHROPIC_CUSTOM_HEADERS` is reserved because custom headers can override authentication.
 Typed effort/compact values and explicit effort then take priority. Native env
-maps are stored in protected config/snapshots and masked in the menu and
-`config show`. Only the validated effort name can become a generated CLI flag.
+maps are stored in protected config and snapshots. The editor, menu summary
+and `config show` mask their values. Only the validated effort name can become
+a generated CLI flag.
 Native env maps cannot override API credentials,
 endpoint/main model selection, integration homes, agent-box identity or Remote
 Control. Nested external launches and managed built-in fallbacks restore the

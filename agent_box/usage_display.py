@@ -35,6 +35,13 @@ class Segment:
     label: str = ""
 
 
+@dataclass(frozen=True)
+class Block:
+    key: str
+    members: dict[str, Segment]
+    rotates: bool = False
+
+
 def color_enabled() -> bool:
     # Status-line commands and widgets capture stdout through a pipe.
     return not os.environ.get("NO_COLOR")

@@ -224,13 +224,16 @@ class ConfigShowTests(unittest.TestCase):
                 self.assertTrue(".".join(path) in rows or f"{path[-1]} " in rows.get(".".join(path[:-1]), ""))
 
     def test_secret_values_never_reach_the_output(self):
-        """Tokens, literal env values and a usage command line may all carry credentials."""
+        """Tokens, literal env values and both kinds of usage commands may carry credentials."""
         from agent_box import cli
         config = Config.from_dict({
             "host": {"notifications": {"telegram_token": "SECRET-telegram"}},
             "tracker": {"connections": {"vikunja": {"url": "https://tasks.example", "token": "SECRET-tracker"}}},
             "box": {"env": {"forward": ["FORWARDED"], "set": {"LITERAL": "SECRET-env"}}},
-            "agents": {"claude": {"statusline": {"command": "curl -H 'Authorization: Bearer SECRET-usage'"}},
+            "agents": {"claude": {"statusline": {
+                "command": "curl -H 'Authorization: Bearer SECRET-usage'",
+                "usage_layout": {"commands": {"command:builds": {"name": "Builds", "command": "echo SECRET-layout"}}},
+            }},
                        "external_apis": {"api": {
                 "enabled": True, "api_key": "SECRET-key",
                 "models": {"small": {"codex": {"env": {"MODEL_ENV": "SECRET-model-env"}}}},
@@ -246,6 +249,7 @@ class ConfigShowTests(unittest.TestCase):
         self.assertEqual(rows["box.env.forward"], "FORWARDED")
         self.assertEqual(rows["box.env.set"], "LITERAL=<configured>")
         self.assertIn("command (set)", rows["agents.claude.statusline"])
+        self.assertIn("usage_layout (set)", rows["agents.claude.statusline"])
         self.assertIn("token (set)", rows["tracker.connections.vikunja"])
 
 

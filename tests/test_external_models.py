@@ -672,6 +672,58 @@ class ExternalModelTests(unittest.TestCase):
         self.assertEqual(saved['auto_compact_token_limit'], 524288)
         self.assertNotEqual(config.agents.external_apis['deepseek'].models['v4-pro']['codex']['metadata'], updated)
 
+    def test_provider_options_show_references_and_mask_literal_headers(self):
+        """A literal header stays private throughout paste and after reopening its saved field."""
+        config = rich_config()
+        provider = config.agents.external_apis['deepseek']
+        ordinary = {'query_params': {'api-version': 'v1'}, 'env_http_headers': {'X-Site': 'SITE_HEADER'}}
+        provider.codex.provider_options = ordinary
+        mixed = ordinary | {'http_headers': {'X-Tenant': 'private-header-value'}}
+        path = ('agents', 'external_apis', 'deepseek', 'codex', 'provider_options')
+        opened = self.walk(config, path)
+        saved = [*['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n']
+        edited, screen = menu_tests.ConfigMenuTests().edit(config, [
+            *opened, '\x15', *json.dumps(mixed), '\x1b', '\n', '\x1b', *saved,
+        ])
+        self.assertEqual(edited.config.agents.external_apis['deepseek'].codex.provider_options, ordinary)
+        fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
+        self.assertIn(json.dumps(ordinary), fields[0])
+        self.assertIn(json.dumps(ordinary), fields[-1])
+        self.assertTrue(any('****' in field for field in fields))
+        self.assertNotIn('private-header-value', '\n'.join(screen.drawn))
+
+        provider.codex.provider_options = mixed
+        _, screen = menu_tests.ConfigMenuTests().edit(config, [*opened, *['\x1b'] * (len(path) + 1)])
+        drawn = '\n'.join(screen.drawn)
+        self.assertIn('****', drawn)
+        self.assertNotIn('private-header-value', drawn)
+        self.assertNotIn('SITE_HEADER', drawn)
+
+    def test_endpoint_environment_stays_masked_after_cancelling_an_edit(self):
+        """A saved or pasted endpoint environment value stays private through reopening."""
+        config = rich_config()
+        path = ('agents', 'external_apis', 'deepseek', 'codex', 'env')
+        _, screen = menu_tests.ConfigMenuTests().edit(config, [
+            *self.walk(config, path), '\x15', *'{"NAME": "private-paste"}', '\x1b', '\n',
+            *['\x1b'] * (len(path) + 1),
+        ])
+        drawn = '\n'.join(screen.drawn)
+        self.assertNotIn('private-value', drawn)
+        self.assertNotIn('private-paste', drawn)
+        fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
+        self.assertIn('****', fields[0])
+        self.assertEqual(fields[0], fields[-1])
+
+    def test_api_key_stays_masked_in_the_editor(self):
+        """Opening the API key field keeps the credential private."""
+        config = rich_config()
+        config.agents.external_apis['deepseek'].api_key = 'private-api-key'
+        path = ('agents', 'external_apis', 'deepseek', 'api_key')
+        _, screen = menu_tests.ConfigMenuTests().edit(config, [
+            *self.walk(config, path), *['\x1b'] * (len(path) + 1),
+        ])
+        self.assertNotIn('private-api-key', '\n'.join(screen.drawn))
+
     def walk(self, config, path):
         """Keys that open ``path`` from the menu root."""
         data, keys = config.to_dict(), []

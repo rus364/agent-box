@@ -57,7 +57,7 @@ class UsageBlockTests(unittest.TestCase):
                     self.assertEqual(payload.call_count, int(flags[0] and display == 'statusline'))
                     self.assertEqual(collectors[3].call_count, int(flags[3] and display == 'statusline'))
                     self.assertEqual(agy_snapshot.call_count, int(flags[3] and display == 'cli'))
-                    self.assertNotIn(usage.PLACEHOLDER_USAGE, line)
+                    self.assertEqual(f'Third-party {usage.PLACEHOLDER_USAGE}' in line, flags[3])
                     self.assertNotIn('│ │', line)
 
     def test_structured_and_forced_refresh_skip_disabled_providers(self):

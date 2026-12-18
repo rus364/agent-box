@@ -256,13 +256,17 @@ class RenderTests(unittest.TestCase):
             console = usage.join_segments(*usage.usage_segments())
             line = self._render_without_usage_stubs()
             self.assertTrue(line.endswith(console))
-            colors = (*usage.PROVIDER_COLORS.values(), usage.CUSTOM_COLOR, usage.CONTEXT_COLOR)
-            self.assertEqual(len(set(colors)), 6)
+            third_party = usage.usage_display.ansi_color(usage.usage_display.AGY_THIRD_PARTY)
+            colors = (*usage.PROVIDER_COLORS.values(), usage.CUSTOM_COLOR, third_party, usage.CONTEXT_COLOR)
+            self.assertEqual(len(set(colors)), 7)
             for color in colors:
                 self.assertIn(f"\x1b[{color}m", line)
             with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
                 plain = self._render_without_usage_stubs()
-            self.assertEqual(plain, strip_color(line))
+            expected = strip_color(line).replace(
+                f"{usage.PLACEHOLDER_USAGE} │ {usage.PLACEHOLDER_USAGE}",
+                f"Gemini {usage.PLACEHOLDER_USAGE} │ Third-party {usage.PLACEHOLDER_USAGE}")
+            self.assertEqual(plain, expected)
 
     def test_color_never_clears_the_dim_claude_code_applies(self):
         self.assertNotIn("\x1b[0m", self._render(self.PAYLOAD, {}))

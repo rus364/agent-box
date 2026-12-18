@@ -1,6 +1,7 @@
 """Exercise panel collection, rotation and the shared quota display."""
 import contextlib
 import fcntl
+import html
 import io
 import json
 import os
@@ -25,6 +26,7 @@ class UsagePanelTests(unittest.TestCase):
         runtime.mkdir(mode=0o700)
         self.enterContext(mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root / "unused")}, clear=True))
         self.enterContext(mock.patch.object(paths, "HOST_RUNTIME_DIR", runtime))
+        self.enterContext(mock.patch.object(paths, "XDG_CACHE_HOME", root / "cache"))
         self.enterContext(mock.patch.object(usage, "CUSTOM_USAGE_CACHE", root / "cache" / "custom.json"))
         self.blocks = StatuslineConfig()
         self.project_config = self.enterContext(mock.patch("agent_box.project_config.load", return_value={}))
@@ -100,11 +102,11 @@ class UsagePanelTests(unittest.TestCase):
 
     def test_alternating_permutations_give_every_id_a_turn(self):
         """Changing row order on every invocation cannot starve a continuously available ID."""
-        segments = {value: usage_display.Segment(value, "", value.lower()) for value in "ABC"}
-        turns = [
-            usage_panel._next_segment([segments[value] for value in order], "command").text
-            for order in ("ABC", "ACB") * 3
-        ]
+        segments = {value: usage_display.Segment(value, "") for value in "ABC"}
+        turns, waiting = [], []
+        for order in ("ABC", "ACB") * 3:
+            segment, waiting = usage_panel._take_turn({key: segments[key] for key in order}, waiting)
+            turns.append(segment.text)
         self.assertEqual(turns, list("ABCABC"))
 
     def test_duplicate_cursor_entries_do_not_consume_extra_turns(self):
@@ -113,12 +115,25 @@ class UsagePanelTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertEqual(self.cli("--panel"), ("a A", ""))
             cursor = paths.usage_panel_state()
-            record = cursor.read_bytes()
-            width = len(record) // 3
-            a, b, c = (record[i:i + width] for i in range(0, len(record), width))
-            cursor.write_bytes(a + a + c + c + b)
+            record = json.loads(cursor.read_bytes())
+            group, = record
+            a, b, c = record[group]
+            cursor.write_text(json.dumps({group: [a, a, c, c, b]}))
             self.assertEqual(self.cli("--panel"), ("c C", ""))
-            self.assertEqual(cursor.read_bytes(), c + b + a)
+            self.assertEqual(json.loads(cursor.read_bytes()), {group: [c, b, a]})
+
+    def test_missing_login_directory_uses_private_ephemeral_state(self):
+        """Non-PAM sessions can rotate without trusting XDG_RUNTIME_DIR."""
+        self.custom({"id": "a", "text": "A"}, {"id": "b", "text": "B"})
+        paths.HOST_RUNTIME_DIR.rmdir()
+        fallback = paths.HOST_RUNTIME_DIR.with_name("shm")
+        with (mock.patch.object(paths, "HOST_LOCK_ROOT", fallback),
+              mock.patch.dict(os.environ, {"NO_COLOR": "1"})):
+            self.assertEqual(self.cli(), ("a A", ""))
+            self.assertEqual(self.cli("--panel"), ("a A", ""))
+            self.assertEqual(self.cli(), ("b B", ""))
+            self.assertEqual(fallback.stat().st_mode & 0o077, 0)
+            self.assertEqual((fallback / paths.usage_panel_state().name).stat().st_mode & 0o077, 0)
 
     def test_changed_command_restarts_rotation_with_the_same_ids(self):
         """A different command starts at its first ID even when the old cache is warm."""
@@ -271,6 +286,129 @@ class UsagePanelTests(unittest.TestCase):
         self.command.assert_called_once()
         self.assertFalse(paths.usage_panel_state().exists())
 
+    def test_two_mixed_width_groups_run_all_six_combinations_on_independent_cursors(self):
+        """Full reads leave both cursors untouched and missing pools retain their assigned color."""
+        self.blocks.claude_usage = self.blocks.codex_usage = self.blocks.mcode_usage = self.blocks.agy_usage = True
+        self.blocks.usage_layout = {
+            "commands": {
+                "command:reports": {"name": "Reports", "command": "printf '<8&>'", "enabled": True},
+                "command:disabled": {"name": "Disabled", "command": "exit 99"},
+            },
+            "groups": {
+                "Providers": ["claude", "codex"],
+                "Mixed": ["agy-third-party", "command:reports", "agy"],
+            },
+            "order": ["mcode", "group:Providers", "group:Mixed", "custom"],
+            "colors": {
+                "mcode": "olive", "claude": "#123456", "codex": "cyan",
+                "agy": "#446688", "agy-third-party": "#AA5511", "command:reports": "green",
+            },
+        }
+        self.custom({"id": "one", "text": "One"}, {"id": "two", "text": "Two"})
+        now = time.time()
+        payload = {"quota": {"gemini-5h": {"remaining_fraction": 0.71, "reset_in_seconds": 3600}}}
+        self.snapshot.return_value = {"provider": "agy", "windows": usage.agy_usage_windows(payload, now)}
+        fixed = ("mcode quota", "#777c19")
+        pair = [("claude quota", "#123456"), ("codex quota", "#008d90")]
+        mixed = [(usage.PLACEHOLDER_USAGE, "#aa5511"), ("<8&>", "#518433"), ("71/— · 1h0m/—", "#446688")]
+        custom = [("One", "#aa4a9c"), ("Two", "#518433")]
+
+        def terminal(rows):
+            return " │ ".join(self.ansi(value, color) for value, color in rows)
+
+        def panel(rows):
+            return " │ ".join(f'<font color="{color}">{html.escape(value)}</font>' for value, color in rows)
+
+        def cursor(path):
+            return path.read_bytes() if path.exists() else None
+
+        terminal_state, panel_state = paths.usage_terminal_state(), paths.usage_panel_state()
+        all_values = terminal([fixed, *pair, *mixed, *custom])
+        with mock.patch.object(usage.time, "time", return_value=now):
+            for index in range(6):
+                with self.subTest(turn=index):
+                    rows = [fixed, pair[index % 2], mixed[index % 3], custom[index % 2]]
+                    previous_panel = cursor(panel_state)
+                    self.assertEqual(self.cli(), (terminal(rows), ""))
+                    previous_terminal = cursor(terminal_state)
+                    self.assertEqual(self.cli("all"), (all_values, ""))
+                    self.assertEqual(statusline.render(json.dumps(payload)), f"prompt │ {all_values}")
+                    self.assertEqual(cursor(panel_state), previous_panel)
+                    self.assertEqual(cursor(terminal_state), previous_terminal)
+                    self.assertEqual(self.cli("--panel"), (panel(rows), ""))
+                    self.assertEqual(cursor(terminal_state), previous_terminal)
+            with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+                self.assertEqual(self.cli()[0], f"mcode quota │ claude quota │ Third-party {usage.PLACEHOLDER_USAGE} │ one One")
+                self.assertIn(f"Third-party {usage.PLACEHOLDER_USAGE}", self.cli("--panel")[0])
+                self.assertIn("Reports ‹8＆›", self.cli("--panel")[0])
+        self.assertCountEqual(self.command.call_args_list, [
+            mock.call(self.blocks.command), mock.call("printf '<8&>'", structured=False),
+        ])
+
+    def test_named_cold_and_expired_refreshes_are_parallel_and_deduplicated(self):
+        """Slow scripts share their refreshes without hiding another command's successful value."""
+        self.blocks.codex_usage = True
+        self.blocks.usage_layout = {"commands": {
+            "command:failed": {"name": "Failed", "command": "fail fixture", "enabled": True},
+            "command:healthy": {"name": "Healthy", "command": "healthy fixture", "enabled": True},
+            "command:off": {"name": "Off", "command": "off fixture"},
+        }}
+        plain = "codex quota │ Failed — │ Healthy 12"
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(statusline.render("{}"), "prompt │ codex quota │ Failed — │ Healthy —")
+            self.command.assert_not_called()
+            for expired in (False, True):
+                with self.subTest(expired=expired):
+                    if expired:
+                        for slot in (0, 1):
+                            os.utime(paths.named_usage_cache(slot), (0, 0))
+                    scripts = threading.Barrier(2, timeout=5)
+
+                    def run(command, *, structured):
+                        self.assertFalse(structured)
+                        scripts.wait()
+                        return None if command == "fail fixture" else "12"
+
+                    self.command.reset_mock()
+                    self.command.side_effect = run
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        calls = [pool.submit(usage_panel.render) for _ in range(2)]
+                        for call in calls:
+                            line, diagnostics = call.result(timeout=8)
+                            self.assertEqual(line, plain)
+                            self.assertEqual(len(diagnostics), 1)
+                            self.assertIn("Failed: Usage unavailable", diagnostics[0])
+                    self.assertEqual(statusline.render("{}"), f"prompt │ {plain}")
+                    self.assertCountEqual(self.command.call_args_list, [
+                        mock.call("fail fixture", structured=False), mock.call("healthy fixture", structured=False),
+                    ])
+            for slot in (0, 1):
+                cache = paths.named_usage_cache(slot)
+                self.assertEqual(cache.stat().st_mode & 0o077, 0)
+                self.assertNotIn("fixture", cache.read_text())
+            self.assertFalse(paths.named_usage_cache(2).exists())
+
+    def test_provider_machine_modes_skip_command_collection_and_leave_cursors(self):
+        """Disabling both pools suppresses aggregate requests while explicit queries remain available."""
+        self.blocks.agy_usage = self.blocks.codex_usage = True
+        self.blocks.usage_layout = {
+            "commands": {"command:reports": {"name": "Reports", "command": "exit 1", "enabled": True}},
+            "disabled_pools": ["agy", "agy-third-party"],
+            "groups": {"Team": ["codex", "command:reports"]},
+        }
+        self.snapshot.side_effect = lambda provider, **kwargs: {
+            "provider": provider, "fresh": True, "windows": [],
+        }
+        aggregate, _ = self.cli("--json", "--no-cache")
+        self.assertEqual([row["provider"] for row in json.loads(aggregate)], ["codex"])
+        self.snapshot.assert_called_once_with("codex", no_cache=True, allow_refresh=True)
+        self.snapshot.reset_mock()
+        self.assertEqual(json.loads(self.cli("agy", "--json")[0])["provider"], "agy")
+        self.snapshot.assert_called_once_with("agy", no_cache=False, allow_refresh=True)
+        self.command.assert_not_called()
+        self.assertFalse(paths.usage_terminal_state().exists())
+        self.assertFalse(paths.usage_panel_state().exists())
+
     def test_aggregate_renders_each_antigravity_pool_in_its_own_segment(self):
         """A missing pool must never shift its neighbor's color, order or identity."""
         self.blocks.codex_usage = self.blocks.agy_usage = True
@@ -301,9 +439,9 @@ class UsagePanelTests(unittest.TestCase):
                     self.snapshot.reset_mock()
                     actual, errors = self.cli("all")
                     segments = [self.ansi("codex quota", "#0084b8")]
-                    segments.extend(self.ansi(value, color) for _, _, _, color, value, _ in selected)
-                    if not selected:
-                        segments.append(self.ansi(usage.PLACEHOLDER_USAGE, "#566de0"))
+                    compact = [(label, color, value if index in indexes else usage.PLACEHOLDER_USAGE)
+                               for index, (_, _, label, color, value, _) in enumerate(pools)]
+                    segments.extend(self.ansi(value, color) for _, color, value in compact)
                     segments.append(self.ansi("A", usage_display.CUSTOM["magenta"]))
                     self.assertEqual((actual, errors), (" │ ".join(segments), ""))
                     self.snapshot.assert_called_once_with("agy", allow_refresh=True)
@@ -315,7 +453,7 @@ class UsagePanelTests(unittest.TestCase):
                         self.snapshot.assert_called_once_with("agy", allow_refresh=False)
 
                     plain_pools = [f"{label} {value}" for _, _, label, _, value, _ in selected]
-                    plain = " │ ".join(("codex quota", *(plain_pools or [usage.PLACEHOLDER_USAGE]), "reports A"))
+                    plain = " │ ".join(("codex quota", *(f"{label} {value}" for label, _, value in compact), "reports A"))
                     with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
                         self.assertEqual(self.cli("all"), (plain, ""))
                         self.assertEqual(statusline.render(json.dumps(payload)), f"prompt │ {plain}")
@@ -331,8 +469,8 @@ class UsagePanelTests(unittest.TestCase):
                                      [models for *_, models in selected])
                     self.assertEqual(json.loads(self.cli("agy", "--json")[0]), antigravity)
 
-    def test_compact_antigravity_hides_expired_pools_after_refresh_failure(self):
-        """Reset pools must not occupy compact segments when another pool still has quota."""
+    def test_compact_antigravity_keeps_empty_slots_after_refresh_failure(self):
+        """A reset clears the text but preserves each enabled pool’s slot and color."""
         self.blocks.agy_usage = True
         now = 10_000
         expired = {
@@ -353,7 +491,8 @@ class UsagePanelTests(unittest.TestCase):
                     snapshot = {"provider": "agy", "fresh": False, "source": "cache", "observed_at": now - 60,
                                 "windows": windows, "error": error}
                     self.snapshot.return_value = snapshot
-                    compact = [(color, value) for _, _, _, color, value in active] or [("#566de0", usage.PLACEHOLDER_USAGE)]
+                    compact = [(color, value if index in indexes else usage.PLACEHOLDER_USAGE)
+                               for index, (_, _, _, color, value) in enumerate(live)]
                     terminal = " │ ".join(self.ansi(value, color) for color, value in compact)
                     panel = " │ ".join(f'<font color="{color}">{value}</font>' for color, value in compact)
 

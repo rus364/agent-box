@@ -92,7 +92,7 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertEqual(config_menu.menu_keys(section, path), keys)
                 hidden = {
                     ("workflow", "review"): {"final_reviewer"}, ("host",): {"herdr_desktop"},
-                    ("usage",): {"enabled"},
+                    ("usage",): {"enabled", "usage_layout"},  # The layout has a dedicated editor.
                 }.get(path, set())
                 added = {"usage"} if not path else set()
                 self.assertCountEqual(keys, section.keys() - hidden | added)
@@ -526,11 +526,116 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertFalse(blocks.custom_usage)
         self.assertEqual(blocks.command, "echo balance")
 
+    def test_named_usage_commands_edit_in_the_draft_and_keep_identity_through_reload(self):
+        """Creating, grouping and editing a named command never runs it or queries quota."""
+        import curses
+        from agent_box import usage
+
+        enter = [*select("usage"), "\n", curses.KEY_END, "\n"]
+        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        create = [curses.KEY_END, "\n", *"Builds", "\n", *"echo private-builds", "\n"]
+        config = Config()
+        with (patch.object(usage, "run_custom_command") as run,
+              patch.object(usage, "usage_snapshot") as fetch):
+            cancelled, _ = self.edit(config, [*enter, *create, "\x1b", "\x1b", "\x1b"])
+            self.assertIsNone(cancelled)
+            self.assertEqual(config.agents.claude.statusline.usage_layout, {})
+
+            created, screen = self.edit(config, [*enter, *create, *save])
+            blocks = created.config.agents.claude.statusline
+            key, = blocks.usage_layout["commands"]
+            self.assertEqual(blocks.usage_layout["commands"][key]["enabled"], False)
+            editor = "Edit One-line shell command"
+            self.assertTrue(any(frame.startswith(editor) and "echo private-builds" in frame for frame in screen.frames))
+            self.assertFalse(any("private-builds" in frame for frame in screen.frames if not frame.startswith(editor)))
+
+            last = [curses.KEY_END, curses.KEY_UP, "\n"]
+            grouped, _ = self.edit(created.config, [
+                *enter, *last, "\n", curses.KEY_DOWN, "\n", curses.KEY_END, "\n", "\x15", *"#123456", "\n",
+                curses.KEY_DOWN, "\n", curses.KEY_END, "\n", *"Team", "\n", *save,
+            ])
+            block = Config.from_dict(grouped.config.to_dict()).agents.claude.statusline
+            self.assertEqual(block.usage_layout["groups"], {"Team": [key]})
+            self.assertEqual(block.usage_layout["colors"], {key: "#123456"})
+            self.assertTrue(block.usage_layout["commands"][key]["enabled"])
+
+            renamed, screen = self.edit(grouped.config, [
+                *enter, *last, "\n", curses.KEY_END, curses.KEY_UP, curses.KEY_UP, "\n", "\x15", *"Reports", "\n",
+                curses.KEY_DOWN, "\n", *[curses.KEY_BACKSPACE] * len("private-builds"), *"reports", "\n",
+                curses.KEY_HOME, "\n", "\x1b", "\x1b", *save,
+            ])
+            self.assertTrue(any(frame.startswith(editor) and "echo private-builds" in frame for frame in screen.frames))
+            self.assertFalse(any("echo reports" in frame for frame in screen.frames if not frame.startswith(editor)))
+            layout = renamed.config.agents.claude.statusline.usage_layout
+            self.assertEqual(layout["commands"][key], {"name": "Reports", "command": "echo reports", "enabled": False})
+            self.assertEqual(layout["groups"], {"Team": [key]})
+
+            removed, _ = self.edit(renamed.config, [
+                *enter, *last, "\n", curses.KEY_END, "\n", curses.KEY_END, "\n", *save,
+            ])
+            self.assertNotIn(key, json.dumps(removed.config.agents.claude.statusline.usage_layout))
+            reset, _ = self.edit(grouped.config, [*select("usage"), "r", curses.KEY_END, curses.KEY_UP, "\n"])
+            self.assertEqual(reset.config.agents.claude.statusline.usage_layout, {})
+            run.assert_not_called()
+            fetch.assert_not_called()
+
+    def test_group_menu_adds_members_and_dissolves_only_the_confirmed_group_in_place(self):
+        """Group actions preserve command definitions, disabled slots and the order of unrelated rows."""
+        import curses
+
+        config = Config()
+        blocks = config.agents.claude.statusline
+        blocks.claude_usage = blocks.codex_usage = blocks.agy_usage = True
+        blocks.command = "echo legacy-summary-fixture"
+        command = "command:builds"
+        blocks.usage_layout = {
+            "commands": {command: {"name": "Builds", "command": "echo named-summary-fixture", "enabled": False}},
+            "order": ["mcode", "codex", command, "claude", "agy", "agy-third-party", "custom"],
+            "colors": {"codex": "orange", command: "#123456", "agy-third-party": "slate", "claude": "indigo"},
+            "disabled_pools": ["agy-third-party"],
+        }
+        enter = [*select("usage"), "\n", curses.KEY_END, "\n"]
+        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+
+        def pick(index):
+            return [curses.KEY_HOME, *[curses.KEY_DOWN] * index, "\n"]
+
+        def create_group(index, name):
+            return [*pick(index), *pick(2), curses.KEY_END, "\n", *name, "\n"]
+
+        add_member = [curses.KEY_END, curses.KEY_UP, "\n"]
+        grouped, screen = self.edit(config, [
+            *enter, *create_group(1, "Team"), "\n", *add_member, *pick(1), "\n", *pick(3), "\x1b",
+            *create_group(2, "Models"), "\n", *add_member, *pick(1), "\x1b", *save,
+        ])
+        initial = grouped.config.agents.claude.statusline.usage_layout
+        self.assertEqual(initial["groups"], {"Team": ["codex", command, "agy-third-party"], "Models": ["claude", "agy"]})
+        self.assertEqual(initial["order"], ["mcode", "group:Team", "group:Models", "custom"])
+        for command_text in ("legacy-summary-fixture", "named-summary-fixture"):
+            self.assertNotIn(command_text, "\n".join(screen.drawn))
+
+        dissolve = [*enter, *pick(1), curses.KEY_END, "\n"]
+        kept, screen = self.edit(grouped.config, [*dissolve, "\n", "\x1b", *save])
+        self.assertIn("Dissolve Team?", "\n".join(screen.drawn))
+        self.assertEqual(kept.config.agents.claude.statusline.usage_layout, initial)
+
+        dissolved, _ = self.edit(grouped.config, [*dissolve, curses.KEY_END, "\n", *save])
+        reloaded = Config.from_dict(dissolved.config.to_dict()).agents.claude.statusline
+        self.assertEqual(reloaded.usage_layout, {
+            **initial,
+            "groups": {"Models": ["claude", "agy"]},
+            "order": ["mcode", "codex", command, "agy-third-party", "group:Models", "custom"],
+        })
+        self.assertEqual(initial["commands"], blocks.usage_layout["commands"])
+        self.assertEqual(initial["colors"], blocks.usage_layout["colors"])
+        self.assertEqual(initial["disabled_pools"], blocks.usage_layout["disabled_pools"])
+
     def test_saved_token_is_not_drawn_when_opening_its_connection(self):
         import curses
         config = Config()
         config.tracker.connections["vikunja"] = TrackerConnection("https://example.invalid", "secret-token")
-        _, screen = self.edit(config, [*select("tracker"), "\n", curses.KEY_DOWN, curses.KEY_DOWN, "\n", "\n", "\x1b", "\x1b", "\x1b", "\x1b"])
+        _, screen = self.edit(config, [*select("tracker"), "\n", curses.KEY_DOWN, curses.KEY_DOWN, "\n", "\n",
+                                       curses.KEY_DOWN, "\n", "\x1b", *["\x1b"] * 4])
         self.assertNotIn("secret-token", "\n".join(screen.drawn))
         self.assertIn("Access token: <configured>", screen.drawn)
 
@@ -629,29 +734,59 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertIn((3, len("Value: [ ")), screen.cursor)
 
     def test_secret_editor_masks_the_value_and_escape_restores_it(self):
+        """A Telegram token and pasted replacement stay private when editing is cancelled."""
         import curses
         config = Config()
         config.host.notifications.telegram_token = "do-not-draw-this"
         result, screen = self.edit(config, [*select("host"), "\n", *select("notifications", ("host",)), "\n", curses.KEY_DOWN,
-                                            "\n", curses.KEY_LEFT, "X", "\x1b",
+                                            "\n", "\x15", *"do-not-draw-paste", "\x1b",
                                             "\x1b", "\x1b", "\x1b"])
         self.assertIsNone(result)
-        self.assertNotIn("do-not-draw-this", "\n".join(screen.drawn))
+        drawn = "\n".join(screen.drawn)
+        self.assertNotIn("do-not-draw-this", drawn)
+        self.assertNotIn("do-not-draw-paste", drawn)
         self.assertEqual(config.host.notifications.telegram_token, "do-not-draw-this")
 
     def test_proxy_endpoint_editor_masks_credentials_before_accepting_the_value(self):
-        """A pasted URL can contain a password before URL validation runs."""
-        initial = Config()
+        """Even an incomplete paste with no @ must stay masked and out of the draft."""
+        import curses
+        config = Config()
         endpoint = 'http://visible.example:8082'
-        initial.agents.proxy.url = endpoint
-        _, screen = self.edit(initial, [*select('agents'), '\n', *select('proxy', ('agents',)), '\n',
-                                        *select('url', ('agents', 'proxy')), '\n', '\x15',
-                                        *'http://some-user:secret-paste@proxy.example', '\n',
-                                        '\x1b', '\x1b', '\x1b'])
-        drawn = '\n'.join(screen.drawn)
-        self.assertIn(endpoint, drawn)
-        self.assertNotIn('secret-paste', drawn)
-        self.assertNotIn('some-user', drawn)
+        config.agents.proxy.url = endpoint
+        open_proxy = [*select('agents'), '\n', *select('proxy', ('agents',)), '\n']
+        open_url = [*select('url', ('agents', 'proxy')), '\n']
+        for pasted in ('http://some-user:secret-paste', 'http://some-user:secret-paste@proxy.example'):
+            with self.subTest(pasted=pasted):
+                edited, screen = self.edit(config, [*open_proxy, *open_url, '\x15', *pasted, '\n', '\n',
+                                                    '\x1b', '\x1b', '\x1b', curses.KEY_END, curses.KEY_UP, '\n'])
+                drawn = '\n'.join(screen.drawn)
+                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
+                self.assertIn(endpoint, fields[0])
+                self.assertIn(endpoint, fields[-1])
+                self.assertTrue(any("****" in field for field in fields))
+                self.assertNotIn('secret-paste', drawn)
+                self.assertNotIn('some-user', drawn)
+                self.assertIn('Agent HTTP proxy needs an http://host[:port] URL.', drawn)
+                self.assertEqual(edited.config.agents.proxy.url, endpoint)
+
+    def test_proxy_credentials_have_distinct_editor_visibility(self):
+        """Edit the username in the clear while keeping the summary and password masked."""
+        import curses
+        config = Config()
+        config.agents.proxy.username = "private-account"
+        config.agents.proxy.password = "private-password"
+        open_proxy = [*select('agents'), '\n', *select('proxy', ('agents',)), '\n']
+        open_username = [*select('username', ('agents', 'proxy')), '\n']
+        open_password = [*select('password', ('agents', 'proxy')), '\n']
+        edited, screen = self.edit(config, [*open_proxy, *open_username, "Z", "\n",
+                                            *open_password, "\x1b",
+                                            "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
+        username = "private-accountZ"
+        self.assertEqual(edited.config.agents.proxy.username, username)
+        self.assertEqual(edited.config.agents.proxy.password, "private-password")
+        self.assertNotIn("private-password", "\n".join(screen.drawn))
+        self.assertTrue(any(username in frame for frame in screen.frames if frame.startswith("Edit ")))
+        self.assertFalse(any("private-account" in frame for frame in screen.frames if not frame.startswith("Edit ")))
 
     def test_environment_values_are_visible_and_malformed_names_are_refused_while_editing(self):
         """env.set and env.forward hold no secrets by design.

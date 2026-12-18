@@ -9,13 +9,14 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
+from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models, speed
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
                               external_model_entry, model_settings, valid_model, valid_name,
                               validate_connections)
 from .model_catalog import load_model_catalogs
+from .usage_config import STORAGE as USAGE_LAYOUT_PATH
 
 CHOICES = {
     "host.personal_browser.browser": ("auto", "chrome", "chromium"),
@@ -38,7 +39,11 @@ HELP = {
     "box.network.mode": "default keeps isolated networking. host shares host localhost and ports, including nested containers; wildcard listeners may reach the LAN. Global only; --network overrides one container lifetime. Not native --host execution.",
     "box.network.ports": "JSON list of [IP:]HOST:CONTAINER[/tcp|udp] workspace publications. Default 127.0.0.1 and TCP. Use [::1] for IPv6. An explicit non-loopback IP makes the service accessible from other computers (global/CLI only). Applications must listen on the container interface, not only localhost. Example: [\"8080:3000\"].",
     "box.network.host_ports": "JSON list of HOST:WORKSPACE[/tcp|udp] forwards into workspace localhost, such as [\"5432:15432\"]. Global only, off by default. Requires pasta. No host filesystem access; all processes in the workspace can use the selected host service.",
-    "usage": "Shared usage blocks for agent-box usage all and agent-box status lines on the host and in workspaces. Global only.",
+    "usage": "Usage indicators for the terminal, panel and status lines. Global only.",
+    "agents.claude.statusline.usage_layout": (
+        "Global display order, colors, rotation groups and named shell commands. Create a group from an indicator's "
+        "Rotation group menu. Open a group to add members or dissolve it. Use environment variables for command secrets."
+    ),
     "agents": "Which agent starts, how agents run, and which provider APIs and host variables they may use.",
     "box": "What the workspace box is built with, the k3s cluster and nested Podman storage beside it, sound, and its environment.",
     "credentials": "Host identity and credentials the box's own tools may use. Everything that exposes a credential is off by default.",
@@ -60,7 +65,7 @@ HELP = {
     "agents.claude.statusline.claude_usage": "Show Claude usage in the status line, terminal and panel. Off skips Claude usage collection, API calls and token refresh for these displays. Explicit `usage claude` still works.",
     "agents.claude.statusline.codex_usage": "Show Codex usage in the status line, terminal and panel. Off skips Codex usage collection and API calls for these displays. Explicit `usage codex` still works.",
     "agents.claude.statusline.mcode_usage": "Show MiniMax subscription limits in the status line, terminal and panel. Off skips MiniMax account reads and requests for these displays. Explicit `usage mcode` still works.",
-    "agents.claude.statusline.custom_usage": "Show custom values in the status line and terminal. The panel rotates through them. Off skips running the command.",
+    "agents.claude.statusline.custom_usage": "Show the custom command. Bare usage and panel calls rotate structured values. Off skips running the command.",
     "agents.claude.statusline.command": "Shell command emitting one text line or an agent-box-usage-v1 JSON list. Runs where usage is drawn, with a 60s cache and a 5s timeout. See docs/usage.md for the format. Use environment variables for secrets.",
     "agents.codex": "Codex interactive session settings, including --host.",
     "agents.agy": "Configure Antigravity CLI permissions, Remote Control and status display.",
@@ -112,9 +117,10 @@ HELP = {
     "agents.host_env.transport": "Forward proxy and CA settings. Claude, Codex, shell and doctor also receive Anthropic endpoint, Bedrock and Vertex settings. Proxy URLs may contain credentials.",
     "agents.proxy": "HTTP proxy shared by Claude, Codex, MiniMax Code and Antigravity CLI, on the host and in a workspace.",
     "agents.proxy.enabled": "Set the proxy environment for new agent processes. Direct networking remains available.",
-    "agents.proxy.url": "HTTP CONNECT proxy URL, for example http://proxy.lan:8082. Enter credentials separately.",
-    "agents.proxy.username": "Optional HTTP Basic username.",
-    "agents.proxy.password": "Optional HTTP Basic password.",
+    "agents.proxy.url": ("HTTP CONNECT proxy URL, for example http://proxy.lan:8082. Enter credentials separately. "
+                         "The editor shows a valid prefilled URL and masks unaccepted changes, including pasted text."),
+    "agents.proxy.username": "Optional HTTP Basic username. Visible while editing.",
+    "agents.proxy.password": "Optional HTTP Basic password. Always masked.",
     "agents.proxy.no_proxy": "Comma-separated hosts to reach directly. Include loopback for local services and OAuth callbacks.",
     "box.env": "Additional per-launch environment policy. Forward secrets by variable name; literal values are stored in config and exposed in process arguments.",
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
@@ -425,7 +431,7 @@ MENU_GROUPS = {
 
 
 USAGE_PATH = ("agents", "claude", "statusline")
-USAGE_FIELDS = ("claude_usage", "codex_usage", "mcode_usage", "agy_usage", "custom_usage", "command")
+USAGE_FIELDS = ("claude_usage", "codex_usage", "mcode_usage", "agy_usage", "custom_usage", "command", "usage_layout")
 
 
 def usage_storage_path(path):
@@ -438,7 +444,7 @@ def menu_keys(data, path=(), *, include_storage=False):
     if not include_storage:
         hidden = {("workflow", "review"): ("final_reviewer",), ("host",): ("herdr_desktop",)}
         if path == ("usage",):
-            return [key for key in USAGE_FIELDS if key in data]
+            return [key for key in USAGE_FIELDS if key in data and key != "usage_layout"]
         if path in hidden:
             data = {key: value for key, value in data.items() if key not in hidden[path]}
         if not path:
@@ -527,7 +533,8 @@ def label_for(key, path=()):
 
 def json_field(path):
     rel = external(path)
-    return (path in (('box', 'env', 'set'), ('box', 'k3s', 'registry_mirrors'), ('workflow', 'balance', 'weights')) or rel is not None
+    return (path in (USAGE_LAYOUT_PATH, ('box', 'env', 'set'), ('box', 'k3s', 'registry_mirrors'),
+                     ('workflow', 'balance', 'weights')) or rel is not None
             and (len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and rel[-1] in ('env', 'provider_options', 'config')
                  or len(rel) == 5 and rel[1] == 'models' and rel[-1] in ('env', 'metadata')))
 
@@ -583,9 +590,13 @@ def help_for(path):
                 "supports_parallel_tool_calls": "Advertise parallel tool calls in the Codex model catalog.",
                 "supports_reasoning_summaries": "Advertise reasoning summaries in the Codex model catalog.",
                 "metadata": "Additional native Codex model metadata as JSON. Typed model fields cannot be overridden here; fields must be supported by your CLI.",
-                "provider_options": "Native Codex model-provider JSON: query_params, http_headers, env_http_headers, retries, timeouts, transport. URL/auth fields belong to agent-box. Header values travel through environment variables; use non-secret query parameters.",
+                "provider_options": ("Native Codex model-provider JSON: query_params, http_headers, env_http_headers, retries, timeouts, transport. "
+                                     "Complete JSON is visible unless it includes literal http_headers. env_http_headers names are visible. "
+                                     "URL/auth fields belong to agent-box. Use non-secret query parameters."),
                 "config": "Native Codex session JSON, for example {\"web_search\":\"live\"}. CLI overrides win; model effort defaults apply next. Keep API, auth, catalog, Remote Control and shell environment policy outside this field. Use env or header settings for secrets, never literal secrets here.",
-                "env": "JSON object of per-process environment strings. Model values override endpoint values; typed effort/compact fields and explicit effort take priority. API, auth, Remote Control and integration paths belong to agent-box. Values are masked and never placed in argv."}.get(path[-1])
+                "env": ("JSON object of per-process environment strings. Model values override endpoint values; typed effort/compact fields "
+                        "and explicit effort take priority. API, auth, Remote Control and integration paths belong to agent-box. "
+                        "The editor masks this map. Raw environment values stay out of argv.")}.get(path[-1])
         if text:
             return text
     if len(path) == 3 and path[:2] == ("box", "tools"):
@@ -631,12 +642,34 @@ class EditResult:
     open_project: bool = False
 
 
-def secret(path, value=None, *, editing=False):
+PROXY_URL = ("agents", "proxy", "url")
+
+
+def secret(path, value=None):
+    """Redaction shared by menu summaries and the CLI, including global proposals."""
     return ("token" in path[-1] and path[-1] not in ('auto_compact_token_limit', 'max_output_tokens')
             or path[-1] == "api_key"
             or path[:2] == ("agents", "proxy") and path[-1] in ("username", "password")
-            or path == ("agents", "proxy", "url") and (editing or isinstance(value, str) and "@" in value)
+            or path == PROXY_URL and isinstance(value, str) and "@" in value
             or json_field(path) and path[-1] in ('env', 'provider_options'))
+
+
+def provider_options_hidden(text):
+    try:
+        options = json.loads(text)
+    except (ValueError, RecursionError):
+        return True
+    return not isinstance(options, dict) or "http_headers" in options
+
+
+def editor_mask(path, value):
+    if path == PROXY_URL:
+        # A valid-looking prefix can become userinfo once the paste includes @.
+        valid = not AgentProxyConfig(url=value).validate(editing=True)
+        return lambda text: not valid or text != value
+    if json_field(path) and path[-1] == "provider_options":
+        return provider_options_hidden
+    return path != ("agents", "proxy", "username") and secret(path, value)
 
 
 def parse_value(text, current):
@@ -1037,7 +1070,7 @@ def edit(config, *, project=None):
             elif key == curses.KEY_END:
                 offset = max(0, len(lines) - page)
 
-    def input_value(screen, label, initial, hidden):
+    def input_value(screen, label, initial, hidden=False):
         value, cursor, scroll = initial, len(initial), 0
         explanation = label + ". Enter accepts. Esc restores the previous value. Ctrl-U clears. Home, End, Left, Right, Backspace and Delete edit at the cursor. The < and > markers show text outside the visible field."
         try:
@@ -1050,7 +1083,8 @@ def edit(config, *, project=None):
                 height, width = screen.getmaxyx()
                 usable = height >= 8 and width >= 40
                 available = max(1, width - 12)
-                shown = "*" * len(value) if hidden else value
+                masked = hidden(value) if callable(hidden) else hidden
+                shown = "*" * len(value) if masked else value
                 columns = [0]
                 for character in shown:
                     columns.append(columns[-1] + character_width(character))
@@ -1095,7 +1129,7 @@ def edit(config, *, project=None):
                     return value
                 if key == curses.KEY_F1:
                     full_help(screen, "Editing a value", explanation)
-                if key == curses.KEY_LEFT:
+                elif key == curses.KEY_LEFT:
                     cursor = max(0, cursor - 1)
                 elif key == curses.KEY_RIGHT:
                     cursor = min(len(value), cursor + 1)
@@ -1396,6 +1430,8 @@ def edit(config, *, project=None):
             if path == ("box", "k3s"):
                 keys = [key for key in keys if key != "ports"]
             extras = [("Review preset", "preset", ACTION_HELP["preset"])] if path == ("workflow", "review") else []
+            if path == ("usage",) and not project_mode:
+                extras.append(("Indicators and order", "usage_layout", help_for(("usage", "usage_layout"))))
             if path == ("box", "network"):
                 extras.append(("k3s published ports: " + json.dumps(draft["box"]["k3s"]["ports"]),
                                "k3s_ports", HELP["box.k3s.ports"]))
@@ -1449,7 +1485,7 @@ def edit(config, *, project=None):
                     shown = "[x]" if value else "[ ]"
                     if full == ("workflow", "review", "final_review") and data["final_reviewer"]["model"]:
                         shown += " " + candidate_label(data["final_reviewer"])
-                elif secret(full, value):
+                elif full == (*USAGE_PATH, "command") or secret(full, value):
                     shown = "<configured>" if value else "<empty>"
                 elif candidate_list(full) and isinstance(value, list):
                     shown = ", ".join(candidate_label(spec) for spec in value) or "(none)"
@@ -1568,6 +1604,11 @@ def edit(config, *, project=None):
             elif key in (" ", "\n", "\r", curses.KEY_RIGHT):
                 if selected >= len(keys):
                     _, action, _ = extras[selected - len(keys)]
+                    if action == "usage_layout":
+                        from .usage_menu import edit_layout
+                        edit_layout(data, lambda *args, **kwargs: choose(screen, *args, **kwargs),
+                                    lambda *args: input_value(screen, *args))
+                        continue
                     if action == "k3s_ports":
                         full = ("box", "k3s", "ports")
                         choices = ["Edit ports", "Inherit global" if project_mode else "Reset to default"]
@@ -1782,12 +1823,14 @@ def edit(config, *, project=None):
                     initial = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
                     displayed = (*path, name)
                     changed = input_value(screen, " / ".join(label_for(part, displayed[:index]) for index, part in enumerate(displayed)),
-                                          initial, secret(full, value, editing=True))
+                                          initial, editor_mask(full, value))
                     if changed is not None:
                         try:
                             parsed = parse_value(changed, value)
                             if full[:2] == ("box", "env"):
                                 parsed = env_entries(name, parsed)
+                            elif full == PROXY_URL and (errors := AgentProxyConfig(url=parsed).validate(editing=True)):
+                                raise ValueError(errors[0])
                             section[name], notice = parsed, "Draft updated; save to keep changes"
                             accepted = True
                         except (ValueError, json.JSONDecodeError) as exc:
