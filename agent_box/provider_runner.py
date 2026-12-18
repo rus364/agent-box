@@ -1519,7 +1519,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         item["message"] for item in entries
                         if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
                     if refusals:
-                        if exc.reason not in ("denied", "scoped tool operation failed"):
+                        issues = metadata.get("provider_tool_issues", ())
+                        explained = (len(issues) == 1 and len(entries) == 1
+                                     and issues[0].get("tool") == entries[0]["tool"]
+                                     and issues[0]["category"] == "operation_failed")
+                        if exc.reason != "denied" and not explained:
                             refusals[exc.reason] = None
                         exc.reason = ", ".join(refusals)
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
