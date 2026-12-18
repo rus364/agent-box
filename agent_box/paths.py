@@ -252,8 +252,10 @@ def usage_terminal_state() -> Path:
 CUSTOM_USAGE_CACHE = XDG_CACHE_HOME / "agent-box/usage-command.json"
 
 
-def named_usage_cache(slot: int) -> Path:
-    return XDG_CACHE_HOME / "agent-box/usage-commands" / f"{slot}.json"
+def named_usage_cache(command_id: str) -> Path:
+    # The ID stays the same across command edits and never becomes a path component.
+    digest = hashlib.sha256(command_id.encode()).hexdigest()
+    return XDG_CACHE_HOME / "agent-box/usage-commands" / f"{digest}.json"
 
 
 def herdr_core_dirs():

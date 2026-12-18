@@ -12,7 +12,7 @@ from pathlib import Path
 from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models, speed
 from .errors import AgentBoxError
-from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, effective_model,
+from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, codex_options, effective_model,
                               external_model_entry, model_settings, valid_model, valid_name,
                               validate_connections)
 from .model_catalog import load_model_catalogs
@@ -591,7 +591,7 @@ def help_for(path):
                 "supports_reasoning_summaries": "Advertise reasoning summaries in the Codex model catalog.",
                 "metadata": "Additional native Codex model metadata as JSON. Typed model fields cannot be overridden here; fields must be supported by your CLI.",
                 "provider_options": ("Native Codex model-provider JSON: query_params, http_headers, env_http_headers, retries, timeouts, transport. "
-                                     "Complete JSON is visible unless it includes literal http_headers. env_http_headers names are visible. "
+                                     "Valid options without literal http_headers are visible, including env_http_headers names. "
                                      "URL/auth fields belong to agent-box. Use non-secret query parameters."),
                 "config": "Native Codex session JSON, for example {\"web_search\":\"live\"}. CLI overrides win; model effort defaults apply next. Keep API, auth, catalog, Remote Control and shell environment policy outside this field. Use env or header settings for secrets, never literal secrets here.",
                 "env": ("JSON object of per-process environment strings. Model values override endpoint values; typed effort/compact fields "
@@ -657,9 +657,10 @@ def secret(path, value=None):
 def provider_options_hidden(text):
     try:
         options = json.loads(text)
-    except (ValueError, RecursionError):
+        codex_options(options, "provider_options", provider=True)
+    except (AgentBoxError, ValueError, RecursionError):
         return True
-    return not isinstance(options, dict) or "http_headers" in options
+    return "http_headers" in options
 
 
 def editor_mask(path, value):

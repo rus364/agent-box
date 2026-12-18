@@ -315,10 +315,9 @@ def collect_usage_blocks(payload=None, *, report=None):
 
 
 def _command_blocks(config, layout, *, passive, report):
-    def named(item):
-        slot, key = item
+    def named(key):
         row = layout.commands[key]
-        path = paths.named_usage_cache(slot)
+        path = paths.named_usage_cache(key)
         fingerprint = _command_key(f"{key}\0{row['command']}")
         value, busy = _command_usage(path, row["command"], fingerprint, structured=False, refresh=not passive)
         label = row["name"]
@@ -340,10 +339,7 @@ def _command_blocks(config, layout, *, passive, report):
         members = {"custom": Segment(value, layout.color("custom"))} if value else {}
         return Block("custom", members), messages
 
-    # Fixed cache slots bound disk usage even when users repeatedly replace
-    # commands. The fingerprint includes the indicator ID and command text.
-    selected = [(slot, key) for slot, key in enumerate(sorted(layout.commands))
-                if layout.commands[key].get("enabled", False)]
+    selected = [key for key, row in sorted(layout.commands.items()) if row.get("enabled", False)]
     custom, diagnostics = Block("custom", {}), []
     count = len(selected) + int(config.custom_usage)
     if count > 1 and (not passive or config.custom_usage):
@@ -353,7 +349,7 @@ def _command_blocks(config, layout, *, passive, report):
             if pending:
                 custom, diagnostics = pending.result()
     else:
-        results = [named(item) for item in selected]
+        results = [named(key) for key in selected]
         if config.custom_usage:
             custom, diagnostics = structured()
     if report:

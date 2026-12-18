@@ -345,6 +345,40 @@ class UsagePanelTests(unittest.TestCase):
             mock.call(self.blocks.command), mock.call("printf '<8&>'", structured=False),
         ])
 
+    def test_named_cache_follows_its_command_id_across_layout_changes(self):
+        """Only changing a command's text makes its warm result unusable."""
+        command = {"name": "Z", "command": "printf A", "enabled": True}
+        commands = {"command:z": command}
+        self.blocks.usage_layout = {"commands": commands}
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(self.cli(), ("Z A", ""))
+            self.command.assert_called_once_with("printf A", structured=False)
+            self.command.reset_mock()
+
+            commands["command:a"] = {"name": "Other", "command": "printf other", "enabled": False}
+            self.assertEqual(statusline.render("{}"), "prompt │ Z A")
+            self.assertEqual(self.cli(), ("Z A", ""))
+
+            del commands["command:a"]
+            self.assertEqual(statusline.render("{}"), "prompt │ Z A")
+            self.assertEqual(self.cli("--panel"), ("Z A", ""))
+
+            command["enabled"] = False
+            self.assertEqual(statusline.render("{}"), "prompt")
+            self.assertEqual(self.cli(), ("", ""))
+            command["enabled"] = True
+            self.assertEqual(statusline.render("{}"), "prompt │ Z A")
+            self.assertEqual(self.cli("all"), ("Z A", ""))
+            self.command.assert_not_called()
+
+            command["command"] = "printf B"
+            self.assertEqual(statusline.render("{}"), "prompt │ Z —")
+            self.command.assert_not_called()
+            self.assertEqual(self.cli(), ("Z B", ""))
+            self.assertEqual(statusline.render("{}"), "prompt │ Z B")
+            self.assertEqual(self.cli("--panel"), ("Z B", ""))
+            self.command.assert_called_once_with("printf B", structured=False)
+
     def test_named_cold_and_expired_refreshes_are_parallel_and_deduplicated(self):
         """Slow scripts share their refreshes without hiding another command's successful value."""
         self.blocks.codex_usage = True
@@ -360,8 +394,8 @@ class UsagePanelTests(unittest.TestCase):
             for expired in (False, True):
                 with self.subTest(expired=expired):
                     if expired:
-                        for slot in (0, 1):
-                            os.utime(paths.named_usage_cache(slot), (0, 0))
+                        for key in ("command:failed", "command:healthy"):
+                            os.utime(paths.named_usage_cache(key), (0, 0))
                     scripts = threading.Barrier(2, timeout=5)
 
                     def run(command, *, structured):
@@ -382,11 +416,11 @@ class UsagePanelTests(unittest.TestCase):
                     self.assertCountEqual(self.command.call_args_list, [
                         mock.call("fail fixture", structured=False), mock.call("healthy fixture", structured=False),
                     ])
-            for slot in (0, 1):
-                cache = paths.named_usage_cache(slot)
+            for key in ("command:failed", "command:healthy"):
+                cache = paths.named_usage_cache(key)
                 self.assertEqual(cache.stat().st_mode & 0o077, 0)
                 self.assertNotIn("fixture", cache.read_text())
-            self.assertFalse(paths.named_usage_cache(2).exists())
+            self.assertFalse(paths.named_usage_cache("command:off").exists())
 
     def test_provider_machine_modes_skip_command_collection_and_leave_cursors(self):
         """Disabling both pools suppresses aggregate requests while explicit queries remain available."""

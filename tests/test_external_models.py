@@ -699,6 +699,34 @@ class ExternalModelTests(unittest.TestCase):
         self.assertNotIn('private-header-value', drawn)
         self.assertNotIn('SITE_HEADER', drawn)
 
+    def test_provider_options_keep_rejected_auth_fields_masked(self):
+        """Pasted Codex auth options stay private before and after entering the draft."""
+        config = rich_config()
+        path = ('agents', 'external_apis', 'deepseek', 'codex', 'provider_options')
+        ordinary = {
+            'query_params': {'v': '1'}, 'env_http_headers': {'X-Site': 'SITE_HEADER'}, 'request_max_retries': 2,
+        }
+        config.agents.external_apis['deepseek'].codex.provider_options = ordinary
+        opened = self.walk(config, path)
+        for field, value, private in (
+            ('experimental_bearer_token', 'private-bearer-value', 'private-bearer-value'),
+            ('auth', {'command': 'private-auth-command'}, 'private-auth-command'),
+        ):
+            with self.subTest(field=field):
+                pasted = json.dumps(ordinary | {field: value})
+                edited, screen = menu_tests.ConfigMenuTests().edit(config, [
+                    *opened, '\x15', *pasted, '\n', '\n', '\x1b',
+                    *['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n', '\x1b',
+                ])
+                self.assertIsNone(edited)
+                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
+                self.assertIn(json.dumps(ordinary), fields[0])
+                for masked in fields[-2:]:
+                    self.assertIn('****', masked)
+                drawn = '\n'.join(screen.drawn)
+                self.assertNotIn(private, drawn)
+                self.assertIn('without launcher-owned API/auth/Remote Control fields', ' '.join(drawn.split()))
+
     def test_endpoint_environment_stays_masked_after_cancelling_an_edit(self):
         """A saved or pasted endpoint environment value stays private through reopening."""
         config = rich_config()
