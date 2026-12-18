@@ -71,6 +71,27 @@ class UsageSettingsTests(unittest.TestCase):
                 self.assertFalse(Layout(rendered.usage_layout).enabled("command:builds", vars(rendered)))
             self.assertNotIn("enabled", json.loads(snapshot.read_text())["agents"]["claude"]["statusline"])
 
+    def test_sparse_group_order_matches_the_rendered_session(self):
+        """Snapshot key sorting preserves fallback positions, explicit positions and member order."""
+        config = Config()
+        blocks = config.agents.claude.statusline
+        groups = {"Zulu": ["codex", "claude"], "Alpha": ["agy-third-party", "agy"]}
+        cases = (
+            ([], ["mcode", "custom", "group:Alpha", "group:Zulu"]),
+            (["group:Zulu", "custom", "group:Alpha"], ["group:Zulu", "custom", "group:Alpha", "mcode"]),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "session"
+            for order, expected in cases:
+                with self.subTest(order=order):
+                    blocks.usage_layout = {"groups": groups, **({"order": order} if order else {})}
+                    self.assertEqual(Layout(blocks.usage_layout).rows(), expected)
+                    runtime.sync_tracker_runtime(config, directory, policy=True)
+                    with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}, clear=True):
+                        rendered = Layout(usage.configured_usage_blocks().usage_layout)
+                    self.assertEqual(rendered.rows(), expected)
+                    self.assertEqual(rendered.groups, groups)
+
     def test_invalid_settings_fail_before_a_save_and_omit_shell_text(self):
         """Malformed references and commands cannot silently change existing display choices."""
         command = {"name": "Builds", "command": "echo private-value", "enabled": False}

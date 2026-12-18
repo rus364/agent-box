@@ -131,7 +131,8 @@ class Layout:
     def rows(self):
         grouped = {member for members in self.groups.values() for member in members}
         defaults = [key for key in (*LABELS, *sorted(self.commands)) if key not in grouped]
-        return list(dict.fromkeys([*self.order, *defaults, *(GROUP_PREFIX + name for name in self.groups)]))
+        groups = (GROUP_PREFIX + name for name in sorted(self.groups))
+        return list(dict.fromkeys([*self.order, *defaults, *groups]))
 
     def move(self, key, step, switches, group=""):
         rows = self.groups[group] if group else self.rows()

@@ -684,9 +684,22 @@ def editor_value_error(path, value):
     return None
 
 
+def load_codex_json(text):
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError
+        return value
+
+    try:
+        return json.loads(text, object_pairs_hook=unique_object)
+    except ValueError:
+        raise ValueError("Invalid Codex JSON. Each object needs unique keys.") from None
+
+
 def codex_json_hidden(path, text):
     try:
-        options = json.loads(text)
+        options = load_codex_json(text)
     except (ValueError, RecursionError):
         return True
     return bool(editor_value_error(path, options)) or path[-1] == "provider_options" and "http_headers" in options
@@ -1857,7 +1870,10 @@ def edit(config, *, project=None):
                                           initial, editor_mask(full, value))
                     if changed is not None:
                         try:
-                            parsed = parse_value(changed, value)
+                            if guarded_editor_field(full) in ("provider_options", "config"):
+                                parsed = load_codex_json(changed)
+                            else:
+                                parsed = parse_value(changed, value)
                             if full[:2] == ("box", "env"):
                                 parsed = env_entries(name, parsed)
                             if error := editor_value_error(full, parsed):

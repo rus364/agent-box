@@ -793,6 +793,44 @@ class ExternalModelTests(unittest.TestCase):
                 self.assertIn('Invalid Codex config.', drawn)
                 self.assertEqual(edited.config.agents.external_apis['deepseek'].codex.config, updated)
 
+    def test_codex_json_editors_mask_and_reject_duplicate_keys(self):
+        """Ambiguous native JSON stays private and reopening restores the last valid draft."""
+        cases = (
+            ('provider_options', {'env_http_headers': {'X-Site': 'SITE_HEADER'}},
+             '{"env_http_headers":{"Authorization":"PRIVATE_AUTH_REF"},'
+             '"env_http_headers":{"X-Next":"NEXT_HEADER"}}',
+             ('Authorization', 'PRIVATE_AUTH_REF'),
+             {'query_params': {'api-version': 'v2'}, 'env_http_headers': {'X-Next': 'NEXT_HEADER'}}),
+            ('config', {'web_search': 'live'},
+             '{"web_search":"cached","items":[{"private-json-key":"first","private-json-key":"last"}]}',
+             ('private-json-key',),
+             {'web_search': 'cached', 'features': {'unified_exec': True}}),
+        )
+        for field, previous, pasted, markers, updated in cases:
+            with self.subTest(field=field):
+                config = rich_config()
+                setattr(config.agents.external_apis['deepseek'].codex, field, previous)
+                path = ('agents', 'external_apis', 'deepseek', 'codex', field)
+                replacement = json.dumps(updated)
+                edited, screen = menu_tests.ConfigMenuTests().edit(config, [
+                    *self.walk(config, path), '\x15', *pasted, '\n', '\n',
+                    '\x15', *pasted, '\x1b', '\n',
+                    '\x15', *replacement, '\n', '\n', '\x1b',
+                    *['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n',
+                ])
+
+                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
+                self.assertIn(json.dumps(previous), fields[0])
+                self.assertEqual(fields.count(fields[0]), 3)
+                masked = '*' * len(pasted)
+                self.assertEqual(sum(masked in field for field in fields), 2)
+                self.assertIn(replacement, fields[-1])
+                drawn = '\n'.join(screen.drawn)
+                self.assertIn('Invalid Codex JSON. Each object needs unique keys.', drawn)
+                for marker in markers:
+                    self.assertNotIn(marker, drawn)
+                self.assertEqual(getattr(edited.config.agents.external_apis['deepseek'].codex, field), updated)
+
     def test_endpoint_environment_stays_masked_after_cancelling_an_edit(self):
         """A saved or pasted endpoint environment value stays private through reopening."""
         config = rich_config()
