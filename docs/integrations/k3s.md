@@ -85,8 +85,9 @@ ordinary host Kubernetes access; host mode is not a credential sandbox.
 The first active session chooses the project policy. Later host/container
 sessions inherit it even if saved enablement changes. A host-only project
 created without k3s cannot gain it through another session's flag. End all
-sessions before changing that choice. Running containers with an older runtime
-must be explicitly stopped/relaunched before a host session can share them.
+sessions before changing that choice. After a package update, a host session
+joins older sessions that share no cluster. Older sessions that share k3s, or
+whose exit would stop it, must be stopped and relaunched first.
 
 Native support requires local Linux/rootless Podman. Remote Podman and nested
 host-k3s launches are refused. Over SSH, the API loopback belongs to the Linux

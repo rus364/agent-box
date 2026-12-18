@@ -160,8 +160,12 @@ def box_policy(root, workspace):
     policy_id = labels.get(runtime.WORKSPACE_CONTAINER_POLICY_LABEL, "")
     if not re.fullmatch("[0-9a-f]{32}", policy_id):
         raise AgentBoxError("running workspace has no readable creation policy; stop and relaunch")
-    policy = runtime.read_box_policy(root, policy_id)["box"]
-    if labels.get(runtime.WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(PACKAGE_ROOT) and _shares_cluster(root, policy):
+    try:
+        policy = runtime.read_box_policy(root, policy_id)["box"]
+        shared = _shares_cluster(root, policy)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise AgentBoxError("cannot read the running workspace box's creation policy; stop and relaunch") from None
+    if labels.get(runtime.WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(PACKAGE_ROOT) and shared:
         raise AgentBoxError(incompatible)
     return policy
 

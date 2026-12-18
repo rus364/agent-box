@@ -1314,6 +1314,14 @@ class SharedPolicyTests(K3sRuntimeTest):
                 self.assertRaisesRegex(AgentBoxError, "running workspace uses an incompatible runtime"):
             BOX_POLICY(self.root, self.workspace)
 
+    def test_unreadable_running_box_policy_gives_relaunch_guidance(self):
+        """A damaged creation policy must stop a host join with guidance, not a traceback."""
+        box = self.older_running_box(False)
+        (self.root / "box-current.json").write_text("{")
+        with mock.patch.object(runtime, "inspect_workspace_container", return_value=box), \
+                self.assertRaisesRegex(AgentBoxError, "cannot read the running workspace box's creation policy"):
+            BOX_POLICY(self.root, self.workspace)
+
     def test_explicit_k3s_conflicts_with_disabled_policy_on_older_runtime(self):
         """A package update does not let a new session enable k3s for existing owners."""
         with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
