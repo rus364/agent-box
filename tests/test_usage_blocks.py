@@ -37,23 +37,27 @@ class UsageBlockTests(unittest.TestCase):
                     stack.enter_context(mock.patch.dict(os.environ, {'NO_COLOR': '1'}))
                     collectors = [stack.enter_context(mock.patch.object(usage, name, return_value=text))
                                   for name, text in (('claude_usage', 'CLAUDE'), ('codex_usage', 'CODEX'),
-                                                     ('mcode_usage', 'MCODE'), ('agy_usage', 'AGY'),
+                                                     ('mcode_usage', 'MCODE'), ('agy_usage_windows', []),
                                                      ('custom_usage', 'CUSTOM'))]
                     payload = stack.enter_context(mock.patch.object(usage, 'claude_usage_from_payload', return_value=''))
-                    agy_payload = stack.enter_context(mock.patch.object(usage, 'agy_usage_from_payload', return_value=''))
+                    collectors[3].return_value = [dict(seconds=18000, remaining=91, reset_at=4102444800, models=[])]
+                    agy_snapshot = stack.enter_context(mock.patch.object(usage, 'usage_snapshot',
+                                                                        return_value={'windows': collectors[3].return_value}))
                     stack.enter_context(mock.patch.object(statusline, 'format_prompt', return_value='PROMPT'))
                     if display == 'cli':
                         out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                         cli.usage_command(['all'])
                         line = out.getvalue().strip()
                     else:
-                        line = statusline.render('{"rate_limits": {}}')
-                    for enabled, collector, text in zip(flags, collectors, ('CLAUDE', 'CODEX', 'MCODE', 'AGY', 'CUSTOM')):
-                        self.assertEqual(collector.call_count, int(enabled))
-                        self.assertEqual(text in line, enabled)
+                        line = statusline.render('{"rate_limits": {}, "quota": {}}')
+                    for index, label in enumerate(('CLAUDE', 'CODEX', 'MCODE', 'Gemini 91/', 'CUSTOM')):
+                        self.assertEqual(label in line, flags[index])
+                        if index != 3:
+                            self.assertEqual(collectors[index].call_count, int(flags[index]))
                     self.assertEqual(payload.call_count, int(flags[0] and display == 'statusline'))
-                    self.assertEqual(agy_payload.call_count, int(flags[3] and display == 'statusline'))
-                    self.assertNotIn('—', line)
+                    self.assertEqual(collectors[3].call_count, int(flags[3] and display == 'statusline'))
+                    self.assertEqual(agy_snapshot.call_count, int(flags[3] and display == 'cli'))
+                    self.assertNotIn(usage.PLACEHOLDER_USAGE, line)
                     self.assertNotIn('│ │', line)
 
     def test_structured_and_forced_refresh_skip_disabled_providers(self):

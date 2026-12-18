@@ -43,6 +43,7 @@ def usage_text() -> None:
   agent-box config proposal [apply | discard]
   agent-box config ai [{agents}]
   agent-box usage [{"|".join(usage_module.PROVIDERS)}|all] [--no-cache] [--json]
+  agent-box usage --panel
   agent-box notify test | menu
   agent-box links open URL
   agent-box build | update | rebuild
@@ -96,7 +97,7 @@ Configuration:
   config check mcode      Check MiniMax hooks, browsers and shared skills without starting tools
   config check agy        Check Antigravity settings, hooks, MCP and skills without starting tools
   config apply            Apply the saved file after editing it by hand
-  usage                   Remaining subscription limits
+  usage                   Remaining subscription limits (--panel for widgets)
   notify test             Send a test Telegram notification
   notify menu             Install commands in your private Telegram chat
 
@@ -145,6 +146,20 @@ def usage_command(args: list[str]) -> None:
     `agent-box statusline`, which is the only caller Claude Code's payload
     reaches; this command answers from the cache or OAuth and takes no input.
     """
+    if args in (["--help"], ["-h"]):
+        print("Usage: agent-box usage [codex|claude|mcode|agy|all] [--no-cache] [--json]\n"
+              "       agent-box usage --panel\n"
+              "Use --panel for both widget refreshes and clicks. Each call advances custom usage.")
+        return
+    if "--panel" in args:
+        if args != ["--panel"]:
+            die("usage --panel takes no provider or other options")
+        from . import usage_panel
+        line, diagnostics = usage_panel.render()
+        print(line)
+        for diagnostic in diagnostics:
+            print(diagnostic, file=sys.stderr)
+        return
     rest = [arg for arg in args if arg.startswith("-")]
     positional = [arg for arg in args if not arg.startswith("-")]
     if len(positional) > 1:
@@ -153,7 +168,7 @@ def usage_command(args: list[str]) -> None:
     if provider != "all" and provider not in usage_module.PROVIDERS:
         die(f"unsupported usage provider '{provider}'; expected codex, claude, mcode, agy, or all")
     if set(rest) - {"--no-cache", "--json"}:
-        die("usage accepts --no-cache and --json")
+        die("usage accepts --no-cache and --json, or --panel on its own")
     if rest:
         import json
         providers = usage_module.PROVIDERS if provider == "all" else (provider,)

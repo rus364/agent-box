@@ -241,6 +241,10 @@ def glab_config_dir() -> Path:
 HOST_RUNTIME_DIR = Path("/run/user") / str(os.getuid())
 
 
+def usage_panel_state() -> Path:
+    return HOST_RUNTIME_DIR / "agent-box-usage-panel"
+
+
 def herdr_core_dirs():
     return {directory / "herdr-core" for directory in (
         HOST_RUNTIME_DIR, env_path("XDG_RUNTIME_DIR", HOST_RUNTIME_DIR),

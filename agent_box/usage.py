@@ -6,6 +6,8 @@ import json
 import http.client
 import math
 import os
+import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -19,7 +21,9 @@ from typing import Any
 from .atomicio import atomic_write_json, read_json
 from .errors import AgentBoxError
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
-from . import agy, mcode_account, paths, usage_auth
+from . import agy, mcode_account, paths, usage_auth, usage_display
+from .usage_display import COLOR_OFF as COLOR_OFF, colorize as colorize
+from .usage_display import Segment
 
 PROVIDERS = ("codex", "claude", "mcode", "agy")
 
@@ -27,49 +31,23 @@ PLACEHOLDER_USAGE = "—/— · —/—"
 #: Where Claude usage is cached, whether it arrived over OAuth or in a
 #: status-line payload. Both writers and the reader share this one path.
 CLAUDE_USAGE_CACHE = XDG_CACHE_HOME / "claude-code/rate-limits.json"
-#: Claude Code joins status-line segments nowhere; agent-box owns its own line,
-#: so one separator is used for every segment it prints.
-STATUSLINE_SEPARATOR = " │ "
-#: One muted 256-colour hue per segment, so the numbers are told apart at
-#: a glance without competing with the transcript above them. Claude Code
-#: already renders a single-line status dim, which these are chosen to survive.
-#: The segments carry no provider names -- hue is what identifies them, which
-#: is why colour is applied by the multi-segment lines only (the status line
-#: and `usage all`); a single-provider `usage claude` / `usage codex` names
-#: its provider in the command itself and prints plain.
-CONTEXT_COLOR = "38;5;97"   # violet
-CLAUDE_COLOR = "38;5;130"   # orange
-CODEX_COLOR = "38;5;32"    # blue
-MCODE_COLOR = "38;5;100"   # olive yellow
-AGY_COLOR = "38;5;30"      # teal
-CUSTOM_COLOR = "38;5;162"  # magenta
-PROVIDER_COLORS = {"claude": CLAUDE_COLOR, "codex": CODEX_COLOR, "mcode": MCODE_COLOR, "agy": AGY_COLOR}
+STATUSLINE_SEPARATOR = usage_display.SEPARATOR
+CONTEXT_COLOR = usage_display.ansi_color(usage_display.CONTEXT)
+PROVIDER_COLORS = {provider: usage_display.ansi_color(color)
+                   for provider, color in usage_display.PROVIDERS.items()}
+CLAUDE_COLOR = PROVIDER_COLORS["claude"]
+CODEX_COLOR = PROVIDER_COLORS["codex"]
+MCODE_COLOR = PROVIDER_COLORS["mcode"]
+CUSTOM_COLOR = usage_display.ansi_color(next(iter(usage_display.CUSTOM.values())))
 CUSTOM_PLACEHOLDER = "—"
-#: The user's command runs on every status-line redraw that misses the cache,
-#: so a slow network call is cut off rather than allowed to stall the line.
 CUSTOM_TIMEOUT_SECONDS = 5
 CUSTOM_CACHE_TTL = 60
 CUSTOM_MAX_WIDTH = 40
+CUSTOM_MAX_BYTES = 8192
+CUSTOM_MAX_SEGMENTS = len(usage_display.CUSTOM)
 CUSTOM_USAGE_CACHE = XDG_CACHE_HOME / "agent-box/usage-command.json"
-#: End bold and restore the default foreground, and nothing else. A full reset
-#: (``0``) would also clear the dim attribute Claude Code wraps the status line
-#: in, making everything after it brighter than the rest of the line.
-COLOR_OFF = "\x1b[22;39m"
-
-
-def color_enabled() -> bool:
-    """Whether to emit colour. Honours NO_COLOR, never a terminal check.
-
-    A status line is always a piped command, so an ``isatty`` test would
-    suppress colour in exactly the case it is meant for.
-    """
-    return not os.environ.get("NO_COLOR", "")
-
-
-def colorize(text: str, color: str) -> str:
-    if not text or not color_enabled():
-        return text
-    return f"\x1b[{color}m{text}{COLOR_OFF}"
+CUSTOM_HEADER = "agent-box-usage-v1"
+CUSTOM_MINIMAX_ID = "minimax"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -287,98 +265,168 @@ def configured_usage_blocks():
         return StatuslineConfig()
 
 
-def usage_segments(payload=None):
-    """Collect only enabled aggregate blocks, including payload/cache writes."""
+def collect_usage_blocks(payload=None, *, report=None):
+    """Use the same opt-ins for terminal, passive status-line and panel reads."""
     config = configured_usage_blocks()
     segments = []
     for provider, collect in (
-        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage), ("agy", agy_usage),
+        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage), ("agy", _agy_display),
     ):
         if not getattr(config, f"{provider}_usage"):
             continue
+        options = {"report": report} if report is not None else {}
+        if payload is not None and provider != "codex":
+            options["allow_refresh"] = False
         try:
-            if collect is claude_usage and payload is not None:
-                text = claude_usage_from_payload(payload) or collect(allow_refresh=False)
-            elif collect is mcode_usage and payload is not None:
-                text = collect(allow_refresh=False)
-            elif collect is agy_usage and payload is not None:
-                text = agy_usage_from_payload(payload) or collect(allow_refresh=False)
-            else:
-                text = collect()
+            if provider == "agy":
+                segments.extend(collect(payload, **options))
+                continue
+            text = claude_usage_from_payload(payload) if provider == "claude" and payload is not None else ""
+            text = text or collect(**options)
         except Exception:
+            if report is not None:
+                report(f"{provider}: Cannot read subscription usage. Check agent-box usage {provider} --json.")
             text = PLACEHOLDER_USAGE
-        segments.append(colorize(text, PROVIDER_COLORS[provider]))
+        segments.append(Segment(text, usage_display.PROVIDERS[provider]))
+
+    custom, key = [], ""
     if config.custom_usage:
-        segments.append(colorize(custom_usage(), CUSTOM_COLOR))
-    return segments
+        value = custom_usage(config.command, report=report)
+        palette = usage_display.CUSTOM
+        if isinstance(value, list):
+            custom = [Segment(row["text"], palette[row["color"]], row["id"]) for row in value
+                      if not (config.mcode_usage and row["id"] == CUSTOM_MINIMAX_ID)]
+            if custom:
+                key = _command_key(config.command)
+        elif value:
+            custom = [Segment(value, next(iter(palette.values())))]
+    return segments, custom, key
+
+
+def usage_segments(payload=None):
+    builtins, custom, _ = collect_usage_blocks(payload)
+    return [usage_display.render_segment(segment) for segment in (*builtins, *custom)]
 
 
 def configured_custom_command() -> str:
-    """``agents.claude.statusline.command`` from the saved file, or from the session snapshot in a box."""
-    from .config import effective_config
-    try:
-        return effective_config(include_project=False).agents.claude.statusline.command
-    except AgentBoxError:
-        return ""
+    return configured_usage_blocks().command
 
 
-def custom_usage() -> str:
-    """One line printed by the user's ``agents.claude.statusline.command``; "" when none is set.
+def _command_key(command):
+    return hashlib.sha256(command.encode(errors="surrogatepass")).hexdigest()
 
-    Failures are cached like successes: a command that times out would
-    otherwise cost every redraw its full timeout. The cache is keyed by a hash
-    so a changed command never shows the old one's output, and so the command
-    text -- which may carry a key despite the advice -- is not copied to disk.
-    """
-    command = configured_custom_command()
+
+def custom_usage(command=None, *, report=None):
+    """Cache failures too, so a slow command cannot stall every redraw."""
+    if command is None:
+        command = configured_custom_command()
     if not command:
         return ""
-    key = hashlib.sha256(command.encode()).hexdigest()
+    key = _command_key(command)
     try:
-        cached = read_json(CUSTOM_USAGE_CACHE)
-    except (OSError, ValueError):
-        cached = None
-    if (isinstance(cached, dict) and cached.get("command") == key and isinstance(cached.get("text"), str)
-            and cache_fresh(CUSTOM_USAGE_CACHE, CUSTOM_CACHE_TTL)):
-        return cached["text"]
-    text = run_custom_command(command)
+        with CUSTOM_USAGE_CACHE.open(encoding="utf-8") as stream:
+            if time.time() - os.fstat(stream.fileno()).st_mtime < CUSTOM_CACHE_TTL:
+                cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 2))
+                if isinstance(cached, dict) and cached.get("command") == key:
+                    value = cached.get("values")
+                    if "values" in cached and (value is None or (value := _custom_values(value))):
+                        return _custom_result(value, report)
+    except (OSError, ValueError, RecursionError):
+        pass
+    value = run_custom_command(command)
     try:
-        atomic_write_json(CUSTOM_USAGE_CACHE, {"command": key, "text": text}, 0o600)
+        atomic_write_json(CUSTOM_USAGE_CACHE, {"command": key, "values": value}, 0o600)
     except OSError:
         pass
-    return text
+    return _custom_result(value, report)
 
 
-def run_custom_command(command: str) -> str:
-    """The first non-empty output line, printable and short, or a placeholder.
+def _custom_result(value, report):
+    if value:
+        return value
+    if report is not None:
+        report("Custom usage unavailable. Check the command's exit status, output and five-second timeout.")
+    return CUSTOM_PLACEHOLDER
 
-    The command runs in its own process group: ``sh`` exits on a kill while a
-    ``curl`` it started keeps the output pipe open, so killing only the shell
-    would leave the timeout waiting on the pipe.
-    """
+
+def _custom_text(value):
+    if not isinstance(value, str):
+        return ""
+    text = "".join(character for character in value if character.isprintable()).strip()
+    return text if len(text) <= CUSTOM_MAX_WIDTH else text[:CUSTOM_MAX_WIDTH - 1] + "…"
+
+
+def _custom_values(value):
+    if isinstance(value, str):
+        return _custom_text(value)
+    if not isinstance(value, list):
+        return []
+    values, seen, reserved = [], set(), set()
+    palette = usage_display.CUSTOM
+    for row in value:
+        if not isinstance(row, dict):
+            continue
+        key = row.get("id")
+        text = _custom_text(row.get("text"))
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", key) or key in seen or not text:
+            continue
+        color = row.get("color")
+        if isinstance(color, str) and color in palette and color not in reserved:
+            reserved.add(color)
+        else:
+            color = None
+        values.append({"id": key, "text": text, "color": color})
+        seen.add(key)
+        if len(values) == CUSTOM_MAX_SEGMENTS:
+            break
+
+    # Reserve requested colors so automatic picks cannot override later requests.
+    unused = (color for color in palette if color not in reserved)
+    for row in values:
+        if row["color"] is None:
+            row["color"] = next(unused)
+    return values
+
+
+def run_custom_command(command):
+    """Bound stdout and elapsed time even if a child inherits the shell's pipe."""
     try:
-        process = subprocess.Popen(["sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        return CUSTOM_PLACEHOLDER
-    with process:
+    except (OSError, ValueError):
+        return None
+    with process, selectors.DefaultSelector() as selector:
+        deadline = time.monotonic() + CUSTOM_TIMEOUT_SECONDS
+        output = bytearray()
         try:
-            output, _ = process.communicate(timeout=CUSTOM_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.select(max(0, deadline - time.monotonic())):
+                chunk = os.read(process.stdout.fileno(), CUSTOM_MAX_BYTES + 1 - len(output))
+                if not chunk:
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                    break
+                output.extend(chunk)
+                if len(output) > CUSTOM_MAX_BYTES or time.monotonic() >= deadline:
+                    raise ValueError
+            else:
+                raise ValueError
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
+            except ProcessLookupError:
                 pass
-            process.communicate()
-            return CUSTOM_PLACEHOLDER
+            return None
     if process.returncode:
-        return CUSTOM_PLACEHOLDER
-    line = next((line for line in output.decode(errors="replace").splitlines() if line.strip()), "")
-    # Escape sequences in the output would restyle or move the terminal line.
-    text = "".join(character for character in line if character.isprintable()).strip()
-    if len(text) > CUSTOM_MAX_WIDTH:
-        text = text[:CUSTOM_MAX_WIDTH - 1] + "…"
-    return text or CUSTOM_PLACEHOLDER
+        return None
+    lines = output.decode(errors="replace").lstrip().splitlines()
+    line = lines[0] if lines else ""
+    if line.strip() == CUSTOM_HEADER:
+        try:
+            records = json.loads("\n".join(lines[1:]))
+            return (_custom_values(records) or None) if isinstance(records, list) else None
+        except (ValueError, RecursionError):
+            return None
+    return _custom_text(line) or None
 
 
 def parse_payload(payload: str) -> dict[str, Any]:
@@ -389,12 +437,19 @@ def parse_payload(payload: str) -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
-def mcode_usage(*, allow_refresh=True) -> str:
-    return format_snapshot(usage_snapshot("mcode", allow_refresh=allow_refresh))
+def _display_snapshot(provider, report, **options):
+    snapshot = usage_snapshot(provider, **options)
+    if report is not None and snapshot.get("error"):
+        report(snapshot["error"])
+    return snapshot
 
 
-def codex_usage() -> str:
-    return format_snapshot(usage_snapshot("codex"))
+def mcode_usage(*, allow_refresh=True, report=None) -> str:
+    return format_snapshot(_display_snapshot("mcode", report, allow_refresh=allow_refresh))
+
+
+def codex_usage(*, report=None) -> str:
+    return format_snapshot(_display_snapshot("codex", report))
 
 
 def claude_usage_from_payload(obj: dict[str, Any]) -> str:
@@ -412,8 +467,8 @@ def claude_usage_from_payload(obj: dict[str, Any]) -> str:
     return format_claude_usage(normalized)
 
 
-def claude_usage(*, allow_refresh=True) -> str:
-    return format_snapshot(usage_snapshot("claude", allow_refresh=allow_refresh))
+def claude_usage(*, allow_refresh=True, report=None) -> str:
+    return format_snapshot(_display_snapshot("claude", report, allow_refresh=allow_refresh))
 
 
 def _agy_remaining_percent(fraction):
@@ -515,12 +570,16 @@ def _cache_agy_usage(cache, observations, observed):
         pass
 
 
-def agy_usage_from_payload(obj):
-    if not isinstance(obj.get("quota"), dict):
-        return ""
+def _agy_payload_windows(obj):
     # A running pane can still report its original account after a profile login changes.
-    windows = agy_usage_windows(obj, time.time())
-    return format_snapshot({"provider": "agy", "windows": windows}) if windows else ""
+    return agy_usage_windows(obj, time.time()) if isinstance(obj.get("quota"), dict) else []
+
+
+def _agy_display(payload, *, allow_refresh=True, report=None):
+    windows = _agy_payload_windows(payload) if payload is not None else []
+    if not windows:
+        windows = _display_snapshot("agy", report, allow_refresh=allow_refresh)["windows"]
+    return _agy_segments(windows, time.time()) or [Segment(PLACEHOLDER_USAGE, usage_display.PROVIDERS["agy"])]
 
 
 def _agy_snapshot(no_cache, allow_refresh):
@@ -809,11 +868,16 @@ def format_snapshot(snapshot):
     now = time.time()
     windows = snapshot["windows"]
     if snapshot.get("provider") == "agy":
-        return " / ".join(f"{label} {_format_usage_windows(pool, now)}" for label, pool in (
-            ("Gemini", [w for w in windows if not w["models"]]),
-            ("Third-party", [w for w in windows if w["models"] == ["3p"]]),
-        ) if pool) or PLACEHOLDER_USAGE
+        return " / ".join(f"{s.label} {s.text}" for s in _agy_segments(windows, now)) or PLACEHOLDER_USAGE
     return _format_usage_windows([w for w in windows if not w["models"]], now)
+
+
+def _agy_segments(windows, now):
+    return [Segment(_format_usage_windows(pool, now), color, label)
+            for label, color, pool in (
+                ("Gemini", usage_display.PROVIDERS["agy"], [w for w in windows if not w["models"]]),
+                ("Third-party", usage_display.AGY_THIRD_PARTY, [w for w in windows if w["models"] == ["3p"]]),
+            ) if pool]
 
 
 def _format_usage_windows(windows, now):

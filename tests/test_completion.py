@@ -126,6 +126,12 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(words("ext ")[1], ["deepseek"])
             self.assertEqual(words("ext deepseek ")[1], ["claude", "codex", "mcode", "agy"])
 
+    def test_panel_completion_offers_a_standalone_usage_mode(self):
+        """Widget invocations accept the panel option by itself."""
+        self.assertEqual(words("usage --pa")[1], ["--panel"])
+        self.assertEqual(words("usage all --pa")[1], [])
+        self.assertEqual(words("usage --panel ")[1], [])
+
     def test_simple_commands_do_not_offer_a_word_twice(self):
         self.assertEqual(words("uninstall --purge --")[1], ["--yes"])
 

@@ -358,6 +358,30 @@ class CustomUsageTests(unittest.TestCase):
         self.assertEqual(self._custom(f"echo run >> {runs}; echo two"), "two")
         self.assertNotIn("echo", usage.CUSTOM_USAGE_CACHE.read_text(), "command text must not be cached")
 
+    def test_custom_colors_reserve_explicit_choices_and_survive_cache_reads(self):
+        """All eight values stay distinct, even when early automatic rows precede requested colors."""
+        import json
+        import shlex
+
+        rows = [
+            {"id": "one", "text": "A", "color": "green"},
+            {"id": "two", "text": "B"},
+            {"id": "three", "text": "C", "color": "magenta"},
+            {"id": "four", "text": "D", "color": "green"},
+            {"id": "five", "text": "E", "color": "unknown"},
+            {"id": "six", "text": "F", "color": ["magenta"]},
+            {"id": "seven", "text": "G"},
+            {"id": "eight", "text": "H", "color": "cyan"},
+            {"id": "nine", "text": "I"},
+        ]
+        command = f"printf '%s\\n' {usage.CUSTOM_HEADER} {shlex.quote(json.dumps(rows))}"
+        values = self._custom(command)
+        self.assertEqual([row["id"] for row in values], [row["id"] for row in rows[:8]])
+        self.assertEqual([row["color"] for row in values],
+                         ["green", "red", "magenta", "indigo", "orange", "olive", "slate", "cyan"])
+        with mock.patch.object(usage, "run_custom_command", side_effect=AssertionError("missed warm cache")):
+            self.assertEqual(self._custom(command), values)
+
     def test_failures_are_cached_so_a_slow_command_does_not_stall_every_redraw(self):
         runs = self.root / "runs"
         command = f"echo run >> {runs}; exit 1"

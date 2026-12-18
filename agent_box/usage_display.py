@@ -1,0 +1,60 @@
+"""Render quota segments for terminals and Qt AutoText widgets."""
+import html
+import os
+from dataclasses import dataclass
+
+
+SEPARATOR = " │ "
+COLOR_OFF = "\x1b[22;39m"
+# Mid-luminance hues keep small quota text legible on light and dark themes.
+CONTEXT = "#7d65a9"
+PROVIDERS = {
+    "claude": "#b45d3f",  # terracotta
+    "codex": "#0084b8",   # sky blue
+    "mcode": "#927000",   # amber
+    "agy": "#566de0",     # Gemini indigo blue
+}
+AGY_THIRD_PARTY = "#098469"  # teal green
+CUSTOM = {
+    "magenta": "#aa4a9c",
+    "green": "#518433",
+    "red": "#c44453",
+    "indigo": "#7b63ce",
+    "orange": "#b85c16",
+    "cyan": "#007f9b",
+    "olive": "#777c19",
+    "slate": "#647891",
+}
+_PLAIN_WIDGET = str.maketrans("<>&", "‹›＆")
+
+
+@dataclass(frozen=True)
+class Segment:
+    text: str
+    color: str
+    label: str = ""
+
+
+def color_enabled() -> bool:
+    # Status-line commands and widgets capture stdout through a pipe.
+    return not os.environ.get("NO_COLOR")
+
+
+def ansi_color(color: str) -> str:
+    return "38;2;" + ";".join(str(int(color[i:i + 2], 16)) for i in (1, 3, 5))
+
+
+def colorize(text: str, color: str) -> str:
+    if not text or not color_enabled():
+        return text
+    return f"\x1b[{color}m{text}{COLOR_OFF}"
+
+
+def render_segment(segment: Segment, *, panel: bool = False) -> str:
+    if not color_enabled():
+        text = f"{segment.label} {segment.text}" if segment.label else segment.text
+        # AutoText can interpret tags and entities even with colors disabled.
+        return text.translate(_PLAIN_WIDGET) if panel else text
+    if panel:
+        return f'<font color="{segment.color}">{html.escape(segment.text)}</font>'
+    return colorize(segment.text, ansi_color(segment.color))

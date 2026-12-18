@@ -116,6 +116,13 @@ def notify_words(args):
     return fixed("test", "menu", "agy")(args) if len(args) <= 1 else fixed()(args)
 
 
+def usage_words(args):
+    if {"--panel", "--help", "-h"}.intersection(args[:-1]):
+        return fixed()(args)
+    standalone = ("--panel", "--help") if len(args) == 1 else ()
+    return fixed(*USAGE_PROVIDERS, "all", "--no-cache", "--json", *standalone)(args)
+
+
 def workspaces_words(args):
     """``rm`` takes workspace directories (or ids); ``prune`` only ``--yes``."""
     if len(args) > 1 and args[0] == "rm":
@@ -130,7 +137,7 @@ COMMANDS = {
     **dict.fromkeys(LAUNCH_AGENTS, files), "shell": fixed(), "doctor": fixed(), "ext": external_command,
     "attach": fixed(), "stop": fixed("--cluster-data", "--podman-data"), "workspaces": workspaces_words,
     "config": config_words,
-    "usage": fixed(*USAGE_PROVIDERS, "all", "--no-cache", "--json"),
+    "usage": usage_words,
     "notify": notify_words,
     "links": fixed("open"),
     "build": fixed(), "update": fixed(), "rebuild": fixed(),

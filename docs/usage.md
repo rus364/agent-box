@@ -425,6 +425,7 @@ See [Telegram notifications](integrations/telegram.md#notifications) for setup a
 
 ```bash
 agent-box usage                  # enabled usage blocks
+agent-box usage --panel          # widget refresh or click
 agent-box usage claude
 agent-box usage all --no-cache   # ask enabled providers
 agent-box usage codex --json
@@ -436,14 +437,19 @@ agent-box usage agy --json
 97/88 · 4h51m/5d23h │ 83/61 · 3h24m/4d11h
 ```
 
-The unlabelled segments show Claude, Codex, MiniMax and Antigravity in order, each in
-its own colour. Single-provider output is plain. In `agent-box config`, open
-**Usage** to toggle Claude, Codex, MiniMax, Antigravity and custom usage.
-The status line and plain `usage all` collect enabled blocks, including custom
-usage when a command is set. `usage all --json` and `usage all --no-cache`
-aggregate only enabled built-in providers. `--no-cache` requests live usage.
-All blocks start disabled. Explicit `usage claude`, `usage codex`, `usage mcode`
-and `usage agy` query the chosen provider regardless of its switch.
+The compact color display uses terracotta for Claude, sky blue for Codex,
+amber for MiniMax, indigo blue for Antigravity's Gemini pool and teal green
+for its third-party pool, in that order. Each available Antigravity pool gets
+its own segment and keeps its color when shown alone. Single-provider output
+is plain. Set `NO_COLOR=1` to turn off color. The plain display names the
+Antigravity pools, and JSON identifies them in each window's `models` field.
+
+In `agent-box config`, open **Usage** to toggle Claude, Codex, MiniMax,
+Antigravity and custom usage. All blocks start disabled. The status line,
+`usage all` and `usage --panel` show enabled sources. `usage all --json` and
+`usage all --no-cache` collect only enabled built-in providers. `--no-cache`
+requests live usage. Explicit `usage claude`, `usage codex`, `usage mcode` and
+`usage agy` query the chosen provider regardless of its switch.
 Claude tokens are renewed on demand, only after expiry or HTTP 401 and at most
 once per call; there is no background refresh.
 
@@ -457,20 +463,12 @@ login. The next lookup after either quota reset requests new limits even
 when the cache is recent. If only one returned window has reset, the other
 still counts toward the workflow reserve. If the request fails, JSON marks cached limits
 as stale and the display hides expired windows.
-When a valid file login expires, `usage mcode` and enabled `usage all`
-queries ask `mcode provider list --json` to renew it once. MiniMax Code
-owns the credential update. Status-line redraws and workflow reserve
-checks never start MiniMax Code. If your login is missing or revoked,
-run `mcode login` in the same profile. Check `fresh` and `error` in JSON.
-The combined display shows MiniMax in yellow. A panel that runs
-`agent-box usage mcode` needs both MiniMax Code and its interpreter on the
-panel's PATH. For a mise installation, give the panel the installer PATH or
-invoke usage through `mise exec -- agent-box usage mcode` with mise on PATH.
-Allow at least 15 seconds for renewal and the quota request. A five-second
-panel timeout can interrupt a valid renewal. Check stderr or use
-`agent-box usage mcode --json --no-cache` with the panel's environment to
-diagnose placeholders. If a custom rotation also runs MiniMax, omit that
-entry when using the built-in MiniMax block.
+When a valid file login expires, `usage mcode` and enabled MiniMax reads
+from `usage all` or `usage --panel` ask `mcode provider list --json` to
+renew it once. MiniMax Code owns the credential update. Status-line redraws
+and workflow reserve checks never start MiniMax Code. If your login is missing
+or revoked, run `mcode login` in the same profile. Check `fresh` and `error`
+in JSON.
 
 Antigravity usage reads the native Google OAuth subscription through
 `agy usage --json`. Run it in a box with `--agy-state` for that workspace’s
@@ -486,6 +484,66 @@ the request and keeps the result in memory. Status redraws display quota from
 the running process’s native payload or a fresh cache from the current
 file-backed login. They never launch Antigravity to retrieve quota. A pane’s
 payload stays local to that redraw because the pane can outlive a profile login.
+
+### Panel widgets and custom usage
+
+Use `agent-box usage --panel` as both the refresh and click command. Every
+invocation uses the normal quota caches and advances to the next available
+custom value in command order, including clicks within the cache lifetime.
+Enabled built-in quotas stay visible. The cursor lives in the UID's Linux
+login runtime directory and is shared by panel invocations in that session.
+Terminal and status-line displays show all available custom values in order.
+
+For a widget that supports Qt Quick Text AutoText, map the fields in this
+generic example to the widget's refresh, click and output settings.
+
+```yaml
+refresh:
+  interval_seconds: 60
+  command: agent-box usage --panel
+click:
+  command: agent-box usage --panel
+text_format: AutoText
+```
+
+Use the command's stdout as the widget text. Panel output supplies escaped Qt
+rich text with explicit foreground colors. With `NO_COLOR=1`, it supplies
+plain text and replaces markup delimiters with visible lookalikes. Provider
+diagnostics go to stderr while other blocks stay visible. The launcher needs
+`agent-box` and any enabled native CLI and interpreter on its PATH. Allow at
+least 15 seconds for MiniMax renewal and its quota request, and allow time for
+other enabled sources. Check stderr or run `agent-box usage mcode --json --no-cache`
+in the launcher's environment to diagnose a missing MiniMax quota.
+
+Enable **Custom usage** and set its **Command** under **Usage**. A normal
+command supplies its first nonempty line. To supply several values, print
+`agent-box-usage-v1` on its own line, followed by a JSON array.
+
+```text
+agent-box-usage-v1
+[{"id":"builds","text":"12 left"},{"id":"reports","text":"8 left","color":"green"}]
+```
+
+Use a stable `id` with 1–32 lowercase ASCII letters, digits, hyphens or
+underscores, starting with a letter or digit. Use `minimax` for a custom
+MiniMax quota. Agent-box skips that entry while built-in MiniMax usage is
+enabled. The first usable entry for each ID wins. Agent-box skips empty
+values, strips nonprintable characters and trims values to 40 characters.
+A command can supply up to eight usable entries. Optional `color` values are
+`magenta`, `green`, `red`, `indigo`, `orange`, `cyan`, `olive` and
+`slate`. The first usable entry to request a color keeps it. Agent-box
+assigns the remaining colors in palette order to entries with missing,
+unknown or repeated colors. Cached values keep their assigned colors. A
+single plain value uses magenta. In plain output, structured values include
+their IDs.
+
+The command runs as a shell command in the environment drawing the display.
+It has five seconds and an 8 KiB stdout limit. Results, including failures,
+are cached for 60 seconds by command fingerprint. A failed command shows a
+placeholder. Pass any secrets through the environment and keep them out of
+the command's output.
+
+### Status line
 
 `agent-box statusline` renders the workspace, Git state, context usage and
 provider limits in one line for Claude Code. It is on by default, but

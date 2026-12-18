@@ -106,7 +106,7 @@ class AgyUsageTests(unittest.TestCase):
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")),
               mock.patch.object(usage.time, "time", return_value=10_000)):
             self.assertEqual(statusline.render(json.dumps(payload)),
-                             "prompt │ ctx 20% · 20k/100k │ Gemini 29/100 · 1h0m/— / Third-party 33/100 · 1h0m/30m")
+                             "prompt │ ctx 20% · 20k/100k │ Gemini 29/100 · 1h0m/— │ Third-party 33/100 · 1h0m/30m")
             self.assertEqual(prompt.call_args.args, (self.root,))
             cached = usage._agy_snapshot(no_cache=False, allow_refresh=False)
             self.assertEqual(cached["source"], "unavailable")

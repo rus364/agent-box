@@ -191,6 +191,61 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.assertIn("desktop launcher's PATH", stderr.getvalue())
         self.http.assert_not_called()
 
+    def test_panel_preserves_other_quotas_on_cold_minimax_renewal_failure(self):
+        """A sparse launcher PATH or renewal timeout needs actionable stderr and a usable panel."""
+        from agent_box import statusline
+        from agent_box.config import Config, StatuslineConfig
+
+        blocks = StatuslineConfig(codex_usage=True, mcode_usage=True)
+        launcher_path = str(self.root / "bin")
+        self.expired()
+        with (mock.patch.dict(os.environ, {"PATH": launcher_path, "NO_COLOR": "1"}),
+              mock.patch("agent_box.runtime.runtime_config_base", return_value=Config()),
+              mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+              mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
+              mock.patch.object(statusline, "format_prompt", return_value="prompt")):
+            for failure, advice in ((FileNotFoundError(), "desktop launcher's PATH"),
+                                    (subprocess.TimeoutExpired("mcode", 10), "at least 15 seconds")):
+                with (self.subTest(failure=failure), mock.patch.object(subprocess, "run", side_effect=failure) as run,
+                      contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+                    cli.usage_command(["--panel"])
+                    self.assertEqual(out.getvalue().strip(), f"Codex fixture │ {usage.PLACEHOLDER_USAGE}")
+                    self.assertIn(advice, err.getvalue())
+                    self.assertEqual(run.call_args.kwargs["env"]["PATH"], launcher_path)
+                    self.assertEqual(run.call_args.kwargs["timeout"], 10)
+                    run.reset_mock()
+                    self.assertEqual(statusline.render("{}"), f"prompt │ Codex fixture │ {usage.PLACEHOLDER_USAGE}")
+                    run.assert_not_called()
+        self.http.assert_not_called()
+        self.assertFalse(self.cache.exists())
+
+    def test_panel_allows_minimax_renewal_slower_than_custom_timeout(self):
+        """A cold panel read must give native renewal more than the custom command's five seconds."""
+        from agent_box.config import Config, StatuslineConfig
+
+        directory = self.expired()
+        elapsed = 6
+
+        def renew(command, *, timeout, **kwargs):
+            if timeout < elapsed:
+                raise subprocess.TimeoutExpired(command, timeout)
+            self.assertEqual(command, ["mcode", "provider", "list", "--json"])
+            self.login(directory)
+            return subprocess.CompletedProcess(command, 0)
+
+        blocks = StatuslineConfig(codex_usage=True, mcode_usage=True)
+        with (mock.patch.dict(os.environ, {"NO_COLOR": "1"}),
+              mock.patch("agent_box.runtime.runtime_config_base", return_value=Config()),
+              mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+              mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
+              mock.patch.object(subprocess, "run", side_effect=renew) as run,
+              contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+            cli.usage_command(["--panel"])
+            self.assertTrue(out.getvalue().startswith("Codex fixture │ 20/72 · "))
+            self.assertEqual(err.getvalue(), "")
+            run.assert_called_once()
+        self.http.assert_called_once()
+
     def test_active_native_api_key_cannot_consume_a_stale_subscription_reserve(self):
         """A valid OAuth login can remain on disk while key billing is active."""
         (self.root / ".minimax-work/config.yaml").write_text(

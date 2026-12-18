@@ -240,7 +240,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(strip_color(colored), self._render(self.PAYLOAD, {"NO_COLOR": "1"}))
 
     def test_console_and_status_line_share_distinct_colors_for_all_usage_blocks(self):
-        """Both renderers use the same colors and NO_COLOR preserves their text."""
+        """Both renderers use the same colors and NO_COLOR preserves the quota values."""
         from agent_box.config import StatuslineConfig
 
         blocks = StatuslineConfig(claude_usage=True, codex_usage=True, mcode_usage=True,
@@ -249,7 +249,7 @@ class RenderTests(unittest.TestCase):
               mock.patch.object(usage, "claude_usage", return_value="Claude quota"),
               mock.patch.object(usage, "codex_usage", return_value="Codex quota"),
               mock.patch.object(usage, "mcode_usage", return_value="MiniMax quota"),
-              mock.patch.object(usage, "agy_usage", return_value="Antigravity quota"),
+              mock.patch.object(usage, "usage_snapshot", return_value={"windows": []}),
               mock.patch.object(usage, "custom_usage", return_value="custom balance"),
               mock.patch.object(usage, "atomic_write_json"),
               mock.patch.dict(os.environ, {}, clear=True)):

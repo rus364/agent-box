@@ -59,9 +59,10 @@ want after editing `config.json` by hand. Package upgrades through uv/pipx apply
 on the next host launch; PATH and package updates belong to that installer.
 
 **Usage.** Toggle Claude, Codex, MiniMax, Antigravity and the custom command
-under **Usage**. These choices feed `agent-box usage all` and the agent-box
-status lines. Each CLI's activation setting is under **Agents**. Global usage
-choices also apply to new workspaces.
+under **Usage**. These choices feed `agent-box usage all`,
+`agent-box usage --panel` and the agent-box status lines. Global usage
+choices also apply to new workspaces. Each CLI's activation setting is under
+**Agents**. See [usage displays and custom commands](usage.md#usage-limits-and-the-status-line).
 
 **Antigravity CLI.** Under **Agents → Antigravity CLI**, enable
 `agents.agy.workflow_permissions` to add the workflow and tracker commands,
