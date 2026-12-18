@@ -118,7 +118,7 @@ HELP = {
     "agents.proxy": "HTTP proxy shared by Claude, Codex, MiniMax Code and Antigravity CLI, on the host and in a workspace.",
     "agents.proxy.enabled": "Set the proxy environment for new agent processes. Direct networking remains available.",
     "agents.proxy.url": ("HTTP CONNECT proxy URL, for example http://proxy.lan:8082. Enter credentials separately. "
-                         "The editor shows a valid prefilled URL and masks unaccepted changes, including pasted text."),
+                         "The editor masks the URL. A valid URL appears in the menu summary."),
     "agents.proxy.username": "Optional HTTP Basic username. Visible while editing.",
     "agents.proxy.password": "Optional HTTP Basic password. Always masked.",
     "agents.proxy.no_proxy": "Comma-separated hosts to reach directly. Include loopback for local services and OAuth callbacks.",
@@ -657,15 +657,11 @@ def secret(path, value=None):
             or json_field(path) and path[-1] in ('env', 'provider_options'))
 
 
-def guarded_editor_url(path):
-    rel = external(path)
-    return path == PROXY_URL or (rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and rel[-1] == "url")
-
-
 def editor_url_error(path, value):
     if path == PROXY_URL:
         return next(iter(AgentProxyConfig(url=value).validate(editing=True)), None)
-    if guarded_editor_url(path) and value:
+    rel = external(path)
+    if value and rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and rel[2] == "url":
         try:
             (agy_endpoint_base if path[-2] == "agy" else http_endpoint)(value)
         except ValueError as exc:
@@ -673,14 +669,10 @@ def editor_url_error(path, value):
     return None
 
 
-def editor_mask(path, value):
-    if guarded_editor_url(path):
-        # A valid-looking prefix can become userinfo once the paste includes @.
-        valid = not editor_url_error(path, value)
-        return lambda text: not valid or text != value
+def editor_mask(path) -> bool:
     if path == ("agents", "proxy", "username") or path[-1] == "provider_options":
         return False
-    return secret(path)
+    return path == PROXY_URL or secret(path)
 
 
 def parse_value(text, current):
@@ -1081,7 +1073,7 @@ def edit(config, *, project=None):
             elif key == curses.KEY_END:
                 offset = max(0, len(lines) - page)
 
-    def input_value(screen, label, initial, hidden=False, *, allow_tabs=False):
+    def input_value(screen, label, initial, hidden: bool = False, *, allow_tabs=False):
         value, cursor, scroll = initial, len(initial), 0
         explanation = label + ". Enter accepts. Esc restores the previous value. Ctrl-U clears. Home, End, Left, Right, Backspace and Delete edit at the cursor. The < and > markers show text outside the visible field."
         if allow_tabs:
@@ -1096,8 +1088,7 @@ def edit(config, *, project=None):
                 height, width = screen.getmaxyx()
                 usable = height >= 8 and width >= 40
                 available = max(1, width - 12)
-                masked = hidden(value) if callable(hidden) else hidden
-                shown = "*" * len(value) if masked else value.replace("\t", "⇥")
+                shown = "*" * len(value) if hidden else value.replace("\t", "⇥")
                 columns = [0]
                 for character in shown:
                     columns.append(columns[-1] + character_width(character))
@@ -1839,7 +1830,7 @@ def edit(config, *, project=None):
                     initial = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
                     displayed = (*path, name)
                     changed = input_value(screen, " / ".join(label_for(part, displayed[:index]) for index, part in enumerate(displayed)),
-                                          initial, editor_mask(full, value), allow_tabs=full == (*USAGE_PATH, "command"))
+                                          initial, editor_mask(full), allow_tabs=full == (*USAGE_PATH, "command"))
                     if changed is not None:
                         try:
                             parsed = parse_value(changed, value)

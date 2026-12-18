@@ -52,10 +52,11 @@ terminals and keeps the terminal's background.
 | F1 | Keyboard help inside an editor |
 
 API keys, tracker and Telegram tokens, proxy passwords and external provider
-endpoint and model environment maps stay masked. The proxy username is
-visible in its editor. Proxy and external API URL editors show valid prefilled
-URLs and mask edits until accepted. Use the separate username and password fields
-for proxy credentials.
+endpoint and model environment maps stay masked. The HTTP proxy URL stays
+masked in its editor and appears in the menu summary once accepted. Use the
+separate username and password fields for proxy credentials. The username is
+visible in its editor. External API URLs are visible throughout editing. Enter
+validates them before updating the draft.
 
 The Codex **Provider options** and **Config** editors show all text, including
 incomplete JSON and literal header values. Enter checks JSON syntax and object

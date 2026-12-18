@@ -793,27 +793,34 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertNotIn("do-not-draw-paste", drawn)
         self.assertEqual(config.host.notifications.telegram_token, "do-not-draw-this")
 
-    def test_proxy_endpoint_editor_masks_credentials_before_accepting_the_value(self):
-        """Even an incomplete paste with no @ must stay masked and out of the draft."""
+    def test_proxy_endpoint_editor_masks_every_edit_and_rejects_pasted_credentials(self):
+        """Hide the proxy URL throughout editing and show accepted ordinary URLs in the summary."""
         import curses
         config = Config()
         endpoint = 'http://visible.example:8082'
+        updated = 'http://new-proxy.example:8080'
         config.agents.proxy.url = endpoint
         open_proxy = [*select('agents'), '\n', *select('proxy', ('agents',)), '\n']
         open_url = [*select('url', ('agents', 'proxy')), '\n']
         for pasted in ('http://some-user:secret-paste', 'http://some-user:secret-paste@proxy.example'):
             with self.subTest(pasted=pasted):
                 edited, screen = self.edit(config, [*open_proxy, *open_url, '\x15', *pasted, '\n', '\n',
-                                                    '\x1b', '\x1b', '\x1b', curses.KEY_END, curses.KEY_UP, '\n'])
+                                                    '\x15', *updated, '\n',
+                                                    '\x1b', '\x1b', curses.KEY_END, curses.KEY_UP, '\n'])
                 drawn = '\n'.join(screen.drawn)
                 fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
-                self.assertIn(endpoint, fields[0])
-                self.assertIn(endpoint, fields[-1])
-                self.assertTrue(any("****" in field for field in fields))
+                for field in fields:
+                    self.assertRegex(field, r"^Value: \[ [*]* +\] *$")
+                self.assertIn('*' * len(endpoint), fields[0])
+                self.assertEqual(fields[len(pasted) + 2], fields[0])
+                self.assertIn('*' * len(updated), fields[-1])
                 self.assertNotIn('secret-paste', drawn)
                 self.assertNotIn('some-user', drawn)
                 self.assertIn('Agent HTTP proxy needs an http://host[:port] URL.', drawn)
-                self.assertEqual(edited.config.agents.proxy.url, endpoint)
+                summaries = '\n'.join(frame for frame in screen.frames if not frame.startswith("Edit "))
+                self.assertIn(endpoint, summaries)
+                self.assertIn(updated, summaries)
+                self.assertEqual(edited.config.agents.proxy.url, updated)
 
     def test_proxy_credentials_have_distinct_editor_visibility(self):
         """Edit the username in the clear while keeping the summary and password masked."""

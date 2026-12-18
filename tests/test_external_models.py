@@ -718,8 +718,8 @@ class ExternalModelTests(unittest.TestCase):
                 saved_text = json.dumps(getattr(loaded.agents.external_apis['deepseek'].codex, field))
                 self.assertTrue(any(saved_text in frame for frame in reopened.frames if frame.startswith('Edit ')))
 
-    def test_external_url_edits_mask_partial_pastes_and_reject_credentials_and_queries(self):
-        """All external endpoints hide ambiguous URL prefixes and retain valid drafts after rejection."""
+    def test_external_url_edits_are_visible_and_reject_credentials_and_queries(self):
+        """Show every edit for all four endpoints and keep rejected text out of the draft."""
         config = rich_config()
         provider = config.agents.external_apis['deepseek']
         previous = 'https://visible.example/api'
@@ -739,14 +739,16 @@ class ExternalModelTests(unittest.TestCase):
                         '\x15', *updated, '\n', '\n', '\x1b', *save,
                     ])
                     fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
-                    self.assertIn(previous, fields[0])
-                    self.assertIn('****', fields[len(pasted) + 1])
-                    self.assertEqual(fields[len(pasted) + 2], fields[0])
-                    self.assertIn(updated, fields[-1])
-                    drawn = '\n'.join(screen.drawn)
+                    visible = [field.partition("[")[2].rpartition("]")[0].strip() for field in fields]
+                    self.assertEqual(visible, [
+                        previous, *(pasted[:n] for n in range(len(pasted) + 1)),
+                        previous, *(updated[:n] for n in range(len(updated) + 1)), updated,
+                    ])
+                    summaries = '\n'.join(frame for frame in screen.frames if not frame.startswith("Edit "))
                     for marker in markers:
-                        self.assertNotIn(marker, drawn)
-                    self.assertIn('without credentials, query or fragment', ' '.join(drawn.split()))
+                        self.assertNotIn(marker, summaries)
+                    self.assertIn(updated, summaries)
+                    self.assertIn('without credentials, query or fragment', ' '.join(screen.drawn))
                     self.assertEqual(getattr(edited.config.agents.external_apis['deepseek'], cli).url, updated)
 
     def test_endpoint_environment_stays_masked_after_cancelling_an_edit(self):

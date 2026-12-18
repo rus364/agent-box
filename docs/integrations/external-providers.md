@@ -6,9 +6,10 @@ each CLI you intend to use. Under **Models**, use **Sync all models from API** f
 the entire catalog. To select individual IDs, use **Add from provider list** or
 **Add model**, edit its fields, then **Use as default**. One model list serves
 all configured CLIs. Each CLI has its own endpoint and there is one key per named
-connection. Enter HTTP(S) URLs without credentials, queries or fragments. The
-editor shows valid prefilled URLs and masks edits until accepted. Enable the
-connection and save. New connections start disabled.
+connection. All four URL editors show text as you enter it. Press Enter to
+validate the URL and update the draft. Use HTTP(S) URLs without credentials,
+queries or fragments. Enable the connection and save. New connections start
+disabled.
 
 ## Provider model lists
 
