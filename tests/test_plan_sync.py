@@ -1519,6 +1519,41 @@ sys.exit(fixture["exit_code"])
         self.assertEqual((base / "description").read_bytes(), body.encode())
         self.assertFalse((base / "journal").exists())
 
+    def test_failed_reconciliation_delivery_keeps_directories_for_retry(self):
+        """A failed report delivery preserves the receipt needed to clean up after retry."""
+        base = Path(self.directory.name)
+        recovery = {"provider": "mcode"}
+        directories = {"private": base / "agent-box-api-fixture", "capture": base / "agent-box-run-fixture"}
+        for kind, path in directories.items():
+            path.mkdir(mode=0o700)
+            info = path.stat()
+            recovery.update({f"{kind}_dir": str(path), f"{kind}_identity": [info.st_dev, info.st_ino]})
+        plan_sync.save(self.root, self.task, self.sync_scope,
+                       {"status": "RUNNING", "backend": "managed", "recovery": recovery})
+        self.report.write_text("Checked tracker writes.\nSync: UNCHANGED\n")
+
+        def fail_delivery(*args, **kwargs):
+            pending = plan_sync.last_result(self.root, self.task, self.sync_scope)
+            self.assertEqual(pending["status"], "RUNNING")
+            self.assertEqual(pending["recovery"], recovery)
+            raise AgentBoxError("summary unavailable")
+
+        with patch.object(plan_sync, "prepare_report", side_effect=fail_delivery):
+            with self.assertRaisesRegex(AgentBoxError, "delivery failed.*summary unavailable"):
+                self.run_workflow("sync", "1", "--reconcile", str(self.report))
+        pending = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual(pending["status"], "ERROR")
+        self.assertEqual(pending["recovery"], recovery)
+        self.assertTrue(all(path.is_dir() for path in directories.values()))
+        with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
+            self.run_workflow("sync", "1", "--managed")
+
+        result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+        self.assertEqual(result["status"], "UNCHANGED")
+        self.assertNotIn("recovery", result)
+        self.assertNotIn("recovery", plan_sync.last_result(self.root, self.task, self.sync_scope))
+        self.assertFalse(any(path.exists() for path in directories.values()))
+
     def test_reconciliation_preserves_a_replacement_temporary_directory(self):
         """A stale recovery path cannot authorize removing a different directory."""
         private = Path(self.directory.name) / "agent-box-api-fixture"
@@ -1767,7 +1802,7 @@ sys.exit(fixture["exit_code"])
         for provider, model in (("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
             issues = [{"category": "operation_failed", "tool": "history"}]
             if provider == "agy":
-                issues.append({"category": "permission_denied"})
+                issues.append({"category": "out_of_scope", "tool": "private-tool"})
             issues.append({"category": "operation_incomplete", "tool": "history"})
             for interruption in ("timeout", "interrupted", "launcher-lost"):
                 scope = {}
@@ -1796,7 +1831,7 @@ sys.exit(fixture["exit_code"])
                     self.assertEqual(saved["status"], "RUNNING" if interruption == "launcher-lost" else "ERROR")
                     self.assertEqual(saved["confirmed_updates"], confirmed)
                     self.assertEqual(saved["provider_tool_issues"], issues)
-                    for hidden in ("private-argument", "private-tool", "Private provider report", body, journal, "truncated"):
+                    for hidden in ("private-argument", "Private provider report", body, journal, "truncated"):
                         self.assertNotIn(hidden, repr(saved))
                     self.assertNotIn("report", saved)
                     if interruption == "launcher-lost":

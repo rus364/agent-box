@@ -998,7 +998,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         raise ValueError
     if write and (base != root or not any(
             root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):
-        refused = relative.as_posix()
+        refused = "outside the checkout" if base != root else relative.as_posix()
         raise ScopeRejection("path_outside_scope", path=refused if _safe_diagnostic_path(refused) else "invalid path")
     # The same entry can have another spelling on a case-insensitive mount.
     # Compare identities before descending into a directory or changing a leaf.

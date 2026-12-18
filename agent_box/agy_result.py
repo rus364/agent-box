@@ -5,6 +5,7 @@ import re
 from .provider_runner import (
     HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
 )
+from .role_tools import DIAGNOSTIC_TOOLS
 
 
 COUNTERS = {
@@ -64,9 +65,18 @@ def _zero_usage(usage):
         type(count) is int and count == 0 for count in usage.values())
 
 
-def _note_permission_denials(result, metadata):
-    if result.get("permission_denials"):
-        note_tool_issue(metadata, "permission_denied")
+def _note_permission_denials(result, metadata, allowed):
+    denials = result.get("permission_denials")
+    if not isinstance(denials, list):
+        if denials:
+            note_tool_issue(metadata, "permission_denied")
+        return
+    scoped = DIAGNOSTIC_TOOLS if allowed is None else {name.removeprefix("mcp__scope__") for name in allowed}
+    for entry in denials[:20]:
+        name = entry.get("tool_name") if isinstance(entry, dict) else None
+        category = ("out_of_scope" if isinstance(name, str) and name.removeprefix("mcp__scope__") not in scoped
+                    else "permission_denied")
+        note_tool_issue(metadata, category, name)
 
 
 def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, denial=False, on_denied_report=None):
@@ -109,7 +119,7 @@ def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, 
     return response
 
 
-def json_message(output, exit_code, stderr, metadata, *, on_denied_report=None):
+def json_message(output, exit_code, stderr, metadata, *, on_denied_report=None, allowed=None):
     """The non-streaming envelope cannot attest to pre-work rejection after initialization."""
     try:
         result = json.loads(output)
@@ -117,7 +127,7 @@ def json_message(output, exit_code, stderr, metadata, *, on_denied_report=None):
         result = None
     if not isinstance(result, dict):
         invalid("envelope", "Antigravity did not return a JSON result")
-    _note_permission_denials(result, metadata)
+    _note_permission_denials(result, metadata, allowed)
     return _accept(result, exit_code, stderr, metadata, source="stdout.response",
                    initial_turns=0 if result.get("conversation_id") == "" else None,
                    on_denied_report=on_denied_report)
@@ -160,7 +170,7 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                     invalid("stream", "Antigravity result has the wrong conversation")
                 if conversation is None and result.get("status") == "SUCCESS":
                     invalid("stream", "Antigravity success has no matching initialization")
-                _note_permission_denials(result, metadata)
+                _note_permission_denials(result, metadata, allowed)
             elif kind == "step_update" and conversation:
                 step = event.get("step_update")
                 if not isinstance(step, dict) or step.get("conversation_id") != conversation:

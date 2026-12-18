@@ -340,7 +340,7 @@ class MiniMaxTests(unittest.TestCase):
                 self.assertNotIn(secret, private)
 
     def test_scope_refusals_hide_protected_and_malformed_paths_and_report_move_destination(self):
-        """Denied operations reveal only a safe, base-relative path or a fixed reason."""
+        """Denied operations reveal only a safe checkout-relative path or a fixed marker."""
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             root = base / "checkout"
@@ -357,7 +357,7 @@ class MiniMaxTests(unittest.TestCase):
                 ("inspect_path", {"entry": str(protected / "private-entry")}, "protected path"),
                 ("inspect_path", {"entry": "../private-neighbor"}, "protected path"),
                 ("save_file", {"entry": ".agent-box.json", "text": "private body"}, "protected path"),
-                ("save_file", {"entry": str(evidence / "page.txt"), "text": "private body"}, "page.txt"),
+                ("save_file", {"entry": str(evidence / "page.txt"), "text": "private body"}, "outside the checkout"),
                 ("save_file", {"entry": "docs/café.txt", "text": "private body"}, "docs/café.txt"),
                 ("save_file", {"entry": nonprintable, "text": "private body"}, "invalid path"),
                 ("save_file", {"entry": long_path, "text": "private body"}, "invalid path"),

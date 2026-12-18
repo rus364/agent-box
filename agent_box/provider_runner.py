@@ -691,7 +691,8 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
     metadata = metadata if metadata is not None else {}
     if provider == "agy":
         from .agy_result import json_message
-        return json_message(output, returncode, stderr, metadata, on_denied_report=on_denied_report)
+        return json_message(output, returncode, stderr, metadata, on_denied_report=on_denied_report,
+                            allowed=scope_tools)
     result = _claude_envelope(output, metadata, scope_tools) if provider == "claude" else None
     if result is not None:
         metadata.update(response_metadata(result, model_usage=result.get("modelUsage")))

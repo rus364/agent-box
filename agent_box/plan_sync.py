@@ -314,16 +314,15 @@ def outcome(report, *, reconciliation=False):
 
 
 def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
-    # Reconciliation already merged the recovered evidence; the directories
-    # it came from go only once the delivered result no longer needs them.
-    recovery = result.pop("recovery", None) if reconciliation else None
     if not native_result(result):
         # A killed summary scout must leave the original recoverable. Even
         # REQUIRED allows a new writer, so publish it only with the delivery.
         save(root, task, scope, {**result, "status": "RUNNING"})
         prepare_report(root, config, result, reconciliation=reconciliation)
-    save(root, task, scope, result)
-    if isinstance(recovery, dict):
+    # A failed delivery must retain the directory identities for the next reconciliation.
+    delivered = {key: value for key, value in result.items() if key != "recovery"} if reconciliation else result
+    save(root, task, scope, delivered)
+    if reconciliation and isinstance(recovery := result.pop("recovery", None), dict):
         from .provider_runner import cleanup_sync_recovery
         cleanup_sync_recovery(recovery)
 

@@ -120,6 +120,28 @@ class AntigravityResultTests(unittest.TestCase):
                 self.assertEqual(metadata["provider_tool_issues"], [{"category": "out_of_scope", **expected}])
                 self.assertNotIn("private tracker contents", repr(metadata))
 
+    def test_terminal_denials_keep_only_bounded_tool_identifiers(self):
+        """A terminal refusal identifies the attempted tool without exposing its arguments."""
+        names = ["mcp__scope__tracker", "inspect_path", "save_file", "private-tool", "unsafe\nname"]
+        denials = [dict(tool_name=name, tool_input={"task": "private tracker contents"}) for name in names]
+        denials += [denials[0]] * (20 - len(denials)) + [{"tool_name": "ignored-tool"}]
+        terminal = dict(status="SUCCESS", response="Sync: UNCHANGED", num_turns=1, usage=USAGE,
+                        permission_denials=denials)
+        answer = dict(step_type="agent_response", state="DONE", step_index=1)
+        metadata = {}
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            agy_result.final_message(events(steps=[answer], result=terminal), 0, "", ROUTE["model"],
+                                     "/private/work", {"inspect_path", "tracker"}, metadata)
+        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(metadata["provider_tool_issues"], [
+            {"category": "permission_denied", "tool": "tracker"},
+            {"category": "permission_denied", "tool": "inspect_path"},
+            {"category": "out_of_scope", "tool": "save_file"},
+            {"category": "out_of_scope", "tool": "private-tool"},
+            {"category": "out_of_scope"},
+        ])
+        self.assertNotIn("private tracker contents", repr(metadata))
+
     def test_json_envelope_reads_structured_output_and_rejects_errors(self):
         """JSON support preserves generated data and still honors the terminal status."""
         report = dict(status="SUCCESS", response="", structured_output={"result": "value"}, num_turns=1)
@@ -127,6 +149,11 @@ class AntigravityResultTests(unittest.TestCase):
                          {"result": "value"})
         with self.assertRaises(provider_runner.ProviderFailure):
             provider_runner.parse_result("agy", 0, json.dumps(dict(report, status="ERROR")), "")
+        denied = dict(report, permission_denials=[{"tool_name": "mcp__scope__inspect_path"}])
+        metadata = {}
+        with self.assertRaises(provider_runner.ProviderFailure):
+            provider_runner.parse_result("agy", 0, json.dumps(denied), "", metadata=metadata)
+        self.assertEqual(metadata["provider_tool_issues"], [{"category": "permission_denied", "tool": "inspect_path"}])
 
     def test_only_matching_first_request_rejections_can_retry(self):
         """Code and status alone cannot authorize a retry after output or tool activity."""
