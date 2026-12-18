@@ -672,101 +672,51 @@ class ExternalModelTests(unittest.TestCase):
         self.assertEqual(saved['auto_compact_token_limit'], 524288)
         self.assertNotEqual(config.agents.external_apis['deepseek'].models['v4-pro']['codex']['metadata'], updated)
 
-    def test_provider_options_show_references_and_mask_literal_headers(self):
-        """Recognized settings stay readable while pasted literal headers and unclassified data stay private."""
-        config = rich_config()
-        provider = config.agents.external_apis['deepseek']
-        ordinary = {
-            'query_params': {'api-version': 'v1'}, 'env_http_headers': {'X-Site': 'SITE_HEADER'},
-            'request_max_retries': 2, 'stream_max_retries': 3, 'stream_idle_timeout_ms': 300000,
-            'websocket_connect_timeout_ms': 2000, 'supports_websockets': True,
-        }
-        provider.codex.provider_options = ordinary
-        path = ('agents', 'external_apis', 'deepseek', 'codex', 'provider_options')
-        opened = self.walk(config, path)
-        saved = [*['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n']
-        private = 'private-provider-value'
-        for options in (
-            {'http_headers': {'X-Tenant': private}},
-            {'extra_options': {'X-Tenant': private}},
-            {'extra_option': private},
-            {'query_params': {'nested': {'X-Tenant': private}}},
-            {'request_max_retries': private},
-        ):
-            with self.subTest(option=next(iter(options))):
-                pasted = json.dumps(ordinary | options)
-                keys = [*opened, '\x15', *pasted, '\x1b', '\n', '\x1b', *saved]
-                screen = menu_tests.Screen(keys, sizes=[(24, 340)])
-                edited, _ = menu_tests.ConfigMenuTests().edit(config, keys, screen=screen)
-                self.assertEqual(edited.config.agents.external_apis['deepseek'].codex.provider_options, ordinary)
-                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
-                self.assertIn(json.dumps(ordinary), fields[0])
-                self.assertIn('*' * len(pasted), fields[-2])
-                self.assertEqual(fields[-1], fields[0])
-                self.assertNotIn(private, '\n'.join(screen.drawn))
-
-        provider.codex.provider_options = ordinary | {'http_headers': {'X-Tenant': 'private-header-value'}}
-        _, screen = menu_tests.ConfigMenuTests().edit(config, [*opened, *['\x1b'] * (len(path) + 1)])
-        drawn = '\n'.join(screen.drawn)
-        self.assertIn('****', drawn)
-        self.assertNotIn('private-header-value', drawn)
-        self.assertNotIn('SITE_HEADER', drawn)
-
-    def test_renaming_a_literal_header_key_does_not_unmask_the_editor_or_summary(self):
-        """A key typo must keep a prefilled credential private through save and reopen."""
-        config = rich_config()
-        provider = config.agents.external_apis['deepseek']
-        headers = {'X-Site': 'private-header-value'}
-        provider.codex.provider_options = {'http_headers': headers}
-        path = ('agents', 'external_apis', 'deepseek', 'codex', 'provider_options')
-        remove_s = [curses.KEY_HOME, *[curses.KEY_RIGHT] * len('{"http_header'), curses.KEY_DC]
-        edited, screen = menu_tests.ConfigMenuTests().edit(config, [
-            *self.walk(config, path), *remove_s, '\x1b', '\n',
-            *remove_s, '\n', *['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n',
-        ])
-        with tempfile.TemporaryDirectory() as tmp:
-            config_path = Path(tmp) / 'config.json'
-            save_config(edited.config, config_path)
-            loaded = load_config(config_path)
-        self.assertEqual(loaded.agents.external_apis['deepseek'].codex.provider_options, {'http_header': headers})
-        to_query_params = [curses.KEY_HOME, curses.KEY_RIGHT, curses.KEY_RIGHT,
-                           *[curses.KEY_DC] * len('http_header'), *'query_params']
-        _, reopened = menu_tests.ConfigMenuTests().edit(loaded, [
-            *self.walk(loaded, path), *to_query_params, *['\x1b'] * (len(path) + 1),
-        ])
-        for view in (screen, reopened):
-            fields = [frame.splitlines()[3] for frame in view.frames if frame.startswith("Edit ")]
-            self.assertTrue(fields)
-            self.assertTrue(all('****' in field for field in fields))
-            self.assertNotIn('private-header-value', '\n'.join(view.drawn))
-
-    def test_provider_options_keep_rejected_auth_fields_masked(self):
-        """Pasted Codex auth options stay private and leave the previous draft value available."""
-        config = rich_config()
-        path = ('agents', 'external_apis', 'deepseek', 'codex', 'provider_options')
-        ordinary = {
-            'query_params': {'v': '1'}, 'env_http_headers': {'X-Site': 'SITE_HEADER'}, 'request_max_retries': 2,
-        }
-        config.agents.external_apis['deepseek'].codex.provider_options = ordinary
-        opened = self.walk(config, path)
-        for field, value, private in (
-            ('experimental_bearer_token', 'private-bearer-value', 'private-bearer-value'),
-            ('auth', {'command': 'private-auth-command'}, 'private-auth-command'),
-        ):
-            with self.subTest(field=field):
-                pasted = json.dumps(ordinary | {field: value})
-                edited, screen = menu_tests.ConfigMenuTests().edit(config, [
-                    *opened, '\x15', *pasted, '\n', '\n', '\x1b',
+    def test_codex_json_fields_are_visible_through_edit_cancel_and_reload(self):
+        """Native JSON stays readable while typing, including literal options and header references."""
+        cases = (
+            ('provider_options', {'query_params': {'version': 'v1'}}, {
+                'http_headers': {'X-Site': 'literal-site'},
+                'env_http_headers': {'X-Tenant': 'TENANT_HEADER'},
+                'extra_option': 'native-value',
+            }),
+            ('config', {'web_search': 'live'}, {
+                'web_search': 'cached', 'features': {'unified_exec': True},
+            }),
+        )
+        for field, previous, updated in cases:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                config = rich_config()
+                setattr(config.agents.external_apis['deepseek'].codex, field, previous)
+                path = ('agents', 'external_apis', 'deepseek', 'codex', field)
+                pasted = json.dumps(updated)
+                incomplete = pasted[:-1]
+                keys = [
+                    *self.walk(config, path), '\x15', *pasted, '\x1b', '\n',
+                    '\x15', *incomplete, '\n', '\n', '\x15', *pasted, '\n',
                     *['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n',
-                ])
-                self.assertEqual(edited.config.agents.external_apis['deepseek'].codex.provider_options, ordinary)
-                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
-                self.assertIn(json.dumps(ordinary), fields[0])
-                self.assertIn('****', fields[-2])
-                self.assertEqual(fields[-1], fields[0])
-                drawn = '\n'.join(screen.drawn)
-                self.assertNotIn(private, drawn)
-                self.assertIn('without launcher-owned API/auth/Remote Control fields', ' '.join(drawn.split()))
+                ]
+                screen = menu_tests.Screen(keys, sizes=[(24, 200)])
+                edited, _ = menu_tests.ConfigMenuTests().edit(config, keys, screen=screen)
+                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith('Edit ')]
+                self.assertIn(json.dumps(previous), fields[0])
+                self.assertEqual(fields.count(fields[0]), 3)
+                self.assertTrue(any(incomplete + ' ' in field_text for field_text in fields))
+                self.assertEqual(sum(pasted in field_text for field_text in fields), 2)
+                self.assertIn("Expecting ',' delimiter", '\n'.join(screen.drawn))
+                if field == 'provider_options':
+                    summaries = '\n'.join(frame for frame in screen.frames if not frame.startswith('Edit '))
+                    self.assertNotIn('literal-site', summaries)
+
+                config_path = Path(tmp) / 'config.json'
+                save_config(edited.config, config_path)
+                loaded = load_config(config_path)
+                self.assertEqual(getattr(loaded.agents.external_apis['deepseek'].codex, field), updated)
+                keys = [*self.walk(loaded, path), *['\x1b'] * (len(path) + 1)]
+                screen = menu_tests.Screen(keys, sizes=[(24, 200)])
+                _, reopened = menu_tests.ConfigMenuTests().edit(loaded, keys, screen=screen)
+                saved_text = json.dumps(getattr(loaded.agents.external_apis['deepseek'].codex, field))
+                self.assertTrue(any(saved_text in frame for frame in reopened.frames if frame.startswith('Edit ')))
 
     def test_external_url_edits_mask_partial_pastes_and_reject_credentials_and_queries(self):
         """All external endpoints hide ambiguous URL prefixes and retain valid drafts after rejection."""
@@ -798,79 +748,6 @@ class ExternalModelTests(unittest.TestCase):
                         self.assertNotIn(marker, drawn)
                     self.assertIn('without credentials, query or fragment', ' '.join(drawn.split()))
                     self.assertEqual(getattr(edited.config.agents.external_apis['deepseek'], cli).url, updated)
-
-    def test_codex_session_json_masks_rejected_options_and_keeps_valid_edits_readable(self):
-        """Reserved API options and rejected JSON keys stay out of every editor frame and error."""
-        config = rich_config()
-        provider = config.agents.external_apis['deepseek']
-        previous = {'web_search': 'live'}
-        updated = {'web_search': 'cached'}
-        provider.codex.config = previous
-        path = ('agents', 'external_apis', 'deepseek', 'codex', 'config')
-        opened = self.walk(config, path)
-        save = [*['\x1b'] * 4, curses.KEY_END, curses.KEY_UP, '\n']
-        for invalid, marker in (
-            (previous | {'model_providers': {'override': {'experimental_bearer_token': 'private-bearer'}}},
-             'private-bearer'),
-            ({'private-json-key-\ud800': True}, 'private-json-key'),
-        ):
-            with self.subTest(marker=marker):
-                pasted = json.dumps(invalid)
-                replacement = json.dumps(updated)
-                edited, screen = menu_tests.ConfigMenuTests().edit(config, [
-                    *opened, '\x15', *pasted, '\n', '\n',
-                    '\x15', *replacement, '\x1b', '\n',
-                    '\x15', *replacement, '\n', '\n', '\x1b', *save,
-                ])
-                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
-                self.assertIn(json.dumps(previous), fields[0])
-                self.assertIn('****', fields[len(pasted) + 1])
-                self.assertEqual(fields[len(pasted) + 2], fields[0])
-                self.assertIn(replacement, fields[len(pasted) + len(replacement) + 3])
-                self.assertEqual(fields[len(pasted) + len(replacement) + 4], fields[0])
-                self.assertIn(replacement, fields[-1])
-                drawn = '\n'.join(screen.drawn)
-                self.assertNotIn(marker, drawn)
-                self.assertIn('Invalid Codex config.', drawn)
-                self.assertEqual(edited.config.agents.external_apis['deepseek'].codex.config, updated)
-
-    def test_codex_json_editors_mask_and_reject_duplicate_keys(self):
-        """Ambiguous native JSON stays private and reopening restores the last valid draft."""
-        cases = (
-            ('provider_options', {'env_http_headers': {'X-Site': 'SITE_HEADER'}},
-             '{"env_http_headers":{"Authorization":"PRIVATE_AUTH_REF"},'
-             '"env_http_headers":{"X-Next":"NEXT_HEADER"}}',
-             ('Authorization', 'PRIVATE_AUTH_REF'),
-             {'query_params': {'api-version': 'v2'}, 'env_http_headers': {'X-Next': 'NEXT_HEADER'}}),
-            ('config', {'web_search': 'live'},
-             '{"web_search":"cached","items":[{"private-json-key":"first","private-json-key":"last"}]}',
-             ('private-json-key',),
-             {'web_search': 'cached', 'features': {'unified_exec': True}}),
-        )
-        for field, previous, pasted, markers, updated in cases:
-            with self.subTest(field=field):
-                config = rich_config()
-                setattr(config.agents.external_apis['deepseek'].codex, field, previous)
-                path = ('agents', 'external_apis', 'deepseek', 'codex', field)
-                replacement = json.dumps(updated)
-                edited, screen = menu_tests.ConfigMenuTests().edit(config, [
-                    *self.walk(config, path), '\x15', *pasted, '\n', '\n',
-                    '\x15', *pasted, '\x1b', '\n',
-                    '\x15', *replacement, '\n', '\n', '\x1b',
-                    *['\x1b'] * (len(path) - 1), curses.KEY_END, curses.KEY_UP, '\n',
-                ])
-
-                fields = [frame.splitlines()[3] for frame in screen.frames if frame.startswith("Edit ")]
-                self.assertIn(json.dumps(previous), fields[0])
-                self.assertEqual(fields.count(fields[0]), 3)
-                masked = '*' * len(pasted)
-                self.assertEqual(sum(masked in field for field in fields), 2)
-                self.assertIn(replacement, fields[-1])
-                drawn = '\n'.join(screen.drawn)
-                self.assertIn('Invalid Codex JSON. Each object needs unique keys.', drawn)
-                for marker in markers:
-                    self.assertNotIn(marker, drawn)
-                self.assertEqual(getattr(edited.config.agents.external_apis['deepseek'].codex, field), updated)
 
     def test_endpoint_environment_stays_masked_after_cancelling_an_edit(self):
         """A saved or pasted endpoint environment value stays private through reopening."""

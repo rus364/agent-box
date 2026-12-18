@@ -530,10 +530,11 @@ class ConfigMenuTests(unittest.TestCase):
         """Creating, grouping and editing a named command never runs it or queries quota."""
         import curses
         from agent_box import usage
+        from agent_box.config import load_config, save_config
 
         enter = [*select("usage"), "\n", curses.KEY_END, "\n"]
         save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
-        create = [curses.KEY_END, "\n", *"Builds", "\n", *"echo private-builds", "\n"]
+        create = [curses.KEY_END, "\n", *"Buil\tds", "\n", *"echo\tprivate-builds", "\n"]
         config = Config()
         with (patch.object(usage, "run_custom_command") as run,
               patch.object(usage, "usage_snapshot") as fetch):
@@ -542,15 +543,21 @@ class ConfigMenuTests(unittest.TestCase):
             self.assertEqual(config.agents.claude.statusline.usage_layout, {})
 
             created, screen = self.edit(config, [*enter, *create, *save])
-            blocks = created.config.agents.claude.statusline
+            with tempfile.TemporaryDirectory() as tmp:
+                config_path = Path(tmp) / "config.json"
+                save_config(created.config, config_path)
+                loaded = load_config(config_path)
+            blocks = loaded.agents.claude.statusline
             key, = blocks.usage_layout["commands"]
-            self.assertEqual(blocks.usage_layout["commands"][key]["enabled"], False)
+            self.assertEqual(blocks.usage_layout["commands"][key],
+                             {"name": "Builds", "command": "echo\tprivate-builds", "enabled": False})
             editor = "Edit One-line shell command"
-            self.assertTrue(any(frame.startswith(editor) and "echo private-builds" in frame for frame in screen.frames))
+            self.assertTrue(any(frame.startswith(editor) and "echo⇥private-builds" in frame for frame in screen.frames))
+            self.assertFalse(any("\t" in frame for frame in screen.frames))
             self.assertFalse(any("private-builds" in frame for frame in screen.frames if not frame.startswith(editor)))
 
             last = [curses.KEY_END, curses.KEY_UP, "\n"]
-            grouped, _ = self.edit(created.config, [
+            grouped, _ = self.edit(loaded, [
                 *enter, *last, "\n", curses.KEY_DOWN, "\n", curses.KEY_END, "\n", "\x15", *"#123456", "\n",
                 curses.KEY_DOWN, "\n", curses.KEY_END, "\n", *"Team", "\n", *save,
             ])
@@ -564,11 +571,12 @@ class ConfigMenuTests(unittest.TestCase):
                 curses.KEY_DOWN, "\n", *[curses.KEY_BACKSPACE] * len("private-builds"), *"reports", "\n",
                 curses.KEY_HOME, "\n", "\x1b", "\x1b", *save,
             ])
-            self.assertTrue(any(frame.startswith(editor) and "echo private-builds" in frame for frame in screen.frames))
-            self.assertFalse(any("echo reports" in frame for frame in screen.frames if not frame.startswith(editor)))
+            self.assertTrue(any(frame.startswith(editor) and "echo⇥private-builds" in frame for frame in screen.frames))
+            self.assertFalse(any("echo⇥reports" in frame for frame in screen.frames if not frame.startswith(editor)))
             layout = renamed.config.agents.claude.statusline.usage_layout
-            self.assertEqual(layout["commands"][key], {"name": "Reports", "command": "echo reports", "enabled": False})
+            self.assertEqual(layout["commands"][key], {"name": "Reports", "command": "echo\treports", "enabled": False})
             self.assertEqual(layout["groups"], {"Team": [key]})
+            self.assertEqual(layout["colors"], {key: "#123456"})
 
             removed, _ = self.edit(renamed.config, [
                 *enter, *last, "\n", curses.KEY_END, "\n", curses.KEY_END, "\n", *save,
@@ -578,6 +586,44 @@ class ConfigMenuTests(unittest.TestCase):
             self.assertEqual(reset.config.agents.claude.statusline.usage_layout, {})
             run.assert_not_called()
             fetch.assert_not_called()
+
+    def test_custom_usage_editor_preserves_embedded_tabs(self):
+        """The structured command keeps the shell text typed into the shared editor."""
+        import curses
+
+        command = "printf 'A\tB'"
+        result, screen = self.edit(Config(), [
+            *select("usage"), "\n", *select("command", ("usage",)), "\n", *command, "\n",
+            "\x1b", curses.KEY_END, curses.KEY_UP, "\n",
+        ])
+        reloaded = Config.from_dict(result.config.to_dict())
+        self.assertEqual(reloaded.agents.claude.statusline.command, command)
+        self.assertIn("printf 'A⇥B'", "\n".join(screen.drawn))
+        self.assertNotIn("\t", "\n".join(screen.drawn))
+
+    def test_new_named_commands_receive_distinct_colors_and_default_resets_the_selected_color(self):
+        """Disabled commands occupy palette colors and Default restores magenta for one command."""
+        import curses
+        from agent_box.usage_config import Layout
+        from agent_box.usage_display import CUSTOM
+
+        enter = [*select("usage"), "\n", curses.KEY_END, "\n"]
+        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        create = [curses.KEY_END, "\n", *"Builds", "\n", *"echo 12", "\n",
+                  curses.KEY_END, "\n", *"Reports", "\n", *"echo 8", "\n"]
+        edited, _ = self.edit(Config(), [*enter, *create, *save])
+        layout = Layout(edited.config.agents.claude.statusline.usage_layout)
+        builds, reports = (key for key in layout.rows() if key in layout.commands)
+        self.assertFalse(any(row["enabled"] for row in layout.commands.values()))
+        self.assertEqual([layout.color(key) for key in (builds, reports)], [CUSTOM["magenta"], CUSTOM["green"]])
+
+        reset, _ = self.edit(edited.config, [
+            *enter, curses.KEY_END, curses.KEY_UP, "\n", curses.KEY_DOWN, "\n",
+            curses.KEY_HOME, "\n", "\x1b", *save,
+        ])
+        layout = Layout(reset.config.agents.claude.statusline.usage_layout)
+        self.assertEqual(layout.colors, {builds: "magenta"})
+        self.assertEqual(layout.color(reports), CUSTOM["magenta"])
 
     def test_group_menu_adds_members_and_dissolves_only_the_confirmed_group_in_place(self):
         """Group actions preserve command definitions, disabled slots and the order of unrelated rows."""

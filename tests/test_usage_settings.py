@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, project_config, runtime, usage
+from agent_box import cli, project_config, runtime, usage, usage_display, usage_panel
 from agent_box.config import Config, load_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.usage_config import STORAGE, Layout
@@ -40,6 +40,43 @@ class UsageSettingsTests(unittest.TestCase):
         layout.regroup("agy", "")
         self.assertEqual(layout.rows(), ["claude", "codex", "agy", "agy-third-party", "mcode", "custom"])
         self.assertNotIn(command, json.dumps(layout.to_dict()))
+
+    def test_new_command_colors_respect_existing_defaults_and_hex_overrides(self):
+        """Each new command uses a free palette slot, including when older commands are disabled."""
+        commands = {
+            "command:default": {"name": "Default", "command": "echo 1"},
+            "command:override": {"name": "Override", "command": "echo 2", "enabled": False},
+        }
+        layout = Layout({"commands": commands, "colors": {"command:override": "#C44453"}})
+        palette = usage_display.CUSTOM
+        available = [name for name in palette if name not in {"magenta", "red"}]
+        for number, color in enumerate(available, 3):
+            key = layout.add_command(f"Command {number}", f"echo {number}")
+            self.assertEqual(layout.color(key), palette[color])
+        layout = Layout(layout.to_dict())
+        self.assertEqual(len({layout.color(key) for key in layout.commands}), len(palette))
+        self.assertNotIn("command:default", layout.colors)
+        self.assertEqual(layout.colors["command:override"], "#C44453")
+
+    def test_colored_usage_stays_label_free_with_matching_overrides(self):
+        """Manually matching colors must keep the compact terminal and panel output."""
+        blocks = Config().agents.claude.statusline
+        layout = Layout({})
+        builds = layout.add_command("Builds", "echo 12")
+        reports = layout.add_command("Reports", "echo 8")
+        for key in (builds, reports):
+            layout.colors[key] = "green"
+            layout.toggle(key, vars(blocks))
+        blocks.usage_layout = layout.to_dict()
+        with (mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+              mock.patch.object(usage, "_command_usage", side_effect=lambda _, cmd, *a, **kw: (cmd.split()[-1], False)),
+              mock.patch.dict(os.environ, {}, clear=True)):
+            color = usage_display.CUSTOM["green"]
+            ansi = usage_display.ansi_color(color)
+            terminal = usage.join_segments(*(f"\x1b[{ansi}m{value}{usage_display.COLOR_OFF}" for value in ("12", "8")))
+            panel = usage.join_segments(*(f'<font color="{color}">{value}</font>' for value in ("12", "8")))
+            self.assertEqual(usage_panel.render(panel=False), (terminal, []))
+            self.assertEqual(usage_panel.render(), (panel, []))
 
     def test_sparse_saved_defaults_and_rendered_settings_round_trip(self):
         """The host and a launched session agree on the global layout and disabled defaults."""

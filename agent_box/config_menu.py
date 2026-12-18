@@ -12,7 +12,7 @@ from pathlib import Path
 from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models, speed
 from .errors import AgentBoxError
-from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, agy_endpoint_base, cli_models, cli_settings, codex_options, effective_model,
+from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, agy_endpoint_base, cli_models, cli_settings, effective_model,
                               external_model_entry, http_endpoint, model_settings, valid_model, valid_name,
                               validate_connections)
 from .model_catalog import load_model_catalogs
@@ -590,11 +590,13 @@ def help_for(path):
                 "supports_parallel_tool_calls": "Advertise parallel tool calls in the Codex model catalog.",
                 "supports_reasoning_summaries": "Advertise reasoning summaries in the Codex model catalog.",
                 "metadata": "Additional native Codex model metadata as JSON. Typed model fields cannot be overridden here; fields must be supported by your CLI.",
-                "provider_options": ("Edit native Codex model-provider JSON. Non-secret query_params, env_http_headers names, "
-                                     "and recognized numeric retry/timeout and boolean transport settings are visible. "
-                                     "Literal http_headers and unrecognized options mask the whole field. "
-                                     "Agent-box manages URL and auth settings."),
-                "config": "Native Codex session JSON, for example {\"web_search\":\"live\"}. CLI overrides win; model effort defaults apply next. Keep API, auth, catalog, Remote Control and shell environment policy outside this field. Use env or header settings for secrets, never literal secrets here.",
+                "provider_options": ("Native Codex model-provider JSON. All text is visible here, including literal headers. "
+                                     "For secret headers, use env_http_headers with names defined in endpoint env. "
+                                     "There is no generic variable expansion. Agent-box manages URL and auth settings."),
+                "config": ("Native Codex session JSON, for example {\"web_search\":\"live\"}. All text is visible here. "
+                           "Use endpoint env for secrets. There is no generic variable expansion. CLI overrides win; "
+                           "model effort defaults apply next. Keep API, auth, catalog, Remote Control and shell "
+                           "environment policy outside this field."),
                 "env": ("JSON object of per-process environment strings. Model values override endpoint values; typed effort/compact fields "
                         "and explicit effort take priority. API, auth, Remote Control and integration paths belong to agent-box. "
                         "The editor masks this map. Raw environment values stay out of argv.")}.get(path[-1])
@@ -655,90 +657,30 @@ def secret(path, value=None):
             or json_field(path) and path[-1] in ('env', 'provider_options'))
 
 
-def guarded_editor_field(path):
-    if path == PROXY_URL:
-        return "url"
+def guarded_editor_url(path):
     rel = external(path)
-    if rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS:
-        if rel[-1] == "url" or rel[1] == "codex" and rel[-1] in ("provider_options", "config"):
-            return rel[-1]
-    return None
+    return path == PROXY_URL or (rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and rel[-1] == "url")
 
 
-def editor_value_error(path, value):
-    field = guarded_editor_field(path)
-    if field == "url":
-        if path == PROXY_URL:
-            return next(iter(AgentProxyConfig(url=value).validate(editing=True)), None)
-        if value:
-            try:
-                (agy_endpoint_base if path[-2] == "agy" else http_endpoint)(value)
-            except ValueError as exc:
-                return f"{label_for(path[-2])} URL {exc}."
-    elif field:
+def editor_url_error(path, value):
+    if path == PROXY_URL:
+        return next(iter(AgentProxyConfig(url=value).validate(editing=True)), None)
+    if guarded_editor_url(path) and value:
         try:
-            codex_options(value, field, provider=field == "provider_options")
-        except (AgentBoxError, RecursionError):
-            # Native validation can include a user-supplied JSON key in its diagnostic.
-            return (f"Invalid Codex {label_for(field).lower()}. "
-                    "Use native options without launcher-owned API/auth/Remote Control fields.")
+            (agy_endpoint_base if path[-2] == "agy" else http_endpoint)(value)
+        except ValueError as exc:
+            return f"{label_for(path[-2])} URL {exc}."
     return None
-
-
-def load_codex_json(text):
-    def unique_object(pairs):
-        value = dict(pairs)
-        if len(value) != len(pairs):
-            raise ValueError
-        return value
-
-    try:
-        return json.loads(text, object_pairs_hook=unique_object)
-    except ValueError:
-        raise ValueError("Invalid Codex JSON. Each object needs unique keys.") from None
-
-
-def codex_options_hidden(path, options):
-    if editor_value_error(path, options):
-        return True
-    if path[-1] != "provider_options":
-        return False
-    # Native provider options pass through to Codex. Only known shapes are safe to draw.
-    for key, value in options.items():
-        if key == "env_http_headers":
-            continue  # Native validation already checks the map of references.
-        if key == "query_params" and isinstance(value, dict) and all(isinstance(item, str) for item in value.values()):
-            continue
-        if type(value) in (int, float) and key in (
-            "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms", "websocket_connect_timeout_ms",
-        ):
-            continue
-        if key == "supports_websockets" and type(value) is bool:
-            continue
-        return True
-    return False
-
-
-def codex_json_hidden(path, text):
-    try:
-        options = load_codex_json(text)
-    except (ValueError, RecursionError):
-        return True
-    return codex_options_hidden(path, options)
 
 
 def editor_mask(path, value):
-    field = guarded_editor_field(path)
-    if field == "url":
+    if guarded_editor_url(path):
         # A valid-looking prefix can become userinfo once the paste includes @.
-        valid = not editor_value_error(path, value)
+        valid = not editor_url_error(path, value)
         return lambda text: not valid or text != value
-    if field:
-        # A key edit can reclassify prefilled text without changing its sensitive values.
-        if field == "provider_options" and codex_options_hidden(path, value):
-            return True
-        return lambda text: codex_json_hidden(path, text)
-    return path != ("agents", "proxy", "username") and secret(path, value)
+    if path == ("agents", "proxy", "username") or path[-1] == "provider_options":
+        return False
+    return secret(path)
 
 
 def parse_value(text, current):
@@ -1139,9 +1081,11 @@ def edit(config, *, project=None):
             elif key == curses.KEY_END:
                 offset = max(0, len(lines) - page)
 
-    def input_value(screen, label, initial, hidden=False):
+    def input_value(screen, label, initial, hidden=False, *, allow_tabs=False):
         value, cursor, scroll = initial, len(initial), 0
         explanation = label + ". Enter accepts. Esc restores the previous value. Ctrl-U clears. Home, End, Left, Right, Backspace and Delete edit at the cursor. The < and > markers show text outside the visible field."
+        if allow_tabs:
+            explanation += " The ⇥ symbol marks a literal tab."
         try:
             curses.curs_set(1)
         except curses.error:
@@ -1153,7 +1097,7 @@ def edit(config, *, project=None):
                 usable = height >= 8 and width >= 40
                 available = max(1, width - 12)
                 masked = hidden(value) if callable(hidden) else hidden
-                shown = "*" * len(value) if masked else value
+                shown = "*" * len(value) if masked else value.replace("\t", "⇥")
                 columns = [0]
                 for character in shown:
                     columns.append(columns[-1] + character_width(character))
@@ -1213,7 +1157,7 @@ def edit(config, *, project=None):
                 elif key in (curses.KEY_BACKSPACE, "\x7f", "\b") and cursor:
                     value = value[:cursor - 1] + value[cursor:]
                     cursor -= 1
-                elif isinstance(key, str) and key.isprintable():
+                elif isinstance(key, str) and (key.isprintable() or allow_tabs and key == "\t"):
                     value = value[:cursor] + key + value[cursor:]
                     cursor += 1
         finally:
@@ -1554,7 +1498,7 @@ def edit(config, *, project=None):
                     shown = "[x]" if value else "[ ]"
                     if full == ("workflow", "review", "final_review") and data["final_reviewer"]["model"]:
                         shown += " " + candidate_label(data["final_reviewer"])
-                elif full == (*USAGE_PATH, "command") or secret(full, value) or editor_value_error(full, value):
+                elif full == (*USAGE_PATH, "command") or secret(full, value) or editor_url_error(full, value):
                     shown = "<configured>" if value else "<empty>"
                 elif candidate_list(full) and isinstance(value, list):
                     shown = ", ".join(candidate_label(spec) for spec in value) or "(none)"
@@ -1676,7 +1620,7 @@ def edit(config, *, project=None):
                     if action == "usage_layout":
                         from .usage_menu import edit_layout
                         edit_layout(data, lambda *args, **kwargs: choose(screen, *args, **kwargs),
-                                    lambda *args: input_value(screen, *args))
+                                    lambda *args, **kwargs: input_value(screen, *args, **kwargs))
                         continue
                     if action == "k3s_ports":
                         full = ("box", "k3s", "ports")
@@ -1808,6 +1752,9 @@ def edit(config, *, project=None):
                         except AgentBoxError as exc:
                             notice = str(exc)
                             continue
+                        except RecursionError:
+                            notice = "JSON nesting is too deep."
+                            continue
                         if project_mode:
                             try:
                                 validate_project(overrides, Path(".agent-box.json"))
@@ -1892,16 +1839,13 @@ def edit(config, *, project=None):
                     initial = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
                     displayed = (*path, name)
                     changed = input_value(screen, " / ".join(label_for(part, displayed[:index]) for index, part in enumerate(displayed)),
-                                          initial, editor_mask(full, value))
+                                          initial, editor_mask(full, value), allow_tabs=full == (*USAGE_PATH, "command"))
                     if changed is not None:
                         try:
-                            if guarded_editor_field(full) in ("provider_options", "config"):
-                                parsed = load_codex_json(changed)
-                            else:
-                                parsed = parse_value(changed, value)
+                            parsed = parse_value(changed, value)
                             if full[:2] == ("box", "env"):
                                 parsed = env_entries(name, parsed)
-                            if error := editor_value_error(full, parsed):
+                            if error := editor_url_error(full, parsed):
                                 raise ValueError(error)
                             section[name], notice = parsed, "Draft updated; save to keep changes"
                             accepted = True

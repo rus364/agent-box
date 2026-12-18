@@ -52,14 +52,16 @@ terminals and keeps the terminal's background.
 | F1 | Keyboard help inside an editor |
 
 API keys, tracker and Telegram tokens, proxy passwords and external provider
-environment maps stay masked. The proxy username is visible in its editor.
-Proxy and external API URL editors show valid prefilled URLs and mask edits
-until accepted. Use the separate username and password fields for proxy
-credentials. The Codex session settings editor shows valid JSON. The provider
-options editor shows non-secret query parameters, environment variable names
-for headers, recognized retry and timeout numbers, and boolean transport
-settings. It masks the whole field when options include literal headers or
-unrecognized keys or value shapes. Both editors mask incomplete or invalid JSON.
+endpoint and model environment maps stay masked. The proxy username is
+visible in its editor. Proxy and external API URL editors show valid prefilled
+URLs and mask edits until accepted. Use the separate username and password fields
+for proxy credentials.
+
+The Codex **Provider options** and **Config** editors show all text, including
+incomplete JSON and literal header values. Enter checks JSON syntax and object
+type. **Save and apply** validates the options. For secret headers, use names
+in `env_http_headers` and supply their values in the endpoint's masked `env`
+map. Agent-box performs no generic variable expansion in these fields.
 
 **Cancel** writes nothing. **Save and apply** saves the file and performs the
 selected changes, including installing the skills your integrations need, linking them for Claude,
@@ -79,12 +81,14 @@ rotation settings to leave its group. To make every member standalone, choose
 order, including disabled members.
 
 **Move up** and **Move down** skip disabled entries and preserve their slots.
-Pick **Default** in a color editor to restore its original color. Press
-**R** on the top-level **Usage** row to restore the display defaults.
-Shell command text is visible in its editor. Use environment variables for
-secrets. The editors never run commands or fetch quotas. **Save and apply**
-keeps the global changes for the host and future sessions. **Cancel** discards
-the draft. Native status-line activation is under **Agents**.
+New named commands start disabled with a color unused by other named commands.
+Pick **Default** to restore an indicator's built-in color, which is magenta for
+named commands. Press **R** on the top-level **Usage** row to restore the display
+defaults. Shell command text is visible in its editor, with tabs shown as ⇥.
+Use environment variables for secrets. The editors never run commands or fetch
+quotas. **Save and apply** keeps the global changes for the host and future
+sessions. **Cancel** discards the draft. Native status-line activation is under
+**Agents**.
 [Usage displays and shell command examples](usage.md#usage-limits-and-the-status-line)
 
 **Antigravity CLI.** Under **Agents → Antigravity CLI**, enable

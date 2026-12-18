@@ -17,7 +17,7 @@ def edit_layout(blocks, choose, input_value):
         return value
 
     def command_prompt(current):
-        value = input_value("One-line shell command", current, False)
+        value = input_value("One-line shell command", current, allow_tabs=True)
         if value is not None and not valid_command(value):
             raise AgentBoxError("Enter one nonempty shell command line of up to 4096 characters")
         return value
@@ -146,7 +146,8 @@ def edit_layout(blocks, choose, input_value):
         ]
         selected = choose([*rows, "Add named command"], "Usage / Indicators and order",
                           min(selected, len(rows)), explanation=notice or
-                          "Edit an indicator or a group. Moves skip disabled rows.")
+                          "Edit an indicator or group. New commands start disabled with an available palette color. "
+                          "Moves skip disabled rows.")
         if selected is None:
             blocks["usage_layout"] = layout.to_dict()
             return

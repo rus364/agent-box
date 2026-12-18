@@ -180,6 +180,9 @@ class Layout:
 
     def add_command(self, name, command):
         key = "command:" + uuid.uuid4().hex
+        used = {self.color(existing) for existing in self.commands}
+        # MAX_COMMANDS leaves a free palette color before each addition.
+        self.colors[key] = next(name for name, color in usage_display.CUSTOM.items() if color not in used)
         self.order = [*self.rows(), key]
         self.commands[key] = {"name": name, "command": command, "enabled": False}
         return key

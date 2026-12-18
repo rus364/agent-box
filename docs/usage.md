@@ -441,12 +441,14 @@ agent-box usage agy --json
 The compact color display uses terracotta for Claude, sky blue for Codex,
 amber for MiniMax, indigo blue for Antigravity's Gemini pool and teal green
 for its third-party pool, in that order. Each enabled Antigravity pool keeps
-its own slot and color when its quota is unavailable. Named commands and the
-plain custom block default to magenta. Under **Usage → Indicators and order**,
-choose a palette color or enter a hex value such as `#247A91`. Single-provider
-output is plain. Set `NO_COLOR=1` to turn off color. Plain displays name the
-Antigravity pools and named commands. JSON identifies the pools in each
-window's `models` field.
+its own slot and color when its quota is unavailable. The plain custom block
+uses magenta by default. New named commands start with the first palette color
+unused by the other named commands, including disabled ones. Under **Usage →
+Indicators and order**, choose a palette color or enter a hex value such as
+`#247A91`. **Default** sets a named command back to magenta. Colored values
+omit labels even when indicators share a color. Single-provider output is plain.
+Set `NO_COLOR=1` to turn off color. Plain displays name the Antigravity pools and
+named commands. JSON identifies the pools in each window's `models` field.
 
 All usage collection starts disabled. The **Antigravity usage** switch gates
 both pools. Edit either pool under **Indicators and order** to control it
@@ -528,8 +530,8 @@ in the launcher's environment to diagnose a missing MiniMax quota.
 
 Under **Usage → Indicators and order**, use **Add named command** to create
 **Builds** with `printf '%s\n' '12 builds'` and **Reports** with
-`printf '%s\n' '8 reports'`. New commands start disabled. Enable them and pick
-a color for each. In **Builds**, choose **Rotation group → New group** and name
+`printf '%s\n' '8 reports'`. New commands start disabled. Enable them and adjust
+colors if needed. In **Builds**, choose **Rotation group → New group** and name
 it **Team quota**. Open that group and choose **Add member** to add **Reports**.
 You can also add a standalone built-in indicator or Antigravity pool. Leave
 other indicators standalone to keep them visible.
@@ -543,10 +545,10 @@ commands and colors. Save from the main menu.
 
 You can configure up to eight named commands. Each supplies the first
 nonempty line and runs with the permissions and environment of the process
-drawing the display. Command text is visible in the create and edit fields.
-Use trusted commands, pass secrets through environment variables and keep
-them out of stdout. Enabled commands run concurrently, with up to
-five seconds and 8 KiB of stdout per command. Display text is stripped of
+drawing the display. Command text is visible in the create and edit fields,
+with tabs shown as ⇥. Use trusted commands, pass secrets through environment
+variables and keep them out of stdout. Enabled commands run concurrently, with
+up to five seconds and 8 KiB of stdout per command. Display text is stripped of
 nonprintable characters and limited to 40 characters. Results and failures
 are cached for 60 seconds. A failed or uncached command displays a dash.
 Status-line redraws read named command results from cache. Run

@@ -215,14 +215,12 @@ The Codex endpoint has two JSON objects with native Codex option names:
   retries, timeouts and transport options.
 - `config` supplies session settings such as `web_search` and reasoning behavior.
 
-Both editors mask incomplete or invalid JSON. The session settings editor
-shows valid JSON. The provider options editor shows `query_params` with text
-values, environment variable names in `env_http_headers`, recognized numeric
-retry and timeout settings, and boolean `supports_websockets`. Literal
-`http_headers`, unrecognized keys or unexpected value shapes mask the whole
-field, including after saving and reopening. Codex still receives the
-configured native options.
-A named connection's `codex` endpoint can use this configuration.
+Both editors show all text, including incomplete JSON, literal
+`http_headers` values and `env_http_headers` names. Enter checks JSON syntax
+and object type. **Save and apply** validates the options. Use
+`env_http_headers` for secret headers. Codex reads each value by name from
+the environment. Supply the names' values in the endpoint's masked `env`
+map. There is no generic variable expansion in either option object.
 
 ```json
 {
@@ -248,11 +246,11 @@ Nested JSON objects represent native TOML tables; do not use dotted JSON keys.
 
 The URL, API key, selected model/catalog and credential store remain owned by
 agent-box. Native options cannot replace API/auth fields or enable Remote
-Control. Header values are moved into private per-process environment variables;
-`env_http_headers` may reference names supplied through endpoint `env` instead.
-Authentication headers cannot override the connection's API key. Use non-secret
-query parameters and session settings: these appear in CLI arguments. Put
-secrets in the API-key field, endpoint `env`, or header settings.
+Control. At launch, agent-box moves literal `http_headers` values into private
+per-process environment variables. Authentication headers cannot override the
+connection's API key. Use non-secret query parameters and session settings.
+These appear in CLI arguments. Store API keys in the API-key field and secret
+header values in endpoint `env`.
 
 Managed roles resolve executables and helpers on the coordinator's search
 path, restored to its original value inside an external session. Endpoint
