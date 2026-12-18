@@ -116,6 +116,14 @@ still applies to future launches.
   sandbox/approval arguments. Bypass is off by default; leave it off for this
   path. Removing the override does not by itself prove authenticated remote
   resume or phone acceptance for your installed Codex version.
+- **Resume from the same directory.** The TUI attaches to the private
+  app-server with `--remote` and `--cd`, so its `/resume` picker only opens
+  conversations saved for that directory. For one from another directory,
+  Codex 0.179.0 reports "Cannot verify saved permissions when resuming in a
+  different remote directory." Exit and run `agent-box codex resume` (or
+  `agent-box --host codex resume`) from the conversation's directory, which
+  uses the native launch without Remote Control, or start a Remote Control
+  session in that directory and use `/resume` there.
 - **One session per Codex home.** Only one agent-box Codex Remote Control
   session may run per shared `CODEX_HOME`, across boxes and host mode; another
   launch starts normally with a notice. Detaching keeps the slot, exiting

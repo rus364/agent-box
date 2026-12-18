@@ -160,6 +160,7 @@ class APIError(TrackerError):
 
     def __init__(self, status, detail, *, write=False, kind=None, rate_limited=False):
         self.status = status
+        self.detail = detail
         self.kind = kind
         transient = rate_limited or status in (0, 408, 500, 502, 503, 504)
         # An unreadable success reply is as unknown as a lost one: the write may have landed.

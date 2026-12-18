@@ -678,8 +678,14 @@ class GitHubAdapter:
                              body=description)["createIssue"]["issue"]
         task_id = str(created["number"])
         try:
-            item = {"id": api.mutate(self.client, "AddItem", projectId=bound["node"],
-                                     contentId=created["id"])["addProjectV2ItemById"]["item"]["id"]}
+            try:
+                added = api.mutate(self.client, "AddItem", projectId=bound["node"], contentId=created["id"])
+                item = added["addProjectV2ItemById"]["item"]
+            except api.APIError as exc:
+                if exc.status != 200 or exc.detail != "AddItem: Content already exists in this project":
+                    raise
+                # The project's auto-add workflow placed the issue before our mutation.
+                _, item, _ = self.writable(task_id)
             self.set_option(bound, item, target)
             if option:
                 self.set_option(bound, item, option)

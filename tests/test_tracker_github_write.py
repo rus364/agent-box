@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch
 
+from agent_box.tracker import github_api as api
 from agent_box.tracker.core import TrackerError, claim
 from github_fixtures import REPO, issue, project, writable
 
@@ -172,6 +173,26 @@ class FieldWriteTests(unittest.TestCase):
         self.assertEqual((task.id, task.project, task.state, task.priority, task.parent),
                          ("2", "octo/2", "Backlog", 2, "1"))
         self.assertEqual(tracker.get("1").children, ["2"])
+
+    def test_create_finishes_when_the_project_auto_adds_the_issue_first(self):
+        """A duplicate AddItem reply still leaves one issue with its requested fields and parent."""
+        tracker, client = writable([issue(1, status="In progress")])
+        transport = api.GitHubClient(client.url, "token")
+
+        def auto_add(projectId, contentId):
+            client.node(contentId).update(on=[2], status="Ready")
+            return api.mutate(transport, "AddItem", projectId=projectId, contentId=contentId)
+
+        duplicate = {"errors": [{"message": "Content already exists in this project"}]}
+        with (patch.object(client, "op_AddItem", side_effect=auto_add),
+              patch.object(transport, "request", return_value=duplicate)):
+            task = tracker.create("octo/2", "Child", "body", parent="1", priority=3)
+        self.assertEqual((task.id, task.project, task.state, task.priority, task.parent),
+                         ("2", "octo/2", "Backlog", 3, "1"))
+        item_ids = [variables["input"]["itemId"] for name, variables in client.operations if name == "SetField"]
+        self.assertEqual(item_ids, ["I-2-2", "I-2-2"])
+        self.assertEqual(tracker.get("1").children, ["2"])
+        self.assertEqual(client.writes.count("CreateIssue"), 1)
 
     def test_failure_after_the_issue_exists_names_it(self):
         """An issue left off the board is invisible to search; the error is the only way back to it."""
