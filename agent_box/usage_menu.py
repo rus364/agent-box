@@ -36,7 +36,8 @@ def edit_layout(data, choose, input_value, check):
         if name is None:
             return
         help_text = "Choose at least one member. The group takes the first selected member's position."
-        members = check(options, f"Members of {name}", [], [help_text] * len(options),
+        details = [f"{indicator_details(key)}\n{help_text}" for key in options]
+        members = check(options, f"Members of {name}", [], details,
                         labels=[indicator_row(key) for key in options])
         if members is None:
             return
@@ -141,15 +142,19 @@ def edit_layout(data, choose, input_value, check):
     def indicator_row(key):
         return ("[on] " if layout.enabled(key) else "[off] ") + layout.label(key)
 
+    def wrap_detail(label):
+        # Full help wraps by character count. Keep wide names within the minimum width.
+        first_line = column_prefix(label, 39)
+        rest = label[len(first_line):]
+        return f"{first_line}\n{rest}" if rest else first_line
+
+    def indicator_details(key):
+        kind = "Script" if key in layout.commands else "Built-in"
+        return wrap_detail(f"{kind} · {layout.label(key)}")
+
     def group_details(name, members):
-        lines = []
-        for label in (name, *(indicator_row(member) for member in members)):
-            # Full help wraps by character count. Keep wide names within the minimum width.
-            first_line = column_prefix(label, 39)
-            lines.append(first_line)
-            if rest := label[len(first_line):]:
-                lines.append(rest)
-        return "\n".join(lines)
+        labels = [name, *(indicator_row(member) for member in members)]
+        return "\n".join(wrap_detail(label) for label in labels)
 
     def group_menu(key):
         name = key[len(GROUP_PREFIX):]
@@ -158,7 +163,10 @@ def edit_layout(data, choose, input_value, check):
             members = layout.groups[name]
             actions = ["Move group up", "Move group down", "Add member", "Dissolve group"]
             rows = [indicator_row(member) for member in members] + actions
-            selected = choose(rows, f"Rotation group {name}", min(selected, len(rows) - 1), explanation=notice)
+            details = [indicator_details(member) for member in members] + [""] * len(actions)
+            if notice:
+                details = ["\n".join(filter(None, (notice, detail))) for detail in details]
+            selected = choose(rows, f"Rotation group {name}", min(selected, len(rows) - 1), details=details)
             if selected is None:
                 return
             notice = ""
@@ -178,7 +186,8 @@ def edit_layout(data, choose, input_value, check):
                 if not options:
                     notice = "No standalone indicators available"
                     continue
-                picked = choose([indicator_row(row) for row in options], f"Add member to {name}")
+                picked = choose([indicator_row(option) for option in options], f"Add member to {name}",
+                                details=[indicator_details(option) for option in options])
                 if picked is not None:
                     layout.regroup(options[picked], name)
                     selected += 1
@@ -204,7 +213,7 @@ def edit_layout(data, choose, input_value, check):
                 details.append(group_details(name, members))
             else:
                 rows.append(indicator_row(key))
-                details.append("")
+                details.append(indicator_details(key))
         rows += ["+ Add indicator", "+ Add rotation group"]
         details += ["Add a named shell script.", "Name a group and choose its standalone members."]
         details = ["\n".join(part for part in (notice, detail, help_text) if part) for detail in details]

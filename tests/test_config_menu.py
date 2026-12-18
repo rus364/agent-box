@@ -669,6 +669,64 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(layout["colors"], config.usage["colors"])
         self.assertTrue(layout["commands"][command]["enabled"])
 
+    def test_group_choices_identify_colliding_indicators_in_a_narrow_menu(self):
+        """Use help to tell the two Claude rows apart and select the script by its ID."""
+        import curses
+
+        script = "command:named-claude"
+        wide = "command:wide"
+        wide_start, wide_end = "共有" * 7 + "名", "共有" * 8 + "枠"
+        command_text = "echo private-fixture"
+        commands = {
+            script: {"name": "Claude", "command": command_text},
+            wide: {"name": wide_start + wide_end, "command": command_text},
+        }
+        order = ["claude", script, wide]
+        enter = [*select("usage"), "\n"]
+        help_keys = ["?", "\x1b"]
+        inspect_choices = [*help_keys, curses.KEY_DOWN, *help_keys, curses.KEY_DOWN,
+                           *help_keys, curses.KEY_UP]
+        save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+
+        def narrow_edit(config, keys):
+            screen = Screen(keys, sizes=[(8, 40)])
+            result, _ = self.edit(config, keys, screen=screen, probe_catalogs=False)
+            self.assertNotIn(command_text, "\n".join(screen.drawn))
+            return result.config.usage, screen
+
+        def full_details(screen, title):
+            frames = (frame.splitlines() for frame in screen.frames)
+            return [[line.rstrip() for line in lines[2:4]] for lines in frames
+                    if lines[0].rstrip() == title and "PgUp/PgDn: scroll" in lines[1]]
+
+        created, create_screen = narrow_edit(Config(usage={"commands": commands, "order": order}), [
+            *enter, *inspect_choices, curses.KEY_END, "\n", *"Team", "\n",
+            *inspect_choices, " ", "\n", *save,
+        ])
+        self.assertEqual(created["groups"], {"Team": [script]})
+
+        added, add_screen = narrow_edit(Config(usage={
+            "commands": commands, "groups": {"Team": ["codex"]}, "order": ["group:Team", *order],
+        }), [
+            *enter, "\n", curses.KEY_END, curses.KEY_UP, "\n",
+            *inspect_choices, "\n",
+            curses.KEY_HOME, curses.KEY_DOWN, *help_keys, "\x1b", *save,
+        ])
+        self.assertEqual(added["groups"], {"Team": ["codex", script]})
+        self.assertEqual(full_details(add_screen, "Rotation group Team"), [["Script · Claude", ""]])
+
+        for screen, title in ((create_screen, "Usage"), (create_screen, "Members of Team"),
+                              (add_screen, "Add member to Team")):
+            with self.subTest(menu=title):
+                frames = map(str.splitlines, screen.frames)
+                inline = {lines[5].rstrip() for lines in frames
+                          if lines[0].startswith(f"{title} ") and "? help" in lines[-1]}
+                self.assertLessEqual({"Built-in · Claude", "Script · Claude"}, inline)
+                details = full_details(screen, title)
+                self.assertEqual([lines[0] for lines in details],
+                                 ["Built-in · Claude", "Script · Claude", f"Script · {wide_start}"])
+                self.assertEqual(details[-1][1], wide_end)
+
     def test_group_count_and_full_details_fit_the_minimum_terminal(self):
         """The count stays visible at 40 columns and help shows the name and both members."""
         for name_parts in (("Team usage with a very long name",), ("集計" * 9 + "表", "共有" * 6 + "枠")):
