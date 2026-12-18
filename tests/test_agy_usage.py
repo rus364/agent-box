@@ -144,11 +144,49 @@ class AgyUsageTests(unittest.TestCase):
             with mock.patch.object(usage.time, "time", return_value=1061):
                 self.assertFalse(usage.usage_snapshot("agy", allow_refresh=False)["fresh"])
         with (mock.patch.object(usage.time, "time", return_value=1061),
-              mock.patch.object(usage.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 10))):
+              mock.patch.object(usage.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 2.5))):
             snapshot = usage.usage_snapshot("agy", no_cache=True)
         self.assertEqual(snapshot["source"], "cache")
         self.assertFalse(snapshot["fresh"])
         self.assertEqual(snapshot["windows"][0]["reset_at"], 1600)
+        self.assertIn("timed out after 2.5 seconds", snapshot["error"])
+
+    def test_cli_quota_timeout_reports_safe_guidance_and_preserves_neighbors(self):
+        """A slow quota lookup needs actionable diagnostics without exposing native details."""
+        blocks = StatuslineConfig(codex_usage=True, agy_usage=True)
+        timeout = subprocess.TimeoutExpired(
+            ["/private/agy", "usage", "--json"], 10,
+            output="private fixture stdout", stderr="private fixture stderr",
+        )
+        diagnostic = ("agy: Antigravity usage timed out after 10 seconds. "
+                      "Check connectivity and run agy usage --json directly.")
+        line = f"Codex fixture │ {usage.PLACEHOLDER_USAGE}"
+        with (mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+              mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
+              mock.patch.object(statusline, "format_prompt", return_value="prompt"),
+              mock.patch.object(usage.subprocess, "run", side_effect=timeout) as run):
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                cli.usage_command(["--panel"])
+            self.assertEqual(out.getvalue().strip(), line)
+            self.assertEqual(err.getvalue().splitlines(), [diagnostic])
+            run.assert_called_once()
+            run.reset_mock()
+
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                cli.usage_command(["agy", "--json"])
+            self.assertEqual(json.loads(out.getvalue()), {
+                "provider": "agy", "fresh": False, "source": "unavailable",
+                "observed_at": 0, "windows": [], "error": diagnostic,
+            })
+            self.assertEqual(err.getvalue(), "")
+            run.assert_called_once()
+            run.reset_mock()
+
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(statusline.render("{}"), f"prompt │ {line}")
+            self.assertEqual(err.getvalue(), "")
+            run.assert_not_called()
+        self.assertFalse(self.cache.exists())
 
     def test_account_change_and_logout_cannot_reuse_cache_or_racing_cli_results(self):
         """Observation, lookup and publication use the same native login."""

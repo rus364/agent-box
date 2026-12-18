@@ -488,14 +488,18 @@ payload stays local to that redraw because the pane can outlive a profile login.
 ### Panel widgets and custom usage
 
 Use `agent-box usage --panel` as both the refresh and click command. Every
-invocation uses the normal quota caches and advances to the next available
-custom value, including clicks within the cache lifetime. Waiting IDs that
-are still available keep their order. Newly available IDs join them in command
-output order, followed by the last displayed ID if it is still available.
-A new command or a refresh with no overlapping IDs starts at the first value.
-Enabled built-in quotas stay visible. The cursor lives in the UID's Linux
-login runtime directory and is shared by panel invocations in that session.
-Terminal and status-line displays show all available custom values in order.
+invocation uses the normal quota caches. When structured values are available,
+each invocation advances to the next value, including clicks within the cache
+lifetime. Waiting IDs that are still available keep their order. Newly
+available IDs join them in command output order, followed by the last displayed
+ID if it is still available. Switching to a different structured command or
+refreshing with no overlapping IDs starts at the first available value. Plain
+commands and calls with no selectable structured values leave the cursor in
+place. Returning to the previous structured command after a plain one resumes
+its rotation. Enabled built-in quotas stay visible. The cursor lives in the
+UID's Linux login runtime directory and is shared by panel invocations in
+that session. Terminal and status-line displays show all available custom
+values in order.
 
 For a widget that supports Qt Quick Text AutoText, map the fields in this
 generic example to the widget's refresh, click and output settings.

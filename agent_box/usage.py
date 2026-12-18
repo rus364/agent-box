@@ -713,16 +713,20 @@ def _agy_snapshot(no_cache, allow_refresh):
             _cache_agy_usage(cache, observations, now)
         windows = [window for _, window in observations]
         return {"provider": "agy", "fresh": True, "source": "live", "observed_at": now, "windows": windows}
-    except (AgentBoxError, OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
-        if cached_windows:
-            try:
-                if identity != _agy_file_identity():
-                    cached_windows = []
-            except (AgentBoxError, OSError, ValueError):
-                cached_windows = []
+    except subprocess.TimeoutExpired as exc:
+        error = (f"Antigravity usage timed out after {exc.timeout} seconds. "
+                 "Check connectivity and run agy usage --json directly.")
+    except (AgentBoxError, OSError, ValueError, RecursionError) as exc:
         error = str(exc) if isinstance(exc, AgentBoxError) else "Cannot read Antigravity usage"
-        return {"provider": "agy", "fresh": False, "source": "cache" if cached_windows else "unavailable",
-                "observed_at": observed if cached_windows else 0, "windows": cached_windows, "error": f"agy: {error}"}
+
+    if cached_windows:
+        try:
+            if identity != _agy_file_identity():
+                cached_windows = []
+        except (AgentBoxError, OSError, ValueError):
+            cached_windows = []
+    return {"provider": "agy", "fresh": False, "source": "cache" if cached_windows else "unavailable",
+            "observed_at": observed if cached_windows else 0, "windows": cached_windows, "error": f"agy: {error}"}
 
 
 def agy_usage(*, allow_refresh=True):
