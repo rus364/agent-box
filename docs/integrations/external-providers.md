@@ -215,9 +215,13 @@ The Codex endpoint has two JSON objects with native Codex option names:
   retries, timeouts and transport options.
 - `config` supplies session settings such as `web_search` and reasoning behavior.
 
-Both editors show valid JSON, including `query_params` and environment variable
-names in `env_http_headers`. They mask incomplete or invalid JSON.
-The `provider_options` editor also masks objects with literal `http_headers`.
+Both editors mask incomplete or invalid JSON. The session settings editor
+shows valid JSON. The provider options editor shows `query_params` with text
+values, environment variable names in `env_http_headers`, recognized numeric
+retry and timeout settings, and boolean `supports_websockets`. Literal
+`http_headers`, unrecognized keys or unexpected value shapes mask the whole
+field, including after saving and reopening. Codex still receives the
+configured native options.
 A named connection's `codex` endpoint can use this configuration.
 
 ```json

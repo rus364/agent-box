@@ -55,9 +55,11 @@ API keys, tracker and Telegram tokens, proxy passwords and external provider
 environment maps stay masked. The proxy username is visible in its editor.
 Proxy and external API URL editors show valid prefilled URLs and mask edits
 until accepted. Use the separate username and password fields for proxy
-credentials. Valid Codex session and provider options are visible while
-editing, including environment variable names. Incomplete or invalid JSON
-and provider options with literal HTTP headers stay masked.
+credentials. The Codex session settings editor shows valid JSON. The provider
+options editor shows non-secret query parameters, environment variable names
+for headers, recognized retry and timeout numbers, and boolean transport
+settings. It masks the whole field when options include literal headers or
+unrecognized keys or value shapes. Both editors mask incomplete or invalid JSON.
 
 **Cancel** writes nothing. **Save and apply** saves the file and performs the
 selected changes, including installing the skills your integrations need, linking them for Claude,

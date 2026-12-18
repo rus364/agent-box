@@ -590,9 +590,10 @@ def help_for(path):
                 "supports_parallel_tool_calls": "Advertise parallel tool calls in the Codex model catalog.",
                 "supports_reasoning_summaries": "Advertise reasoning summaries in the Codex model catalog.",
                 "metadata": "Additional native Codex model metadata as JSON. Typed model fields cannot be overridden here; fields must be supported by your CLI.",
-                "provider_options": ("Native Codex model-provider JSON: query_params, http_headers, env_http_headers, retries, timeouts, transport. "
-                                     "Valid options without literal http_headers are visible, including env_http_headers names. "
-                                     "URL/auth fields belong to agent-box. Use non-secret query parameters."),
+                "provider_options": ("Edit native Codex model-provider JSON. Non-secret query_params, env_http_headers names, "
+                                     "and recognized numeric retry/timeout and boolean transport settings are visible. "
+                                     "Literal http_headers and unrecognized options mask the whole field. "
+                                     "Agent-box manages URL and auth settings."),
                 "config": "Native Codex session JSON, for example {\"web_search\":\"live\"}. CLI overrides win; model effort defaults apply next. Keep API, auth, catalog, Remote Control and shell environment policy outside this field. Use env or header settings for secrets, never literal secrets here.",
                 "env": ("JSON object of per-process environment strings. Model values override endpoint values; typed effort/compact fields "
                         "and explicit effort take priority. API, auth, Remote Control and integration paths belong to agent-box. "
@@ -697,12 +698,33 @@ def load_codex_json(text):
         raise ValueError("Invalid Codex JSON. Each object needs unique keys.") from None
 
 
+def codex_options_hidden(path, options):
+    if editor_value_error(path, options):
+        return True
+    if path[-1] != "provider_options":
+        return False
+    # Native provider options pass through to Codex. Only known shapes are safe to draw.
+    for key, value in options.items():
+        if key == "env_http_headers":
+            continue  # Native validation already checks the map of references.
+        if key == "query_params" and isinstance(value, dict) and all(isinstance(item, str) for item in value.values()):
+            continue
+        if type(value) in (int, float) and key in (
+            "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms", "websocket_connect_timeout_ms",
+        ):
+            continue
+        if key == "supports_websockets" and type(value) is bool:
+            continue
+        return True
+    return False
+
+
 def codex_json_hidden(path, text):
     try:
         options = load_codex_json(text)
     except (ValueError, RecursionError):
         return True
-    return bool(editor_value_error(path, options)) or path[-1] == "provider_options" and "http_headers" in options
+    return codex_options_hidden(path, options)
 
 
 def editor_mask(path, value):
@@ -712,8 +734,8 @@ def editor_mask(path, value):
         valid = not editor_value_error(path, value)
         return lambda text: not valid or text != value
     if field:
-        # Renaming a key must not reveal a prefilled literal header while editing.
-        if field == "provider_options" and "http_headers" in value:
+        # A key edit can reclassify prefilled text without changing its sensitive values.
+        if field == "provider_options" and codex_options_hidden(path, value):
             return True
         return lambda text: codex_json_hidden(path, text)
     return path != ("agents", "proxy", "username") and secret(path, value)
