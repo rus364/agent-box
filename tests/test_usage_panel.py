@@ -73,6 +73,42 @@ class UsagePanelTests(unittest.TestCase):
         self.assertEqual(self.cli("--panel"), (f'{builtin} │ <font color="{green}">A</font>', ""))
         self.command.assert_called_once_with(self.blocks.command)
 
+    def test_rotation_tracks_available_ids_across_cache_refreshes(self):
+        """Missing IDs must not starve their surviving successors when command output changes."""
+        fixture = Path(self.enterContext(tempfile.TemporaryDirectory())) / "usage.txt"
+        self.blocks.custom_usage = True
+        self.blocks.command = f"/bin/cat {shlex.quote(str(fixture))}"
+        self.blocks.codex_usage = True
+        refreshes = (
+            ("AC", "A"),
+            ("ABC", "B"),
+            ("AC", "C"),
+            ("ABC", "A"),
+            ("DCE", "C"),  # Both A and B disappeared. C was next in the prior order.
+            ("CDE", "D"),  # C survived. Use the successor from the new order.
+            ("FG", "F"),  # No IDs overlap.
+        )
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            for available, expected in refreshes:
+                with self.subTest(available=available, expected=expected):
+                    rows = [{"id": value.lower(), "text": value} for value in available]
+                    fixture.write_text(f"{usage.CUSTOM_HEADER}\n{json.dumps(rows)}\n", encoding="utf-8")
+                    if usage.CUSTOM_USAGE_CACHE.exists():
+                        os.utime(usage.CUSTOM_USAGE_CACHE, (0, 0))
+                    self.assertEqual(self.cli("--panel"), (f"codex quota │ {expected.lower()} {expected}", ""))
+        self.assertEqual(self.command.call_args_list, [mock.call(self.blocks.command)] * len(refreshes))
+
+    def test_changed_command_restarts_rotation_with_the_same_ids(self):
+        """A different command starts at its first ID even when the old cache is warm."""
+        self.custom({"id": "builds", "text": "A"}, {"id": "reports", "text": "B"})
+        original = self.blocks.command
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(self.cli("--panel"), ("builds A", ""))
+            self.blocks.command += " # different command"
+            self.assertEqual(self.cli("--panel"), ("builds A", ""))
+            self.assertEqual(self.cli("--panel"), ("reports B", ""))
+        self.assertEqual(self.command.call_args_list, [mock.call(original), mock.call(self.blocks.command)])
+
     def test_concurrent_calls_each_advance_the_warm_cursor(self):
         """A simultaneous redraw and click must each claim a different turn."""
         self.custom({"id": "builds", "text": "A"}, {"id": "reports", "text": "B"})

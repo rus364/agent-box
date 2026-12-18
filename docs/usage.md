@@ -489,7 +489,10 @@ payload stays local to that redraw because the pane can outlive a profile login.
 
 Use `agent-box usage --panel` as both the refresh and click command. Every
 invocation uses the normal quota caches and advances to the next available
-custom value in command order, including clicks within the cache lifetime.
+custom value, including clicks within the cache lifetime. Rotation follows
+the current command order while the last ID is still available. If it
+disappears, rotation resumes at the next surviving ID in the previous order.
+A new command or a refresh with no overlapping IDs starts at the first value.
 Enabled built-in quotas stay visible. The cursor lives in the UID's Linux
 login runtime directory and is shared by panel invocations in that session.
 Terminal and status-line displays show all available custom values in order.

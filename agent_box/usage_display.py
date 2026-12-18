@@ -20,8 +20,8 @@ CUSTOM = {
     "green": "#518433",
     "red": "#c44453",
     "indigo": "#7b63ce",
-    "orange": "#b85c16",
-    "cyan": "#007f9b",
+    "orange": "#d16a00",
+    "cyan": "#008d90",
     "olive": "#777c19",
     "slate": "#647891",
 }

@@ -41,11 +41,23 @@ def _next_segment(segments, command_key):
                 or info.st_mode & 0o077 or info.st_nlink != 1):
             raise OSError("Panel state is not a private regular file")
         fcntl.flock(fd, fcntl.LOCK_EX)
-        previous = os.pread(fd, 33, 0)
-        index = (keys.index(previous) + 1) % len(keys) if previous in keys else 0
-        if os.pwrite(fd, keys[index], 0) != len(keys[index]):
+        digest_size = len(keys[0])
+        previous = os.pread(fd, usage.CUSTOM_MAX_SEGMENTS * digest_size + 1, 0)
+        index = 0
+        # The first digest was shown. If it vanished, resume at the first
+        # surviving successor in the saved order.
+        if len(previous) % digest_size == 0:
+            for offset in range(0, len(previous), digest_size):
+                candidate = previous[offset:offset + digest_size]
+                if candidate in keys:
+                    index = keys.index(candidate)
+                    if offset == 0:
+                        index = (index + 1) % len(keys)
+                    break
+        record = b"".join(keys[index:] + keys[:index])
+        if os.pwrite(fd, record, 0) != len(record):
             raise OSError("Incomplete panel state write")
-        os.ftruncate(fd, len(keys[index]))
+        os.ftruncate(fd, len(record))
         return segments[index]
     finally:
         os.close(fd)
