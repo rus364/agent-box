@@ -164,9 +164,10 @@ class MiniMaxTests(unittest.TestCase):
     def test_successful_sync_envelope_does_not_erase_safe_failed_tool_evidence(self):
         """MiniMax can exit zero after a failed operation even with an UPDATED answer."""
         model = {"modelId": "fixture"}
-        for name, status, category in (("mcp__scope__tracker", 3, "operation_failed"),
-                                       ("mcp__scope__tracker", None, "operation_incomplete"),
-                                       ("secret-tool-name", 3, "out_of_scope")):
+        for name, status, category, reason in (
+                ("mcp__scope__tracker", 3, "operation_failed", "scoped tool operation failed"),
+                ("mcp__scope__tracker", None, "operation_incomplete", "scoped tool operation incomplete"),
+                ("secret-tool-name", 3, "out_of_scope", "tool outside role scope")):
             with self.subTest(category=category):
                 rows = events(model, "Sync: UPDATED")
                 seed = rows[3]
@@ -183,6 +184,8 @@ class MiniMaxTests(unittest.TestCase):
                     mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, {"mcp__scope__tracker"},
                                                metadata, on_denied_report=reports.append)
                 self.assertEqual(caught.exception.category, "denied")
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertFalse(caught.exception.before_work)
                 self.assertEqual(reports, ["Sync: UPDATED"])
                 expected = {"category": category}
                 if category != "out_of_scope":

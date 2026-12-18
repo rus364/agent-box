@@ -17,6 +17,172 @@ from workflow_fixtures import codex_reply
 
 
 class ProviderRunnerTests(unittest.TestCase):
+    def test_scoped_codex_worker_completes_after_large_read_stream_and_keeps_denials(self):
+        """Real scope responses can dwarf the report without outweighing a late refusal."""
+        import tomllib
+        from agent_box import config, external_launch, provider_runner as runner
+
+        script = r"""
+import json
+import subprocess
+import sys
+
+server, target, mode = json.loads(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+sys.stdin.read()
+
+def request(entry, index):
+    return dict(id=index, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=entry)))
+
+requests = [request("source.txt", 1)]
+if mode == "denied":
+    requests.append(request("../private-path", 2))
+reply = subprocess.run([server["command"], *server["args"]], check=True, capture_output=True,
+                       input="".join(json.dumps(row) + "\n" for row in requests), text=True)
+results = [json.loads(row)["result"] for row in reply.stdout.splitlines()]
+
+def emit(event):
+    row = json.dumps(event) + "\n"
+    sys.stdout.write(row)
+    return len(row)
+
+def tool(index, result, entry):
+    item = dict(id=f"item_{index}", type="mcp_tool_call", server="scope", tool="inspect_path",
+                status="in_progress", arguments=dict(entry=entry))
+    size = emit(dict(type="item.started", item=item))
+    return size + emit(dict(type="item.completed", item=dict(item, status="completed", result=result)))
+
+emit(dict(type="thread.started", thread_id="local-fixture"))
+emit(dict(type="turn.started"))
+assert len(results[0]["content"][0]["text"]) >= 65536
+size, index = 0, 0
+while size <= target:
+    size += tool(index, results[0], "source.txt")
+    index += 1
+if mode == "denied":
+    assert results[1]["isError"]
+    tool(index, results[1], "../private-path")
+if mode == "rejection":
+    emit(dict(type="turn.failed", error=dict(message="unexpected status 429")))
+    sys.exit(1)
+if mode != "no-final":
+    emit(dict(type="item.completed", item=dict(type="agent_message", text="# Worker report\n\nDone.")))
+emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45)))
+"""
+        popen = runner.subprocess.Popen
+
+        def launch(command, **kwargs):
+            self.assertNotIn("-o", command)
+            server = next(value for value in command if value.startswith("mcp_servers.scope.command="))
+            args = next(value for value in command if value.startswith("mcp_servers.scope.args="))
+            scope = tomllib.loads(server + "\n" + args)["mcp_servers"]["scope"]
+            return popen([sys.executable, "-c", script, json.dumps(scope), str(runner.CAPTURE_LIMIT), mode], **kwargs)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(external_launch, "builtin_environment",
+                           return_value={"PATH": os.defpath, "CODEX_API_KEY": "fixture"}),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "source.txt").write_text("x" * 65536)
+            route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["change.txt"]})
+            mode = "success"
+            diagnostics = {}
+            self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics, timeout=20),
+                             "# Worker report\n\nDone.")
+            self.assertEqual(diagnostics["usage"]["input_tokens"], 123)
+            mode = "denied"
+            with patch.object(runner, "CAPTURE_LIMIT", 8192), self.assertRaises(runner.ProviderFailure) as caught:
+                runner.run(route, "worker", root, "brief", timeout=5)
+            failure = caught.exception
+            self.assertEqual(failure.category, "denied")
+            self.assertEqual(failure.reason, "File operation is outside the assigned scope")
+            self.assertEqual(failure.diagnostic["reason"], failure.reason)
+            self.assertEqual(failure.diagnostic["exit_code"], 0)
+            self.assertFalse(failure.before_work)
+            self.assertEqual(failure.diagnostic["provider_tool_issues"],
+                             [{"category": "operation_failed", "tool": "inspect_path"}])
+            self.assertEqual(failure.diagnostic["tool_diagnostics"],
+                             [{"tool": "inspect_path", "code": "path_outside_scope"}])
+            self.assertLess(failure.diagnostic["stdout_bytes"], 8192)
+            self.assertNotIn("private-path", json.dumps(failure.diagnostic))
+            self.assertNotIn("private-path", str(failure))
+            with patch.object(runner, "CAPTURE_LIMIT", 8192):
+                mode = "rejection"
+                with self.assertRaises(runner.ProviderFailure) as rejected:
+                    runner.run(route, "worker", root, "brief", timeout=5)
+                self.assertFalse(rejected.exception.before_work)
+                mode = "no-final"
+                with self.assertRaisesRegex(runner.ProviderFailure, "Codex wrote no final message"):
+                    runner.run(route, "worker", root, "brief", timeout=5)
+
+    def test_scoped_codex_capture_stops_a_malformed_flood_or_unterminated_event(self):
+        """Bound invalid stdout even when the provider stalls before a newline or final message."""
+        from agent_box import config, provider_runner as runner
+
+        popen = runner.subprocess.Popen
+
+        def launch(command, **kwargs):
+            script = f"import os, time; os.write(1, {payload}); time.sleep(60)"
+            return popen([sys.executable, "-c", script], **kwargs)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner, "CAPTURE_LIMIT", 4096),
+              patch.object(runner, "RESPONSE_LIMIT", 256),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["change.txt"]})
+            for payload, reason in ((r"b'bad event\n' * 512", "per-file capture limit"),
+                                    ("b'x' * 8192", "Codex event exceeded the capture limit")):
+                with self.subTest(reason=reason), self.assertRaisesRegex(runner.ProviderFailure, reason) as caught:
+                    runner.run(route, "worker", root, "brief", timeout=5)
+                self.assertEqual(caught.exception.category, "invalid-report")
+                self.assertFalse(caught.exception.before_work)
+                self.assertLessEqual(caught.exception.diagnostic["stdout_bytes"], 4096)
+
+    def test_scoped_codex_capture_write_failure_stops_the_cli_and_records_diagnostics(self):
+        """A full stdout capture can prevent acceptance even after the CLI emits a valid report."""
+        from agent_box import config, external_launch, provider_runner as runner
+
+        events = io.StringIO()
+        codex_reply(events, "private-answer")
+        script = (
+            f"import os, sys, time; sys.stdin.read(); os.write(1, {events.getvalue().encode()!r}); time.sleep(60)"
+        )
+        popen = runner.subprocess.Popen
+
+        def launch(command, **kwargs):
+            return popen([sys.executable, "-c", script], **kwargs)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              Path("/dev/full").open("w+", encoding="utf-8") as stdout,
+              tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(external_launch, "builtin_environment",
+                           return_value={"PATH": os.defpath, "CODEX_API_KEY": "fixture"}),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner.tempfile, "TemporaryFile", side_effect=[stdout, stderr]),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["change.txt"]})
+            completed = unittest.mock.Mock()
+            with self.assertRaisesRegex(runner.ProviderFailure, "Cannot capture managed Codex stdout") as caught:
+                runner.run(route, "worker", root, "brief", timeout=5, on_completed=completed)
+            failure = caught.exception
+            self.assertEqual(failure.category, "provider-error")
+            self.assertEqual(failure.stage, "execution")
+            self.assertEqual(failure.diagnostic["reason"], "managed Codex stdout capture failed")
+            self.assertEqual(failure.diagnostic["exit_code"], -signal.SIGKILL)
+            self.assertEqual(failure.diagnostic["stdout_bytes"], 0)
+            self.assertTrue((runner.WORKFLOW_STATE / failure.diagnostic["artifact"]).is_file())
+            self.assertNotIn("private-answer", json.dumps(failure.diagnostic))
+            completed.assert_not_called()
+
     def test_scoped_worker_rejects_client_side_cancellation_even_with_a_success_message(self):
         """Codex exec can cancel a write before the scope server sees it and still exit zero."""
         from agent_box import config, provider_runner as runner, workflow
@@ -44,6 +210,7 @@ class ProviderRunnerTests(unittest.TestCase):
             with self.assertRaises(runner.ProviderFailure) as caught:
                 runner.run(route, "worker", root, "brief")
             self.assertEqual(caught.exception.category, "denied")
+            self.assertEqual(caught.exception.reason, "scoped tool operation failed")
             self.assertFalse(caught.exception.before_work)
             diagnostic = workflow.diagnostic_path(caught.exception.diagnostic)
             self.assertEqual(diagnostic["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])

@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import socket
 import stat
@@ -21,6 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from subprocess import TimeoutExpired
 from urllib.parse import unquote, urlsplit
 
 from . import pidfd
@@ -117,6 +119,16 @@ def note_tool_issue(metadata, category, name=None):
     issues = metadata.setdefault("provider_tool_issues", [])
     if item not in issues and len(issues) < 20:
         issues.append(item)
+
+
+def tool_failure_reason(metadata):
+    categories = {issue["category"] for issue in metadata.get("provider_tool_issues", ())}
+    return ", ".join(reason for category, reason in (
+        ("out_of_scope", "tool outside role scope"),
+        ("permission_denied", "tool permission refused"),
+        ("operation_failed", "scoped tool operation failed"),
+        ("operation_incomplete", "scoped tool operation incomplete"),
+    ) if category in categories) or None
 
 
 class ProviderFailure(AgentBoxError):
@@ -720,7 +732,8 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
         if denials:
             if on_denied_report and isinstance(envelope.get("result"), str):
                 on_denied_report(envelope["result"])
-            raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied")
+            raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied",
+                                  reason=tool_failure_reason(metadata))
         if not isinstance(result, dict) or not isinstance(result.get("result"), str):
             invalid("envelope", "Claude envelope has no result text")
         metadata["response_source"] = "stdout.result"
@@ -1014,6 +1027,14 @@ def build_command(route, role, root, result_path, read_paths=()):
     return command
 
 
+def _json_event(line):
+    try:
+        event = json.loads(line)
+    except (ValueError, UnicodeError, RecursionError):
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
 def json_events(stream, limit):
     stream.seek(0)
     while line := stream.readline(limit + 1):
@@ -1022,11 +1043,7 @@ def json_events(stream, limit):
                 line = stream.readline(limit + 1)
             yield {}
             continue
-        try:
-            event = json.loads(line)
-        except (ValueError, UnicodeError, RecursionError):
-            event = None
-        yield event if isinstance(event, dict) else {}
+        yield _json_event(line)
 
 
 def codex_final_message(stream):
@@ -1105,7 +1122,7 @@ def codex_usage(stream, *, scope_tools=None):
                 note_tool_issue(issues, "out_of_scope", name)
             elif kind == "item.started" and isinstance(index, str):
                 active[index] = name
-            elif kind == "item.completed" and item.get("status") == "failed":
+            elif kind == "item.completed" and (item.get("status") == "failed" or _codex_tool_error(item)):
                 note_tool_issue(issues, "operation_failed", name)
         if event.get("type") != "turn.completed":
             continue
@@ -1123,6 +1140,119 @@ def codex_usage(stream, *, scope_tools=None):
     if issues:
         counters.update(scope_failed=True, **issues)
     return counters
+
+
+def _codex_tool_error(item):
+    result = item.get("result")
+    return (item.get("error") is not None or
+            isinstance(result, dict) and (result.get("isError") is True or result.get("is_error") is True))
+
+
+def _compact_codex_event(line):
+    event = _json_event(line)
+    item = event.get("item")
+    if (event.get("type") == "item.completed" and isinstance(item, dict)
+            and item.get("type") == "mcp_tool_call" and item.get("server") == "scope"
+            and item.get("tool") == "inspect_path" and item.get("status") == "completed"
+            and not _codex_tool_error(item)):
+        result = item.get("result")
+        if isinstance(result, dict) and isinstance(result.get("content"), list):
+            del result["content"]
+            try:
+                return json.dumps(event, separators=(",", ":")).encode("ascii") + b"\n"
+            except RecursionError:
+                invalid("stream", "managed Codex event is too deeply nested")
+    # Only final message events need the JSON escape allowance above the tool
+    # parser's limit. A larger tool event could otherwise hide a failed call.
+    if len(line) > RESPONSE_LIMIT and not (event.get("type") == "item.completed"
+                                           and isinstance(item, dict) and item.get("type") == "agent_message"):
+        invalid("stream", "managed Codex event exceeded the capture limit")
+    return line
+
+
+@contextlib.contextmanager
+def _codex_worker_capture(stdout, enabled):
+    """Drain the CLI pipe independently of communicate and retain bounded JSONL."""
+    if not enabled:
+        yield stdout, None
+        return
+
+    read_fd, write_fd = os.pipe()
+    stopped = threading.Event()
+    errors = []
+
+    def drain():
+        pending = bytearray()
+        retained = 0
+        # The final message may use six JSON bytes per UTF-8 byte.
+        limit = 6 * RESPONSE_LIMIT + 4096
+
+        def retain():
+            nonlocal retained
+            if len(pending) > limit:
+                invalid("stream", "managed Codex event exceeded the capture limit")
+            line = _compact_codex_event(pending)
+            retained += len(line)
+            if retained > CAPTURE_LIMIT:
+                invalid("stream", "managed output exceeded the per-file capture limit")
+            # Capture writes must fail here, before cleanup flushes the stream.
+            with memoryview(line) as view:
+                offset = 0
+                while offset < len(view):
+                    written = os.write(capture_fd, view[offset:])
+                    if not written:
+                        raise OSError(errno.EIO, "managed capture write made no progress")
+                    offset += written
+            pending.clear()
+
+        try:
+            capture_fd = stdout.fileno()
+            poll = select.poll()
+            poll.register(read_fd, select.POLLIN)
+            while not stopped.is_set():
+                if not poll.poll(100):
+                    continue
+                chunk = os.read(read_fd, 65536)
+                if not chunk:
+                    if pending:
+                        retain()
+                    return
+                parts = chunk.split(b"\n")
+                for part in parts[:-1]:
+                    pending.extend(part)
+                    pending.append(10)
+                    retain()
+                pending.extend(parts[-1])
+                if len(pending) > limit:
+                    invalid("stream", "managed Codex event exceeded the capture limit")
+        except ProviderFailure as exc:
+            errors.append(exc)
+        except OSError:
+            errors.append(ProviderFailure("Cannot capture managed Codex stdout",
+                                          reason="managed Codex stdout capture failed"))
+        finally:
+            os.close(read_fd)
+
+    def check():
+        if errors:
+            raise errors[0]
+
+    with os.fdopen(write_fd, "w", encoding="utf-8") as writer:
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            yield writer, check
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                writer.close()
+            reader.join(timeout=1)
+            stalled = reader.is_alive()
+            if stalled:
+                stopped.set()
+                reader.join()
+        check()
+        if stalled:
+            invalid("stream", "managed Codex stdout stayed open after provider exit")
 
 
 def managed_environment(env):
@@ -1173,8 +1303,8 @@ def _kill_group(process, handle):
 
 @contextlib.contextmanager
 def _managed_group(process):
-    # Unlike pipes, file captures let communicate reap the CLI while a
-    # tool is still writing. Pin its group before the PID can be reused.
+    # communicate does not wait for capture EOF while a tool still has
+    # stdout open. Pin the group before the PID can be reused.
     handle = None
     with contextlib.ExitStack() as cleanup:
         if isinstance(process.pid, int) and process.pid > 1:
@@ -1209,7 +1339,7 @@ def _check_captures(stdout, stderr, result):
 
 
 @contextlib.contextmanager
-def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, checkpoint=None):
+def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, check_stdout=None, checkpoint=None):
     """Bound crash captures and hand off locks while the owner waits for the CLI."""
     stopped = threading.Event()
     errors = []
@@ -1218,6 +1348,8 @@ def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, ch
         while not stopped.wait(0.1):
             try:
                 _check_captures(stdout, stderr, result)
+                if check_stdout is not None:
+                    check_stdout()
                 if listener is not None:
                     # Stdio servers can outlive the CLI or start with clean
                     # descriptors. Retain the same reservation before serving.
@@ -1248,10 +1380,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         streams=None, on_sync_checkpoint=None, work_fds=()):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
 
-    ``streams()`` returns a private directory that receives the raw stdout, stderr
-    and result file as the process writes them. Copying them after the run was the
-    rejected alternative: a killed runner copies nothing, and a kill is exactly
-    what the streams have to explain.
+    ``streams()`` returns a private directory that receives stdout, stderr and the
+    result during execution, so a killed runner leaves evidence. Scoped Codex
+    worker captures omit successful read content as the CLI emits it.
     """
     from .config import effective_config
     from .external_launch import API_ENV, builtin_environment, prepare
@@ -1383,6 +1514,18 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         def record(exc, stdout=None, stderr=None):
             if scoped and role == "worker" and (entries := role_tools.read_diagnostics(private)):
                 metadata["tool_diagnostics"] = [{key: item[key] for key in ("tool", "code")} for item in entries]
+                if exc.category == "denied":
+                    refusals = dict.fromkeys(
+                        item["message"] for item in entries
+                        if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
+                    if refusals:
+                        issues = metadata.get("provider_tool_issues", ())
+                        explained = (len(issues) == 1 and len(entries) == 1
+                                     and issues[0].get("tool") == entries[0]["tool"]
+                                     and issues[0]["category"] == "operation_failed")
+                        if exc.reason != "denied" and not explained:
+                            refusals[exc.reason] = None
+                        exc.reason = ", ".join(refusals)
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
@@ -1402,6 +1545,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         private_profile = route["provider"] in SCOPED_PROVIDERS
         scoped = role_tools.uses_scope(route, role)
         scope_tools = role_tools.names(role) if scoped else None
+        compact_stdout = scoped and role == "worker" and route["provider"] == "codex"
         listener = None
         assignment = route.get("assignment", {})
         summary = role == "scout" and assignment.get("pages_only")
@@ -1551,28 +1695,31 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             recovery["report_path"] = str(result if route["provider"] == "codex" else directory / "stdout")
                         on_sync_checkpoint({"recovery": recovery})
                     try:
-                        # The CLI can be waiting for a model before it starts
-                        # any tool server, even after the launcher dies.
-                        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=stdout,
-                                                   stderr=stderr, text=True, encoding="utf-8", start_new_session=True,
-                                                   pass_fds=work_fds)
-                    except ValueError:
-                        raise ProviderFailure("Invalid managed CLI arguments or environment", "configuration",
-                                              stage="launch") from None
-                    except OSError:
-                        raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable", stage="launch") from None
-                    try:
-                        with _managed_group(process), _monitor_provider(
-                                process, stdout, stderr, result, listener, work_fds, checkpoint=checkpoint):
-                            communicate(process, prompt, timeout)
-                            if scoped and reading is not None and not process.returncode:
-                                _finish_delivery(private)
+                        with _codex_worker_capture(stdout, compact_stdout) as (provider_stdout, check_stdout):
+                            try:
+                                # The CLI can be waiting for a model before it starts
+                                # any tool server, even after the launcher dies.
+                                process = subprocess.Popen(
+                                    command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=provider_stdout,
+                                    stderr=stderr, text=True, encoding="utf-8", start_new_session=True, pass_fds=work_fds)
+                            except ValueError:
+                                raise ProviderFailure("Invalid managed CLI arguments or environment", "configuration",
+                                                      stage="launch") from None
+                            except OSError:
+                                raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable",
+                                                      stage="launch") from None
+                            with _managed_group(process), _monitor_provider(
+                                    process, stdout, stderr, result, listener, work_fds,
+                                    check_stdout=check_stdout, checkpoint=checkpoint):
+                                communicate(process, prompt, timeout)
+                                if scoped and reading is not None and not process.returncode:
+                                    _finish_delivery(private)
                         # A fast exit can precede the first sample. Include
                         # trailing tool output after group shutdown.
                         stdout.flush()
                         stderr.flush()
                         _check_captures(stdout, stderr, result)
-                    except subprocess.TimeoutExpired:
+                    except TimeoutExpired:
                         raise ProviderFailure("Provider timed out; inspect work before retrying", "timeout") from None
                     except OSError:
                         raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
@@ -1625,8 +1772,9 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     if (private / "tracker-pending").exists():
                         note_tool_issue(metadata, "operation_incomplete", "tracker")
                     denial = denial or "Managed role tool failed; inspect effects"
+                denial_reason = tool_failure_reason(metadata) if denial else None
                 if denial and (not checkpoint_report or process.returncode):
-                    raise ProviderFailure(denial, "denied")
+                    raise ProviderFailure(denial, "denied", reason=denial_reason)
                 if len(output) > RESPONSE_LIMIT:
                     if not process.returncode:
                         invalid("response", "response exceeds 4 MiB limit")
@@ -1648,7 +1796,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 elif confidential:
                     report = clean_report(report)
                 if denial:
-                    raise ProviderFailure(denial, "denied")
+                    raise ProviderFailure(denial, "denied", reason=denial_reason)
                 if scoped and role == "sync":
                     status = None
                     # Plan sync retains malformed reports with their format diagnostic.
@@ -1699,7 +1847,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         size = os.fstat(stdout.fileno()).st_size
                         if stream_diagnostics and size <= CAPTURE_LIMIT:
                             issues = stream_tool_issues(stdout.buffer)
-                        elif route["provider"] == "codex" and counters is None and size <= CAPTURE_LIMIT:
+                        elif route["provider"] == "codex" and counters is None and 0 < size <= CAPTURE_LIMIT:
                             issues = codex_usage(stdout.buffer, scope_tools=scope_tools).get("provider_tool_issues")
                         elif route["provider"] == "claude" and not checkpoint_report and size <= RESPONSE_LIMIT:
                             stdout.buffer.seek(0)
