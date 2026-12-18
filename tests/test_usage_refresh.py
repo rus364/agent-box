@@ -165,17 +165,17 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertEqual(observed["windows"][0]["remaining"], 72)
         self.assertEqual(requests, [("/builtin", "Bearer fixture")] * 2)
 
-    def test_expired_native_claude_window_refreshes_behind_a_fresh_partial_cache(self):
-        """A stalled weekly lookup stays passive and cannot lose its result to a partial redraw."""
-        self.configure(enabled=("claude",))
+    def test_omitted_native_claude_window_shares_a_passive_refresh_and_backs_off(self):
+        """A partial redraw coalesces requests and keeps its sibling through incomplete replies."""
+        config = Config(usage={"enabled": ["claude"]})
+        config.box.env.set = {"SSL_CERT_FILE": "fixture.pem"}
+        save_config(config, self.root / "config/config.json")
         now = time.time()
         short = {"used_percentage": 25, "resets_at": now + 600}
         partial = {"rate_limits": {"five_hour": short}}
         expired = {"rate_limits": {**partial["rate_limits"], "seven_day": {"resets_at": now - 1}}}
-        live = {
-            "five_hour": {"utilization": 15, "resets_at": now + 600},
-            "seven_day": {"utilization": 40, "resets_at": now + 86400},
-        }
+        incomplete = {"five_hour": {"utilization": 15, "resets_at": now + 600}}
+        weekly = {"seven_day": {"utilization": 40, "resets_at": now + 86400}}
         started = threading.Event()
         release = threading.Event()
         requests = []
@@ -183,11 +183,12 @@ class UsageRefreshTests(unittest.TestCase):
         class Quota(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append((self.path, self.headers.get("Authorization")))
+                response = incomplete if len(requests) == 1 else weekly
                 started.set()
                 if not release.wait(timeout=10):
                     self.send_error(504)
                     return
-                data = json.dumps(live).encode()
+                data = json.dumps(response).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -221,26 +222,37 @@ class UsageRefreshTests(unittest.TestCase):
 
         cache = self.root / "cache/claude-code/rate-limits.json"
         lease = paths.usage_refresh_lock(cache)
+        expected_request = ("/builtin/api/oauth/usage", "Bearer fixture")
         self.assertIn("75/—", self.cli("statusline", payload=partial))
-        self.wait_until(lambda: cache.exists() and lease.stat().st_size == 0)
-        self.assertEqual(json.loads(cache.read_text()), partial)
-        self.assertEqual(requests, [])
-
-        self.assertIn("75/—", self.cli("statusline", payload=expired))
         self.assertTrue(started.wait(timeout=5))
-        self.assertIn("75/—", self.cli("statusline", payload=expired))
+        queued = lease.stat().st_mtime_ns
         newer_partial = {"rate_limits": {"five_hour": {**short, "used_percentage": 10}}}
-        self.assertIn("90/—", self.cli("statusline", payload=newer_partial))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            callbacks = [pool.submit(self.cli, "statusline", payload=payload)
+                         for payload in (partial, expired, newer_partial)]
+            for callback, expected in zip(callbacks, ("75/—", "75/—", "90/—")):
+                self.assertIn(expected, callback.result(timeout=5))
         self.assertEqual(json.loads(cache.read_text()), partial)
-        self.assertEqual(requests, [("/builtin/api/oauth/usage", "Bearer fixture")])
+        self.assertEqual(requests, [expected_request])
 
         release.set()
-        self.wait_until(lambda: json.loads(cache.read_text()) == live)
+        self.wait_until(lambda: lease.stat().st_mtime_ns > queued)
+        self.assertGreater(lease.stat().st_size, 0)
+        self.assertEqual(json.loads(cache.read_text()), partial)
+        for payload in (partial, expired, None):
+            self.assertIn("75/—", self.cli("statusline", payload=payload))
+        self.assertEqual(requests, [expected_request])
+
+        retry_at = time.time() - usage_refresh._RETRY_SECONDS - 1
+        os.utime(lease, (retry_at, retry_at))
+        self.cli("statusline", payload=partial)
+        self.wait_until(lambda: lease.stat().st_size == 0)
         observed = cache.stat().st_mtime_ns
         self.assertIn("75/60", self.cli("statusline", payload=expired))
-        self.assertIn("85/60", self.cli("statusline"))
+        self.assertIn("90/60", self.cli("statusline", payload=newer_partial))
+        self.assertIn("75/60", self.cli("statusline"))
         self.assertEqual(cache.stat().st_mtime_ns, observed)
-        self.assertEqual(requests, [("/builtin/api/oauth/usage", "Bearer fixture")])
+        self.assertEqual(requests, [expected_request] * 2)
         self.assertEqual(original.read_text(), credentials)
 
     def test_native_claude_quota_renders_with_the_cache_directory_locked(self):

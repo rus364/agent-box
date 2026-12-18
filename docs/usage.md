@@ -603,11 +603,12 @@ placeholders for enabled indicators whose cache is missing or expired. Enabled
 Claude, Codex, MiniMax and script refreshes run independently in the background
 when eligible. A later redraw uses each result as soon as it is cached.
 Claude uses the native value for each active quota window and fills gaps from
-current cached values within the cache lifetime. When the payload reports an
-expired window and the cache cannot fill it, a passive lookup runs in the
-background. Repeated redraws share in-progress refreshes. Status-line reads
-never renew credentials. Explicit usage and panel commands still wait for
-their results.
+fresh cached values. When a partial native payload leaves either display window
+missing, invalid or expired and the cache cannot fill it, a passive lookup runs
+in the background. Repeated redraws share in-progress refreshes. If the provider
+still has no usable value for an unresolved window, another lookup can start
+after a 15-second cooldown. Status-line reads never renew credentials. Explicit
+usage and panel commands still wait for their results.
 
 `AGENT_BOX_STATUSLINE=0` leaves status-line settings alone while applying.
 `agent-box uninstall` removes the agent-box line from Claude. In Antigravity,

@@ -417,7 +417,7 @@ class RenderTests(unittest.TestCase):
                         )
 
     def test_partial_claude_payload_uses_each_fresh_cached_sibling_until_ttl(self):
-        """Native values win and a fresh sibling keeps its original age."""
+        """Every kind of unresolved sibling queues a lookup only when the cache has no usable value."""
         self.layout.builtins = ["claude"]
         now = 1_800_000_000
         short = {"used_percentage": 25, "resets_at": now + 3600}
@@ -427,40 +427,45 @@ class RenderTests(unittest.TestCase):
             ("five_hour", short, "seven_day", "75/60 · 1h0m/2d0h", "75/— · 1h0m/—"),
             ("seven_day", weekly, "five_hour", "75/60 · 1h0m/2d0h", "—/60 · —/2d0h"),
         )
-        for active, value, expired, warm, cold in cases:
-            native = {active: value, expired: {"resets_at": now}, "seven_day_sonnet": model}
+        for active, value, missing, warm, cold in cases:
             cached = {"five_hour": short, "seven_day": weekly, "seven_day_sonnet": model,
                       active: {**value, "used_percentage": 15}}
             normalized = {"rate_limits": {active: value, "seven_day_sonnet": model}}
-            payload = json.dumps({"rate_limits": native})
-            self.start_refresh.reset_mock()
-            with (
-                self.subTest(expired=expired),
-                mock.patch.dict(os.environ, {"NO_COLOR": "1", "CLAUDE_USAGE_CACHE_TTL": "20"}, clear=True),
-                mock.patch.object(statusline, "git_branch", return_value=""),
-                mock.patch.object(usage.time, "time", return_value=now),
-                mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now - 19)) as read,
+            for case, gap in (
+                ("omitted", {}),
+                ("invalid", {missing: {"resets_at": value["resets_at"], "used_percentage": "unknown"}}),
+                ("expired", {missing: {"resets_at": now}}),
             ):
-                line = statusline.render(payload, now="09:41")
-                self.assertTrue(line.endswith(f" │ {warm}"), line)
-                self.start_refresh.assert_not_called()
-
-                read.return_value = (cached, now - 20)
-                line = statusline.render(payload, now="09:41")
-                self.assertTrue(line.endswith(f" │ {cold}"), line)
-                self.start_refresh.assert_called_once_with(
-                    "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
-                    payload={"windows": [expired], "native": normalized},
-                )
-
+                payload = json.dumps({"rate_limits": {**normalized["rate_limits"], **gap}})
                 self.start_refresh.reset_mock()
-                read.return_value = (normalized, now)
-                line = statusline.render(payload, now="09:41")
-                self.assertTrue(line.endswith(f" │ {cold}"), line)
-                self.start_refresh.assert_called_once_with(
-                    "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
-                    payload={"windows": [expired], "native": None},
-                )
+                with (
+                    self.subTest(missing=missing, case=case),
+                    mock.patch.dict(os.environ, {"NO_COLOR": "1", "CLAUDE_USAGE_CACHE_TTL": "20"}, clear=True),
+                    mock.patch.object(statusline, "git_branch", return_value=""),
+                    mock.patch.object(usage.time, "time", return_value=now),
+                    mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now - 19)) as read,
+                ):
+                    line = statusline.render(payload, now="09:41")
+                    self.assertTrue(line.endswith(f" │ {warm}"), line)
+                    self.start_refresh.assert_not_called()
+
+                    read.return_value = (cached, now - 20)
+                    line = statusline.render(payload, now="09:41")
+                    self.assertTrue(line.endswith(f" │ {cold}"), line)
+                    self.start_refresh.assert_called_once_with(
+                        "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
+                        payload={"windows": [missing], "native": normalized},
+                    )
+
+                    self.start_refresh.reset_mock()
+                    read.return_value = (normalized, now)
+                    line = statusline.render(payload, now="09:41")
+                    self.assertTrue(line.endswith(f" │ {cold}"), line)
+                    self.start_refresh.assert_called_once_with(
+                        "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
+                        payload={"windows": [missing], "native": None},
+                    )
+
 
     def test_unparseable_payload_still_renders_a_line(self):
         with (

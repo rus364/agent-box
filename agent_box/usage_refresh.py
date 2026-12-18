@@ -95,7 +95,8 @@ def _refresh_claude_windows(cache, payload_fd, queued_at):
     if native := request["native"]:
         usage._write_background_usage_cache(cache, native, queued_at, claude_payload=True)
     # A recent partial observation can satisfy the generic freshness check.
-    usage.usage_snapshot("claude", no_cache=True, allow_refresh=False, _background=True)
+    usage.usage_snapshot("claude", no_cache=True, allow_refresh=False,
+                         _background=True, _claude_windows=request["windows"])
     # Back off if the provider still has no current value for the requested window.
     return covered()
 

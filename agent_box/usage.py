@@ -605,11 +605,11 @@ def claude_usage_from_payload(obj: dict[str, Any]) -> str:
     now = time.time()
     current = _current_claude_rates(rates, now)
     active = _CLAUDE_DISPLAY_WINDOWS & current.keys()
-    expired = {
+    expected = _CLAUDE_DISPLAY_WINDOWS if active else {
         name for name in _CLAUDE_DISPLAY_WINDOWS if isinstance(window := rates.get(name), dict)
         and (reset := parse_epoch(window.get("resets_at"))) is not None and reset <= now
     }
-    if not active and not expired:
+    if not expected:
         return ""
 
     from . import usage_refresh
@@ -635,7 +635,7 @@ def claude_usage_from_payload(obj: dict[str, Any]) -> str:
             if cache != CLAUDE_USAGE_CACHE:
                 cached, observed = _read_usage_cache(cache, bounded=True)
             displayed = _fresh_claude_rates(cached, observed, now, environment=environment) | current
-            if missing := expired - displayed.keys():
+            if missing := expected - displayed.keys():
                 # Keep the partial publication and its lookup under one lease.
                 native = normalized if publish and cache == CLAUDE_USAGE_CACHE else None
                 usage_refresh.start("claude", cache, environment=environment,
@@ -958,7 +958,7 @@ def _statusline_snapshot(provider):
 
 
 def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transport_ready=False,
-                      cache_only=False, background=False):
+                      cache_only=False, background=False, claude_windows=()):
     import agent_box
     # worker_runtime pins the package before an editable checkout can change.
     launcher = Path(agent_box.__path__[0]) / paths.HOST_LAUNCHER.name
@@ -971,6 +971,8 @@ def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transpo
         request["_cache_only"] = True
     if background:
         request["_background"] = True
+    if claude_windows:
+        request["_claude_windows"] = claude_windows
     try:
         result = subprocess.run(
             [sys.executable, "-B", "-I", "-S", str(launcher), "_usage_snapshot"],
@@ -983,7 +985,7 @@ def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transpo
 
 
 def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_ready=False,
-                   _cache_only=False, _background=False):
+                   _cache_only=False, _background=False, _claude_windows=()):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
     # Only an explicit usage command should start mcode. Workflow reserve
     # checks and recovery continue to observe the existing login.
@@ -994,8 +996,10 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
     if provider not in PROVIDERS:
         raise AgentBoxError("Unknown usage provider")
     from .external_launch import BASELINE_ENV, builtin_environment
+    options = {"cache_only": True} if _cache_only else {"background": True} if _background else {}
+    if _claude_windows:
+        options["claude_windows"] = _claude_windows
     if os.environ.get(BASELINE_ENV):
-        options = {"cache_only": True} if _cache_only else {"background": True} if _background else {}
         return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh, **options)
     if provider == "agy":
         return _agy_snapshot(no_cache, allow_refresh, cache_only=_cache_only)
@@ -1039,7 +1043,6 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             if environment != os.environ:
                 # A process-local environment keeps urllib proxy bypass and TLS
                 # defaults consistent across the quota request and OAuth renewal.
-                options = {"background": True} if _background else {}
                 return _builtin_snapshot(environment, provider, no_cache, allow_refresh,
                                          transport_ready=True, **options)
         if provider == "mcode":
@@ -1097,6 +1100,15 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             if not windows:
                 raise AgentBoxError("MiniMax returned only expired quota windows")
         if request_started is not None:
+            if _claude_windows:
+                rates = _current_claude_rates(normalize_claude_usage(data)["rate_limits"], now)
+                if rates.keys().isdisjoint(_claude_windows):
+                    raise AgentBoxError("Claude returned no current quota for the requested windows")
+                # A partial reply can fill a gap while the cached sibling is still usable.
+                latest, latest_at = _read_usage_cache(cache, bounded=True)
+                siblings = _fresh_claude_rates(latest, latest_at, now)
+                if siblings.keys() - rates.keys():
+                    data = {"rate_limits": siblings | rates}
             _write_background_usage_cache(cache, data, request_started)
         else:
             try:
