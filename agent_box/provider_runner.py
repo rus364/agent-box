@@ -805,6 +805,19 @@ def recovered_sync_report(recovery):
     return recovered
 
 
+def cleanup_sync_recovery(recovery):
+    """Remove the original temporary directories after the recovery evidence is saved."""
+    for key, prefix in (("private", "agent-box-api-"), ("capture", "agent-box-run-")):
+        path = recovery_path(recovery.get(f"{key}_dir"), prefix)
+        if path is None:
+            continue
+        with contextlib.suppress(OSError), open_directory(path.parent) as parent:
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+                    and recovery.get(f"{key}_identity") == [info.st_dev, info.st_ino]):
+                shutil.rmtree(path.name, dir_fd=parent)
+
+
 def failure_metadata(route, role):
     def identifier(value):
         return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:/#-]{1,128}", value) else None
@@ -1696,7 +1709,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 # would also skip every failure record and cleanup.
                 with _managed_signals() as communicate:
                     if scoped and role == "sync" and on_sync_checkpoint:
-                        recovery = {"private_dir": str(private), "provider": route["provider"]}
+                        recovery = {"provider": route["provider"]}
+                        for label, path in (("private", private), ("capture", directory)):
+                            info = path.stat()
+                            recovery[f"{label}_dir"] = str(path.resolve())
+                            recovery[f"{label}_identity"] = [info.st_dev, info.st_ino]
                         if not anonymous and output_directory == directory:
                             recovery["report_path"] = str(result if route["provider"] == "codex" else directory / "stdout")
                         on_sync_checkpoint({"recovery": recovery})

@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -28,6 +29,9 @@ REAL_RESOLVE = workflow.resolve
 class PlanSyncTests(WorkflowCase):
     def setUp(self):
         super().setUp()
+        # A killed launcher cannot run its temporary directory finalizers.
+        self.enterContext(patch.object(provider_runner, "SESSION_TEMP_ROOT", Path(self.directory.name)))
+        self.enterContext(patch.object(tempfile, "tempdir", self.directory.name))
         self.sync_scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
         self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
         install_profiles(self.config)
@@ -980,7 +984,6 @@ class PlanSyncTests(WorkflowCase):
 
     def test_sync_stdio_delivers_long_text_once_after_source_read(self):
         """No shell or command-size filter may reinterpret an assigned Unicode description."""
-        import tempfile
         from agent_box import role_tools, runtime
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp)
@@ -1476,7 +1479,10 @@ sys.exit(fixture["exit_code"])
                 wait_for("answered")
                 prior = plan_sync.describe(self.root, self.task, self.sync_scope, self.config)["last_result"]
                 self.assertEqual(prior["status"], "RUNNING")
-                self.assertTrue(Path(prior["recovery"]["report_path"]).is_file())
+                recovery = prior["recovery"]
+                private = Path(recovery["private_dir"])
+                capture = Path(recovery["capture_dir"])
+                self.assertTrue(Path(recovery["report_path"]).is_file())
                 self.assertEqual(prior["outstanding_updates"], [{"task": "1", "stage": "updated"}])
                 self.assertEqual([item["code"] for item in prior["tool_diagnostics"]],
                                  ["invalid_history_args", "prior_denial_blocked_write"])
@@ -1486,6 +1492,8 @@ sys.exit(fixture["exit_code"])
                 self.report.write_text("Verified the saved description. The journal remains unresolved.\nSync: BLOCKED\n")
                 with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
                     self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                self.assertTrue(private.is_dir())
+                self.assertTrue(capture.is_dir())
             finally:
                 (base / "release").touch()
 
@@ -1505,9 +1513,31 @@ sys.exit(fixture["exit_code"])
         self.assertEqual(reconciled["report"], report)
         self.assertEqual(reconciled["tool_diagnostics"], prior["tool_diagnostics"])
         self.assertNotIn("recovery", reconciled)
+        self.assertFalse(private.exists())
+        self.assertFalse(capture.exists())
         self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update"])
         self.assertEqual((base / "description").read_bytes(), body.encode())
         self.assertFalse((base / "journal").exists())
+
+    def test_reconciliation_preserves_a_replacement_temporary_directory(self):
+        """A stale recovery path cannot authorize removing a different directory."""
+        private = Path(self.directory.name) / "agent-box-api-fixture"
+        private.mkdir(mode=0o700)
+        info = private.stat()
+        private.rename(private.with_name("original"))
+        private.mkdir(mode=0o700)
+        sentinel = private / "keep"
+        sentinel.touch()
+        plan_sync.save(self.root, self.task, self.sync_scope, {
+            "status": "RUNNING", "backend": "managed", "recovery": {
+                "provider": "mcode", "private_dir": str(private),
+                "private_identity": [info.st_dev, info.st_ino],
+            },
+        })
+        self.report.write_text("Checked tracker writes.\nSync: UNCHANGED\n")
+        result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+        self.assertEqual(result["status"], "UNCHANGED")
+        self.assertTrue(sentinel.is_file())
 
     def test_direct_sync_tracker_does_not_route_requests_through_the_endpoint(self):
         """Tracker commands from the shell must restore both missing and overridden transport variables."""
@@ -1769,12 +1799,21 @@ sys.exit(fixture["exit_code"])
                     for hidden in ("private-argument", "private-tool", "Private provider report", body, journal, "truncated"):
                         self.assertNotIn(hidden, repr(saved))
                     self.assertNotIn("report", saved)
+                    if interruption == "launcher-lost":
+                        recovery = saved["recovery"]
+                        private = Path(recovery["private_dir"])
+                        capture = Path(recovery["capture_dir"])
+                        self.assertTrue(private.is_dir())
+                        self.assertTrue(capture.is_dir())
                     with self.assertRaisesRegex(AgentBoxError, "reconcile"):
                         self.run_workflow("sync", "1", "--managed")
                     self.report.write_text("Verified the saved description and its single journal entry.\nSync: UPDATED\n")
                     result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                     self.assertEqual(result["provider_tool_issues"], issues)
                     self.assertEqual(result["confirmed_updates"], confirmed)
+                    if interruption == "launcher-lost":
+                        self.assertFalse(private.exists())
+                        self.assertFalse(capture.exists())
                     self.assertEqual(runner.Popen.call_count, 0 if interruption == "launcher-lost" else 1)
 
     def test_timeout_keeps_confirmed_journal_ids_alongside_unfinished_updates(self):
