@@ -249,9 +249,10 @@ def usage_terminal_state() -> Path:
     return HOST_RUNTIME_DIR / "agent-box-usage-terminal"
 
 
-def usage_refresh_lock(cache: Path) -> Path:
-    # Use the cache's filesystem so callbacks sharing it also share refresh leases.
-    return cache.parent / ".agent-box-usage-refresh" / f"{cache.name}.lock"
+def usage_refresh_lock(cache: Path, *, payload: bool = False) -> Path:
+    # Native observations can publish while an HTTP refresh is cooling down.
+    name = f"{cache.name}.payload.lock" if payload else f"{cache.name}.lock"
+    return cache.parent / ".agent-box-usage-refresh" / name
 
 
 def named_usage_cache(command_id: str) -> Path:

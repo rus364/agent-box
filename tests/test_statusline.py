@@ -356,17 +356,19 @@ class RenderTests(unittest.TestCase):
         )
 
     def test_session_rate_limits_are_preferred_over_the_cached_usage(self):
-        """The payload already carries the session's limits, so no HTTP call."""
+        """Native quota belongs to the current session and is published with its observation time."""
+        now = 1_800_000_000
         payload = json.dumps({
             "workspace": {"current_dir": "/srv/work/project"},
             "rate_limits": {
-                "five_hour": {"used_percentage": 12, "resets_at": time.time() + 3600},
-                "seven_day": {"used_percentage": 34, "resets_at": time.time() + 86_400},
+                "five_hour": {"used_percentage": 12, "resets_at": now + 3600},
+                "seven_day": {"used_percentage": 34, "resets_at": now + 86_400},
             },
         })
         with (
             mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
             mock.patch.object(statusline, "git_branch", return_value=""),
+            mock.patch.object(usage.time, "time", return_value=now),
             mock.patch.object(usage, "_read_usage_cache", return_value=({}, 0)),
             mock.patch.object(usage, "_statusline_snapshot", return_value={"windows": []}) as cached,
         ):
@@ -375,7 +377,7 @@ class RenderTests(unittest.TestCase):
         cached.assert_called_once_with("codex")
         self.start_refresh.assert_called_once_with(
             "claude-payload", usage.CLAUDE_USAGE_CACHE,
-            payload={"rate_limits": json.loads(payload)["rate_limits"]},
+            payload={"data": {"rate_limits": json.loads(payload)["rate_limits"]}, "observed_at": now},
         )
 
     def test_unusable_claude_payload_falls_back_to_passive_quota(self):
@@ -383,14 +385,15 @@ class RenderTests(unittest.TestCase):
         self.layout.builtins = ["claude"]
         now = 1_800_000_000
         active = {"used_percentage": 25, "resets_at": now + 3600}
-        rates = {
-            "empty": {},
-            "invalid": {"five_hour": {**active, "used_percentage": "unknown"}},
-            "model-only": {"seven_day_sonnet": active},
-            "expired": {"five_hour": {**active, "resets_at": now}},
+        payloads = {
+            "absent": {},
+            "empty": {"rate_limits": {}},
+            "invalid": {"rate_limits": {"five_hour": {**active, "used_percentage": "unknown"}}},
+            "model-only": {"rate_limits": {"seven_day_sonnet": active}},
+            "expired": {"rate_limits": {"five_hour": {**active, "resets_at": now}}},
         }
         warm = {"rate_limits": {"five_hour": active}}
-        for case, native in rates.items():
+        for case, payload in payloads.items():
             for cache, expected in ((warm, "75/— · 1h0m/—"), ({}, usage.PLACEHOLDER_USAGE)):
                 self.start_refresh.reset_mock()
                 with (
@@ -401,71 +404,71 @@ class RenderTests(unittest.TestCase):
                     mock.patch.object(usage, "_read_usage_cache", return_value=(cache, now)),
                     mock.patch.object(usage, "http_json") as http,
                 ):
-                    line = statusline.render(json.dumps({"rate_limits": native}), now="09:41")
+                    line = statusline.render(json.dumps(payload), now="09:41")
                     self.assertTrue(line.endswith(f" │ {expected}"), line)
                     http.assert_not_called()
                     if cache:
                         self.start_refresh.assert_not_called()
-                    elif case == "expired":
-                        self.start_refresh.assert_called_once_with(
-                            "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
-                            payload={"windows": ["five_hour"], "native": None},
-                        )
                     else:
                         self.start_refresh.assert_called_once_with(
                             "claude", usage.CLAUDE_USAGE_CACHE.absolute(), environment=None,
                         )
 
-    def test_partial_claude_payload_uses_each_fresh_cached_sibling_until_ttl(self):
-        """Every kind of unresolved sibling queues a lookup only when the cache has no usable value."""
+    def test_partial_claude_payload_leaves_a_placeholder_without_http_refresh(self):
+        """Missing native windows stay empty even when a cached sibling is fresh."""
         self.layout.builtins = ["claude"]
         now = 1_800_000_000
         short = {"used_percentage": 25, "resets_at": now + 3600}
         weekly = {"used_percentage": 40, "resets_at": now + 172800}
-        model = {"used_percentage": 50, "resets_at": now + 172800}
-        cases = (
-            ("five_hour", short, "seven_day", "75/60 · 1h0m/2d0h", "75/— · 1h0m/—"),
-            ("seven_day", weekly, "five_hour", "75/60 · 1h0m/2d0h", "—/60 · —/2d0h"),
-        )
-        for active, value, missing, warm, cold in cases:
-            cached = {"five_hour": short, "seven_day": weekly, "seven_day_sonnet": model,
-                      active: {**value, "used_percentage": 15}}
-            normalized = {"rate_limits": {active: value, "seven_day_sonnet": model}}
+        cached = {"rate_limits": {"five_hour": short, "seven_day": weekly}}
+        for active, value, missing, expected in (
+            ("five_hour", short, "seven_day", "75/— · 1h0m/—"),
+            ("seven_day", weekly, "five_hour", "—/60 · —/2d0h"),
+        ):
+            native = {"rate_limits": {active: value}}
             for case, gap in (
                 ("omitted", {}),
-                ("invalid", {missing: {"resets_at": value["resets_at"], "used_percentage": "unknown"}}),
-                ("expired", {missing: {"resets_at": now}}),
+                ("invalid", {missing: {**value, "used_percentage": "unknown"}}),
+                ("expired", {missing: {**value, "resets_at": now}}),
             ):
-                payload = json.dumps({"rate_limits": {**normalized["rate_limits"], **gap}})
+                payload = json.dumps({"rate_limits": {**native["rate_limits"], **gap}})
                 self.start_refresh.reset_mock()
                 with (
                     self.subTest(missing=missing, case=case),
-                    mock.patch.dict(os.environ, {"NO_COLOR": "1", "CLAUDE_USAGE_CACHE_TTL": "20"}, clear=True),
+                    mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
                     mock.patch.object(statusline, "git_branch", return_value=""),
                     mock.patch.object(usage.time, "time", return_value=now),
-                    mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now - 19)) as read,
+                    mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now - 1)),
+                    mock.patch.object(usage, "_statusline_snapshot") as fallback,
                 ):
                     line = statusline.render(payload, now="09:41")
-                    self.assertTrue(line.endswith(f" │ {warm}"), line)
-                    self.start_refresh.assert_not_called()
-
-                    read.return_value = (cached, now - 20)
-                    line = statusline.render(payload, now="09:41")
-                    self.assertTrue(line.endswith(f" │ {cold}"), line)
+                    self.assertTrue(line.endswith(f" │ {expected}"), line)
+                    fallback.assert_not_called()
                     self.start_refresh.assert_called_once_with(
-                        "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
-                        payload={"windows": [missing], "native": normalized},
+                        "claude-payload", usage.CLAUDE_USAGE_CACHE,
+                        payload={"data": native, "observed_at": now},
                     )
 
-                    self.start_refresh.reset_mock()
-                    read.return_value = (normalized, now)
-                    line = statusline.render(payload, now="09:41")
-                    self.assertTrue(line.endswith(f" │ {cold}"), line)
-                    self.start_refresh.assert_called_once_with(
-                        "claude", usage.CLAUDE_USAGE_CACHE, environment=None,
-                        payload={"windows": [missing], "native": None},
-                    )
-
+    def test_identical_claude_payload_renews_at_the_publication_age(self):
+        """Native publication honors a short cache lifetime and caps renewal at 30 seconds."""
+        now = 1_800_000_000
+        native = {"rate_limits": {"five_hour": {"used_percentage": 25, "resets_at": now + 3600}}}
+        for ttl, age in (("20", 20), ("60", 30), ("invalid", 30)):
+            self.start_refresh.reset_mock()
+            with (
+                self.subTest(ttl=ttl),
+                mock.patch.dict(os.environ, {"CLAUDE_USAGE_CACHE_TTL": ttl}, clear=True),
+                mock.patch.object(usage.time, "time", return_value=now),
+                mock.patch.object(usage, "_read_usage_cache", return_value=(native, now - age + 1)) as read,
+            ):
+                usage.claude_usage_from_payload(native)
+                self.start_refresh.assert_not_called()
+                read.return_value = (native, now - age)
+                usage.claude_usage_from_payload(native)
+                self.start_refresh.assert_called_once_with(
+                    "claude-payload", usage.CLAUDE_USAGE_CACHE,
+                    payload={"data": native, "observed_at": now},
+                )
 
     def test_unparseable_payload_still_renders_a_line(self):
         with (

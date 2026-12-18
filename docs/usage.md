@@ -602,13 +602,11 @@ On a cold redraw, the line shows the prompt, available native quota and
 placeholders for enabled indicators whose cache is missing or expired. Enabled
 Claude, Codex, MiniMax and script refreshes run independently in the background
 when eligible. A later redraw uses each result as soon as it is cached.
-Claude uses the native value for each active quota window and fills gaps from
-fresh cached values. When a partial native payload leaves either display window
-missing, invalid or expired and the cache cannot fill it, a passive lookup runs
-in the background. Repeated redraws share in-progress refreshes. If the provider
-still has no usable value for an unresolved window, another lookup can start
-after a 15-second cooldown. Status-line reads never renew credentials. Explicit
-usage and panel commands still wait for their results.
+Claude shows each current native quota window and a placeholder for an absent
+or expired window. Native observations are published to the cache in the
+background. Repeated redraws share in-progress refreshes, and failed refreshes
+can retry after a 15-second cooldown. Status-line reads never renew credentials.
+Explicit usage and panel commands still wait for their results.
 
 `AGENT_BOX_STATUSLINE=0` leaves status-line settings alone while applying.
 `agent-box uninstall` removes the agent-box line from Claude. In Antigravity,

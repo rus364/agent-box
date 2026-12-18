@@ -33,8 +33,7 @@ PROVIDERS = ("codex", "claude", "mcode", "agy")
 PLACEHOLDER_USAGE = "—/— · —/—"
 #: Where Claude usage is cached, whether it arrived over OAuth or in a
 #: status-line payload. Both writers and the reader share this one path.
-_CLAUDE_CACHE_FILE = "claude-code/rate-limits.json"
-CLAUDE_USAGE_CACHE = XDG_CACHE_HOME / _CLAUDE_CACHE_FILE
+CLAUDE_USAGE_CACHE = XDG_CACHE_HOME / "claude-code/rate-limits.json"
 STATUSLINE_SEPARATOR = usage_display.SEPARATOR
 CONTEXT_COLOR = usage_display.ansi_color(usage_display.CONTEXT)
 PROVIDER_COLORS = {provider: usage_display.ansi_color(color)
@@ -53,7 +52,6 @@ _CUSTOM_CACHE_MISS = object()
 CUSTOM_HEADER = "agent-box-usage-v1"
 CUSTOM_MINIMAX_ID = "minimax"
 _CUSTOM_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-_CLAUDE_DISPLAY_WINDOWS = {"five_hour", "seven_day"}
 _CLAUDE_MODEL_WINDOW = re.compile(r"seven_day_[a-zA-Z0-9_-]{1,64}")
 
 
@@ -567,7 +565,7 @@ def codex_usage(*, report=None) -> str:
 def _current_claude_rates(rates, now):
     current = {}
     for name, window in rates.items():
-        supported = name in _CLAUDE_DISPLAY_WINDOWS or _CLAUDE_MODEL_WINDOW.fullmatch(name)
+        supported = name in ("five_hour", "seven_day") or _CLAUDE_MODEL_WINDOW.fullmatch(name)
         if not supported or not isinstance(window, dict):
             continue
         used = window.get("used_percentage", window.get("utilization"))
@@ -577,74 +575,28 @@ def _current_claude_rates(rates, now):
     return current
 
 
-def _covers_cached_claude_rates(rates, cached, observed, now):
-    cached_rates = normalize_claude_usage(cached)["rate_limits"]
-    if _current_claude_rates(cached_rates, now).keys() <= rates.keys():
-        return True
-    try:
-        return now - observed >= _usage_cache_ttl("claude")
-    except ValueError:
-        # Keep the cached siblings when the configured lifetime is invalid.
-        return False
-
-
-def _fresh_claude_rates(cached, observed, now, *, environment=None):
-    try:
-        if now - observed < _usage_cache_ttl("claude", environment=environment):
-            return _current_claude_rates(normalize_claude_usage(cached)["rate_limits"], now)
-    except ValueError:
-        pass
-    return {}
-
-
 def claude_usage_from_payload(obj: dict[str, Any]) -> str:
-    """Resolve the two display windows independently and publish native observations."""
+    """Use native windows together so a redraw represents one session observation."""
     rates = obj.get("rate_limits")
     if not isinstance(rates, dict):
         return ""
     now = time.time()
     current = _current_claude_rates(rates, now)
-    active = _CLAUDE_DISPLAY_WINDOWS & current.keys()
-    expected = _CLAUDE_DISPLAY_WINDOWS if active else {
-        name for name in _CLAUDE_DISPLAY_WINDOWS if isinstance(window := rates.get(name), dict)
-        and (reset := parse_epoch(window.get("resets_at"))) is not None and reset <= now
-    }
-    if not expected:
+    if "five_hour" not in current and "seven_day" not in current:
         return ""
 
     from . import usage_refresh
-    from .external_launch import BASELINE_ENV, builtin_environment
 
     normalized = {"rate_limits": current}
     cached, observed = _read_usage_cache(CLAUDE_USAGE_CACHE, bounded=True)
-    # Preserve fresh siblings and publish only data observed in the payload.
-    publish = active and (cached != normalized or now - observed >= 30) and (
-        _covers_cached_claude_rates(current, cached, observed, now)
-    )
-    displayed = current
-    if active != _CLAUDE_DISPLAY_WINDOWS:
-        try:
-            environment = builtin_environment(os.environ) if os.environ.get(BASELINE_ENV) else None
-        except AgentBoxError:
-            # A broken named connection baseline cannot authorize a lookup.
-            pass
-        else:
-            cache = CLAUDE_USAGE_CACHE
-            if environment is not None:
-                cache = env_path("XDG_CACHE_HOME", paths.HOST_HOME / ".cache", environment) / _CLAUDE_CACHE_FILE
-            if cache != CLAUDE_USAGE_CACHE:
-                cached, observed = _read_usage_cache(cache, bounded=True)
-            displayed = _fresh_claude_rates(cached, observed, now, environment=environment) | current
-            if missing := expected - displayed.keys():
-                # Keep the partial publication and its lookup under one lease.
-                native = normalized if publish and cache == CLAUDE_USAGE_CACHE else None
-                usage_refresh.start("claude", cache, environment=environment,
-                                    payload={"windows": sorted(missing), "native": native})
-                if native is not None:
-                    publish = False
-    if publish:
-        usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE, payload=normalized)
-    return format_claude_usage({"rate_limits": displayed}, now)
+    try:
+        publish_age = min(30, _usage_cache_ttl("claude"))
+    except ValueError:
+        publish_age = 30
+    if cached != normalized or now - observed >= publish_age:
+        usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE,
+                            payload={"data": normalized, "observed_at": now})
+    return format_claude_usage(normalized, now)
 
 
 def claude_usage(*, allow_refresh=True, report=None) -> str:
@@ -899,9 +851,8 @@ def current_window(window, now):
     return bool(window.get("unlimited") or window.get("unstarted") or window["reset_at"] > now)
 
 
-def _usage_cache_ttl(provider, *, environment=None):
-    environment = os.environ if environment is None else environment
-    return int(environment.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
+def _usage_cache_ttl(provider):
+    return int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
 
 
 def _read_usage_cache(cache, *, bounded=False):
@@ -922,18 +873,12 @@ def _read_usage_cache(cache, *, bounded=False):
         return {}, 0
 
 
-def _write_background_usage_cache(cache, data, started, *, claude_payload=False):
+def _write_background_usage_cache(cache, data, started):
     def check_current():
         # A writer may have published while this write waited on the directory lock.
-        cached, observed = _read_usage_cache(cache, bounded=True)
+        _, observed = _read_usage_cache(cache, bounded=True)
         if observed >= started:
             raise OSError("A newer usage observation is already cached")
-        if claude_payload:
-            now = time.time()
-            rates = data["rate_limits"]
-            if (_current_claude_rates(rates, now).keys() != rates.keys()
-                    or not _covers_cached_claude_rates(rates, cached, observed, now)):
-                raise OSError("Claude payload no longer covers the current usage windows")
 
     try:
         atomic_write_json(cache, data, 0o600, before_replace=check_current)
@@ -958,7 +903,7 @@ def _statusline_snapshot(provider):
 
 
 def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transport_ready=False,
-                      cache_only=False, background=False, claude_windows=()):
+                      cache_only=False, background=False):
     import agent_box
     # worker_runtime pins the package before an editable checkout can change.
     launcher = Path(agent_box.__path__[0]) / paths.HOST_LAUNCHER.name
@@ -971,8 +916,6 @@ def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transpo
         request["_cache_only"] = True
     if background:
         request["_background"] = True
-    if claude_windows:
-        request["_claude_windows"] = claude_windows
     try:
         result = subprocess.run(
             [sys.executable, "-B", "-I", "-S", str(launcher), "_usage_snapshot"],
@@ -985,7 +928,7 @@ def _builtin_snapshot(environment, provider, no_cache, allow_refresh, *, transpo
 
 
 def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_ready=False,
-                   _cache_only=False, _background=False, _claude_windows=()):
+                   _cache_only=False, _background=False):
     """A failed refresh may retain evidence of exhaustion, never claim freshness."""
     # Only an explicit usage command should start mcode. Workflow reserve
     # checks and recovery continue to observe the existing login.
@@ -997,8 +940,6 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
         raise AgentBoxError("Unknown usage provider")
     from .external_launch import BASELINE_ENV, builtin_environment
     options = {"cache_only": True} if _cache_only else {"background": True} if _background else {}
-    if _claude_windows:
-        options["claude_windows"] = _claude_windows
     if os.environ.get(BASELINE_ENV):
         return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh, **options)
     if provider == "agy":
@@ -1100,15 +1041,6 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             if not windows:
                 raise AgentBoxError("MiniMax returned only expired quota windows")
         if request_started is not None:
-            if _claude_windows:
-                rates = _current_claude_rates(normalize_claude_usage(data)["rate_limits"], now)
-                if rates.keys().isdisjoint(_claude_windows):
-                    raise AgentBoxError("Claude returned no current quota for the requested windows")
-                # A partial reply can fill a gap while the cached sibling is still usable.
-                latest, latest_at = _read_usage_cache(cache, bounded=True)
-                siblings = _fresh_claude_rates(latest, latest_at, now)
-                if siblings.keys() - rates.keys():
-                    data = {"rate_limits": siblings | rates}
             _write_background_usage_cache(cache, data, request_started)
         else:
             try:

@@ -165,37 +165,21 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertEqual(observed["windows"][0]["remaining"], 72)
         self.assertEqual(requests, [("/builtin", "Bearer fixture")] * 2)
 
-    def test_omitted_native_claude_window_shares_a_passive_refresh_and_backs_off(self):
-        """A partial redraw coalesces requests and keeps its sibling through incomplete replies."""
-        config = Config(usage={"enabled": ["claude"]})
-        config.box.env.set = {"SSL_CERT_FILE": "fixture.pem"}
-        save_config(config, self.root / "config/config.json")
-        now = time.time()
-        short = {"used_percentage": 25, "resets_at": now + 600}
-        partial = {"rate_limits": {"five_hour": short}}
-        expired = {"rate_limits": {**partial["rate_limits"], "seven_day": {"resets_at": now - 1}}}
-        incomplete = {"five_hour": {"utilization": 15, "resets_at": now + 600}}
-        weekly = {"seven_day": {"utilization": 40, "resets_at": now + 86400}}
+    def test_native_claude_publication_runs_during_http_401_cooldown(self):
+        """A failed passive lookup must leave native quota free to update the cache."""
+        self.configure(enabled=("claude",))
         started = threading.Event()
         release = threading.Event()
         requests = []
 
         class Quota(BaseHTTPRequestHandler):
             def do_GET(self):
-                requests.append((self.path, self.headers.get("Authorization")))
-                response = incomplete if len(requests) == 1 else weekly
+                requests.append((self.command, self.path, self.headers.get("Authorization")))
                 started.set()
-                if not release.wait(timeout=10):
-                    self.send_error(504)
-                    return
-                data = json.dumps(response).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self.send_error(401 if release.wait(timeout=8) else 504)
 
             def do_POST(self):
-                requests.append((self.path, "POST"))
+                requests.append((self.command, self.path, self.headers.get("Authorization")))
                 self.send_error(405)
 
             def log_message(self, *args):
@@ -206,54 +190,29 @@ class UsageRefreshTests(unittest.TestCase):
         thread.start()
         self.addCleanup(server.shutdown)
         self.addCleanup(release.set)
-        url = f"http://127.0.0.1:{server.server_port}"
-        original = Path(self.env["CLAUDE_CREDENTIALS_PATH"])
-        original.parent.mkdir()
+        self.env["CLAUDE_CODE_CUSTOM_OAUTH_URL"] = f"http://127.0.0.1:{server.server_port}"
+        auth = Path(self.env["CLAUDE_CREDENTIALS_PATH"])
+        auth.parent.mkdir()
         credentials = '{"claudeAiOauth":{"accessToken":"fixture","refreshToken":"fixture","expiresAt":1}}'
-        original.write_text(credentials)
-        baseline = self.root / "baseline.json"
-        baseline.write_text(json.dumps({
-            "CLAUDE_CREDENTIALS_PATH": str(original), "CLAUDE_CODE_CUSTOM_OAUTH_URL": url + "/builtin",
-        }))
-        self.env.update({
-            BASELINE_ENV: str(baseline), "CLAUDE_CREDENTIALS_PATH": str(self.root / "named.json"),
-            "CLAUDE_CODE_CUSTOM_OAUTH_URL": url + "/named", "no_proxy": "127.0.0.1",
-        })
+        auth.write_text(credentials)
 
         cache = self.root / "cache/claude-code/rate-limits.json"
-        lease = paths.usage_refresh_lock(cache)
-        expected_request = ("/builtin/api/oauth/usage", "Bearer fixture")
-        self.assertIn("75/—", self.cli("statusline", payload=partial))
+        http_lease = paths.usage_refresh_lock(cache)
+        self.assertIn(usage.PLACEHOLDER_USAGE, self.cli("statusline"))
         self.assertTrue(started.wait(timeout=5))
-        queued = lease.stat().st_mtime_ns
-        newer_partial = {"rate_limits": {"five_hour": {**short, "used_percentage": 10}}}
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            callbacks = [pool.submit(self.cli, "statusline", payload=payload)
-                         for payload in (partial, expired, newer_partial)]
-            for callback, expected in zip(callbacks, ("75/—", "75/—", "90/—")):
-                self.assertIn(expected, callback.result(timeout=5))
-        self.assertEqual(json.loads(cache.read_text()), partial)
-        self.assertEqual(requests, [expected_request])
-
+        queued = http_lease.stat().st_mtime_ns
         release.set()
-        self.wait_until(lambda: lease.stat().st_mtime_ns > queued)
-        self.assertGreater(lease.stat().st_size, 0)
-        self.assertEqual(json.loads(cache.read_text()), partial)
-        for payload in (partial, expired, None):
-            self.assertIn("75/—", self.cli("statusline", payload=payload))
-        self.assertEqual(requests, [expected_request])
+        self.wait_until(lambda: http_lease.stat().st_mtime_ns > queued)
+        self.assertGreater(http_lease.stat().st_size, 0)
 
-        retry_at = time.time() - usage_refresh._RETRY_SECONDS - 1
-        os.utime(lease, (retry_at, retry_at))
-        self.cli("statusline", payload=partial)
-        self.wait_until(lambda: lease.stat().st_size == 0)
-        observed = cache.stat().st_mtime_ns
-        self.assertIn("75/60", self.cli("statusline", payload=expired))
-        self.assertIn("90/60", self.cli("statusline", payload=newer_partial))
-        self.assertIn("75/60", self.cli("statusline"))
-        self.assertEqual(cache.stat().st_mtime_ns, observed)
-        self.assertEqual(requests, [expected_request] * 2)
-        self.assertEqual(original.read_text(), credentials)
+        native = {"rate_limits": {"five_hour": {"used_percentage": 25, "resets_at": time.time() + 600}}}
+        self.assertIn("75/—", self.cli("statusline", payload=native))
+        self.wait_until(cache.exists)
+        self.assertEqual(json.loads(cache.read_text()), native)
+        self.assertIn("75/—", self.cli("statusline"))
+        self.assertGreater(http_lease.stat().st_size, 0)
+        self.assertEqual(requests, [("GET", "/api/oauth/usage", "Bearer fixture")])
+        self.assertEqual(auth.read_text(), credentials)
 
     def test_native_claude_quota_renders_with_the_cache_directory_locked(self):
         """Publishing native quota must not wait on an atomic cache writer's lock."""
@@ -273,8 +232,8 @@ class UsageRefreshTests(unittest.TestCase):
         self.wait_until((cache_dir / "rate-limits.json").exists)
         self.assertIn("75/—", self.cli("statusline"))
 
-    def test_native_claude_replaces_a_stale_weekly_cache(self):
-        """Later redraws can reuse a fresh short window after the weekly observation goes stale."""
+    def test_native_claude_replaces_the_whole_cache(self):
+        """Later redraws must see only the newly published windows, even if an older sibling was fresh."""
         self.configure(enabled=("claude",))
         cache = self.root / "cache/claude-code/rate-limits.json"
         cache.parent.mkdir(parents=True)
@@ -284,52 +243,35 @@ class UsageRefreshTests(unittest.TestCase):
             "seven_day_sonnet": {"used_percentage": 50, "resets_at": now + 3600},
         }
         cache.write_text(json.dumps({"seven_day": {"utilization": 40, "resets_at": now + 3600}}))
-        os.utime(cache, (now - 70, now - 70))
 
         self.assertIn("75/—", self.cli("statusline", payload={"rate_limits": rates}))
         self.wait_until(lambda: json.loads(cache.read_text()) == {"rate_limits": rates})
         self.assertIn("75/—", self.cli("statusline"))
 
-    def test_native_claude_publication_rechecks_a_competing_cache(self):
-        """A pending write preserves newer observations and recent sibling windows at replacement time."""
+    def test_delayed_native_claude_publication_preserves_a_newer_observation(self):
+        """An observation cached during publication must survive the pending replacement."""
         now = time.time()
-        queued_at = now - 10
+        observed_at = now - 10
         cache = self.root / "rate-limits.json"
         rival = self.root / "competing.json"
         short = {"used_percentage": 25, "resets_at": now + 600}
-        newer = {**short, "used_percentage": 15}
-        week = {"used_percentage": 40, "resets_at": now + 3600}
-        layout = usage.Layout({"enabled": ["claude"]})
+        native = {"rate_limits": {"five_hour": short}}
+        competing = {"rate_limits": {"five_hour": {**short, "used_percentage": 15}}}
+        rival.write_text(json.dumps(competing))
+        os.utime(rival, (observed_at + 1, observed_at + 1))
         fsync = os.fsync
 
         def publish_competing_cache(fd):
             fsync(fd)
             os.replace(rival, cache)
 
-        for label, cached, observed, publishes in (
-            ("newer observation", {"five_hour": newer}, queued_at + 1, False),
-            ("recent sibling", {"five_hour": newer, "seven_day": week}, queued_at - 1, False),
-            ("recent model sibling", {"five_hour": newer, "seven_day_sonnet": week}, queued_at - 1, False),
-            ("stale sibling", {"five_hour": newer, "seven_day": week}, now - 61, True),
+        with (
+            tempfile.TemporaryFile(mode="w+") as payload,
+            mock.patch.object(usage, "CLAUDE_USAGE_CACHE", cache),
+            mock.patch.object(usage, "configured_usage_layout", return_value=usage.Layout({"enabled": ["claude"]})),
+            mock.patch.object(os, "fsync", side_effect=publish_competing_cache),
         ):
-            with self.subTest(label=label), tempfile.TemporaryFile(mode="w+") as payload:
-                cache.unlink(missing_ok=True)
-                competing = {"rate_limits": cached}
-                rival.write_text(json.dumps(competing))
-                # The competing writer may have staged its cache before this redraw.
-                os.utime(rival, (observed, observed))
-                native = {"rate_limits": {"five_hour": short}}
-                json.dump(native, payload)
-                payload.seek(0)
-                with (
-                    mock.patch.dict(os.environ, {"CLAUDE_USAGE_CACHE_TTL": "60"}),
-                    mock.patch.object(usage.time, "time", return_value=now),
-                    mock.patch.object(usage, "CLAUDE_USAGE_CACHE", cache),
-                    mock.patch.object(usage, "configured_usage_layout", return_value=layout),
-                    mock.patch.object(os, "fsync", side_effect=publish_competing_cache),
-                ):
-                    published = usage_refresh._refresh(
-                        "claude-payload", cache, os.dup(payload.fileno()), queued_at=queued_at,
-                    )
-                self.assertEqual(published, publishes)
-                self.assertEqual(json.loads(cache.read_text()), native if publishes else competing)
+            json.dump({"data": native, "observed_at": observed_at}, payload)
+            payload.seek(0)
+            self.assertFalse(usage_refresh._refresh("claude-payload", cache, os.dup(payload.fileno())))
+        self.assertEqual(json.loads(cache.read_text()), competing)
