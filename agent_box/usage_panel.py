@@ -24,7 +24,8 @@ def render():
 def _next_segment(segments, command_key):
     # One locked record is enough for the session. Hash identifiers so the
     # state never needs to store user text or the command itself.
-    keys = [hashlib.sha256(f"{command_key}:{s.label}".encode()).digest() for s in segments]
+    available = {hashlib.sha256(f"{command_key}:{segment.label}".encode()).digest(): segment
+                 for segment in segments}
     path = paths.usage_panel_state()
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -41,23 +42,23 @@ def _next_segment(segments, command_key):
                 or info.st_mode & 0o077 or info.st_nlink != 1):
             raise OSError("Panel state is not a private regular file")
         fcntl.flock(fd, fcntl.LOCK_EX)
-        digest_size = len(keys[0])
+        digest_size = hashlib.sha256().digest_size
         previous = os.pread(fd, usage.CUSTOM_MAX_SEGMENTS * digest_size + 1, 0)
-        index = 0
-        # The first digest was shown. If it vanished, resume at the first
-        # surviving successor in the saved order.
-        if len(previous) % digest_size == 0:
-            for offset in range(0, len(previous), digest_size):
-                candidate = previous[offset:offset + digest_size]
-                if candidate in keys:
-                    index = keys.index(candidate)
-                    if offset == 0:
-                        index = (index + 1) % len(keys)
-                    break
-        record = b"".join(keys[index:] + keys[:index])
+        if len(previous) % digest_size:
+            previous = b""
+
+        last = previous[:digest_size]
+        waiting = [previous[offset:offset + digest_size]
+                   for offset in range(digest_size, len(previous), digest_size)]
+        # Waiting IDs keep their turns even when the command reorders its output.
+        order = [key for key in dict.fromkeys([*waiting, *available])
+                 if key != last and key in available]
+        if last in available:
+            order.append(last)
+        record = b"".join(order)
         if os.pwrite(fd, record, 0) != len(record):
             raise OSError("Incomplete panel state write")
         os.ftruncate(fd, len(record))
-        return segments[index]
+        return available[order[0]]
     finally:
         os.close(fd)

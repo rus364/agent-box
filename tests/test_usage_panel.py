@@ -74,18 +74,18 @@ class UsagePanelTests(unittest.TestCase):
         self.command.assert_called_once_with(self.blocks.command)
 
     def test_rotation_tracks_available_ids_across_cache_refreshes(self):
-        """Missing IDs must not starve their surviving successors when command output changes."""
+        """Surviving pending IDs keep their turns as other IDs arrive or disappear."""
         fixture = Path(self.enterContext(tempfile.TemporaryDirectory())) / "usage.txt"
         self.blocks.custom_usage = True
         self.blocks.command = f"/bin/cat {shlex.quote(str(fixture))}"
         self.blocks.codex_usage = True
         refreshes = (
             ("AC", "A"),
-            ("ABC", "B"),
-            ("AC", "C"),
-            ("ABC", "A"),
-            ("DCE", "C"),  # Both A and B disappeared. C was next in the prior order.
-            ("CDE", "D"),  # C survived. Use the successor from the new order.
+            ("ABC", "C"),  # C was already waiting when B arrived.
+            ("AC", "A"),
+            ("ABC", "C"),
+            ("DAE", "A"),  # C and B disappeared while A was waiting.
+            ("EDA", "D"),  # D keeps its turn ahead of E after the reorder.
             ("FG", "F"),  # No IDs overlap.
         )
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
@@ -97,6 +97,28 @@ class UsagePanelTests(unittest.TestCase):
                         os.utime(usage.CUSTOM_USAGE_CACHE, (0, 0))
                     self.assertEqual(self.cli("--panel"), (f"codex quota │ {expected.lower()} {expected}", ""))
         self.assertEqual(self.command.call_args_list, [mock.call(self.blocks.command)] * len(refreshes))
+
+    def test_alternating_permutations_give_every_id_a_turn(self):
+        """Changing row order on every invocation cannot starve a continuously available ID."""
+        segments = {value: usage_display.Segment(value, "", value.lower()) for value in "ABC"}
+        turns = [
+            usage_panel._next_segment([segments[value] for value in order], "command").text
+            for order in ("ABC", "ACB") * 3
+        ]
+        self.assertEqual(turns, list("ABCABC"))
+
+    def test_duplicate_cursor_entries_do_not_consume_extra_turns(self):
+        """A duplicate cursor digest cannot repeat the last display or a waiting turn."""
+        self.custom(*({"id": value.lower(), "text": value} for value in "ABC"))
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(self.cli("--panel"), ("a A", ""))
+            cursor = paths.usage_panel_state()
+            record = cursor.read_bytes()
+            width = len(record) // 3
+            a, b, c = (record[i:i + width] for i in range(0, len(record), width))
+            cursor.write_bytes(a + a + c + c + b)
+            self.assertEqual(self.cli("--panel"), ("c C", ""))
+            self.assertEqual(cursor.read_bytes(), c + b + a)
 
     def test_changed_command_restarts_rotation_with_the_same_ids(self):
         """A different command starts at its first ID even when the old cache is warm."""
