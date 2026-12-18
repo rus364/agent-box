@@ -95,12 +95,15 @@ def edit_layout(data, choose, input_value, check):
             if active:
                 actions += [("Move up", lambda: move(key, -1, group)),
                             ("Move down", lambda: move(key, 1, group))]
+            explanation = notice
             if is_command:
+                explanation = notice or ("Status-line redraws run enabled scripts when their "
+                                         "60-second cache is missing or expired.")
                 mode = "multiple values" if layout.multiple(key) else "one line"
                 actions += [("Edit name", None), ("Edit command", None),
                             (f"Output ({mode})", None), ("Remove command", None)]
             selected = choose([label for label, _ in actions], layout.label(key),
-                              min(selected, len(actions) - 1), explanation=notice)
+                              min(selected, len(actions) - 1), explanation=explanation)
             if selected is None:
                 return
             label, action = actions[selected]

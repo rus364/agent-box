@@ -87,12 +87,13 @@ the group or dissolve it. **Standalone** removes a member from its group.
 disabled members.
 
 **Move up** and **Move down** skip disabled entries and preserve their slots.
-Gemini and third-party Antigravity usage are independent opt-ins. New scripts
-start disabled with a color unused by the other named scripts. Select
-**Default** to restore the built-in color. Script text is visible in its editor,
-with tabs shown as ⇥. Use environment variables for secrets. The editors
-leave quota collection and scripts idle. Status-line redraws can refresh
-enabled multi-value scripts. One-line scripts appear there from cache.
+Gemini and third-party Antigravity usage are independent opt-ins. Usage supports
+up to nine named scripts in any mix of output modes. New scripts start disabled
+with a color unused by the other named scripts. Select **Default** to restore
+the built-in color. Script text is visible in its editor, with tabs shown as ⇥.
+Use environment variables for secrets. The editors leave quota collection and
+scripts idle. After you enable a script and save, status-line redraws run it
+when its 60-second cache is missing or expired.
 
 Press **R** on the root **Usage** row to restore the display defaults.
 **Save and apply** persists `usage` in the global file for the host and future

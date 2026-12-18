@@ -41,15 +41,16 @@
 
 - **Usage** opens on the display order with enabled indicators, disabled
   indicators and group members. Add rotation groups and named scripts from
-  that screen. Scripts can show one line or rotate their own identified
-  values. The display lives in the top-level `usage` section in global format 4.
+  that screen. Set up to nine scripts in any mix of one-line output and
+  multi-value output, with up to nine identified values per multi-value script.
+  The display lives in the top-level `usage` section in global format 4.
   All older global formats are refused. Move the old `config.json` out of
   its active path and keep it as a private backup, then recreate your settings
   in `agent-box config`. Changing the version alone leaves the old format intact.
   Stop and relaunch sessions for the new layout. Terminal and panel turns use
   separate cursors. Full and status-line reads show every enabled value.
-  Status-line redraws refresh enabled multi-value scripts on a cache miss and
-  only use cached results for one-line scripts.
+  Status-line redraws refresh enabled scripts in either mode when the
+  60-second cache is missing or expired.
   [Usage limits and panel setup](docs/usage.md#usage-limits-and-the-status-line)
 
 - Local reviewer handoffs now instruct reviewers to continue through remaining

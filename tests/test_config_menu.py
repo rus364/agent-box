@@ -580,8 +580,8 @@ class ConfigMenuTests(unittest.TestCase):
             run.assert_not_called()
             fetch.assert_not_called()
 
-    def test_new_named_commands_receive_distinct_colors_and_default_resets_the_selected_color(self):
-        """Disabled commands occupy palette colors and Default restores magenta for one command."""
+    def test_nine_named_scripts_fit_and_default_resets_the_selected_color(self):
+        """Both output modes share the same slots and the tenth addition stops before editing."""
         import curses
         from agent_box.usage_config import Layout
         from agent_box.usage_display import CUSTOM
@@ -589,21 +589,29 @@ class ConfigMenuTests(unittest.TestCase):
         enter = [*select("usage"), "\n"]
         save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
         add = [curses.KEY_END, curses.KEY_UP, "\n"]
-        create = [*add, *"Builds", "\n", *"echo 12", "\n", "\n",
-                  *add, *"Reports", "\n", *"echo 8", "\n", "\n"]
-        edited, _ = self.edit(Config(), [*enter, *create, *save])
+        create = []
+        for number in range(1, 10):
+            create.extend([*add, *f"Job {number}", "\n", *f"echo {number}", "\n"])
+            if number == 9:
+                create.append(curses.KEY_DOWN)
+            create.append("\n")
+        edited, screen = self.edit(Config(), [*enter, *create, *add, "?", "\x1b", *save])
+        self.assertIn("Usage supports up to 9 named commands", "\n".join(screen.drawn))
         layout = Layout(edited.config.usage)
-        builds, reports = (key for key in layout.rows() if key in layout.commands)
-        self.assertFalse(any(row["enabled"] for row in layout.commands.values()))
-        self.assertEqual([layout.color(key) for key in (builds, reports)], [CUSTOM["magenta"], CUSTOM["green"]])
+        keys = [key for key in layout.rows() if key in layout.commands]
+        self.assertEqual(len(keys), 9)
+        self.assertEqual([key for key in keys if layout.multiple(key)], [keys[-1]])
+        self.assertFalse(any(layout.enabled(key) for key in keys))
+        self.assertEqual([layout.color(key) for key in keys], list(CUSTOM.values()))
+        self.assertEqual(layout.color(keys[-1]), "#927000")
 
         reset, _ = self.edit(edited.config, [
             *enter, curses.KEY_END, curses.KEY_UP, curses.KEY_UP, "\n", curses.KEY_DOWN, "\n",
             curses.KEY_HOME, "\n", "\x1b", *save,
         ])
-        layout = Layout(reset.config.usage)
-        self.assertEqual(layout.colors, {builds: "magenta"})
-        self.assertEqual(layout.color(reports), CUSTOM["magenta"])
+        reloaded = Layout(reset.config.usage)
+        self.assertEqual(reloaded.colors, {key: layout.colors[key] for key in keys[:-1]})
+        self.assertEqual(reloaded.color(keys[-1]), CUSTOM["magenta"])
 
     def test_group_actions_keep_order_and_disabled_members(self):
         """Create from the first view, then add, edit, move and dissolve members through real menu paths."""

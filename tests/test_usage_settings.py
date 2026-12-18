@@ -52,7 +52,7 @@ class UsageSettingsTests(unittest.TestCase):
             key = layout.add_command(f"Command {number}", f"echo {number}")
             self.assertEqual(layout.color(key), palette[color])
         layout = Layout(layout.to_dict())
-        self.assertEqual(len({layout.color(key) for key in layout.commands}), len(palette))
+        self.assertEqual(len({layout.color(key) for key in layout.commands}), 9)
         self.assertNotIn("command:default", layout.colors)
         self.assertEqual(layout.colors["command:override"], "#C44453")
 
@@ -145,6 +145,10 @@ class UsageSettingsTests(unittest.TestCase):
             {"groups": {"one": ["codex"], "two": ["codex"]}},
             {"groups": {"one": ["custom"]}},
             {"groups": {"one": ["codex"]}, "order": ["codex"]},
+            {"commands": {
+                f"command:job-{index}": {**command, "name": f"Job {index}"}
+                for index in range(10)
+            }},
         ]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"

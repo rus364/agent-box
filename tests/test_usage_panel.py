@@ -426,6 +426,7 @@ class UsagePanelTests(unittest.TestCase):
         commands = {"command:z": command}
         self.layout = Layout({"commands": commands})
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(statusline.render("{}"), "prompt │ Z A")
             self.assertEqual(self.cli(), ("Z A", ""))
             self.command.assert_called_once_with("printf A", structured=False)
             self.command.reset_mock()
@@ -447,10 +448,9 @@ class UsagePanelTests(unittest.TestCase):
             self.command.assert_not_called()
 
             command["command"] = "printf B"
-            self.assertEqual(statusline.render("{}"), "prompt │ Z —")
-            self.command.assert_not_called()
-            self.assertEqual(self.cli(), ("Z B", ""))
             self.assertEqual(statusline.render("{}"), "prompt │ Z B")
+            self.command.assert_called_once_with("printf B", structured=False)
+            self.assertEqual(self.cli(), ("Z B", ""))
             self.assertEqual(self.cli("--panel"), ("Z B", ""))
             self.command.assert_called_once_with("printf B", structured=False)
 
@@ -481,8 +481,6 @@ class UsagePanelTests(unittest.TestCase):
         }
         plain = "codex quota │ Failed — │ Healthy 12"
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-            self.assertEqual(statusline.render("{}"), "prompt │ codex quota │ Failed — │ Healthy —")
-            self.command.assert_not_called()
             for expired in (False, True):
                 with self.subTest(expired=expired):
                     if expired:
@@ -514,46 +512,47 @@ class UsagePanelTests(unittest.TestCase):
                 self.assertNotIn("fixture", cache.read_text())
             self.assertFalse(paths.named_usage_cache("command:off").exists())
 
-    def test_status_line_refreshes_structured_misses_in_parallel_and_reads_one_line_cache_only(self):
-        """A failing script shares the refresh window without stalling its peers on every redraw."""
+    def test_status_line_refreshes_both_script_modes_in_parallel_and_reuses_failures(self):
+        """Concurrent redraws share positive and negative results for both output modes."""
         self.layout.commands = {
-            "command:failed": {"name": "Failed", "command": "fail fixture", "enabled": True, "output": "multi"},
-            "command:healthy": {"name": "Healthy", "command": "healthy fixture", "enabled": True, "output": "multi"},
+            "command:failed-line": {"name": "Failed line", "command": "fail line", "enabled": True},
+            "command:failed-multi": {"name": "Failed multi", "command": "fail multi", "enabled": True, "output": "multi"},
             "command:line": {"name": "Line", "command": "line fixture", "enabled": True},
-            "command:off": {"name": "Off", "command": "off fixture", "output": "multi"},
+            "command:multi": {"name": "Multi", "command": "multi fixture", "enabled": True, "output": "multi"},
+            "command:off-line": {"name": "Off line", "command": "off line"},
+            "command:off-multi": {"name": "Off multi", "command": "off multi", "output": "multi"},
         }
-        keys = ("command:failed", "command:healthy", "command:line")
+        active = [key for key, row in self.layout.commands.items() if row.get("enabled")]
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             for expired, balance in ((False, "12"), (True, "8")):
                 with self.subTest(expired=expired):
                     if expired:
-                        for key in keys:
+                        for key in active:
                             os.utime(paths.named_usage_cache(key), (0, 0))
-                    scripts = threading.Barrier(2, timeout=5)
+                    scripts = threading.Barrier(len(active), timeout=5)
 
                     def run(command, *, structured=True):
-                        if command == "line fixture":
-                            self.assertFalse(structured)
-                            return "7"
-                        self.assertTrue(structured)
                         scripts.wait()
-                        return None if command == "fail fixture" else [{"id": "quota", "text": balance}]
+                        if command.startswith("fail"):
+                            return None
+                        if structured:
+                            return [{"id": "quota", "text": balance}]
+                        return balance
 
                     self.command.reset_mock()
                     self.command.side_effect = run
-                    expected = f"prompt │ Failed — │ quota {balance} │ Line —"
-                    self.assertEqual(statusline.render("{}"), expected)
+                    expected = f"prompt │ Failed line — │ Failed multi — │ Line {balance} │ quota {balance}"
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        redraws = [pool.submit(statusline.render, "{}") for _ in range(2)]
+                        self.assertEqual([call.result(timeout=8) for call in redraws], [expected] * 2)
                     self.assertEqual(statusline.render("{}"), expected)
                     self.assertCountEqual(self.command.call_args_list, [
-                        mock.call("fail fixture"), mock.call("healthy fixture"),
+                        mock.call("fail line", structured=False), mock.call("fail multi"),
+                        mock.call("line fixture", structured=False), mock.call("multi fixture"),
                     ])
 
-                    if not expired:
-                        self.assertFalse(paths.named_usage_cache("command:line").exists())
-                        self.assertEqual(self.cli("all"), ("Failed — │ quota 12 │ Line 7", ""))
-                        self.assertEqual(statusline.render("{}"), "prompt │ Failed — │ quota 12 │ Line 7")
-                        self.assertEqual(self.command.call_count, 3)
-        self.assertFalse(paths.named_usage_cache("command:off").exists())
+        self.assertFalse(paths.named_usage_cache("command:off-line").exists())
+        self.assertFalse(paths.named_usage_cache("command:off-multi").exists())
         self.assertFalse(paths.usage_terminal_state().exists())
         self.assertFalse(paths.usage_panel_state().exists())
 

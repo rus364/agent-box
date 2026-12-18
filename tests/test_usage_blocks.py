@@ -57,8 +57,6 @@ class UsageBlockTests(unittest.TestCase):
                         self.assertEqual(label in line, flags[index])
                         if index != 3:
                             self.assertEqual(collectors[index].call_count, int(flags[index]))
-                    if flags[4]:
-                        self.assertEqual(collectors[4].call_args.kwargs["refresh"], display == "cli")
                     self.assertEqual(payload.call_count, int(flags[0] and display == 'statusline'))
                     self.assertEqual(collectors[3].call_count, int(flags[3] and display == 'statusline'))
                     self.assertEqual(agy_snapshot.call_count, int(flags[3] and display == 'cli'))

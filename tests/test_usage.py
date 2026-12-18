@@ -386,7 +386,7 @@ class UsageCommandTests(unittest.TestCase):
         self.assertFalse(self.cache.exists())
 
     def test_custom_colors_reserve_explicit_choices_and_survive_cache_reads(self):
-        """All eight values stay distinct, even when early automatic rows precede requested colors."""
+        """The first nine usable rows keep distinct colors and later rows are ignored."""
         import json
         import shlex
 
@@ -400,12 +400,13 @@ class UsageCommandTests(unittest.TestCase):
             {"id": "seven", "text": "G"},
             {"id": "eight", "text": "H", "color": "cyan"},
             {"id": "nine", "text": "I"},
+            {"id": "ten", "text": "J", "color": "amber"},
         ]
         command = f"printf '%s\\n' {usage.CUSTOM_HEADER} {shlex.quote(json.dumps(rows))}"
         values = self._command(command, structured=True)
-        self.assertEqual([row["id"] for row in values], [row["id"] for row in rows[:8]])
+        self.assertEqual([row["id"] for row in values], [row["id"] for row in rows[:9]])
         self.assertEqual([row["color"] for row in values],
-                         ["green", "red", "magenta", "indigo", "orange", "olive", "slate", "cyan"])
+                         ["green", "red", "magenta", "indigo", "orange", "olive", "slate", "cyan", "amber"])
         with mock.patch.object(usage, "run_usage_command", side_effect=AssertionError("missed warm cache")):
             self.assertEqual(self._command(command, structured=True), values)
 
@@ -438,9 +439,9 @@ class UsageCommandTests(unittest.TestCase):
         self.assertEqual(refresh("logs", "reports"), {"logs": "red", "reports": original["reports"]})
         self.assertEqual(refresh("reports", "builds", "logs"), {**original, "logs": "red"})
 
-        full = refresh("reports", *(f"job-{index}" for index in range(7)))
+        full = refresh("reports", *(f"job-{index}" for index in range(8)))
         self.assertEqual(full["reports"], original["reports"])
-        self.assertEqual(len(set(full.values())), 8)
+        self.assertEqual(len(set(full.values())), 9)
         self.assertEqual(set(json.loads(cache.read_text())["colors"]), set(full))
 
     def test_explicit_custom_color_overrides_cached_automatic_color(self):

@@ -294,7 +294,7 @@ def collect_usage_blocks(payload=None, *, report=None):
             segment = observed.get(key)
             values[key] = Segment(segment.text if segment else PLACEHOLDER_USAGE, layout.color(key), POOLS[key])
 
-    commands = _command_blocks(layout, passive=payload is not None, report=report)
+    commands = _command_blocks(layout, report=report)
     values.update({key: block.members[key] for key, block in commands.items() if not block.rotates})
     blocks = []
     for key in layout.rows():
@@ -310,18 +310,18 @@ def collect_usage_blocks(payload=None, *, report=None):
     return blocks
 
 
-def _command_blocks(layout, *, passive, report):
+def _command_blocks(layout, *, report):
     def named(key):
         row = layout.commands[key]
         multiple = layout.multiple(key)
         identity = f"{key}\0{OUTPUT_MULTIPLE}" if multiple else key
         fingerprint = _command_key(f"{identity}\0{row['command']}")
         value, busy = _command_usage(paths.named_usage_cache(key), row["command"], fingerprint,
-                                     structured=multiple, refresh=multiple or not passive)
+                                     structured=multiple)
         label = row["name"]
         placeholder = Segment(CUSTOM_PLACEHOLDER, layout.color(key), label)
         diagnostic = None
-        if not value and not passive:
+        if report is not None and not value:
             reason = "refresh is busy" if busy else "check exit status, output and the five-second timeout"
             diagnostic = f"{label}: Usage unavailable ({reason})."
         if multiple:
@@ -333,12 +333,12 @@ def _command_blocks(layout, *, passive, report):
         return Block(key, {key: segment}), diagnostic
 
     selected = [key for key in sorted(layout.commands) if layout.enabled(key)]
-    if len(selected) > 1 and (not passive or sum(layout.multiple(key) for key in selected) > 1):
+    if len(selected) > 1:
         with ThreadPoolExecutor(max_workers=len(selected)) as pool:
             results = list(pool.map(named, selected))
     else:
         results = [named(key) for key in selected]
-    if report:
+    if report is not None:
         for _, diagnostic in results:
             if diagnostic:
                 report(diagnostic)
@@ -354,12 +354,10 @@ def _command_key(command):
     return hashlib.sha256(command.encode(errors="surrogatepass")).hexdigest()
 
 
-def _command_usage(cache, command, key, *, structured, refresh=True):
+def _command_usage(cache, command, key, *, structured):
     value, _ = _cached_command_usage(cache, key, structured=structured)
     if value is not _CUSTOM_CACHE_MISS:
         return value, False
-    if not refresh:
-        return None, False
     try:
         return _refresh_command_usage(cache, command, key, structured=structured), False
     except TimeoutError:

@@ -540,18 +540,15 @@ in a member's rotation settings to move it out of the group, or open a group
 and confirm **Dissolve group** to put all its members back in the display
 order. Save from the main menu.
 
-You can configure up to eight named scripts. Each command runs with the
-permissions and environment of the process drawing the usage display. The
-editor shows tabs as ⇥. Use trusted commands, pass secrets through environment
-variables and keep them out of stdout. Enabled scripts may run concurrently,
-with a five-second timeout and an 8 KiB stdout limit per command. Display text
-is stripped of nonprintable characters and limited to 40 characters. Results
-and failures are cached by command fingerprint for 60 seconds. A failed
-refresh displays a dash. Status-line redraws refresh enabled multi-value
-scripts when their cache is missing or expired. Redraws only read the cache
-for one-line scripts and show a dash when a result is missing or expired.
-Run `agent-box usage`, `agent-box usage all` or `agent-box usage --panel`
-in the same environment to refresh one-line results.
+You can configure up to nine named scripts in any mix of output modes. Each
+command runs with the permissions and environment of the process drawing the
+usage display. The editor shows tabs as ⇥. Use trusted commands, pass secrets
+through environment variables and keep them out of stdout. Enabled scripts
+may run concurrently, with a five-second timeout and an 8 KiB stdout limit per
+command. Display text is stripped of nonprintable characters and limited to
+40 characters. Results and failures are cached by command fingerprint for
+60 seconds. A failed refresh displays a dash. Status-line redraws refresh
+enabled scripts of either output mode when their cache is missing or expired.
 
 #### Multiple values from one script
 
@@ -568,12 +565,13 @@ agent-box-usage-v1
 Use a stable `id` with 1–32 lowercase ASCII letters, digits, hyphens or
 underscores, starting with a letter or digit. Use `minimax` for a scripted
 MiniMax quota. Agent-box skips that entry while built-in MiniMax usage is
-enabled. The first usable entry for each ID wins. Each script can display up
-to eight usable entries. Optional row colors are `magenta`, `green`, `red`,
-`indigo`, `orange`, `cyan`, `olive` and `slate`. The first usable entry to
-request a color keeps it. Agent-box reuses assigned colors by ID when a
-request is missing, unknown or repeated, then fills gaps in palette order.
-The cache remembers up to eight IDs across failures and missing rows, with
+enabled. The first usable entry for each ID wins. Each script accepts the
+first nine usable entries and ignores later entries. Optional row colors are
+`magenta`, `green`, `red`, `indigo`, `orange`, `cyan`, `olive`, `slate` and
+`amber`. The first usable entry to request a color keeps it. Agent-box reuses
+assigned colors by ID when a request is missing, unknown or repeated, then
+fills gaps in palette order.
+The cache remembers up to nine IDs across failures and missing rows, with
 current IDs taking priority. Plain output includes the row IDs. The
 indicator's own color applies to one-line output and the unavailable
 placeholder.

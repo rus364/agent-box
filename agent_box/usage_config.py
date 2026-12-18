@@ -11,7 +11,7 @@ POOLS = {"agy": "Gemini", "agy-third-party": "Third-party"}
 LABELS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax",
           "agy": "Antigravity Gemini", "agy-third-party": "Antigravity third-party"}
 COLORS = {**usage_display.PROVIDERS, "agy-third-party": usage_display.AGY_THIRD_PARTY}
-MAX_COMMANDS = 8
+MAX_COMMANDS = len(usage_display.CUSTOM)
 COMMAND_ID = re.compile(r"command:[a-z0-9][a-z0-9_-]{0,31}")
 GROUP_PREFIX = "group:"
 OUTPUT_LINE = "line"

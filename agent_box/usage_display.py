@@ -24,6 +24,7 @@ CUSTOM = {
     "cyan": "#008d90",
     "olive": "#777c19",
     "slate": "#647891",
+    "amber": "#927000",
 }
 _PLAIN_WIDGET = str.maketrans("<>&", "‹›＆")
 
