@@ -453,34 +453,39 @@ class Service:
     def notice_receipt(self, entry, kind, generation, prompt, received):
         from .telegram_control import REPLY_AGE, Receipt, Turn, pane_fields
 
+        expires = received[0] + REPLY_AGE
         if kind in TERMINAL_PROMPTS:
-            live_pane = prompt is not None and pane_fields(entry) is not None
+            live_pane = prompt is not None and entry.origin.target and pane_fields(entry) is not None
             with self.lock:
                 bot = self.bots.get(entry.credentials[0])
                 if prompt is None:
                     return None
                 if (live_pane and bot and bot.connected and bot.current_locked(entry, generation)
-                        and entry.prompt is prompt and prompt.pending()):
-                    receipt = Receipt(entry, generation, prompt.deadline, prompt=prompt)
-                    return lambda message_id: bot.remember(message_id, receipt)
+                        and entry.prompt is prompt and prompt.pending() and time.monotonic() < expires):
+                    receipt = Receipt(entry, generation, expires, prompt=prompt)
+                    return lambda message_id: bot.remember(message_id, receipt, notice=True)
                 if entry.prompt is prompt:
                     prompt.finish()
             return None
 
         with self.lock:
             bot = self.bots.get(entry.credentials[0])
-            if not bot or not bot.current_locked(entry, generation):
+            if (not entry.origin.target or not bot or not bot.has_entry_locked(entry)
+                    or time.monotonic() >= expires):
                 return None
+            current = entry.generation == generation
         turn = None
-        if not entry.origin.provider_remote and kind in {"finished", "oversized"}:
+        if current and not entry.origin.provider_remote and kind in {"finished", "oversized"}:
             turn = Turn.from_completion(pane_fields(entry), received)
         with self.lock:
-            if not bot.current_locked(entry, generation):
+            if not bot.has_entry_locked(entry) or time.monotonic() >= expires:
                 return None
-            entry.turn = turn
-        expires = received[0] + REPLY_AGE if turn else time.monotonic() + REPLY_AGE
+            if entry.generation == generation:
+                entry.turn = turn
+            else:
+                turn = None
         receipt = Receipt(entry, generation, expires, can_propose=turn is not None)
-        return lambda message_id: bot.remember(message_id, receipt)
+        return lambda message_id: bot.remember(message_id, receipt, notice=True)
 
     def retire_closed(self):
         while not self.stopped.wait(1):

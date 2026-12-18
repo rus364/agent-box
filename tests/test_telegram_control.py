@@ -393,6 +393,45 @@ class TelegramControlTests(unittest.TestCase):
             capture.assert_called_once_with(self.one)
         self.assertIs(self.bot.selected, self.two)
 
+    def test_queued_notice_preserves_origin_when_newer_turn_precedes_delivery(self):
+        """A delayed completion can show the same pane without altering the newest turn."""
+        self.bot.selected = self.two
+        screen = self.screen()
+        for turnover in ("before probe", "during probe"):
+            with self.subTest(turnover=turnover):
+                now = time.monotonic()
+                newer = control.Turn.from_completion(screen.fields, (now, 11))
+                generation = self.one.generation
+
+                def advance():
+                    with self.service.lock:
+                        self.one.generation += 1
+                        self.one.turn = newer
+
+                def probe(_entry):
+                    advance()
+                    return screen.fields
+
+                if turnover == "before probe":
+                    advance()
+                with mock.patch.object(control, "pane_fields", side_effect=probe) as fields:
+                    remember = self.service.notice_receipt(self.one, "finished", generation, None, (now, 11))
+                    remember(11)
+                    self.assertEqual(fields.call_count, int(turnover == "during probe"))
+                self.assertIs(self.one.turn, newer)
+                self.assertFalse(self.bot.receipts[11].can_propose)
+                with mock.patch.object(control, "capture", return_value=(screen, b"origin pane")) as capture:
+                    self.handle("/screen", reply=11)
+                    self.assertIn("origin pane", self.api.call_args.args[2]["text"])
+                    self.assertIn("Input is unavailable", self.api.call_args.args[2]["text"])
+                    self.handle("stale text", reply=11)
+                    self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
+                    capture.assert_called_once_with(self.one)
+                self.assertIs(self.bot.selected, self.two)
+                self.assertIsNone(self.service.notice_receipt(
+                    self.one, "finished", generation, None, (now - control.REPLY_AGE, 11),
+                ))
+
     def test_screen_reply_discards_capture_if_the_live_turn_changes(self):
         """A read-only request still discards a frame captured across turn turnover."""
         self.receipt(self.one, 11)
@@ -498,6 +537,43 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(receipt.call_args_list, [mock.call(11), mock.call(12), mock.call(13)])
         self.assertEqual(request.call_args.args[1], "sendMessage")
 
+    def test_multipart_notice_keeps_its_origin_when_turn_changes_in_flight(self):
+        """Every returned part ID can show the pane, including IDs returned after turnover."""
+        self.bot.selected = self.two
+        screen = self.screen()
+        now = time.monotonic()
+        newer = control.Turn.from_completion(screen.fields, (now, 11))
+        ids = iter((11, 12, 13))
+
+        def deliver_part(_token, _method, _body, **_kwargs):
+            message_id = next(ids)
+            if message_id == 12:
+                with self.service.lock:
+                    self.one.generation += 1
+                    self.one.turn = newer
+            return {"result": {"message_id": message_id}}
+
+        self.service.deliveries.put((self.one, "claude", "finished", "report", "", 0, None, (now, 11)))
+        self.service.deliveries.put(None)
+        with (mock.patch.object(control, "pane_fields", return_value=screen.fields),
+              mock.patch.object(notify, "split_rich_markdown", return_value=["a", "b", "c"]),
+              mock.patch.object(notify, "bot_request", side_effect=deliver_part)):
+            self.service.send_events()
+
+        self.assertTrue(self.bot.receipts[11].can_propose)
+        self.assertFalse(self.bot.receipts[12].can_propose)
+        self.assertFalse(self.bot.receipts[13].can_propose)
+        with mock.patch.object(control, "capture", return_value=(screen, b"current origin")) as capture:
+            for message_id in (11, 12, 13):
+                self.handle("/screen", reply=message_id)
+                self.assertIn("current origin", self.api.call_args.args[2]["text"])
+                self.assertIn("Input is unavailable", self.api.call_args.args[2]["text"])
+                self.handle("stale text", reply=message_id)
+                self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
+            self.assertEqual(capture.call_args_list, [mock.call(self.one)] * 3)
+        self.assertIs(self.one.turn, newer)
+        self.assertIs(self.bot.selected, self.two)
+
     def test_prompt_turnover_and_native_decisions(self):
         """Only the still pending Claude hook receives a decision or question answer."""
         for kind, response, expected in [("native-permission", "/deny", "deny"), ("native-input", "answer", "answer")]:
@@ -566,6 +642,7 @@ class TelegramControlTests(unittest.TestCase):
             ("delivery failed", "native-permission", permission_reply),
             ("missing message ID", "native-permission", permission_reply),
             ("receipt rejected", "native-permission", permission_reply),
+            ("expires in flight", "native-permission", permission_reply),
             ("pending", "native-permission", permission_reply),
         ):
             with self.subTest(case=case):
@@ -596,6 +673,8 @@ class TelegramControlTests(unittest.TestCase):
                             return {"result": {}}
                         if case == "receipt rejected":
                             stack.enter_context(mock.patch.object(self.two, "control_user", 203))
+                        if case == "expires in flight":
+                            prompt.deadline = now - 1
                         return {"result": {"message_id": 88}}
 
                     fields = None if case == "unavailable pane" else self.screen().fields
@@ -611,12 +690,48 @@ class TelegramControlTests(unittest.TestCase):
                             self.handle("/allow", reply=88)
                             self.assertEqual(json.loads(hook.recv(1024)), "allow")
                         else:
-                            self.assertIsNone(receipt.prompt if receipt else None)
+                            if case in {"delivery failed", "missing message ID", "receipt rejected"}:
+                                self.assertIsNone(receipt)
+                            else:
+                                self.assertIsNone(receipt.prompt)
+                                with mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")):
+                                    self.handle("/screen", reply=88)
+                                self.assertIn("origin pane", self.api.call_args.args[2]["text"])
                             self.assertIs(self.one.prompt, replacement)
                             if prompt is not None and case not in {"canceled", "turnover"}:
                                 self.assertEqual(hook.recv(1), b"")
                     if replacement is not None:
                         replacement.finish.assert_not_called()
+
+    def test_native_notice_outlives_its_decision_window_for_screen_only(self):
+        """The decision expires with the hook while the notification still identifies the pane."""
+        self.bot.connected = True
+        self.bot.selected = self.two
+        now = time.monotonic()
+        hook, peer = socket.socketpair()
+        with hook, peer:
+            prompt = notify_service.Prompt(peer, "native-permission", now + 20)
+            self.one.prompt = prompt
+            with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
+                self.service.notice_receipt(self.one, prompt.kind, 0, prompt, (now, 11))(11)
+
+            with (mock.patch.object(control.time, "monotonic", return_value=prompt.deadline + 1),
+                  mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")) as capture,
+                  mock.patch.object(control, "pane_fields") as fields):
+                self.handle("/allow", reply=11)
+                self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
+                fields.assert_not_called()
+                self.handle("/screen", reply=11)
+                self.assertIn("origin pane", self.api.call_args.args[2]["text"])
+                self.assertIn("Input is unavailable", self.api.call_args.args[2]["text"])
+                capture.assert_called_once_with(self.one)
+
+            with (mock.patch.object(control.time, "monotonic", return_value=now + control.REPLY_AGE),
+                  mock.patch.object(control, "capture") as capture):
+                self.handle("/screen", reply=11)
+                self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
+                capture.assert_not_called()
+        self.assertIs(self.bot.selected, self.two)
 
     def test_local_screen_change_blocks_the_paste_commit(self):
         """Local activity after viewing a screen blocks the paste even with identical visible text."""

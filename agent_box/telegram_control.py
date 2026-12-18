@@ -1,7 +1,7 @@
 """Guarded terminal access for host-registered Telegram sessions."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 from html import escape
 from pathlib import Path
@@ -235,12 +235,22 @@ class Bot:
                 return turn
         return None
 
-    def remember(self, message_id, receipt):
+    def remember(self, message_id, receipt, *, notice=False):
+        entry = receipt.entry
         with self.service.lock:
-            if self.current_locked(receipt.entry, receipt.generation):
-                self.receipts[message_id] = receipt
-                while len(self.receipts) > MAX_RECEIPTS:
-                    del self.receipts[next(iter(self.receipts))]
+            if (receipt.expires <= time.monotonic() or not entry.origin.target
+                    or not self.has_entry_locked(entry)):
+                return
+            if entry.generation != receipt.generation:
+                if not notice:
+                    return
+                # A delayed notice can still identify its pane for /screen.
+                receipt = replace(receipt, can_propose=False, prompt=None)
+            elif (prompt := receipt.prompt) and (entry.prompt is not prompt or not prompt.pending()):
+                receipt = replace(receipt, prompt=None)
+            self.receipts[message_id] = receipt
+            while len(self.receipts) > MAX_RECEIPTS:
+                del self.receipts[next(iter(self.receipts))]
 
     def say(self, text, *, screen=False, reply_to=None):
         body = {"chat_id": self.chat, "text": text, "link_preview_options": {"is_disabled": True}}
@@ -437,8 +447,10 @@ class Bot:
         is_screen = value == "/screen"
         with self.service.lock:
             receipt = self.receipts.get(message_id)
+            now = time.monotonic()
             available = (
-                receipt and receipt.expires > time.monotonic()
+                receipt and receipt.expires > now
+                and (is_screen or receipt.prompt is None or receipt.prompt.deadline > now)
                 and (self.has_entry_locked(receipt.entry) if is_screen
                      else self.current_locked(receipt.entry, receipt.generation))
             )
