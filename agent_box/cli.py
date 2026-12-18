@@ -173,10 +173,8 @@ def usage_command(args: list[str]) -> None:
         import json
         providers = usage_module.PROVIDERS if provider == "all" else (provider,)
         if provider == "all":
-            blocks = usage_module.configured_usage_blocks()
-            from .usage_config import Layout
-            layout = Layout(blocks.usage_layout)
-            providers = tuple(p for p in providers if layout.provider_enabled(p, vars(blocks)))
+            layout = usage_module.configured_usage_layout()
+            providers = tuple(p for p in providers if layout.provider_enabled(p))
         snapshots = [usage_module.usage_snapshot(p, no_cache="--no-cache" in rest, allow_refresh=True)
                      for p in providers]
         if "--json" in rest:
@@ -359,8 +357,7 @@ def _hidden(at, value=None) -> bool:
     # A command line routinely carries a bearer token and a literal env value
     # may be one despite its help; the menu shows both for editing.
     from .usage_config import STORAGE
-    return (config_menu.secret(at, value) or at[:len(STORAGE)] == STORAGE
-            or at == ("agents", "claude", "statusline", "command") or at[:2] == ("box", "env"))
+    return config_menu.secret(at, value) or at[:len(STORAGE)] == STORAGE or at[:2] == ("box", "env")
 
 
 def _hidden_parent(at) -> bool:

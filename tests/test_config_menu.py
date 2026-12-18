@@ -15,7 +15,7 @@ def select(key, path=()):
     """Navigate by field identity so behavior tests survive presentation changes."""
     import curses
     data = Config().to_dict()
-    for part in (config_menu.USAGE_PATH if path == ("usage",) else path):
+    for part in path:
         data = data[part]
     keys = config_menu.menu_keys(data, path)
     return [curses.KEY_HOME, *[curses.KEY_DOWN] * keys.index(key)]
@@ -69,7 +69,6 @@ class ConfigMenuTests(unittest.TestCase):
             ('agents', 'agy'): ['remote_control', 'bypass_permissions', 'workflow_permissions', 'statusline'],
             ('agents', 'codex'): ['native_agent_wait', 'remote_control', 'bypass_permissions'],
             ('agents', 'claude'): ['remote_control', 'bypass_permissions', 'statusline'],
-            ('usage',): ['claude_usage', 'codex_usage', 'mcode_usage', 'agy_usage', 'custom_usage', 'command'],
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'claude_skill_links'],
@@ -85,17 +84,15 @@ class ConfigMenuTests(unittest.TestCase):
         }
         for path, keys in expected.items():
             section = data
-            for part in config_menu.USAGE_PATH if path == ('usage',) else path:
+            for part in path:
                 section = section[part]
             with self.subTest(path=path):
                 self.assertEqual(config_menu.menu_keys(dict(reversed(section.items())), path), keys)
                 self.assertEqual(config_menu.menu_keys(section, path), keys)
                 hidden = {
                     ("workflow", "review"): {"final_reviewer"}, ("host",): {"herdr_desktop"},
-                    ("usage",): {"enabled", "usage_layout"},  # The layout has a dedicated editor.
                 }.get(path, set())
-                added = {"usage"} if not path else set()
-                self.assertCountEqual(keys, section.keys() - hidden | added)
+                self.assertCountEqual(keys, section.keys() - hidden)
 
     def test_role_model_settings_read_as_their_purpose(self):
         """Labels name what a role's lists hold rather than the storage key."""
@@ -413,7 +410,8 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertTrue(result.config.box.tools.groups["yc"])
                 self.assertTrue(any("Image tools:" in frame and " on for " in frame for frame in screen.frames))
 
-    def edit(self, config, keys, screen=None, project=None, catalogs=None, published=None, responses=None):
+    def edit(self, config, keys, screen=None, project=None, catalogs=None, published=None, responses=None,
+             probe_catalogs=True):
         """``published`` is what every external provider's model list returns; tests never reach a network."""
         import curses
         screen = screen or Screen(keys)
@@ -423,7 +421,10 @@ class ConfigMenuTests(unittest.TestCase):
              patch.object(config_menu.api_models, "load", return_value=published or ({}, "not requested in tests"),
                           side_effect=responses):
             result = config_menu.edit(config, project=project)
-            refresh.assert_called_once_with()
+            if probe_catalogs:
+                self.assertLessEqual(refresh.call_count, 1)
+            else:
+                refresh.assert_not_called()
             return result, screen
 
     def test_claude_status_line_checkbox_can_be_saved_or_cancelled(self):
@@ -453,8 +454,9 @@ class ConfigMenuTests(unittest.TestCase):
         config.agents.agy.statusline = True
         blocks = config.agents.claude.statusline
         blocks.enabled = False
-        blocks.claude_usage = blocks.agy_usage = blocks.custom_usage = True
-        blocks.command = "echo balance"
+        config.usage = {"enabled": ["claude", "agy"], "commands": {
+            "command:balance": {"name": "Balance", "command": "echo balance"},
+        }}
 
         agents = select("agents")
         claude = [*agents, "\n", *select("claude", ("agents",))]
@@ -466,6 +468,7 @@ class ConfigMenuTests(unittest.TestCase):
             with self.subTest(label=label):
                 result, _ = self.edit(config, [*keys, "r", *["\x1b"] * depth, curses.KEY_END, curses.KEY_UP, "\n"])
                 self.assertEqual(result.config.agents.claude.statusline, expected)
+                self.assertEqual(result.config.usage, config.usage)
                 self.assertEqual(result.config.agents.agy.statusline, agy_enabled)
 
     def test_network_menu_edits_and_resets_the_original_k3s_port_list(self):
@@ -495,111 +498,87 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(cleared.config.tracker.provider, "")
         self.assertEqual(cleared.config.tracker.connections, config.tracker.connections)
 
-    def test_shared_usage_edits_leave_native_statusline_activation_and_herdr_opt_out(self):
-        """Save and reload one shared record while keeping the renderer toggle and explicit desktop choice."""
+    def test_usage_opens_directly_and_scope_blocks_project_edits(self):
+        """The root Usage row opens the layout, and native and project settings stay separate."""
         import curses
+
         config = Config()
         config.host.herdr_desktop = False
         config.agents.claude.statusline.enabled = False
-        config.agents.claude.statusline.command = "echo balance"
-        config.agents.claude.statusline.claude_usage = True
-        config.agents.claude.statusline.codex_usage = True
-        config.agents.claude.statusline.mcode_usage = True
-        config.agents.claude.statusline.agy_usage = True
-        config.agents.claude.statusline.custom_usage = True
-        keys = [*select("usage"), "\n"]
-        for key in ("claude_usage", "codex_usage", "mcode_usage", "agy_usage", "custom_usage"):
-            keys.extend([*select(key, ("usage",)), " "])
-        keys.append("\x1b")
-        cancelled, _ = self.edit(config, [*keys, "\x1b"])
+        config.usage = {"enabled": ["codex"], "order": ["codex"]}
+        enter = [*select("usage"), "\n"]
+        leave = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        toggle = ["\n", "\n", "\x1b"]
+        cancelled, _ = self.edit(config, [*enter, *toggle, "\x1b", "\x1b"])
         self.assertIsNone(cancelled)
-        self.assertTrue(config.agents.claude.statusline.mcode_usage)
-        result, _ = self.edit(config, [*keys, curses.KEY_END, curses.KEY_UP, "\n"])
+        result, screen = self.edit(config, [*enter, *toggle, *leave], probe_catalogs=False)
+        first = next(frame for frame in screen.frames if frame.startswith("Usage "))
+        for text in ("[on] Codex", "[off] Claude", "+ Add indicator", "+ Add rotation group"):
+            self.assertIn(text, first)
+        self.assertNotIn("Indicators and order", first)
         reloaded = Config.from_dict(result.config.to_dict())
-        blocks = reloaded.agents.claude.statusline
-        self.assertFalse(blocks.enabled)
+        self.assertFalse(reloaded.agents.claude.statusline.enabled)
         self.assertFalse(reloaded.host.herdr_desktop)
-        self.assertFalse(blocks.claude_usage)
-        self.assertFalse(blocks.codex_usage)
-        self.assertFalse(blocks.mcode_usage)
-        self.assertFalse(blocks.agy_usage)
-        self.assertFalse(blocks.custom_usage)
-        self.assertEqual(blocks.command, "echo balance")
+        self.assertEqual(reloaded.usage, {"order": ["codex"]})
+        self.assertEqual(config.usage["enabled"], ["codex"])
+
+        project, screen = self.edit(config, [*enter, "r", curses.KEY_END, curses.KEY_UP, "\n"], project={})
+        self.assertIn("Global only", "\n".join(screen.drawn))
+        self.assertEqual(project.project, {})
+        self.assertEqual(project.config.usage, config.usage)
 
     def test_named_usage_commands_edit_in_the_draft_and_keep_identity_through_reload(self):
-        """Creating, grouping and editing a named command never runs it or queries quota."""
+        """Creation and editing never run a script or fetch quota, and shell text stays in its editor."""
         import curses
         from agent_box import usage
         from agent_box.config import load_config, save_config
 
-        enter = [*select("usage"), "\n", curses.KEY_END, "\n"]
-        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
-        create = [curses.KEY_END, "\n", *"Buil\tds", "\n", *"echo\tprivate-builds", "\n"]
+        enter = [*select("usage"), "\n"]
+        save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        add = [curses.KEY_END, curses.KEY_UP, "\n"]
+        create = [*add, *"Buil\tds", "\n", *"echo\tprivate-builds", "\n", "\n"]
         config = Config()
-        with (patch.object(usage, "run_custom_command") as run,
+        with (patch.object(usage, "run_usage_command") as run,
               patch.object(usage, "usage_snapshot") as fetch):
-            cancelled, _ = self.edit(config, [*enter, *create, "\x1b", "\x1b", "\x1b"])
+            cancelled, _ = self.edit(config, [*enter, *create, "\x1b", "\x1b"])
             self.assertIsNone(cancelled)
-            self.assertEqual(config.agents.claude.statusline.usage_layout, {})
+            self.assertEqual(config.usage, {})
 
             created, screen = self.edit(config, [*enter, *create, *save])
             with tempfile.TemporaryDirectory() as tmp:
                 config_path = Path(tmp) / "config.json"
                 save_config(created.config, config_path)
                 loaded = load_config(config_path)
-            blocks = loaded.agents.claude.statusline
-            key, = blocks.usage_layout["commands"]
-            self.assertEqual(blocks.usage_layout["commands"][key],
+            key, = loaded.usage["commands"]
+            self.assertEqual(loaded.usage["commands"][key],
                              {"name": "Builds", "command": "echo\tprivate-builds", "enabled": False})
             editor = "Edit One-line shell command"
             self.assertTrue(any(frame.startswith(editor) and "echo⇥private-builds" in frame for frame in screen.frames))
             self.assertFalse(any("\t" in frame for frame in screen.frames))
             self.assertFalse(any("private-builds" in frame for frame in screen.frames if not frame.startswith(editor)))
 
-            last = [curses.KEY_END, curses.KEY_UP, "\n"]
-            grouped, _ = self.edit(loaded, [
-                *enter, *last, "\n", curses.KEY_DOWN, "\n", curses.KEY_END, "\n", "\x15", *"#123456", "\n",
-                curses.KEY_DOWN, "\n", curses.KEY_END, "\n", *"Team", "\n", *save,
-            ])
-            block = Config.from_dict(grouped.config.to_dict()).agents.claude.statusline
-            self.assertEqual(block.usage_layout["groups"], {"Team": [key]})
-            self.assertEqual(block.usage_layout["colors"], {key: "#123456"})
-            self.assertTrue(block.usage_layout["commands"][key]["enabled"])
-
-            renamed, screen = self.edit(grouped.config, [
-                *enter, *last, "\n", curses.KEY_END, curses.KEY_UP, curses.KEY_UP, "\n", "\x15", *"Reports", "\n",
-                curses.KEY_DOWN, "\n", *[curses.KEY_BACKSPACE] * len("private-builds"), *"reports", "\n",
-                curses.KEY_HOME, "\n", "\x1b", "\x1b", *save,
+            last_indicator = [curses.KEY_END, curses.KEY_UP, curses.KEY_UP, "\n"]
+            edit, screen = self.edit(loaded, [
+                *enter, *last_indicator, "\n",
+                curses.KEY_DOWN, "\n", curses.KEY_END, "\n", "\x15", *"#123456", "\n",
+                curses.KEY_END, curses.KEY_UP, curses.KEY_UP, "\n",
+                *[curses.KEY_BACKSPACE] * len("private-builds"), *"reports", "\n",
+                curses.KEY_DOWN, "\n", curses.KEY_END, "\n", "\x1b", *save,
             ])
             self.assertTrue(any(frame.startswith(editor) and "echo⇥private-builds" in frame for frame in screen.frames))
             self.assertFalse(any("echo⇥reports" in frame for frame in screen.frames if not frame.startswith(editor)))
-            layout = renamed.config.agents.claude.statusline.usage_layout
-            self.assertEqual(layout["commands"][key], {"name": "Reports", "command": "echo\treports", "enabled": False})
-            self.assertEqual(layout["groups"], {"Team": [key]})
-            self.assertEqual(layout["colors"], {key: "#123456"})
+            self.assertEqual(edit.config.usage["commands"][key],
+                             {"name": "Builds", "command": "echo\treports", "enabled": True, "output": "multi"})
+            self.assertEqual(edit.config.usage["colors"], {key: "#123456"})
 
-            removed, _ = self.edit(renamed.config, [
-                *enter, *last, "\n", curses.KEY_END, "\n", curses.KEY_END, "\n", *save,
+            removed, _ = self.edit(edit.config, [
+                *enter, *last_indicator, curses.KEY_END, "\n", curses.KEY_END, "\n", *save,
             ])
-            self.assertNotIn(key, json.dumps(removed.config.agents.claude.statusline.usage_layout))
-            reset, _ = self.edit(grouped.config, [*select("usage"), "r", curses.KEY_END, curses.KEY_UP, "\n"])
-            self.assertEqual(reset.config.agents.claude.statusline.usage_layout, {})
+            self.assertNotIn(key, json.dumps(removed.config.usage))
+            reset, _ = self.edit(edit.config, [*select("usage"), "r", curses.KEY_END, curses.KEY_UP, "\n"])
+            self.assertEqual(reset.config.usage, {})
             run.assert_not_called()
             fetch.assert_not_called()
-
-    def test_custom_usage_editor_preserves_embedded_tabs(self):
-        """The structured command keeps the shell text typed into the shared editor."""
-        import curses
-
-        command = "printf 'A\tB'"
-        result, screen = self.edit(Config(), [
-            *select("usage"), "\n", *select("command", ("usage",)), "\n", *command, "\n",
-            "\x1b", curses.KEY_END, curses.KEY_UP, "\n",
-        ])
-        reloaded = Config.from_dict(result.config.to_dict())
-        self.assertEqual(reloaded.agents.claude.statusline.command, command)
-        self.assertIn("printf 'A⇥B'", "\n".join(screen.drawn))
-        self.assertNotIn("\t", "\n".join(screen.drawn))
 
     def test_new_named_commands_receive_distinct_colors_and_default_resets_the_selected_color(self):
         """Disabled commands occupy palette colors and Default restores magenta for one command."""
@@ -607,74 +586,80 @@ class ConfigMenuTests(unittest.TestCase):
         from agent_box.usage_config import Layout
         from agent_box.usage_display import CUSTOM
 
-        enter = [*select("usage"), "\n", curses.KEY_END, "\n"]
-        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
-        create = [curses.KEY_END, "\n", *"Builds", "\n", *"echo 12", "\n",
-                  curses.KEY_END, "\n", *"Reports", "\n", *"echo 8", "\n"]
+        enter = [*select("usage"), "\n"]
+        save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        add = [curses.KEY_END, curses.KEY_UP, "\n"]
+        create = [*add, *"Builds", "\n", *"echo 12", "\n", "\n",
+                  *add, *"Reports", "\n", *"echo 8", "\n", "\n"]
         edited, _ = self.edit(Config(), [*enter, *create, *save])
-        layout = Layout(edited.config.agents.claude.statusline.usage_layout)
+        layout = Layout(edited.config.usage)
         builds, reports = (key for key in layout.rows() if key in layout.commands)
         self.assertFalse(any(row["enabled"] for row in layout.commands.values()))
         self.assertEqual([layout.color(key) for key in (builds, reports)], [CUSTOM["magenta"], CUSTOM["green"]])
 
         reset, _ = self.edit(edited.config, [
-            *enter, curses.KEY_END, curses.KEY_UP, "\n", curses.KEY_DOWN, "\n",
+            *enter, curses.KEY_END, curses.KEY_UP, curses.KEY_UP, "\n", curses.KEY_DOWN, "\n",
             curses.KEY_HOME, "\n", "\x1b", *save,
         ])
-        layout = Layout(reset.config.agents.claude.statusline.usage_layout)
+        layout = Layout(reset.config.usage)
         self.assertEqual(layout.colors, {builds: "magenta"})
         self.assertEqual(layout.color(reports), CUSTOM["magenta"])
 
-    def test_group_menu_adds_members_and_dissolves_only_the_confirmed_group_in_place(self):
-        """Group actions preserve command definitions, disabled slots and the order of unrelated rows."""
+    def test_group_actions_keep_order_and_disabled_members(self):
+        """Create from the first view, then add, edit, move and dissolve members through real menu paths."""
         import curses
 
-        config = Config()
-        blocks = config.agents.claude.statusline
-        blocks.claude_usage = blocks.codex_usage = blocks.agy_usage = True
-        blocks.command = "echo legacy-summary-fixture"
         command = "command:builds"
-        blocks.usage_layout = {
-            "commands": {command: {"name": "Builds", "command": "echo named-summary-fixture", "enabled": False}},
-            "order": ["mcode", "codex", command, "claude", "agy", "agy-third-party", "custom"],
-            "colors": {"codex": "orange", command: "#123456", "agy-third-party": "slate", "claude": "indigo"},
-            "disabled_pools": ["agy-third-party"],
-        }
-        enter = [*select("usage"), "\n", curses.KEY_END, "\n"]
-        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        config = Config(usage={
+            "enabled": ["claude", "codex", "agy"],
+            "commands": {command: {"name": "Builds", "command": "echo private-fixture"}},
+            "order": ["mcode", "codex", command, "claude", "agy", "agy-third-party"],
+            "colors": {command: "#123456", "codex": "orange"},
+        })
+        enter = [*select("usage"), "\n"]
+        save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
 
         def pick(index):
             return [curses.KEY_HOME, *[curses.KEY_DOWN] * index, "\n"]
 
-        def create_group(index, name):
-            return [*pick(index), *pick(2), curses.KEY_END, "\n", *name, "\n"]
-
-        add_member = [curses.KEY_END, curses.KEY_UP, "\n"]
-        grouped, screen = self.edit(config, [
-            *enter, *create_group(1, "Team"), "\n", *add_member, *pick(1), "\n", *pick(3), "\x1b",
-            *create_group(2, "Models"), "\n", *add_member, *pick(1), "\x1b", *save,
+        new_group = [curses.KEY_END, "\n", *"Team", "\n"]
+        kept, _ = self.edit(config, [*enter, *new_group, " ", "\x1b", *save])
+        self.assertEqual(kept.config.usage, config.usage)
+        grouped, _ = self.edit(config, [
+            *enter, *new_group, curses.KEY_DOWN, " ", curses.KEY_DOWN, " ", "\n",
+            "\n", curses.KEY_END, curses.KEY_UP, "\n", *pick(3), "\x1b", *save,
         ])
-        initial = grouped.config.agents.claude.statusline.usage_layout
-        self.assertEqual(initial["groups"], {"Team": ["codex", command, "agy-third-party"], "Models": ["claude", "agy"]})
-        self.assertEqual(initial["order"], ["mcode", "group:Team", "group:Models", "custom"])
-        for command_text in ("legacy-summary-fixture", "named-summary-fixture"):
-            self.assertNotIn(command_text, "\n".join(screen.drawn))
+        initial = grouped.config.usage
+        self.assertEqual(initial["groups"], {"Team": ["codex", command, "agy-third-party"]})
+        self.assertEqual(initial["order"], ["mcode", "group:Team", "claude", "agy"])
 
-        dissolve = [*enter, *pick(1), curses.KEY_END, "\n"]
-        kept, screen = self.edit(grouped.config, [*dissolve, "\n", "\x1b", *save])
+        moved, screen = self.edit(grouped.config, [
+            *enter, *pick(1), *pick(1), "\n", *pick(3), "\x1b",
+            *pick(4), "\x1b", *save,
+        ])
+        first = next(frame for frame in screen.frames if frame.startswith("Usage "))
+        self.assertIn("[on] Team (3) · Codex, Builds, Antigravity third-party", first)
+        self.assertNotIn("private-fixture", "\n".join(screen.drawn))
+        self.assertEqual(moved.config.usage["groups"], {"Team": [command, "codex", "agy-third-party"]})
+        self.assertEqual(moved.config.usage["order"], ["mcode", "claude", "group:Team", "agy"])
+
+        standalone, _ = self.edit(moved.config, [
+            *enter, *pick(2), *pick(0), *pick(2), *pick(0), "\x1b", *save,
+        ])
+        self.assertEqual(standalone.config.usage["groups"], {"Team": ["codex", "agy-third-party"]})
+        self.assertEqual(standalone.config.usage["order"], ["mcode", "claude", "group:Team", command, "agy"])
+        self.assertEqual(standalone.config.usage["commands"], moved.config.usage["commands"])
+
+        dissolve = [*enter, *pick(2), curses.KEY_END, "\n"]
+        kept, screen = self.edit(moved.config, [*dissolve, "\n", "\x1b", *save])
         self.assertIn("Dissolve Team?", "\n".join(screen.drawn))
-        self.assertEqual(kept.config.agents.claude.statusline.usage_layout, initial)
-
-        dissolved, _ = self.edit(grouped.config, [*dissolve, curses.KEY_END, "\n", *save])
-        reloaded = Config.from_dict(dissolved.config.to_dict()).agents.claude.statusline
-        self.assertEqual(reloaded.usage_layout, {
-            **initial,
-            "groups": {"Models": ["claude", "agy"]},
-            "order": ["mcode", "codex", command, "agy-third-party", "group:Models", "custom"],
-        })
-        self.assertEqual(initial["commands"], blocks.usage_layout["commands"])
-        self.assertEqual(initial["colors"], blocks.usage_layout["colors"])
-        self.assertEqual(initial["disabled_pools"], blocks.usage_layout["disabled_pools"])
+        self.assertEqual(kept.config.usage, moved.config.usage)
+        dissolved, _ = self.edit(moved.config, [*dissolve, curses.KEY_END, "\n", *save])
+        layout = Config.from_dict(dissolved.config.to_dict()).usage
+        self.assertNotIn("groups", layout)
+        self.assertEqual(layout["order"], ["mcode", "claude", command, "codex", "agy-third-party", "agy"])
+        self.assertEqual(layout["colors"], config.usage["colors"])
+        self.assertTrue(layout["commands"][command]["enabled"])
 
     def test_saved_token_is_not_drawn_when_opening_its_connection(self):
         import curses

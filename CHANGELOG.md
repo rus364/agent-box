@@ -34,15 +34,20 @@
   with your current notification settings.
   [Codex Remote Control](docs/integrations/remote-control.md#codex)
 
-- MiniMax limits appear in yellow. Explicit usage queries ask the native CLI
-  to renew expired Token Plan logins. Status-line redraws remain read-only
+- Each built-in usage indicator has a distinct default color. MiniMax limits
+  appear in raspberry pink. Explicit usage queries ask the native CLI to
+  renew expired Token Plan logins. Status-line redraws remain read-only
   with respect to credentials.
 
-- Under **Usage → Indicators and order**, add default-off one-line commands,
-  set colors and order enabled indicators. Mix named commands, built-in quotas
-  and individual Antigravity pools in rotation groups. Bare `agent-box usage`
-  and `agent-box usage --panel` advance separate cursors. `agent-box usage all`
-  and status lines show every enabled value in order.
+- **Usage** opens on the display order with enabled indicators, disabled
+  indicators and group members. Add rotation groups and named scripts from
+  that screen. Scripts can show one line or rotate their own identified
+  values. The display lives in the top-level global `usage` section. For
+  fresh setup, back up `config.json`, remove obsolete Usage fields from
+  `agents.claude.statusline` while keeping `enabled`, and recreate your
+  display in **Usage**. Stop and relaunch sessions for the new layout.
+  Terminal and panel turns use separate cursors. Full and status-line reads
+  show every enabled value.
   [Usage limits and panel setup](docs/usage.md#usage-limits-and-the-status-line)
 
 - Local reviewer handoffs now instruct reviewers to continue through remaining

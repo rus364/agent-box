@@ -25,7 +25,7 @@ from .errors import AgentBoxError
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
 from . import agy, mcode_account, paths, usage_auth, usage_display
 from .usage_display import COLOR_OFF as COLOR_OFF, colorize as colorize
-from .usage_config import COLORS, GROUP_PREFIX, POOLS, Layout
+from .usage_config import COLORS, GROUP_PREFIX, OUTPUT_MULTIPLE, POOLS, Layout
 from .usage_display import Block, Segment
 
 PROVIDERS = ("codex", "claude", "mcode", "agy")
@@ -48,7 +48,6 @@ CUSTOM_CACHE_TTL = 60
 CUSTOM_MAX_WIDTH = 40
 CUSTOM_MAX_BYTES = 8192
 CUSTOM_MAX_SEGMENTS = len(usage_display.CUSTOM)
-CUSTOM_USAGE_CACHE = paths.CUSTOM_USAGE_CACHE
 _CUSTOM_CACHE_MISS = object()
 CUSTOM_HEADER = "agent-box-usage-v1"
 CUSTOM_MINIMAX_ID = "minimax"
@@ -252,26 +251,24 @@ def join_segments(*segments: str) -> str:
     return STATUSLINE_SEPARATOR.join(segment for segment in segments if segment)
 
 
-def configured_usage_blocks():
-    """Read the same display switches on the host and in a rendered session."""
-    from .config import StatuslineConfig, effective_config
+def configured_usage_layout():
+    from .config import effective_config
+
     try:
-        return effective_config(include_project=False).agents.claude.statusline
+        return Layout(effective_config(include_project=False).usage)
     except AgentBoxError:
         # A broken snapshot must not turn opted-out network requests back on.
-        return StatuslineConfig()
+        return Layout({})
 
 
 def collect_usage_blocks(payload=None, *, report=None):
     """Apply one layout to live and passive reads, leaving cursor writes to the caller."""
-    config = configured_usage_blocks()
-    switches = vars(config)
-    layout = Layout(config.usage_layout)
+    layout = configured_usage_layout()
     values = {}
     for provider, collect in (
         ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage),
     ):
-        if not layout.enabled(provider, switches):
+        if not layout.enabled(provider):
             continue
         options = {"report": report} if report is not None else {}
         if payload is not None and provider != "codex":
@@ -285,7 +282,7 @@ def collect_usage_blocks(payload=None, *, report=None):
             text = PLACEHOLDER_USAGE
         values[provider] = Segment(text, layout.color(provider))
 
-    pools = [key for key in POOLS if layout.enabled(key, switches)]
+    pools = [key for key in POOLS if layout.enabled(key)]
     if pools:
         try:
             observed = _agy_display(payload, allow_refresh=payload is None, report=report)
@@ -297,107 +294,82 @@ def collect_usage_blocks(payload=None, *, report=None):
             segment = observed.get(key)
             values[key] = Segment(segment.text if segment else PLACEHOLDER_USAGE, layout.color(key), POOLS[key])
 
-    commands, custom = _command_blocks(config, layout, passive=payload is not None, report=report)
-    values.update(commands)
+    commands = _command_blocks(layout, passive=payload is not None, report=report)
+    values.update({key: block.members[key] for key, block in commands.items() if not block.rotates})
     blocks = []
     for key in layout.rows():
         if key.startswith(GROUP_PREFIX):
             slots = tuple(layout.groups[key[len(GROUP_PREFIX):]])
             blocks.append(Block(key, {m: values[m] for m in slots if m in values}, rotates=True, slots=slots))
-        elif key == "custom":
-            blocks.append(custom)
+        elif key in commands:
+            blocks.append(commands[key])
         elif key in values:
             blocks.append(Block(key, {key: values[key]}))
+        elif layout.multiple(key):
+            blocks.append(Block(key, {}, rotates=True))
     return blocks
 
 
-def _command_blocks(config, layout, *, passive, report):
+def _command_blocks(layout, *, passive, report):
     def named(key):
         row = layout.commands[key]
-        path = paths.named_usage_cache(key)
-        fingerprint = _command_key(f"{key}\0{row['command']}")
-        value, busy = _command_usage(path, row["command"], fingerprint, structured=False, refresh=not passive)
+        multiple = layout.multiple(key)
+        identity = f"{key}\0{OUTPUT_MULTIPLE}" if multiple else key
+        fingerprint = _command_key(f"{identity}\0{row['command']}")
+        value, busy = _command_usage(paths.named_usage_cache(key), row["command"], fingerprint,
+                                     structured=multiple, refresh=not passive)
         label = row["name"]
+        placeholder = Segment(CUSTOM_PLACEHOLDER, layout.color(key), label)
         diagnostic = None
         if not value and not passive:
             reason = "refresh is busy" if busy else "check exit status, output and the five-second timeout"
             diagnostic = f"{label}: Usage unavailable ({reason})."
-        return key, Segment(value or CUSTOM_PLACEHOLDER, layout.color(key), label), diagnostic
+        if multiple:
+            members = {f"{fingerprint}:{item['id']}":
+                       Segment(item["text"], usage_display.CUSTOM[item["color"]], item["id"])
+                       for item in value or [] if not (layout.enabled("mcode") and item["id"] == CUSTOM_MINIMAX_ID)}
+            return Block(key, members, rotates=True, placeholder=None if value else placeholder), diagnostic
+        segment = Segment(value, layout.color(key), label) if value else placeholder
+        return Block(key, {key: segment}), diagnostic
 
-    def structured():
-        messages = []
-        value = custom_usage(config.command, report=messages.append if report else None)
-        if isinstance(value, list):
-            fingerprint = _command_key(config.command)
-            members = {f"{fingerprint}:{row['id']}":
-                       Segment(row["text"], usage_display.CUSTOM[row["color"]], row["id"])
-                       for row in value if not (config.mcode_usage and row["id"] == CUSTOM_MINIMAX_ID)}
-            return Block("custom", members, rotates=True), messages
-        members = {"custom": Segment(value, layout.color("custom"))} if value else {}
-        return Block("custom", members), messages
-
-    selected = [key for key, row in sorted(layout.commands.items()) if row.get("enabled", False)]
-    custom, diagnostics = Block("custom", {}), []
-    count = len(selected) + int(config.custom_usage)
-    if count > 1 and (not passive or config.custom_usage):
-        with ThreadPoolExecutor(max_workers=count) as pool:
-            pending = pool.submit(structured) if config.custom_usage else None
+    selected = [key for key in sorted(layout.commands) if layout.enabled(key)]
+    if len(selected) > 1 and not passive:
+        with ThreadPoolExecutor(max_workers=len(selected)) as pool:
             results = list(pool.map(named, selected))
-            if pending:
-                custom, diagnostics = pending.result()
     else:
         results = [named(key) for key in selected]
-        if config.custom_usage:
-            custom, diagnostics = structured()
     if report:
-        for message in [*(diagnostic for _, _, diagnostic in results if diagnostic), *diagnostics]:
-            report(message)
-    return {key: segment for key, segment, _ in results}, custom
+        for _, diagnostic in results:
+            if diagnostic:
+                report(diagnostic)
+    return {block.key: block for block, _ in results}
 
 
 def usage_segments(payload=None):
     return [usage_display.render_segment(segment) for block in collect_usage_blocks(payload)
-            for segment in block.members.values()]
-
-
-def configured_custom_command() -> str:
-    return configured_usage_blocks().command
+            for segment in (block.members.values() or ([block.placeholder] if block.placeholder else []))]
 
 
 def _command_key(command):
     return hashlib.sha256(command.encode(errors="surrogatepass")).hexdigest()
 
 
-def custom_usage(command=None, *, report=None):
-    """Cache failures too, so a slow command cannot stall every redraw."""
-    if command is None:
-        command = configured_custom_command()
-    if not command:
-        return ""
-    value, busy = _command_usage(CUSTOM_USAGE_CACHE, command, _command_key(command))
-    if busy:
-        if report is not None:
-            report("Custom usage refresh is busy. Retry after the current command finishes.")
-        return CUSTOM_PLACEHOLDER
-    return _custom_result(value, report)
-
-
-def _command_usage(cache, command, key, *, structured=True, refresh=True):
-    value, _ = _cached_custom_usage(cache, key, structured=structured)
+def _command_usage(cache, command, key, *, structured, refresh=True):
+    value, _ = _cached_command_usage(cache, key, structured=structured)
     if value is not _CUSTOM_CACHE_MISS:
         return value, False
     if not refresh:
         return None, False
     try:
-        return _refresh_custom_usage(cache, command, key, structured=structured), False
+        return _refresh_command_usage(cache, command, key, structured=structured), False
     except TimeoutError:
-        value, _ = _cached_custom_usage(cache, key, structured=structured)
+        value, _ = _cached_command_usage(cache, key, structured=structured)
         return (None, True) if value is _CUSTOM_CACHE_MISS else (value, False)
     except (OSError, AgentBoxError):
         return _command_values(command, {}, structured)[0], False
 
 
-def _cached_custom_usage(cache, key, *, keep_colors=False, structured=True):
+def _cached_command_usage(cache, key, *, keep_colors=False, structured=True):
     try:
         with open(cache, encoding="utf-8",
                   opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
@@ -405,7 +377,7 @@ def _cached_custom_usage(cache, key, *, keep_colors=False, structured=True):
             fresh = time.time() - info.st_mtime < CUSTOM_CACHE_TTL
             if not stat.S_ISREG(info.st_mode) or not (fresh or keep_colors):
                 return _CUSTOM_CACHE_MISS, {}
-            if not structured and (info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1):
+            if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
                 return _CUSTOM_CACHE_MISS, {}
             cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 2))
             if not isinstance(cached, dict) or cached.get("command") != key:
@@ -413,18 +385,18 @@ def _cached_custom_usage(cache, key, *, keep_colors=False, structured=True):
             if fresh and "values" in cached:
                 if cached["values"] is None:
                     return None, {}
-                value, _ = (_custom_values(cached["values"], {}) if structured
-                            else (_custom_text(cached["values"]), {}))
+                value, _ = (_structured_values(cached["values"], {}) if structured
+                            else (_command_text(cached["values"]), {}))
                 if value:
                     return value, {}
             if keep_colors:
-                return _CUSTOM_CACHE_MISS, _cached_custom_colors(cached.get("colors"))
+                return _CUSTOM_CACHE_MISS, _cached_command_colors(cached.get("colors"))
     except (OSError, ValueError, RecursionError):
         pass
     return _CUSTOM_CACHE_MISS, {}
 
 
-def _cached_custom_colors(hints):
+def _cached_command_colors(hints):
     colors = {}
     if isinstance(hints, dict):
         for key, color in hints.items():
@@ -436,18 +408,18 @@ def _cached_custom_colors(hints):
 
 def _command_values(command, colors, structured):
     if structured:
-        return _custom_values(run_custom_command(command), colors)
-    return _custom_text(run_custom_command(command, structured=False)) or None, {}
+        return _structured_values(run_usage_command(command), colors)
+    return _command_text(run_usage_command(command, structured=False)) or None, {}
 
 
-def _refresh_custom_usage(cache, command, key, *, structured):
+def _refresh_command_usage(cache, command, key, *, structured):
     from .runtime import host_coordination_lock
 
     cache.parent.mkdir(parents=True, exist_ok=True)
     # Cache publication replaces the data inode, so refreshes share a separate lock.
     lock = cache.with_name(f".{cache.name}.locks") / "refresh"
     with host_coordination_lock(lock, timeout=CUSTOM_TIMEOUT_SECONDS + 1):
-        value, colors = _cached_custom_usage(cache, key, keep_colors=structured, structured=structured)
+        value, colors = _cached_command_usage(cache, key, keep_colors=structured, structured=structured)
         if value is _CUSTOM_CACHE_MISS:
             value, colors = _command_values(command, colors, structured)
             try:
@@ -457,24 +429,14 @@ def _refresh_custom_usage(cache, command, key, *, structured):
         return value
 
 
-def _custom_result(value, report):
-    if value:
-        return value
-    if report is not None:
-        report("Custom usage unavailable. Check the command's exit status, output and five-second timeout.")
-    return CUSTOM_PLACEHOLDER
-
-
-def _custom_text(value):
+def _command_text(value):
     if not isinstance(value, str):
         return ""
     text = "".join(character for character in value if character.isprintable()).strip()
     return text if len(text) <= CUSTOM_MAX_WIDTH else text[:CUSTOM_MAX_WIDTH - 1] + "…"
 
 
-def _custom_values(value, colors):
-    if isinstance(value, str):
-        return _custom_text(value) or None, colors
+def _structured_values(value, colors):
     if not isinstance(value, list):
         return None, colors
     values, assignments, reserved = [], {}, set()
@@ -483,7 +445,7 @@ def _custom_values(value, colors):
         if not isinstance(row, dict):
             continue
         key = row.get("id")
-        text = _custom_text(row.get("text"))
+        text = _command_text(row.get("text"))
         if not isinstance(key, str) or not _CUSTOM_ID.fullmatch(key) or key in assignments or not text:
             continue
         color = row.get("color")
@@ -521,7 +483,7 @@ def _custom_values(value, colors):
     return values, assignments
 
 
-def run_custom_command(command, *, structured=True):
+def run_usage_command(command, *, structured=True):
     """Bound stdout and elapsed time even if a child inherits the shell's pipe."""
     try:
         process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -554,7 +516,9 @@ def run_custom_command(command, *, structured=True):
     # Keep splitlines' delimiters for the first line and pass the JSON through unchanged.
     line, *body = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]",
                            output.decode(errors="replace").lstrip(), maxsplit=1)
-    if structured and line.strip() == CUSTOM_HEADER:
+    if structured:
+        if line.strip() != CUSTOM_HEADER:
+            return None
         try:
             records = json.loads(body[0] if body else "")
             return records if isinstance(records, list) else None

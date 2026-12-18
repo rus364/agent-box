@@ -6,17 +6,16 @@ import uuid
 from . import usage_display
 from .errors import AgentBoxError
 
-STORAGE = ("agents", "claude", "statusline", "usage_layout")
+STORAGE = ("usage",)
 POOLS = {"agy": "Gemini", "agy-third-party": "Third-party"}
 LABELS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax",
-          "agy": "Antigravity Gemini", "agy-third-party": "Antigravity third-party",
-          "custom": "Custom usage"}
-COLORS = {**usage_display.PROVIDERS, "agy-third-party": usage_display.AGY_THIRD_PARTY,
-          "custom": usage_display.CUSTOM["magenta"]}
-SWITCHES = {key: f"{key}_usage" for key in LABELS} | {"agy-third-party": "agy_usage"}
+          "agy": "Antigravity Gemini", "agy-third-party": "Antigravity third-party"}
+COLORS = {**usage_display.PROVIDERS, "agy-third-party": usage_display.AGY_THIRD_PARTY}
 MAX_COMMANDS = 8
 COMMAND_ID = re.compile(r"command:[a-z0-9][a-z0-9_-]{0,31}")
 GROUP_PREFIX = "group:"
+OUTPUT_LINE = "line"
+OUTPUT_MULTIPLE = "multi"
 
 
 def color_value(value):
@@ -45,18 +44,21 @@ def _distinct_refs(values, known):
 
 def checked_layout(data):
     """Fail before a bad layout can be used or written. Errors omit command data."""
-    if not isinstance(data, dict) or data.keys() - {"commands", "groups", "order", "colors", "disabled_pools"}:
+    if not isinstance(data, dict) or data.keys() - {"enabled", "commands", "groups", "order", "colors"}:
         raise AgentBoxError("Usage layout must be an object with supported fields")
+    if not _distinct_refs(data.get("enabled", []), LABELS):
+        raise AgentBoxError("Usage enabled must contain distinct, known built-in indicator IDs")
     commands, groups, colors = (data.get(key, {}) for key in ("commands", "groups", "colors"))
     if not isinstance(commands, dict) or len(commands) > MAX_COMMANDS:
         raise AgentBoxError(f"Usage supports up to {MAX_COMMANDS} named commands")
     names = set()
     for key, row in commands.items():
         if not (isinstance(key, str) and COMMAND_ID.fullmatch(key) and isinstance(row, dict)
-                and row.keys() <= {"name", "command", "enabled"}
+                and row.keys() <= {"name", "command", "enabled", "output"}
+                and row.get("output", OUTPUT_LINE) in (OUTPUT_LINE, OUTPUT_MULTIPLE)
                 and valid_name(row.get("name")) and valid_command(row.get("command"))
                 and type(row.get("enabled", False)) is bool):
-            raise AgentBoxError("Invalid named Usage command. Check its ID, name, one-line command and enable switch")
+            raise AgentBoxError("Invalid named Usage command. Check its ID, name, one-line command, output mode and enable switch")
         name = row["name"].casefold()
         if name in names:
             raise AgentBoxError("Usage command names must be unique")
@@ -64,23 +66,22 @@ def checked_layout(data):
     indicators = set(LABELS) | commands.keys()
     if not isinstance(groups, dict):
         raise AgentBoxError("Usage groups must be an object")
-    available = indicators - {"custom"}
+    available = indicators.copy()
+    multiple = {key for key, row in commands.items() if row.get("output") == OUTPUT_MULTIPLE}
     names.clear()
     for name, members in groups.items():
         if (not valid_name(name) or name.casefold() in names or not members
-                or not _distinct_refs(members, available)):
-            raise AgentBoxError("Usage groups need unique names and distinct, known indicator IDs")
+                or not _distinct_refs(members, available - multiple)):
+            raise AgentBoxError("Usage groups need unique names and distinct, known one-line or built-in indicators")
         names.add(name.casefold())
         available.difference_update(members)
-    top = available | {"custom"} | {GROUP_PREFIX + name for name in groups}
+    top = available | {GROUP_PREFIX + name for name in groups}
     if not _distinct_refs(data.get("order", []), top):
         raise AgentBoxError("Usage order must contain distinct, known standalone indicator or group IDs")
     if not isinstance(colors, dict) or colors.keys() - indicators:
         raise AgentBoxError("Usage colors must refer to known indicator IDs")
     for color in colors.values():
         color_value(color)
-    if not _distinct_refs(data.get("disabled_pools", []), POOLS):
-        raise AgentBoxError("Invalid disabled Antigravity pool IDs")
     return copy.deepcopy({key: value for key, value in data.items() if value})
 
 
@@ -90,10 +91,11 @@ class Layout:
         self.groups = data.get("groups", {})
         self.order = data.get("order", [])
         self.colors = data.get("colors", {})
-        self.disabled_pools = data.get("disabled_pools", [])
+        self.builtins = data.get("enabled", [])
 
     def to_dict(self):
-        return checked_layout(vars(self))
+        return checked_layout({"enabled": self.builtins, "commands": self.commands, "groups": self.groups,
+                               "order": self.order, "colors": self.colors})
 
     def label(self, key):
         return self.commands[key]["name"] if key in self.commands else LABELS[key]
@@ -101,29 +103,25 @@ class Layout:
     def color(self, key):
         if key in self.colors:
             return color_value(self.colors[key])
-        return COLORS.get(key, COLORS["custom"])
+        return COLORS.get(key, usage_display.CUSTOM["magenta"])
 
-    def enabled(self, key, switches):
+    def multiple(self, key):
+        return self.commands.get(key, {}).get("output") == OUTPUT_MULTIPLE
+
+    def enabled(self, key):
         if key.startswith(GROUP_PREFIX):
-            return any(self.enabled(member, switches) for member in self.groups[key[len(GROUP_PREFIX):]])
+            return any(self.enabled(member) for member in self.groups[key[len(GROUP_PREFIX):]])
         if key in self.commands:
             return self.commands[key].get("enabled", False)
-        return switches[SWITCHES[key]] and key not in self.disabled_pools
+        return key in self.builtins
 
-    def toggle(self, key, switches):
+    def toggle(self, key):
         if key in self.commands:
-            self.commands[key]["enabled"] = not self.enabled(key, switches)
-        elif key in POOLS:
-            if self.enabled(key, switches):
-                self.disabled_pools.append(key)
-            else:
-                if key in self.disabled_pools:
-                    self.disabled_pools.remove(key)
-                if not switches["agy_usage"]:
-                    self.disabled_pools = [pool for pool in POOLS if pool != key]
-                    switches["agy_usage"] = True
+            self.commands[key]["enabled"] = not self.enabled(key)
+        elif self.enabled(key):
+            self.builtins.remove(key)
         else:
-            switches[SWITCHES[key]] = not switches[SWITCHES[key]]
+            self.builtins.append(key)
 
     def group(self, key):
         return next((name for name, members in self.groups.items() if key in members), "")
@@ -134,9 +132,9 @@ class Layout:
         groups = (GROUP_PREFIX + name for name in sorted(self.groups))
         return list(dict.fromkeys([*self.order, *defaults, *groups]))
 
-    def move(self, key, step, switches, group=""):
+    def move(self, key, step, group=""):
         rows = self.groups[group] if group else self.rows()
-        enabled = [index for index, item in enumerate(rows) if self.enabled(item, switches)]
+        enabled = [index for index, item in enumerate(rows) if self.enabled(item)]
         index = rows.index(key)
         if index not in enabled:
             return False
@@ -150,6 +148,8 @@ class Layout:
         return True
 
     def regroup(self, key, group):
+        if group and self.multiple(key):
+            raise AgentBoxError("Multi-value indicators rotate on their own")
         old = self.group(key)
         if old == group:
             return
@@ -193,7 +193,7 @@ class Layout:
         self.colors.pop(key, None)
         del self.commands[key]
 
-    def provider_enabled(self, provider, switches):
+    def provider_enabled(self, provider):
         if provider == "agy":
-            return any(self.enabled(key, switches) for key in POOLS)
-        return self.enabled(provider, switches)
+            return any(self.enabled(key) for key in POOLS)
+        return self.enabled(provider)

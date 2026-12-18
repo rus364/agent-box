@@ -34,6 +34,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .atomicio import read_json
+from .errors import AgentBoxError
 from . import agy, migrations, networking
 from .paths import CONFIG_FILE
 from .usage_config import checked_layout
@@ -66,12 +67,41 @@ def _is_env_name(name: str) -> bool:
         c.isalnum() or c == "_" for c in name)
 
 
+_FRESH_USAGE_SETUP = (
+    "Back up config.json, remove the unsupported Usage settings, then configure Usage in agent-box config."
+)
+
+
+def _read_usage(data, *, saved=False):
+    claude = _mapping(_mapping(data.get("agents")).get("claude"))
+    statusline = claude.get("statusline", {})
+    try:
+        if not isinstance(statusline, dict) or statusline.keys() - {"enabled"}:
+            raise AgentBoxError("Unsupported Claude status-line settings")
+        return checked_layout(data.get("usage", {}))
+    except AgentBoxError as exc:
+        if saved:
+            raise AgentBoxError(f"{exc}. {_FRESH_USAGE_SETUP}") from None
+        raise
+
+
+class _GlobalConfigSchema(migrations.Schema):
+    def prepare(self, data):
+        prepared = super().prepare(data)
+        # The writer also checks the previous document under its storage lock.
+        _read_usage(prepared, saved=True)
+        return prepared
+
+
+_GLOBAL_CONFIG = _GlobalConfigSchema(
+    migrations.GLOBAL_CONFIG.name, version=VERSION, key=migrations.GLOBAL_CONFIG.key,
+    steps=migrations.GLOBAL_CONFIG.steps,
+)
+
+
 @dataclass
 class StatuslineConfig:
-    """Claude's status line: whether agent-box keeps the slot, and its extra segment.
-
-    Usage switches and the command also feed ``agent-box usage all``.
-    """
+    """Whether agent-box reconciles Claude's native status-line slot."""
     #: Keep Claude's ``statusLine`` pointed at ``agent-box statusline``.
     #:
     #: Defaults on, unlike every other integration here, because it is the one
@@ -81,34 +111,13 @@ class StatuslineConfig:
     #: setting is turned off. A status line someone else configured is never
     #: overwritten -- see ``agent_box.claude_settings.reconcile_statusline``.
     enabled: bool = True
-    #: Shell command whose first output line follows the provider usage
-    #: segments. Empty shows nothing extra; set, it runs wherever the line is
-    #: drawn, which for Claude's status line is inside the workspace box.
-    command: str = ""
-    #: Usage collection is opt-in because provider reads use account credentials
-    #: and the custom command may contact an external API.
-    claude_usage: bool = False
-    codex_usage: bool = False
-    mcode_usage: bool = False
-    custom_usage: bool = False
-    agy_usage: bool = False
-    usage_layout: dict = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"enabled": self.enabled, "command": self.command,
-                "claude_usage": self.claude_usage, "codex_usage": self.codex_usage,
-                "mcode_usage": self.mcode_usage, "agy_usage": self.agy_usage,
-                "custom_usage": self.custom_usage, "usage_layout": checked_layout(self.usage_layout)}
+        return {"enabled": self.enabled}
 
     @classmethod
     def from_dict(cls, data: Any) -> "StatuslineConfig":
-        return cls(enabled=_bool(data, "enabled", True), command=_str(data, "command"),
-                   claude_usage=_bool(data, "claude_usage", False),
-                   codex_usage=_bool(data, "codex_usage", False),
-                   mcode_usage=_bool(data, "mcode_usage", False),
-                   agy_usage=_bool(data, "agy_usage", False),
-                   custom_usage=_bool(data, "custom_usage", False),
-                   usage_layout=checked_layout(data.get("usage_layout", {}) if isinstance(data, dict) else {}))
+        return cls(enabled=_bool(data, "enabled", True))
 
 
 @dataclass
@@ -1644,11 +1653,14 @@ class Config:
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     host: HostConfig = field(default_factory=HostConfig)
+    #: Providers use account credentials and commands run with local permissions.
+    usage: dict = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": VERSION,
             "agents": self.agents.to_dict(),
+            "usage": checked_layout(self.usage),
             "box": self.box.to_dict(),
             "credentials": self.credentials.to_dict(),
             "tracker": self.tracker.to_dict(),
@@ -1657,11 +1669,12 @@ class Config:
         }
 
     @classmethod
-    def from_dict(cls, data: Any) -> "Config":
+    def from_dict(cls, data: Any, *, saved=False) -> "Config":
         if not isinstance(data, dict):
             return cls()
         return cls(
             agents=AgentsConfig.from_dict(data.get("agents")),
+            usage=_read_usage(data, saved=saved),
             box=BoxConfig.from_dict(data.get("box")),
             credentials=CredentialsConfig.from_dict(data.get("credentials")),
             tracker=TrackerConfig.from_dict(data.get("tracker")),
@@ -1691,7 +1704,7 @@ def load_config(path: Path | None = None, *, required=False) -> Config:
     if not isinstance(data, dict):
         raise AgentBoxError(f"{path} is not a JSON object. Fix the file, or delete it "
                             "to start from defaults")
-    return Config.from_dict(migrations.GLOBAL_CONFIG.prepare(data))
+    return Config.from_dict(migrations.GLOBAL_CONFIG.prepare(data), saved=True)
 
 
 def save_config(config: Config, path: Path | None = None) -> None:
@@ -1707,7 +1720,7 @@ def save_config(config: Config, path: Path | None = None) -> None:
 
     data = overrides(config.to_dict(), Config().to_dict())
     migrations.write(CONFIG_FILE if path is None else path, {"version": VERSION, **data},
-                     migrations.GLOBAL_CONFIG, mode=SECRET_MODE)
+                     _GLOBAL_CONFIG, mode=SECRET_MODE)
 
 
 def migrate_config(path: Path | None = None) -> bool:

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import cli, herdr, mcode_account, mcode_bridge, paths, usage
+from agent_box.usage_config import Layout
 from agent_box.errors import SharedFileConflict
 
 
@@ -83,10 +84,9 @@ class MiniMaxUsageTests(unittest.TestCase):
                 path.write_text(path.read_text().replace("private", "renewed"))
                 return subprocess.CompletedProcess(command, 0)
 
-            from agent_box.config import StatuslineConfig
             self.http.reset_mock()
             with (self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as output,
-                  mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(mcode_usage=True)),
+                  mock.patch.object(usage, "configured_usage_layout", return_value=Layout({"enabled": ["mcode"]})),
                   mock.patch.object(subprocess, "run", side_effect=renew) as run):
                 cli.usage_command(args)
                 run.assert_called_once()
@@ -145,10 +145,9 @@ class MiniMaxUsageTests(unittest.TestCase):
 
     def test_only_an_expired_consistent_login_can_start_native_renewal(self):
         """Redraws, reserve checks and signed-out profiles must never start an interactive sign-in."""
-        from agent_box.config import StatuslineConfig
         directory = self.expired()
         with (mock.patch.object(subprocess, "run") as run,
-              mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(mcode_usage=True))):
+              mock.patch.object(usage, "configured_usage_layout", return_value=Layout({"enabled": ["mcode"]}))):
             usage.usage_segments({})
             self.assertFalse(usage.usage_snapshot("mcode", no_cache=True)["fresh"])
             self.login(directory, status="signed_out")
@@ -194,14 +193,14 @@ class MiniMaxUsageTests(unittest.TestCase):
     def test_panel_preserves_other_quotas_on_cold_minimax_renewal_failure(self):
         """A sparse launcher PATH or renewal timeout needs actionable stderr and a usable panel."""
         from agent_box import statusline
-        from agent_box.config import Config, StatuslineConfig
+        from agent_box.config import Config
 
-        blocks = StatuslineConfig(codex_usage=True, mcode_usage=True)
+        blocks = Layout({"enabled": ["codex", "mcode"]})
         launcher_path = str(self.root / "bin")
         self.expired()
         with (mock.patch.dict(os.environ, {"PATH": launcher_path, "NO_COLOR": "1"}),
               mock.patch("agent_box.runtime.runtime_config_base", return_value=Config()),
-              mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+              mock.patch.object(usage, "configured_usage_layout", return_value=blocks),
               mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
               mock.patch.object(statusline, "format_prompt", return_value="prompt")):
             for failure, advice in ((FileNotFoundError(), "desktop launcher's PATH"),
@@ -221,7 +220,7 @@ class MiniMaxUsageTests(unittest.TestCase):
 
     def test_panel_allows_minimax_renewal_slower_than_custom_timeout(self):
         """A cold panel read must give native renewal more than the custom command's five seconds."""
-        from agent_box.config import Config, StatuslineConfig
+        from agent_box.config import Config
 
         directory = self.expired()
         elapsed = 6
@@ -233,10 +232,10 @@ class MiniMaxUsageTests(unittest.TestCase):
             self.login(directory)
             return subprocess.CompletedProcess(command, 0)
 
-        blocks = StatuslineConfig(codex_usage=True, mcode_usage=True)
+        blocks = Layout({"enabled": ["codex", "mcode"]})
         with (mock.patch.dict(os.environ, {"NO_COLOR": "1"}),
               mock.patch("agent_box.runtime.runtime_config_base", return_value=Config()),
-              mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+              mock.patch.object(usage, "configured_usage_layout", return_value=blocks),
               mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
               mock.patch.object(subprocess, "run", side_effect=renew) as run,
               contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):

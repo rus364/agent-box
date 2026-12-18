@@ -175,9 +175,9 @@ class PayloadTests(unittest.TestCase):
 
 class RenderTests(unittest.TestCase):
     def setUp(self):
-        from agent_box.config import StatuslineConfig
-        patcher = mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(
-            claude_usage=True, codex_usage=True, custom_usage=True))
+        from agent_box.usage_config import Layout
+        self.layout = Layout({"enabled": ["claude", "codex"]})
+        patcher = mock.patch.object(usage, "configured_usage_layout", return_value=self.layout)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -194,6 +194,8 @@ class RenderTests(unittest.TestCase):
     CONTEXT = "ctx 31% · 62k/200k · cache →00:00 · +156/−23"
 
     def _render(self, payload: str, env: dict[str, str], custom: str = "") -> str:
+        self.layout.commands = ({"command:balance": {"name": "Balance", "command": "echo fixture", "enabled": True}}
+                                if custom else {})
         with (
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(usage.time, "localtime", time.gmtime),
@@ -202,7 +204,7 @@ class RenderTests(unittest.TestCase):
             mock.patch.object(statusline, "worktree_diff", return_value="+42/−7"),
             mock.patch.object(usage, "claude_usage", return_value="88/59 · 2h29m/4d15h"),
             mock.patch.object(usage, "codex_usage", return_value="91/17 · 2h11m/4d9h"),
-            mock.patch.object(usage, "custom_usage", return_value=custom),
+            mock.patch.object(usage, "_command_usage", return_value=(custom, False)),
         ):
             return statusline.render(payload, now="09:41")
 
@@ -210,7 +212,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(
             self._render(self.PAYLOAD, {"NO_COLOR": "1"}, custom="$4.20"),
             f"➜ [09:41] project git:(main) ✗ +42/−7 │ {self.CONTEXT}"
-            " │ 88/59 · 2h29m/4d15h │ 91/17 · 2h11m/4d9h │ $4.20",
+            " │ 88/59 · 2h29m/4d15h │ 91/17 · 2h11m/4d9h │ Balance $4.20",
         )
 
     def test_complete_line(self):
@@ -222,8 +224,7 @@ class RenderTests(unittest.TestCase):
 
     def test_render_disables_credential_refresh(self):
         """Repeated status-line callbacks must not rotate account tokens."""
-        blocks = usage.configured_usage_blocks()
-        blocks.agy_usage = True
+        self.layout.builtins.append("agy")
         with mock.patch.object(usage, "usage_snapshot", return_value={"windows": []}) as snapshot:
             self._render_without_usage_stubs()
         self.assertIn(mock.call("claude", allow_refresh=False), snapshot.call_args_list)
@@ -241,16 +242,14 @@ class RenderTests(unittest.TestCase):
 
     def test_console_and_status_line_share_distinct_colors_for_all_usage_blocks(self):
         """Both renderers use the same colors and NO_COLOR preserves the quota values."""
-        from agent_box.config import StatuslineConfig
-
-        blocks = StatuslineConfig(claude_usage=True, codex_usage=True, mcode_usage=True,
-                                  agy_usage=True, custom_usage=True)
-        with (mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+        self.layout.builtins = ["claude", "codex", "mcode", "agy", "agy-third-party"]
+        self.layout.commands = {"command:balance": {"name": "Balance", "command": "echo fixture", "enabled": True}}
+        with (
               mock.patch.object(usage, "claude_usage", return_value="Claude quota"),
               mock.patch.object(usage, "codex_usage", return_value="Codex quota"),
               mock.patch.object(usage, "mcode_usage", return_value="MiniMax quota"),
               mock.patch.object(usage, "usage_snapshot", return_value={"windows": []}),
-              mock.patch.object(usage, "custom_usage", return_value="custom balance"),
+              mock.patch.object(usage, "_command_usage", return_value=("custom balance", False)),
               mock.patch.object(usage, "atomic_write_json"),
               mock.patch.dict(os.environ, {}, clear=True)):
             console = usage.join_segments(*usage.usage_segments())
@@ -266,7 +265,7 @@ class RenderTests(unittest.TestCase):
             expected = strip_color(line).replace(
                 f"{usage.PLACEHOLDER_USAGE} │ {usage.PLACEHOLDER_USAGE}",
                 f"Gemini {usage.PLACEHOLDER_USAGE} │ Third-party {usage.PLACEHOLDER_USAGE}")
-            self.assertEqual(plain, expected)
+            self.assertEqual(plain, expected.replace("custom balance", "Balance custom balance"))
 
     def test_color_never_clears_the_dim_claude_code_applies(self):
         self.assertNotIn("\x1b[0m", self._render(self.PAYLOAD, {}))
@@ -284,7 +283,6 @@ class RenderTests(unittest.TestCase):
             mock.patch.object(statusline, "git_branch", return_value=""),
             mock.patch.object(usage, "claude_usage", side_effect=RuntimeError("offline")),
             mock.patch.object(usage, "codex_usage", side_effect=RuntimeError("offline")),
-            mock.patch.object(usage, "custom_usage", return_value=""),
         ):
             line = statusline.render(self.PAYLOAD, now="09:41")
         self.assertEqual(

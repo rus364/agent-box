@@ -1,11 +1,13 @@
 """Edit the shared Usage draft through the configuration menu's controls."""
 from .errors import AgentBoxError
-from .usage_config import GROUP_PREFIX, MAX_COMMANDS, Layout, color_value, valid_command, valid_name
+from .usage_config import (
+    GROUP_PREFIX, MAX_COMMANDS, OUTPUT_LINE, OUTPUT_MULTIPLE, Layout, color_value, valid_command, valid_name,
+)
 from .usage_display import CUSTOM
 
 
-def edit_layout(blocks, choose, input_value):
-    layout = Layout(blocks["usage_layout"])
+def edit_layout(data, choose, input_value, check):
+    layout = Layout(data)
 
     def name_prompt(title, current, names):
         value = input_value(title, current, False)
@@ -21,6 +23,32 @@ def edit_layout(blocks, choose, input_value):
         if value is not None and not valid_command(value):
             raise AgentBoxError("Enter one nonempty shell command line of up to 4096 characters")
         return value
+
+    def candidates():
+        return [key for key in layout.rows() if not key.startswith(GROUP_PREFIX) and not layout.multiple(key)]
+
+    def add_group():
+        options = candidates()
+        if not options:
+            raise AgentBoxError("No standalone built-in or one-line indicators available")
+        name = name_prompt("New rotation group name", "", layout.groups)
+        if name is None:
+            return
+        help_text = "Choose at least one member. The group takes the first selected member's position."
+        members = check(options, f"Members of {name}", [], [help_text] * len(options),
+                        labels=[indicator_row(key) for key in options])
+        if members is None:
+            return
+        if not members:
+            raise AgentBoxError("Choose at least one member to create a rotation group")
+        for key in members:
+            layout.regroup(key, name)
+        return GROUP_PREFIX + name
+
+    def output_prompt(current):
+        selected = choose(["One line", "Multiple values"], "Script output", current == OUTPUT_MULTIPLE,
+                          explanation="Multiple values use the agent-box-usage-v1 format and rotate on their own.")
+        return (OUTPUT_LINE, OUTPUT_MULTIPLE)[selected] if selected is not None else None
 
     def select_group(key):
         current = layout.group(key)
@@ -48,26 +76,28 @@ def edit_layout(blocks, choose, input_value):
                 layout.colors[key] = value
 
     def move(key, step, group=""):
-        if not layout.move(key, step, blocks, group):
+        if not layout.move(key, step, group):
             raise AgentBoxError("No enabled neighbor in that direction")
 
     def indicator(key):
         selected, notice = 0, ""
         while True:
             is_command = key in layout.commands
-            active = layout.enabled(key, blocks)
+            active = layout.enabled(key)
             group = layout.group(key)
             actions = [
-                ("Disable" if active else "Enable", lambda: layout.toggle(key, blocks)),
+                ("Disable" if active else "Enable", lambda: layout.toggle(key)),
                 (f"Color ({layout.color(key)})", lambda: select_color(key)),
             ]
-            if key != "custom":
+            if not layout.multiple(key):
                 actions.append((f"Rotation group ({group or 'standalone'})", lambda: select_group(key)))
             if active:
                 actions += [("Move up", lambda: move(key, -1, group)),
                             ("Move down", lambda: move(key, 1, group))]
             if is_command:
-                actions += [("Edit name", None), ("Edit command", None), ("Remove command", None)]
+                mode = "multiple values" if layout.multiple(key) else "one line"
+                actions += [("Edit name", None), ("Edit command", None),
+                            (f"Output ({mode})", None), ("Remove command", None)]
             selected = choose([label for label, _ in actions], layout.label(key),
                               min(selected, len(actions) - 1), explanation=notice)
             if selected is None:
@@ -89,6 +119,14 @@ def edit_layout(blocks, choose, input_value):
                     value = name_prompt("Indicator name", row["name"], (r["name"] for k, r in layout.commands.items() if k != key))
                     if value is not None:
                         row["name"] = value
+                elif label.startswith("Output"):
+                    value = output_prompt(row.get("output", OUTPUT_LINE))
+                    if value == OUTPUT_MULTIPLE:
+                        if group:
+                            raise AgentBoxError("Choose Standalone in Rotation group before selecting multiple values")
+                        row["output"] = value
+                    elif value == OUTPUT_LINE:
+                        row.pop("output", None)
                 else:
                     value = command_prompt(row["command"])
                     if value is not None:
@@ -97,7 +135,7 @@ def edit_layout(blocks, choose, input_value):
                 notice = str(exc)
 
     def indicator_row(key):
-        return ("[on] " if layout.enabled(key, blocks) else "[off] ") + layout.label(key)
+        return ("[on] " if layout.enabled(key) else "[off] ") + layout.label(key)
 
     def group_menu(key):
         name = key[len(GROUP_PREFIX):]
@@ -122,13 +160,13 @@ def edit_layout(blocks, choose, input_value):
                     layout.dissolve_group(name)
                     return
             elif action == "Add member":
-                candidates = [row for row in layout.rows() if row != "custom" and not row.startswith(GROUP_PREFIX)]
-                if not candidates:
+                options = candidates()
+                if not options:
                     notice = "No standalone indicators available"
                     continue
-                picked = choose([indicator_row(row) for row in candidates], f"Add member to {name}")
+                picked = choose([indicator_row(row) for row in options], f"Add member to {name}")
                 if picked is not None:
-                    layout.regroup(candidates[picked], name)
+                    layout.regroup(options[picked], name)
                     selected += 1
             else:
                 try:
@@ -137,20 +175,28 @@ def edit_layout(blocks, choose, input_value):
                     notice = str(exc)
 
     selected, notice = 0, ""
+    help_text = ("Open an indicator or group to edit it. Moves skip disabled rows. "
+                 "New script indicators start disabled. Open a group or press ? for its members.")
     while True:
         keys = layout.rows()
-        rows = [
-            ("[on] " if layout.enabled(key, blocks) else "[off] ") + f"Group: {key[len(GROUP_PREFIX):]}"
-            if key.startswith(GROUP_PREFIX) else indicator_row(key)
-            for key in keys
-        ]
-        selected = choose([*rows, "Add named command"], "Usage / Indicators and order",
-                          min(selected, len(rows)), explanation=notice or
-                          "Edit an indicator or group. New commands start disabled with an available palette color. "
-                          "Moves skip disabled rows.")
+        rows, details = [], []
+        for key in keys:
+            if key.startswith(GROUP_PREFIX):
+                name = key[len(GROUP_PREFIX):]
+                members = layout.groups[name]
+                state = "[on]" if layout.enabled(key) else "[off]"
+                names = ", ".join(layout.label(member) for member in members)
+                rows.append(f"{state} {name} ({len(members)}) · {names}")
+                details.append("\n".join(indicator_row(member) for member in members))
+            else:
+                rows.append(indicator_row(key))
+                details.append("")
+        rows += ["+ Add indicator", "+ Add rotation group"]
+        details += ["Add a named shell script.", "Name a group and choose its standalone members."]
+        details = ["\n".join(part for part in (notice, detail, help_text) if part) for detail in details]
+        selected = choose(rows, "Usage", min(selected, len(rows) - 1), details=details)
         if selected is None:
-            blocks["usage_layout"] = layout.to_dict()
-            return
+            return layout.to_dict()
         notice = ""
         if selected == len(keys):
             if len(layout.commands) == MAX_COMMANDS:
@@ -158,11 +204,23 @@ def edit_layout(blocks, choose, input_value):
                 continue
             try:
                 name = name_prompt("Indicator name", "", (row["name"] for row in layout.commands.values()))
-                if name is not None:
-                    command = command_prompt("")
-                    if command is not None:
-                        key = layout.add_command(name, command)
-                        selected = layout.rows().index(key)
+                if name is None:
+                    continue
+                command = command_prompt("")
+                if command is None:
+                    continue
+                output = output_prompt(OUTPUT_LINE)
+                if output is not None:
+                    key = layout.add_command(name, command)
+                    if output == OUTPUT_MULTIPLE:
+                        layout.commands[key]["output"] = output
+                    selected = layout.rows().index(key)
+            except AgentBoxError as exc:
+                notice = str(exc)
+        elif selected == len(keys) + 1:
+            try:
+                if key := add_group():
+                    selected = layout.rows().index(key)
             except AgentBoxError as exc:
                 notice = str(exc)
         else:

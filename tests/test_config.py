@@ -132,7 +132,7 @@ class SectionedSchemaTests(unittest.TestCase):
     def test_the_root_holds_one_section_per_menu_entry(self):
         """The file and the menu share one tree, so a path read in one is found in the other."""
         self.assertEqual(list(Config().to_dict()),
-                         ["version", "agents", "box", "credentials", "tracker", "workflow", "host"])
+                         ["version", "agents", "usage", "box", "credentials", "tracker", "workflow", "host"])
 
 
 class RoundTripTests(unittest.TestCase):
@@ -304,28 +304,28 @@ class NotificationsUsableTests(unittest.TestCase):
 
 
 class StatuslineDefaultTests(unittest.TestCase):
-    """The status line switch and its extra segment are one section of one line."""
+    """Claude's renderer activation is independent of the global display."""
 
-    def test_statusline_defaults_on_without_an_extra_segment(self):
-        statusline = Config().agents.claude.statusline
-        self.assertTrue(statusline.enabled)
-        self.assertEqual(statusline.command, "")
+    def test_statusline_defaults_on_with_no_usage_opt_ins(self):
+        config = Config()
+        self.assertTrue(config.agents.claude.statusline.enabled)
+        self.assertEqual(config.usage, {})
 
-    def test_a_sparse_file_with_only_a_command_keeps_the_line_on(self):
-        """Saving omits defaults, so a command alone must not read as switching the line off."""
+    def test_a_sparse_file_with_only_a_named_script_keeps_the_line_on(self):
+        """A saved Usage layout need not carry the default Claude setting."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
-            config = Config()
-            config.agents.claude.statusline.command = "echo balance"
+            config = Config(usage={"commands": {"command:balance": {"name": "Balance", "command": "echo balance"}}})
             save_config(config, path)
-            self.assertEqual(json.loads(path.read_text())["agents"]["claude"]["statusline"], {"command": "echo balance"})
+            self.assertEqual(json.loads(path.read_text())["usage"], config.usage)
+            self.assertNotIn("agents", json.loads(path.read_text()))
             self.assertTrue(load_config(path).agents.claude.statusline.enabled)
 
-    def test_switch_and_command_survive_a_round_trip_together(self):
-        config = Config()
+    def test_activation_and_usage_round_trip_separately(self):
+        """Turning off the native integration leaves the independent indicators enabled."""
+        config = Config(usage={"enabled": ["claude", "agy-third-party"]})
         config.agents.claude.statusline.enabled = False
-        config.agents.claude.statusline.command = "echo balance"
-        self.assertEqual(Config.from_dict(config.to_dict()).agents.claude.statusline, config.agents.claude.statusline)
+        self.assertEqual(Config.from_dict(config.to_dict()), config)
 
 
 class DefaultAgentTests(unittest.TestCase):

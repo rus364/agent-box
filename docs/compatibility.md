@@ -49,6 +49,12 @@ historical conversion steps. An omitted envelope denotes schema 1, never the
 current version; it therefore cannot make an old configuration readable.
 Writers stamp the current version. Reads do not rewrite their source.
 
+Global display settings use the top-level `usage` object within
+`version: 3`. If a saved file has obsolete Usage keys under
+`agents.claude.statusline`, agent-box refuses to overwrite it. Back up the
+file, remove those keys and recreate the display in **Usage**. Claude's
+activation still uses `agents.claude.statusline.enabled`.
+
 | Data | Boundary |
 | --- | --- |
 | Global `config.json` and repository `.agent-box.json` | Independent `version`; unsupported input is refused before saving or applying integrations |

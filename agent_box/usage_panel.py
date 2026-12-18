@@ -6,10 +6,8 @@ import os
 import stat
 
 from . import paths, usage, usage_display
-from .usage_config import LABELS, MAX_COMMANDS
 
 _STATE_LIMIT = 16 * 1024
-_MAX_TURNS = max(usage.CUSTOM_MAX_SEGMENTS, len(LABELS) - 1 + MAX_COMMANDS)
 
 
 def render(*, panel=True):
@@ -28,7 +26,7 @@ def render(*, panel=True):
 
 
 def _first_values(blocks):
-    return [next(iter(block.members.values())) for block in blocks if block.members]
+    return [segment for block in blocks if (segment := next(iter(block.members.values()), block.placeholder))]
 
 
 def _digest(value):
@@ -105,11 +103,11 @@ def _advance(blocks, path):
                 segment, state[key] = _take_turn(block.members, waiting)
                 segments.append(segment)
             else:
-                if block.key == "custom" and isinstance(waiting, list):
-                    state[key] = [turn for turn in waiting[:_MAX_TURNS]
+                if block.rotates and isinstance(waiting, list):
+                    state[key] = [turn for turn in waiting[:usage.CUSTOM_MAX_SEGMENTS]
                                   if isinstance(turn, str) and len(turn) == 64]
-                if block.members:
-                    segments.append(next(iter(block.members.values())))
+                if segment := next(iter(block.members.values()), block.placeholder):
+                    segments.append(segment)
         record = json.dumps(state, separators=(",", ":")).encode()
         if len(record) > _STATE_LIMIT or os.pwrite(fd, record, 0) != len(record):
             raise OSError("Incomplete usage state write")

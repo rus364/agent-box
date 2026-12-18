@@ -438,26 +438,24 @@ agent-box usage agy --json
 97/88 · 4h51m/5d23h │ 83/61 · 3h24m/4d11h
 ```
 
-The compact color display uses terracotta for Claude, sky blue for Codex,
-amber for MiniMax, indigo blue for Antigravity's Gemini pool and teal green
-for its third-party pool, in that order. Each enabled Antigravity pool keeps
-its own slot and color when its quota is unavailable. The plain custom block
-uses magenta by default. New named commands start with the first palette color
-unused by the other named commands, including disabled ones. Under **Usage →
-Indicators and order**, choose a palette color or enter a hex value such as
-`#247A91`. **Default** sets a named command back to magenta. Colored values
-omit labels even when indicators share a color. Single-provider output is plain.
-Set `NO_COLOR=1` to turn off color. Plain displays name the Antigravity pools and
-named commands. JSON identifies the pools in each window's `models` field.
+The compact terminal and panel displays default to burnt orange for Claude,
+OpenAI green for Codex, raspberry pink for MiniMax, Gemini violet for
+Antigravity's Gemini pool and Anthropic orange for its shared Claude/GPT
+third-party pool. Each enabled Antigravity pool keeps its slot and color
+when quota is unavailable. Open **Usage** and select an indicator
+to choose a palette color or enter a hex value such as `#247A91`. **Default**
+restores the built-in color, which is magenta for named scripts. Colored
+values omit labels even when indicators share a color. Single-provider output
+is plain. Set `NO_COLOR=1` to turn off color and show pool and script labels.
+JSON identifies the pools in each window's `models` field.
 
-All usage collection starts disabled. The **Antigravity usage** switch gates
-both pools. Edit either pool under **Indicators and order** to control it
-individually. `usage all --json` and `usage all --no-cache` collect enabled
-built-in providers and use the provider snapshot format. `--no-cache`
-requests live usage. Explicit `usage claude`, `usage codex`, `usage mcode` and
-`usage agy` query the chosen provider regardless of its switch.
-Claude tokens are renewed on demand, only after expiry or HTTP 401 and at most
-once per call; there is no background refresh.
+All usage collection starts disabled. Enable each built-in indicator,
+including either Antigravity pool, directly from **Usage**. `usage all --json`
+and `usage all --no-cache` collect enabled built-in providers in provider
+snapshot format. `--no-cache` requests live usage. The explicit commands
+`usage claude`, `usage codex`, `usage mcode` and `usage agy` query the chosen
+provider regardless of its display setting. Claude tokens are renewed on
+demand, after expiry or HTTP 401 and at most once per call.
 
 MiniMax usage reads the selected profile's unexpired file login. On the host
 it uses the native account. For a workspace account, run the same command
@@ -491,15 +489,15 @@ the running process’s native payload or a fresh cache from the current
 file-backed login. They never launch Antigravity to retrieve quota. A pane’s
 payload stays local to that redraw because the pane can outlive a profile login.
 
-### Panel widgets and custom usage
+### Panel widgets and rotation
 
 Bare `agent-box usage` and `agent-box usage --panel` each advance every
 rotation group by one member on every call, including cache hits. Standalone
-indicators appear on every call. The existing structured custom command
-rotates as its own group. Its waiting IDs keep their turns across refreshes,
-and new IDs join them in command output order. The terminal and panel have
-separate cursors in the private login runtime directory. Processes without
-a login runtime directory use private state in their shared-memory namespace.
+one-line indicators appear on every call. Each multi-value script rotates
+independently. Waiting IDs keep their turns across refreshes, and new IDs
+join them in command output order. The terminal and panel have separate
+cursors in the private login runtime directory. Processes without a login
+runtime directory use private state in their shared-memory namespace.
 `agent-box usage all` and status-line redraws expand every group in display
 order without advancing either cursor.
 
@@ -526,39 +524,38 @@ least 15 seconds for MiniMax renewal and its quota request, and allow time for
 other enabled sources. Check stderr or run `agent-box usage mcode --json --no-cache`
 in the launcher's environment to diagnose a missing MiniMax quota.
 
-### Named shell commands
+### Named script indicators
 
-Under **Usage → Indicators and order**, use **Add named command** to create
-**Builds** with `printf '%s\n' '12 builds'` and **Reports** with
-`printf '%s\n' '8 reports'`. New commands start disabled. Enable them and adjust
-colors if needed. In **Builds**, choose **Rotation group → New group** and name
-it **Team quota**. Open that group and choose **Add member** to add **Reports**.
-You can also add a standalone built-in indicator or Antigravity pool. Leave
-other indicators standalone to keep them visible.
+Open **Usage** and choose **Add indicator**. For example, add **Builds** with
+`printf '%s\n' '12 builds'` and **Reports** with `printf '%s\n' '8 reports'`.
+Choose **One line** for each and enable them when ready. To rotate them
+together, choose **Add rotation group**, name it **Team quota**, mark both
+members with Space and press Enter. You can mix one-line scripts and built-in
+indicators. To add another standalone indicator, open the group and choose
+**Add member**.
 
 Use **Move up** and **Move down** to order enabled indicators, groups or group
-members. Disabling an indicator keeps its position for when you re-enable it.
-Choose **Standalone** in a member's rotation settings to remove it from the
-group. Open a group and confirm **Dissolve group** to replace it with all its
-members in order, including disabled ones. Dissolving preserves the members'
-commands and colors. Save from the main menu.
+members. Disabling an indicator preserves its position. Choose **Standalone**
+in a member's rotation settings to move it out of the group, or open a group
+and confirm **Dissolve group** to put all its members back in the display
+order. Save from the main menu.
 
-You can configure up to eight named commands. Each supplies the first
-nonempty line and runs with the permissions and environment of the process
-drawing the display. Command text is visible in the create and edit fields,
-with tabs shown as ⇥. Use trusted commands, pass secrets through environment
-variables and keep them out of stdout. Enabled commands run concurrently, with
-up to five seconds and 8 KiB of stdout per command. Display text is stripped of
-nonprintable characters and limited to 40 characters. Results and failures
-are cached for 60 seconds. A failed or uncached command displays a dash.
-Status-line redraws read named command results from cache. Run
-`agent-box usage`, `agent-box usage all` or `agent-box usage --panel` in
-the same environment to refresh them.
+You can configure up to eight named scripts. Each command runs with the
+permissions and environment of the process drawing the usage display. The
+editor shows tabs as ⇥. Use trusted commands, pass secrets through environment
+variables and keep them out of stdout. Enabled scripts may run concurrently,
+with a five-second timeout and an 8 KiB stdout limit per command. Display text
+is stripped of nonprintable characters and limited to 40 characters. Results
+and failures are cached by command fingerprint for 60 seconds. A failed or
+uncached script displays a dash. Status-line redraws read script results from
+cache. Run `agent-box usage`, `agent-box usage all` or `agent-box usage --panel`
+in the same environment to refresh them.
 
-### Structured custom command
+#### Multiple values from one script
 
-Enable **Custom usage** and set its **Command** under **Usage**. A normal
-command supplies its first nonempty line. To supply several values, print
+**One line** displays the first nonempty line. Choose **Multiple values** to
+give the script its own rotating block. A one-line script in a group must
+become **Standalone** before switching output modes. Print
 `agent-box-usage-v1` on its own line, followed by a JSON array.
 
 ```text
@@ -567,25 +564,24 @@ agent-box-usage-v1
 ```
 
 Use a stable `id` with 1–32 lowercase ASCII letters, digits, hyphens or
-underscores, starting with a letter or digit. Use `minimax` for a custom
+underscores, starting with a letter or digit. Use `minimax` for a scripted
 MiniMax quota. Agent-box skips that entry while built-in MiniMax usage is
-enabled. The first usable entry for each ID wins. Agent-box skips empty
-values, strips nonprintable characters and trims values to 40 characters.
-A command can supply up to eight usable entries. Optional `color` values are
-`magenta`, `green`, `red`, `indigo`, `orange`, `cyan`, `olive` and
-`slate`. The first usable entry to request a color keeps it. Agent-box
-reuses assigned colors by ID for the same command when a color request is
-missing, unknown or repeated. It fills any gaps in palette order. The cache
-remembers up to eight IDs across refresh failures and missing rows, with
-current IDs taking priority when space runs out. A plain command uses magenta
-by default. Change its color under **Usage → Indicators and order**. Structured
-rows use their own colors, and plain output includes their IDs.
+enabled. The first usable entry for each ID wins. Each script can display up
+to eight usable entries. Optional row colors are `magenta`, `green`, `red`,
+`indigo`, `orange`, `cyan`, `olive` and `slate`. The first usable entry to
+request a color keeps it. Agent-box reuses assigned colors by ID when a
+request is missing, unknown or repeated, then fills gaps in palette order.
+The cache remembers up to eight IDs across failures and missing rows, with
+current IDs taking priority. Plain output includes the row IDs. The
+indicator's own color applies to one-line output and the unavailable
+placeholder.
 
-The command runs as a shell command in the environment drawing the display.
-It has five seconds and an 8 KiB stdout limit. Results, including failures,
-are cached for 60 seconds by command fingerprint. A failed command shows a
-placeholder. Pass any secrets through the environment and keep them out of
-the command's output.
+Display preferences live in the global `usage` object. If the saved file
+contains obsolete Usage settings under `agents.claude.statusline`, keep a
+private backup of `config.json`, remove those fields from the active file
+and recreate your display in **Usage**. Keep `enabled` there for Claude's
+native status-line activation. Stop and relaunch existing sessions to pick up
+the updated runtime and layout.
 
 ### Status line
 

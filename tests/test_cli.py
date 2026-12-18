@@ -412,14 +412,16 @@ class NotifyCodexDispatchTests(unittest.TestCase):
 class UsageCommandColorTests(unittest.TestCase):
     """Colour separates segments, so only the combined line carries it."""
     def setUp(self):
-        from agent_box.config import StatuslineConfig
-        patcher = unittest.mock.patch.object(usage_module, "configured_usage_blocks", return_value=StatuslineConfig(
-            claude_usage=True, codex_usage=True, custom_usage=True))
+        from agent_box.usage_config import Layout
+        self.layout = Layout({"enabled": ["claude", "codex"]})
+        patcher = unittest.mock.patch.object(usage_module, "configured_usage_layout", return_value=self.layout)
         patcher.start()
         self.addCleanup(patcher.stop)
 
 
     def _run(self, args: list[str], custom: str = "") -> str:
+        self.layout.commands = ({"command:balance": {"name": "Balance", "command": "echo fixture", "enabled": True}}
+                                if custom else {})
         out = io.StringIO()
         with (
             unittest.mock.patch.dict(os.environ, {}, clear=True),
@@ -427,7 +429,7 @@ class UsageCommandColorTests(unittest.TestCase):
                 usage_module, "claude_usage", return_value="88/59 · 2h29m/4d15h"),
             unittest.mock.patch.object(
                 usage_module, "codex_usage", return_value="91/17 · 2h11m/4d9h"),
-            unittest.mock.patch.object(usage_module, "custom_usage", return_value=custom),
+            unittest.mock.patch.object(usage_module, "_command_usage", return_value=(custom, False)),
             contextlib.redirect_stdout(out),
         ):
             usage_command(args)
@@ -482,7 +484,6 @@ class UsageCommandColorTests(unittest.TestCase):
             unittest.mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
             unittest.mock.patch.object(usage_module, "claude_usage", return_value="a"),
             unittest.mock.patch.object(usage_module, "codex_usage", return_value="b"),
-            unittest.mock.patch.object(usage_module, "custom_usage", return_value=""),
             contextlib.redirect_stdout(out),
         ):
             usage_command(["all"])

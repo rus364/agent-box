@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import cli, paths, runtime, statusline, usage, usage_display, usage_panel
-from agent_box.config import StatuslineConfig
+from agent_box.usage_config import Layout
 
 
 class UsagePanelTests(unittest.TestCase):
@@ -27,21 +27,23 @@ class UsagePanelTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root / "unused")}, clear=True))
         self.enterContext(mock.patch.object(paths, "HOST_RUNTIME_DIR", runtime))
         self.enterContext(mock.patch.object(paths, "XDG_CACHE_HOME", root / "cache"))
-        self.enterContext(mock.patch.object(usage, "CUSTOM_USAGE_CACHE", root / "cache" / "custom.json"))
-        self.blocks = StatuslineConfig()
+        self.layout = Layout({})
+        self.cache = paths.named_usage_cache("command:custom")
         self.project_config = self.enterContext(mock.patch("agent_box.project_config.load", return_value={}))
-        self.enterContext(mock.patch.object(usage, "configured_usage_blocks", return_value=self.blocks))
+        self.enterContext(mock.patch.object(usage, "configured_usage_layout", side_effect=lambda: self.layout))
         self.enterContext(mock.patch.object(statusline, "format_prompt", return_value="prompt"))
         self.collectors = {
             provider: self.enterContext(mock.patch.object(usage, f"{provider}_usage", return_value=f"{provider} quota"))
             for provider in ("claude", "codex", "mcode")
         }
         self.snapshot = self.enterContext(mock.patch.object(usage, "usage_snapshot"))
-        self.command = self.enterContext(mock.patch.object(usage, "run_custom_command", wraps=usage.run_custom_command))
+        self.command = self.enterContext(mock.patch.object(usage, "run_usage_command", wraps=usage.run_usage_command))
 
     def custom(self, *rows):
-        self.blocks.custom_usage = True
-        self.blocks.command = f"printf '%s\\n' {usage.CUSTOM_HEADER} {shlex.quote(json.dumps(rows))}"
+        command = f"printf '%s\\n' {usage.CUSTOM_HEADER} {shlex.quote(json.dumps(rows))}"
+        self.layout.commands["command:custom"] = {
+            "name": "Custom", "command": command, "enabled": True, "output": "multi",
+        }
 
     def cli(self, *args):
         with (mock.patch.object(sys, "argv", ["agent-box", "usage", *args]),
@@ -55,10 +57,10 @@ class UsagePanelTests(unittest.TestCase):
 
     def test_timer_and_two_clicks_rotate_cached_values_with_builtins(self):
         """Terminal and status-line reads show both values without advancing the widget."""
-        self.blocks.codex_usage = True
+        self.layout.builtins = ["codex"]
         self.custom({"id": "builds", "text": "A", "color": "green"}, {"id": "reports", "text": "B"})
         green, magenta = (usage_display.CUSTOM[name] for name in ("green", "magenta"))
-        builtin = '<font color="#0084b8">codex quota</font>'
+        builtin = '<font color="#008875">codex quota</font>'
 
         self.assertEqual(self.cli("--panel"), (f'{builtin} │ <font color="{green}">A</font>', ""))
         self.project_config.assert_called_once_with()
@@ -67,20 +69,20 @@ class UsagePanelTests(unittest.TestCase):
         first = cursor.read_bytes()
         terminal, errors = self.cli("all")
         self.assertEqual(errors, "")
-        expected = (self.ansi("codex quota", "#0084b8"), self.ansi("A", green), self.ansi("B", magenta))
+        expected = (self.ansi("codex quota", "#008875"), self.ansi("A", green), self.ansi("B", magenta))
         self.assertEqual(terminal, " │ ".join(expected))
         self.assertEqual(statusline.render("{}"), f"prompt │ {terminal}")
         self.assertEqual(cursor.read_bytes(), first)
         self.assertEqual(self.cli("--panel"), (f'{builtin} │ <font color="{magenta}">B</font>', ""))
         self.assertEqual(self.cli("--panel"), (f'{builtin} │ <font color="{green}">A</font>', ""))
-        self.command.assert_called_once_with(self.blocks.command)
+        self.command.assert_called_once_with(self.layout.commands["command:custom"]["command"])
 
     def test_rotation_tracks_available_ids_across_cache_refreshes(self):
         """Surviving pending IDs keep their turns as other IDs arrive or disappear."""
         fixture = Path(self.enterContext(tempfile.TemporaryDirectory())) / "usage.txt"
-        self.blocks.custom_usage = True
-        self.blocks.command = f"/bin/cat {shlex.quote(str(fixture))}"
-        self.blocks.codex_usage = True
+        self.custom({"id": "fixture", "text": "fixture"})
+        self.layout.commands["command:custom"]["command"] = f"/bin/cat {shlex.quote(str(fixture))}"
+        self.layout.builtins = ["codex"]
         refreshes = (
             ("AC", "A"),
             ("ABC", "C"),  # C was already waiting when B arrived.
@@ -95,10 +97,28 @@ class UsagePanelTests(unittest.TestCase):
                 with self.subTest(available=available, expected=expected):
                     rows = [{"id": value.lower(), "text": value} for value in available]
                     fixture.write_text(f"{usage.CUSTOM_HEADER}\n{json.dumps(rows)}\n", encoding="utf-8")
-                    if usage.CUSTOM_USAGE_CACHE.exists():
-                        os.utime(usage.CUSTOM_USAGE_CACHE, (0, 0))
+                    if self.cache.exists():
+                        os.utime(self.cache, (0, 0))
                     self.assertEqual(self.cli("--panel"), (f"codex quota │ {expected.lower()} {expected}", ""))
-        self.assertEqual(self.command.call_args_list, [mock.call(self.blocks.command)] * len(refreshes))
+        self.assertEqual(self.command.call_args_list, [mock.call(self.layout.commands["command:custom"]["command"])] * len(refreshes))
+
+    def test_multiple_scripts_rotate_independently_and_passive_reads_never_start_them(self):
+        """Status reads use both warm caches without claiming either script's next turn."""
+        self.custom({"id": "a", "text": "First A"}, {"id": "b", "text": "First B"})
+        rows = [{"id": "a", "text": "Second A"}, {"id": "b", "text": "Second B"}]
+        script = f"printf '%s\\n' {usage.CUSTOM_HEADER} {shlex.quote(json.dumps(rows))}"
+        self.layout.commands["command:other"] = {
+            "name": "Other", "command": script, "enabled": True, "output": "multi",
+        }
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(statusline.render("{}"), "prompt │ Custom — │ Other —")
+            self.command.assert_not_called()
+            self.assertEqual(self.cli("--panel"), ("a First A │ a Second A", ""))
+            self.assertEqual(statusline.render("{}"), "prompt │ a First A │ b First B │ a Second A │ b Second B")
+            self.assertEqual(self.cli(), ("a First A │ a Second A", ""))
+            self.assertEqual(self.cli("--panel"), ("b First B │ b Second B", ""))
+            self.assertEqual(self.cli(), ("b First B │ b Second B", ""))
+            self.assertEqual(self.command.call_count, 2)
 
     def test_alternating_permutations_give_every_id_a_turn(self):
         """Changing row order on every invocation cannot starve a continuously available ID."""
@@ -138,13 +158,13 @@ class UsagePanelTests(unittest.TestCase):
     def test_changed_command_restarts_rotation_with_the_same_ids(self):
         """A different command starts at its first ID even when the old cache is warm."""
         self.custom({"id": "builds", "text": "A"}, {"id": "reports", "text": "B"})
-        original = self.blocks.command
+        original = self.layout.commands["command:custom"]["command"]
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertEqual(self.cli("--panel"), ("builds A", ""))
-            self.blocks.command += " # different command"
+            self.layout.commands["command:custom"]["command"] += " # different command"
             self.assertEqual(self.cli("--panel"), ("builds A", ""))
             self.assertEqual(self.cli("--panel"), ("reports B", ""))
-        self.assertEqual(self.command.call_args_list, [mock.call(original), mock.call(self.blocks.command)])
+        self.assertEqual(self.command.call_args_list, [mock.call(original), mock.call(self.layout.commands["command:custom"]["command"])])
 
     def test_concurrent_calls_each_advance_the_warm_cursor(self):
         """A simultaneous redraw and click must each claim a different turn."""
@@ -165,15 +185,15 @@ class UsagePanelTests(unittest.TestCase):
 
     def test_concurrent_cold_and_expired_calls_share_one_refresh(self):
         """A throttled duplicate must not replace a successful refresh or consume a panel turn."""
-        self.blocks.codex_usage = True
+        self.layout.builtins = ["codex"]
         self.custom({"id": "builds", "text": "A"}, {"id": "reports", "text": "B"})
-        rows = self.command(self.blocks.command)
+        rows = self.command(self.layout.commands["command:custom"]["command"])
         flock = fcntl.flock
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             for state, warm_turn in (("cold", "builds A"), ("expired", "reports B")):
                 with self.subTest(cache=state):
                     if state == "expired":
-                        os.utime(usage.CUSTOM_USAGE_CACHE, (0, 0))
+                        os.utime(self.cache, (0, 0))
                     refreshing, contending, release = (threading.Event() for _ in range(3))
 
                     def refresh(command):
@@ -205,16 +225,16 @@ class UsagePanelTests(unittest.TestCase):
                             release.set()
                         self.assertCountEqual([first.result(timeout=5), second.result(timeout=5)],
                                               [("codex quota │ builds A", []), ("codex quota │ reports B", [])])
-                    self.command.assert_called_once_with(self.blocks.command)
+                    self.command.assert_called_once_with(self.layout.commands["command:custom"]["command"])
                     with mock.patch.object(runtime, "host_coordination_lock",
                                            side_effect=AssertionError("Warm read took the refresh lock")):
                         self.assertEqual(self.cli("--panel"), (f"codex quota │ {warm_turn}", ""))
-                    self.command.assert_called_once_with(self.blocks.command)
+                    self.command.assert_called_once_with(self.layout.commands["command:custom"]["command"])
 
     def test_opt_outs_and_minimax_dedup_precede_rotation(self):
         """Only enabled sources run, and the custom MiniMax row enters rotation only on its own."""
         self.custom({"id": "minimax", "text": "external"}, {"id": "reports", "text": "B"})
-        self.blocks.custom_usage = False
+        self.layout.commands["command:custom"]["enabled"] = False
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertEqual(self.cli("--panel"), ("", ""))
             self.assertFalse(paths.usage_panel_state().exists())
@@ -223,11 +243,12 @@ class UsagePanelTests(unittest.TestCase):
                 collect.assert_not_called()
             self.snapshot.assert_not_called()
 
-            self.blocks.custom_usage = self.blocks.mcode_usage = True
+            self.layout.commands["command:custom"]["enabled"] = True
+            self.layout.builtins = ["mcode"]
             self.assertEqual(self.cli("--panel"), ("mcode quota │ reports B", ""))
             self.assertEqual(self.cli("--panel"), ("mcode quota │ reports B", ""))
             self.assertEqual(self.cli("all"), ("mcode quota │ reports B", ""))
-            self.blocks.mcode_usage = False
+            self.layout.builtins = []
             self.assertEqual(self.cli("--panel"), ("minimax external", ""))
             self.assertEqual(self.cli("--panel"), ("reports B", ""))
         self.command.assert_called_once()
@@ -238,7 +259,7 @@ class UsagePanelTests(unittest.TestCase):
 
     def test_missing_data_and_failed_provider_leave_neighbors_visible(self):
         """One failure must leave other quotas usable and keep raw errors out of the panel."""
-        self.blocks.claude_usage = self.blocks.codex_usage = True
+        self.layout.builtins = ["claude", "codex"]
         self.collectors["claude"].side_effect = RuntimeError("private fixture detail")
         self.custom({"id": "empty", "text": " "}, {"id": "reports", "text": "B"},
                     {"id": "reports", "text": "duplicate"})
@@ -254,21 +275,21 @@ class UsagePanelTests(unittest.TestCase):
             previous = cursor.read_bytes()
             self.custom({"id": "empty", "text": " "})
             line, errors = self.cli("--panel")
-            self.assertEqual(line, f"{usage.PLACEHOLDER_USAGE} │ codex quota │ —")
-            self.assertIn("Custom usage unavailable", errors)
+            self.assertEqual(line, f"{usage.PLACEHOLDER_USAGE} │ codex quota │ Custom —")
+            self.assertIn("Custom: Usage unavailable", errors)
             self.assertEqual(cursor.read_bytes(), previous)
 
     def test_widget_and_terminal_treat_custom_markup_as_text(self):
         """Tags, entities and terminal escapes cannot style neighboring values."""
-        self.blocks.codex_usage = True
+        self.layout.builtins = ["codex"]
         self.custom({"id": "reports", "text": '<b>&" \x1b[31mA</b>'}, {"id": "builds", "text": "B"})
         magenta = usage_display.CUSTOM["magenta"]
         line, errors = self.cli("--panel")
         self.assertEqual(errors, "")
-        self.assertEqual(line, '<font color="#0084b8">codex quota</font> │ '
+        self.assertEqual(line, '<font color="#008875">codex quota</font> │ '
                                f'<font color="{magenta}">&lt;b&gt;&amp;&quot; [31mA&lt;/b&gt;</font>')
         terminal, _ = self.cli("all")
-        expected = (self.ansi("codex quota", "#0084b8"), self.ansi('<b>&" [31mA</b>', magenta),
+        expected = (self.ansi("codex quota", "#008875"), self.ansi('<b>&" [31mA</b>', magenta),
                     self.ansi("B", usage_display.CUSTOM["green"]))
         self.assertEqual(terminal, " │ ".join(expected))
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
@@ -276,20 +297,21 @@ class UsagePanelTests(unittest.TestCase):
             self.assertEqual(self.cli("--panel"), ('codex quota │ reports ‹b›＆" [31mA‹/b›', ""))
             self.assertEqual(self.cli("all"), ('codex quota │ reports <b>&" [31mA</b> │ builds B', ""))
 
-    def test_plain_custom_command_keeps_its_single_value(self):
+    def test_one_line_command_keeps_its_single_value(self):
         """A first-line command works without an ID or a session cursor."""
-        self.blocks.custom_usage = True
-        self.blocks.command = r"printf '12 left\nignored\n'"
+        self.layout.commands["command:custom"] = {
+            "name": "Balance", "command": r"printf '12 left\nignored\n'", "enabled": True,
+        }
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
-            self.assertEqual(self.cli("--panel"), ("12 left", ""))
-            self.assertEqual(self.cli("--panel"), ("12 left", ""))
+            self.assertEqual(self.cli("--panel"), ("Balance 12 left", ""))
+            self.assertEqual(self.cli("--panel"), ("Balance 12 left", ""))
         self.command.assert_called_once()
         self.assertFalse(paths.usage_panel_state().exists())
 
     def test_two_mixed_width_groups_run_all_six_combinations_on_independent_cursors(self):
         """Full reads leave both cursors untouched and missing pools retain their assigned color."""
-        self.blocks.claude_usage = self.blocks.codex_usage = self.blocks.mcode_usage = self.blocks.agy_usage = True
-        self.blocks.usage_layout = {
+        self.layout = Layout({
+            "enabled": ["claude", "codex", "mcode", "agy", "agy-third-party"],
             "commands": {
                 "command:reports": {"name": "Reports", "command": "printf '<8&>'", "enabled": True},
                 "command:disabled": {"name": "Disabled", "command": "exit 99"},
@@ -298,12 +320,12 @@ class UsagePanelTests(unittest.TestCase):
                 "Providers": ["claude", "codex"],
                 "Mixed": ["agy-third-party", "command:reports", "agy"],
             },
-            "order": ["mcode", "group:Providers", "group:Mixed", "custom"],
+            "order": ["mcode", "group:Providers", "group:Mixed", "command:custom"],
             "colors": {
                 "mcode": "olive", "claude": "#123456", "codex": "cyan",
                 "agy": "#446688", "agy-third-party": "#AA5511", "command:reports": "green",
             },
-        }
+        })
         self.custom({"id": "one", "text": "One"}, {"id": "two", "text": "Two"})
         now = time.time()
         payload = {"quota": {"gemini-5h": {"remaining_fraction": 0.71, "reset_in_seconds": 3600}}}
@@ -342,7 +364,7 @@ class UsagePanelTests(unittest.TestCase):
                 self.assertIn(f"Third-party {usage.PLACEHOLDER_USAGE}", self.cli("--panel")[0])
                 self.assertIn("Reports ‹8＆›", self.cli("--panel")[0])
         self.assertCountEqual(self.command.call_args_list, [
-            mock.call(self.blocks.command), mock.call("printf '<8&>'", structured=False),
+            mock.call(self.layout.commands["command:custom"]["command"]), mock.call("printf '<8&>'", structured=False),
         ])
 
     def test_configured_groups_keep_their_place_when_slots_are_disabled_or_reordered(self):
@@ -354,8 +376,8 @@ class UsagePanelTests(unittest.TestCase):
                 "Pools": ["agy", "agy-third-party"],
             },
         }
-        self.blocks.usage_layout = layout
-        self.blocks.agy_usage = True
+        self.layout = Layout(layout)
+        self.layout.builtins = ["agy", "agy-third-party"]
         pools = {"agy": usage_display.Segment("X", ""), "agy-third-party": usage_display.Segment("Y", "")}
         turns = (
             ("ABCD", "claude quota", "Gemini X"),
@@ -370,18 +392,18 @@ class UsagePanelTests(unittest.TestCase):
               mock.patch.dict(os.environ, {"NO_COLOR": "1"})):
             for enabled, configured, pool in turns:
                 with self.subTest(enabled=enabled, configured=configured):
-                    self.blocks.claude_usage = "A" in enabled
-                    self.blocks.codex_usage = "B" in enabled
-                    self.blocks.mcode_usage = "C" in enabled
+                    self.layout.builtins = ["agy", "agy-third-party",
+                                            *(key for letter, key in zip("ABC", ("claude", "codex", "mcode"))
+                                              if letter in enabled)]
                     layout["commands"]["command:reports"]["enabled"] = "D" in enabled
                     expected = usage.join_segments(configured, pool)
                     self.assertEqual(self.cli(), (expected, ""))
                     self.assertEqual(self.cli("--panel"), (expected, ""))
                     if not enabled:
-                        self.blocks.agy_usage = False
+                        self.layout.builtins = []
                         self.assertEqual(self.cli(), ("", ""))
                         self.assertEqual(self.cli("--panel"), ("", ""))
-                        self.blocks.agy_usage = True
+                        self.layout.builtins = ["agy", "agy-third-party"]
 
             layout["groups"]["Configured"] = ["claude", "mcode", "codex", "command:reports"]
             for configured, pool in (("Reports D", "Third-party Y"), ("claude quota", "Gemini X"),
@@ -395,7 +417,7 @@ class UsagePanelTests(unittest.TestCase):
         """Only changing a command's text makes its warm result unusable."""
         command = {"name": "Z", "command": "printf A", "enabled": True}
         commands = {"command:z": command}
-        self.blocks.usage_layout = {"commands": commands}
+        self.layout = Layout({"commands": commands})
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertEqual(self.cli(), ("Z A", ""))
             self.command.assert_called_once_with("printf A", structured=False)
@@ -425,14 +447,30 @@ class UsagePanelTests(unittest.TestCase):
             self.assertEqual(self.cli("--panel"), ("Z B", ""))
             self.command.assert_called_once_with("printf B", structured=False)
 
+    def test_output_mode_changes_invalidate_a_warm_script_cache(self):
+        """The same command can switch from a plain first line to rotating structured rows."""
+        self.custom({"id": "builds", "text": "A"}, {"id": "reports", "text": "B"})
+        script = self.layout.commands["command:custom"]
+        del script["output"]
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(self.cli(), (f"Custom {usage.CUSTOM_HEADER}", ""))
+            script["output"] = "multi"
+            self.assertEqual(statusline.render("{}"), "prompt │ Custom —")
+            self.assertEqual(self.cli(), ("builds A", ""))
+            self.assertEqual(statusline.render("{}"), "prompt │ builds A │ reports B")
+            self.assertEqual(self.cli(), ("reports B", ""))
+        self.assertEqual(self.command.call_args_list, [
+            mock.call(script["command"], structured=False), mock.call(script["command"]),
+        ])
+
     def test_named_cold_and_expired_refreshes_are_parallel_and_deduplicated(self):
         """Slow scripts share their refreshes without hiding another command's successful value."""
-        self.blocks.codex_usage = True
-        self.blocks.usage_layout = {"commands": {
+        self.layout.builtins = ["codex"]
+        self.layout.commands = {
             "command:failed": {"name": "Failed", "command": "fail fixture", "enabled": True},
             "command:healthy": {"name": "Healthy", "command": "healthy fixture", "enabled": True},
             "command:off": {"name": "Off", "command": "off fixture"},
-        }}
+        }
         plain = "codex quota │ Failed — │ Healthy 12"
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertEqual(statusline.render("{}"), "prompt │ codex quota │ Failed — │ Healthy —")
@@ -470,12 +508,11 @@ class UsagePanelTests(unittest.TestCase):
 
     def test_provider_machine_modes_skip_command_collection_and_leave_cursors(self):
         """Disabling both pools suppresses aggregate requests while explicit queries remain available."""
-        self.blocks.agy_usage = self.blocks.codex_usage = True
-        self.blocks.usage_layout = {
+        self.layout = Layout({
+            "enabled": ["codex"],
             "commands": {"command:reports": {"name": "Reports", "command": "exit 1", "enabled": True}},
-            "disabled_pools": ["agy", "agy-third-party"],
             "groups": {"Team": ["codex", "command:reports"]},
-        }
+        })
         self.snapshot.side_effect = lambda provider, **kwargs: {
             "provider": provider, "fresh": True, "windows": [],
         }
@@ -489,15 +526,33 @@ class UsagePanelTests(unittest.TestCase):
         self.assertFalse(paths.usage_terminal_state().exists())
         self.assertFalse(paths.usage_panel_state().exists())
 
+    def test_terminal_and_panel_render_each_builtin_in_its_default_color(self):
+        """Compact displays distinguish all providers and both Antigravity pools by color."""
+        self.layout.builtins = ["claude", "codex", "mcode", "agy", "agy-third-party"]
+        quota = {"gemini-5h": {"remaining_fraction": 1}, "3p-weekly": {"remaining_fraction": 1}}
+        self.snapshot.return_value = {"windows": usage.agy_usage_windows({"quota": quota}, time.time())}
+        rows = (
+            ("claude quota", "#b35b30"),
+            ("codex quota", "#008875"),
+            ("mcode quota", "#da2a65"),
+            ("100/— · —/—", "#9060ce"),
+            ("—/100 · —/—", "#d97757"),
+        )
+
+        terminal = " │ ".join(self.ansi(value, color) for value, color in rows)
+        panel = " │ ".join(f'<font color="{color}">{value}</font>' for value, color in rows)
+        self.assertEqual(self.cli(), (terminal, ""))
+        self.assertEqual(self.cli("--panel"), (panel, ""))
+
     def test_aggregate_renders_each_antigravity_pool_in_its_own_segment(self):
         """A missing pool must never shift its neighbor's color, order or identity."""
-        self.blocks.codex_usage = self.blocks.agy_usage = True
+        self.layout.builtins = ["codex", "agy", "agy-third-party"]
         self.custom({"id": "reports", "text": "A"})
         pools = (
             ("gemini-5h", {"remaining_fraction": 0.71, "reset_in_seconds": 3600},
-             "Gemini", "#566de0", "71/— · 1h0m/—", []),
+             "Gemini", "#9060ce", "71/— · 1h0m/—", []),
             ("3p-5h", {"remaining_fraction": 0.42, "reset_in_seconds": 600},
-             "Third-party", "#098469", "42/— · 10m/—", ["3p"]),
+             "Third-party", "#d97757", "42/— · 10m/—", ["3p"]),
         )
 
         now = time.time()
@@ -518,7 +573,7 @@ class UsagePanelTests(unittest.TestCase):
                     self.snapshot.side_effect = snapshot
                     self.snapshot.reset_mock()
                     actual, errors = self.cli("all")
-                    segments = [self.ansi("codex quota", "#0084b8")]
+                    segments = [self.ansi("codex quota", "#008875")]
                     compact = [(label, color, value if index in indexes else usage.PLACEHOLDER_USAGE)
                                for index, (_, _, label, color, value, _) in enumerate(pools)]
                     segments.extend(self.ansi(value, color) for _, color, value in compact)
@@ -551,15 +606,15 @@ class UsagePanelTests(unittest.TestCase):
 
     def test_compact_antigravity_keeps_empty_slots_after_refresh_failure(self):
         """A reset clears the text but preserves each enabled pool’s slot and color."""
-        self.blocks.agy_usage = True
+        self.layout.builtins = ["agy", "agy-third-party"]
         now = 10_000
         expired = {
             "gemini-5h": {"remaining_fraction": 0, "reset_time": now},
             "3p-5h": {"remaining_fraction": 0, "reset_time": now - 1},
         }
         live = (
-            ("gemini-weekly", {"remaining_fraction": 1}, "Gemini", "#566de0", "—/100 · —/—"),
-            ("3p-weekly", {"remaining_fraction": 0.42, "reset_in_seconds": 600}, "Third-party", "#098469", "—/42 · —/10m"),
+            ("gemini-weekly", {"remaining_fraction": 1}, "Gemini", "#9060ce", "—/100 · —/—"),
+            ("3p-weekly", {"remaining_fraction": 0.42, "reset_in_seconds": 600}, "Third-party", "#d97757", "—/42 · —/10m"),
         )
         error = "agy: Antigravity usage command failed"
         with mock.patch.object(usage.time, "time", return_value=now):

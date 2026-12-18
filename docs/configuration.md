@@ -71,26 +71,28 @@ rendering credential files and reconciling Claude's `settings.json`.
 want after editing `config.json` by hand. Package upgrades through uv/pipx apply
 on the next host launch; PATH and package updates belong to that installer.
 
-**Usage.** All usage collection starts off. Open **Indicators and order**
-under **Usage** to enable indicators, add or edit named shell commands, and
-pick colors. Antigravity's Gemini and third-party pools have separate
-controls. Create a group from an indicator's **Rotation group → New group**.
-Open the group to **Add member** from the standalone list, edit or reorder its
-members, or move the whole group. Choose **Standalone** in an indicator's
-rotation settings to leave its group. To make every member standalone, choose
-**Dissolve group** and confirm. Members replace that group in their current
-order, including disabled members.
+**Usage.** Open **Usage** to see your display order, enabled and disabled
+indicators, and the members of each rotation group. Select a group to edit
+its members, or press `?` for its member names when the row is clipped.
+Choose **Add indicator** to create a named script. Choose **Add rotation
+group**, enter a name and select its members with Space. Enter creates the
+group. Escape cancels creation. Open a group to add another member, move
+the group or dissolve it. **Standalone** removes a member from its group.
+**Dissolve group** replaces the group with its members in order, including
+disabled members.
 
 **Move up** and **Move down** skip disabled entries and preserve their slots.
-New named commands start disabled with a color unused by other named commands.
-Pick **Default** to restore an indicator's built-in color, which is magenta for
-named commands. Press **R** on the top-level **Usage** row to restore the display
-defaults. Shell command text is visible in its editor, with tabs shown as ⇥.
-Use environment variables for secrets. The editors never run commands or fetch
-quotas. **Save and apply** keeps the global changes for the host and future
-sessions. **Cancel** discards the draft. Native status-line activation is under
-**Agents**.
-[Usage displays and shell command examples](usage.md#usage-limits-and-the-status-line)
+Gemini and third-party Antigravity usage are independent opt-ins. New scripts
+start disabled with a color unused by the other named scripts. Select
+**Default** to restore the built-in color. Script text is visible in its editor,
+with tabs shown as ⇥. Use environment variables for secrets. The editors
+leave quota collection and scripts idle.
+
+Press **R** on the root **Usage** row to restore the display defaults.
+**Save and apply** persists `usage` in the global file for the host and future
+sessions. **Cancel** discards the draft. Claude's native status-line activation
+is under **Agents → Claude**.
+[Usage displays and script examples](usage.md#usage-limits-and-the-status-line)
 
 **Antigravity CLI.** Under **Agents → Antigravity CLI**, enable
 `agents.agy.workflow_permissions` to add the workflow and tracker commands,

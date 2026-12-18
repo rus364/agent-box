@@ -305,8 +305,8 @@ class UsageFormattingTests(unittest.TestCase):
         self.assertIsNone(usage.parse_epoch("not-a-date"))
 
 
-class CustomUsageTests(unittest.TestCase):
-    """The user's `statusline.command` runs on status-line redraws, so it must stay cheap and inert."""
+class UsageCommandTests(unittest.TestCase):
+    """Named command refreshes must be bounded, cached and independent of layout."""
 
     def setUp(self):
         import tempfile
@@ -314,25 +314,18 @@ class CustomUsageTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        cache = mock.patch.object(usage, "CUSTOM_USAGE_CACHE", self.root / "cache/usage-command.json")
-        cache.start()
-        self.addCleanup(cache.stop)
+        self.cache = self.root / "cache/usage-command.json"
 
-    def _custom(self, command):
-        with mock.patch.object(usage, "configured_custom_command", return_value=command):
-            return usage.custom_usage()
-
-    def test_no_command_adds_no_segment_and_runs_nothing(self):
-        with mock.patch.object(usage.subprocess, "Popen") as popen:
-            self.assertEqual(self._custom(""), "")
-        popen.assert_not_called()
+    def _command(self, command, *, structured=False):
+        value, _ = usage._command_usage(self.cache, command, usage._command_key(command), structured=structured)
+        return value or usage.CUSTOM_PLACEHOLDER
 
     def test_first_non_empty_line_is_the_segment(self):
-        self.assertEqual(self._custom("printf '\\n  $4.20  \\nsecond\\n'"), "$4.20")
+        self.assertEqual(self._command("printf '\\n  $4.20  \\nsecond\\n'"), "$4.20")
 
     def test_plain_command_uses_first_nonempty_crlf_line(self):
         """Blank Windows-style lines must not hide the first custom value."""
-        self.assertEqual(self._custom(r"printf '\r\n \t\r\n 12 left \r\nignored\r\n'"), "12 left")
+        self.assertEqual(self._command(r"printf '\r\n \t\r\n 12 left \r\nignored\r\n'"), "12 left")
 
     def test_structured_json_keeps_literal_unicode_line_separators_inside_strings(self):
         """Parse valid JSON before sanitizing each segment's nonprintable characters."""
@@ -346,51 +339,51 @@ class CustomUsageTests(unittest.TestCase):
             {"id": "reports", "text": "abcd", "color": "magenta"},
             {"id": "builds", "text": "e", "color": "green"},
         ]
-        self.assertEqual(self._custom(command), expected)
-        self.assertEqual(self._custom(command), expected)
+        self.assertEqual(self._command(command, structured=True), expected)
+        self.assertEqual(self._command(command, structured=True), expected)
 
     def test_failure_or_silence_shows_a_placeholder_instead_of_breaking_the_line(self):
         for command in ("echo partial; exit 3", "true", "exec /nonexistent/binary"):
             with self.subTest(command=command):
-                self.assertEqual(self._custom(command), usage.CUSTOM_PLACEHOLDER)
+                self.assertEqual(self._command(command), usage.CUSTOM_PLACEHOLDER)
 
     def test_timeout_kills_children_that_keep_the_output_pipe_open(self):
         """Killing only `sh` would leave `sleep` holding stdout and the redraw waiting on it."""
         import time
         started = time.monotonic()
         with mock.patch.object(usage, "CUSTOM_TIMEOUT_SECONDS", 0.3):
-            self.assertEqual(self._custom("sleep 30; echo late"), usage.CUSTOM_PLACEHOLDER)
+            self.assertEqual(self._command("sleep 30; echo late"), usage.CUSTOM_PLACEHOLDER)
         self.assertLess(time.monotonic() - started, 5)
 
     def test_escape_sequences_are_removed_and_long_output_is_clipped(self):
-        self.assertEqual(self._custom("printf '\\033[2J\\033[31mred\\033[0m\\n'"), "[2J[31mred[0m")
-        clipped = self._custom(f"printf '{'x' * 100}'")
+        self.assertEqual(self._command("printf '\\033[2J\\033[31mred\\033[0m\\n'"), "[2J[31mred[0m")
+        clipped = self._command(f"printf '{'x' * 100}'")
         self.assertEqual(len(clipped), usage.CUSTOM_MAX_WIDTH)
         self.assertTrue(clipped.endswith("…"))
 
     def test_cache_serves_the_same_command_but_never_another_one(self):
         runs = self.root / "runs"
         first = f"echo run >> {runs}; echo one"
-        self.assertEqual(self._custom(first), "one")
-        self.assertEqual(self._custom(first), "one")
+        self.assertEqual(self._command(first), "one")
+        self.assertEqual(self._command(first), "one")
         self.assertEqual(runs.read_text().count("run"), 1)
-        self.assertEqual(self._custom(f"echo run >> {runs}; echo two"), "two")
-        self.assertNotIn("echo", usage.CUSTOM_USAGE_CACHE.read_text(), "command text must not be cached")
+        self.assertEqual(self._command(f"echo run >> {runs}; echo two"), "two")
+        self.assertNotIn("echo", self.cache.read_text(), "command text must not be cached")
 
     def test_unwritable_custom_cache_still_displays_the_command_result(self):
         """An unusable cache directory cannot make an otherwise good command disappear."""
-        usage.CUSTOM_USAGE_CACHE.parent.write_text("There is no directory here.")
-        self.assertEqual(self._custom("echo balance"), "balance")
+        self.cache.parent.write_text("There is no directory here.")
+        self.assertEqual(self._command("echo balance"), "balance")
 
     def test_custom_refresh_lock_timeout_never_starts_a_duplicate_command(self):
         """A caller that cannot acquire the refresh lock must leave its holder's cache alone."""
         from agent_box import runtime
 
         with (mock.patch.object(runtime, "host_coordination_lock", side_effect=TimeoutError),
-              mock.patch.object(usage, "run_custom_command") as run):
-            self.assertEqual(self._custom("echo balance"), usage.CUSTOM_PLACEHOLDER)
+              mock.patch.object(usage, "run_usage_command") as run):
+            self.assertEqual(self._command("echo balance"), usage.CUSTOM_PLACEHOLDER)
         run.assert_not_called()
-        self.assertFalse(usage.CUSTOM_USAGE_CACHE.exists())
+        self.assertFalse(self.cache.exists())
 
     def test_custom_colors_reserve_explicit_choices_and_survive_cache_reads(self):
         """All eight values stay distinct, even when early automatic rows precede requested colors."""
@@ -409,12 +402,12 @@ class CustomUsageTests(unittest.TestCase):
             {"id": "nine", "text": "I"},
         ]
         command = f"printf '%s\\n' {usage.CUSTOM_HEADER} {shlex.quote(json.dumps(rows))}"
-        values = self._custom(command)
+        values = self._command(command, structured=True)
         self.assertEqual([row["id"] for row in values], [row["id"] for row in rows[:8]])
         self.assertEqual([row["color"] for row in values],
                          ["green", "red", "magenta", "indigo", "orange", "olive", "slate", "cyan"])
-        with mock.patch.object(usage, "run_custom_command", side_effect=AssertionError("missed warm cache")):
-            self.assertEqual(self._custom(command), values)
+        with mock.patch.object(usage, "run_usage_command", side_effect=AssertionError("missed warm cache")):
+            self.assertEqual(self._command(command, structured=True), values)
 
     def test_custom_colors_survive_missing_rows_failed_refresh_and_reordering(self):
         """A missing value keeps its color across a refresh failure while there is room."""
@@ -423,19 +416,19 @@ class CustomUsageTests(unittest.TestCase):
 
         source = self.root / "values"
         command = f"cat {shlex.quote(str(source))}"
-        cache = usage.CUSTOM_USAGE_CACHE
+        cache = self.cache
 
         def refresh(*ids):
             if cache.exists():
                 os.utime(cache, (0, 0))
             if not ids:
                 source.unlink()
-                self.assertEqual(self._custom(command), usage.CUSTOM_PLACEHOLDER)
-                self.assertEqual(self._custom(command), usage.CUSTOM_PLACEHOLDER)
+                self.assertEqual(self._command(command, structured=True), usage.CUSTOM_PLACEHOLDER)
+                self.assertEqual(self._command(command, structured=True), usage.CUSTOM_PLACEHOLDER)
                 return {}
             rows = [{"id": key, "text": key} for key in ids]
             source.write_text(f"{usage.CUSTOM_HEADER}\n{json.dumps(rows)}\n")
-            values = self._custom(command)
+            values = self._command(command, structured=True)
             self.assertEqual([row["id"] for row in values], list(ids))
             return {row["id"]: row["color"] for row in values}
 
@@ -455,22 +448,22 @@ class CustomUsageTests(unittest.TestCase):
         command = "quota fixture"
         builds = {"id": "builds", "text": "builds"}
         reports = {"id": "reports", "text": "reports"}
-        with mock.patch.object(usage, "run_custom_command", return_value=[builds, reports]):
-            self.assertEqual([row["color"] for row in self._custom(command)], ["magenta", "green"])
+        with mock.patch.object(usage, "run_usage_command", return_value=[builds, reports]):
+            self.assertEqual([row["color"] for row in self._command(command, structured=True)], ["magenta", "green"])
 
-        os.utime(usage.CUSTOM_USAGE_CACHE, (0, 0))
-        with mock.patch.object(usage, "run_custom_command",
+        os.utime(self.cache, (0, 0))
+        with mock.patch.object(usage, "run_usage_command",
                                return_value=[builds, {**reports, "color": "magenta"}]):
             expected = [{**builds, "color": "green"}, {**reports, "color": "magenta"}]
-            self.assertEqual(self._custom(command), expected)
-            self.assertEqual(self._custom(command), expected)
+            self.assertEqual(self._command(command, structured=True), expected)
+            self.assertEqual(self._command(command, structured=True), expected)
 
     def test_expired_cache_ignores_invalid_custom_color_hints(self):
         """Only valid, unique palette hints can reserve colors on refresh."""
         import json
 
         command = "quota fixture"
-        cache = usage.CUSTOM_USAGE_CACHE
+        cache = self.cache
         cache.parent.mkdir()
         cache.write_text(json.dumps({
             "command": usage._command_key(command),
@@ -478,10 +471,11 @@ class CustomUsageTests(unittest.TestCase):
             "colors": {"INVALID": "magenta", "reports": ["red"], "empty": "#123456",
                        "builds": "green", "other": "green"},
         }))
+        cache.chmod(0o600)
         os.utime(cache, (0, 0))
         rows = [{"id": key, "text": key} for key in ("reports", "other")]
-        with mock.patch.object(usage, "run_custom_command", return_value=rows):
-            self.assertEqual(self._custom(command), [
+        with mock.patch.object(usage, "run_usage_command", return_value=rows):
+            self.assertEqual(self._command(command, structured=True), [
                 {**rows[0], "color": "magenta"}, {**rows[1], "color": "red"},
             ])
 
@@ -489,7 +483,7 @@ class CustomUsageTests(unittest.TestCase):
         runs = self.root / "runs"
         command = f"echo run >> {runs}; exit 1"
         for _ in range(2):
-            self.assertEqual(self._custom(command), usage.CUSTOM_PLACEHOLDER)
+            self.assertEqual(self._command(command), usage.CUSTOM_PLACEHOLDER)
         self.assertEqual(runs.read_text().count("run"), 1)
 
     def test_host_and_box_snapshots_carry_the_same_shared_usage_blocks(self):
@@ -497,21 +491,22 @@ class CustomUsageTests(unittest.TestCase):
         from agent_box import runtime
         from agent_box.config import Config
         config = Config()
-        config.agents.claude.statusline.command = "echo balance"
-        config.agents.claude.statusline.mcode_usage = True
-        config.agents.claude.statusline.agy_usage = True
+        config.agents.claude.statusline.enabled = False
+        config.usage = {
+            "enabled": ["mcode", "agy"],
+            "commands": {"command:balance": {"name": "Balance", "command": "echo balance"}},
+        }
         for container in (False, True):
             directory = self.root / str(container)
             runtime.sync_tracker_runtime(config, directory, policy=True, container=container)
             snapshot = directory / "config.json"
             with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True):
-                self.assertEqual(usage.configured_custom_command(), "echo balance")
-                blocks = usage.configured_usage_blocks()
-                self.assertTrue(blocks.mcode_usage)
-                self.assertTrue(blocks.agy_usage)
-                self.assertFalse(blocks.claude_usage)
-                self.assertFalse(blocks.codex_usage)
-                self.assertFalse(blocks.custom_usage)
+                layout = usage.configured_usage_layout()
+                self.assertEqual(layout.to_dict(), config.usage)
+                self.assertTrue(layout.enabled("mcode"))
+                self.assertTrue(layout.enabled("agy"))
+                for disabled in ("claude", "codex", "agy-third-party", "command:balance"):
+                    self.assertFalse(layout.enabled(disabled))
 
 
 if __name__ == "__main__":

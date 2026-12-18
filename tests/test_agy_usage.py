@@ -15,7 +15,8 @@ from agent_box import (
     agy, cli, config as config_module, external_launch, herdr, launch_options, paths, project_config, runtime,
     statusline, usage,
 )
-from agent_box.config import AGENT_PROXY_FILE, Config, StatuslineConfig
+from agent_box.config import AGENT_PROXY_FILE, Config
+from agent_box.usage_config import Layout
 from agent_box.workspace import Workspace
 from test_external_config import agy_config
 
@@ -102,7 +103,7 @@ class AgyUsageTests(unittest.TestCase):
                              "3p-weekly": {"remaining_fraction": 1, "reset_in_seconds": 1800}}}
         self.token.write_text("different oauth token")
         with (mock.patch.object(statusline, "format_prompt", return_value="prompt") as prompt,
-              mock.patch.object(usage, "configured_usage_blocks", return_value=StatuslineConfig(agy_usage=True)),
+              mock.patch.object(usage, "configured_usage_layout", return_value=Layout({"enabled": ["agy", "agy-third-party"]})),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider")),
               mock.patch.object(usage.time, "time", return_value=10_000)):
             self.assertEqual(statusline.render(json.dumps(payload)),
@@ -153,7 +154,7 @@ class AgyUsageTests(unittest.TestCase):
 
     def test_cli_quota_timeout_reports_safe_guidance_and_preserves_neighbors(self):
         """A slow quota lookup needs actionable diagnostics without exposing native details."""
-        blocks = StatuslineConfig(codex_usage=True, agy_usage=True)
+        blocks = Layout({"enabled": ["codex", "agy", "agy-third-party"]})
         timeout = subprocess.TimeoutExpired(
             ["/private/agy", "usage", "--json"], 10,
             output="private fixture stdout", stderr="private fixture stderr",
@@ -161,7 +162,7 @@ class AgyUsageTests(unittest.TestCase):
         diagnostic = ("agy: Antigravity usage timed out after 10 seconds. "
                       "Check connectivity and run agy usage --json directly.")
         line = f"Codex fixture │ Gemini {usage.PLACEHOLDER_USAGE} │ Third-party {usage.PLACEHOLDER_USAGE}"
-        with (mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+        with (mock.patch.object(usage, "configured_usage_layout", return_value=blocks),
               mock.patch.object(usage, "codex_usage", return_value="Codex fixture"),
               mock.patch.object(statusline, "format_prompt", return_value="prompt"),
               mock.patch.object(usage.subprocess, "run", side_effect=timeout) as run):

@@ -17,10 +17,10 @@ from agent_box.errors import AgentBoxError
 class UsageBlockTests(unittest.TestCase):
     def test_defaults_collect_nothing_until_explicitly_enabled(self):
         """A fresh or sparse config must not initiate usage requests or commands."""
-        for config in (Config(), Config.from_dict({'agents': {'claude': {'statusline': {'command': 'echo balance'}}}})):
+        for config in (Config(), Config(usage={'commands': {'command:balance': {'name': 'Balance', 'command': 'echo balance'}}})):
             with self.subTest(config=config), mock.patch('agent_box.config.effective_config', return_value=config), \
                     mock.patch.object(usage, 'usage_snapshot') as snapshot, \
-                    mock.patch.object(usage, 'custom_usage') as custom:
+                    mock.patch.object(usage, '_command_usage') as custom:
                 self.assertEqual(usage.usage_segments(), [])
                 snapshot.assert_not_called()
                 custom.assert_not_called()
@@ -29,8 +29,11 @@ class UsageBlockTests(unittest.TestCase):
         """All combinations keep enabled blocks and never touch disabled sources."""
         for flags in itertools.product((False, True), repeat=5):
             config = Config()
-            blocks = config.agents.claude.statusline
-            blocks.claude_usage, blocks.codex_usage, blocks.mcode_usage, blocks.agy_usage, blocks.custom_usage = flags
+            config.usage = {
+                'enabled': [key for key, enabled in zip(('claude', 'codex', 'mcode', 'agy', 'agy-third-party'),
+                                                        (*flags[:4], flags[3])) if enabled],
+                'commands': {'command:balance': {'name': 'Balance', 'command': 'echo balance', 'enabled': flags[4]}},
+            }
             for display in ('cli', 'statusline'):
                 with self.subTest(flags=flags, display=display), contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch('agent_box.config.effective_config', return_value=config))
@@ -38,7 +41,7 @@ class UsageBlockTests(unittest.TestCase):
                     collectors = [stack.enter_context(mock.patch.object(usage, name, return_value=text))
                                   for name, text in (('claude_usage', 'CLAUDE'), ('codex_usage', 'CODEX'),
                                                      ('mcode_usage', 'MCODE'), ('agy_usage_windows', []),
-                                                     ('custom_usage', 'CUSTOM'))]
+                                                     ('_command_usage', ('CUSTOM', False)))]
                     payload = stack.enter_context(mock.patch.object(usage, 'claude_usage_from_payload', return_value=''))
                     collectors[3].return_value = [dict(seconds=18000, remaining=91, reset_at=4102444800, models=[])]
                     agy_snapshot = stack.enter_context(mock.patch.object(usage, 'usage_snapshot',
@@ -54,6 +57,8 @@ class UsageBlockTests(unittest.TestCase):
                         self.assertEqual(label in line, flags[index])
                         if index != 3:
                             self.assertEqual(collectors[index].call_count, int(flags[index]))
+                    if flags[4]:
+                        self.assertEqual(collectors[4].call_args.kwargs["refresh"], display == "cli")
                     self.assertEqual(payload.call_count, int(flags[0] and display == 'statusline'))
                     self.assertEqual(collectors[3].call_count, int(flags[3] and display == 'statusline'))
                     self.assertEqual(agy_snapshot.call_count, int(flags[3] and display == 'cli'))
@@ -63,8 +68,6 @@ class UsageBlockTests(unittest.TestCase):
     def test_structured_and_forced_refresh_skip_disabled_providers(self):
         """Refresh flags must not bypass an opt-out; an explicit provider can."""
         config = Config()
-        config.agents.claude.statusline.claude_usage = False
-        config.agents.claude.statusline.codex_usage = False
         for args, expected in ((['all', '--json'], []), (['--no-cache'], []),
                                (['claude', '--json', '--no-cache'], ['claude']),
                                (['codex', '--json'], ['codex']), (['agy', '--json'], ['agy'])):
@@ -75,7 +78,7 @@ class UsageBlockTests(unittest.TestCase):
                 self.assertEqual([c.args[0] for c in snapshot.call_args_list], expected)
                 if args == ['all', '--json']:
                     self.assertEqual(json.loads(out.getvalue()), [])
-        config.agents.claude.statusline.codex_usage = True
+        config.usage = {"enabled": ["codex"]}
         with mock.patch('agent_box.config.effective_config', return_value=config), \
                 mock.patch.object(usage, 'usage_snapshot', return_value={'fresh': True}) as snapshot, \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -85,26 +88,25 @@ class UsageBlockTests(unittest.TestCase):
     def test_disabled_switches_survive_saved_and_rendered_configuration(self):
         """The status line inside a box must honor the host's opt-outs."""
         config = Config()
-        blocks = config.agents.claude.statusline
-        blocks.claude_usage = blocks.codex_usage = blocks.custom_usage = False
-        blocks.mcode_usage = True
-        blocks.agy_usage = True
-        blocks.command = 'echo balance'
+        config.usage = {
+            'enabled': ['mcode', 'agy'],
+            'commands': {'command:balance': {'name': 'Balance', 'command': 'echo balance'}},
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             save_config(config, root / 'saved.json')
-            self.assertEqual(load_config(root / 'saved.json').agents.claude.statusline, blocks)
+            self.assertEqual(load_config(root / 'saved.json').usage, config.usage)
             runtime.sync_tracker_runtime(config, root / 'session', policy=True)
             snapshot = root / 'session/config.json'
-            self.assertNotIn('enabled', json.loads(snapshot.read_text())['agents']['claude']['statusline'])
+            self.assertNotIn('statusline', json.loads(snapshot.read_text())['agents']['claude'])
             with mock.patch.dict(os.environ, {'AGENT_BOX_RUNTIME_CONFIG': str(snapshot)}, clear=True):
-                self.assertEqual(usage.configured_usage_blocks(), blocks)
+                self.assertEqual(usage.configured_usage_layout().to_dict(), config.usage)
 
     def test_invalid_snapshot_does_not_reenable_collection(self):
         """Unreadable configuration must not silently restart opted-out requests."""
         with mock.patch('agent_box.config.effective_config', side_effect=AgentBoxError('invalid snapshot')), \
                 mock.patch.object(usage, 'usage_snapshot') as snapshot, \
-                mock.patch.object(usage, 'custom_usage') as custom:
+                mock.patch.object(usage, '_command_usage') as custom:
             self.assertEqual(usage.usage_segments(), [])
             snapshot.assert_not_called()
             custom.assert_not_called()

@@ -249,9 +249,6 @@ def usage_terminal_state() -> Path:
     return HOST_RUNTIME_DIR / "agent-box-usage-terminal"
 
 
-CUSTOM_USAGE_CACHE = XDG_CACHE_HOME / "agent-box/usage-command.json"
-
-
 def named_usage_cache(command_id: str) -> Path:
     # The ID stays the same across command edits and never becomes a path component.
     digest = hashlib.sha256(command_id.encode()).hexdigest()

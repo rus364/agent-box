@@ -16,29 +16,27 @@ from agent_box.usage_config import STORAGE, Layout
 class UsageSettingsTests(unittest.TestCase):
     def test_moves_keep_disabled_slots_and_membership_cleanup_preserves_other_rows(self):
         """Re-enabling an indicator resumes its saved position at either level."""
-        layout = Layout({})
+        layout = Layout({"enabled": ["claude", "mcode", "agy", "agy-third-party"]})
         command = layout.add_command("Builds", "printf '12 left'")
-        switches = vars(Config().agents.claude.statusline)
-        switches.update(claude_usage=True, mcode_usage=True, agy_usage=True)
         layout.regroup("agy", "Models")
         layout.regroup(command, "Models")
         layout.regroup("agy-third-party", "Models")
         group = "group:Models"
-        self.assertFalse(layout.move("claude", -1, switches))
-        self.assertTrue(layout.move(group, -1, switches))
-        self.assertEqual(layout.rows(), ["claude", "codex", group, "mcode", "custom"])
-        self.assertTrue(layout.move("agy-third-party", -1, switches, "Models"))
+        self.assertFalse(layout.move("claude", -1))
+        self.assertTrue(layout.move(group, -1))
+        self.assertEqual(layout.rows(), ["claude", "codex", group, "mcode"])
+        self.assertTrue(layout.move("agy-third-party", -1, "Models"))
         self.assertEqual(layout.groups["Models"], ["agy-third-party", command, "agy"])
         for enabled in (True, False, True):
-            layout.toggle(command, switches)
-            self.assertEqual(layout.enabled(command, switches), enabled)
+            layout.toggle(command)
+            self.assertEqual(layout.enabled(command), enabled)
             self.assertEqual(layout.groups["Models"], ["agy-third-party", command, "agy"])
         layout.regroup("agy-third-party", "")
-        self.assertEqual(layout.rows(), ["claude", "codex", group, "agy-third-party", "mcode", "custom"])
+        self.assertEqual(layout.rows(), ["claude", "codex", group, "agy-third-party", "mcode"])
         layout.remove_command(command)
         self.assertEqual(layout.groups["Models"], ["agy"])
         layout.regroup("agy", "")
-        self.assertEqual(layout.rows(), ["claude", "codex", "agy", "agy-third-party", "mcode", "custom"])
+        self.assertEqual(layout.rows(), ["claude", "codex", "agy", "agy-third-party", "mcode"])
         self.assertNotIn(command, json.dumps(layout.to_dict()))
 
     def test_new_command_colors_respect_existing_defaults_and_hex_overrides(self):
@@ -60,15 +58,13 @@ class UsageSettingsTests(unittest.TestCase):
 
     def test_colored_usage_stays_label_free_with_matching_overrides(self):
         """Manually matching colors must keep the compact terminal and panel output."""
-        blocks = Config().agents.claude.statusline
         layout = Layout({})
         builds = layout.add_command("Builds", "echo 12")
         reports = layout.add_command("Reports", "echo 8")
         for key in (builds, reports):
             layout.colors[key] = "green"
-            layout.toggle(key, vars(blocks))
-        blocks.usage_layout = layout.to_dict()
-        with (mock.patch.object(usage, "configured_usage_blocks", return_value=blocks),
+            layout.toggle(key)
+        with (mock.patch.object(usage, "configured_usage_layout", return_value=layout),
               mock.patch.object(usage, "_command_usage", side_effect=lambda _, cmd, *a, **kw: (cmd.split()[-1], False)),
               mock.patch.dict(os.environ, {}, clear=True)):
             color = usage_display.CUSTOM["green"]
@@ -85,47 +81,45 @@ class UsageSettingsTests(unittest.TestCase):
             saved = root / "config.json"
             config = Config()
             save_config(config, saved)
-            self.assertNotIn("usage_layout", saved.read_text())
-            self.assertEqual(load_config(saved).agents.claude.statusline.usage_layout, {})
+            self.assertNotIn("usage", json.loads(saved.read_text()))
+            self.assertEqual(load_config(saved).usage, {})
 
-            blocks = config.agents.claude.statusline
-            blocks.enabled = False
-            blocks.codex_usage = True
-            blocks.usage_layout = {
+            config.agents.claude.statusline.enabled = False
+            config.usage = {
+                "enabled": ["codex"],
                 "commands": {"command:builds": {"name": "Builds", "command": "echo private-value"}},
                 "groups": {"Work": ["codex", "command:builds"]},
                 "order": ["group:Work"],
                 "colors": {"codex": "#2468AB", "command:builds": "green"},
             }
             save_config(config, saved)
-            self.assertEqual(load_config(saved).agents.claude.statusline, blocks)
+            self.assertEqual(load_config(saved), config)
             runtime.sync_tracker_runtime(config, root / "session", policy=True)
             snapshot = root / "session/config.json"
             with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}, clear=True):
-                rendered = usage.configured_usage_blocks()
-                self.assertEqual(rendered.usage_layout, blocks.usage_layout)
-                self.assertTrue(rendered.codex_usage)
-                self.assertFalse(Layout(rendered.usage_layout).enabled("command:builds", vars(rendered)))
-            self.assertNotIn("enabled", json.loads(snapshot.read_text())["agents"]["claude"]["statusline"])
+                rendered = usage.configured_usage_layout()
+                self.assertEqual(rendered.to_dict(), config.usage)
+                self.assertTrue(rendered.enabled("codex"))
+                self.assertFalse(rendered.enabled("command:builds"))
+            self.assertNotIn("statusline", json.loads(snapshot.read_text())["agents"]["claude"])
 
     def test_sparse_group_order_matches_the_rendered_session(self):
         """Snapshot key sorting preserves fallback positions, explicit positions and member order."""
         config = Config()
-        blocks = config.agents.claude.statusline
         groups = {"Zulu": ["codex", "claude"], "Alpha": ["agy-third-party", "agy"]}
         cases = (
-            ([], ["mcode", "custom", "group:Alpha", "group:Zulu"]),
-            (["group:Zulu", "custom", "group:Alpha"], ["group:Zulu", "custom", "group:Alpha", "mcode"]),
+            ([], ["mcode", "group:Alpha", "group:Zulu"]),
+            (["group:Zulu", "group:Alpha"], ["group:Zulu", "group:Alpha", "mcode"]),
         )
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "session"
             for order, expected in cases:
                 with self.subTest(order=order):
-                    blocks.usage_layout = {"groups": groups, **({"order": order} if order else {})}
-                    self.assertEqual(Layout(blocks.usage_layout).rows(), expected)
+                    config.usage = {"groups": groups, **({"order": order} if order else {})}
+                    self.assertEqual(Layout(config.usage).rows(), expected)
                     runtime.sync_tracker_runtime(config, directory, policy=True)
                     with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}, clear=True):
-                        rendered = Layout(usage.configured_usage_blocks().usage_layout)
+                        rendered = usage.configured_usage_layout()
                     self.assertEqual(rendered.rows(), expected)
                     self.assertEqual(rendered.groups, groups)
 
@@ -141,6 +135,11 @@ class UsageSettingsTests(unittest.TestCase):
             {"colors": {"codex": '"><b>'}},
             {"colors": {"removed": "red"}},
             {"disabled_pools": ["codex"]},
+            {"enabled": ["codex", "codex"]},
+            {"enabled": ["custom"]},
+            {"commands": {"command:builds": {**command, "output": "unknown"}}},
+            {"commands": {"command:builds": {**command, "output": "multi"}},
+             "groups": {"one": ["command:builds"]}},
             {"order": ["claude", "claude"]},
             {"order": ["command:removed"]},
             {"groups": {"one": ["codex"], "two": ["codex"]}},
@@ -150,41 +149,78 @@ class UsageSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             config = Config()
-            config.agents.claude.statusline.usage_layout = base
+            config.usage = base
             save_config(config, path)
             before = path.read_bytes()
             for layout in invalid:
                 with self.subTest(layout=layout):
                     edited = copy.deepcopy(config)
-                    edited.agents.claude.statusline.usage_layout = layout
+                    edited.usage = layout
                     with self.assertRaises(AgentBoxError) as error:
                         save_config(edited, path)
                     self.assertNotIn("private-value", str(error.exception))
                     self.assertEqual(path.read_bytes(), before)
             on_disk = json.loads(before)
-            on_disk["agents"]["claude"]["statusline"]["usage_layout"] = invalid[-1]
-            path.write_text(json.dumps(on_disk))
+            on_disk["usage"] = invalid[-1]
+            malformed = json.dumps(on_disk)
+            path.write_text(malformed)
             with self.assertRaises(AgentBoxError):
                 load_config(path)
+            with self.assertRaisesRegex(AgentBoxError, "Back up config.json"):
+                save_config(Config(), path)
+            self.assertEqual(path.read_text(), malformed)
 
     def test_generic_proposals_and_project_settings_cannot_take_command_ownership(self):
         """Only the global editor or file may carry executable Usage definitions."""
         config = Config()
         settings = {"commands": {"command:builds": {"name": "Builds", "command": "echo private-value"}}}
-        config.agents.claude.statusline.usage_layout = settings
-        config.agents.claude.statusline.command = "echo custom-private-value"
+        config.usage = settings
         baseline = config.to_dict()
         dotted = ".".join(STORAGE)
         for path, item in ((dotted, settings), (f"{dotted}.commands.command:builds.command", "echo fixture"),
-                           ("agents.claude.statusline.command", "echo fixture")):
+                           (f"{dotted}.enabled", ["claude"])):
             for proposal in ({"set": {path: item}, "reset": []}, {"set": {}, "reset": [path]}):
                 with self.subTest(path=path, reset=bool(proposal["reset"])):
                     with self.assertRaisesRegex(AgentBoxError, "agent-box config") as error:
                         cli._checked_global(baseline, proposal)
                     self.assertNotIn("echo fixture", str(error.exception))
         with self.assertRaises(AgentBoxError):
-            project_config.validate({"agents": {"claude": {"statusline": {"usage_layout": settings}}}},
+            project_config.validate({"usage": settings},
                                     Path(".agent-box.json"))
         rows = str(list(cli._show_rows(baseline)))
         for private in ("private-value", "Builds", "command:builds"):
             self.assertNotIn(private, rows)
+
+    def test_obsolete_saved_usage_refuses_load_and_overwrite_without_echoing_data(self):
+        """Even a direct save must preserve a prior file carrying unsupported display choices."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for obsolete in (
+                {"command": "echo private-value", "custom_usage": True},
+                {"agy_usage": True, "usage_layout": {"disabled_pools": ["agy"]}},
+            ):
+                original = json.dumps({"version": Config().to_dict()["version"],
+                                       "agents": {"claude": {"statusline": obsolete}}})
+                path.write_text(original)
+                for action in (lambda: load_config(path), lambda: save_config(Config(), path)):
+                    with self.assertRaisesRegex(AgentBoxError, "Back up config.json") as error:
+                        action()
+                    self.assertNotIn("private-value", str(error.exception))
+                    self.assertEqual(path.read_text(), original)
+
+    def test_obsolete_rendered_usage_requires_a_new_session(self):
+        """The live configuration reader must not recover old script data from a launch snapshot."""
+        from agent_box.config import effective_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            original = json.dumps({"agents": {"claude": {"statusline": {
+                "custom_usage": True, "command": "echo private-value",
+            }}}})
+            path.write_text(original)
+            with mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(path)}, clear=True):
+                with self.assertRaisesRegex(AgentBoxError, "Restart the agent-box session") as error:
+                    effective_config(include_project=False)
+                self.assertNotIn("private-value", str(error.exception))
+                self.assertEqual(usage.configured_usage_layout().to_dict(), {})
+            self.assertEqual(path.read_text(), original)

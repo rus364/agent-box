@@ -39,10 +39,10 @@ HELP = {
     "box.network.mode": "default keeps isolated networking. host shares host localhost and ports, including nested containers; wildcard listeners may reach the LAN. Global only; --network overrides one container lifetime. Not native --host execution.",
     "box.network.ports": "JSON list of [IP:]HOST:CONTAINER[/tcp|udp] workspace publications. Default 127.0.0.1 and TCP. Use [::1] for IPv6. An explicit non-loopback IP makes the service accessible from other computers (global/CLI only). Applications must listen on the container interface, not only localhost. Example: [\"8080:3000\"].",
     "box.network.host_ports": "JSON list of HOST:WORKSPACE[/tcp|udp] forwards into workspace localhost, such as [\"5432:15432\"]. Global only, off by default. Requires pasta. No host filesystem access; all processes in the workspace can use the selected host service.",
-    "usage": "Usage indicators for the terminal, panel and status lines. Global only.",
-    "agents.claude.statusline.usage_layout": (
-        "Global display order, colors, rotation groups and named shell commands. Create a group from an indicator's "
-        "Rotation group menu. Open a group to add members or dissolve it. Use environment variables for command secrets."
+    "usage": (
+        "Display layout for the terminal, panel and status lines. Enable built-ins individually, add named scripts "
+        "or create a rotation group. New scripts start disabled. Script text appears only in its editor. "
+        "Use environment variables for command secrets. Global only."
     ),
     "agents": "Which agent starts, how agents run, and which provider APIs and host variables they may use.",
     "box": "What the workspace box is built with, the k3s cluster and nested Podman storage beside it, sound, and its environment.",
@@ -62,18 +62,12 @@ HELP = {
     "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. Global only; never adds bypass in --host mode or changes managed workflow role policy.",
     "agents.claude.statusline": "Activate the agent-box renderer in Claude. Existing user-owned status lines stay in place. Configure its usage blocks under Usage. Changes apply after Save and apply.",
     "agents.claude.statusline.enabled": "Keep Claude's status line pointed at agent-box. An existing user-owned status line is never overwritten.",
-    "agents.claude.statusline.claude_usage": "Show Claude usage in the status line, terminal and panel. Off skips Claude usage collection, API calls and token refresh for these displays. Explicit `usage claude` still works.",
-    "agents.claude.statusline.codex_usage": "Show Codex usage in the status line, terminal and panel. Off skips Codex usage collection and API calls for these displays. Explicit `usage codex` still works.",
-    "agents.claude.statusline.mcode_usage": "Show MiniMax subscription limits in the status line, terminal and panel. Off skips MiniMax account reads and requests for these displays. Explicit `usage mcode` still works.",
-    "agents.claude.statusline.custom_usage": "Show the custom command. Bare usage and panel calls rotate structured values. Off skips running the command.",
-    "agents.claude.statusline.command": "Shell command emitting one text line or an agent-box-usage-v1 JSON list. Runs where usage is drawn, with a 60s cache and a 5s timeout. See docs/usage.md for the format. Use environment variables for secrets.",
     "agents.codex": "Codex interactive session settings, including --host.",
     "agents.agy": "Configure Antigravity CLI permissions, Remote Control and status display.",
     "agents.agy.remote_control": "Request Remote Control for new interactive Antigravity sessions on the host or in a box. Requires Google sign-in. Resume, API-key billing and explicit settings keep their native launch behavior.",
     "agents.agy.bypass_permissions": "Add --dangerously-skip-permissions to Antigravity container sessions. Host launches keep native permissions.",
     "agents.agy.workflow_permissions": "Allow Antigravity to run agent-box tracker and workflow commands and routine Git operations. Grant its sandbox read/write access to the dedicated workflow state directory. Existing ask and deny rules take precedence.",
     "agents.agy.statusline": "Add the agent-box line alongside Antigravity's native status display in the host and workspace. A native command keeps its slot. Use Antigravity's /statusline toggle to show or hide the custom line and Usage to choose its blocks.",
-    "agents.claude.statusline.agy_usage": "Show Antigravity subscription limits in the status line, terminal and panel. Status redraws use session data or cache. Explicit usage agy can query the CLI.",
     "agents.codex.remote_control": (
         "Request Remote Control through a private app-server for new interactive Codex sessions. "
         "Unsupported launches keep the ordinary CLI. Only one Remote Control server can stay online per CODEX_HOME, so host config apply disables "
@@ -229,8 +223,7 @@ LABELS = {
     "language": "Engineering language", "tracker_language": "Tracker language",
     "default": "Default agent", "statusline": "Status line",
     **AGENT_LABELS, "claude": "Claude", "github": "GitHub", "gitlab": "GitLab", "git": "Git",
-    "claude_usage": "Claude usage", "codex_usage": "Codex usage", "mcode_usage": "MiniMax usage",
-    "agy_usage": "Antigravity usage", "workflow_permissions": "Workflow permissions", "custom_usage": "Custom usage",
+    "workflow_permissions": "Workflow permissions",
     "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "personal_browser": "Personal browser", "herdr_desktop": "Herdr Desktop",
     "env": "Environment", "host_env": "Provider environment", "tools": "Image tools",
     "registries": "Container registries", "hosts": "Registry hosts", "helm_repositories": "Helm repositories",
@@ -251,7 +244,6 @@ PATH_LABELS = {
     "agents.agy.bypass_permissions": "Bypass permissions (container)",
     "agents.agy.workflow_permissions": "Workflow permissions",
     "agents.agy.statusline": "Status line",
-    "agents.claude.statusline.agy_usage": "Antigravity usage",
     "agents.proxy": "HTTP proxy", "agents.proxy.no_proxy": "Bypass proxy for",
     "box.network": "Network", "box.network.mode": "Network mode",
     "box.network.ports": "Workspace published ports", "box.network.host_ports": "Host services",
@@ -430,25 +422,14 @@ MENU_GROUPS = {
 }
 
 
-USAGE_PATH = ("agents", "claude", "statusline")
-USAGE_FIELDS = ("claude_usage", "codex_usage", "mcode_usage", "agy_usage", "custom_usage", "command", "usage_layout")
-
-
-def usage_storage_path(path):
-    if len(path) == 2 and path[0] == "usage":
-        return (*USAGE_PATH, path[1])
-    return path
+CLAUDE_STATUSLINE = ("agents", "claude", "statusline")
 
 
 def menu_keys(data, path=(), *, include_storage=False):
     if not include_storage:
         hidden = {("workflow", "review"): ("final_reviewer",), ("host",): ("herdr_desktop",)}
-        if path == ("usage",):
-            return [key for key in USAGE_FIELDS if key in data and key != "usage_layout"]
         if path in hidden:
             data = {key: value for key, value in data.items() if key not in hidden[path]}
-        if not path:
-            data = {**data, "usage": None}
     rel = external(path)
     if rel and len(rel) == 3 and rel[1] == 'models':
         return [key for key in data if key != 'discovered' and (key not in ('mcode', 'agy') or include_storage)]
@@ -541,7 +522,7 @@ def json_field(path):
 
 def help_for(path):
     """Return complete help for every static and generated menu entry."""
-    dotted = ".".join(usage_storage_path(path))
+    dotted = ".".join(path)
     if path[0] == "workflow" and path[-1] == "speed":
         return (SPEED_HELP["inherit"] + " Standard disables fast mode. Fast requests higher speed at higher provider usage/cost. "
                 "Explicit speed uses managed CLI and is independent of effort.")
@@ -843,7 +824,7 @@ def edit(config, *, project=None):
     from .project_config import project_field, merge, validate as validate_project
     project_mode = project is not None
     overrides = copy.deepcopy(project) if project_mode else None
-    model_suggestions = load_model_catalogs()
+    model_suggestions = None
     inherited = copy.deepcopy(config.to_dict())
     if project_mode and hasattr(config, "_global_tracker_urls"):
         # This is an editor-only baseline, not an account for tracker requests.
@@ -1202,7 +1183,7 @@ def edit(config, *, project=None):
             elif key in ("?", curses.KEY_F1):
                 full_help(screen, title, described(help_text, explanation))
 
-    def check(screen, options, title, chosen, details, explanation="", marks=None):
+    def check(screen, options, title, chosen, details, explanation="", marks=None, labels=None):
         """Toggle members of a fixed vocabulary; the result keeps the vocabulary's order, None on Esc.
 
         Options and their descriptions come from the caller, so a vocabulary found at run
@@ -1210,7 +1191,8 @@ def edit(config, *, project=None):
         puts a short note beside each option, readable without moving the cursor onto it."""
         marked, index = {option for option in options if option in chosen}, 0
         while True:
-            rows = [("[x] " if option in marked else "[ ] ") + option for option in options]
+            rows = [("[x] " if option in marked else "[ ] ") + label
+                    for option, label in zip(options, options if labels is None else labels)]
             if marks:
                 rows = list(zip(rows, marks))
             usable = paint(screen, rows, index, title, details[index],
@@ -1232,6 +1214,9 @@ def edit(config, *, project=None):
 
     def pick_model(screen, spec):
         """``(provider, api, model)`` chosen together, or None; any CLI's model may serve any role."""
+        nonlocal model_suggestions
+        if model_suggestions is None:
+            model_suggestions = load_model_catalogs()
         current = (spec["provider"], spec.get("api_provider", ""), spec["model"]) if spec else None
         apis = [(provider, '') for provider in AGENT_PROVIDERS]
         apis += [(provider, name) for name, connection in draft['agents']['external_apis'].items()
@@ -1420,8 +1405,8 @@ def edit(config, *, project=None):
         return f"{model}: " + (stated + "." if stated else "uses the connection's model defaults.")
 
     def menu_field(data, path, name):
-        full = usage_storage_path((*path, name))
-        if full == USAGE_PATH:
+        full = (*path, name)
+        if full == CLAUDE_STATUSLINE:
             data, name = data[name], "enabled"
             full = (*full, name)
         return full, data, name
@@ -1434,8 +1419,6 @@ def edit(config, *, project=None):
             if path == ("box", "k3s"):
                 keys = [key for key in keys if key != "ports"]
             extras = [("Review preset", "preset", ACTION_HELP["preset"])] if path == ("workflow", "review") else []
-            if path == ("usage",) and not project_mode:
-                extras.append(("Indicators and order", "usage_layout", help_for(("usage", "usage_layout"))))
             if path == ("box", "network"):
                 extras.append(("k3s published ports: " + json.dumps(draft["box"]["k3s"]["ports"]),
                                "k3s_ports", HELP["box.k3s.ports"]))
@@ -1481,15 +1464,14 @@ def edit(config, *, project=None):
             model_values = menu_model_values(data, path, draft)
             for key, label in zip(keys, labels):
                 full, section, name = menu_field(data, path, key)
-                value = (draft["agents"]["claude"]["statusline"] if full == ("usage",)
-                         else model_values[key] if model_values else section[name])
-                if isinstance(value, dict) and not json_field(full):
+                value = model_values[key] if model_values else section[name]
+                if full == USAGE_LAYOUT_PATH or isinstance(value, dict) and not json_field(full):
                     shown = ">"
                 elif isinstance(value, bool):
                     shown = "[x]" if value else "[ ]"
                     if full == ("workflow", "review", "final_review") and data["final_reviewer"]["model"]:
                         shown += " " + candidate_label(data["final_reviewer"])
-                elif full == (*USAGE_PATH, "command") or secret(full, value) or editor_url_error(full, value):
+                elif secret(full, value) or editor_url_error(full, value):
                     shown = "<configured>" if value else "<empty>"
                 elif candidate_list(full) and isinstance(value, list):
                     shown = ", ".join(candidate_label(spec) for spec in value) or "(none)"
@@ -1566,10 +1548,6 @@ def edit(config, *, project=None):
             elif key in ("r", "R", "g", "G") and selected < len(keys):
                 if project_mode and project_field(full) is None:
                     notice = "Global only"
-                elif full == ("usage",) and key in ("r", "R"):
-                    block = draft["agents"]["claude"]["statusline"]
-                    block.update({field: default_value((*USAGE_PATH, field), defaults) for field in USAGE_FIELDS})
-                    notice = "Reset to default: usage blocks restored in draft"
                 elif project_mode and key in ("r", "R"):
                     section[name] = remove_override(full)
                     notice = "Inherit global: override removed; following global values"
@@ -1594,12 +1572,6 @@ def edit(config, *, project=None):
                         else:
                             if full == ("host",):
                                 value["herdr_desktop"] = data["host"]["herdr_desktop"]
-                            if USAGE_PATH[:len(full)] == full:
-                                current = draft["agents"]["claude"]["statusline"]
-                                target = value
-                                for part in USAGE_PATH[len(full):]:
-                                    target = target[part]
-                                target.update({field: current[field] for field in USAGE_FIELDS})
                             if rel and len(rel) == 2 and rel[1] == 'models':
                                 value['discovered'] = section[name]['discovered']
                             section[name] = value
@@ -1608,11 +1580,6 @@ def edit(config, *, project=None):
             elif key in (" ", "\n", "\r", curses.KEY_RIGHT):
                 if selected >= len(keys):
                     _, action, _ = extras[selected - len(keys)]
-                    if action == "usage_layout":
-                        from .usage_menu import edit_layout
-                        edit_layout(data, lambda *args, **kwargs: choose(screen, *args, **kwargs),
-                                    lambda *args, **kwargs: input_value(screen, *args, **kwargs))
-                        continue
                     if action == "k3s_ports":
                         full = ("box", "k3s", "ports")
                         choices = ["Edit ports", "Inherit global" if project_mode else "Reset to default"]
@@ -1759,9 +1726,6 @@ def edit(config, *, project=None):
                         else:
                             return EditResult(result, project=overrides)
                     continue
-                if full == ("usage",):
-                    menu(screen, draft["agents"]["claude"]["statusline"], full)
-                    continue
                 value = section[name]
                 if model_values:
                     value = model_values[name]
@@ -1770,7 +1734,12 @@ def edit(config, *, project=None):
                     continue
                 accepted = False
                 options = value_choices(full, section, draft)
-                if isinstance(value, bool):
+                if full == USAGE_LAYOUT_PATH:
+                    from .usage_menu import edit_layout
+                    section[name] = edit_layout(value, lambda *args, **kwargs: choose(screen, *args, **kwargs),
+                                                lambda *args, **kwargs: input_value(screen, *args, **kwargs),
+                                                lambda *args, **kwargs: check(screen, *args, **kwargs))
+                elif isinstance(value, bool):
                     section[name] = not value
                     if full == ("workflow", "review", "final_review") and section[name] and not data["final_reviewer"]["model"]:
                         models = data["models"] or next((items for items in data["tiers"].values() if items), [])
@@ -1830,7 +1799,7 @@ def edit(config, *, project=None):
                     initial = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
                     displayed = (*path, name)
                     changed = input_value(screen, " / ".join(label_for(part, displayed[:index]) for index, part in enumerate(displayed)),
-                                          initial, editor_mask(full), allow_tabs=full == (*USAGE_PATH, "command"))
+                                          initial, editor_mask(full))
                     if changed is not None:
                         try:
                             parsed = parse_value(changed, value)

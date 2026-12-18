@@ -56,6 +56,7 @@ from .mounts import (
     MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
     verify_mounted_object,
 )
+from .usage_config import checked_layout
 from .paths import (
     AGENT_SKILLS_DIR,
     AGENTS_DIR,
@@ -1256,14 +1257,11 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         "global_tracker_urls": getattr(config, "_global_tracker_urls", {
             name: connection.url for name, connection in config.tracker.connections.items()}),
         "workflow": rendered_workflow(config, external),
-        # Claude's status line is drawn inside the box, where the saved file is not
-        # mounted; whether agent-box owns the host's statusLine slot stays host-only.
+        "usage": checked_layout(config.usage),
         "agents": {
             "default": config.agents.default,
             "claude": {"remote_control": config.agents.claude.remote_control,
-                       "bypass_permissions": config.agents.claude.bypass_permissions,
-                       "statusline": {key: value for key, value in config.agents.claude.statusline.to_dict().items()
-                                      if key != "enabled"}},
+                       "bypass_permissions": config.agents.claude.bypass_permissions},
             "codex": config.agents.codex.to_dict(),
             "agy": config.agents.agy.to_dict(),
             "external_apis": external,

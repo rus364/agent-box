@@ -9,12 +9,12 @@ COLOR_OFF = "\x1b[22;39m"
 # Mid-luminance hues keep small quota text legible on light and dark themes.
 CONTEXT = "#7d65a9"
 PROVIDERS = {
-    "claude": "#b45d3f",  # terracotta
-    "codex": "#0084b8",   # sky blue
-    "mcode": "#927000",   # amber
-    "agy": "#566de0",     # Gemini indigo blue
+    "claude": "#b35b30",  # burnt orange
+    "codex": "#008875",   # OpenAI green
+    "mcode": "#da2a65",   # raspberry pink
+    "agy": "#9060ce",     # Gemini violet
 }
-AGY_THIRD_PARTY = "#098469"  # teal green
+AGY_THIRD_PARTY = "#d97757"  # Anthropic orange
 CUSTOM = {
     "magenta": "#aa4a9c",
     "green": "#518433",
@@ -41,6 +41,7 @@ class Block:
     members: dict[str, Segment]
     rotates: bool = False
     slots: tuple[str, ...] = ()
+    placeholder: Segment | None = None
 
 
 def color_enabled() -> bool:

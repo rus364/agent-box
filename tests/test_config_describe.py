@@ -229,7 +229,9 @@ class ConfigDescribeTests(unittest.TestCase):
         config.tracker.connections["vikunja"] = TrackerConnection("https://tracker.example", "tracker-secret-value")
         config.box.env.set = {"LITERAL": "env-secret-value"}
         config.box.env.forward = ["FORWARDED_NAME"]
-        config.agents.claude.statusline.command = "curl -H 'Authorization: command-secret-value'"
+        config.usage = {"commands": {"command:quota": {
+            "name": "Quota", "command": "curl -H 'Authorization: command-secret-value'",
+        }}}
         config.credentials.github.token = True
         save_config(config, self.global_file)
         output, fields = self.describe()
@@ -240,6 +242,7 @@ class ConfigDescribeTests(unittest.TestCase):
         self.assertEqual({key: fields["tracker.connections.jira.token"][key] for key in ("default", "source", "effective")},
                          {"default": "", "source": "default", "effective": ""})
         self.assertEqual(fields["box.env.set"]["global"], {"LITERAL": "<redacted>"})
+        self.assertEqual(fields["usage"]["global"], "<redacted>")
         self.assertEqual(fields["box.env.forward"]["global"], ["FORWARDED_NAME"])
         # A token-named switch stores no credential; masking it would hide the setting itself.
         self.assertIs(fields["credentials.github.token"]["effective"], True)
@@ -254,7 +257,7 @@ class ConfigDescribeTests(unittest.TestCase):
         config = Config()
         config.workflow.enabled = True
         key = "command:private-reports"
-        config.agents.claude.statusline.usage_layout = {
+        config.usage = {
             "commands": {key: {"name": "Private reports", "command": "echo named-command-secret-value"}},
             "groups": {"Private group": ["codex", key]},
             "order": ["group:Private group"],
@@ -277,8 +280,7 @@ class ConfigDescribeTests(unittest.TestCase):
         """Guided setup must see the new switches without proposing repository permission policy."""
         _, fields = self.describe()
         for path in ("agents.agy.remote_control", "agents.agy.bypass_permissions",
-                     "agents.agy.workflow_permissions", "agents.agy.statusline",
-                     "agents.claude.statusline.agy_usage"):
+                     "agents.agy.workflow_permissions", "agents.agy.statusline"):
             self.assertEqual(fields[path]["source"], "default")
             self.assertFalse(fields[path]["default"])
             self.assertFalse(fields[path]["project_allowed"])
