@@ -513,21 +513,26 @@ class TelegramControlTests(unittest.TestCase):
                 self.handle("/allow", reply=12)
                 self.assertEqual(json.loads(hook.recv(1024)), "allow")
 
-    def test_sender_downgrades_delayed_native_notices_without_duplicating_them(self):
-        """A native reply invitation requires a current hook and an origin receipt at send time."""
+    def test_sender_downgrades_delayed_native_notices_and_releases_unroutable_hooks(self):
+        """Only a saved reply target lets a native hook keep waiting for Telegram."""
         self.bot.connected = True
+        permission_reply = "Reply /allow or /deny"
         for case, kind, expected in (
             ("expired", "native-permission", "Permission required in the terminal"),
             ("canceled", "native-input", "Waiting for input in the terminal"),
             ("turnover", "native-permission", "Permission required in the terminal"),
             ("unavailable pane", "native-input", "Waiting for input in the terminal"),
             ("no hook", "native-permission", "Permission required in the terminal"),
-            ("pending", "native-permission", "Reply /allow or /deny"),
+            ("delivery failed", "native-permission", permission_reply),
+            ("missing message ID", "native-permission", permission_reply),
+            ("receipt rejected", "native-permission", permission_reply),
+            ("pending", "native-permission", permission_reply),
         ):
             with self.subTest(case=case):
                 self.bot.receipts.clear()
                 hook, peer = socket.socketpair()
-                with hook, peer:
+                with hook, peer, ExitStack() as stack:
+                    hook.settimeout(1)
                     now = time.monotonic()
                     deadline = now - 1 if case == "expired" else now + 20
                     prompt = None if case == "no hook" else notify_service.Prompt(peer, kind, deadline)
@@ -538,17 +543,40 @@ class TelegramControlTests(unittest.TestCase):
                     self.service.deliveries.put(None)
                     if case == "canceled":
                         hook.close()
+                    replacement = None
                     if case == "turnover":
-                        self.one.prompt = None
+                        replacement = mock.Mock(spec=notify_service.Prompt)
+                        self.one.prompt = replacement
                         self.one.generation += 1
-                    with (mock.patch.object(control, "pane_fields", return_value=None if case == "unavailable pane"
-                                            else self.screen().fields),
-                          mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api):
+
+                    def send_notice(*_args, **_kwargs):
+                        if case == "delivery failed":
+                            return None
+                        if case == "missing message ID":
+                            return {"result": {}}
+                        if case == "receipt rejected":
+                            stack.enter_context(mock.patch.object(self.two, "control_user", 203))
+                        return {"result": {"message_id": 88}}
+
+                    fields = None if case == "unavailable pane" else self.screen().fields
+                    with (mock.patch.object(control, "pane_fields", return_value=fields),
+                          mock.patch.object(notify, "bot_request", side_effect=send_notice) as api):
                         self.service.send_events()
-                    api.assert_called_once()
-                    self.assertIn(expected, api.call_args.args[2]["text"])
-                    receipt = self.bot.receipts.get(88)
-                    self.assertIs(receipt.prompt if receipt else None, prompt if case == "pending" else None)
+                        api.assert_called_once()
+                        self.assertIn(expected, api.call_args.args[2]["text"])
+                        receipt = self.bot.receipts.get(88)
+                        if case == "pending":
+                            self.assertIs(receipt.prompt, prompt)
+                            self.assertIs(self.one.prompt, prompt)
+                            self.handle("/allow", reply=88)
+                            self.assertEqual(json.loads(hook.recv(1024)), "allow")
+                        else:
+                            self.assertIsNone(receipt.prompt if receipt else None)
+                            self.assertIs(self.one.prompt, replacement)
+                            if prompt is not None and case not in {"canceled", "turnover"}:
+                                self.assertEqual(hook.recv(1), b"")
+                    if replacement is not None:
+                        replacement.finish.assert_not_called()
 
     def test_local_screen_change_blocks_the_paste_commit(self):
         """Local activity after viewing a screen blocks the paste even with identical visible text."""

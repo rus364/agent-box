@@ -440,9 +440,14 @@ class Service:
                 if prompt is not None:
                     with self.lock:
                         prompt.queued = False
-                        if entry.prompt is prompt and not prompt.pending():
-                            prompt.finish()
-                            entry.prompt = None
+                        if entry.prompt is prompt:
+                            bot = self.bots.get(entry.credentials[0])
+                            if not (prompt.pending() and bot and any(
+                                saved.prompt is prompt and bot.current_locked(entry, saved.generation)
+                                for saved in bot.receipts.values()
+                            )):
+                                prompt.finish()
+                                entry.prompt = None
                 self.deliveries.task_done()
 
     def notice_receipt(self, entry, kind, generation, prompt, received):
