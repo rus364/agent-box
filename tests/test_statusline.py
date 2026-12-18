@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -9,6 +10,7 @@ from unittest import mock
 
 from agent_box import statusline
 from agent_box import usage, usage_refresh
+from run_suite import isolated_environment
 
 
 def strip_color(text: str) -> str:
@@ -178,6 +180,32 @@ class GitProbeTests(unittest.TestCase):
         self.assertNotIn(statusline.DIRTY_MARKER, line)
         self.assertEqual(run.call_count, 3)
         self.assertEqual(elapsed, statusline.GIT_BUDGET)
+
+
+class StatuslineCliTests(unittest.TestCase):
+    def test_statusline_returns_prompt_and_context_when_git_stalls(self):
+        """Native callbacks have five seconds even when Git cannot discover the worktree."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = root / "bin/git"
+            git.parent.mkdir()
+            git.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" > git.args\nexec sleep 7\n")
+            git.chmod(0o700)
+            env = {**isolated_environment(root), "NO_COLOR": "1"}
+            payload = {
+                "workspace": {"current_dir": str(root / "payload-project")},
+                "context_window": {"used_percentage": 31, "total_input_tokens": 62_385,
+                                   "context_window_size": 200_000},
+            }
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", "agent_box", "statusline"], cwd=root, env=env,
+                input=json.dumps(payload), capture_output=True, text=True, timeout=5, check=True,
+            )
+            self.assertEqual(result.stderr, "")
+            self.assertRegex(result.stdout, r"^➜ \[\d{2}:\d{2}\] payload-project │ ctx 31% · 62k/200k\n$")
+            probes = (root / "git.args").read_text().split()
+            self.assertIn("--is-inside-work-tree", probes)
+            self.assertNotIn("--show-toplevel", probes)
 
 
 class PayloadTests(unittest.TestCase):
@@ -381,7 +409,7 @@ class RenderTests(unittest.TestCase):
                         )
 
     def test_partial_claude_payload_preserves_current_cached_siblings(self):
-        """A native short window may render while a valid cached week remains available to later redraws."""
+        """A partial payload protects siblings only while the cached observation is fresh."""
         self.layout.builtins = ["claude"]
         now = 1_800_000_000
         short = {"used_percentage": 25, "resets_at": now + 3600}
@@ -391,10 +419,10 @@ class RenderTests(unittest.TestCase):
         cached = {"five_hour": {**short, "used_percentage": 15}, "seven_day": weekly,
                   "seven_day_sonnet": model}
         with (
-            mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=True),
+            mock.patch.dict(os.environ, {"NO_COLOR": "1", "CLAUDE_USAGE_CACHE_TTL": "20"}, clear=True),
             mock.patch.object(statusline, "git_branch", return_value=""),
             mock.patch.object(usage.time, "time", return_value=now),
-            mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now)) as read,
+            mock.patch.object(usage, "_read_usage_cache", return_value=(cached, now - 19)) as read,
         ):
             line = statusline.render(json.dumps({"rate_limits": native}), now="09:41")
             self.assertTrue(line.endswith(" │ 75/— · 1h0m/—"), line)
@@ -402,7 +430,7 @@ class RenderTests(unittest.TestCase):
             fallback = statusline.render("{}", now="09:41")
             self.assertTrue(fallback.endswith(" │ 85/60 · 1h0m/2d0h"), fallback)
 
-            read.return_value = ({}, 0)
+            read.return_value = (cached, now - 20)
             statusline.render(json.dumps({"rate_limits": native}), now="09:41")
             self.start_refresh.assert_called_once_with(
                 "claude-payload", usage.CLAUDE_USAGE_CACHE,

@@ -575,9 +575,15 @@ def _current_claude_rates(rates, now):
     return current
 
 
-def _covers_cached_claude_rates(rates, cached, now):
+def _covers_cached_claude_rates(rates, cached, observed, now):
     cached_rates = normalize_claude_usage(cached)["rate_limits"]
-    return _current_claude_rates(cached_rates, now).keys() <= rates.keys()
+    if _current_claude_rates(cached_rates, now).keys() <= rates.keys():
+        return True
+    try:
+        return now - observed >= _usage_cache_ttl("claude")
+    except ValueError:
+        # Keep the cached siblings when the configured lifetime is invalid.
+        return False
 
 
 def claude_usage_from_payload(obj: dict[str, Any]) -> str:
@@ -596,7 +602,7 @@ def claude_usage_from_payload(obj: dict[str, Any]) -> str:
     cached, observed = _read_usage_cache(CLAUDE_USAGE_CACHE, bounded=True)
     # Keep current cached siblings at their original cache age.
     if cached != normalized or now - observed >= 30:
-        if _covers_cached_claude_rates(current, cached, now):
+        if _covers_cached_claude_rates(current, cached, observed, now):
             usage_refresh.start("claude-payload", CLAUDE_USAGE_CACHE, payload=normalized)
     return format_claude_usage(normalized, now)
 
@@ -853,6 +859,10 @@ def current_window(window, now):
     return bool(window.get("unlimited") or window.get("unstarted") or window["reset_at"] > now)
 
 
+def _usage_cache_ttl(provider):
+    return int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
+
+
 def _read_usage_cache(cache, *, bounded=False):
     try:
         if bounded:
@@ -881,7 +891,7 @@ def _write_background_usage_cache(cache, data, started, *, claude_payload=False)
             now = time.time()
             rates = data["rate_limits"]
             if (_current_claude_rates(rates, now).keys() != rates.keys()
-                    or not _covers_cached_claude_rates(rates, cached, now)):
+                    or not _covers_cached_claude_rates(rates, cached, observed, now)):
                 raise OSError("Claude payload no longer covers the current usage windows")
 
     try:
@@ -968,7 +978,7 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
         cache = XDG_CACHE_HOME / "codex/usage.json" if provider == "codex" else CLAUDE_USAGE_CACHE
     now = time.time()
     cached, observed = _read_usage_cache(cache, bounded=_cache_only or _background)
-    ttl = int(os.environ.get(f"{provider.upper()}_USAGE_CACHE_TTL", "60"))
+    ttl = _usage_cache_ttl(provider)
     cached_windows = usage_windows(provider, cached, observed)
     if not cached_windows:
         cached, observed = {}, 0

@@ -183,8 +183,25 @@ class UsageRefreshTests(unittest.TestCase):
         self.wait_until((cache_dir / "rate-limits.json").exists)
         self.assertIn("75/—", self.cli("statusline"))
 
-    def test_native_claude_publication_preserves_a_competing_cache(self):
-        """A redraw preserves a newer observation and siblings published while its write is pending."""
+    def test_native_claude_replaces_a_stale_weekly_cache(self):
+        """Later redraws can reuse a fresh short window after the weekly observation goes stale."""
+        self.configure(enabled=("claude",))
+        cache = self.root / "cache/claude-code/rate-limits.json"
+        cache.parent.mkdir(parents=True)
+        now = time.time()
+        rates = {
+            "five_hour": {"used_percentage": 25, "resets_at": now + 600},
+            "seven_day_sonnet": {"used_percentage": 50, "resets_at": now + 3600},
+        }
+        cache.write_text(json.dumps({"seven_day": {"utilization": 40, "resets_at": now + 3600}}))
+        os.utime(cache, (now - 70, now - 70))
+
+        self.assertIn("75/—", self.cli("statusline", payload={"rate_limits": rates}))
+        self.wait_until(lambda: json.loads(cache.read_text()) == {"rate_limits": rates})
+        self.assertIn("75/—", self.cli("statusline"))
+
+    def test_native_claude_publication_rechecks_a_competing_cache(self):
+        """A pending write preserves newer observations and recent sibling windows at replacement time."""
         now = time.time()
         queued_at = now - 10
         cache = self.root / "rate-limits.json"
@@ -199,9 +216,11 @@ class UsageRefreshTests(unittest.TestCase):
             fsync(fd)
             os.replace(rival, cache)
 
-        for label, cached, observed in (
-            ("newer observation", {"five_hour": newer}, queued_at + 1),
-            ("current sibling", {"five_hour": newer, "seven_day": week}, queued_at - 1),
+        for label, cached, observed, publishes in (
+            ("newer observation", {"five_hour": newer}, queued_at + 1, False),
+            ("recent sibling", {"five_hour": newer, "seven_day": week}, queued_at - 1, False),
+            ("recent model sibling", {"five_hour": newer, "seven_day_sonnet": week}, queued_at - 1, False),
+            ("stale sibling", {"five_hour": newer, "seven_day": week}, now - 61, True),
         ):
             with self.subTest(label=label), tempfile.TemporaryFile(mode="w+") as payload:
                 cache.unlink(missing_ok=True)
@@ -209,12 +228,18 @@ class UsageRefreshTests(unittest.TestCase):
                 rival.write_text(json.dumps(competing))
                 # The competing writer may have staged its cache before this redraw.
                 os.utime(rival, (observed, observed))
-                json.dump({"rate_limits": {"five_hour": short}}, payload)
+                native = {"rate_limits": {"five_hour": short}}
+                json.dump(native, payload)
                 payload.seek(0)
                 with (
+                    mock.patch.dict(os.environ, {"CLAUDE_USAGE_CACHE_TTL": "60"}),
+                    mock.patch.object(usage.time, "time", return_value=now),
                     mock.patch.object(usage, "CLAUDE_USAGE_CACHE", cache),
                     mock.patch.object(usage, "configured_usage_layout", return_value=layout),
                     mock.patch.object(os, "fsync", side_effect=publish_competing_cache),
                 ):
-                    usage_refresh._refresh("claude-payload", cache, os.dup(payload.fileno()), queued_at=queued_at)
-                self.assertEqual(json.loads(cache.read_text()), competing)
+                    published = usage_refresh._refresh(
+                        "claude-payload", cache, os.dup(payload.fileno()), queued_at=queued_at,
+                    )
+                self.assertEqual(published, publishes)
+                self.assertEqual(json.loads(cache.read_text()), native if publishes else competing)

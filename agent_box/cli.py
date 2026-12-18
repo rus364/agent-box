@@ -1168,15 +1168,18 @@ def main() -> None:
         # Native hooks use their payload and rendered credentials even in a project with broken configuration.
         notify_command(sys.argv[2:])
         return
-    from . import launch_options, mcode, project_config
+    from . import launch_options, mcode
     mcode.restore_account(os.environ)
     try:
         options, args = launch_options.parse(sys.argv[1:])
         if args[:2] == ["workflow", "sync"]:
             from .provider_runner import require_sync_coordinator
             require_sync_coordinator()
+        # A redraw has its own Git budget and reads usage settings without project overrides.
         # Live attach uses its admitted policy. Role guidance comes from the package.
-        if args[:1] != ["attach"] and args[:2] != ["workflow", "behavior"]:
+        if args[:1] not in (["attach"], ["statusline"]) and args[:2] != ["workflow", "behavior"]:
+            from . import project_config
+
             project_config.load()
     except AgentBoxError as exc:
         die(str(exc))
