@@ -1262,15 +1262,18 @@ class SharedPolicyTests(K3sRuntimeTest):
             host_k3s.verify(config, self.root)
 
     def test_host_join_ignores_data_retained_after_k3s_was_disabled(self):
-        """Disabling k3s keeps its data but withdraws admission, so no owner cleans it up."""
+        """Disabling k3s withdraws admission; retained data and its disposal token wait for an explicit stop."""
         with mock.patch.object(host_k3s.runtime_bundle, "identity", return_value="older-package"):
             self.reserve(Config())
         self.state.mkdir()
 
-        joined = Config()
-        self.reserve(joined)
-        host_k3s.verify(joined, self.root)
-        self.assertEqual(len(host_k3s.load(self.root)["owners"]), 2)
+        for disposal in (None, "a" * 32):
+            with self.subTest(disposal=disposal):
+                k3s._Admission(disposal=disposal).save(self.root.name)
+                joined = Config()
+                self.reserve(joined)
+                host_k3s.verify(joined, self.root)
+        self.assertEqual(len(host_k3s.load(self.root)["owners"]), 3)
 
     def test_incompatible_host_runtime_with_a_pending_cluster_admission_blocks_admission(self):
         """An admitted cluster can still be cleaned up by an older owner under a disabled policy."""

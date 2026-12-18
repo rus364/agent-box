@@ -174,12 +174,14 @@ def apply(config, options, policy):
 
 
 def _runtime_mismatch(root, data):
-    # Only a cluster that an owner's exit may still clean up needs matching
-    # runtimes. Data retained after its admission was withdrawn has no such owner,
-    # and checking every host project would block cluster-free joins after updates.
+    # Owners must share a runtime only while they share a cluster or the last
+    # exit may stop one. Retained data and its disposal token wait for an explicit
+    # stop, so checking them would block cluster-free joins after every update.
     if data["runtime"] == runtime_bundle.identity(PACKAGE_ROOT):
         return False
-    return k3s.cleanup_policy(root, Config.from_dict({"box": data["box"]}).box.k3s).enabled
+    config = Config.from_dict({"box": data["box"]})
+    policy = k3s.cleanup_policy(root, config.box.k3s)
+    return config.box.k3s.enabled or (policy.enabled and policy.lifetime == "box")
 
 
 def inherit(config, options, root):
