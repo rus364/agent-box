@@ -153,14 +153,17 @@ def box_policy(root, workspace):
     if box.get("State", {}).get("Status") != "paused":
         runtime.require_workspace_launchable(box)
     labels = box.get("Config", {}).get("Labels") or {}
-    if (labels.get(runtime.WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(PACKAGE_ROOT)
-            or labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != root.name
+    incompatible = "running workspace uses an incompatible runtime; stop and relaunch before joining from --host"
+    if (labels.get(runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL) != root.name
             or labels.get(runtime.WORKSPACE_CONTAINER_LABEL) != "true"):
-        raise AgentBoxError("running workspace uses an incompatible runtime; stop and relaunch before joining from --host")
+        raise AgentBoxError(incompatible)
     policy_id = labels.get(runtime.WORKSPACE_CONTAINER_POLICY_LABEL, "")
     if not re.fullmatch("[0-9a-f]{32}", policy_id):
         raise AgentBoxError("running workspace has no readable creation policy; stop and relaunch")
-    return runtime.read_box_policy(root, policy_id)["box"]
+    policy = runtime.read_box_policy(root, policy_id)["box"]
+    if labels.get(runtime.WORKSPACE_RUNTIME_LABEL) != runtime_bundle.identity(PACKAGE_ROOT) and _shares_cluster(root, policy):
+        raise AgentBoxError(incompatible)
+    return policy
 
 
 def apply(config, options, policy):
@@ -173,15 +176,17 @@ def apply(config, options, policy):
     config._cluster_policy = shared.box.k3s.to_dict()
 
 
-def _runtime_mismatch(root, data):
-    # Owners must share a runtime only while they share a cluster or the last
+def _shares_cluster(root, box):
+    # Sessions must share a runtime only while they share a cluster or the last
     # exit may stop one. Retained data and its disposal token wait for an explicit
     # stop, so checking them would block cluster-free joins after every update.
-    if data["runtime"] == runtime_bundle.identity(PACKAGE_ROOT):
-        return False
-    config = Config.from_dict({"box": data["box"]})
+    config = Config.from_dict({"box": box})
     policy = k3s.cleanup_policy(root, config.box.k3s)
     return config.box.k3s.enabled or (policy.enabled and policy.lifetime == "box")
+
+
+def _runtime_mismatch(root, data):
+    return data["runtime"] != runtime_bundle.identity(PACKAGE_ROOT) and _shares_cluster(root, data["box"])
 
 
 def inherit(config, options, root):

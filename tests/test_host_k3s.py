@@ -17,6 +17,9 @@ from agent_box.launch_options import LaunchOptions
 from test_k3s import FakePodman
 from test_k3s_runtime import K3sRuntimeTest, k3s_config
 
+# SharedPolicyTests replace box_policy; the running-box admission tests need the real one.
+BOX_POLICY = host_k3s.box_policy
+
 
 class RetainedVolumeTests(K3sRuntimeTest):
     def test_same_profile_disable_preserves_rollback_until_the_pending_launch_finishes(self):
@@ -1286,6 +1289,30 @@ class SharedPolicyTests(K3sRuntimeTest):
             host_k3s.inherit(Config(), LaunchOptions(), self.root)
         with self.assertRaisesRegex(AgentBoxError, "project cluster policy changed"):
             host_k3s.verify(Config(), self.root)
+
+    def older_running_box(self, k3s_enabled):
+        policy_id = "c" * 32
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "box-current.json").write_text(json.dumps({
+            "format_version": 2, "policy_id": policy_id, "box": {"k3s": {"enabled": k3s_enabled}}}))
+        return {"State": {"Status": "running"}, "Config": {"Labels": {
+            runtime.WORKSPACE_RUNTIME_LABEL: "older-package",
+            runtime.WORKSPACE_CONTAINER_WORKSPACE_LABEL: self.root.name,
+            runtime.WORKSPACE_CONTAINER_LABEL: "true",
+            runtime.WORKSPACE_CONTAINER_POLICY_LABEL: policy_id}}}
+
+    def test_host_join_accepts_an_older_running_box_without_a_cluster(self):
+        """A running box from before a package update shares no cluster with a new host session."""
+        box = self.older_running_box(False)
+        with mock.patch.object(runtime, "inspect_workspace_container", return_value=box):
+            self.assertFalse(Config.from_dict({"box": BOX_POLICY(self.root, self.workspace)}).box.k3s.enabled)
+
+    def test_older_running_box_with_k3s_blocks_host_join(self):
+        """A box sharing k3s must run the same runtime as the host sessions that join it."""
+        box = self.older_running_box(True)
+        with mock.patch.object(runtime, "inspect_workspace_container", return_value=box), \
+                self.assertRaisesRegex(AgentBoxError, "running workspace uses an incompatible runtime"):
+            BOX_POLICY(self.root, self.workspace)
 
     def test_explicit_k3s_conflicts_with_disabled_policy_on_older_runtime(self):
         """A package update does not let a new session enable k3s for existing owners."""
