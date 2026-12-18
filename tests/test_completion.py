@@ -129,6 +129,10 @@ class CandidateTests(unittest.TestCase):
     def test_simple_commands_do_not_offer_a_word_twice(self):
         self.assertEqual(words("uninstall --purge --")[1], ["--yes"])
 
+    def test_notify_menu_completes_from_its_prefix(self):
+        """Users can discover the private-chat menu setup command through shell completion."""
+        self.assertEqual(words("notify m"), ("words", ["menu"]))
+
 
 class CompleteEntryPointTests(unittest.TestCase):
     def run_main(self, *argv):
