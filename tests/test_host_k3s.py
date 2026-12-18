@@ -1318,7 +1318,9 @@ class SharedPolicyTests(K3sRuntimeTest):
         """A damaged creation policy must stop a host join with guidance, never pass as k3s disabled."""
         box = self.older_running_box(False)
         path = self.root / "box-current.json"
-        for damaged in ("{", path.read_text().replace("false", '"true"')):
+        valid = json.loads(path.read_text())
+        for damaged in ("{", json.dumps({**valid, "box": {"k3s": {"enabled": "true"}}}),
+                        json.dumps({**valid, "box": {"k3s": {"enabled": False, "lifetime": "forever"}}})):
             with self.subTest(damaged=damaged):
                 path.write_text(damaged)
                 with mock.patch.object(runtime, "inspect_workspace_container", return_value=box), \
