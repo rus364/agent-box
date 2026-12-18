@@ -33,8 +33,9 @@ HELP = (
     "Reply /allow or /deny to a Claude approval notice. Use the terminal for other dialogs."
 )
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
-CONFIRM = ("Verify that the editor below is empty and idle. Reply /send to this preview to submit "
-           "the text you proposed. If you see a draft or a dialog, return to the terminal. ")
+CONFIRM = ("Verify the text to send and check that the editor in the current pane is empty and idle. "
+           "Reply /send to this preview to submit the text shown here. "
+           "If you see a draft or a dialog, return to the terminal. ")
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 
 
@@ -469,14 +470,18 @@ class Bot:
         if screen.single_line_only and value.splitlines() != [value]:
             self.say("Reply to the same notice or screen with one line. " + TERMINAL)
             return
-        body = visible_text(raw)
-        # A clipped preview could hide a draft or part of a dialog.
-        if len(body.encode("utf-16-le")) > 7000:
-            self.say("The pane is too large to preview. " + TERMINAL)
+        body = visible_text(raw) or " "
+        # Keep both blocks complete and leave room for labels and instructions.
+        if len((value + body).encode("utf-16-le")) > 7000:
+            self.say("The text and pane are too large to preview together. " + TERMINAL)
             return
         expires = min(turn.expires, time.monotonic() + CONFIRM_AGE)
-        message_id = self.say(f"{escape(CONFIRM + TERMINAL)}\n<pre>{escape(body or ' ')}</pre>",
-                              screen=True, reply_to=source_id)
+        message_id = self.say(
+            f"{escape(CONFIRM + TERMINAL)}\n"
+            f"Text to send\n<pre>{escape(value)}</pre>\n"
+            f"Current pane\n<pre>{escape(body)}</pre>",
+            screen=True, reply_to=source_id,
+        )
         if message_id:
             with self.service.lock:
                 if turn is not self.turn_locked(entry, receipt.generation) or time.monotonic() >= expires:

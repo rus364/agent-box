@@ -135,9 +135,11 @@ that report's session, including when another session is selected.
 
 For a follow-up, detach the terminal before the turn finishes. Reply with your
 proposed text to the completion notice or to a screen that invites a preview.
-The bot replies to your message with a fresh view of the pane. Verify that the
-editor is empty and idle. If it is, reply `/send` to that specific preview
-within 45 seconds. If you see a draft or a dialog, return to the terminal.
+The bot shows the exact stored proposal under **Text to send** and the full
+snapshot under **Current pane**. Verify the text and check that the editor is
+empty and idle, then reply `/send` to that preview within 45 seconds. To change
+the proposal, send a new reply to the notice or screen. If the preview is too
+large or you see a draft or dialog, return to the terminal.
 
 You have up to five minutes after completion to submit text. The pane must
 stay detached, out of copy mode and accepting input, with no local activity or

@@ -241,20 +241,28 @@ class TelegramControlTests(unittest.TestCase):
             send.assert_not_called()
 
     def test_reply_precedence_and_confirmed_input_across_report_parts(self):
-        """Only an explicit confirmation of the origin preview consumes the turn."""
+        """The origin preview binds the exact text and pane to one explicit confirmation."""
         self.bot.selected = self.two
         screen = self.screen()
         self.completion(screen.fields)
-        with (mock.patch.object(control, "capture", return_value=(screen, b"visible editor")) as capture,
+        value = '  <code>literal & "quoted"</code>\nsecond line  '
+        pane = "visible editor\n</pre><b>&\n"
+        with (mock.patch.object(control, "capture", return_value=(screen, pane.encode())) as capture,
               mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
             self.handle("unknown reply", reply=31)
             capture.assert_not_called()
-            self.handle("prompt for the first pane", reply=12)
+            proposal = self.update(value, reply=12)["message"]
+            self.bot.handle({"message": proposal}, started=0)
             preview = self.api.call_args.args[2]
-            self.assertIn("visible editor", preview["text"])
+            self.assertIn(
+                f"Text to send\n<pre>{html.escape(value)}</pre>\nCurrent pane\n<pre>{html.escape(pane)}</pre>",
+                preview["text"],
+            )
             self.assertIn("empty and idle", preview["text"])
-            self.assertEqual(preview["reply_parameters"], {"message_id": self.message_id})
+            self.assertEqual(preview["parse_mode"], "HTML")
+            self.assertEqual(preview["reply_parameters"], {"message_id": proposal["message_id"]})
             capture.assert_called_once_with(self.one)
+            self.bot.handle({"edited_message": {**proposal, "text": "edited text"}}, started=0)
             self.handle("/send", reply=12)
             self.handle("another reply", reply=71)
             self.handle("/send", reply=71, user=203)
@@ -264,8 +272,26 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("/send", reply=71)
             self.handle("again", reply=11)
         self.assertEqual([call.args[0] for call in tmux.call_args_list], [self.one.origin] * 3)
-        self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"prompt for the first pane")
+        self.assertEqual(tmux.call_args_list[0].kwargs["data"], value.encode())
         self.assertIsNone(self.one.turn)
+
+    def test_oversized_preview_cannot_authorize_send(self):
+        """The whole proposal and pane must fit together, including supplementary characters."""
+        screen = self.screen()
+        self.completion(screen.fields)
+        with (mock.patch.object(control, "capture", return_value=(screen, b"x" * 1400)),
+              mock.patch.object(control, "send_text") as send):
+            self.handle("fits", reply=11)
+            self.assertIn(71, self.bot.receipts)
+            self.api.return_value = {"result": {"message_id": 72}}
+            self.handle("🙂" * 1100, reply=11)
+            error = self.api.call_args.args[2]["text"]
+            self.assertIn("too large to preview", error)
+            self.assertNotIn("/send", error)
+            self.assertNotIn(72, self.bot.receipts)
+            self.handle("/send", reply=72)
+            self.handle("/send", reply=71)
+            send.assert_not_called()
 
     def test_new_preview_supersedes_the_previous_confirmation(self):
         """An older preview cannot submit its text or the newer proposal."""
