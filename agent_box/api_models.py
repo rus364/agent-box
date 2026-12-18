@@ -285,7 +285,6 @@ def load(provider, *, require_complete=False):
                 errors.append(f'Antigravity URL {exc}')
                 break
         try:
-            # A draft URL is validated only on save, so a malformed one reaches here.
             if protocol is GOOGLE and not urlsplit(url).path:
                 url += '/v1beta'
             items = _items(url, protocol, key, require_complete, model_cli='agy' if cli == 'agy' else None)

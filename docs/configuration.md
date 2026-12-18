@@ -52,9 +52,12 @@ terminals and keeps the terminal's background.
 | F1 | Keyboard help inside an editor |
 
 API keys, tracker and Telegram tokens, proxy passwords and external provider
-environment maps stay masked. The proxy username is visible in its editor. The
-proxy URL editor shows a valid prefilled URL and masks edits until accepted.
-Use the separate username and password fields for proxy credentials.
+environment maps stay masked. The proxy username is visible in its editor.
+Proxy and external API URL editors show valid prefilled URLs and mask edits
+until accepted. Use the separate username and password fields for proxy
+credentials. Valid Codex session and provider options are visible while
+editing, including environment variable names. Incomplete or invalid JSON
+and provider options with literal HTTP headers stay masked.
 
 **Cancel** writes nothing. **Save and apply** saves the file and performs the
 selected changes, including installing the skills your integrations need, linking them for Claude,

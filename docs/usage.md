@@ -575,8 +575,9 @@ A command can supply up to eight usable entries. Optional `color` values are
 reuses assigned colors by ID for the same command when a color request is
 missing, unknown or repeated. It fills any gaps in palette order. The cache
 remembers up to eight IDs across refresh failures and missing rows, with
-current IDs taking priority when space runs out. A single plain value uses
-magenta. In plain output, structured values include their IDs.
+current IDs taking priority when space runs out. A plain command uses magenta
+by default. Change its color under **Usage → Indicators and order**. Structured
+rows use their own colors, and plain output includes their IDs.
 
 The command runs as a shell command in the environment drawing the display.
 It has five seconds and an 8 KiB stdout limit. Results, including failures,

@@ -12,8 +12,8 @@ from pathlib import Path
 from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models, speed
 from .errors import AgentBoxError
-from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, cli_models, cli_settings, codex_options, effective_model,
-                              external_model_entry, model_settings, valid_model, valid_name,
+from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, agy_endpoint_base, cli_models, cli_settings, codex_options, effective_model,
+                              external_model_entry, http_endpoint, model_settings, valid_model, valid_name,
                               validate_connections)
 from .model_catalog import load_model_catalogs
 from .usage_config import STORAGE as USAGE_LAYOUT_PATH
@@ -654,22 +654,52 @@ def secret(path, value=None):
             or json_field(path) and path[-1] in ('env', 'provider_options'))
 
 
-def provider_options_hidden(text):
+def guarded_editor_field(path):
+    if path == PROXY_URL:
+        return "url"
+    rel = external(path)
+    if rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS:
+        if rel[-1] == "url" or rel[1] == "codex" and rel[-1] in ("provider_options", "config"):
+            return rel[-1]
+    return None
+
+
+def editor_value_error(path, value):
+    field = guarded_editor_field(path)
+    if field == "url":
+        if path == PROXY_URL:
+            return next(iter(AgentProxyConfig(url=value).validate(editing=True)), None)
+        if value:
+            try:
+                (agy_endpoint_base if path[-2] == "agy" else http_endpoint)(value)
+            except ValueError as exc:
+                return f"{label_for(path[-2])} URL {exc}."
+    elif field:
+        try:
+            codex_options(value, field, provider=field == "provider_options")
+        except (AgentBoxError, RecursionError):
+            # Native validation can include a user-supplied JSON key in its diagnostic.
+            return (f"Invalid Codex {label_for(field).lower()}. "
+                    "Use native options without launcher-owned API/auth/Remote Control fields.")
+    return None
+
+
+def codex_json_hidden(path, text):
     try:
         options = json.loads(text)
-        codex_options(options, "provider_options", provider=True)
-    except (AgentBoxError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return True
-    return "http_headers" in options
+    return bool(editor_value_error(path, options)) or path[-1] == "provider_options" and "http_headers" in options
 
 
 def editor_mask(path, value):
-    if path == PROXY_URL:
+    field = guarded_editor_field(path)
+    if field == "url":
         # A valid-looking prefix can become userinfo once the paste includes @.
-        valid = not AgentProxyConfig(url=value).validate(editing=True)
+        valid = not editor_value_error(path, value)
         return lambda text: not valid or text != value
-    if json_field(path) and path[-1] == "provider_options":
-        return provider_options_hidden
+    if field:
+        return lambda text: codex_json_hidden(path, text)
     return path != ("agents", "proxy", "username") and secret(path, value)
 
 
@@ -1486,7 +1516,7 @@ def edit(config, *, project=None):
                     shown = "[x]" if value else "[ ]"
                     if full == ("workflow", "review", "final_review") and data["final_reviewer"]["model"]:
                         shown += " " + candidate_label(data["final_reviewer"])
-                elif full == (*USAGE_PATH, "command") or secret(full, value):
+                elif full == (*USAGE_PATH, "command") or secret(full, value) or editor_value_error(full, value):
                     shown = "<configured>" if value else "<empty>"
                 elif candidate_list(full) and isinstance(value, list):
                     shown = ", ".join(candidate_label(spec) for spec in value) or "(none)"
@@ -1830,12 +1860,14 @@ def edit(config, *, project=None):
                             parsed = parse_value(changed, value)
                             if full[:2] == ("box", "env"):
                                 parsed = env_entries(name, parsed)
-                            elif full == PROXY_URL and (errors := AgentProxyConfig(url=parsed).validate(editing=True)):
-                                raise ValueError(errors[0])
+                            if error := editor_value_error(full, parsed):
+                                raise ValueError(error)
                             section[name], notice = parsed, "Draft updated; save to keep changes"
                             accepted = True
-                        except (ValueError, json.JSONDecodeError) as exc:
+                        except ValueError as exc:
                             notice = str(exc)
+                        except RecursionError:
+                            notice = "JSON nesting is too deep."
                 if project_mode and accepted:
                     record(full, section[name])
 

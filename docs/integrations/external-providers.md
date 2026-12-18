@@ -6,7 +6,9 @@ each CLI you intend to use. Under **Models**, use **Sync all models from API** f
 the entire catalog. To select individual IDs, use **Add from provider list** or
 **Add model**, edit its fields, then **Use as default**. One model list serves
 all configured CLIs. Each CLI has its own endpoint and there is one key per named
-connection. Enable the connection and save. New connections start disabled.
+connection. Enter HTTP(S) URLs without credentials, queries or fragments. The
+editor shows valid prefilled URLs and masks edits until accepted. Enable the
+connection and save. New connections start disabled.
 
 ## Provider model lists
 
@@ -213,11 +215,10 @@ The Codex endpoint has two JSON objects with native Codex option names:
   retries, timeouts and transport options.
 - `config` supplies session settings such as `web_search` and reasoning behavior.
 
-Both are editable in the configuration menu. The `provider_options` editor
-shows complete JSON objects, including `query_params` and environment variable
-names in `env_http_headers`. It masks incomplete or invalid JSON and any object
-with literal `http_headers`. A named connection's `codex` endpoint can use this
-configuration.
+Both editors show valid JSON, including `query_params` and environment variable
+names in `env_http_headers`. They mask incomplete or invalid JSON.
+The `provider_options` editor also masks objects with literal `http_headers`.
+A named connection's `codex` endpoint can use this configuration.
 
 ```json
 {
