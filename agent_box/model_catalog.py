@@ -167,6 +167,6 @@ def load_models(provider):
 
 
 def load_model_catalogs():
-    """Refresh once at menu entry, without adding the clients' timeout budgets."""
+    """Probe CLI model catalogs in parallel on the menu's first model picker use."""
     with ThreadPoolExecutor(max_workers=3) as executor:
         return dict(zip(BUNDLED_MODELS, executor.map(load_models, BUNDLED_MODELS)))

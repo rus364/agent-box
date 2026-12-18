@@ -1,4 +1,5 @@
 """Edit the shared Usage draft through the configuration menu's controls."""
+from .config_menu import column_prefix
 from .errors import AgentBoxError
 from .usage_config import (
     GROUP_PREFIX, MAX_COMMANDS, OUTPUT_LINE, OUTPUT_MULTIPLE, Layout, color_value, valid_command, valid_name,
@@ -137,6 +138,16 @@ def edit_layout(data, choose, input_value, check):
     def indicator_row(key):
         return ("[on] " if layout.enabled(key) else "[off] ") + layout.label(key)
 
+    def group_details(name, members):
+        lines = []
+        for label in (name, *(indicator_row(member) for member in members)):
+            # Full help wraps by character count. Keep wide names within the minimum width.
+            first_line = column_prefix(label, 39)
+            lines.append(first_line)
+            if rest := label[len(first_line):]:
+                lines.append(rest)
+        return "\n".join(lines)
+
     def group_menu(key):
         name = key[len(GROUP_PREFIX):]
         selected, notice = 0, ""
@@ -186,8 +197,8 @@ def edit_layout(data, choose, input_value, check):
                 members = layout.groups[name]
                 state = "[on]" if layout.enabled(key) else "[off]"
                 names = ", ".join(layout.label(member) for member in members)
-                rows.append(f"{state} {name} ({len(members)}) · {names}")
-                details.append("\n".join(indicator_row(member) for member in members))
+                rows.append(f"{state} ({len(members)}) {name} · {names}")
+                details.append(group_details(name, members))
             else:
                 rows.append(indicator_row(key))
                 details.append("")

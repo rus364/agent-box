@@ -638,7 +638,7 @@ class ConfigMenuTests(unittest.TestCase):
             *pick(4), "\x1b", *save,
         ])
         first = next(frame for frame in screen.frames if frame.startswith("Usage "))
-        self.assertIn("[on] Team (3) · Codex, Builds, Antigravity third-party", first)
+        self.assertIn("[on] (3) Team · Codex, Builds, Antigravity third-party", first)
         self.assertNotIn("private-fixture", "\n".join(screen.drawn))
         self.assertEqual(moved.config.usage["groups"], {"Team": [command, "codex", "agy-third-party"]})
         self.assertEqual(moved.config.usage["order"], ["mcode", "claude", "group:Team", "agy"])
@@ -660,6 +660,27 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(layout["order"], ["mcode", "claude", command, "codex", "agy-third-party", "agy"])
         self.assertEqual(layout["colors"], config.usage["colors"])
         self.assertTrue(layout["commands"][command]["enabled"])
+
+    def test_group_count_and_full_details_fit_the_minimum_terminal(self):
+        """The count stays visible at 40 columns and help shows the name and both members."""
+        for name_parts in (("Team usage with a very long name",), ("集計" * 9 + "表", "共有" * 6 + "枠")):
+            name = "".join(name_parts)
+            with self.subTest(name=name):
+                config = Config(usage={
+                    "enabled": ["codex"],
+                    "groups": {name: ["codex", "claude"]},
+                    "order": [f"group:{name}"],
+                })
+                keys = [*select("usage"), "\n", "?", "\x1b", "\x1b", "\x1b"]
+                screen = Screen(keys, sizes=[(8, 40)])
+                self.edit(config, keys, screen=screen, probe_catalogs=False)
+                first = next(frame for frame in screen.frames if frame.startswith("Usage "))
+                row = first.splitlines()[3]
+                self.assertTrue(row.startswith("[on] (2) "), row)
+                self.assertNotIn(name, row)
+                help_frame = next(frame for frame in screen.frames if "PgUp/PgDn: scroll" in frame)
+                detail = [line.rstrip() for line in help_frame.splitlines()[2:]]
+                self.assertEqual(detail[:len(name_parts) + 2], [*name_parts, "[on] Codex", "[off] Claude"])
 
     def test_saved_token_is_not_drawn_when_opening_its_connection(self):
         import curses
