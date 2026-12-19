@@ -48,11 +48,13 @@ off by default. A project can override it with `workflow.worktrees`.
 Use `agent-box workflow begin TASK --worktree` or
 `agent-box workflow resume TASK --worktree` from any checkout in the Git
 family or one of its subdirectories. Plain `begin` uses the current checkout.
-If that checkout belongs to another task, the command gives the main checkout
-path and suggests `--worktree`.
+A registered checkout under the managed worktree directory is reserved even
+with a detached HEAD or a different branch. For another task, plain `begin`
+gives the main checkout path and suggests `--worktree`.
 
-Run `validate`, `review` (including `--result`), `review-result`, `review-budget`,
-`sync`, `delegate`, `finish`, `pr` and `land` from any checkout in the family.
+Run `validate`, `approve`, `review` (including `--result`), `review-result`,
+`review-budget`, `sync`, `delegate`, `finish`, `pr` and `land` from any checkout
+in the family.
 They use the requested task's managed checkout and report its path when they
 route there. Native handoffs name it as well. Use the path from `workflow
 inspect TASK` for direct edits and Git commands. Inspect reports the shared
@@ -86,11 +88,12 @@ field in `workflow inspect TASK` lists the family's managed checkouts with
 their branch, path, status and work lock. When held, the lock reports the
 operation, launcher PID, start time and managed child PID when available.
 If a checkout was moved by hand, verify its location and reconnect it with
-`git worktree repair PATH`. When a managed directory is gone and its local
-task branch survives, begin or resume with `--worktree` recreates it if
-the retained Git index has no staged changes. If staged work remains and
-you want to discard it, run `git worktree remove --force -- OLD_PATH`
-before retrying. A Git worktree lock requires inspection before recovery.
+`git worktree repair PATH`. Run missing-worktree recovery from the host, where
+you can verify that the directory is gone. If its local task branch survives,
+begin or resume with `--worktree` recreates it when the retained Git index has
+no staged changes. If staged work remains and you want to discard it, run
+`git worktree remove --force -- OLD_PATH` before retrying. A Git worktree lock
+requires inspection before recovery.
 
 ### Stopping and resuming work
 

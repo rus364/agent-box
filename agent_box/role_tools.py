@@ -1044,12 +1044,15 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     target = root / path
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     write = name != "inspect_path"
-    if ".." in path.parts:
-        raise ScopeRejection("path_outside_scope", path="protected path")
-    base = next((base for base in (root, *paths) if target.is_relative_to(base)), None)
-    if ((base is None and sibling_worktree_path(root, target))
-            or (base == root and hidden_worktree_path(target.relative_to(root)))):
+    traversal = ".." in path.parts
+    # Normalize only for worktree hints. File access still rejects traversal.
+    scope_target = Path(os.path.normpath(target)) if traversal else target
+    base = next((base for base in (root, *paths) if scope_target.is_relative_to(base)), None)
+    if ((base is None and sibling_worktree_path(root, scope_target))
+            or (base == root and hidden_worktree_path(scope_target.relative_to(root)))):
         return (OTHER_WORKTREE_HINT, False) if with_source else OTHER_WORKTREE_HINT
+    if traversal:
+        raise ScopeRejection("path_outside_scope", path="protected path")
     if base is None:
         raise ScopeRejection("path_outside_scope", path="outside the checkout")
     relative = target.relative_to(base)

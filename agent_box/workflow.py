@@ -2373,11 +2373,15 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
 
 
 def require_plain_start_checkout(root, task):
-    managed = managed_storage_key(root) is not None
-    if managed and not (gw.current_branch(root) or "").startswith(gw.branch_prefix(task.id)):
-        main, _ = gw.worktree_inventory(root)
-        raise AgentBoxError(f"{root} is a managed worktree for another task. "
-                            f"Run from the main checkout at {main} or pass --worktree")
+    main, worktrees = gw.worktree_inventory(root)
+    # A registered checkout in the managed layout stays reserved even after leaving its task branch.
+    managed = main is not None and root in worktrees and main / MANAGED_WORKTREES in root.parents
+    if managed:
+        branch = worktrees[root]
+        if not (branch or "").startswith(gw.branch_prefix(task.id)):
+            raise AgentBoxError(f"{root} is a managed worktree for another task. "
+                                f"Run from the main checkout at {main} or pass --worktree")
+        gw.task_worktree(branch, main, worktrees)
     gw.require_clean(root)
     return managed
 
@@ -2415,7 +2419,8 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
                         gw.require_clean(path)
             for name, path in paths.items():
                 if gw.worktree_missing(path):
-                    gw.recover_missing_worktree(root, path, name)
+                    gw.recover_missing_worktree(root, path, name,
+                                                session_container=getattr(config, "_session_container", False))
         return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths,
                       preserve_checkout=preserve_checkout)
 
@@ -2533,7 +2538,7 @@ class WorkflowParser(argparse.ArgumentParser):
 
 def parser():
     p = WorkflowParser(prog="agent-box workflow",
-                       description="Task commands such as validate, review, sync, delegate, pr and land "
+                       description="Task commands such as validate, approve, review, sync, delegate, pr and land "
                                    "use the task's managed checkout when it exists.")
     sub = p.add_subparsers(dest="command", required=True)
     from .workflow_behavior import ROLES
@@ -2595,6 +2600,7 @@ def parser():
         if name in ("begin", "resume"):
             cmd.add_argument("--worktree", action="store_true",
                              help="Reuse or create a managed task checkout, including recovery from a missing directory. "
+                                  "Recover missing registrations on the host. "
                                   "Creating a checkout requires workflow.worktrees")
         if name == "pause":
             cmd.add_argument("--reason", required=True, help="Why work is stopping; human journal only")
@@ -3736,8 +3742,7 @@ def _start(args, root, binding, config, adapter, task):
 def _approve(root, config, adapter, task_id, reason):
     if not reason.strip():
         raise AgentBoxError("Human acceptance requires a non-empty reason from the user")
-    with (task_lock(root, task_id, "approve"), lock(root, "review-budget", task=task_id),
-          lock(root, "work", operation="approve")):
+    with lock(root, "review-budget", task=task_id), lock(root, "work", operation="approve"):
         task = adapter.get(task_id)
         parent, info, current, base = resolve(root, adapter, task, config=config)
         if gw.current_branch(root) != (current.get("branch") or info["branch"]):
@@ -3761,7 +3766,7 @@ def _approve(root, config, adapter, task_id, reason):
 
 
 TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "validate", "delegate", "finish",
-                          "pr", "land", "pause"}
+                          "pr", "land", "pause", "approve"}
 
 
 def dispatch(args):
@@ -3842,7 +3847,11 @@ def dispatch(args):
         result = _start(args, root, binding, config, adapter, task)
         return report_checkout(result, Path(result["worktree"]["path"]), invocation or root) if "worktree" in result else result
     if args.command == "approve":
-        return _approve(root, config, adapter, task.id, args.reason)
+        with task_lock(root, task.id, "approve"):
+            checkout = task_checkout(root, task)
+            with checkout_context(checkout):
+                result = _approve(checkout, config, adapter, task.id, args.reason)
+        return report_checkout(result, checkout, invocation)
     raise AgentBoxError("Unknown workflow command")
 
 

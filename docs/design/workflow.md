@@ -87,10 +87,12 @@ applying ambient fetch mappings and invokes begin with existing-only branch
 switching. Every restored branch comes from a verified existing commit.
 
 For `--worktree` recovery, begin or resume reserves the planned checkout's
-work lock and verifies ownership, the surviving branch and any retained Git
-index. A staged change preserves the registration. Recovery removes only the
-verified stale entry because Git's repository-wide prune can also remove
-user-owned registrations. Reconnect a moved checkout with `git worktree repair PATH`.
+work lock. A container asks for a host retry because the missing path may be
+outside its mounts. On the host, recovery verifies ownership, the surviving
+branch and any retained Git index. A staged change preserves the registration.
+Recovery removes only the verified stale entry because Git's repository-wide
+prune can also remove user-owned registrations. Reconnect a moved checkout
+with `git worktree repair PATH`.
 Turning off `workflow.worktrees` prevents creating or recreating checkouts
 while existing managed worktrees remain usable.
 

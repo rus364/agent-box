@@ -804,7 +804,7 @@ def worktree_missing(path):
     return False
 
 
-def recover_missing_worktree(root, path, branch):
+def recover_missing_worktree(root, path, branch, *, session_container=False):
     """Remove only the verified stale registration while holding its work lock."""
     main, worktrees = worktree_inventory(root)
     if path not in worktrees:
@@ -812,6 +812,9 @@ def recover_missing_worktree(root, path, branch):
     registered, ownership = task_worktree(branch, main, worktrees)
     if registered != path or ownership != "managed" or not worktree_missing(path):
         raise AgentBoxError(f"Worktree registration changed at {path}; inspect Git before retrying")
+    if session_container:
+        raise AgentBoxError(f"Managed worktree at {path} may be outside this container's mounts. "
+                            "Retry the same command on the host")
     head = local_branch_head(root, branch)
     if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=root).returncode != 1:
         raise AgentBoxError(f"Cannot verify the surviving branch {branch} at {path}")

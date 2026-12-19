@@ -1,4 +1,5 @@
 """Managed worktree commands use real Git and a simulated tracker."""
+import json
 import os
 import shlex
 import shutil
@@ -6,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_box import git_workflow as gw, migrations, provider_runner, text_delivery, workflow, workflow_state
-from agent_box.config import Config
+from agent_box.config import Config, effective_config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding, git_dir
 from agent_box.tracker.core import Task
@@ -227,6 +229,26 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertEqual(result["branch"], gw.branch_name(task))
                 self.assertEqual(gw.current_branch(target), gw.branch_name(task))
                 self.adapter.update.reset_mock()
+
+    def test_plain_begin_preserves_a_detached_or_rebranched_managed_checkout(self):
+        """A registered managed path stays reserved after it leaves its task branch."""
+        target = Path(self.begin()["worktree"]["path"])
+        head = self.commit(target, "checkpoint", "keep this commit")
+        other = Task("9", "1", "Other", state="Ready")
+        self.tasks[other.id] = other
+        self.adapter.update.reset_mock()
+
+        for branch, switch in ((None, ("--detach",)), ("custom", ("-c", "custom"))):
+            with self.subTest(branch=branch):
+                gw.git(target, "switch", *switch)
+                with self.assertRaises(AgentBoxError) as blocked:
+                    self.dispatch("begin", other.id, cwd=target)
+                self.assertIn(f"main checkout at {self.root} or pass --worktree", str(blocked.exception))
+                self.assertEqual(gw.current_branch(target), branch)
+                self.assertEqual(gw.head_sha(target), head)
+                self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(self.parent)), head)
+                self.assertEqual(other.state, "Ready")
+                self.adapter.update.assert_not_called()
 
     def test_begin_adopts_a_fetched_remote_task_branch_with_tracking(self):
         """Starting from a fetched branch retains published work and its upstream despite the different title."""
@@ -911,6 +933,24 @@ class ManagedWorktreeTests(unittest.TestCase):
         with self.assertRaisesRegex(AgentBoxError, r"missing.*resume 7 --worktree"):
             self.dispatch("review-result", "7", f"--round={opened['round']}", "--reconcile")
 
+    def test_approve_from_main_checks_the_managed_checkout_and_reports_it(self):
+        """Human acceptance needs the validated task head and its checkout's work lock."""
+        target = Path(self.begin()["worktree"]["path"])
+        head = self.commit(target, "approved.txt", "managed task work")
+        self.validate(self.parent, target)
+        command = ("approve", self.parent.id, "--reason", "User accepted the task head")
+
+        with workflow_state.lock(target, "work"), self.assertRaisesRegex(AgentBoxError, "Another local work"):
+            self.dispatch(*command)
+        with workflow_state.lock(self.root, "work"):
+            result = self.dispatch(*command)
+
+        self.assertEqual(result["checkout"], str(target))
+        self.assertEqual(result["human_acceptance"]["head"], head)
+        self.assertEqual(workflow.read_evidence(self.root, self.parent)["human_acceptance"],
+                         result["human_acceptance"])
+        self.assertEqual(gw.current_branch(self.root), "main")
+
     def test_sync_from_main_pins_the_task_commit_and_reports_the_checkout(self):
         """The native sync handoff points to the managed checkout and its committed files."""
         target = Path(self.begin()["worktree"]["path"])
@@ -994,6 +1034,26 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertEqual(workflow.read_evidence(target, self.parent), evidence)
                 self.assertIn(user_tree, gw.worktree_inventory(self.root)[1])
 
+    def test_container_retries_missing_worktree_recovery_on_the_host(self):
+        """A missing mount in a container cannot authorize deleting the checkout registration."""
+        target = Path(self.begin()["worktree"]["path"])
+        tip = self.commit(target, "checkpoint", "committed work")
+        index = git_dir(target) / "index"
+        original = index.read_bytes()
+        shutil.rmtree(target)
+
+        command = ("resume", self.parent.id, "--worktree")
+        self.config._session_container = True
+        with self.assertRaisesRegex(AgentBoxError, "Retry the same command on the host"):
+            self.dispatch(*command)
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(gw.worktree_inventory(self.root)[1][target], gw.branch_name(self.parent))
+        self.assertFalse(target.exists())
+
+        self.config._session_container = False
+        self.assertEqual(self.dispatch(*command)["worktree"]["path"], str(target))
+        self.assertEqual(gw.head_sha(target), tip)
+
     def test_recovery_keeps_the_index_of_a_missing_managed_worktree_with_staged_changes(self):
         """A surviving branch cannot recover staged edits held only in Git's worktree index."""
         sibling = self.directory / "user" / "7-parent"
@@ -1071,6 +1131,29 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(result["cleanup"]["local"]["status"], "deleted")
         self.assertFalse(target.exists())
         self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(self.parent)), head)
+
+    def test_finish_cli_retains_checkout_when_the_runtime_snapshot_is_a_container(self):
+        """The project overlay keeps the session marker used to protect host processes."""
+        self.config.workflow.merge_mode = "local"
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        head = self.commit(target, "integrated", "accepted work")
+        self.validate(child, target)
+        snapshot = self.directory / "runtime.json"
+        snapshot.write_text(json.dumps(self.config.to_dict() | {"container": True}), encoding="utf-8")
+        output = StringIO()
+
+        with (chdir(self.root), patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+              patch.object(workflow, "effective_config", effective_config), redirect_stdout(output)):
+            status = workflow.main(["finish", child.id])
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(status, 0, result)
+        cleanup = result["cleanup"]["worktree"]
+        self.assertEqual((result["state"], cleanup["status"]), ("Done", "preserved"))
+        self.assertIn("Retry on the host", cleanup["reason"])
+        self.assertEqual(gw.head_sha(target), head)
+        self.assertEqual(gw.current_branch(target), gw.branch_name(child))
 
     def test_child_after_sync_opens_from_main_after_finish_removes_its_checkout(self):
         """A finished child's source stays readable from main while its parent holds the integrated branch."""

@@ -128,3 +128,36 @@ class RecordedSourceTests(unittest.TestCase):
                              role_tools.OTHER_WORKTREE_HINT)
             self.assertNotIn("worktrees", role_tools.history(root, {"entry": ".agent-box"}, review_head=head))
             self.assertNotIn("another task's changes", role_tools.history(root, {"commit": head}))
+
+    def test_parent_traversal_hints_for_hidden_worktrees_and_rejects_other_paths(self):
+        """Relative spellings of hidden worktrees return the usual hint without a failed call."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            worktrees = root / ".agent-box/worktrees"
+            assigned = worktrees / "7-parent"
+            sibling = worktrees / "8-child"
+            assigned.mkdir(parents=True)
+            sibling.mkdir()
+            source = sibling / "change.txt"
+            source.write_text("another task's changes\n")
+            failure = Path(temp) / "failed"
+            cases = (
+                (root, ".agent-box/../.agent-box/worktrees/8-child/change.txt", True),
+                (assigned, "../8-child/change.txt", True),
+                (assigned, "../../local.txt", False),
+            )
+
+            for checkout, entry, hidden in cases:
+                with self.subTest(entry=entry):
+                    config = dict(role="worker", root=str(checkout), paths=[], failed=str(failure),
+                                  protected=[], evidence_protected=[], assignment={"writes": ["./"]})
+                    request = json.dumps(dict(id=1, method="tools/call",
+                                              params=dict(name="inspect_path", arguments={"entry": entry})))
+                    output = io.StringIO()
+                    with patch.object(sys, "stdin", io.StringIO(request + "\n")), contextlib.redirect_stdout(output):
+                        role_tools.serve(config)
+                    result = json.loads(output.getvalue())["result"]
+                    self.assertEqual(result.get("isError", False), not hidden)
+                    self.assertEqual(failure.exists(), not hidden)
+                    if hidden:
+                        self.assertEqual(result["content"][0]["text"], role_tools.OTHER_WORKTREE_HINT)
