@@ -868,9 +868,11 @@ def prune_delegate_responses(state, *, default_state=None):
     """Retire abandoned replies without letting one checkout evict another's originals."""
     with contextlib.suppress(AgentBoxError, OSError), owned_storage_directory(state, state, default_state) as root:
         for parent in storage_directories(root):
-            with contextlib.suppress(OSError), open_directory("delegate-responses", parent) as directory:
-                with _archive_lock(directory, saving=False):
-                    _prune_archive(directory, ".md", DIAGNOSTIC_MAX_FILES)
+            # Managed task worktrees keep their own failure archives beside their replies.
+            for kind, suffix in (("delegate-responses", ".md"), ("provider-failures", ".json")):
+                with contextlib.suppress(OSError), open_directory(kind, parent) as directory:
+                    with _archive_lock(directory, saving=False):
+                        _prune_archive(directory, suffix, DIAGNOSTIC_MAX_FILES)
 
 
 def save_private(kind, suffix, write, *, checkout_key=""):

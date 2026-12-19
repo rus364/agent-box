@@ -1742,6 +1742,16 @@ print(json.dumps(dict(type="turn.completed")))
         self.assertEqual(len(list((self.state / "provider-failures").glob("*.json"))), self.r.DIAGNOSTIC_MAX_FILES)
         self.assertFalse((self.state / "workspaces").exists())
 
+    def test_launch_sweep_expires_failure_archives_of_managed_worktrees(self):
+        """Each task worktree keeps its own failure archive, so only the sweep can retire one nobody saves to again."""
+        key = f"{'a' * 24}.{'b' * 24}"
+        reference = self.r.save_failure({"index": 0}, checkout_key=key)
+        path = self.state / reference
+        self.assertTrue(path.is_relative_to(self.state / "families" / ("a" * 24) / "worktrees"))
+        os.utime(path, (0, 0))
+        self.r.prune_delegate_responses(self.state)
+        self.assertFalse(path.exists())
+
     def test_completion_hook_runs_with_diagnostics_before_temporary_files_are_removed(self):
         """Workflow must save a successful response before the provider's temporary context exits."""
         diagnostics = {}

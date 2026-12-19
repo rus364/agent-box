@@ -237,6 +237,27 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.local_branch_head(self.root, initial["branch"]), initial["task_branch_head"])
         self.adapter.update.assert_not_called()
 
+    def test_child_worktree_refuses_to_strand_the_parent_evidence(self):
+        """An implicitly provisioned parent checkout would start empty while its provenance stays in main."""
+        self.dispatch("begin", "7")
+        self.assertTrue(workflow.read_evidence(self.root, self.parent))
+        gw.git(self.root, "switch", "main")
+        self.child()
+        with self.assertRaisesRegex(AgentBoxError, f"Task 7 has workflow evidence in {self.root}"):
+            self.begin("8")
+        self.assertFalse((self.root / ".agent-box/worktrees").exists())
+        self.assertEqual(gw.current_branch(self.root), "main")
+
+    def test_before_sync_command_runs_in_the_task_checkout(self):
+        """Run from the caller's checkout, the sync would read that checkout's code and storage."""
+        self.config.workflow.sync.policy = "always"
+        request = {"status": "REQUIRED", "command": "agent-box workflow sync 7 --event before"}
+        with patch("agent_box.plan_sync.schedule", return_value=request):
+            result = self.begin()
+        target = result["worktree"]["path"]
+        self.assertEqual(result["plan_sync"]["command"],
+                         f"cd {shlex.quote(target)} && agent-box workflow sync 7 --event before")
+
     def test_occupied_branch_in_main_is_preserved(self):
         """Opting in cannot displace the user's current task checkout or claim the task."""
         gw.git(self.root, "switch", "-c", "ab/7-parent")
@@ -407,7 +428,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         marker = self.directory / "validation-ran"
         command = ("validate", "7", "--", sys.executable, "-c",
                    "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker))
-        for args in (command, ("review", "7"), ("review", "7", "--result", "answer.md")):
+        for args in (command, ("review", "7"), ("review", "7", "--result", "answer.md"),
+                     ("review-budget", "7", "--limit", "9", "--reason", "user decision")):
             with self.subTest(args=args), self.assertRaises(AgentBoxError) as failure:
                 self.dispatch(*args)
             self.assertIn(continuation, str(failure.exception))

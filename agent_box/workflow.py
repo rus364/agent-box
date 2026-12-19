@@ -2288,6 +2288,15 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
     return "".join(parts)
 
 
+def require_unstranded_evidence(root, task, destination):
+    """A new worktree starts with empty evidence; moving would strand provenance and acceptance elsewhere."""
+    _, worktrees = gw.worktree_inventory(root)
+    for checkout in dict.fromkeys([root, *worktrees]):
+        if checkout != destination and read_evidence(checkout, task):
+            raise AgentBoxError(f"Task {task.id} has workflow evidence in {checkout}. "
+                                "Continue in that checkout without --worktree")
+
+
 def require_plain_start_checkout(root, task):
     managed = managed_storage_key(root) is not None
     if managed and not (gw.current_branch(root) or "").startswith(gw.branch_prefix(task.id)):
@@ -2328,6 +2337,8 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
                     gw.verify_task_worktree(root, path, name)
                     if name == task_branch:
                         gw.require_clean(path)
+                else:
+                    require_unstranded_evidence(root, task if name == task_branch else parent, path)
         return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths,
                       preserve_checkout=preserve_checkout)
 
@@ -2340,9 +2351,6 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
     task_root = paths.get(task_branch, root)
     parent_root = paths.get(branch, root)
     saved = read_evidence(task_root, task)
-    if paths and not saved and not os.path.lexists(task_root) and read_evidence(root, task):
-        raise AgentBoxError(f"Task {task.id} has workflow evidence in {root}. "
-                            "Continue in that checkout without --worktree")
     preview, mismatch, advisory = branch_context(root, task, parent, info, current, saved)
     if mismatch:
         raise AgentBoxError(mismatch)
@@ -3534,6 +3542,9 @@ def _start(args, root, binding, config, adapter, task):
             checkout = Path(result["worktree"]["path"]) if args.worktree else root
             result["plan_sync"] = schedule(checkout, binding, adapter, config, adapter.get(task.id), "before",
                                            head=result["task_branch_head"])
+            if args.worktree and "command" in result["plan_sync"]:
+                # The sync reads the task checkout's code and storage.
+                result["plan_sync"]["command"] = f"cd {shlex.quote(str(checkout))} && {result['plan_sync']['command']}"
         return result
 
 
@@ -3622,6 +3633,7 @@ def dispatch(args):
     if args.command == "review-budget":
         if (args.limit is not None and args.limit < 0) or not args.reason.strip():
             raise AgentBoxError("Review budget requires a non-empty reason from the user and a nonnegative limit")
+        require_task_checkout(root, task)
         with lock(root, "review-budget"):
             task = adapter.get(task.id)
             if task.state not in ("In progress", "In review") or task.assignees != [str(adapter.identity()["id"])]:
