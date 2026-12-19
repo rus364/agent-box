@@ -2715,15 +2715,23 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     gw.require_clean(root)
     base = info["branch"]
     current = gw.current_branch(root)
+    managed = managed_storage_key(root) is not None
+    if current != branch and (managed or config.workflow.worktrees):
+        require_task_checkout(root, task, branch)
     if current not in (branch, base):
         raise AgentBoxError("Current branch is not this task or its parent")
     head = gw.local_branch_head(root, branch)
     base_head = gw.local_branch_head(root, base)
     integrated = gw._is_ancestor(root, head, base_head)
     if not integrated:
-        change = gw.base_change(root, branch, base, head, base_head, task.id)
+        change = gw.base_change(root, branch, base, head, base_head, task.id, worktree=root if managed else None)
         if change:
-            raise AgentBoxError(change["message"])
+            message = change["message"]
+            if managed:
+                occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root))
+                if occupant is not None:
+                    message += f" The parent branch is checked out at {occupant}."
+            raise AgentBoxError(message)
     review = config.workflow.review
     staged = review.final_review and review.policy != "off"
     saved = observe_child_head(root, task, head)
@@ -2751,12 +2759,21 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
         save_evidence(root, task, saved)
     if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != base_head:
         raise AgentBoxError("Child or parent head changed after acceptance; inspect before retrying")
-    if staged and not integrated:
-        gw.advance_local_base(root, base, head, base_head)
-    if current != base:
-        gw.git(root, "switch", base)
-    if not integrated and not staged:
-        gw.git(root, "merge", "--ff-only", head)
+    if managed:
+        if not integrated:
+            occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root))
+            if occupant is None:
+                gw.advance_local_base(root, base, head, base_head)
+            else:
+                with lock(occupant, "work"):
+                    gw.fast_forward_worktree(root, occupant, base, head, base_head)
+    else:
+        if staged and not integrated:
+            gw.advance_local_base(root, base, head, base_head)
+        if current != base:
+            gw.git(root, "switch", base)
+        if not integrated and not staged:
+            gw.git(root, "merge", "--ff-only", head)
     if (gw.local_branch_head(root, branch) != head
             or gw.local_branch_head(root, base) != (base_head if integrated else head)):
         raise AgentBoxError("Child or parent head changed during integration; reconcile before completion")
@@ -2766,7 +2783,10 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
         parent_head = base_head if integrated else head
         if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head:
             raise AgentBoxError("Child or parent head changed before publication; inspect before completion")
-        result["push"] = gw.push_parent(root, base, info["base"])
+        if managed:
+            result["push"] = gw.push_parent(root, base, info["base"], accepted_head=parent_head)
+        else:
+            result["push"] = gw.push_parent(root, base, info["base"])
         if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head:
             raise AgentBoxError("Child or parent head changed during publication; inspect before completion")
     adapter.set_state(task, "Done")

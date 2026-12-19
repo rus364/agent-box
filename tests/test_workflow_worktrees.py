@@ -13,7 +13,8 @@ from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker.core import Task
 from workflow_fixtures import (
-    BINDING, candidate, clone, install_profiles, managed_runner, patch_agent_homes, repository, routing_session,
+    BINDING, answer, candidate, clone, install_profiles, managed_runner, patch_agent_homes, repository,
+    routing_session, selected_route,
 )
 
 
@@ -59,11 +60,35 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.config.workflow.worktrees = True
         return self.dispatch("begin", task, "--worktree", cwd=cwd)
 
-    def child(self):
-        child = Task("8", "1", "Child", state="Ready", parent=self.parent.id)
-        self.parent.children.append(child.id)
+    def child(self, ident="8", title="Child", *, parent=None):
+        parent = self.parent if parent is None else parent
+        child = Task(ident, "1", title, state="Ready", parent=parent.id)
+        parent.children.append(child.id)
         self.tasks[child.id] = child
         return child
+
+    def commit(self, root, name, content):
+        (root / name).write_text(content)
+        gw.git(root, "add", "--", name)
+        gw.git(root, "commit", "-m", f"Edit {name}")
+        return gw.head_sha(root)
+
+    def validate(self, task, root):
+        self.dispatch("validate", task.id, "--", sys.executable, "-c", "pass", cwd=root)
+
+    def use_managed_reviewer(self, reviewer):
+        patch_agent_homes(self, self.directory)
+        self.config._session_container = False
+        self.config.workflow.review.policy = "always"
+        self.config.workflow.review.models = [candidate("claude", "m", "high")]
+        for setting in (
+            patch.object(workflow, "candidates", side_effect=selected_route),
+            patch.object(workflow, "preflight"),
+            patch.object(workflow, "run", side_effect=managed_runner(reviewer)),
+            patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"),
+        ):
+            setting.start()
+            self.addCleanup(setting.stop)
 
     def test_sparse_configuration_refuses_both_flags_and_plain_begin_still_switches(self):
         """A saved opt-in is required for isolated checkouts, including on explicit resume."""
@@ -370,6 +395,219 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertNotEqual(gw.head_sha(self.root), tip)
         self.assertEqual(workflow.read_evidence(child_root, child)["child_start"]["head"], tip)
         self.assertEqual(gw.current_branch(parent), "ab/7-parent")
+
+    def test_parallel_siblings_integrate_disjoint_edits_to_one_file_after_fresh_acceptance(self):
+        """Eligible siblings can share a file, and the second finish needs acceptance over the advanced parent."""
+        self.config.workflow.merge_mode = "local"
+        self.use_managed_reviewer(lambda *args, **kwargs: answer())
+        template = "top\n" + "\n".join(f"context {i}" for i in range(12)) + "\nbottom\n"
+        main_head = self.commit(self.root, "shared.txt", template)
+        first = self.child()
+        first_root = Path(self.begin(first.id)["worktree"]["path"])
+        sibling = self.child("9", "Sibling")
+        sibling_root = Path(self.begin(sibling.id, cwd=first_root)["worktree"]["path"])
+        self.assertNotEqual(first_root, sibling_root)
+        self.assertEqual((first.state, sibling.state), ("In progress", "In progress"))
+        parent_branch = gw.branch_name(self.parent)
+        parent_root, ownership = gw.task_worktree(parent_branch, *gw.worktree_inventory(first_root))
+        self.assertEqual(ownership, "managed")
+        self.assertEqual(gw.head_sha(parent_root), main_head)
+
+        first_head = self.commit(first_root, "shared.txt", template.replace("top\n", "first\n"))
+        sibling_head = self.commit(sibling_root, "shared.txt", template.replace("bottom\n", "second\n"))
+        for task, cwd in ((first, first_root), (sibling, sibling_root)):
+            self.validate(task, cwd)
+            self.assertEqual(self.dispatch("review", task.id, "--managed", cwd=cwd)["verdict"], "PASS")
+        with workflow_state.target_lock(first_root, parent_branch, first.id, "finish"):
+            with self.assertRaisesRegex(AgentBoxError, r"target refs/heads/ab/7-parent.*task 8 \(finish\)"):
+                self.dispatch("finish", sibling.id, cwd=sibling_root)
+
+        self.assertEqual(self.dispatch("finish", first.id, cwd=first_root)["integrated_head"], first_head)
+        self.assertEqual(gw.head_sha(parent_root), first_head)
+        with self.assertRaisesRegex(AgentBoxError, "have diverged.*Merge or rebase.*task worktree") as moved:
+            self.dispatch("finish", sibling.id, cwd=sibling_root)
+        self.assertIn(str(sibling_root), str(moved.exception))
+        self.assertIn(str(parent_root), str(moved.exception))
+        self.assertEqual(sibling.state, "In progress")
+        self.assertEqual(gw.head_sha(sibling_root), sibling_head)
+
+        gw.git(sibling_root, "merge", "--no-edit", parent_branch)
+        with self.assertRaisesRegex(AgentBoxError, "Local validation for this head is missing"):
+            self.dispatch("finish", sibling.id, cwd=sibling_root)
+        self.validate(sibling, sibling_root)
+        with self.assertRaisesRegex(AgentBoxError, "fresh independent PASS"):
+            self.dispatch("finish", sibling.id, cwd=sibling_root)
+        self.assertEqual(self.dispatch("review", sibling.id, "--managed", cwd=sibling_root)["verdict"], "PASS")
+        self.assertEqual(self.dispatch("finish", sibling.id, cwd=sibling_root)["state"], "Done")
+        self.assertEqual((parent_root / "shared.txt").read_text(),
+                         template.replace("top\n", "first\n").replace("bottom\n", "second\n"))
+        self.assertEqual(gw.head_sha(parent_root), gw.head_sha(sibling_root))
+        for checkout, branch in ((self.root, "main"), (parent_root, parent_branch),
+                                 (first_root, gw.branch_name(first)), (sibling_root, gw.branch_name(sibling))):
+            self.assertEqual(gw.current_branch(checkout), branch)
+            self.assertFalse(gw.worktree_changes(checkout))
+
+    def test_moved_parent_makes_an_in_flight_sibling_review_stale(self):
+        """A PASS delivered after its parent advances cannot accept the old sibling scope."""
+        self.config.workflow.merge_mode = "local"
+        first, sibling = self.child(), self.child("9", "Sibling")
+        first_root = Path(self.begin(first.id)["worktree"]["path"])
+        sibling_root = Path(self.begin(sibling.id)["worktree"]["path"])
+        self.commit(first_root, "first.txt", "first\n")
+        self.commit(sibling_root, "second.txt", "second\n")
+        self.validate(first, first_root)
+        self.validate(sibling, sibling_root)
+
+        def reviewer(*args, **kwargs):
+            if args[2] == sibling_root:
+                self.assertEqual(self.dispatch("finish", first.id, cwd=first_root)["state"], "Done")
+            return answer()
+
+        self.use_managed_reviewer(reviewer)
+        self.dispatch("review", first.id, "--managed", cwd=first_root)
+        result = self.dispatch("review", sibling.id, "--managed", cwd=sibling_root)
+        self.assertEqual(result["reconciliation"]["status"], "stale")
+        self.assertNotIn("review", workflow.read_evidence(sibling_root, sibling))
+        with self.assertRaisesRegex(AgentBoxError, "have diverged"):
+            self.dispatch("finish", sibling.id, cwd=sibling_root)
+        self.assertEqual(sibling.state, "In progress")
+
+    def test_unresolved_sibling_conflict_leaves_another_parent_free_to_integrate(self):
+        """A real merge conflict stays in the sibling checkout while a different target can advance."""
+        self.commit(self.root, "shared.txt", "original\n")
+        first, sibling = self.child(), self.child("9", "Sibling")
+        first_root = Path(self.begin(first.id)["worktree"]["path"])
+        sibling_root = Path(self.begin(sibling.id)["worktree"]["path"])
+        first_head = self.commit(first_root, "shared.txt", "first\n")
+        self.commit(sibling_root, "shared.txt", "sibling\n")
+        self.validate(first, first_root)
+        self.validate(sibling, sibling_root)
+        self.dispatch("finish", first.id, cwd=first_root)
+        parent_branch = gw.branch_name(self.parent)
+        with self.assertRaisesRegex(AgentBoxError, "have diverged"):
+            self.dispatch("finish", sibling.id, cwd=sibling_root)
+        with self.assertRaises(AgentBoxError):
+            gw.git(sibling_root, "merge", "--no-edit", parent_branch)
+        conflict = (sibling_root / "shared.txt").read_text()
+        self.assertIn("<<<<<<< HEAD", conflict)
+        self.assertTrue(gw.git(sibling_root, "ls-files", "--unmerged"))
+
+        other = Task("10", "1", "Other parent", state="Ready")
+        self.tasks[other.id] = other
+        child = self.child("11", "Other child", parent=other)
+        child_root = Path(self.begin(child.id, cwd=sibling_root)["worktree"]["path"])
+        other_head = self.commit(child_root, "other.txt", "other work\n")
+        self.validate(child, child_root)
+        self.assertEqual(self.dispatch("finish", child.id, cwd=child_root)["state"], "Done")
+        self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(other)), other_head)
+        self.assertEqual(gw.local_branch_head(self.root, parent_branch), first_head)
+        self.assertEqual((sibling_root / "shared.txt").read_text(), conflict)
+        self.assertEqual(sibling.state, "In progress")
+
+        resolved_head = self.commit(sibling_root, "shared.txt", "first and sibling\n")
+        self.validate(sibling, sibling_root)
+        self.assertEqual(self.dispatch("finish", sibling.id, cwd=sibling_root)["state"], "Done")
+        self.assertEqual(gw.local_branch_head(self.root, parent_branch), resolved_head)
+
+    def test_finish_fast_forwards_the_parent_in_a_clean_user_checkout(self):
+        """A user checkout holding the parent receives the accepted files on its existing branch."""
+        child = self.child()
+        child_root = Path(self.begin(child.id)["worktree"]["path"])
+        parent_branch = gw.branch_name(self.parent)
+        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))
+        gw.git(self.root, "worktree", "remove", parent_root)
+        gw.git(self.root, "switch", parent_branch)
+        head = self.commit(child_root, "accepted.txt", "accepted\n")
+        self.validate(child, child_root)
+
+        self.assertEqual(self.dispatch("finish", child.id, cwd=child_root)["state"], "Done")
+        self.assertEqual(gw.current_branch(self.root), parent_branch)
+        self.assertEqual(gw.head_sha(self.root), head)
+        self.assertEqual((self.root / "accepted.txt").read_text(), "accepted\n")
+        self.assertFalse(gw.worktree_changes(self.root))
+        self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
+
+    def test_finish_preserves_a_dirty_user_checkout_and_names_it_for_retry(self):
+        """Uncommitted user work stops integration even when Git could fast-forward unrelated files."""
+        initial = self.commit(self.root, "kept.txt", "committed\n")
+        child = self.child()
+        child_root = Path(self.begin(child.id)["worktree"]["path"])
+        parent_branch = gw.branch_name(self.parent)
+        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))
+        gw.git(self.root, "worktree", "remove", parent_root)
+        gw.git(self.root, "switch", parent_branch)
+        (self.root / "kept.txt").write_text("user edit\n")
+        child_head = self.commit(child_root, "accepted.txt", "accepted\n")
+        self.validate(child, child_root)
+
+        with self.assertRaisesRegex(AgentBoxError, "Cannot fast-forward.*clean working tree.*retry") as blocked:
+            self.dispatch("finish", child.id, cwd=child_root)
+        self.assertIn(str(self.root), str(blocked.exception))
+        self.assertEqual(gw.current_branch(self.root), parent_branch)
+        self.assertEqual(gw.head_sha(self.root), initial)
+        self.assertEqual((self.root / "kept.txt").read_text(), "user edit\n")
+        self.assertFalse((self.root / "accepted.txt").exists())
+        self.assertEqual(child.state, "In progress")
+        self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
+        self.assertEqual(gw.head_sha(child_root), child_head)
+
+    def test_finish_advances_an_unoccupied_parent_ref_without_switching(self):
+        """The parent can receive accepted work by a guarded ref update when it has no checkout."""
+        child = self.child()
+        child_root = Path(self.begin(child.id)["worktree"]["path"])
+        parent_branch = gw.branch_name(self.parent)
+        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))
+        gw.git(self.root, "worktree", "remove", parent_root)
+        head = self.commit(child_root, "accepted.txt", "accepted\n")
+        self.validate(child, child_root)
+        # Existing task worktrees stay usable after the opt-in for new checkouts is turned off.
+        self.config.workflow.worktrees = False
+
+        self.assertEqual(self.dispatch("finish", child.id, cwd=child_root)["integrated_head"], head)
+        self.assertEqual(gw.local_branch_head(self.root, parent_branch), head)
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
+        self.assertIsNone(gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))[0])
+
+    def test_interrupted_github_child_finish_reuses_integration_and_publication(self):
+        """An outage at Done preserves the staged acceptance and resumes after the confirmed parent push."""
+        self.config.workflow.merge_mode = "github"
+        self.config.credentials.github.token = True
+        settings = self.config.workflow.review
+        settings.policy = "always"
+        settings.final_review = True
+        settings.final_reviewer = candidate("claude", "m", "high")
+        settings.models = [settings.final_reviewer]
+        child = self.child()
+        child_root = Path(self.begin(child.id)["worktree"]["path"])
+        parent_branch = gw.branch_name(self.parent)
+        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(child_root))
+        head = self.commit(child_root, "accepted.txt", "accepted\n")
+        self.validate(child, child_root)
+        self.dispatch("approve", child.id, "--reason", "Reviewed this implementation", cwd=child_root)
+
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with (
+            patch.object(gw, "github_origin", return_value="owner/repository"),
+            patch.object(gw, "fast_forward_worktree", wraps=gw.fast_forward_worktree) as integrate,
+            patch.object(gw, "git", wraps=gw.git) as git,
+        ):
+            with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+                self.dispatch("finish", child.id, cwd=child_root)
+            self.assertEqual(child.state, "In progress")
+            self.assertEqual(gw.head_sha(parent_root), head)
+            self.assertEqual(gw.remote_branch_head(child_root, parent_branch), head)
+            self.adapter.set_state.reset_mock()
+            self.adapter.set_state.side_effect = lambda task, state: self.update(task, {"state": state})
+            result = self.dispatch("finish", child.id, cwd=child_root)
+
+            integrate.assert_called_once()
+            self.assertEqual(sum("push" in call.args[1:] for call in git.call_args_list), 1)
+        self.adapter.set_state.assert_called_once_with(child, "Done")
+        self.assertEqual((result["state"], result["integrated_head"]), ("Done", head))
+        self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
+        self.assertEqual(gw.current_branch(parent_root), parent_branch)
+        self.assertEqual(gw.current_branch(self.root), "main")
 
     def test_native_delegates_receive_the_managed_checkout_in_the_handoff_and_assignment(self):
         """A native child that starts in the coordinator's workspace can locate the task files."""

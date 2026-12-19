@@ -288,7 +288,7 @@ def _integration_preview(root, head, base_head):
     return {"status": "unavailable"}
 
 
-def base_change(root, branch, base, head, base_head, task_id, *, advisory=False):
+def base_change(root, branch, base, head, base_head, task_id, *, advisory=False, worktree=None):
     """Use the branch's actual integration target, with no fetch or ref updates."""
     if not head or not base_head or _is_ancestor(root, base_head, head):
         return None
@@ -313,6 +313,9 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False)
     recheck = f"agent-box workflow inspect {task_id}, then validate and review the resulting head."
     if advisory:
         message += "Check the pull request's mergeability and branch protection. If you integrate the base, run " + recheck
+    elif worktree is not None:
+        message += (f"Merge or rebase {base} in the task worktree at {worktree} and resolve any conflicts there. Run "
+                    + recheck + f" Then retry agent-box workflow finish {task_id}.")
     else:
         message += f"From a clean {branch}, integrate {base} and resolve any conflicts there. Run " + recheck
     return {**change, "status": "diverged", "preview": preview, "message": message}
@@ -877,9 +880,10 @@ def github_repository(url):
     return path
 
 
-def push_parent(root, branch, base):
+def push_parent(root, branch, base, *, accepted_head=None):
+    """A managed child can publish its parent's checked tip without changing branches."""
     require_clean(root)
-    if current_branch(root) != branch or branch in (base, "main", "master"):
+    if (accepted_head is None and current_branch(root) != branch) or branch in (base, "main", "master"):
         raise AgentBoxError("Only the current task's parent branch may be pushed")
     github_origin(root)
     url = effective_push_url(root)
@@ -887,9 +891,19 @@ def push_parent(root, branch, base):
     if state is None or branch == state.default_branch:
         raise AgentBoxError("Cannot establish a safe non-default push branch")
     head = head_sha(root)
+    source, options = "HEAD", ("-u",)
+    if accepted_head is not None:
+        if local_branch_head(root, branch) != accepted_head:
+            raise AgentBoxError("Parent branch moved before publication; inspect the local branch")
+        if state.branch_symbolic:
+            raise AgentBoxError("Cannot publish to a symbolic origin branch")
+        head = source = accepted_head
+        options = ()
+        if state.branch_sha == head:
+            return {"branch": branch, "head": head, "pushed": False}
     if state.branch_exists and state.branch_sha != head and not _is_ancestor(root, state.branch_sha, head):
         raise AgentBoxError("Remote branch diverged; refusing automatic repair")
-    git(root, *_push_config_args(), "push", "-u", "origin", f"HEAD:refs/heads/{branch}", timeout=120)
+    git(root, *_push_config_args(), "push", *options, "origin", f"{source}:refs/heads/{branch}", timeout=120)
     return {"branch": branch, "head": head, "pushed": True}
 
 
@@ -995,13 +1009,33 @@ def advance_local_base(root, base, head, old):
         raise AgentBoxError(f"Cannot fast-forward {base} from the checked scope: {exc}") from None
 
 
+def fast_forward_worktree(root, path, branch, head, old):
+    """Preserve the occupant's branch and index by letting Git perform the fast-forward in place."""
+    try:
+        if repository_root(path, require_inside=True) != path or git_dir(path, common=True) != git_dir(root, common=True):
+            raise AgentBoxError("The registered checkout no longer belongs to this repository")
+        require_clean(path)
+        if current_branch(path) != branch or head_sha(path) != old or not _is_ancestor(root, old, head):
+            raise AgentBoxError("The checked-out branch changed or cannot fast-forward from the accepted base")
+        if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=path).returncode != 1:
+            raise AgentBoxError("The checked-out branch ref is symbolic or unreadable")
+        # Name the same reviewed fork as the direct-ref path so a Done retry can recover it.
+        env = {**os.environ, "GIT_REFLOG_ACTION": _INTEGRATION_REFLOG + old}
+        git(path, "-c", "core.logAllRefUpdates=true", "-c", "submodule.recurse=false",
+            "merge", "--ff-only", "--no-autostash", "--no-squash", "--no-overwrite-ignore", "--", head, environ=env)
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+        raise AgentBoxError(f"Cannot fast-forward {branch} in worktree {path}. {exc} "
+                            "Preserve any changes there, reconcile the checkout and retry from the task worktree") from None
+
+
 def verified_local_integration(root, base, head, old):
     """A retry can use the old diff only if its guarded integration still leads to the current base."""
     log = git(root, "reflog", "show", "--format=%H%x09%gs", f"refs/heads/{base}")
+    action = _INTEGRATION_REFLOG + old
     for line in log.splitlines():
         oid, _, subject = line.partition("\t")
         if oid == head:
-            return subject == _INTEGRATION_REFLOG + old
+            return subject == action or subject.startswith(action + ": ")
         if not _is_ancestor(root, head, oid):
             break
     return False
