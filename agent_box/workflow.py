@@ -54,9 +54,10 @@ from .sessions import SESSION_MARKERS
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
-from .workflow_state import (HANDOFF_DIR_ENV, balance_vendor, checkout_context, checkout_storage_key, family_directory, lock,
-                             managed_checkout_key, managed_storage_key, open_directory, repository_family_key,
-                             scout_slot, scratch, target_lock, task_lock)
+from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, checkout_context,
+                             checkout_storage_key, family_directory, lock, managed_checkout_key,
+                             managed_storage_key, open_directory, repository_family_key, scout_slot,
+                             scratch, target_lock, task_lock, work_lock_held)
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -1347,11 +1348,15 @@ def inspect(root, binding, adapter, task, config, authors=None):
     """Diagnostics can precede begin; acceptance still belongs to a clean task branch."""
     with gw.offline_reads(config.workflow.merge_mode == "local"):
         result = _inspect(root, binding, adapter, task, config, authors)
+        main, worktrees = gw.worktree_inventory(root)
+        result["worktrees"] = inspect_worktrees(root, main, worktrees, task, result["task_branch"], binding.provider)
         if branch := result["task_branch"]:
-            path, ownership = gw.task_worktree(branch, *gw.worktree_inventory(root))
+            path, ownership = gw.task_worktree(branch, main, worktrees)
             if path is not None and (ownership == "managed" or config.workflow.worktrees):
                 result["worktree"] = worktree_status(path, ownership, task.id)
-                if path != root:
+                if ownership == "managed" and gw.worktree_missing(path):
+                    result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(task.id)
+                elif path != root:
                     result["next_step"] = result["worktree"]["continue"]
                     if isinstance(result.get("plan_sync"), dict) and "command" in result["plan_sync"]:
                         # Plan sync reads the checkout it runs in.
@@ -1360,12 +1365,47 @@ def inspect(root, binding, adapter, task, config, authors=None):
         return result
 
 
+def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
+    entries = []
+    common = None
+    for path, branch in worktrees.items():
+        if not gw.is_managed_worktree(main, path, branch):
+            continue
+        if common is None:
+            common = git_dir(root, common=True)
+        # Titles are mutable and some tracker IDs are lossy in a Git ref.
+        # Report an ID only when it can be identified from the branch.
+        match = re.match(r"ab/(\d+)-", branch)
+        if provider == "jira":
+            match = re.match(r"ab/([a-zA-Z][a-zA-Z0-9_]*-\d+)-", branch)
+        ident = task.id if branch == task_branch else match[1] if match else None
+        entry = {"task": ident, "branch": branch, "path": str(path), "status": "unavailable", "work_locked": None}
+        try:
+            entry["work_locked"] = work_lock_held(path, common)
+        except (AgentBoxError, OSError) as exc:
+            entry["lock_error"] = str(exc)
+        try:
+            if gw.worktree_missing(path):
+                entry["status"] = "missing"
+            else:
+                gw.verify_task_worktree(root, path, branch)
+                entry["status"] = "dirty" if gw.worktree_changes(path) else "clean"
+        except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+            entry["error"] = str(exc)
+        entries.append(entry)
+    return entries
+
+
+def missing_worktree_hint(task_id):
+    return f"From an accessible checkout, run agent-box workflow resume {shlex.quote(str(task_id))} --worktree"
+
+
 def worktree_status(path, ownership, task_id):
     command = f"cd {shlex.quote(str(path))} && agent-box workflow inspect {shlex.quote(task_id)}"
     return {"path": str(path), "ownership": ownership, "continue": command}
 
 
-def task_checkout(root, task):
+def task_checkout(root, task, *, allow_missing=False):
     """Resolve only managed checkouts. Unrelated refs need not resolve for read-only commands."""
     main, worktrees = gw.worktree_inventory(root)
     if main is None:
@@ -1382,6 +1422,10 @@ def task_checkout(root, task):
     if matches:
         path, branch = next(iter(matches.items()))
         gw.task_worktree(branch, main, worktrees)  # Check for duplicate Git registrations.
+        if gw.worktree_missing(path):
+            if allow_missing:
+                return root
+            raise AgentBoxError(f"Managed worktree for {branch} is missing at {path}. {missing_worktree_hint(task.id)}")
         gw.verify_task_worktree(root, path, branch)
         return path
     return root
@@ -2365,6 +2409,9 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
                     gw.verify_task_worktree(root, path, name)
                     if name == task_branch:
                         gw.require_clean(path)
+            for name, path in paths.items():
+                if gw.worktree_missing(path):
+                    gw.recover_missing_worktree(root, path, name)
         return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths,
                       preserve_checkout=preserve_checkout)
 
@@ -2451,7 +2498,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
     result = {"task": task.id, "parent": parent.id, "branch": gw.current_branch(task_root), "base": base,
               "integration_target": preview["integration_target"], "task_branch_head": gw.head_sha(task_root),
               "branch_start": start, "parent_branch_start": parent_start if is_child else None, "warnings": warnings}
-    if paths:
+    if paths or preserve_checkout:
         result["worktree"] = worktree_status(task_root, "managed", task.id)
     return result
 
@@ -2496,11 +2543,11 @@ def parser():
                           help="Required: coordinator, worker, reviewer, scout, or sync; never inferred")
     for name in ("begin", "pause", "resume", "inspect", "approve", "delegate", "review", "review-result", "review-budget", "validate", "finish", "pr", "land", "sync"):
         description = {
-            "pause": "Preserve committed task work and return to the base; lifecycle and dependencies stay unchanged",
-            "resume": "Resume existing task branches; refuse lost work instead of recreating it from the base",
+            "pause": "Preserve committed task work in its managed checkout or return a regular checkout to the base",
+            "resume": "Resume verified branches in the task checkout; use --worktree to recreate a missing managed checkout",
             "sync": "Synchronize tracker tasks with a separate agent. Repository access is read-only. "
                     "A managed run may use a scout for an oversized report.",
-            "inspect": "Read branch, acceptance availability, review budget and next step; works before begin or with uncommitted files",
+            "inspect": "Read branch, managed worktrees, acceptance, review budget and next step",
             "delegate": "Run a worker or scout and print its Markdown answer, or return a native handoff when the session's profile runs the pick; "
                         "records nothing. A worker needs the task branch",
             "review": "Apply review policy to the clean task scope and run a required review on the first available "
@@ -2512,6 +2559,7 @@ def parser():
             "finish": "Integrate a subtask into its parent branch and mark the subtask Done. "
                       "For a parent, move it to In review. Landing records Done after merge.",
             "approve": "Record the user's explicit acceptance of the current head instead of a required review",
+            "land": "Inspect or merge the parent, or retry integrated worktree and branch cleanup",
         }.get(name)
         cmd = sub.add_parser(name, **({"help": description, "description": description} if description else {}))
         cmd.add_argument("task", help="Visible number, exact title, task URL or canonical ID" if name == "inspect"
@@ -2541,8 +2589,8 @@ def parser():
             cmd.add_argument("--resume", action="store_true")
         if name in ("begin", "resume"):
             cmd.add_argument("--worktree", action="store_true",
-                             help="Create or reuse a managed task checkout and carry existing workflow records "
-                                  "(requires workflow.worktrees and a branch free of user-owned checkouts)")
+                             help="Reuse or create a managed task checkout, including recovery from a missing directory. "
+                                  "Creating a checkout requires workflow.worktrees")
         if name == "pause":
             cmd.add_argument("--reason", required=True, help="Why work is stopping; human journal only")
             cmd.add_argument("--resume-when", required=True, help="Concrete condition for continuing work")
@@ -2616,7 +2664,7 @@ def _recover_integrated_head(root, config, task, result):
                 path, _ = gw.task_worktree(branch, *gw.worktree_inventory(root))
                 head = gw.local_branch_head(root, branch, required=False)
                 if path is not None and head:
-                    saved = read_evidence(path, task)
+                    saved = read_evidence(root, task)
                     validated = saved.get("head") == head and saved.get("validation", {}).get("exit") == 0
                     if local and gw._is_ancestor(root, head, local):
                         return head if validated else local
@@ -2656,13 +2704,22 @@ def landing(args, root, config, adapter, *, binding=None):
 
 
 def _landing(args, root, config, adapter, *, binding=None):
-    checkout = task_checkout(root, SimpleNamespace(id=args.task))
     inspect_only = args.command == "land" and args.action == "inspect"
+    may_cleanup = args.command == "land" and not inspect_only
+    checkout = task_checkout(root, SimpleNamespace(id=args.task), allow_missing=may_cleanup)
     # Read lifecycle and acceptance from one snapshot inside the action locks.
     with checkout_context(checkout), contextlib.ExitStack() as reserved:
         reserved.enter_context(lock(checkout, "review-budget", task=args.task))
-        reserved.enter_context(lock(checkout, "work"))
+        held_checkout, busy = checkout, None
+        try:
+            reserved.enter_context(lock(checkout, "work"))
+        except BusyWorkflowLock as exc:
+            if not may_cleanup or managed_storage_key(checkout) is None:
+                raise
+            held_checkout, busy = None, exc
         task = adapter.get(args.task)
+        if busy and task.state != "Done":
+            raise busy
         if not inspect_only:
             _require_canonical_task_id(task, args.task)
         elif task.id != args.task:
@@ -2673,19 +2730,23 @@ def _landing(args, root, config, adapter, *, binding=None):
                 result = _landing(canonical, resolved, config, adapter, binding=binding)
                 return report_checkout(result, resolved, root)
             reserved.enter_context(lock(checkout, "review-budget", task=task.id))
-        result = _land_in_checkout(args, checkout, config, adapter, task, binding=binding, reserved=reserved)
+        result = _land_in_checkout(args, checkout, config, adapter, task, binding=binding, reserved=reserved,
+                                   held_checkout=held_checkout)
     return report_checkout(result, checkout, root)
 
 
-def _land_in_checkout(args, root, config, adapter, task, *, binding, reserved):
+def _land_in_checkout(args, root, config, adapter, task, *, binding, reserved, held_checkout):
     merge = args.command == "land" and args.action == "merge"
+    # Git and the accepted task head must remain readable until plan sync saves its request.
+    def schedule_after(done, result, *, retry=False):
+        _schedule_after(root, binding, adapter, config, done, result, retry=retry)
+
     # Every workflow lock is taken without waiting, including the integration target.
     if args.command == "land" and (args.action == "cleanup" or merge and task.state == "Done"):
-        # Merging is idempotent, and a Done parent has only its branches left
-        # to release; each deletion proves integration for itself.
+        # A Done parent can retry cleanup without repeating the integration.
         from .branch_cleanup import retry
-        result = retry(root, config, task, adapter)
-        return _schedule_after(root, binding, adapter, config, task, result, retry=True) if merge else result
+        before_cleanup = (lambda done, result: schedule_after(done, result, retry=True)) if merge else None
+        return retry(root, config, task, adapter, held_checkout=held_checkout, before_cleanup=before_cleanup)
     target = None
     if merge:
         select_base = gw.tracking_base if config.workflow.merge_mode == "local" else gw.default_base
@@ -2697,18 +2758,16 @@ def _land_in_checkout(args, root, config, adapter, task, *, binding, reserved):
         # Local acceptance resolves the recorded base itself; keep it on the reserved ref.
         token = _LOCAL_LANDING_TARGET.set(target)
         try:
-            result = operate(args, root, config, adapter, task)
+            return operate(args, root, config, adapter, task, before_cleanup=schedule_after)
         finally:
             _LOCAL_LANDING_TARGET.reset(token)
-    else:
-        from .github_workflow import operate
-        result = operate(args, root, config, adapter, task, reserved_base=target)
-    return _schedule_after(root, binding, adapter, config, task, result) if merge else result
+    from .github_workflow import operate
+    return operate(args, root, config, adapter, task, reserved_base=target, before_cleanup=schedule_after)
 
 
 def finish(root, config, adapter, task_id, *, binding=None):
     with task_lock(root, task_id, "finish"):
-        checkout = task_checkout(root, SimpleNamespace(id=task_id))
+        checkout = task_checkout(root, SimpleNamespace(id=task_id), allow_missing=True)
         with checkout_context(checkout):
             result = _finish(checkout, config, adapter, task_id, binding=binding)
         return report_checkout(result, checkout, root)
@@ -2716,15 +2775,27 @@ def finish(root, config, adapter, task_id, *, binding=None):
 
 def _finish(root, config, adapter, task_id, *, binding=None):
     # Reserve the integration target only after resolving the parent under the checkout locks.
-    with lock(root, "review-budget", task=task_id), lock(root, "work"), contextlib.ExitStack() as target:
+    with (lock(root, "review-budget", task=task_id), contextlib.ExitStack() as work,
+          contextlib.ExitStack() as target):
+        held_checkout, busy = root, None
+        try:
+            work.enter_context(lock(root, "work"))
+        except BusyWorkflowLock as exc:
+            if managed_storage_key(root) is None:
+                raise
+            held_checkout, busy = None, exc
         task = adapter.get(task_id)
         _require_canonical_task_id(task, task_id)
         if task.parent and task.state == "Done":
-            # An integrated subtask only has its branch left to release.
-            parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
-            result = {"task": task.id, "state": "Done", "parent_branch": info["branch"],
-                      "cleanup": release_branch(root, config, task, current.get("branch"), info["branch"])}
-            return _schedule_after(root, binding, adapter, config, task, result, retry=True)
+            # Integration has already completed, so checkout contention only affects cleanup.
+            _, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
+            result = {"task": task.id, "state": "Done", "parent_branch": info["branch"]}
+            _schedule_after(root, binding, adapter, config, task, result, retry=True)
+            result["cleanup"] = release_branch(root, config, task, current.get("branch"), info["branch"],
+                                               held_checkout=held_checkout)
+            return result
+        if busy:
+            raise busy
         parent, info, current, base = resolve(root, adapter, task, config=config)
         if task.id != parent.id:
             target.enter_context(target_lock(root, info["branch"], task.id, "finish"))
@@ -2745,7 +2816,10 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             if config.workflow.merge_mode == "local":
                 if warning := gw.tracking_base_warning(root, info["base"]):
                     result["warnings"] = [warning]
-            return _schedule_after(root, binding, adapter, config, task, result)
+            _schedule_after(root, binding, adapter, config, task, result)
+            result["cleanup"] = release_branch(root, config, task, current["branch"], info["branch"],
+                                               expected_head=result["integrated_head"], held_checkout=root)
+            return result
         if gw.current_branch(root) != info["branch"]:
             raise AgentBoxError("Switch to the parent branch before finishing parent work")
         require_current_task_base(root, config, task, parent, info, current)
@@ -2770,7 +2844,7 @@ def _finish(root, config, adapter, task_id, *, binding=None):
 
 
 def finish_child(root, config, adapter, task, parent, info, branch, tasks):
-    """Integrate an accepted subtask into its parent branch and release the branch it used."""
+    """Integrate an accepted subtask into its parent branch and record Done."""
     gw.require_clean(root)
     base = info["branch"]
     current = gw.current_branch(root)
@@ -2848,20 +2922,19 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
         if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head:
             raise AgentBoxError("Child or parent head changed during publication; inspect before completion")
     adapter.set_state(task, "Done")
-    result["cleanup"] = release_branch(root, config, task, branch, base, expected_head=head)
     from .branch_cleanup import discard_review_streams
     return discard_review_streams(result, root, task)
 
 
-def release_branch(root, config, task, branch, base, *, expected_head=None):
+def release_branch(root, config, task, branch, base, *, expected_head=None, held_checkout=None):
     """Return the branch a finished subtask used; its work is in the parent branch now.
 
     Deleting a branch stays the opt-in the cleanup settings describe, here as
     much as at landing: a user who keeps task branches keeps these too.
     """
-    from .branch_cleanup import _cleanup_branch
+    from .branch_cleanup import cleanup_child
 
-    return _cleanup_branch(root, config, task, branch=branch, base=base, expected_head=expected_head)
+    return cleanup_child(root, config, task, branch, base, expected_head=expected_head, held_checkout=held_checkout)
 
 
 def native_candidate_limitation(candidate, role=None):
@@ -3624,22 +3697,30 @@ def _start(args, root, binding, config, adapter, task):
         task_ids = sorted({task.id, parent.id})
         for ident in task_ids:
             locks.enter_context(task_lock(root, ident, operation, holder_task=task.id))
-        with contextlib.ExitStack() as starting:
+        worktree = args.worktree
+        if args.command == "resume" and not worktree:
+            root = task_checkout(root, task)
+        if worktree and not config.workflow.worktrees:
+            existing = task_checkout(root, task, allow_missing=True)
+            if not managed_storage_key(existing) or not (gw.current_branch(existing) or "").startswith(gw.branch_prefix(task.id)):
+                raise AgentBoxError("Enable Workflow → Git worktrees in agent-box config to create a managed checkout")
+            root, worktree = existing, False
+        with checkout_context(root), contextlib.ExitStack() as starting:
             for ident in task_ids:
                 starting.enter_context(lock(root, "review-budget", task=ident))
-            if not args.worktree:
+            if not worktree:
                 starting.enter_context(lock(root, "work"))
             task = adapter.get(task.id)
             if args.command == "resume":
                 from .workflow_pause import resume
-                result = resume(root, adapter, task, config=config, reserved_parent=parent.id, worktree=args.worktree)
+                result = resume(root, adapter, task, config=config, reserved_parent=parent.id, worktree=worktree)
             else:
                 result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id,
-                               worktree=args.worktree)
+                               worktree=worktree)
             result["configuration"] = configuration_summary(config)
         if sync_enabled:
             from .plan_sync import schedule
-            checkout = Path(result["worktree"]["path"]) if args.worktree else root
+            checkout = Path(result["worktree"]["path"]) if "worktree" in result else root
             with checkout_context(checkout):
                 result["plan_sync"] = schedule(checkout, binding, adapter, config, adapter.get(task.id), "before",
                                                head=result["task_branch_head"])
@@ -3672,7 +3753,8 @@ def _approve(root, config, adapter, task_id, reason):
     return {"task": task.id, "human_acceptance": saved["human_acceptance"]}
 
 
-TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "validate", "delegate", "finish", "pr", "land"}
+TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "validate", "delegate", "finish",
+                          "pr", "land", "pause"}
 
 
 def dispatch(args):
@@ -3681,19 +3763,20 @@ def dispatch(args):
     if args.command == "behavior":
         from .workflow_behavior import describe
         return describe(effective_config(include_project=False), args.role)
-    invocation = repository_root() if args.command in TASK_CHECKOUT_COMMANDS | {"delegate-result"} else None
+    routes_checkout = args.command in TASK_CHECKOUT_COMMANDS | {"delegate-result"} or (
+        args.command == "resume" and not args.worktree)
+    invocation = repository_root() if routes_checkout else None
     root = invocation
     if args.command == "delegate-result" and args.mcode_scout is not None:
         from .mcode_scout import result_checkout
         root = result_checkout(args.mcode_scout, invocation)
     elif invocation is not None and args.task:
-        root = task_checkout(invocation, SimpleNamespace(id=args.task))
+        allow_missing = args.command == "finish" or args.command == "land" and args.action in ("merge", "cleanup")
+        root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing)
     routed = root != invocation
     config = effective_config(project_root=root) if routed else effective_config()
     if not config.workflow.enabled:
         raise AgentBoxError("Enable workflow in agent-box config first")
-    if args.command in ("begin", "resume") and args.worktree and not config.workflow.worktrees:
-        raise AgentBoxError("Enable Workflow → Git worktrees in agent-box config to use --worktree")
     errors = config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate()
     if errors:
         raise AgentBoxError("; ".join(errors))
@@ -3736,14 +3819,18 @@ def dispatch(args):
     task = adapter.get(args.task)
     if args.command == "pause":
         from . import workflow_pause
-        with task_lock(root, task.id, "pause"), lock(root, "review-budget", task=task.id), lock(root, "work"):
-            task = adapter.get(task.id)
-            return workflow_pause.pause(root, adapter, task,
-                                        push=config.workflow.pause_push if args.push is None else args.push,
-                                        reason=args.reason, resume_when=args.resume_when,
-                                        local_mode=config.workflow.merge_mode == "local")
+        with task_lock(root, task.id, "pause"):
+            root = task_checkout(root, task)
+            with checkout_context(root), lock(root, "review-budget", task=task.id), lock(root, "work"):
+                task = adapter.get(task.id)
+                result = workflow_pause.pause(root, adapter, task,
+                                              push=config.workflow.pause_push if args.push is None else args.push,
+                                              reason=args.reason, resume_when=args.resume_when,
+                                              local_mode=config.workflow.merge_mode == "local")
+            return report_checkout(result, root, invocation)
     if args.command in ("begin", "resume"):
-        return _start(args, root, binding, config, adapter, task)
+        result = _start(args, root, binding, config, adapter, task)
+        return report_checkout(result, Path(result["worktree"]["path"]), invocation or root) if "worktree" in result else result
     if args.command == "approve":
         return _approve(root, config, adapter, task.id, args.reason)
     raise AgentBoxError("Unknown workflow command")

@@ -34,17 +34,17 @@ def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=Non
             "again after resolving the publication failure") from None
 
 
-def operate(args, root, config, adapter, task):
+def operate(args, root, config, adapter, task, *, before_cleanup=None):
     """Consume the fresh task while workflow.landing owns the acceptance locks."""
     if args.command == "pr":
         raise AgentBoxError("Pull requests are unavailable in local merge mode")
     if getattr(args, "method", None) is not None:
         raise AgentBoxError("--method is incompatible with local merge mode; local merge is fast-forward-only")
     with gw.offline_reads(args.action == "inspect"):
-        return _operate(args, root, config, adapter, task)
+        return _operate(args, root, config, adapter, task, before_cleanup=before_cleanup)
 
 
-def _operate(args, root, config, adapter, task):
+def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     from .workflow import (acceptance_reasons, configuration_summary, delta_review, diff_stats,
                            evidence, integrated_local_evidence, read_evidence,
                            review_reasons, resolve, scope_fingerprint)
@@ -169,4 +169,5 @@ def _operate(args, root, config, adapter, task):
               "merge": {"base": base, "head": task_head}, "publication": publication}
     if warning:
         result["warnings"] = [warning]
-    return after_done(result, root, config, task, adapter, branch=branch, base=base, expected_head=task_head)
+    return after_done(result, root, config, task, adapter, before_cleanup=before_cleanup,
+                      branch=branch, base=base, expected_head=task_head)

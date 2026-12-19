@@ -68,7 +68,7 @@ def managed_storage_key(root, *, common_dir=None, environ=None):
 
     main, worktrees = worktree_inventory(root, environ=environ)
     branch = worktrees.get(root)
-    if branch is None or not re.fullmatch(r"ab/[a-zA-Z0-9_-]+-.*", branch):
+    if branch is None:
         return None
     path, ownership = task_worktree(branch, main, worktrees)
     if path != root or ownership != "managed":
@@ -278,6 +278,24 @@ def balance_vendor(role, tier, weights):
         return winner
 
 
+class BusyWorkflowLock(AgentBoxError):
+    """A live operation still owns the reservation."""
+
+
+def work_lock_held(scope, common_dir, *, state=None):
+    state = state or WORKFLOW_STATE
+    key = managed_checkout_key(scope, common_dir)
+    path = scratch(state, key) / f".{_lock_path(state, scope, 'work').name}"
+    try:
+        with _open_lock(path, read_only=True, create=False) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
 @contextmanager
 def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None, task=None):
     """Yield all locked descriptors so a child can retain the same reservation.
@@ -315,7 +333,7 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
                 reason += (". A managed worker can still hold the lock after its launcher exits. "
                            "Wait for the original execution if available. Once the lock is free, inspect the checkout "
                            "and reconcile any changes before delegating again.")
-            raise AgentBoxError(reason) from None
+            raise BusyWorkflowLock(reason) from None
         yield tuple(descriptors)
 
 

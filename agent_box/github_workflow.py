@@ -228,7 +228,7 @@ def merged_review_evidence(root, task, review, current, repo, pr):
     return {**saved, "head": head, "base_head": fork}, reasons
 
 
-def operate(args, root, config, adapter, task, *, reserved_base=None):
+def operate(args, root, config, adapter, task, *, reserved_base=None, before_cleanup=None):
     """Consume the fresh task while workflow.landing owns the acceptance locks."""
     from .workflow import evidence, resolve, scope, tree
 
@@ -239,7 +239,7 @@ def operate(args, root, config, adapter, task, *, reserved_base=None):
     if args.command == "pr":
         tasks = tree(adapter, task)
         saved = evidence(root, task, scope(root, info["base"]), info["base"])
-    return _operate(args, root, config, adapter, task, parent, info, saved, tasks)
+    return _operate(args, root, config, adapter, task, parent, info, saved, tasks, before_cleanup=before_cleanup)
 
 
 def _landing_tasks(root, adapter, task_id, info, *, states=("In review",)):
@@ -280,7 +280,7 @@ def closing_references(adapter, body):
     return [match.group(0) for match in CLOSING.finditer(body() if callable(body) else body or "")]
 
 
-def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
+def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, before_cleanup=None):
     from .workflow import (delta_review, evidence, final_review_status, integrated_parent,
                            review_route, save_evidence, scope)
     from .workflow_state import managed_storage_key
@@ -392,7 +392,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         return after_done({"task": task.id, "state": "Done", "integrated_head": pr["headRefOid"],
                            "merge": pr["mergeCommit"], "url": pr["url"]},
                           root, config, task, adapter, branch=info["branch"], base=info["base"],
-                          expected_head=pr["headRefOid"])
+                          expected_head=pr["headRefOid"], before_cleanup=before_cleanup)
     feedback = threads(root, repo, pr["number"])
     if args.action == "inspect":
         comments = gh(root, "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr['number']}/comments", json_output=True)
@@ -446,4 +446,4 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     return after_done({"task": task.id, "state": "Done", "integrated_head": merged["headRefOid"],
                        "url": merged["url"], "merge": merged["mergeCommit"]},
                       root, config, task, adapter, branch=info["branch"], base=info["base"],
-                      expected_head=merged["headRefOid"])
+                      expected_head=merged["headRefOid"], before_cleanup=before_cleanup)

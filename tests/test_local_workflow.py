@@ -971,7 +971,7 @@ class LocalLandTests(LandingCase):
         self.adapter.get.assert_called_once_with("7")
 
     def test_done_land_recovers_sync_at_the_validated_task_head_after_local_base_advances(self):
-        """A recovered after request must still run from the landed parent's worktree."""
+        """Persist the accepted source head before removing the landed parent's checkout."""
         user_checkout = self.move_parent_to_managed_worktree()
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
@@ -986,6 +986,7 @@ class LocalLandTests(LandingCase):
                 workflow.landing(workflow.parser().parse_args(["land", "7", "merge"]), user_checkout,
                                  self.config, self.adapter, binding=BINDING)
         self.assertEqual(self.parent.state, "Done")
+        self.assertTrue(self.root.is_dir())
         self.assertEqual(gw.head_sha(user_checkout), self.saved["head"])
         gw.git(user_checkout, "commit", "--allow-empty", "-m", "another parent's landing")
         self.assertNotEqual(gw.head_sha(user_checkout), self.saved["head"])
@@ -998,9 +999,14 @@ class LocalLandTests(LandingCase):
         self.assertEqual((request["status"], request["event"], request["head"]),
                          ("REQUIRED", "after", self.saved["head"]))
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(self.root.exists())
+        self.root = user_checkout
         with routing_session("codex"):
             opened = self.dispatch(["sync", "7", "--native", "--event", "after"])
-        self.assertEqual((opened["status"], opened["head"]), ("NATIVE", self.saved["head"]))
+        # The removed worktree leaves the user checkout, whose later commit contains the request head.
+        self.assertEqual((opened["status"], opened["head"]), ("NATIVE", gw.head_sha(user_checkout)))
+        self.assertTrue(gw._is_ancestor(user_checkout, self.saved["head"], opened["head"]))
 
     def test_snapshot_write_failure_stops_before_git_mutation(self):
         """A tracker failure must never strand a merge without its acceptance snapshot."""
@@ -1252,13 +1258,15 @@ class LocalPushTests(LandingCase):
 
         self.assertEqual(result["state"], "Done")
         self.assertEqual(result["publication"]["status"], "published")
-        self.assertIn("Preserving the current branch", result["cleanup"]["local"]["reason"])
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertEqual(result["cleanup"]["local"]["status"], "deleted")
         self.assertEqual(gw.current_branch(user_checkout), "main")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["head"])
         self.assertEqual((user_checkout / "change.py").read_text(), "value = 1\n")
         self.assertEqual(gw.worktree_changes(user_checkout), [])
-        self.assertEqual(self.remote_head(), self.saved["head"])
-        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(gw.remote_branch_head(user_checkout, "main"), self.saved["head"])
+        self.assertIsNone(gw.local_branch_head(user_checkout, self.info["branch"], required=False))
+        self.assertFalse(self.root.exists())
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
     def test_managed_land_names_an_unreachable_base_checkout_for_retry(self):
@@ -1291,12 +1299,13 @@ class LocalPushTests(LandingCase):
         result = self.dispatch(["land", "7", "merge"])
 
         self.assertEqual(result["state"], "Done")
-        self.assertEqual(gw.local_branch_head(self.root, "main"), self.saved["head"])
-        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(gw.local_branch_head(user_checkout, "main"), self.saved["head"])
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(self.root.exists())
         self.assertEqual(gw.current_branch(user_checkout), "unrelated")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
         self.assertEqual(note.read_text(), "user edit\n")
-        self.assertEqual(self.remote_head(), self.saved["base_head"])
+        self.assertEqual(gw.remote_branch_head(user_checkout, "main"), self.saved["base_head"])
 
     def test_managed_land_publishes_with_a_dirty_user_base_and_reports_it_behind(self):
         """A publish-only landing preserves a dirty checkout, including an obstructing untracked file."""
@@ -1439,7 +1448,8 @@ class LocalPushTests(LandingCase):
             integrate.assert_called_once()
 
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", self.saved["head"]))
-        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(self.root.exists())
         self.assertEqual(gw.current_branch(user_checkout), "main")
 
     def test_retry_completes_after_another_parent_landed_on_top(self):
@@ -1481,8 +1491,8 @@ class LocalPushTests(LandingCase):
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
         self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": accepted})
         self.assertNotIn("warnings", result)
-        self.assertEqual(gw.git(self.root, "show-ref"), refs)
-        self.assertEqual(self.remote_head(), accepted)
+        self.assertEqual(gw.git(user_checkout, "show-ref"), refs)
+        self.assertEqual(gw.remote_branch_head(user_checkout, "main"), accepted)
 
     def test_enabled_publishes_exact_base_without_task_tags_or_github(self):
         """Local transport needs no GitHub integration and publishes only accepted main."""

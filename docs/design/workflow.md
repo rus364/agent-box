@@ -78,12 +78,21 @@ Pause and resume reuse Git namespaces and tracker ownership, with no persisted
 pause-state schema or machine-readable tracker comments. Pause deliberately
 does not change lifecycle: blocking/deferral requires a separate explicit user
 decision. Its optional checkpoint publication freezes the push URL and object
-IDs, uses non-force explicit refs, and verifies live remote heads before
-switching. Failures may leave a published checkpoint or a switched checkout;
-neither case erases task refs, and retries read current Git/tracker state.
-Resume fetches missing remote objects without applying ambient fetch mappings,
-creates only branches backed by verified existing commits, and invokes begin
-with existing-only branch switching. It never recreates lost work from base.
+IDs, uses non-force explicit refs, and verifies live remote heads. A regular
+checkout returns to the base. A paused managed checkout keeps its branch,
+as it does after cancellation or a crash. Retries read Git and tracker state
+because a checkpoint or journal entry may already exist. Plain resume finds
+the registered task checkout. Resume fetches missing remote objects without
+applying ambient fetch mappings and invokes begin with existing-only branch
+switching. Every restored branch comes from a verified existing commit.
+
+For `--worktree` recovery, begin or resume reserves the planned checkout's
+work lock, verifies ownership and the surviving branch, and removes the
+specific missing Git registration before opening the checkout. Git's
+repository-wide prune could also remove stale registrations owned by the
+user. A moved checkout can be reconnected with `git worktree repair PATH`.
+Turning off `workflow.worktrees` prevents creating or recreating checkouts
+while existing managed worktrees remain usable.
 
 ## Roles and delegation
 
@@ -206,7 +215,10 @@ Task commands resolve a managed checkout from Git's registered worktrees and
 the task branch namespace before checking Git state or running task commands.
 Validation runs with that checkout as cwd. Workflow inputs supplied as CLI
 paths, such as a review answer or PR body, are relative to the invocation
-directory. Native handoffs also name the resolved checkout.
+directory. Native handoffs also name the resolved checkout. Inspect lists the
+family's managed worktrees with their branch, path, status and work lock.
+A missing directory can still have a held lock because its lock lives in the
+shared workflow state.
 
 The family grant contains `evidence/` (including branch provenance),
 `review-budgets/`, `review-inputs/`, `review-results/` and `plan-sync/`.
@@ -555,6 +567,16 @@ records the verdict without provider usage or reviewer wall time.
 
 ## Branch cleanup
 
+- Finish and landing attempt managed worktree removal before optional ref
+  deletion. They reuse the integration proof below and require an owned
+  registration, an unchanged branch tip, a clean checkout, and its work
+  reservation. Ignored files, an unfinished Git operation and index flags
+  that can hide local changes preserve the checkout. Non-force Git removal
+  checks the registration, Git lock and final working tree state.
+- The invocation directory and current directories of visible host processes
+  protect live checkouts. A workspace container cannot verify processes
+  outside its namespace and reports a host retry. `land PARENT cleanup`
+  retries managed worktree and branch cleanup over the live hierarchy.
 - Candidates come from each task's namespace in Git (and live origin refs for
   remote cleanup), never guessed from titles. Ambiguous names, symbolic refs,
   the base, the current branch and branches used by any worktree — including

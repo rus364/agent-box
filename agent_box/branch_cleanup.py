@@ -1,10 +1,16 @@
 """Optional task-tree cleanup with live integration proof for every ref it deletes."""
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
+from contextlib import nullcontext
+from pathlib import Path
 
 from . import git_workflow as gw
 from .errors import AgentBoxError
+from .repo_binding import git_dir
+from .workflow_state import lock, managed_checkout_key
 
 
 def _local_refs(root, prefix):
@@ -202,11 +208,118 @@ def _cleanup_branch(root, config, task, *, branch=None, base=None, expected_head
     return result
 
 
-def cleanup(root, config, task, adapter, **identity):
+def _require_idle_worktree(path, config):
+    cwd = Path.cwd()
+    if cwd.is_relative_to(path):
+        raise AgentBoxError("Leave the task checkout before retrying")
+    if getattr(config, "_session_container", False):
+        raise AgentBoxError("Retry on the host to check for sessions outside this container")
+
+    # The caller can only prove that a checkout is idle from the host PID namespace.
+    # Processes whose cwd is unreadable (non-dumpable desktop daemons, other users)
+    # are skipped: failing closed on them would keep every worktree on a desktop,
+    # and the checkout is clean and integrated, so removal loses no work.
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            cwd = Path(os.readlink(entry / "cwd"))
+        except OSError:
+            continue
+        if cwd.is_relative_to(path):
+            raise AgentBoxError(f"Process {entry.name} is using the checkout; leave it or stop that session")
+
+
+def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=None,
+                      branch=None, base=None, expected_head=None, merged=None, exact=True, preserve_reason=None):
+    prefix = gw.branch_prefix(task.id)
+    candidates = {path: ref for path, ref in worktrees.items() if ref.startswith(prefix)}
+    if not candidates:
+        return None
+    outcome = {"status": "preserved", "retry": f"cd {shlex.quote(str(root))} && agent-box workflow {retry}"}
+    if len(candidates) != 1:
+        return {**outcome, "reason": "Several managed checkouts claim this task; reconcile their branches and worktrees"}
+    path, registered = next(iter(candidates.items()))
+    outcome.update(path=str(path), branch=registered)
+    try:
+        if preserve_reason:
+            raise AgentBoxError(preserve_reason)
+        common = git_dir(root, common=True)
+        reservation = (nullcontext() if path == held_checkout else
+                       lock(path, "work", managed_key=managed_checkout_key(path, common)))
+        with reservation:
+            main, live = gw.worktree_inventory(root)
+            if gw.task_worktree(registered, main, live) != (path, "managed"):
+                raise AgentBoxError("Worktree ownership changed; inspect the registered paths")
+            if gw.worktree_missing(path):
+                command = f"git worktree remove -- {shlex.quote(str(path))}"
+                raise AgentBoxError("Registered directory is missing. Reconnect a moved checkout with "
+                                    f"git worktree repair NEW_PATH. If the directory is gone, verify its branch and run {command}")
+            gw.verify_task_worktree(root, path, registered)
+            local, names = _local_refs(root, prefix)
+            names.update(name for name in (branch, registered) if name)
+            if names != {registered} or registered not in local:
+                raise AgentBoxError("Task branch is missing or ambiguous; reconcile the task refs")
+            head, symbolic = local[registered]
+            recorded = (gw.tracking_base(root, allow_missing=True) if config.workflow.merge_mode == "local" else None)
+            default = recorded or gw.default_base(root)
+            target = base or default
+            if symbolic or registered in (target, default) or expected_head is not None and head != expected_head:
+                raise AgentBoxError("Task branch is symbolic, is the integration target, or moved after integration")
+            merged_head = merged() if merged is not None else None
+            _integrated_head(root, head, target, merged_head, exact=exact)
+            gw.require_clean(path)
+            if gw.git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"):
+                raise AgentBoxError("Preserve ignored files outside the checkout before retrying")
+            flags = gw.git(path, "ls-files", "-v", "-z", raw=True).split(b"\0")
+            if any(row[:1].islower() or row.startswith(b"S ") for row in flags):
+                raise AgentBoxError("Review paths marked assume-unchanged or skip-worktree before retrying")
+            metadata = git_dir(path)
+            if any((metadata / name).exists() for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                                                            "BISECT_START", "sequencer", "rebase-merge", "rebase-apply")):
+                raise AgentBoxError("Finish the Git operation in the checkout before retrying")
+            if gw.local_branch_head(root, registered) != head:
+                raise AgentBoxError("Task branch moved during cleanup")
+            _integrated_head(root, head, target, merged_head, exact=exact)
+            _require_idle_worktree(path, config)
+            gw.git(root, "worktree", "remove", "--", path)
+        return {"status": "removed", "path": str(path), "branch": registered}
+    except Exception as exc:
+        # Completion has already changed tracker state. Report a retry even
+        # when a filesystem check or Git transport fails unexpectedly.
+        return {**outcome, "reason": str(exc)}
+
+
+def cleanup_context(root):
+    """Use a stable checkout for cleanup that can remove the task's checkout."""
+    main, inventory = gw.worktree_inventory(root)
+    worktrees = {path: branch for path, branch in inventory.items() if gw.is_managed_worktree(main, path, branch)}
+    return (main if root in worktrees else root), worktrees
+
+
+def cleanup_child(root, config, task, branch, base, *, expected_head=None, held_checkout=None):
+    retry = f"finish {shlex.quote(str(task.id))}"
+    try:
+        root, worktrees = cleanup_context(root)
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+        return {"worktree": {"status": "preserved", "reason": str(exc), "retry": f"agent-box workflow {retry}"}}
+    identity = {"branch": branch, "base": base, "expected_head": expected_head}
+    reason = "The parent branch is missing; try land cleanup on the Done parent" if base is None else None
+    outcome = _cleanup_worktree(root, config, task, worktrees, retry=retry, held_checkout=held_checkout,
+                                preserve_reason=reason, **identity)
+    result = _cleanup_branch(root, config, task, **identity)
+    if outcome is not None:
+        result["worktree"] = outcome
+    return result
+
+
+def cleanup(root, config, task, adapter, *, worktrees=None, held_checkout=None, **identity):
     """Discover only live descendants and isolate optional failures from Done."""
     descendants = []
     discovery_error = None
-    if config.workflow.cleanup_local_branches or config.workflow.cleanup_remote_branches:
+    branches_enabled = config.workflow.cleanup_local_branches or config.workflow.cleanup_remote_branches
+    worktrees = worktrees or {}
+    if branches_enabled or worktrees:
         try:
             from .workflow import tree
             tasks = tree(adapter, adapter.get(task.id))
@@ -230,15 +343,24 @@ def cleanup(root, config, task, adapter, **identity):
             resolved = True
         return merged_head
 
+    retry = f"land {shlex.quote(str(task.id))} cleanup"
+
+    def release(item, **options):
+        worktree = _cleanup_worktree(root, config, item, worktrees, retry=retry, held_checkout=held_checkout,
+                                     merged=merged, **options)
+        outcome = _cleanup_branch(root, config, item, merged=merged, **options)
+        if worktree is not None:
+            outcome["worktree"] = worktree
+        return outcome
+
+    # Each task must still prove its own head, even when a sibling succeeded.
     outcomes = []
-    # Each ref has independent deletion and lease checks, so one failure cannot
-    # prevent sibling cleanup; an unfinished subtask keeps its branch either way.
     for child in descendants:
         reason = f"Task {child.id} is {child.state}, not Done" if child.state != "Done" else None
-        outcome = _cleanup_branch(root, config, child, base=identity.get("base"),
-                                  merged=merged, exact=False, preserve_reason=reason)
-        outcomes.append({"task": child.id, **outcome})
-    result = _cleanup_branch(root, config, task, merged=merged, **identity)
+        outcome = release(child, base=identity.get("base"), exact=False, preserve_reason=reason)
+        if branches_enabled or "worktree" in outcome:
+            outcomes.append({"task": child.id, **outcome})
+    result = release(task, **identity)
     result.update(scope="parent and descendant task branches", descendants=outcomes)
     if discovery_error is not None:
         result["descendants_error"] = discovery_error
@@ -259,15 +381,34 @@ def discard_review_streams(result, root, task):
     return result
 
 
-def after_done(result, root, config, task, adapter, **identity):
+def _completion_cleanup(root, config, task, adapter, *, held_checkout, retry=False, **identity):
+    try:
+        root, worktrees = cleanup_context(root)
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+        return {"worktree": {"status": "preserved", "reason": str(exc),
+                             "retry": f"agent-box workflow land {shlex.quote(str(task.id))} cleanup"}}
+    if (worktrees or config.workflow.cleanup_local_branches or config.workflow.cleanup_remote_branches
+            or retry):
+        return cleanup(root, config, task, adapter, worktrees=worktrees, held_checkout=held_checkout, **identity)
+    return None
+
+
+def after_done(result, root, config, task, adapter, *, before_cleanup=None, **identity):
     discard_review_streams(result, root, task)
-    if config.workflow.cleanup_local_branches or config.workflow.cleanup_remote_branches:
-        result["cleanup"] = cleanup(root, config, task, adapter, **identity)
+    if before_cleanup is not None:
+        before_cleanup(task, result)
+    outcome = _completion_cleanup(root, config, task, adapter, held_checkout=root, **identity)
+    if outcome is not None:
+        result["cleanup"] = outcome
     return result
 
 
-def retry(root, config, task, adapter):
-    """Retry parent cleanup with the fresh task and locks owned by workflow.landing."""
+def retry(root, config, task, adapter, *, held_checkout=None, before_cleanup=None):
+    """Retry parent cleanup with the fresh task locked by workflow.landing."""
     if task.parent or task.state != "Done":
         raise AgentBoxError("Cleanup requires a Done parent task; complete the merge with workflow land ID merge")
-    return {"task": task.id, "state": "Done", "cleanup": cleanup(root, config, task, adapter)}
+    result = {"task": task.id, "state": "Done"}
+    if before_cleanup is not None:
+        before_cleanup(task, result)
+    result["cleanup"] = _completion_cleanup(root, config, task, adapter, held_checkout=held_checkout, retry=True)
+    return result

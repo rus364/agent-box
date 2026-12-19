@@ -78,11 +78,32 @@ Routed commands read the tracker binding and project settings from the task
 checkout, with the session's launch options. Subtask finish and local land
 need access to the integration target's checkout to fast-forward it in place.
 
-Turning off **Git worktrees** blocks new uses of `--worktree`. Commands
-continue to route to existing managed checkouts.
-Pausing and cleaning up managed worktrees are still unsupported. Commit the
-work, remove the worktree with `git worktree remove PATH` and continue in a
-single checkout for those steps.
+Turning off **Git worktrees** blocks checkout creation. Existing managed
+checkouts still support pause, resume, finish and landing. The `worktrees`
+field in `workflow inspect TASK` lists the family's managed checkouts with
+their branch, path, status and work lock. If a checkout was moved by hand,
+verify its location and reconnect it with `git worktree repair PATH`.
+When a managed directory is gone and its local task branch survives, begin
+or resume with `--worktree` clears just that stale Git registration and
+recreates the checkout from the branch. A Git worktree lock requires
+inspection before recovery.
+
+### Stopping and resuming work
+
+Commit intended task work in the task checkout and preserve unrelated edits.
+Run `agent-box workflow pause TASK --reason TEXT --resume-when TEXT` from
+any checkout in the family for a managed task. Pause keeps the worktree on
+its branch and leaves other checkouts alone. In a regular checkout it
+switches the clean checkout to the base. Lifecycle, assignment and
+dependencies stay as they were. Pass `--push` to publish and verify the
+checkpoint or `--no-push` to preserve it locally.
+
+Cancellation and a crash leave the checkout and branch in place. A managed
+worker can retain the work lock after its launcher exits. Wait for the lock
+to clear, inspect the files and branches, then run `agent-box workflow resume
+TASK` to reuse the managed checkout or add `--worktree` to recreate a missing
+one from verified work. After a failed pause, check Git and the journal
+before retrying because publication or the comment may already have succeeded.
 
 ## How work flows
 
@@ -925,8 +946,18 @@ head before it continues with publication.
 ```bash
 agent-box workflow land PARENT inspect    # derived refs and blockers
 agent-box workflow land PARENT merge      # idempotent: rerun after any failure
-agent-box workflow land PARENT cleanup    # retry branch cleanup only
+agent-box workflow land PARENT cleanup    # retry worktree and branch cleanup
 ```
+
+**Managed checkout cleanup.** After subtask finish or parent landing, the
+workflow removes an agent-box-owned worktree when it proves the branch was
+integrated and the checkout is clean and idle. Ignored files, Git worktree
+locks, active work locks and sessions in the checkout also protect it. If
+cleanup preserves a worktree, the result gives the reason and a retry
+command. Leave the checkout before retrying. Run cleanup from the host when
+a workspace container cannot check other sessions. Retry parent and Done
+descendant worktrees with `workflow land PARENT cleanup`, or a finished
+subtask with `workflow finish TASK`.
 
 **Branch cleanup.** `workflow.cleanup_local_branches` and
 `workflow.cleanup_remote_branches` (both off by default) delete the parent's
@@ -940,7 +971,7 @@ expected. A cleanup failure never undoes the merge or Done.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
-| `workflow.worktrees` | off | Allow managed task checkouts via `begin --worktree` and `resume --worktree`, including parallel work on unblocked siblings |
+| `workflow.worktrees` | off | Allow creating managed task checkouts via `begin --worktree` and `resume --worktree`, including parallel work on unblocked siblings |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
 | `workflow.pause_push` | off | Publish and verify unfinished task branches on an explicit pause |

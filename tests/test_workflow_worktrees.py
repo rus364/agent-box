@@ -1,5 +1,7 @@
 """Managed worktree commands use real Git and a simulated tracker."""
 import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -918,3 +920,205 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIsNone(outside["validation"])
         self.assertEqual(self.dispatch("inspect", "7", cwd=target)["validation"]["exit"], 0)
         self.assertEqual(workflow.read_evidence(self.root, self.parent)["validation"]["exit"], 0)
+
+    def test_pause_and_plain_resume_route_to_the_child_even_after_disabling_creation(self):
+        """An occupied base and parent stay checked out while the child is paused and resumed."""
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        parent, _ = gw.task_worktree(gw.branch_name(self.parent), *gw.worktree_inventory(self.root))
+        head = self.commit(target, "checkpoint", "committed work")
+        other = self.child("9", "Unstarted sibling")
+        self.config.workflow.worktrees = False
+
+        paused = self.dispatch("pause", child.id, "--reason", "Interrupted", "--resume-when", "Ready")
+        self.assertEqual(paused["checkout"], str(target))
+        self.assertIn("Kept the managed checkout", self.adapter.comment.call_args.args[1])
+        self.assertEqual(child.state, "In progress")
+
+        for flags in ((), ("--worktree",)):
+            resumed = self.dispatch("resume", child.id, *flags)
+            self.assertEqual((resumed["checkout"], resumed["task_branch_head"]), (str(target), head))
+        with self.assertRaisesRegex(AgentBoxError, "Enable.*Git worktrees"):
+            self.dispatch("begin", other.id, "--worktree")
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.assertEqual(gw.current_branch(parent), gw.branch_name(self.parent))
+        self.assertEqual(gw.current_branch(target), gw.branch_name(child))
+
+    def test_missing_registration_recovery_leaves_unrelated_stale_worktrees_alone(self):
+        """Recovery reopens the verified head without a repository-wide prune or new evidence store."""
+        target = Path(self.begin()["worktree"]["path"])
+        tip = self.commit(target, "checkpoint", "committed work")
+        self.validate(self.parent, target)
+        evidence = workflow.read_evidence(target, self.parent)
+        user_tree = self.directory / "missing user worktree"
+        gw.git(self.root, "worktree", "add", "--detach", user_tree, "main")
+        shutil.rmtree(user_tree)
+
+        for command in (("resume", "7", "--worktree"), ("begin", "7", "--resume", "--worktree")):
+            with self.subTest(command=command):
+                shutil.rmtree(target)
+                inspection = self.dispatch("inspect", "7")
+                self.assertEqual(inspection["worktrees"], [
+                    {"task": "7", "branch": gw.branch_name(self.parent), "path": str(target),
+                     "status": "missing", "work_locked": False}
+                ])
+                self.assertIn("resume 7 --worktree", inspection["next_step"])
+                self.assertEqual(self.dispatch(*command)["worktree"]["path"], str(target))
+                self.assertEqual(gw.head_sha(target), tip)
+                self.assertEqual(workflow.read_evidence(target, self.parent), evidence)
+                self.assertIn(user_tree, gw.worktree_inventory(self.root)[1])
+
+    def test_resume_preserves_a_missing_registration_held_by_a_surviving_worker(self):
+        """An inherited work lock fences recreation even after the launcher closes its descriptor."""
+        target = Path(self.begin()["worktree"]["path"])
+        with workflow_state.lock(target, "work") as fds:
+            worker = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                      stdin=subprocess.PIPE, pass_fds=fds)
+        with worker:
+            try:
+                shutil.rmtree(target)
+                entry, = self.dispatch("inspect", "7")["worktrees"]
+                self.assertEqual(entry["status"], "missing")
+                self.assertTrue(entry["work_locked"])
+                with self.assertRaisesRegex(AgentBoxError, "managed worker can still hold the lock"):
+                    self.dispatch("resume", "7", "--worktree")
+                self.assertIn(target, gw.worktree_inventory(self.root)[1])
+            finally:
+                worker.communicate(timeout=10)
+        self.assertEqual(self.dispatch("resume", "7", "--worktree")["worktree"]["path"], str(target))
+
+    def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
+        """An integrated child releases its worktree and branch even after creation is disabled."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.cleanup_local_branches = True
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        head = self.commit(target, "integrated", "accepted work")
+        self.validate(child, target)
+        self.config.workflow.worktrees = False
+
+        result = self.dispatch("finish", child.id)
+
+        self.assertEqual((result["checkout"], result["state"]), (str(target), "Done"))
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertEqual(result["cleanup"]["local"]["status"], "deleted")
+        self.assertFalse(target.exists())
+        self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(self.parent)), head)
+
+    def test_finish_preserves_files_that_appear_after_integration(self):
+        """Cleanup checks the working tree again after the completion write, and finish can retry."""
+        self.config.workflow.merge_mode = "local"
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, "integrated", "accepted work")
+        self.validate(child, target)
+        draft = target / "draft"
+
+        def complete(task, state):
+            self.update(task, {"state": state})
+            draft.write_text("keep this local change")
+
+        with patch.object(self.adapter, "set_state", side_effect=complete):
+            result = self.dispatch("finish", child.id)
+        cleanup = result["cleanup"]["worktree"]
+        self.assertEqual((result["state"], cleanup["status"]), ("Done", "preserved"))
+        self.assertIn("draft", cleanup["reason"])
+        self.assertIn(f"agent-box workflow finish {child.id}", cleanup["retry"])
+        self.assertEqual(draft.read_text(), "keep this local change")
+        entry = next(item for item in self.dispatch("inspect", child.id)["worktrees"] if item["task"] == child.id)
+        self.assertEqual(entry["status"], "dirty")
+
+        draft.rename(self.directory / "saved draft")
+        self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
+
+    def test_land_cleanup_from_sibling_retries_a_live_child_and_preserves_a_user_worktree(self):
+        """A worker lock and live cwd defer cleanup, but neither prevents completing the parent."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.auto_push = False
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        parent, _ = gw.task_worktree(gw.branch_name(self.parent), *gw.worktree_inventory(self.root))
+        head = self.commit(target, "integrated", "accepted work")
+        self.validate(child, target)
+        finished = self.dispatch("finish", child.id, cwd=target)
+        self.assertIn("Leave the task checkout", finished["cleanup"]["worktree"]["reason"])
+
+        user_task = self.child("9", "User owned")
+        user_task.state = "Done"
+        user_tree = self.directory / "user worktree"
+        gw.git(self.root, "worktree", "add", "-b", gw.branch_name(user_task), user_tree, head)
+        sibling = self.directory / "sibling checkout"
+        gw.git(self.root, "worktree", "add", "--detach", sibling, "main")
+        self.validate(self.parent, parent)
+        self.dispatch("finish", self.parent.id)
+        self.config.workflow.worktrees = False
+        self.config.workflow.cleanup_local_branches = True
+
+        with workflow_state.lock(target, "work"):
+            landed = self.dispatch("land", "7", "merge")
+            self.assertEqual(landed["checkout"], str(parent))
+            self.assertEqual(landed["cleanup"]["worktree"]["status"], "removed")
+            kept = next(item for item in landed["cleanup"]["descendants"] if item["task"] == child.id)
+            self.assertIn("Another local work operation", kept["worktree"]["reason"])
+            self.assertIn("agent-box workflow land 7 cleanup", kept["worktree"]["retry"])
+        self.assertTrue(target.is_dir())
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              cwd=target, stdin=subprocess.PIPE) as active:
+            try:
+                retry = self.dispatch("land", "7", "cleanup", cwd=sibling)
+                kept = next(item for item in retry["cleanup"]["descendants"] if item["task"] == child.id)
+                self.assertIn(f"Process {active.pid} is using the checkout", kept["worktree"]["reason"])
+            finally:
+                active.communicate(timeout=10)
+        retry = self.dispatch("land", "7", "cleanup", cwd=sibling)
+        cleared = next(item for item in retry["cleanup"]["descendants"] if item["task"] == child.id)
+        self.assertEqual(cleared["worktree"]["status"], "removed")
+        self.assertFalse(target.exists())
+        self.assertEqual(gw.head_sha(self.root), head)
+        self.assertEqual(gw.current_branch(user_tree), gw.branch_name(user_task))
+
+    def test_land_cleanup_retries_failed_git_removal_without_a_new_merge(self):
+        """A Git worktree lock preserves the integrated checkout until explicitly released."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.auto_push = False
+        target = Path(self.begin()["worktree"]["path"])
+        head = self.commit(target, "integrated", "accepted work")
+        self.validate(self.parent, target)
+        self.dispatch("finish", "7")
+        gw.git(self.root, "worktree", "lock", "--reason", "hold checkout", target)
+
+        landed = self.dispatch("land", "7", "merge")
+        self.assertIn("locked", landed["cleanup"]["worktree"]["reason"])
+        self.assertTrue(target.is_dir())
+        gw.git(self.root, "worktree", "unlock", target)
+        self.adapter.set_state.reset_mock()
+        retried = self.dispatch("land", "7", "cleanup")
+        self.assertEqual(retried["cleanup"]["worktree"]["status"], "removed")
+        self.assertEqual(gw.head_sha(self.root), head)
+        self.adapter.set_state.assert_not_called()
+
+    def test_done_without_integration_keeps_the_managed_worktree(self):
+        """A tracker Done state alone cannot authorize removal of a branch with unique commits."""
+        self.config.workflow.merge_mode = "local"
+        target = Path(self.begin()["worktree"]["path"])
+        head = self.commit(target, "unmerged", "still only on the task branch")
+        self.parent.state = "Done"
+
+        result = self.dispatch("land", "7", "cleanup")
+
+        outcome = result["cleanup"]["worktree"]
+        self.assertEqual(outcome["status"], "preserved")
+        self.assertIn("not integrated", outcome["reason"])
+        self.assertIn("agent-box workflow land 7 cleanup", outcome["retry"])
+        self.assertEqual(gw.head_sha(target), head)
+
+    def test_main_git_add_never_stages_managed_worktree_as_a_gitlink(self):
+        """Ordinary staging from the main checkout leaves the locally ignored worktree tree out of the index."""
+        target = Path(self.begin()["worktree"]["path"])
+        self.commit(target, "worktree-only", "belongs only to the task branch")
+        (self.root / "intended").write_text("stage this file")
+
+        gw.git(self.root, "add", "-A")
+
+        self.assertEqual(gw.git(self.root, "diff", "--cached", "--name-only"), "intended")
+        self.assertNotIn("160000", gw.git(self.root, "ls-files", "--stage"))

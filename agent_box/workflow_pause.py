@@ -7,6 +7,7 @@ from . import git_workflow as gw
 from .branch_cleanup import _remote_refs
 from .errors import AgentBoxError
 from .tracker.core import blocking_reasons, root_task
+from .workflow_state import managed_storage_key
 
 
 def owned_tasks(adapter, task):
@@ -81,10 +82,12 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
     url, base, live_base, branches, warnings = snapshot(root, tasks, local_mode=local_mode, local_only=not push)
     if not all(item["local"] for item in branches):
         raise AgentBoxError("Pause needs existing local task branches; resume the remote work first")
-    if gw.current_branch(root) not in {base, *(item["branch"] for item in branches)}:
+    current = gw.current_branch(root)
+    managed = managed_storage_key(root) is not None
+    if current not in {base, *(item["branch"] for item in branches)} or (managed and current != branches[-1]["branch"]):
         raise AgentBoxError("Switch to this task's branch or the base before pausing; unrelated work is preserved")
-    base_head = gw.local_branch_head(root, base)
-    if f"branch refs/heads/{base}" in gw.git(root, "worktree", "list", "--porcelain").splitlines() and gw.current_branch(root) != base:
+    base_head = None if managed else gw.local_branch_head(root, base)
+    if not managed and current != base and gw.task_worktree(base, *gw.worktree_inventory(root))[0] is not None:
         raise AgentBoxError(f"Base {base} is occupied by another worktree; release it before pausing")
     published = False
     try:
@@ -101,15 +104,20 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
         if [item.id for item in owned_tasks(adapter, adapter.get(task.id))] != [item.id for item in tasks]:
             raise AgentBoxError("Task hierarchy changed during pause; inspect before retrying")
         gw.require_clean(root)
-        gw.git(root, "switch", base)
+        if not managed:
+            gw.git(root, "switch", base)
         verify_local(root, branches)
         gw.require_clean(root)
-        if gw.current_branch(root) != base or gw.local_branch_head(root, base) != base_head:
+        if managed:
+            gw.verify_task_worktree(root, root, current)
+        elif gw.current_branch(root) != base or gw.local_branch_head(root, base) != base_head:
             raise AgentBoxError("Base changed during pause; inspect the checkout before continuing")
         adapter.comment(task.id, f"Stopped work: {reason.strip()}\n\nResume when: {resume_when.strip()}\n\n"
                         + ("Verified a remote copy of the task work." if published else
                            "Preserved the task work locally only; no remote backup was established.")
-                        + " Returned the clean checkout to the base. Lifecycle, assignment and dependencies are unchanged.")
+                        + (" Kept the managed checkout on the task branch." if managed else
+                           " Returned the clean checkout to the base.")
+                        + " Lifecycle, assignment and dependencies are unchanged.")
     except Exception as exc:
         raise AgentBoxError(f"Pause did not complete: {exc}. Task refs were not deleted; "
                             f"current branch is {gw.current_branch(root)}. "
@@ -158,6 +166,6 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=F
     # base-derived branch here: both expected refs were resolved and preserved.
     result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True, config=config,
                    reserved_parent=reserved_parent, worktree=worktree)
-    next_step = (result["worktree"]["continue"] if worktree else
+    next_step = (result["worktree"]["continue"] if "worktree" in result else
                  f"Run agent-box workflow inspect {task.id}; revalidate if the accepted scope changed")
     return {**result, "warnings": warnings + result["warnings"], "next": next_step}

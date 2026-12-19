@@ -749,15 +749,20 @@ def worktree_inventory(root, *, environ=None):
     return main, worktrees
 
 
+def is_managed_worktree(main, path, branch):
+    return (main is not None and branch is not None
+            and re.fullmatch(r"ab/[a-zA-Z0-9_-]+-.*", branch) is not None
+            and main / MANAGED_WORKTREES in path.parents
+            and path.resolve() == path)
+
+
 def task_worktree(branch, main, worktrees):
     paths = [path for path, checked_out in worktrees.items() if checked_out == branch]
     if len(paths) > 1:
         raise AgentBoxError(f"Branch {branch} is checked out in several worktrees: {', '.join(map(str, paths))}")
     if paths:
         path = paths[0]
-        directory = main / MANAGED_WORKTREES if main is not None else None
-        managed = directory is not None and directory in path.parents and path.resolve() == path
-        return path, "managed" if managed else "user-owned"
+        return path, "managed" if is_managed_worktree(main, path, branch) else "user-owned"
     return None, None
 
 
@@ -778,15 +783,41 @@ def plan_task_worktrees(root, branches, *, parent_branch=None):
             if branch == parent_branch:
                 continue
             raise AgentBoxError(f"Branch {branch} is occupied by a user-owned worktree at {path}")
-        if path is not None and not path.is_dir():
-            raise AgentBoxError(f"Managed worktree for {branch} is registered at missing path {path}; inspect Git worktree state")
+        if path is not None:
+            paths[branch] = path
+            continue
         target = directory / branch.removeprefix("ab/").replace("/", "-")
         if target in worktrees and worktrees[target] != branch:
             raise AgentBoxError(f"Managed worktree path {target} holds {worktrees[target] or 'a detached HEAD'}")
         if target not in worktrees and os.path.lexists(target):
             raise AgentBoxError(f"Managed worktree path {target} exists without a registered worktree")
-        paths[branch] = path or target
+        paths[branch] = target
     return paths
+
+
+def worktree_missing(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def recover_missing_worktree(root, path, branch):
+    """Remove only the verified stale registration while holding its work lock."""
+    main, worktrees = worktree_inventory(root)
+    if path not in worktrees:
+        return
+    registered, ownership = task_worktree(branch, main, worktrees)
+    if registered != path or ownership != "managed" or not worktree_missing(path):
+        raise AgentBoxError(f"Worktree registration changed at {path}; inspect Git before retrying")
+    head = local_branch_head(root, branch)
+    if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=root).returncode != 1:
+        raise AgentBoxError(f"Cannot verify the surviving branch {branch} at {path}")
+    # Git's prune operation is repository-wide. Remove just this missing entry.
+    git(root, "worktree", "remove", "--", path)
+    if local_branch_head(root, branch) != head:
+        raise AgentBoxError(f"Branch {branch} moved during worktree recovery; inspect Git before retrying")
 
 
 def verify_task_worktree(root, path, branch):

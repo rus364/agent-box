@@ -346,7 +346,8 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", self.saved["head"]))
         self.assertNotIn(("pr", "merge"), [call.args[1:3] for call in self.command.call_args_list])
         self.adapter.set_state.assert_called_once()
-        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(self.root.exists())
         self.assertEqual(gw.current_branch(user_checkout), "main")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
 
@@ -377,6 +378,8 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual((landed["checkout"], landed["integrated_head"]), (str(self.root), self.saved["head"]))
         self.assertIn(("pr", "merge"), [call.args[1:3] for call in self.command.call_args_list])
         self.assertTrue(all(call.args[0] == self.root for call in self.command.call_args_list))
+        self.assertEqual(landed["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(self.root.exists())
         self.assertEqual((user_checkout / "note.txt").read_text(), "user edit\n")
         self.assertEqual(gw.current_branch(user_checkout), "main")
 
