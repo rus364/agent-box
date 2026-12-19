@@ -1274,6 +1274,29 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(begun["plan_sync"]["event"], "before")
             execute.assert_not_called()
 
+    def test_before_request_keeps_the_task_head_after_a_checkout_switch(self):
+        """Another task can switch branches during the tracker reread after begin."""
+        self.config.workflow.sync.policy = "auto"
+        self.config.workflow.sync.events = ["before"]
+        gw = workflow.gw
+        gw.git(self.root, "commit", "--allow-empty", "-m", "task 1 work")
+        task_head = gw.head_sha(self.root)
+        gw.git(self.root, "switch", "-c", "ab/2-other", "main")
+
+        def get_task(_task_id):
+            if gw.current_branch(self.root) == "ab/1-task":
+                with workflow.lock(self.root, "review-budget"), workflow.lock(self.root, "work"):
+                    gw.git(self.root, "switch", "ab/2-other")
+            return self.task
+
+        self.adapter.get.side_effect = get_task
+        begun = self.run_workflow("begin", "1", "--resume")
+
+        self.assertEqual(gw.current_branch(self.root), "ab/2-other")
+        request = begun["plan_sync"]
+        self.assertEqual(request["head"], task_head)
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), request)
+
     def test_finishing_a_parent_for_review_does_not_request_after_sync(self):
         """The transition to In review leaves after sync for landing."""
         self.config.workflow.sync.policy = "always"

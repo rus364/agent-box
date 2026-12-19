@@ -3427,6 +3427,7 @@ def diagnostic_path(failure):
 def _start(args, root, binding, config, adapter, task):
     parent = root_task(task, adapter.get)
     operation = "begin --resume" if args.command == "begin" and args.resume else args.command
+    sync_enabled = config.workflow.sync.policy != "off"
     with contextlib.ExitStack() as locks:
         # Starting a subtask can claim its parent too. Use one order for both reservations.
         for ident in sorted({task.id, parent.id}):
@@ -3438,10 +3439,11 @@ def _start(args, root, binding, config, adapter, task):
                 result = resume(root, adapter, task, config=config, reserved_parent=parent.id)
             else:
                 result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id)
+            before_head = gw.head_sha(root) if sync_enabled else None
             result["configuration"] = configuration_summary(config)
-        if config.workflow.sync.policy != "off":
+        if sync_enabled:
             from .plan_sync import schedule
-            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(task.id), "before")
+            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(task.id), "before", head=before_head)
         return result
 
 
