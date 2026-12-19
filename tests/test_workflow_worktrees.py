@@ -12,7 +12,9 @@ from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker.core import Task
-from workflow_fixtures import BINDING, candidate, clone, managed_runner, repository
+from workflow_fixtures import (
+    BINDING, candidate, clone, install_profiles, managed_runner, patch_agent_homes, repository, routing_session,
+)
 
 
 class ManagedWorktreeTests(unittest.TestCase):
@@ -211,6 +213,30 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.current_branch(other), "unrelated")
         self.assertEqual((other / "draft").read_text(), "unfinished")
 
+    def test_new_worktree_refuses_to_leave_recorded_evidence_in_the_caller(self):
+        """An unoccupied branch still needs its existing checkout to retain workflow provenance."""
+        initial = self.dispatch("begin", "7")
+        evidence_file = workflow.evidence_path(self.root, self.parent)
+        saved = evidence_file.read_bytes()
+        gw.git(self.root, "switch", "main")
+        self.adapter.update.reset_mock()
+        self.config.workflow.worktrees = True
+        target = self.root / ".agent-box/worktrees/7-parent"
+
+        for command, flags in (("begin", ("--resume",)), ("resume", ())):
+            with self.subTest(command=command):
+                with self.assertRaises(AgentBoxError) as failure:
+                    self.dispatch(command, "7", "--worktree", *flags)
+                self.assertIn(f"Task 7 has workflow evidence in {self.root}", str(failure.exception))
+                self.assertIn("without --worktree", str(failure.exception))
+
+        self.assertFalse(target.exists())
+        self.assertFalse(workflow.evidence_path(target, self.parent).exists())
+        self.assertEqual(evidence_file.read_bytes(), saved)
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.assertEqual(gw.local_branch_head(self.root, initial["branch"]), initial["task_branch_head"])
+        self.adapter.update.assert_not_called()
+
     def test_occupied_branch_in_main_is_preserved(self):
         """Opting in cannot displace the user's current task checkout or claim the task."""
         gw.git(self.root, "switch", "-c", "ab/7-parent")
@@ -300,6 +326,52 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertNotEqual(gw.head_sha(self.root), tip)
         self.assertEqual(workflow.read_evidence(child_root, child)["child_start"]["head"], tip)
         self.assertEqual(gw.current_branch(parent), "ab/7-parent")
+
+    def test_native_delegates_receive_the_managed_checkout_in_the_handoff_and_assignment(self):
+        """A native child that starts in the coordinator's workspace can locate the task files."""
+        target = Path(self.begin()["worktree"]["path"])
+        nested = target / "sub"
+        nested.mkdir()
+        brief = self.directory / "brief.md"
+        brief.write_text("Inspect the project files.")
+        self.config._session_container = False
+        for role in ("worker", "scout"):
+            self.config.workflow.role(role).models = [candidate("codex", "task-model", "high")]
+        patch_agent_homes(self, self.directory)
+        install_profiles(self.config)
+
+        with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
+            for role, instruction in (("worker", "Edit files only under"), ("scout", "Read the task checkout at")):
+                with self.subTest(role=role):
+                    result = self.dispatch("delegate", "7", "--role", role, "--native", "--brief", str(brief),
+                                           cwd=nested)
+                    self.assertEqual(result["launch"], "native")
+                    self.assertEqual(result["checkout"], str(target))
+                    assignment = Path(result["input"]["path"]).with_name("source.txt").read_text(encoding="utf-8")
+                    self.assertIn(f"{instruction} `{target}`.", assignment)
+
+    def test_delegates_from_the_main_checkout_report_the_task_worktree_before_launch(self):
+        """Both roles must use the task checkout so they inspect the right files and use its storage."""
+        continuation = self.begin()["worktree"]["continue"]
+        self.config.workflow.worktrees = False
+        brief = self.directory / "brief.md"
+        brief.write_text("Inspect the project files.")
+        route = candidate("codex", "task-model", "high")
+        for role in ("worker", "scout"):
+            self.config.workflow.role(role).models = [route]
+
+        with (
+            patch.object(workflow, "candidates", return_value={**route, "fallbacks": []}),
+            patch.object(workflow, "execute") as execute,
+            patch.object(text_delivery, "publish") as publish,
+        ):
+            for role in ("worker", "scout"):
+                with self.subTest(role=role):
+                    with self.assertRaises(AgentBoxError) as failure:
+                        self.dispatch("delegate", "7", "--role", role, "--managed", "--brief", str(brief))
+                    self.assertIn(continuation, str(failure.exception))
+        execute.assert_not_called()
+        publish.assert_not_called()
 
     def test_managed_worker_receives_the_task_checkout_and_archives_its_reply_there(self):
         """Delegating from a subdirectory uses the task root for both the scoped CLI and its reply archive."""

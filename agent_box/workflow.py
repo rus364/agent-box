@@ -2340,6 +2340,9 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
     task_root = paths.get(task_branch, root)
     parent_root = paths.get(branch, root)
     saved = read_evidence(task_root, task)
+    if paths and not saved and not os.path.lexists(task_root) and read_evidence(root, task):
+        raise AgentBoxError(f"Task {task.id} has workflow evidence in {root}. "
+                            "Continue in that checkout without --worktree")
     preview, mismatch, advisory = branch_context(root, task, parent, info, current, saved)
     if mismatch:
         raise AgentBoxError(mismatch)
@@ -3055,6 +3058,7 @@ def delegate(args, root, binding, adapter, config):
         raise AgentBoxError("--provider names the session of a native run; pass it with --native")
     task = adapter.get(args.task)
     binding.require_task_projects(adapter, [task])
+    require_task_checkout(root, task)
     tier = config.workflow.effective_tier(task.tier) if args.role == "worker" else None
     path, models = config.workflow.models_for(args.role, tier)
     if args.model is None and delegation_off(config.workflow, args.role, path):
@@ -3098,8 +3102,14 @@ def delegate(args, root, binding, adapter, config):
         raise AgentBoxError(f"{path} is empty, so the coordinator does this {args.role} work itself in its own "
                             f"session; configure candidates there to delegate it")
     guidance = repository_instructions(root, config.workflow, config=config)
-    grants = f"\nAssigned writable files or subtrees: {json.dumps(writes)}\n" if writes else ""
-    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + grants
+    checkout = str(root) if managed_storage_key(root) is not None else None
+    assignment_scope = ""
+    if checkout is not None:
+        action = "Edit files only under" if args.role == "worker" else "Read the task checkout at"
+        assignment_scope = f"\n{action} `{checkout}`.\n"
+    if writes:
+        assignment_scope += f"\nAssigned writable files or subtrees: {json.dumps(writes)}\n"
+    fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + assignment_scope
     from . import text_delivery
     text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
     if args.native and args.model is None:
@@ -3119,7 +3129,7 @@ def delegate(args, root, binding, adapter, config):
     brief, brief_summary = compact(brief, config, root, label="assignment notes",
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
-    prompt += grants
+    prompt += assignment_scope
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
     text_delivery.prepare(config)
     if args.role == "scout":
@@ -3138,6 +3148,8 @@ def delegate(args, root, binding, adapter, config):
         handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
                    "launch": "native", "profile": next(iter(route["native"].values())),
                    "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result"}
+        if checkout is not None:
+            handoff["checkout"] = checkout
         if brief_summary:
             handoff["summary"] = brief_summary
         if issuer is not None:

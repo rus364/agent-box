@@ -986,7 +986,9 @@ class DelegateCommandTests(WorkflowCase):
     def test_refusal_before_launch_still_names_its_reason_and_diagnostic(self):
         """Settings refused before a process starts still name why and where the private diagnostic is."""
         self.config.workflow.scout.models = [candidate("claude", "claude-opus-5", "high") | {"speed": "fast"}]
+        # Popen is patched module-wide, so the Git-backed checkout guard is stubbed too.
         with patch.dict("os.environ", {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"}), \
+             patch.object(workflow, "require_task_checkout"), \
              patch.object(provider_runner.subprocess, "Popen") as popen, \
              contextlib.redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(workflow.main(["delegate", "1", "--role", "scout", "--brief", str(self.review_brief)]), 2)
