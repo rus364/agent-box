@@ -217,6 +217,45 @@ class TrackerWorkflowTests(unittest.TestCase):
             self.assertEqual(existing_lock.read_bytes(), holder_note)
             adapter.update.assert_called_once_with(tasks["2"], {"description": "Replacement"})
 
+    def test_read_only_description_update_reaches_the_tracker_when_nfs_refuses_the_lock(self):
+        """NFS refuses LOCK_EX on a read-only descriptor; the sandboxed update falls back to revision checks."""
+        import fcntl
+        from agent_box import workflow_state
+        from agent_box.tracker import cli
+
+        self.configure_tracker(workflow_enabled=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repository(tmp, remote=False)
+            body = Path(tmp) / "description.md"
+            body.write_text("Replacement")
+            task = self.core().Task("1", BINDING.project, "1", state="Ready", revision="old")
+            state = Path(tmp) / "state"
+            open_file, flock = os.open, fcntl.flock
+
+            def open_read_only_store(path, flags, *args, **kwargs):
+                if isinstance(path, Path) and path.is_relative_to(state) and flags & (os.O_ACCMODE | os.O_CREAT):
+                    raise OSError(errno.EROFS, "Read-only workflow state")
+                return open_file(path, flags, *args, **kwargs)
+
+            def nfs_lock(fd, operation):
+                if operation & fcntl.LOCK_EX and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                    raise OSError(errno.EBADF, "exclusive NFS lock on read-only descriptor")
+                return flock(fd, operation)
+
+            adapter = Mock()
+            adapter.get.return_value = task
+            adapter.subtree.return_value = [BINDING.project]
+            adapter.update.side_effect = lambda task, fields: replace(task, **fields)
+            args = cli.parser().parse_args(["update", "1", "--revision", "old", "--description-file", str(body)])
+            with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
+                 patch.object(workflow_state, "WORKFLOW_STATE", state), \
+                 patch.dict(os.environ, AGENT_BOX_SYNC_PARENT=""):
+                workflow_state.ensure_description_lock(root, "1")
+                with patch.object(workflow_state.os, "open", side_effect=open_read_only_store), \
+                     patch.object(fcntl, "flock", side_effect=nfs_lock):
+                    self.assertEqual(cli.dispatch(args).description, "Replacement")
+            adapter.update.assert_called_once_with(task, {"description": "Replacement"})
+
     def test_check_waits_for_description_update_and_refuses_the_stale_body(self):
         """A checklist edit cannot replace a description updated while it waits for the lock."""
         from agent_box import workflow_state

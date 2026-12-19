@@ -285,6 +285,12 @@ def _family_lock(root, resource, key, task, operation, *, blocking=False, state=
                 "including any managed child still running after its launcher exited. "
                 "Once free, inspect Git and the tracker before retrying."
             ) from None
+        except OSError:
+            if not read_only:
+                raise
+            # NFS refuses an exclusive lock on a read-only descriptor; revision checks still apply.
+            yield ()
+            return
         if not read_only:
             # Keep the note on the inherited inode so it survives launcher loss. Only flock owns exclusion.
             note = json.dumps({"task": task, "operation": operation}).encode()
