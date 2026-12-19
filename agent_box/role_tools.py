@@ -366,7 +366,8 @@ def tools(role):
     if role in ("reviewer", "sync"):
         source = " Or read a recorded file or directory with project-relative entry and optional paging fields only." if role == "reviewer" else ""
         result.append(tool("history", "List commits with no arguments. Pass both base and head for a range or commit for one patch. "
-                           "Use full reachable commit IDs (40 or 64 lowercase hex digits). HEAD, ref names and short IDs are invalid. "
+                           "Use full commit IDs (40 or 64 lowercase hex digits) in project history or the assignment's recorded history. "
+                           "HEAD, ref names and short IDs are invalid. "
                            "Skip commits with skip. Page with start (line 1), limit and character offset." + source,
                            [], base="string", head="string", commit="string", skip="integer", start="integer",
                            limit="integer", offset="integer", **({"entry": "string"} if source else {})))
@@ -576,7 +577,7 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
     return _read_slice((name + "\n" for name in names), *selection)[0]
 
 
-def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
+def history(root, args, git=None, *, review_head=None, sync_head=None, protected=(), profiles=None):
     from agent_box import git_workflow as gw
     from agent_box.paths import MANAGED_WORKTREES, MCODE_PROFILES_HOME
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
@@ -606,8 +607,11 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
     if requested:
         # --all also includes administrative refs such as refs/replace, even
         # with substitution disabled. They can name a foreign object store's
-        # commits. Only ordinary project history may authorize either end.
-        if read("rev-list", "-1", *requested, "--not", *gw.PROJECT_REFS, "--"):
+        # commits. Only ordinary project history and the assignment's verified
+        # pin may authorize either end.
+        pinned = review_head or sync_head
+        allowed = (*gw.PROJECT_REFS, commit_id(pinned)) if pinned else gw.PROJECT_REFS
+        if read("rev-list", "-1", *requested, "--not", *allowed, "--"):
             raise ValueError
     selection = _page_selection(args)
     specs = list(gw.private_specs(root, protected, home, read, *requested))
@@ -1449,9 +1453,10 @@ def serve(config, work_fds=()):
                 if name == "tracker":
                     text = tracker(root, config, args, work_fds)
                 elif name == "history":
-                    head = pinned_head if role == "reviewer" else None
-                    text = history(root, args, config.get("git"), review_head=head, protected=config["protected"],
-                                   profiles=config.get("profiles"))
+                    text = history(root, args, config.get("git"), protected=config["protected"],
+                                   profiles=config.get("profiles"),
+                                   review_head=pinned_head if role == "reviewer" else None,
+                                   sync_head=pinned_head if role == "sync" else None)
                 else:
                     try:
                         paths = list(map(Path, config["paths"]))

@@ -384,8 +384,27 @@ def _family_lock_path(root, resource, key, state, *, create=True):
         # A scoped session may create children only inside the prepared family grant.
         with owned_storage_directory(directory, state, None, create=create and not directory.exists()):
             pass
-    name = hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:24]
-    return family / f"{resource}-{name}.lock"
+    return _family_lock_file(family, resource, family_lock_key(key))
+
+
+def family_lock_key(key):
+    return hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:24]
+
+
+def _family_lock_file(family, resource, key):
+    return family / f"{resource}-{key}.lock"
+
+
+def review_lock_held(family, task_key):
+    """Probe the existing execution lock without waiting or creating an inode."""
+    try:
+        with _open_lock(_family_lock_file(family, "review", task_key), create=False) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except (OSError, AgentBoxError):
+        return True
+    return False
 
 
 def _holder(fd):

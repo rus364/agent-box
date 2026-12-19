@@ -184,9 +184,11 @@ A child finish reserves the parent branch, and a local or GitHub merge
 reserves the base branch. Different task and target locks are independent.
 Work locks, scout slots and handoffs stay with the checkout. Each task shares
 its review execution lock and its budget and acceptance lock across checkouts.
-A short family-wide lock serializes receipt writes and stream retention. Plan
-sync reads its recorded commit, so it can run while a different task uses that
-checkout.
+A short family-wide lock serializes receipt writes and stream retention.
+Retention skips pending rounds and captures owned by other active review
+executions. A managed provider and its tool server can retain the task's
+execution lock after its launcher exits. Plan sync reads its recorded commit,
+so it can run while a different task uses that checkout.
 Automatic scheduling uses a short task-specific record lock and preserves a
 pending run with a queued request. The next run clears a queued after request
 only if its recorded commit includes the queued commit. A queued before or plan
@@ -267,9 +269,11 @@ verify the affected tracker text and record recovery with `--reconcile`.
   commit evidence triggers inspection rather than a silent skip.
 - Managed Codex, Claude Code, MiniMax and Antigravity use a private stdio MCP server
   for project reads, Git history and bound tracker operations. The server
-  enforces the assignment. Codex runs read-only with its shell disabled.
-  Native agents inherit session permissions and follow the no-edit rule
-  by contract. Description updates require a revision and a verification read.
+  enforces the assignment. Its history tool accepts commits reachable from
+  ordinary project refs or from the recorded commit. Codex runs read-only
+  with its shell disabled. Native agents inherit session permissions and
+  follow the no-edit rule by contract. Description updates require a revision
+  and a verification read.
 - Managed Codex, Claude Code and MiniMax sync agents receive
   `AGENT_BOX_SYNC_EXECUTOR=1`. The launcher refuses nested sync for those
   callers before configuration, tracker access or locks. Managed Antigravity
@@ -667,8 +671,9 @@ records the verdict without provider usage or reviewer wall time.
   samples. The final response limit remains 4 MiB.
 - Raw managed reviewer streams go to
   `families/<family>/review-results/streams/<task>/<round>/<run>`, read-only and cut to
-  8 MiB once finished, removed when the task is Done and otherwise bounded like
-  receipts. A failed removal is reported as `review_streams_error` and leaves
+  8 MiB once finished. Retention applies the receipt limits to completed
+  captures. Done removes the task's captures once its review lock is free.
+  A failed removal is reported as `review_streams_error` and leaves
   the task Done. If the host denies durable capture for an authorized round, the
   scoped runner uses anonymous captures and reports `raw_streams: temporary`.
   Managed MiniMax and Antigravity runs, named endpoints, explicit provider keys and

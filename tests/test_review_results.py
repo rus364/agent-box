@@ -261,6 +261,26 @@ class ReviewResultTests(unittest.TestCase):
             review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "1", "round")
         self.assertEqual((old.exists(), newer.exists()), (False, True))
 
+    def test_pending_state_and_active_lock_each_protect_expired_streams(self):
+        """An interrupted pending round and a locked execution each survive expiry independently."""
+        state = workflow.WORKFLOW_STATE
+        pending = review_results.stream_run(state, self.root, self.task.id, "interrupted")
+        active = review_results.stream_run(state, self.root, "2", "locked")
+        workflow.save_review_state(self.root, BINDING, self.task,
+                                   {"used": 0, "pending": "interrupted", "pending_backend": "managed"})
+        for run in (pending, active):
+            os.utime(run, (0, 0))
+
+        with workflow_state.lock(self.root, "review", task="2"):
+            review_results.stream_run(state, self.root, "3", "next")
+            self.assertTrue(pending.is_dir())
+            self.assertTrue(active.is_dir())
+
+        workflow.save_review_state(self.root, BINDING, self.task, {"used": 0})
+        review_results.stream_run(state, self.root, "3", "next")
+        self.assertFalse(pending.exists())
+        self.assertFalse(active.exists())
+
     def test_done_never_deletes_through_a_linked_streams_directory_and_reports_it(self):
         """Removal on Done follows no link out of workflow state, and its failure is returned, not swallowed."""
         from agent_box.branch_cleanup import discard_review_streams

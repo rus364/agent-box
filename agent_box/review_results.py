@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 from .atomicio import atomic_write_text
 from . import migrations
 from .errors import AgentBoxError
-from .workflow_state import family_directory, lock
+from .workflow_state import family_directory, family_lock_key, lock, review_lock_held
 
 MAX_FILES = 20
 MAX_AGE = 7 * 24 * 3600
@@ -182,7 +183,7 @@ def streams_root(state, root, task_id):
     streams = directory(state, root) / "streams"
     if streams.is_symlink():
         raise AgentBoxError("Review stream directory is a symlink; leaving it untouched")
-    return streams / hashlib.sha256(task_id.encode()).hexdigest()[:24]
+    return streams / family_lock_key(task_id)
 
 
 def stream_path(state, root, task_id, round_id):
@@ -199,14 +200,51 @@ def remove_tree(path):
     path.rmdir()
 
 
+def _pending_round_keys(budgets):
+    """Round IDs are randomly assigned across the family, including across bindings."""
+    if budgets.is_symlink():
+        raise AgentBoxError("Review budget directory is a symlink")
+    pending = set()
+    for path in budgets.glob("*.json"):
+        if not re.fullmatch(r"[0-9a-f]{24}\.json", path.name):
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise AgentBoxError("Review budget is not a regular file")
+        round_id = migrations.read(path, migrations.REVIEW_BUDGET).get("pending")
+        if round_id is not None:
+            if not isinstance(round_id, str) or not round_id:
+                raise ValueError("Invalid pending review round")
+            pending.add(hashlib.sha256(round_id.encode()).hexdigest()[:24])
+    return pending
+
+
+def _completed_runs(target):
+    streams = target.parent.parent
+    family = streams.parent.parent
+    try:
+        pending = _pending_round_keys(family / "review-budgets")
+    except (AgentBoxError, OSError, ValueError):
+        return  # Unreadable state cannot establish that a round is complete.
+    for task in streams.iterdir():
+        if task.is_symlink() or not task.is_dir():
+            continue
+        # The caller allocates its own attempts serially under its execution lock.
+        # In other tasks the same lock protects captures even after a launcher dies.
+        if task != target.parent and review_lock_held(family, task.name):
+            continue
+        for round_dir in task.iterdir():
+            if round_dir.name in pending or round_dir.is_symlink() or not round_dir.is_dir():
+                continue
+            yield from (run for run in round_dir.iterdir() if run.is_dir() and not run.is_symlink())
+
+
 def stream_run(state, root, task_id, round_id):
     """Open an empty private directory for one launched reviewer's raw streams.
 
-    Each candidate a round launches gets a numbered run, kept for diagnosis until
-    the task is Done; the same 20-run, seven-day bound as receipts caps what a task
-    that never finishes leaves, together with the receipts' 32 MiB total for the
-    runs already kept. A linked directory is refused like a linked receipt
-    directory, so provider output cannot be written or pruned outside workflow state.
+    The caller holds the task's execution lock. Each candidate gets a numbered
+    run. Family retention limits completed captures, and reaching Done removes the
+    task's captures. Linked directories are refused to keep writes and pruning
+    inside workflow state.
     """
     with lock(root, "review-result", blocking=True, state=state):
         target = stream_path(state, root, task_id, round_id)
@@ -214,10 +252,7 @@ def stream_run(state, root, task_id, round_id):
             if path.is_symlink():
                 raise AgentBoxError("Review stream directory is a symlink; leaving it untouched")
             path.mkdir(mode=0o700, exist_ok=True)
-        runs = sorted((run for task in target.parent.parent.iterdir() if task.is_dir() and not task.is_symlink()
-                       for round_dir in task.iterdir() if round_dir.is_dir() and not round_dir.is_symlink()
-                       for run in round_dir.iterdir() if run.is_dir() and not run.is_symlink()),
-                      key=lambda path: path.lstat().st_mtime, reverse=True)
+        runs = sorted(_completed_runs(target), key=lambda path: path.lstat().st_mtime, reverse=True)
         now, total = time.time(), 0
         for index, run in enumerate(runs):
             total += sum(path.lstat().st_size for path in run.iterdir())

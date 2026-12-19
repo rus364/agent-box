@@ -584,9 +584,9 @@ def result_record(descriptor, receipt):
 def managed_round_status(root, task, state, round_id=None):
     """A managed round's liveness is its execution lock, never a stored status.
 
-    The kernel releases the lock however `workflow review` dies, so a pending
-    managed round without a saved response and with a free lock has ended. A
-    failure and a kill look alike here; both count as a failure, not an attempt.
+    A provider or tool server can retain the lock after launcher loss. A pending
+    managed round with a free lock and no saved response has ended, counting as
+    a failure without spending an attempt.
     """
     pending = state.get("pending") if state else None
     if (not pending or state.get("pending_backend") != "managed" or round_id not in (None, pending)
@@ -3554,7 +3554,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             store_review_result(root, binding, task, descriptor, output, "managed")
 
     try:
-        with lock(root, "review", task=task.id):
+        with lock(root, "review", task=task.id) as review_fds:
             saved = round_evidence()
             prepare(config)
             prompt, manifest_sha256 = prepare_local_handoff(saved)
@@ -3573,7 +3573,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                          settings=settings, final_review=final, pending_input=descriptor["input"])
             try:
                 completed(execute(config.workflow, selected, "reviewer", root, prompt,
-                        assignment=assignment,
+                        assignment=assignment, work_fds=review_fds,
                         read_paths=[package_path], on_completed=completed,
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, root, task.id, round_id)))
             except ProviderFailures as exc:

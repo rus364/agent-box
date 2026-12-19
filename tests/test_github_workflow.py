@@ -383,14 +383,10 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual((user_checkout / "note.txt").read_text(), "user edit\n")
         self.assertEqual(gw.current_branch(user_checkout), "main")
 
-    def test_squash_after_sync_pins_the_source_after_managed_cleanup(self):
-        """After landing and releasing the task ref, sync reads the original source of a squash merge."""
-        from contextlib import chdir
-        from unittest.mock import patch
-
+    def squash_landing(self):
+        """Land the parent through GitHub's squash path and advance the local base."""
         from agent_box import git_workflow as gw
-        from agent_box.repo_binding import Binding
-        from workflow_fixtures import BINDING, candidate, install_profiles, routing_session
+        from workflow_fixtures import BINDING, candidate, install_profiles
 
         main = self.move_parent_to_managed_worktree()
         head = self.saved["head"]
@@ -410,7 +406,18 @@ class LandingFreshnessTests(LandingCase):
         self.parent.state = "Done"
         gw.git(main, "merge", "--ff-only", squash)
         self.assertFalse(gw._is_ancestor(main, head, squash))
+        return main, head, squash
 
+    def test_squash_after_sync_pins_the_source_after_managed_cleanup(self):
+        """After landing and releasing the task ref, native sync receives the original source."""
+        from contextlib import chdir
+        from unittest.mock import patch
+
+        from agent_box import git_workflow as gw
+        from agent_box.repo_binding import Binding
+        from workflow_fixtures import BINDING, routing_session
+
+        main, head, squash = self.squash_landing()
         args = workflow.parser().parse_args(["sync", "7", "--event", "after", "--native"])
         with (chdir(main), routing_session("codex"),
               patch.object(workflow, "effective_config", return_value=self.config),
@@ -420,6 +427,92 @@ class LandingFreshnessTests(LandingCase):
 
         self.assertEqual((result["launch"], result["head"]), ("native", head))
         self.assertEqual(gw.head_sha(main), squash)
+
+    def test_managed_squash_after_sync_reads_the_pinned_history_only(self):
+        """After squash cleanup the managed role can read its source patch but cannot query unrelated dangling commits."""
+        import json
+        import shutil
+        import subprocess
+        import sys
+        from contextlib import chdir
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from agent_box import config, git_workflow as gw, plan_sync, provider_runner, runtime
+        from agent_box.errors import AgentBoxError
+        from agent_box.repo_binding import Binding
+        from workflow_fixtures import BINDING, candidate, install_profiles, routing_session
+
+        main, head, squash = self.squash_landing()
+        base = self.saved["base_head"]
+        unrelated = gw.git(main, "commit-tree", f"{squash}^{{tree}}", "-p", base, "-m", "Unrelated work")
+        for commit in (head, unrelated):
+            self.assertEqual(gw.git(main, "rev-list", "-1", commit, "--not", *gw.PROJECT_REFS, "--"), commit)
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
+        install_profiles(self.config)
+        scope = plan_sync.tracker_scope(main, BINDING, self.adapter)
+        required = plan_sync.last_result(main, self.parent, scope)
+        directory = Path(self.temporary.name)
+        tracker = directory / "tracker.py"
+        tracker.write_text(
+            "import json, sys\n"
+            "assert sys.argv[1:] == ['tracker', 'get', '--no-comments', '--', '7']\n"
+            "print(json.dumps({'id': '7', 'description': '', 'revision': 'r1'}))\n")
+        replies = directory / "history-replies.json"
+        queries = [{"commit": head}, {"base": base, "head": head}]
+        claude = """
+import json, subprocess, sys
+from pathlib import Path
+
+sys.stdin.read()
+server = json.loads(sys.argv[1])["mcpServers"]["scope"]
+calls = [("tracker", dict(action="get", task="7"))]
+calls.extend(("history", args) for args in json.loads(sys.argv[2]))
+requests = [dict(id=i, method="tools/call", params=dict(name=name, arguments=args))
+            for i, (name, args) in enumerate(calls)]
+replies = subprocess.check_output([server["command"], *server["args"]],
+                                  input="".join(json.dumps(request) + "\\n" for request in requests),
+                                  text=True, timeout=10)
+tracker_reply, *history_replies = (json.loads(line)["result"] for line in replies.splitlines())
+assert json.loads(tracker_reply["content"][0]["text"])["id"] == "7", tracker_reply
+Path(sys.argv[3]).write_text(json.dumps(history_replies))
+print(json.dumps({"result": "Sync: UNCHANGED"}))
+"""
+        real_popen = subprocess.Popen
+        real_which = shutil.which
+
+        def launch(argv, **kwargs):
+            if Path(argv[0]).name == "claude":
+                argv = [sys.executable, "-c", claude, argv[argv.index("--mcp-config") + 1],
+                        json.dumps(queries), str(replies)]
+            return real_popen(argv, **kwargs)
+
+        args = workflow.parser().parse_args(["sync", "7", "--event", "after", "--managed"])
+        with (chdir(main), routing_session("claude"),
+              patch.object(workflow, "effective_config", return_value=self.config),
+              patch.object(config, "effective_config", return_value=self.config),
+              patch.object(Binding, "load", return_value=BINDING),
+              patch.object(workflow, "make_adapter", return_value=self.adapter),
+              patch.object(provider_runner, "WORKFLOW_STATE", workflow.WORKFLOW_STATE),
+              patch.object(provider_runner, "SESSION_TEMP_ROOT", directory),
+              patch.object(runtime, "helper", return_value=[sys.executable, "-I", "-S", str(tracker)]),
+              patch.object(provider_runner.shutil, "which",
+                           side_effect=lambda name, **kwargs: name if name == "claude" else real_which(name, **kwargs)),
+              patch.object(provider_runner.subprocess, "Popen", side_effect=launch)):
+            result = workflow.dispatch(args)
+            self.assertEqual((result["backend"], result["head"], result["status"]), ("managed", head, "UNCHANGED"))
+            commit, span = json.loads(replies.read_text())
+            self.assertNotIn("isError", commit)
+            self.assertIn("+value = 1", commit["content"][0]["text"])
+            self.assertNotIn("isError", span)
+            self.assertIn(head, span["content"][0]["text"])
+
+            # Replay the same assignment separately because a denied tool call fails the whole turn.
+            plan_sync.save(main, self.parent, scope, required)
+            queries[:] = [{"commit": unrelated}, {"base": unrelated, "head": head}]
+            with self.assertRaisesRegex(AgentBoxError, "Plan sync failed"):
+                workflow.dispatch(args)
+            self.assertEqual([reply["isError"] for reply in json.loads(replies.read_text())], [True, True])
 
     def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False, cwd=None,
                  binding=None):

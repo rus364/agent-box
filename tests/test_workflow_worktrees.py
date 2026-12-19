@@ -12,7 +12,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import git_workflow as gw, migrations, provider_runner, text_delivery, workflow, workflow_state
+from agent_box import git_workflow as gw, migrations, provider_runner, review_results, text_delivery, workflow, workflow_state
 from agent_box.config import Config, effective_config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding, git_dir
@@ -910,6 +910,35 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(evidence["validation"]["exit"], 0)
             self.assertEqual(evidence["review"]["verdict"], "PASS")
             self.assertEqual(workflow.read_review_budget(checkout, BINDING, self.parent, 3)["used"], 2)
+
+    def test_sibling_managed_reviews_keep_active_streams_over_retention_limit(self):
+        """Allocation by a sibling review preserves in-flight output and still prunes expired completed captures."""
+        first = Path(self.begin()["worktree"]["path"])
+        self.commit(first, "first.txt", "first review")
+        other = Task("9", "1", "Other parent", state="Ready")
+        self.tasks[other.id] = other
+        sibling = Path(self.begin(other.id)["worktree"]["path"])
+        self.commit(sibling, "other.txt", "sibling review")
+        finished = review_results.stream_run(self.state, self.root, "99", "finished")
+
+        def reviewer(route, role, root, prompt, *, streams, work_fds, **kwargs):
+            self.assertTrue(work_fds)
+            run = streams()
+            (run / "stdout").write_text("review in progress\n")
+            if root == first:
+                os.utime(run, (0, 0))
+                os.utime(finished, (0, 0))
+                overlapped = self.dispatch("review", other.id, "--managed")
+                self.assertEqual((overlapped["checkout"], overlapped["verdict"]), (str(sibling), "PASS"))
+                self.assertFalse(finished.exists())
+                self.assertEqual((run / "stdout").read_text(), "review in progress\n")
+            return answer()
+
+        self.use_managed_reviewer(reviewer)
+        with patch.object(review_results, "MAX_FILES", 2):
+            result = self.dispatch("review", self.parent.id, "--managed")
+        self.assertEqual((result["checkout"], result["verdict"]), (str(first), "PASS"))
+        self.assertEqual((Path(result["stream_path"]) / "1" / "stdout").read_text(), "review in progress\n")
 
     def test_read_review_receipt_from_main_when_managed_worktree_is_missing(self):
         """The family receipt stays readable while applying it still needs the task checkout."""
