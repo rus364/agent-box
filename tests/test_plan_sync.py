@@ -1336,7 +1336,8 @@ class PlanSyncTests(WorkflowCase):
         """Begin hands off a configured event for the coordinator to run."""
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["before", "after"]
-        with patch.object(workflow, "begin", return_value={"task": "1"}), \
+        started = {"task": "1", "task_branch_head": workflow.gw.head_sha(self.root)}
+        with patch.object(workflow, "begin", return_value=started), \
                 patch.object(workflow, "execute") as execute:
             begun = self.run_workflow("begin", "1")
             self.assertEqual(begun["plan_sync"]["event"], "before")

@@ -1083,6 +1083,7 @@ class WorkflowConfig:
     it neither enables credentials nor publishes task branches.
     """
     enabled: bool = False
+    worktrees: bool = False
     merge_mode: str = "github"
     #: Global: a whole delivered text, independent of page size or provider tokens.
     text_max_bytes: int = 65536
@@ -1270,7 +1271,7 @@ class WorkflowConfig:
         result.merge_mode = _str(data, "merge_mode") or result.merge_mode
         for name in ("text_max_bytes", "text_retention_days", "reserve_percent"):
             setattr(result, name, data.get(name, getattr(result, name)))
-        for key in ("use_tiers", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches"):
+        for key in ("worktrees", "use_tiers", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches"):
             setattr(result, key, _bool(data, key, getattr(result, key)))
         result.timeout_seconds = _number(data, "timeout_seconds", result.timeout_seconds)
         result.scout = ScoutConfig.from_dict(data.get("scout"))

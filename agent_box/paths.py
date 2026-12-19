@@ -597,6 +597,7 @@ TRACKER_RUNTIME_DIR = STATE_ROOT / "runtime/tracker"
 CONTAINER_TRACKER_RUNTIME_DIR = HOST_HOME / ".local/share/agent-box/runtime/tracker"
 CONTAINER_WORKFLOW_STATE = HOST_HOME / ".local/share/agent-box/workflow"
 WORKFLOW_TEXTS = WORKFLOW_STATE / "texts"
+MANAGED_WORKTREES = Path(".agent-box/worktrees")
 
 
 def launcher_private_paths(environ, *, overrides_only=False):

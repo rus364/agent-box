@@ -161,6 +161,7 @@ HELP = {
     "box.links.coder_workspace": "Coder workspace name used in workstation port-forward instructions. Empty uses CODER_WORKSPACE_NAME when available.",
     "workflow": "Opt-in tracked-work orchestration, role models, review, publication, and cleanup policy.",
     "workflow.enabled": "Enable agent-box's tracked-task workflow. Enabling it does not itself expose provider or tracker credentials.",
+    "workflow.worktrees": "Allow begin and resume --worktree to use an isolated task checkout. Both commands require the flag. Turning this off rejects the flag and keeps active worktrees and their evidence. A project may override it.",
     "workflow.use_tiers": "Let a task's tier 1-3 select worker, reviewer and sync models by tier. Off runs each role's own Models; tier lists and task tiers are kept. A project or --[no-]tiers may override it.",
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
@@ -239,6 +240,7 @@ LABELS = {
 }
 #: Labels a bare key cannot carry because the same key means something else elsewhere.
 PATH_LABELS = {
+    "workflow.worktrees": "Git worktrees",
     "agents.agy": "Antigravity CLI",
     "agents.agy.remote_control": "Remote Control",
     "agents.agy.bypass_permissions": "Bypass permissions (container)",
@@ -378,7 +380,7 @@ MENU_GROUPS = {
         ("", ("notifications", "personal_browser", "claude_skill_links")),
     ),
     ("workflow",): (
-        ("Workflow", ("enabled",)),
+        ("Workflow", ("enabled", "worktrees")),
         ("Delivery", ("merge_mode", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches")),
         ("Project text", ("language", "tracker_language")),
         ("Roles", ("use_tiers", "reserve_percent", "balance", "worker", "scout", "review", "sync")),

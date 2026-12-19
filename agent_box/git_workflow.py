@@ -9,7 +9,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
+from .atomicio import atomic_write_file
 from .errors import AgentBoxError
+from .paths import MANAGED_WORKTREES
+from .repo_binding import git_dir, repository_root
 
 REMOTE_QUERY_TIMEOUT = 15
 _PUSH_CONFIG_OVERRIDES = {"push.followTags": "false", "push.recurseSubmodules": "no"}
@@ -723,30 +726,127 @@ def remote_branch_head(root, branch):
     return state.branch_sha if state.branch_exists else None
 
 
-def switch_branch(root, branch, base, *, resume=False, existing_only=False):
+def worktree_inventory(root):
+    """The first porcelain record is the main worktree, even from a linked checkout."""
+    rows = os.fsdecode(git(root, "worktree", "list", "--porcelain", "-z", raw=True))
+    worktrees = {}
+    main = None
+    for record in filter(None, rows.split("\0\0")):
+        first, *fields = record.split("\0")
+        key, _, location = first.partition(" ")
+        path = Path(location)
+        if key != "worktree" or not path.is_absolute():
+            raise AgentBoxError("Git returned an invalid worktree path")
+        if not worktrees and "bare" not in fields:
+            main = path.resolve()
+        worktrees[path] = next((field.removeprefix("branch refs/heads/") for field in fields
+                               if field.startswith("branch refs/heads/")), None)
+    return main, worktrees
+
+
+def task_worktree(branch, main, worktrees):
+    paths = [path for path, checked_out in worktrees.items() if checked_out == branch]
+    if len(paths) > 1:
+        raise AgentBoxError(f"Branch {branch} is checked out in several worktrees: {', '.join(map(str, paths))}")
+    if paths:
+        path = paths[0]
+        directory = main / MANAGED_WORKTREES if main is not None else None
+        managed = directory is not None and directory in path.parents and path.resolve() == path
+        return path, "managed" if managed else "user-owned"
+    return None, None
+
+
+def plan_task_worktrees(root, branches):
+    main, worktrees = worktree_inventory(root)
+    if main is None or not main.is_dir():
+        raise AgentBoxError("Managed task worktrees require an accessible main checkout")
+    directory = main / MANAGED_WORKTREES
+    if directory.resolve() != directory:
+        raise AgentBoxError(f"Refusing a linked managed worktree directory: {directory}")
+    if any(path.exists() and not path.is_dir() for path in (directory.parent, directory)):
+        raise AgentBoxError(f"Managed worktree directory is blocked: {directory}")
+    paths = {}
+    for branch in branches:
+        path, ownership = task_worktree(branch, main, worktrees)
+        if ownership == "user-owned":
+            raise AgentBoxError(f"Branch {branch} is occupied by a user-owned worktree at {path}")
+        if path is not None and not path.is_dir():
+            raise AgentBoxError(f"Managed worktree for {branch} is registered at missing path {path}; inspect Git worktree state")
+        target = directory / branch.removeprefix("ab/").replace("/", "-")
+        if target in worktrees and worktrees[target] != branch:
+            raise AgentBoxError(f"Managed worktree path {target} holds {worktrees[target] or 'a detached HEAD'}")
+        if target not in worktrees and os.path.lexists(target):
+            raise AgentBoxError(f"Managed worktree path {target} exists without a registered worktree")
+        paths[branch] = path or target
+    return paths
+
+
+def verify_task_worktree(root, path, branch):
+    marker = path / ".git"
+    if (path.resolve() != path or marker.is_symlink() or not marker.is_file()
+            or repository_root(path) != path or git_dir(path, common=True) != git_dir(root, common=True)
+            or current_branch(path) != branch):
+        raise AgentBoxError(f"Cannot verify managed worktree at {path} for {branch}; inspect Git worktree state")
+
+
+def _add_task_worktree(root, path, branch, source, *, tracking=False):
+    if os.path.lexists(path):
+        _, worktrees = worktree_inventory(root)
+        if worktrees.get(path) != branch or source is not None:
+            raise AgentBoxError(f"Managed worktree path {path} changed while starting; inspect Git and retry")
+        verify_task_worktree(root, path, branch)
+        return
+    # A single local rule hides the worktrees and itself from the main checkout.
+    worktrees = path.parent
+    if worktrees.resolve() != worktrees:
+        raise AgentBoxError(f"Refusing a linked managed worktree directory: {worktrees}")
+    local = worktrees.parent
+    ignore = local / ".gitignore"
+    if not os.path.lexists(ignore):
+        main = local.parent
+        if git(main, "ls-files", "--", str(ignore.relative_to(main))):
+            raise AgentBoxError(f"Preserving the tracked file {ignore}; restore it before creating worktrees")
+        try:
+            atomic_write_file(ignore, lambda stream: stream.write(b"*\n"), 0o644, exclusive=True)
+        except FileExistsError:
+            pass  # Another task may be setting up the same directory.
+    if ignore.is_symlink() or not ignore.is_file() or ignore.read_bytes() not in (b"*\n", b"*"):
+        raise AgentBoxError(f"Managed worktrees require a self-ignoring {ignore} containing *")
+    worktrees.mkdir(exist_ok=True)
+    options = ["-b", branch, *(["--track"] if tracking else [])] if source is not None else []
+    git(root, "worktree", "add", *options, "--", path, source if source is not None else branch)
+    verify_task_worktree(root, path, branch)
+
+
+def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None):
     git(root, "check-ref-format", "--branch", branch)
     git(root, "check-ref-format", "--branch", base)
     local = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
     remote = _run(["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], root).returncode == 0
+    source = None
+    start = not (local or remote)
     if local:
         if not resume:
             raise AgentBoxError(f"Branch {branch} already exists; inspect it and use --resume")
         if remote and not _is_ancestor(root, f"refs/remotes/origin/{branch}", branch):
             raise AgentBoxError(f"Branch {branch} and origin/{branch} have diverged; reconcile them before continuing")
-        git(root, "switch", branch)
     elif existing_only:
         raise AgentBoxError(f"Existing task branch {branch} disappeared; recover it before resuming")
     elif remote:
-        # The work already exists on the remote; forking the base again would
-        # start a second branch for the same task and abandon it.
-        git(root, "switch", "-c", branch, f"refs/remotes/origin/{branch}")
+        source = f"refs/remotes/origin/{branch}"
     else:
         source = base_ref(root, base)
-        # The default branch's tracking ref can supply the commit without becoming the task's upstream.
+        # A remote's default can supply the commit without becoming the task's upstream.
         if source.startswith("refs/remotes/"):
             source = git(root, "rev-parse", source)
+    if worktree is not None:
+        _add_task_worktree(root, worktree, branch, source, tracking=remote and not local)
+    elif source is None:
+        git(root, "switch", branch)
+    else:
         git(root, "switch", "-c", branch, source)
-        return {"branch": branch, "from_branch": base, "commit": head_sha(root)}
+    if start:
+        return {"branch": branch, "from_branch": base, "commit": head_sha(worktree or root)}
 
 
 def github_origin(root):

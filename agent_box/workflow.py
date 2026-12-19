@@ -1110,6 +1110,7 @@ def integrated_local_evidence(root, task, base, head, saved):
 def configuration_summary(config):
     return {"source": effective_config_source(), "merge_mode": config.workflow.merge_mode,
             "auto_push": config.workflow.auto_push, "pause_push": config.workflow.pause_push,
+            "worktrees": config.workflow.worktrees,
             "use_tiers": config.workflow.use_tiers,
             "native_agent_wait": config.agents.codex.native_agent_wait.to_dict(),
             **scout_diagnostics(config),
@@ -1333,7 +1334,19 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
 def inspect(root, binding, adapter, task, config, authors=None):
     """Diagnostics can precede begin; acceptance still belongs to a clean task branch."""
     with gw.offline_reads(config.workflow.merge_mode == "local"):
-        return _inspect(root, binding, adapter, task, config, authors)
+        result = _inspect(root, binding, adapter, task, config, authors)
+        if branch := result["task_branch"]:
+            path, ownership = gw.task_worktree(branch, *gw.worktree_inventory(root))
+            if path is not None and (ownership == "managed" or config.workflow.worktrees):
+                result["worktree"] = worktree_status(path, ownership, task.id)
+                if path != root:
+                    result["next_step"] = result["worktree"]["continue"]
+        return result
+
+
+def worktree_status(path, ownership, task_id):
+    command = f"cd {shlex.quote(str(path))} && agent-box workflow inspect {shlex.quote(task_id)}"
+    return {"path": str(path), "ownership": ownership, "continue": command}
 
 
 def _inspect(root, binding, adapter, task, config, authors):
@@ -2264,8 +2277,9 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
     return "".join(parts)
 
 
-def begin(root, adapter, task, resume, *, existing_only=False, config=None, reserved_parent=None):
-    gw.require_clean(root)
+def begin(root, adapter, task, resume, *, existing_only=False, config=None, reserved_parent=None, worktree=False):
+    if not worktree:
+        gw.require_clean(root)
     parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
     if reserved_parent is not None and parent.id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
@@ -2276,7 +2290,33 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
     branch = existing or gw.branch_name(parent)
     if branch == base:
         raise AgentBoxError("Task branch cannot be the base branch")
-    saved = read_evidence(root, task)
+    with contextlib.ExitStack() as locks:
+        paths = {}
+        if worktree:
+            task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
+            if is_child and task_branch == branch:
+                raise AgentBoxError("Subtask branch cannot be the parent branch")
+            paths = gw.plan_task_worktrees(root, {branch, task_branch})
+            # Family task locks are already held by _start. Reserve both checkouts
+            # before either branch or its local evidence can change.
+            for path in sorted(set(paths.values())):
+                locks.enter_context(lock(path, "review-budget"))
+                locks.enter_context(lock(path, "work"))
+            for name, path in paths.items():
+                if os.path.lexists(path):
+                    gw.verify_task_worktree(root, path, name)
+                    if name == task_branch:
+                        gw.require_clean(path)
+        return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths)
+
+
+def _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths):
+    base, existing = info["base"], info["branch"]
+    is_child = task.id != parent.id
+    task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
+    task_root = paths.get(task_branch, root)
+    parent_root = paths.get(branch, root)
+    saved = read_evidence(task_root, task)
     preview, mismatch, advisory = branch_context(root, task, parent, info, current, saved)
     if mismatch:
         raise AgentBoxError(mismatch)
@@ -2290,11 +2330,12 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
     # A parent branch already exists once its first subtask started; that is not
     # the interrupted-work case --resume is for.
-    parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing), existing_only=existing_only)
+    parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
+                                    existing_only=existing_only, worktree=paths.get(branch))
     if parent_start:
-        parent_saved = read_evidence(root, parent)
+        parent_saved = read_evidence(parent_root, parent)
         parent_saved["branch_root"] = parent.id
-        save_evidence(root, parent, parent_saved)
+        save_evidence(parent_root, parent, parent_saved)
     start = parent_start
     if is_child:
         task, starting = claim(adapter, task.id, resume=resume)
@@ -2302,7 +2343,9 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
         child = existing_child or gw.branch_name(task)
         if child == branch:
             raise AgentBoxError("Subtask branch cannot be the parent branch")
-        saved = read_evidence(root, task)
+        if paths and child != task_branch:
+            raise AgentBoxError("The task branch changed while starting; inspect Git and retry")
+        saved = read_evidence(task_root, task)
         if starting and not existing_child:
             # Reopening a deleted branch must not reclassify prior work as a
             # new no-code start. Unrelated scout scope evidence is harmless.
@@ -2310,8 +2353,8 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             if not any(key in saved for key in prior_work):
                 # Preserve the authoritative Ready claim before fallible Git
                 # creation; a retry must use this head even if the parent moves.
-                saved["child_begin"] = {"head": gw.head_sha(root), "parent": parent.id}
-                save_evidence(root, task, saved)
+                saved["child_begin"] = {"head": gw.head_sha(parent_root), "parent": parent.id}
+                save_evidence(task_root, task, saved)
         pending = saved.get("child_begin")
         created = False
         if pending:
@@ -2320,18 +2363,19 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             gw.git(root, "branch", child, pending["head"])
             saved["child_start"] = {**saved.pop("child_begin"), "work_observed": False}
             saved.pop("branch_root", None)
-            save_evidence(root, task, saved)
+            save_evidence(task_root, task, saved)
             created = True
-        start = gw.switch_branch(root, child, branch, resume=resume or created, existing_only=existing_only)
+        start = gw.switch_branch(root, child, branch, resume=resume or created, existing_only=existing_only,
+                                 worktree=paths.get(child))
         if created:
             start = {"branch": child, "from_branch": branch, "commit": pending["head"]}
-        head = gw.head_sha(root)
-        saved = observe_child_head(root, task, head)
+        head = gw.head_sha(task_root)
+        saved = observe_child_head(task_root, task, head)
         previous = recorded_root(saved)
         if previous and previous != parent.id and gw._is_ancestor(root, f"refs/heads/{branch}", head):
             # The known move is reconciled. Later advances of this parent are ordinary progress.
             saved["branch_root"] = parent.id
-            save_evidence(root, task, saved)
+            save_evidence(task_root, task, saved)
     warnings = [advisory] if advisory else []
     if config is not None:
         info["branch"] = branch
@@ -2341,10 +2385,12 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
         if not is_child and config.workflow.merge_mode == "local":
             if warning := gw.tracking_base_warning(root, base):
                 warnings.append(warning)
-    return {"task": task.id, "parent": parent.id, "branch": gw.current_branch(root), "base": base,
-            "integration_target": preview["integration_target"], "task_branch_head": gw.head_sha(root),
-            "branch_start": start, "parent_branch_start": parent_start if is_child else None,
-            "warnings": warnings}
+    result = {"task": task.id, "parent": parent.id, "branch": gw.current_branch(task_root), "base": base,
+              "integration_target": preview["integration_target"], "task_branch_head": gw.head_sha(task_root),
+              "branch_start": start, "parent_branch_start": parent_start if is_child else None, "warnings": warnings}
+    if paths:
+        result["worktree"] = worktree_status(task_root, "managed", task.id)
+    return result
 
 
 VALIDATE_FORM = "agent-box workflow validate ID -- COMMAND ARGS"
@@ -2425,6 +2471,8 @@ def parser():
                              help="Report output: inline (default), or generated pages above the reader page size")
         if name == "begin":
             cmd.add_argument("--resume", action="store_true")
+        if name in ("begin", "resume"):
+            cmd.add_argument("--worktree", action="store_true", help="Use an isolated task worktree (requires workflow.worktrees)")
         if name == "pause":
             cmd.add_argument("--reason", required=True, help="Why work is stopping; human journal only")
             cmd.add_argument("--resume-when", required=True, help="Concrete condition for continuing work")
@@ -3432,18 +3480,23 @@ def _start(args, root, binding, config, adapter, task):
         # Starting a subtask can claim its parent too. Use one order for both reservations.
         for ident in sorted({task.id, parent.id}):
             locks.enter_context(task_lock(root, ident, operation, holder_task=task.id))
-        with lock(root, "review-budget"), lock(root, "work"):
+        with contextlib.ExitStack() as checkout_locks:
+            if not args.worktree:
+                checkout_locks.enter_context(lock(root, "review-budget"))
+                checkout_locks.enter_context(lock(root, "work"))
             task = adapter.get(task.id)
             if args.command == "resume":
                 from .workflow_pause import resume
-                result = resume(root, adapter, task, config=config, reserved_parent=parent.id)
+                result = resume(root, adapter, task, config=config, reserved_parent=parent.id, worktree=args.worktree)
             else:
-                result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id)
-            before_head = gw.head_sha(root) if sync_enabled else None
+                result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id,
+                               worktree=args.worktree)
             result["configuration"] = configuration_summary(config)
         if sync_enabled:
             from .plan_sync import schedule
-            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(task.id), "before", head=before_head)
+            checkout = Path(result["worktree"]["path"]) if args.worktree else root
+            result["plan_sync"] = schedule(checkout, binding, adapter, config, adapter.get(task.id), "before",
+                                           head=result["task_branch_head"])
         return result
 
 
@@ -3482,6 +3535,8 @@ def dispatch(args):
     config = effective_config()
     if not config.workflow.enabled:
         raise AgentBoxError("Enable workflow in agent-box config first")
+    if args.command in ("begin", "resume") and args.worktree and not config.workflow.worktrees:
+        raise AgentBoxError("Enable Workflow → Git worktrees in agent-box config to use --worktree")
     errors = config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate()
     if errors:
         raise AgentBoxError("; ".join(errors))

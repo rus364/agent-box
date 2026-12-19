@@ -1,0 +1,266 @@
+"""Managed worktree commands use real Git and a simulated tracker."""
+import shlex
+import sys
+import tempfile
+import unittest
+from contextlib import chdir
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from agent_box import git_workflow as gw, workflow, workflow_state
+from agent_box.config import Config
+from agent_box.errors import AgentBoxError
+from agent_box.repo_binding import Binding
+from agent_box.tracker.core import Task
+from workflow_fixtures import BINDING, clone, repository
+
+
+class ManagedWorktreeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="agent box worktrees ")
+        self.addCleanup(directory.cleanup)
+        self.root = repository(directory.name).resolve()
+        self.directory = Path(directory.name)
+        self.state = self.directory / "state"
+        self.parent = Task("7", "1", "Parent", state="Ready")
+        self.tasks = {self.parent.id: self.parent}
+        self.config = Config.from_dict({"workflow": {"enabled": True}})
+        self.config.workflow.sync.policy = "off"
+        self.config.workflow.review.policy = "off"
+        adapter = self.adapter = Mock()
+        adapter.get.side_effect = self.tasks.__getitem__
+        adapter.resolve.side_effect = lambda ident, *_args, **_kwargs: adapter.get(ident)
+        adapter.identity.return_value = {"id": 1}
+        adapter.update.side_effect = self.update
+        adapter.set_state.side_effect = lambda task, state: self.update(task, {"state": state})
+        for setting in (
+            patch.object(workflow, "effective_config", return_value=self.config),
+            patch.object(Binding, "load", return_value=BINDING),
+            patch.object(workflow, "make_adapter", return_value=adapter),
+            patch.object(workflow, "WORKFLOW_STATE", self.state),
+            patch.object(workflow_state, "WORKFLOW_STATE", self.state),
+        ):
+            setting.start()
+            self.addCleanup(setting.stop)
+
+    @staticmethod
+    def update(task, fields):
+        for key, value in fields.items():
+            setattr(task, key, value)
+        return task
+
+    def dispatch(self, *args, cwd=None):
+        with chdir(cwd or self.root):
+            return workflow.dispatch(workflow.parser().parse_args(args))
+
+    def begin(self, task="7", *, cwd=None):
+        self.config.workflow.worktrees = True
+        return self.dispatch("begin", task, "--worktree", cwd=cwd)
+
+    def child(self):
+        child = Task("8", "1", "Child", state="Ready", parent=self.parent.id)
+        self.parent.children.append(child.id)
+        self.tasks[child.id] = child
+        return child
+
+    def test_sparse_configuration_refuses_both_flags_and_plain_begin_still_switches(self):
+        """A saved opt-in is required for isolated checkouts, including on explicit resume."""
+        for command in ("begin", "resume"):
+            with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, "Git worktrees"):
+                self.dispatch(command, "7", "--worktree")
+        self.adapter.update.assert_not_called()
+        self.assertFalse((self.root / ".agent-box").exists())
+        self.config.workflow.worktrees = True
+        result = self.dispatch("begin", "7")
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
+        self.assertNotIn("worktree", result)
+        self.assertFalse((self.root / ".agent-box").exists())
+
+    def test_creates_in_main_and_reuses_from_a_linked_checkout_subdirectory(self):
+        """Worktree discovery follows the Git family, even from a second checkout and after renaming a task."""
+        before = gw.head_sha(self.root)
+        result = self.begin()
+        target = self.root / ".agent-box/worktrees/7-parent"
+        self.assertEqual(result["branch_start"], {"branch": "ab/7-parent", "from_branch": "main", "commit": before})
+        self.assertEqual(Path(result["worktree"]["path"]), target)
+        self.assertEqual(gw.head_sha(target), before)
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.assertEqual((self.root / ".agent-box/.gitignore").read_bytes(), b"*\n")
+        self.assertEqual(gw.worktree_changes(self.root), [])
+        self.assertFalse((self.root / ".gitignore").exists())
+
+        second = self.directory / "second checkout"
+        gw.git(self.root, "worktree", "add", "--detach", second, before)
+        nested = second / "subdirectory"
+        nested.mkdir()
+        self.parent.title = "Renamed parent"
+        for command, flags in (("begin", ("--resume",)), ("resume", ())):
+            with self.subTest(command=command):
+                result = self.dispatch(command, "7", "--worktree", *flags, cwd=nested)
+                self.assertEqual(Path(result["worktree"]["path"]), target)
+                self.assertIsNone(result["branch_start"])
+        self.assertIsNone(gw.current_branch(second))
+        self.assertTrue(nested.is_dir())
+        self.assertEqual(gw.head_sha(second), before)
+
+    def test_new_worktree_can_start_from_a_dirty_detached_main_subdirectory(self):
+        """Isolating work leaves the calling index, tracked edits and untracked files in place."""
+        nested = self.root / "src"
+        nested.mkdir()
+        tracked = nested / "app.py"
+        tracked.write_text("committed")
+        gw.git(self.root, "add", "src")
+        gw.git(self.root, "commit", "-m", "seed tracked file")
+        tip = gw.head_sha(self.root)
+        gw.git(self.root, "switch", "--detach")
+        tracked.write_text("staged")
+        gw.git(self.root, "add", "src")
+        tracked.write_text("unstaged")
+        untracked = nested / "draft"
+        untracked.write_text("keep me")
+        changes = gw.worktree_changes(self.root)
+        excludes = (self.root / ".git/info/exclude").read_bytes()
+        result = self.begin(cwd=nested)
+
+        self.assertIsNone(gw.current_branch(self.root))
+        self.assertEqual(gw.worktree_changes(self.root), changes)
+        self.assertEqual(gw.head_sha(self.root), tip)
+        self.assertEqual(gw.git(self.root, "show", ":src/app.py"), "staged")
+        self.assertEqual(tracked.read_text(), "unstaged")
+        self.assertEqual(untracked.read_text(), "keep me")
+        self.assertEqual((self.root / ".git/info/exclude").read_bytes(), excludes)
+        self.assertEqual((Path(result["worktree"]["path"]) / "src/app.py").read_text(), "committed")
+
+    def test_start_reserves_the_destination_checkout_instead_of_the_caller(self):
+        """A worker on the task checkout fences reuse while the caller's lock stays independent."""
+        with workflow_state.lock(self.root, "work"):
+            result = self.begin()
+        target = Path(result["worktree"]["path"])
+        with workflow_state.lock(target, "work"), self.assertRaisesRegex(AgentBoxError, "Another local work"):
+            self.dispatch("resume", "7", "--worktree")
+        self.assertEqual(gw.current_branch(target), "ab/7-parent")
+
+    def test_begin_adopts_a_fetched_remote_task_branch_with_tracking(self):
+        """Starting from a fetched branch retains published work and its upstream despite the different title."""
+        branch = "ab/7-published"
+        gw.git(self.root, "switch", "-c", branch)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "published work")
+        tip = gw.head_sha(self.root)
+        gw.git(self.root, "push", "origin", branch)
+        other = clone(self.directory)
+        result = self.begin(cwd=other)
+        target = other / ".agent-box/worktrees/7-published"
+        self.assertEqual(Path(result["worktree"]["path"]), target)
+        self.assertEqual(gw.head_sha(target), tip)
+        self.assertEqual(gw.git(target, "rev-parse", "--abbrev-ref", "@{upstream}"), f"origin/{branch}")
+        self.assertEqual(gw.current_branch(other), "main")
+        self.assertIsNone(result["branch_start"])
+
+    def test_resume_recovers_a_live_remote_branch_from_an_unrelated_checkout(self):
+        """Live resume recovers the verified commit even if the clone has no tracking ref yet."""
+        other = clone(self.directory)
+        branch = "ab/7-published"
+        gw.git(self.root, "switch", "-c", branch)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "published work")
+        tip = gw.head_sha(self.root)
+        gw.git(self.root, "push", "origin", branch)
+        gw.git(other, "switch", "-c", "unrelated")
+        (other / "draft").write_text("unfinished")
+        self.config.workflow.worktrees = True
+        self.parent.state, self.parent.assignees = "In progress", ["1"]
+        result = self.dispatch("resume", "7", "--worktree", cwd=other)
+        self.assertEqual(gw.head_sha(Path(result["worktree"]["path"])), tip)
+        self.assertEqual(gw.current_branch(other), "unrelated")
+        self.assertEqual((other / "draft").read_text(), "unfinished")
+
+    def test_occupied_branch_in_main_is_preserved(self):
+        """Opting in cannot displace the user's current task checkout or claim the task."""
+        gw.git(self.root, "switch", "-c", "ab/7-parent")
+        with self.assertRaisesRegex(AgentBoxError, "occupied by a user-owned worktree"):
+            self.begin()
+        self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
+        self.adapter.update.assert_not_called()
+
+    def test_user_owned_linked_worktree_is_reported_and_never_reused(self):
+        """A matching local ref alone does not give agent-box ownership of a linked checkout."""
+        other = self.directory / "user checkout"
+        gw.git(self.root, "worktree", "add", "-b", "ab/7-parent", other, "main")
+        (other / "draft").write_text("user work")
+        self.config.workflow.worktrees = True
+        result = self.dispatch("inspect", "7")
+        self.assertEqual(result["worktree"]["ownership"], "user-owned")
+        self.assertEqual(Path(result["worktree"]["path"]), other)
+        for command in ("begin", "resume"):
+            self.parent.state, self.parent.assignees = "In progress", ["1"]
+            with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, "user-owned"):
+                self.dispatch(command, "7", "--worktree")
+        self.assertEqual((other / "draft").read_text(), "user work")
+        self.assertEqual(gw.current_branch(other), "ab/7-parent")
+        self.assertFalse((self.root / ".agent-box").exists())
+
+    def test_reserved_path_refuses_unregistered_files_and_another_branch(self):
+        """A path collision cannot lead to cleanup, checkout or a tracker claim."""
+        target = self.root / ".agent-box/worktrees/7-parent"
+        target.parent.mkdir(parents=True)
+        target.write_text("user file")
+        with self.assertRaisesRegex(AgentBoxError, "exists without a registered worktree"):
+            self.begin()
+        self.assertEqual(target.read_text(), "user file")
+        target.unlink()
+        gw.git(self.root, "worktree", "add", "-b", "unrelated", target, "main")
+        with self.assertRaisesRegex(AgentBoxError, "holds unrelated"):
+            self.begin()
+        self.adapter.update.assert_not_called()
+        self.assertEqual(gw.current_branch(target), "unrelated")
+
+    def test_implicit_parent_and_child_use_separate_checkouts_and_checkout_evidence(self):
+        """Starting a child can provision its parent and records the Ready start only in the child checkout."""
+        child = self.child()
+        result = self.begin(child.id)
+        parent_root = self.root / ".agent-box/worktrees/7-parent"
+        child_root = self.root / ".agent-box/worktrees/8-child"
+        self.assertEqual(gw.current_branch(parent_root), "ab/7-parent")
+        self.assertEqual(gw.current_branch(child_root), "ab/8-child")
+        self.assertEqual(Path(result["worktree"]["path"]), child_root)
+        self.assertEqual(gw.head_sha(parent_root), gw.head_sha(child_root))
+        self.assertEqual(result["parent_branch_start"]["from_branch"], "main")
+        self.assertEqual(result["branch_start"]["from_branch"], "ab/7-parent")
+        self.assertEqual(workflow.read_evidence(parent_root, self.parent)["branch_root"], self.parent.id)
+        self.assertEqual(workflow.read_evidence(child_root, child)["child_start"]["parent"], self.parent.id)
+        for task in (self.parent, child):
+            self.assertEqual(workflow.read_evidence(self.root, task), {})
+        self.assertEqual(gw.current_branch(self.root), "main")
+
+    def test_child_forks_from_the_managed_parent_tip(self):
+        """The child's checkout includes parent work that the main checkout does not contain."""
+        parent = Path(self.begin()["worktree"]["path"])
+        gw.git(parent, "commit", "--allow-empty", "-m", "parent work")
+        tip = gw.head_sha(parent)
+        child = self.child()
+        result = self.begin(child.id, cwd=parent)
+        child_root = Path(result["worktree"]["path"])
+        self.assertEqual(gw.head_sha(child_root), tip)
+        self.assertNotEqual(gw.head_sha(self.root), tip)
+        self.assertEqual(workflow.read_evidence(child_root, child)["child_start"]["head"], tip)
+        self.assertEqual(gw.current_branch(parent), "ab/7-parent")
+
+    def test_inspect_points_at_the_task_checkout_and_validation_stays_there(self):
+        """An active task keeps its checkout and validation after the setting is disabled."""
+        self.config.workflow.sync.policy = "always"
+        with patch("agent_box.plan_sync.schedule") as schedule:
+            target = Path(self.begin()["worktree"]["path"])
+        self.assertEqual(schedule.call_args.args[0], target)
+        self.assertEqual(schedule.call_args.kwargs["head"], gw.head_sha(target))
+        self.config.workflow.sync.policy = "off"
+        gw.git(target, "commit", "--allow-empty", "-m", "task work")
+        self.dispatch("validate", "7", "--", sys.executable, "-c", "pass", cwd=target)
+        self.config.workflow.worktrees = False
+        outside = self.dispatch("inspect", "7")
+        self.assertEqual(outside["worktree"]["ownership"], "managed")
+        self.assertEqual(outside["worktree"]["path"], str(target))
+        command = f"cd {shlex.quote(str(target))} && agent-box workflow inspect 7"
+        self.assertEqual(outside["worktree"]["continue"], command)
+        self.assertEqual(outside["next_step"], command)
+        self.assertIsNone(outside["validation"])
+        self.assertEqual(self.dispatch("inspect", "7", cwd=target)["validation"]["exit"], 0)
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), {})

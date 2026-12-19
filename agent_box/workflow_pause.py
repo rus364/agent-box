@@ -122,10 +122,11 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
                     "Backlog tasks first need the user's decision to return to Ready"}
 
 
-def resume(root, adapter, task, *, config=None, reserved_parent=None):
+def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=False):
     from .workflow import begin
 
-    gw.require_clean(root)
+    if not worktree:
+        gw.require_clean(root)
     tasks = owned_tasks(adapter, task)
     if reserved_parent is not None and tasks[0].id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
@@ -137,8 +138,10 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None):
         raise AgentBoxError("; ".join(blockers))
     local_mode = bool(config and config.workflow.merge_mode == "local")
     url, base, live_base, branches, warnings = snapshot(root, tasks, local_mode=local_mode)
-    if gw.current_branch(root) not in {base, *(item["branch"] for item in branches)}:
+    if not worktree and gw.current_branch(root) not in {base, *(item["branch"] for item in branches)}:
         raise AgentBoxError("Switch to the base or this task's branch before resuming")
+    if worktree and any(not item["local"] for item in branches):
+        gw.plan_task_worktrees(root, [item["branch"] for item in branches])
     for item in branches:
         if not item["local"]:
             # Fetch objects only; no arbitrary fetch mapping may overwrite refs.
@@ -153,6 +156,7 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None):
     # Existing begin owns claim/resume and provenance. It may not create a new
     # base-derived branch here: both expected refs were resolved and preserved.
     result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True, config=config,
-                   reserved_parent=reserved_parent)
-    return {**result, "warnings": warnings + result["warnings"],
-            "next": f"Run agent-box workflow inspect {task.id}; revalidate if the accepted scope changed"}
+                   reserved_parent=reserved_parent, worktree=worktree)
+    next_step = (result["worktree"]["continue"] if worktree else
+                 f"Run agent-box workflow inspect {task.id}; revalidate if the accepted scope changed")
+    return {**result, "warnings": warnings + result["warnings"], "next": next_step}

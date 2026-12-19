@@ -72,7 +72,7 @@ class ConfigMenuTests(unittest.TestCase):
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'claude_skill_links'],
-            ('workflow',): ['enabled', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
+            ('workflow',): ['enabled', 'worktrees', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
                            'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
             ('workflow', 'worker'): ['delegate', 'models', 'tiers'],
             ('workflow', 'scout'): ['delegate', 'limit', 'models'],
@@ -228,15 +228,15 @@ class ConfigMenuTests(unittest.TestCase):
         """A heading sits above its group; Down from the last field of one group lands on the next group's first field."""
         import curses
         keys = config_menu.menu_keys(Config().to_dict()["workflow"], ("workflow",))
-        result, screen = self.edit(Config(), [*select("workflow"), "\n", curses.KEY_HOME, curses.KEY_DOWN, " ",
-                                              "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
+        result, screen = self.edit(Config(), [*select("workflow"), "\n", curses.KEY_HOME, curses.KEY_DOWN, curses.KEY_DOWN,
+                                              " ", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
         frame = next(frame for frame in screen.frames if "Merge mode" in frame)
         lines = [line.split("|")[0].strip() for line in frame.splitlines()]
         self.assertLess(lines.index("Delivery"), next(i for i, line in enumerate(lines) if line.startswith("Merge mode")))
         self.assertIn(f"1/{len(keys)}", frame)
         self.assertEqual(result.config.workflow.merge_mode, "local")
         # At the supported minimum the list holds one row; its group's heading stays above it.
-        screen = Screen([*select("workflow"), "\n", curses.KEY_HOME, curses.KEY_DOWN, curses.KEY_END, "\x1b", "\x1b"],
+        screen = Screen([*select("workflow"), "\n", curses.KEY_HOME, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_END, "\x1b", "\x1b"],
                         sizes=[(8, 40)])
         self.edit(Config(), [], screen=screen)
         for row, heading in (("Merge mode", "Delivery"), ("Text retention days", "Delegation")):
@@ -426,6 +426,53 @@ class ConfigMenuTests(unittest.TestCase):
             else:
                 refresh.assert_not_called()
             return result, screen
+
+    def test_git_worktrees_menu_saves_and_reloads_only_on_save(self):
+        """Isolation requires a saved choice and the row explains the effect on active tasks."""
+        import curses
+        from agent_box.config import load_config, save_config
+
+        path = ("workflow",)
+        keys = [*select("workflow"), "\n", *select("worktrees", path)]
+        self.assertEqual(config_menu.menu_keys(Config().workflow.to_dict(), path).count("worktrees"), 1)
+        self.assertEqual(config_menu.label_for("worktrees", path), "Git worktrees")
+        cancel = ["\x1b", curses.KEY_END, "\n"]
+        save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            save_config(Config(), config_path)
+            initial = config_path.read_bytes()
+            baseline = load_config(config_path)
+            self.assertFalse(baseline.workflow.worktrees)
+            abandoned, _ = self.edit(baseline, [*keys, " ", *cancel])
+            self.assertIsNone(abandoned)
+            self.assertEqual(config_path.read_bytes(), initial)
+            self.assertFalse(baseline.workflow.worktrees)
+
+            result, screen = self.edit(baseline, [*keys, "?", "\x1b", " ", *save])
+            self.assertIn("active worktrees", " ".join("\n".join(screen.drawn).split()))
+            save_config(result.config, config_path)
+            self.assertTrue(load_config(config_path).workflow.worktrees)
+            self.assertTrue(json.loads(config_path.read_text())["workflow"]["worktrees"])
+
+    def test_project_git_worktrees_menu_can_override_enabled_global_default(self):
+        """An explicit project opt-out survives reload instead of inheriting the global opt-in."""
+        import curses
+        from agent_box import project_config
+
+        config = Config()
+        config.workflow.worktrees = True
+        keys = [*select("workflow"), "\n", *select("worktrees", ("workflow",))]
+        save = ["\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, screen = self.edit(config, [*keys, " ", *save], project={})
+        self.assertEqual(result.project, {"workflow": {"worktrees": False}})
+        self.assertIn("Inherited", "\n".join(screen.drawn))
+        self.assertIn("Overridden", "\n".join(screen.drawn))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".agent-box.json"
+            project_config.save(path, result.project)
+            self.assertFalse(project_config.apply(config, project_config.load(path)).workflow.worktrees)
+        self.assertTrue(config.workflow.worktrees)
 
     def test_claude_status_line_checkbox_can_be_saved_or_cancelled(self):
         """The Claude row has its own help and toggles the saved activation field directly."""
