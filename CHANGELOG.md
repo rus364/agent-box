@@ -73,8 +73,12 @@
 
 - **Workflow → Git worktrees** lets `workflow begin TASK --worktree` and
   `workflow resume TASK --worktree` create or reuse an isolated task checkout.
-  The setting defaults to off. Main-checkout sessions can delegate from a
-  task worktree through the existing family storage grant and box mounts.
+  The setting defaults to off. With it on, unblocked siblings can run in
+  parallel and finish in their own worktrees. Open the parent PR and land
+  from the parent worktree. Fast-forwards preserve the checked-out branch
+  in clean target checkouts and leave dirty or diverged checkouts untouched.
+  Main-checkout sessions can delegate from a task worktree through the
+  existing family storage grant and box mounts.
   [Git worktrees](docs/integrations/workflow.md#git-worktrees)
 
 - Linked worktrees now share workflow task, target, description and Plan sync

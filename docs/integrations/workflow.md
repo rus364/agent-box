@@ -49,7 +49,8 @@ Use `agent-box workflow begin TASK --worktree` or
 `agent-box workflow resume TASK --worktree` from any checkout in the Git
 family or one of its subdirectories. Plain `begin` uses the current checkout.
 Follow the continuation command from `workflow inspect TASK` to delegate,
-validate and review in the task checkout.
+validate, review and finish in the task checkout. Open the PR and land from
+the parent checkout.
 
 The workflow creates or reuses `<main checkout>/.agent-box/worktrees/<task id>-<slug>`.
 The main checkout is the first worktree listed by Git. A managed worktree must
@@ -62,10 +63,9 @@ the session's launch options.
 
 Turning off **Git worktrees** blocks new uses of `--worktree`. Active
 checkouts and their evidence remain available through `workflow inspect`.
-Finishing a subtask, pull requests, landing, parallel siblings, pausing and
-cleanup do not support managed worktrees yet. Before those steps, commit the
+Pausing and cleaning up managed worktrees are still unsupported. Commit the
 work, remove the worktree with `git worktree remove PATH` and continue in a
-single checkout.
+single checkout for those steps.
 
 ## How work flows
 
@@ -76,14 +76,21 @@ implement and test in one go. Small work stays one task with a checklist.
 2. **Plan** creates subtasks with acceptance criteria and dependencies and
    moves them to Ready.
 3. **Work** claims the parent and creates its branch `ab/<id>-…` from origin's
-   default branch, then takes subtasks one at a time, each on its own branch
-   from the parent. For each subtask the coordinator implements (or delegates),
-   commits, validates, gets the review the policy asks for, and finishes it: the
-   subtask merges into the parent branch and becomes Done.
+   default branch, then takes subtasks one at a time by default, each on a branch
+   from the parent. For each subtask the coordinator implements or delegates,
+   commits, validates, gets the required review and finishes it. Finish integrates
+   the subtask into the parent branch and marks it Done.
 4. **Parent review.** When all subtasks are Done, the complete parent diff is
    validated and reviewed, and `finish` moves the parent to In review.
 5. **Landing** merges the parent into the base, by a local fast-forward or a
    GitHub pull request, and marks it Done.
+
+With `workflow.worktrees` enabled, unblocked siblings and independent parents
+can run in parallel. Start each with `workflow begin TASK --worktree`, and run
+one implementation worker at a time in each checkout. Treat path overlap as an
+optional warning. Integrations into the same branch share a target lock.
+A conflict stays in its task worktree, so tasks with other targets can continue
+through integration.
 
 With a [cloud reviewer](#cloud-review-in-the-pull-request) the parent's review
 happens in its pull request, so the order is validate → `finish` → `pr` →
@@ -827,7 +834,9 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 
 ## Landing
 
-`workflow.merge_mode` chooses how the parent reaches the base branch.
+`workflow.merge_mode` chooses how the parent reaches the base branch. Run
+subtask `finish` in the subtask checkout, and parent `finish`, `pr` and `land`
+in the parent checkout.
 
 **GitHub** (default). `ab-pr` opens one pull request for the parent;
 `ab-land` handles CI, comments and unresolved threads, gets current-head
@@ -841,8 +850,17 @@ branch protection and reviewed scope still determine whether it can land.
 
 **Local.** `workflow land PARENT merge` fast-forwards the local base to the
 accepted head and, with `auto_push` on, pushes exactly that commit to origin
-before marking the parent Done. Task branches are never pushed. There is no
-pull request, so every review round is local.
+before marking the parent Done. All review rounds are local, and publication
+updates only the origin base branch.
+
+From managed worktrees, subtask finish and local land update an unoccupied
+parent or base ref directly. If either target is checked out in a clean managed
+or user checkout, it is fast-forwarded in place on its existing branch.
+Dirty or diverged target checkouts are left untouched. Finish requires the
+parent branch to contain the accepted subtask head. For local landing with a dirty
+checkout of an otherwise fast-forwardable base, `auto_push` lets the command
+publish the accepted head and report that the local base is behind. With
+publication off, landing stops until the checkout can advance.
 
 Inspect before reviewing the parent. Both local inspect commands use the
 default branch recorded directly in `refs/remotes/origin/HEAD`. Other online
@@ -863,10 +881,11 @@ can read the full diff and any incremental review range.
 A diverged base can have a clean integration preview or conflicts reported by
 path. The preview can be unavailable when Git reports external attributes,
 custom merge settings, or missing objects. Integrate the current base on the
-task branch and resolve conflicts there. Inspect again, validate and review the
-resulting head before landing. A child uses its parent as the integration target,
-so review or finish it after integrating any finished sibling changes from the
-parent. Check the parent against its own base when you return to it.
+task worktree and resolve conflicts there. If a sibling's finish moves the
+parent and blocks your subtask, merge or rebase the parent in your subtask
+worktree. The previous acceptance expires when the scope changes. Inspect again,
+validate and review the new scope, then retry finish or land. Check the parent
+against its own base when you return to it.
 
 Parent resume, return from a child, and both parent inspect commands warn
 when the last known `refs/remotes/origin/<base>` contains commits outside the
@@ -901,7 +920,7 @@ expected. A cleanup failure never undoes the merge or Done.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
-| `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create or reuse a managed task checkout |
+| `workflow.worktrees` | off | Allow managed task checkouts via `begin --worktree` and `resume --worktree`, including parallel work on unblocked siblings |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
 | `workflow.pause_push` | off | Publish and verify unfinished task branches on an explicit pause |
@@ -1229,9 +1248,9 @@ which records nothing.
   before retrying. If Plan sync is pending, use the original native result
   or reconcile verified tracker changes before starting another run.
 - **A command stopped halfway** (network, tracker, a killed process): run the
-  same command again. `finish`, `land merge` and `land cleanup` continue from
-  the failed step, and a pull request GitHub already merged is never merged
-  again.
+  same command again. `finish`, `pr`, `land merge` and `land cleanup` check
+  the existing integration, publication, PR or Done state and continue with
+  the remaining steps.
 - **Review stopped after two failures or used its budget:** decide whether to
   continue; then `workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
 - **A native reviewer answered after another round opened:** use the round

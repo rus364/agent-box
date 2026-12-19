@@ -41,13 +41,24 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   default would keep receiving work at its old name. The local ref is the
   offline answer.
 - The coordinator creates the parent branch from the base and each subtask
-  branch from the parent, and integrates each subtask before the next. No
-  parallel workers and no branch creation by delegated agents.
+  branch from the parent. By default the coordinator integrates each subtask
+  before starting the next. `workflow.worktrees` allows unblocked siblings
+  and independent parents to run in parallel with `workflow begin ID --worktree`.
+  Follow the inspect continuation and delegate sequentially within each checkout.
+  Branch creation stays with the coordinator.
 - Begin remembers the root ID for a newly created standalone or implicit parent
   branch. A child's existing creation record also identifies its root. A changed
   root blocks resume only when the selected parent branch exists and Git shows
   its tip is absent from the child. Once the child includes that tip, begin
   updates the recorded root so later parent progress can proceed normally.
+- From a managed subtask worktree, finish rereads the parent under the family
+  target-ref lock. It advances an unoccupied parent ref with compare-and-swap
+  and fast-forwards a clean managed or user checkout on its existing branch.
+  A dirty or diverged parent checkout is preserved and blocks an update.
+  If a moved parent blocks finish, merge or rebase it in the subtask worktree
+  and resolve conflicts there. The changed scope requires
+  fresh validation and review. A conflict there holds no integration lock
+  and leaves other targets available.
 - `workflow begin CHILD` records the initial head only for a new branch claimed
   from Ready. A child still at that head can finish without commits after
   validation and the configured review. Resuming In progress or In review work,
@@ -473,8 +484,17 @@ records the verdict without provider usage or reviewer wall time.
 
 ## Local landing
 
-- `land merge` verifies that the local base is an ancestor of the validated
-  head before switching branches, then fast-forwards to that exact commit.
+- Run `land merge` in the parent's checkout. Under the base's family target
+  lock it verifies that the local base can fast-forward to the exact accepted
+  head. From a managed worktree it advances an unoccupied ref directly, or
+  fast-forwards a clean managed or user base checkout on its existing branch.
+  The parent worktree stays on the parent branch. The single-checkout route
+  still returns to the base branch.
+- A dirty or diverged base checkout is preserved. With publication enabled,
+  an otherwise fast-forwardable base held by a dirty checkout may land by
+  publishing the accepted head and reporting the local copy behind. With
+  publication off, a dirty checkout blocks landing. Diverged base history
+  requires integration and fresh acceptance in the parent worktree.
 - Publication pushes only the accepted base head to the unique effective
   origin, after checking the live default branch and fast-forward ancestry,
   with force, mirror, tag and submodule side pushes disabled. Unknown or
@@ -495,8 +515,12 @@ records the verdict without provider usage or reviewer wall time.
 
 ## GitHub landing
 
-- Pull requests are found by head branch and base, never stored: an open one
-  wins, a single merged one answers a repeated merge, several stop the command.
+- Run `workflow pr` and `workflow land` from the parent checkout. Publish
+  only the parent branch. One PR represents the complete parent. Commands
+  find it by head branch and base without storing its number. An existing open
+  PR is reused, a single merged one answers a repeated merge, and several
+  matches stop the command. If publication succeeded before PR creation failed,
+  retry to complete PR creation from the verified parent head.
 - Completion from a merged PR requires its merged head to equal the branch's
   current head, since squash and rebase merges rewrite commits and head
   equality is the only honest test.
