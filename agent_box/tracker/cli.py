@@ -563,8 +563,17 @@ def dispatch(args):
                 "items": [{key: item[key] for key in ("index", "checked", "text")}
                           for item in checkboxes(task.description)]}
     if args.command == "claim":
-        from ..workflow_state import lock
-        with lock(root, "claim"):
+        import contextlib
+        from ..repo_binding import git_dir
+        from ..workflow_state import lock, task_lock
+        try:
+            git_dir(root, common=True)
+            # The task lock spans linked worktrees; the checkout lock keeps older runtimes out.
+            family = task_lock(root, task.id, "claim")
+        except AgentBoxError:
+            # A binding outside Git has no repository family to share.
+            family = contextlib.nullcontext()
+        with family, lock(root, "claim"):
             task, _ = claim(adapter, task.id, args.resume)
             return task
     if args.command == "update":

@@ -321,9 +321,8 @@ esac
                     contextlib.redirect_stderr(io.StringIO()):
                 rc.main(cmd[cmd.index("_session") + 1:])
             command = launch.call_args.args[0]
-            key = runtime.workflow_state.repository_key(root)
             grants = [Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"]
-            self.assertEqual(grants, [state / kind / key for kind in ("workspaces", "plan-sync")])
+            self.assertEqual(grants, [state / path for path in runtime.workflow_state.checkout_directories(root)])
             self.assertTrue(all(path.is_dir() for path in grants))
             self.assertEqual(command[-2:], ["--profile", "work"])
             self.assertEqual(launch.call_args.kwargs["env"][runtime.workflow_state.HANDOFF_DIR_ENV], str(grants[0]))

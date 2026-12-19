@@ -491,12 +491,15 @@ class InspectTests(unittest.TestCase):
                      ("approve", "1", "--reason", "User accepts"),
                      ("validate", "1", "--", "true"), ("finish", "1"), ("land", "1", "merge")):
             with self.subTest(command=args[0]):
-                before = self.snapshot()
+                # Family lock files carry a holder note rewritten on every reservation.
+                unlocked = lambda: {k: v for k, v in self.snapshot().items()
+                                    if not ("/families/" in k and k.endswith(".lock"))}
+                before = unlocked()
                 with self.assertRaisesRegex(AgentBoxError, "requires a clean working tree") as error:
                     self.dispatch(*args)
                 self.assertIn(".review-brief.md", str(error.exception))
                 self.assertNotIn("changing workflow branches", str(error.exception))
-                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(unlocked(), before)
         external = Path(self.temporary.name) / "review-brief.md"
         brief.rename(external)
         opened = self.dispatch("review", "1", "--native", "--provider", "claude", "--brief", str(external))

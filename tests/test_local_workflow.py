@@ -216,10 +216,10 @@ class LocalLandTests(LandingCase):
         self.adapter.set_state.reset_mock()
         original_landing = workflow.landing
 
-        def interleave(*args):
+        def interleave(*args, **kwargs):
             workflow.start_review(self.root, BINDING, self.parent, 3,
                                     "recovery-round", workflow.scope(self.root, "main"), "managed")
-            return original_landing(*args)
+            return original_landing(*args, **kwargs)
 
         with patch.object(workflow, "landing", interleave), \
              self.assertRaisesRegex(AgentBoxError, "No acceptance is recorded"):
@@ -241,10 +241,10 @@ class LocalLandTests(LandingCase):
                   "statusCheckRollup": []}
         original_landing = workflow.landing
 
-        def interleave(*args):
+        def interleave(*args, **kwargs):
             workflow.start_review(self.root, BINDING, self.parent, 3,
                                     "github-round", self.saved["scope"], "managed")
-            return original_landing(*args)
+            return original_landing(*args, **kwargs)
 
         for approved in (False, True):
             workflow.save_evidence(self.root, self.parent, self.saved)

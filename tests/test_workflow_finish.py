@@ -66,6 +66,41 @@ class ChildFinishTests(LandingCase):
         self.assertEqual(initial.state, snapshot_state or authoritative.state)
         return result
 
+    def test_linked_worktree_finishes_serialize_only_the_shared_parent_target(self):
+        """Each child finish excludes the same parent ref while another parent can advance."""
+        linked = Path(self.temporary.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
+        gw.git(linked, "branch", "ab/9-sibling", "ab/7-parent")
+        gw.git(linked, "branch", "ab/10-other-parent", "main")
+        gw.git(linked, "branch", "ab/11-other-child", "ab/10-other-parent")
+        other_parent = Task("10", "1", "Other parent", state="In progress", assignees=["1"])
+        sibling = Task("9", "1", "Sibling", state="In progress", assignees=["1"], parent="7")
+        other_child = Task("11", "1", "Other child", state="In progress", assignees=["1"], parent="10")
+        self.adapter.get.side_effect = {
+            task.id: task for task in (self.parent, self.child, sibling, other_parent, other_child)
+        }.__getitem__
+        original = workflow.finish_child
+
+        def integrate(root, config, adapter, task, parent, info, branch, tasks):
+            if task.id == "8":
+                with self.assertRaisesRegex(AgentBoxError, r"target refs/heads/ab/7-parent.*task 8 \(finish\).*Wait"):
+                    workflow.finish(linked, self.config, self.adapter, "9")
+                gw.git(linked, "switch", "ab/11-other-child")
+                workflow.save_evidence(
+                    linked, other_child, {**workflow.evidence(linked, other_child,
+                                          workflow.scope(linked, "ab/10-other-parent"), "ab/10-other-parent"),
+                                          "validation": {"exit": 0}})
+                self.assertEqual(workflow.finish(linked, self.config, self.adapter, "11")["state"], "Done")
+            return original(root, config, adapter, task, parent, info, branch, tasks)
+
+        gw.git(linked, "switch", "ab/11-other-child")
+        gw.git(linked, "commit", "--allow-empty", "-m", "other child's work")
+        other_head = gw.head_sha(linked)
+        with patch.object(workflow, "finish_child", side_effect=integrate):
+            self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
+        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
+        self.assertEqual(gw.local_branch_head(self.root, "ab/10-other-parent"), other_head)
+
     def test_user_acceptance_replaces_required_review_of_a_subtask(self):
         """A subtask the reviewer keeps looping on is closed by the user's explicit decision, also after a retry."""
         self.config.workflow.review.policy = "always"
@@ -878,6 +913,14 @@ class TransitionReadTests(LandingCase):
             with self.subTest(action=action):
                 self.assertEqual(self.dispatch(["land", "7", action])["state"], "Done")
             self.adapter.get.assert_called_once_with("7")
+        self.adapter.set_state.assert_not_called()
+
+    def test_local_merge_refuses_a_default_target_changed_after_reservation(self):
+        """Changing origin/HEAD during landing cannot redirect the accepted merge to another ref."""
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        with patch.object(gw, "tracking_base", side_effect=["main", "another-base"]), \
+                self.assertRaisesRegex(AgentBoxError, "integration target changed"):
+            self.dispatch(["land", "7", "merge"])
         self.adapter.set_state.assert_not_called()
 
     def test_merge_selects_its_route_from_the_lifecycle_at_lock_acquisition(self):

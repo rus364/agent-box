@@ -100,7 +100,7 @@ with existing-only branch switching. It never recreates lost work from base.
   and discarded the saved candidates. Launch pins and `--model` still delegate;
   the oversized-text summary reads the scout models directly and is unaffected.
 - Managed scouts and automatic summaries share `workflow.scout.limit`.
-  Each holds a per-repository slot through the CLI and any scoped reader,
+  Each holds a per-checkout slot through the CLI and any scoped reader,
   including while waiting for the first model response. The coordinator
   counts its native scouts itself.
 - When weights can change the list opener, inspection reports `balanced: true`
@@ -145,6 +145,40 @@ with existing-only branch switching. It never recreates lost work from base.
   truncated. Symlinked instruction files are excluded with a stated limitation.
 - Provider errors, including Claude's exit-zero error envelopes, are never
   findings or verdicts.
+
+## Concurrency and recovery
+
+Linked worktrees use the same Git common directory and share task and target
+branch locks. Separate clones have separate locks. Tracker revisions still
+guard competing writes across clones, and lifecycle always comes from the
+tracker. Workflow takes task locks first, in ID order when starting a subtask
+also claims its parent. A finish or merge reserves its target branch after
+reading the task under the checkout locks. Every workflow lock except the short
+record lock is taken without waiting, so this order cannot deadlock.
+
+Begin, finish, approval, PR creation, landing and Plan sync reserve the task.
+A child finish reserves the parent branch, and a local or GitHub merge
+reserves the base branch. Different task and target locks are independent.
+Work, scout slots, validation, review rounds and handoffs stay with the
+checkout because they use its working tree or evidence. Plan sync reads its
+recorded commit, so it can run while a different task uses that checkout.
+Automatic scheduling uses a short task-specific record lock and preserves a
+pending run with a queued request.
+
+Host and box handoffs keep their checkout lock inodes. A scoped Codex launch
+adds the family directory inside the existing workflow-state mount so it can
+create task and target locks as needed. It grants the checkout handoff
+directory separately. Workflow takes exclusive family locks on writable
+descriptors, including on NFS.
+
+Contention names the holder and its operation when the lock has a holder
+note. Managed providers, scoped tool servers and tracker write subprocesses
+can retain the lock after the launcher exits. Wait for them to finish and
+leave the lock file in place. The operating system releases the reservation
+when the last holder exits. Inspect Git and the tracker before retrying an
+interrupted operation. A pending Plan sync receipt still guards replay once
+the lock is free. Submit the original native answer with `--result` from a checkout at the
+recorded commit, or verify the affected tracker text and record recovery with `--reconcile`.
 
 ## Plan sync
 

@@ -1,6 +1,7 @@
 """Local execution locks and launch allocation, never authoritative task state."""
 import fcntl
 import hashlib
+import json
 import os
 import re
 import stat
@@ -23,6 +24,16 @@ HANDOFF_DIR_ENV = "AGENT_BOX_HANDOFF_DIR"
 
 def repository_key(root):
     return hashlib.sha256(str(Path(root).resolve()).encode("utf-8", "surrogateescape")).hexdigest()[:24]
+
+
+def repository_family_key(root, *, common_dir=None, environ=None):
+    from .repo_binding import git_dir
+
+    return repository_key(common_dir if common_dir is not None else git_dir(root, common=True, environ=environ))
+
+
+def family_directory(root, *, common_dir=None, environ=None):
+    return Path("families") / repository_family_key(root, common_dir=common_dir, environ=environ)
 
 
 @lru_cache(maxsize=8)
@@ -98,7 +109,8 @@ def _open_lock(path, *, read_only=False):
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, flags | os.O_CREAT, 0o600)
     try:
         info = os.fstat(fd)
@@ -109,22 +121,22 @@ def _open_lock(path, *, read_only=False):
         os.close(fd)
 
 
-def checkout_directories(root):
-    key = repository_key(root)
-    return [Path(kind) / key for kind in ("workspaces", "plan-sync")]
+def checkout_directories(root, *, common_dir=None, environ=None):
+    return [Path("workspaces") / repository_key(root),
+            family_directory(root, common_dir=common_dir, environ=environ)]
 
 
 def checkout_locks(state, root):
-    locks = [(root, "work"), (root, "sync"), (root, "sync-record")]
+    locks = [(root, "work")]
     # A project may raise its scout limit while the session can only read these locks.
     locks.extend((root, f"scout-{index}") for index in range(ScoutConfig.MAX_LIMIT))
     locks.append(("/", "texts"))
     return [_lock_path(state, scope, purpose) for scope, purpose in locks]
 
 
-def prepare_checkout(state, root, *, default_state=None):
+def prepare_checkout(state, root, *, default_state=None, common_dir=None, environ=None):
     """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
-    roots = checkout_directories(root)
+    roots = checkout_directories(root, common_dir=common_dir, environ=environ)
     for relative in [Path("."), Path("locks"), *(path.parent for path in roots), *roots]:
         with owned_storage_directory(state / relative, state, default_state, create=True):
             pass
@@ -218,12 +230,64 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
                 reason += (". A managed worker can still hold the lock after its launcher exits. "
                            "Wait for the original execution if available. Once the lock is free, inspect the checkout "
                            "and reconcile any changes before delegating again.")
-            elif purpose == "sync":
-                reason += (". A managed sync can still hold the lock after its launcher exits. "
-                           "Wait for the original execution if available. Once the lock is free, inspect the result "
-                           "and reconcile any tracker changes before retrying.")
             raise AgentBoxError(reason) from None
         yield tuple(descriptors)
+
+
+def _family_lock_directory(state, root):
+    state = state.resolve()
+    family = state / family_directory(root)
+    for directory in (state, family.parent, family):
+        # A scoped session may create children only inside the prepared family grant.
+        with owned_storage_directory(directory, state, None, create=not directory.exists()):
+            pass
+    return family
+
+
+def _holder(fd):
+    try:
+        note = json.loads(os.pread(fd, 4096, 0))
+        if isinstance(note["task"], str) and isinstance(note["operation"], str):
+            return f"task {note['task']} ({note['operation']})"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return "another workflow operation"
+
+
+@contextmanager
+def _family_lock(root, resource, key, task, operation, *, blocking=False, state=None):
+    directory = _family_lock_directory(state or WORKFLOW_STATE, root)
+    name = hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    label = f"target refs/heads/{key}" if resource == "target" else f"task {key}"
+    with _open_lock(directory / f"{resource}-{name}.lock") as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise AgentBoxError(
+                f"Workflow {label} is held by {_holder(fd)}. Wait for the original execution, "
+                "including any managed child still running after its launcher exited. "
+                "Once free, inspect Git and the tracker before retrying."
+            ) from None
+        # Keep the note on the inherited inode so it survives launcher loss. Only flock owns exclusion.
+        note = json.dumps({"task": task, "operation": operation}).encode()
+        os.pwrite(fd, note, 0)
+        os.ftruncate(fd, len(note))
+        yield (fd,)
+
+
+def task_lock(root, task, operation, *, holder_task=None, state=None):
+    """Reserve a task across worktrees and yield descriptors for managed handoff."""
+    return _family_lock(root, "task", task, holder_task or task, operation, state=state)
+
+
+def target_lock(root, target, task, operation, *, state=None):
+    """Reserve the shared destination after the task and before the checkout."""
+    return _family_lock(root, "target", target, task, operation, state=state)
+
+
+def sync_record_lock(root, task, *, state=None):
+    """Serialize short receipt updates independently of a managed sync's lifetime."""
+    return _family_lock(root, "sync-record", task, task, "plan sync record", blocking=True, state=state)
 
 
 @contextmanager

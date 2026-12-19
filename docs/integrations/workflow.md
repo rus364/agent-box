@@ -631,7 +631,9 @@ open tracker tasks to reflect decisions and merged code. Run it on demand with
 | `models`, `tiers.N` | Sync model candidates |
 
 `begin`, a subtask's `finish` and the parent's landing return a plan sync
-request, which the coordinator runs through `ab-sync`. A run reports
+request, which the coordinator runs through `ab-sync`. Linked worktrees
+share the receipt and the task lock. Sync can run alongside work on a
+different task, even in the same checkout. A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
@@ -660,8 +662,9 @@ their resolved link targets too. Default accounts
 and workflow storage remain private when redirected. Private names
 also exclude case variants, even on a case-sensitive checkout, since
 historical entries may come from another filesystem. In an editable
-installation, managed workers and automatic follow-up scouts use the
-pre-edit package for scoped tools, lazy imports and subscription probes.
+installation, every scoped role starts its tool server from a frozen package
+copy. Managed workers and their follow-up scouts also keep the pre-edit package
+for lazy imports and subscription probes.
 The reader refuses files with multiple hard links because their other
 names may be outside the assignment. History takes full 40- or 64-character
 lowercase hexadecimal commit IDs. Omit all arguments to list commits, pass both
@@ -1180,6 +1183,11 @@ which records nothing.
 - **A delegated worker failed or was interrupted:** it may already have
   changed files. Inspect the working tree, keep or revert its changes, and
   only then delegate again with a brief that describes the current state.
+- **Workflow says a task or target branch is held:** wait for the named
+  operation and any managed child still running after its launcher exited.
+  Leave the lock file in place. Once it is free, inspect Git and the tracker
+  before retrying. If Plan sync is pending, use the original native result
+  or reconcile verified tracker changes before starting another run.
 - **A command stopped halfway** (network, tracker, a killed process): run the
   same command again. `finish`, `land merge` and `land cleanup` continue from
   the failed step, and a pull request GitHub already merged is never merged

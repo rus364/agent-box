@@ -10,7 +10,7 @@ from .errors import AgentBoxError
 from .markdown import standalone_controls
 from .repo_binding import server_identity
 from .tracker.core import root_task
-from .workflow_state import lock
+from .workflow_state import family_directory, repository_family_key, repository_key, sync_record_lock, task_lock
 
 
 CLI_DELIVERY = "by direct heredoc, without pipes or temporary files"
@@ -71,8 +71,12 @@ def outcome_lines(report):
 
 def record_path(root, task, scope):
     from . import workflow
+    relative = family_directory(root) / "plan-sync"
+    directory = workflow.WORKFLOW_STATE / relative
+    if directory.resolve() != workflow.WORKFLOW_STATE.resolve() / relative:
+        raise AgentBoxError(f"Refusing a linked plan sync directory: {directory}")
     ident = hashlib.sha256(json.dumps([scope, task.id]).encode()).hexdigest()[:24]
-    return workflow.WORKFLOW_STATE / "plan-sync" / workflow.repository_key(root) / f"{ident}.json"
+    return directory / f"{ident}.json"
 
 
 def check_unbound_record(directory, task):
@@ -99,7 +103,12 @@ def last_result(root, task, scope):
 
 def _saved_result(root, task, scope):
     path = record_path(root, task, scope)
+    from . import workflow
+
     check_unbound_record(path.parent, task)
+    if root is not None:
+        # Receipts written before family scoping stay under the checkout key.
+        check_unbound_record(workflow.WORKFLOW_STATE / "plan-sync" / repository_key(root), task)
     try:
         result = migrations.read(path, migrations.PLAN_SYNC)
     except FileNotFoundError:
@@ -130,7 +139,7 @@ def _saved_result(root, task, scope):
             if private and recovery.get("provider") in ("mcode", "agy"):
                 issues = recovered_tool_issues(private)
             else:
-                # Leave the captured report for reconciliation under the sync lock.
+                # Leave the captured report for reconciliation under the task lock.
                 issues = recovered_sync_report(recovery).get("provider_tool_issues")
             if issues:
                 result["provider_tool_issues"] = issues
@@ -308,9 +317,7 @@ def schedule(root, binding, adapter, config, task, event):
             "command": f"agent-box workflow sync {task.id} --event {event}",
             # Not describe(): reading a pending report there can fail after the caller's operation.
             "execution": workflow.execution(config, "sync", config.workflow.effective_tier(task.tier), task.id)}
-    # Only the short record lock: a running sync of another task must not fail
-    # or drop the request of a command that has already changed the checkout.
-    with lock(root, "sync-record", blocking=True, handoff=True):
+    with sync_record_lock(root, task.id):
         prior = last_result(root, task, scope)
         if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
                 and prior.get("status") in ("UPDATED", "UNCHANGED")):
@@ -403,52 +410,65 @@ def integration(root, adapter, task, config):
 def tracker_scope(root, binding, adapter):
     """A GitHub project can contain the same issue number from several repositories."""
     repository = adapter.repository().casefold() if binding.provider == "github" else ""
-    identity = [str(Path(root).resolve()), binding.provider, server_identity(binding.server),
+    try:
+        family = repository_family_key(root)
+    except AgentBoxError:
+        # Outside Git there is no family; the path still separates checkouts.
+        family = str(Path(root).resolve())
+    identity = [family, binding.provider, server_identity(binding.server),
                 binding.project, binding.recursive, repository]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 def run(root, binding, adapter, config, task, event="manual", *, native=False, managed=False, result_file=None,
         reconcile_file=None, provider=None):
-    from . import workflow
     if provider and not native:
         raise AgentBoxError("--provider names the session of a native run; pass it with --native")
+    operation = ("plan sync reconcile" if reconcile_file is not None else
+                 "plan sync result" if result_file is not None else "plan sync")
+    with task_lock(root, task.id, operation) as sync_fds:
+        return _run(root, binding, adapter, config, adapter.get(task.id), event, sync_fds, native=native,
+                    managed=managed, result_file=result_file, reconcile_file=reconcile_file, provider=provider)
+
+
+def _run(root, binding, adapter, config, task, event, sync_fds, *, native, managed, result_file,
+         reconcile_file, provider):
+    from . import workflow
+
     settings = config.workflow.sync
     scope = tracker_scope(root, binding, adapter)
     if reconcile_file is not None:
         binding.require_task_projects(adapter, [task])
-        with lock(root, "sync", handoff=True):
-            result = last_result(root, task, scope)
-            if not result or result.get("status") not in PENDING:
-                raise AgentBoxError("No pending plan sync result to reconcile")
-            report = Path(reconcile_file).read_text()
-            status = outcome(report, reconciliation=True)
-            # A provider or tracker child can hold the sync lock after launcher loss.
-            if isinstance(recovery := result.get("recovery"), dict):
-                from .provider_runner import recovered_sync_report
-                for key, value in recovered_sync_report(recovery).items():
-                    result.setdefault(key, value)
-            # Retain the original head, report and diagnostics; recovery is not a new run.
-            result["reconciliation"] = {"previous_status": result["status"], "report": report}
-            if "record_error" in result:
-                result["reconciliation"]["record_error"] = result.pop("record_error")
-            result["status"] = status
-            try:
-                finish_delivery(root, task, scope, config, result, reconciliation=True)
-            except (AgentBoxError, OSError) as exc:
-                result.update(status="ERROR", reason=str(exc))
-                save(root, task, scope, result)
-                raise AgentBoxError(f"Plan sync delivery failed; reconciliation evidence saved: {exc}") from None
-            return checked_result(result, config)
+        result = last_result(root, task, scope)
+        if not result or result.get("status") not in PENDING:
+            raise AgentBoxError("No pending plan sync result to reconcile")
+        report = Path(reconcile_file).read_text()
+        status = outcome(report, reconciliation=True)
+        # A provider or tracker child can hold the task lock after launcher loss.
+        if isinstance(recovery := result.get("recovery"), dict):
+            from .provider_runner import recovered_sync_report
+            for key, value in recovered_sync_report(recovery).items():
+                result.setdefault(key, value)
+        # Retain the original head, report and diagnostics; recovery is not a new run.
+        result["reconciliation"] = {"previous_status": result["status"], "report": report}
+        if "record_error" in result:
+            result["reconciliation"]["record_error"] = result.pop("record_error")
+        result["status"] = status
+        try:
+            finish_delivery(root, task, scope, config, result, reconciliation=True)
+        except (AgentBoxError, OSError) as exc:
+            result.update(status="ERROR", reason=str(exc))
+            save(root, task, scope, result)
+            raise AgentBoxError(f"Plan sync delivery failed; reconciliation evidence saved: {exc}") from None
+        return checked_result(result, config)
     if result_file is not None:
-        with lock(root, "sync", handoff=True):
-            result = last_result(root, task, scope)
-            if not result or result.get("status") != "NATIVE":
-                raise AgentBoxError("No pending native sync assignment")
-            if result["head"] != workflow.gw.head_sha(root):
-                raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
-            result["backend"] = "native"
-            return complete(root, task, scope, config, result, Path(result_file).read_text())
+        result = last_result(root, task, scope)
+        if not result or result.get("status") != "NATIVE":
+            raise AgentBoxError("No pending native sync assignment")
+        if result["head"] != workflow.gw.head_sha(root):
+            raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
+        result["backend"] = "native"
+        return complete(root, task, scope, config, result, Path(result_file).read_text())
     required, reason = decision(root, task, settings, event)
     if not required:
         return {"task": task.id, "event": event, "status": "SKIPPED", "reason": reason}
@@ -488,75 +508,74 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     from . import text_delivery
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
-    with lock(root, "sync", handoff=True) as sync_fds:
-        # Only sync lock holders write pending records, so this check stays valid.
-        prior = last_result(root, task, scope)
-        if prior and prior.get("status") in PENDING:
-            raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
-                                f"then workflow sync {task.id} --reconcile FILE before retrying")
-        # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
-        if native:
-            route = workflow.execution(config, "sync", tier, task.id)
-            workflow.native_provider(route, provider)
-            workflow.require_native_reserve(config.workflow, route, models[0])
-        else:
-            selected = workflow.candidates(config, "sync", tier)
-            route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
-        result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
-                  "backend": "native" if route else "managed"}
-        assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
-                      "scope": scope, "pinned_head": head}
-        if not route:
-            workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
-        with lock(root, "sync-record", blocking=True, handoff=True):
-            if workflow.gw.head_sha(root) != head:
-                raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
-            if route:
-                artifact = text_delivery.publish(prompt, config)
-                result.update(status="NATIVE", route=route)
-            save(root, task, scope, result)
-            # This run starts at the current head, so it covers any queued request.
-            clear_queued(root, task, scope)
+    # Only task lock holders write pending records, so this check stays valid.
+    prior = last_result(root, task, scope)
+    if prior and prior.get("status") in PENDING:
+        raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
+                            f"then workflow sync {task.id} --reconcile FILE before retrying")
+    # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
+    if native:
+        route = workflow.execution(config, "sync", tier, task.id)
+        workflow.native_provider(route, provider)
+        workflow.require_native_reserve(config.workflow, route, models[0])
+    else:
+        selected = workflow.candidates(config, "sync", tier)
+        route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
+    result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
+              "backend": "native" if route else "managed"}
+    assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
+                  "scope": scope, "pinned_head": head}
+    if not route:
+        workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
+    with sync_record_lock(root, task.id):
+        if workflow.gw.head_sha(root) != head:
+            raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
         if route:
-            from .delegation import bootstrap
-            return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
-                    "message": bootstrap("sync", artifact), "input": artifact,
-                    "result_command": f"agent-box workflow sync {task.id} --result FILE"}
+            artifact = text_delivery.publish(prompt, config)
+            result.update(status="NATIVE", route=route)
+        save(root, task, scope, result)
+        # This run starts at the current head, so it covers any queued request.
+        clear_queued(root, task, scope)
+    if route:
+        from .delegation import bootstrap
+        return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
+                "message": bootstrap("sync", artifact), "input": artifact,
+                "result_command": f"agent-box workflow sync {task.id} --result FILE"}
 
-        def checkpoint(evidence):
-            # Save write IDs before parsing, then the redacted answer before
-            # checking its claims. Neither can release the replay guard.
-            result.update(evidence)
-            save(root, task, scope, result)
+    def checkpoint(evidence):
+        # Save write IDs before parsing, then the redacted answer before
+        # checking its claims. Neither can release the replay guard.
+        result.update(evidence)
+        save(root, task, scope, result)
 
-        try:
-            output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment,
-                                      on_sync_checkpoint=checkpoint, work_fds=sync_fds)
-            report = output["report"]
-            result.update(route=output["route"], usage=output["diagnostics"]["usage"])
+    try:
+        output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment,
+                                  on_sync_checkpoint=checkpoint, work_fds=sync_fds)
+        report = output["report"]
+        result.update(route=output["route"], usage=output["diagnostics"]["usage"])
+        for key in SYNC_EVIDENCE:
+            if evidence := output["diagnostics"].get(key):
+                result[key] = evidence
+        result.pop("recovery", None)
+        if output.get("failures"):
+            result["failures"] = output["failures"]
+        complete(root, task, scope, config, result, report)
+    except workflow.NoSyncProvider as exc:
+        result.pop("recovery", None)
+        result.update(status="REQUIRED", reason=str(exc))
+        save(root, task, scope, result)
+        raise
+    except (AgentBoxError, OSError) as exc:
+        if isinstance(exc, workflow.ProviderFailures) and exc.failures:
             for key in SYNC_EVIDENCE:
-                if evidence := output["diagnostics"].get(key):
+                if evidence := exc.failures[-1].get(key):
                     result[key] = evidence
-            result.pop("recovery", None)
-            if output.get("failures"):
-                result["failures"] = output["failures"]
-            complete(root, task, scope, config, result, report)
-        except workflow.NoSyncProvider as exc:
-            result.pop("recovery", None)
-            result.update(status="REQUIRED", reason=str(exc))
-            save(root, task, scope, result)
-            raise
-        except (AgentBoxError, OSError) as exc:
-            if isinstance(exc, workflow.ProviderFailures) and exc.failures:
-                for key in SYNC_EVIDENCE:
-                    if evidence := exc.failures[-1].get(key):
-                        result[key] = evidence
-            result.pop("recovery", None)
-            result.update(status="ERROR", reason=str(exc))
-            save(root, task, scope, result)
-            raise AgentBoxError(
-                f"Plan sync failed: {exc}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "
-                "Reread the affected descriptions and journals before reconciling with "
-                f"agent-box workflow sync {task.id} --reconcile FILE."
-            ) from None
-        return checked_result(result, config)
+        result.pop("recovery", None)
+        result.update(status="ERROR", reason=str(exc))
+        save(root, task, scope, result)
+        raise AgentBoxError(
+            f"Plan sync failed: {exc}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "
+            "Reread the affected descriptions and journals before reconciling with "
+            f"agent-box workflow sync {task.id} --reconcile FILE."
+        ) from None
+    return checked_result(result, config)

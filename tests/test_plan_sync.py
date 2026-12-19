@@ -976,17 +976,17 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(begun["plan_sync"]["event"], "before")
             execute.assert_not_called()
         self.task.state = "Done"
-        with patch.object(workflow, "finish", return_value={"task": "1", "state": "Done"}):
+        with patch.object(workflow, "_finish", return_value={"task": "1", "state": "Done"}):
             finished = self.run_workflow("finish", "1")
         self.assertEqual(finished["plan_sync"]["event"], "after")
 
     def test_parent_after_event_waits_for_merge_and_is_visible_after_interruption(self):
         """Finishing a parent for review is not integration; landing must leave a recoverable request."""
         self.config.workflow.sync.policy = "always"
-        with patch.object(workflow, "finish", return_value={"task": "1", "state": "In review"}):
+        with patch.object(workflow, "_finish", return_value={"task": "1", "state": "In review"}):
             self.assertNotIn("plan_sync", self.run_workflow("finish", "1"))
         self.task.state = "Done"
-        with patch.object(workflow, "landing", return_value={"task": "1", "state": "Done"}):
+        with patch.object(workflow, "_landing", return_value={"task": "1", "state": "Done"}):
             result = self.run_workflow("land", "1", "merge")
         self.assertEqual(result["plan_sync"]["status"], "REQUIRED")
         self.assertIn("workflow sync 1 --event after", self.run_workflow("inspect", "1")["next_step"])
@@ -1451,40 +1451,102 @@ sys.exit(fixture["exit_code"])
         self.assertNotIn(secret, json.dumps(saved))
         self.assertNotIn("recovery", saved)
 
-    def test_running_sync_allows_validation_and_excludes_other_sync_operations(self):
-        """Sync holds its own reservation while workers and validation take the checkout's work lock."""
+    def test_running_sync_allows_an_unrelated_task_to_begin_work_finish_and_sync(self):
+        """A pinned sync for task 1 cannot reserve task 2 or the checkout's work lock."""
         from agent_box import workflow_state
-        self.report.write_text("Verified task descriptions.\nSync: UNCHANGED\n")
 
+        other = Task("2", "1", "Other", state="Ready", assignees=["1"])
+        self.adapter.get.side_effect = {"1": self.task, "2": other}.__getitem__
+        self.adapter.update.side_effect = lambda task, fields: task
+
+        def set_state(task, state):
+            task.state = state
+            return task
+
+        self.adapter.set_state.side_effect = set_state
         self.config.workflow.worker.models = [candidate("claude", "worker-model", "high")]
+        self.config.workflow.review.policy = "off"
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["before"]
         install_profiles(self.config)
+        gw = workflow.gw
+        gw.git(self.root, "commit", "--allow-empty", "-m", "task 1 source")
+        self.report.write_text("Verified task descriptions.\nSync: UNCHANGED\n")
 
         def provider(route, role, root, prompt, **options):
             if role == "worker":
                 self.assertTrue(options.get("work_fds"))
-                return "## Done\nEdited docs.\n\n## Evidence\n- read back\n\n## Limitations\nNone."
+                return "## Done\nWorked on task 2.\n\n## Evidence\n- read back\n\n## Limitations\nNone."
+            if route["assignment"]["source"] == other.id:
+                return "Sync: UNCHANGED"
             saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(saved["status"], "RUNNING")
             self.assertEqual(route["assignment"]["pinned_head"], saved["head"])
             self.assertIn(f"Recorded commit: {saved['head']}", prompt)
+            begun = self.run_workflow("begin", "2")
+            self.assertEqual(begun["plan_sync"]["event"], "before")
+            self.assertEqual(begun["plan_sync"]["status"], "REQUIRED")
             with patch.object(workflow, "usage_snapshot", return_value={}):
-                self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
+                self.run_workflow("delegate", "2", "--role", "worker", "--brief", str(self.review_brief),
                                   "--write-path", "docs", "--managed")
             with workflow_state.lock(self.root, "work", handoff=True):
-                pass
-            validation = self.run_workflow("validate", "1", "--", sys.executable, "-c", "pass")
+                gw.git(self.root, "commit", "--allow-empty", "-m", "task 2 work")
+            validation = self.run_workflow("validate", "2", "--", sys.executable, "-c", "pass")
             self.assertEqual(validation["validation"]["exit"], 0)
-            # Scheduling waits only for the short record lock, never for the running sync.
-            scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "manual")
-            self.assertEqual(scheduled["status"], "RUNNING")
-            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "RUNNING")
+            self.assertEqual(self.run_workflow("finish", "2")["state"], "In review")
+            self.assertEqual(self.run_workflow("sync", "2", "--managed")["status"], "UNCHANGED")
+            self.assertNotEqual(gw.head_sha(root), saved["head"])
             for flags in (("--managed",), ("--reconcile", str(self.report))):
-                with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
+                with self.subTest(flags=flags), self.assertRaisesRegex(
+                        AgentBoxError, r"task 1 is held by task 1 \(plan sync\).*Wait"):
                     self.run_workflow("sync", "1", *flags)
             return "Sync: UNCHANGED"
 
-        with patch.object(workflow, "run", side_effect=provider):
+        with patch.object(workflow, "run", side_effect=provider), patch.object(workflow, "resolve", REAL_RESOLVE):
             self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
+
+    def test_linked_worktrees_exclude_begin_and_plan_sync_for_the_same_task(self):
+        """Both operations share a task reservation and a receipt across linked worktrees."""
+        from agent_box import workflow_state
+
+        gw = workflow.gw
+        linked = Path(self.directory.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
+        self.assertNotEqual(workflow.repository_key(self.root), workflow.repository_key(linked))
+        self.assertEqual(workflow_state.repository_family_key(self.root), workflow_state.repository_family_key(linked))
+
+        def run_linked(*args):
+            with patch.object(workflow, "repository_root", return_value=linked):
+                return self.run_workflow(*args)
+
+        original_claim = workflow.claim
+
+        def claim(*args, **kwargs):
+            for command in (("begin", "1", "--resume"), ("sync", "1", "--managed")):
+                with self.subTest(command=command), self.assertRaisesRegex(
+                        AgentBoxError, r"task 1 is held by task 1 \(begin --resume\).*Wait"):
+                    run_linked(*command)
+            return original_claim(*args, **kwargs)
+
+        with patch.object(workflow, "claim", side_effect=claim):
+            self.assertEqual(self.run_workflow("begin", "1", "--resume")["task"], "1")
+
+        def execute(*args, **kwargs):
+            for command in (("begin", "1", "--resume"), ("sync", "1", "--managed")):
+                with self.subTest(command=command), self.assertRaisesRegex(
+                        AgentBoxError, r"task 1 is held by task 1 \(plan sync\).*Wait"):
+                    run_linked(*command)
+            return {"report": "Sync: BLOCKED", "route": {}, "diagnostics": {"usage": None}}
+
+        with patch.object(workflow, "execute", side_effect=execute) as started:
+            self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "BLOCKED")
+        started.assert_called_once()
+        scope = plan_sync.tracker_scope(linked, self.binding, self.adapter)
+        self.assertEqual(scope, self.sync_scope)
+        self.assertEqual(plan_sync.last_result(linked, self.task, scope)["status"], "BLOCKED")
+        with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
+            run_linked("sync", "1", "--managed")
 
     def test_uncommitted_instructions_refuse_a_sync_that_reads_the_recorded_commit(self):
         """Instructions from a dirty checkout would contradict the committed files the agent reads."""
@@ -1511,10 +1573,12 @@ sys.exit(fixture["exit_code"])
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_lost_sync_launcher_keeps_active_writer_diagnostics_and_report(self):
-        """A killed launcher leaves one writer and recovery preserves the original refusal evidence."""
+        """A killed launcher leaves one writer across worktrees and recovery retains its evidence."""
         body = "Saved once 🦊"
         report = "Task 1 was updated. Journaling did not complete.\nSync: ERROR"
         base = Path(self.directory.name) / "lost-launcher"
+        linked = Path(self.directory.name) / "linked"
+        workflow.gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
         calls = [("tracker", dict(action="get", task="1")),
                  ("tracker", dict(action="update", task="1", text=body, revision="r1")),
                  ("history", dict(commit="HEAD")),
@@ -1555,10 +1619,10 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual([item["code"] for item in prior["tool_diagnostics"]],
                                  ["invalid_history_args", "prior_denial_blocked_write"])
                 self.assertNotIn(body, json.dumps(prior["tool_diagnostics"]))
-                with self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
+                with self.assertRaisesRegex(AgentBoxError, r"task 1 is held by task 1 \(plan sync\)"):
                     self.run_workflow("sync", "1")
                 self.report.write_text("Verified the saved description. The journal remains unresolved.\nSync: BLOCKED\n")
-                with self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
+                with self.assertRaisesRegex(AgentBoxError, r"task 1 is held by task 1 \(plan sync\)"):
                     self.run_workflow("sync", "1", "--reconcile", str(self.report))
                 self.assertTrue(private.is_dir())
                 self.assertTrue(capture.is_dir())
@@ -1570,7 +1634,7 @@ sys.exit(fixture["exit_code"])
                 try:
                     reconciled = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                 except AgentBoxError as exc:
-                    if "Another local sync operation" not in str(exc):
+                    if "task 1 is held by task 1 (plan sync)" not in str(exc):
                         raise
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(.01)
@@ -1790,7 +1854,7 @@ sys.exit(fixture["exit_code"])
             runner.TimeoutExpired = subprocess.TimeoutExpired
             with self.assertRaisesRegex(AgentBoxError, "interrupted"):
                 self.run_workflow("sync", "1", "--managed")
-            with self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
+            with self.assertRaisesRegex(AgentBoxError, r"task 1 is held by task 1 \(plan sync\)"):
                 self.run_workflow("sync", "1", "--reconcile", str(self.report))
         self.assertEqual(self.run_workflow("sync", "1", "--reconcile", str(self.report))["status"], "UPDATED")
 

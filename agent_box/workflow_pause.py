@@ -122,11 +122,13 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
                     "Backlog tasks first need the user's decision to return to Ready"}
 
 
-def resume(root, adapter, task, *, config=None):
+def resume(root, adapter, task, *, config=None, reserved_parent=None):
     from .workflow import begin
 
     gw.require_clean(root)
     tasks = owned_tasks(adapter, task)
+    if reserved_parent is not None and tasks[0].id != reserved_parent:
+        raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
     for item in tasks:
         if item.state == "Backlog":
             raise AgentBoxError(f"Ask the user before returning task {item.id} to Ready, then resume")
@@ -150,6 +152,7 @@ def resume(root, adapter, task, *, config=None):
     verify_local(root, branches)
     # Existing begin owns claim/resume and provenance. It may not create a new
     # base-derived branch here: both expected refs were resolved and preserved.
-    result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True, config=config)
+    result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True, config=config,
+                   reserved_parent=reserved_parent)
     return {**result, "warnings": warnings + result["warnings"],
             "next": f"Run agent-box workflow inspect {task.id}; revalidate if the accepted scope changed"}

@@ -263,7 +263,7 @@ def bound_workflow_checkout(config, root):
             and Binding.session(root, launch=getattr(config, "_launch", {}), config=config) is not None)
 
 
-def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=..., writable=True):
+def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=..., common_dir=None, writable=True):
     """Add local handoff storage only to sessions that start in this checkout."""
     if not host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True):
         return []
@@ -287,7 +287,8 @@ def codex_workflow_storage(config, rest, cwd, source, *, destination=None, defau
             return []
         if source is None or not writable:
             raise AgentBoxError("workspace mounts must expose the checkout, Git metadata and writable workflow storage")
-        roots = workflow_state.prepare_checkout(state, root, default_state=default)
+        roots = workflow_state.prepare_checkout(state, root, default_state=default, common_dir=common_dir,
+                                               environ=environ)
         from .text_delivery import prune_checkout_texts
         prune_checkout_texts(state)
     except (AgentBoxError, OSError, RuntimeError) as exc:
@@ -1833,7 +1834,7 @@ def workflow_mount_source(binds, cwd, checkout):
     children = [(dst, src, ro) for dst, (src, ro) in binds.items() if dst != state and dst.is_relative_to(state)
                 and (ro or src != source / dst.relative_to(state))]
     if children:
-        handoffs = [state / rel for rel in workflow_state.checkout_directories(root)]
+        handoffs = [state / rel for rel in workflow_state.checkout_directories(root, common_dir=git_paths[-1])]
         locks = workflow_state.checkout_locks(state, root)
         for dst, src, ro in children:
             if any(dst.is_relative_to(path) or path.is_relative_to(dst) for path in handoffs):
@@ -1870,7 +1871,8 @@ def box_workflow_storage(config, rest, spec, cwd, git_env):
     source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
     writable = workflow_mount_source(spec.binds, cwd, checkout) is not None
     return codex_workflow_storage(config, rest, cwd, source, destination=CONTAINER_WORKFLOW_STATE,
-                                  checkout=checkout[0] if checkout else None, writable=writable)
+                                  checkout=checkout[0] if checkout else None, common_dir=checkout[-1] if checkout else None,
+                                  writable=writable)
 
 
 def agy_workflow_git(config, cwd, environment, *, spec=None):

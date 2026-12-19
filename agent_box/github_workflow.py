@@ -215,11 +215,13 @@ def merged_review_evidence(root, task, review, current, repo, pr):
     return {**saved, "head": head, "base_head": fork}, reasons
 
 
-def operate(args, root, config, adapter, task):
+def operate(args, root, config, adapter, task, *, reserved_base=None):
     """Consume the fresh task while workflow.landing owns the acceptance locks."""
     from .workflow import evidence, resolve, scope, tree
 
     parent, info, _, _ = resolve(root, adapter, task)
+    if reserved_base is not None and info["base"] != reserved_base:
+        raise AgentBoxError("The integration target changed; inspect origin and retry")
     tasks, saved = [], {}
     if args.command == "pr":
         tasks = tree(adapter, task)

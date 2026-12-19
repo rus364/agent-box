@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,7 +54,8 @@ from .sessions import SESSION_MARKERS
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
-from .workflow_state import HANDOFF_DIR_ENV, balance_vendor, lock, open_directory, repository_key, scout_slot
+from .workflow_state import (HANDOFF_DIR_ENV, balance_vendor, lock, open_directory, repository_key, scout_slot,
+                             target_lock, task_lock)
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -1118,6 +1120,9 @@ def configuration_summary(config):
             "engineering_language": config.workflow.languages().engineering}
 
 
+_LOCAL_LANDING_TARGET = ContextVar("local_landing_target", default=None)
+
+
 def resolve(root, adapter, task, *, config=None, allow_missing=False, require_recorded_base=False):
     """Branch and base for this task, read back out of Git rather than a record."""
     parent = root_task(task, adapter.get)
@@ -1128,7 +1133,10 @@ def resolve(root, adapter, task, *, config=None, allow_missing=False, require_re
     select_base = gw.default_base
     if config and config.workflow.merge_mode == "local":
         select_base = gw.tracking_base if require_recorded_base else gw.local_base
-    info = {"branch": branch, "base": select_base(root)}
+    base = select_base(root)
+    if require_recorded_base and (reserved := _LOCAL_LANDING_TARGET.get()) is not None and base != reserved:
+        raise AgentBoxError("The integration target changed; inspect Git and retry")
+    info = {"branch": branch, "base": base}
     if task.id == parent.id:
         return parent, info, {}, info["base"]
     child = gw.task_branch(root, task)
@@ -2256,9 +2264,11 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
     return "".join(parts)
 
 
-def begin(root, adapter, task, resume, *, existing_only=False, config=None):
+def begin(root, adapter, task, resume, *, existing_only=False, config=None, reserved_parent=None):
     gw.require_clean(root)
     parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
+    if reserved_parent is not None and parent.id != reserved_parent:
+        raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
     base, existing = info["base"], info["branch"]
     is_child = task.id != parent.id
     if existing_only and (not existing or is_child and not current["branch"]):
@@ -2468,33 +2478,70 @@ def parser():
     return p
 
 
-def landing(args, root, config, adapter):
-    # Routing and acceptance share one snapshot and the same retirement ordering.
-    with lock(root, "review-budget"), lock(root, "work"):
+def landing(args, root, config, adapter, *, binding=None):
+    if args.command == "land" and args.action == "inspect":
+        return _landing(args, root, config, adapter)
+    operation = "open PR" if args.command == "pr" else f"land {args.action}"
+    with task_lock(root, args.task, operation):
+        result = _landing(args, root, config, adapter)
+        if (binding is not None and args.command == "land" and args.action == "merge"
+                and config.workflow.sync.policy != "off" and adapter.get(args.task).state == "Done"):
+            from .plan_sync import schedule
+            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(args.task), "after")
+        return result
+
+
+def _landing(args, root, config, adapter):
+    merge = args.command == "land" and args.action == "merge"
+    # Routing and acceptance share one snapshot. Every workflow lock is taken without
+    # waiting, so reserving the destination after the locked read cannot deadlock.
+    with lock(root, "review-budget"), lock(root, "work"), contextlib.ExitStack() as reserved:
         task = adapter.get(args.task)
-        if args.command == "land" and (args.action == "cleanup"
-                                       or args.action == "merge" and task.state == "Done"):
+        if args.command == "land" and (args.action == "cleanup" or merge and task.state == "Done"):
             # Merging is idempotent, and a Done parent has only its branches left
             # to release; each deletion proves integration for itself.
             from .branch_cleanup import retry
             return retry(root, config, task, adapter)
+        target = None
+        if merge:
+            select_base = gw.tracking_base if config.workflow.merge_mode == "local" else gw.default_base
+            target = select_base(root)
+            reserved.enter_context(target_lock(root, target, args.task, "land merge"))
         if config.workflow.merge_mode == "local":
             from .local_workflow import operate
-        else:
-            from .github_workflow import operate
-        return operate(args, root, config, adapter, task)
+
+            # Local acceptance resolves the recorded base itself; keep it on the reserved ref.
+            token = _LOCAL_LANDING_TARGET.set(target)
+            try:
+                return operate(args, root, config, adapter, task)
+            finally:
+                _LOCAL_LANDING_TARGET.reset(token)
+        from .github_workflow import operate
+        return operate(args, root, config, adapter, task, reserved_base=target)
 
 
-def finish(root, config, adapter, task_id):
-    with lock(root, "review-budget"), lock(root, "work"):
+def finish(root, config, adapter, task_id, *, binding=None):
+    with task_lock(root, task_id, "finish"):
+        result = _finish(root, config, adapter, task_id)
+        if binding is not None and result.get("state") == "Done" and config.workflow.sync.policy != "off":
+            from .plan_sync import schedule
+            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(task_id), "after")
+        return result
+
+
+def _finish(root, config, adapter, task_id):
+    # Every workflow lock is taken without waiting, so reserving the parent branch
+    # after the locked task read cannot deadlock and spends no extra tracker read.
+    with lock(root, "review-budget"), lock(root, "work"), contextlib.ExitStack() as target:
         task = adapter.get(task_id)
         if task.parent and task.state == "Done":
-            # Finishing is idempotent: an integrated subtask has only its branch
-            # left to release, and a repeat after that release must still answer.
+            # An integrated subtask only has its branch left to release.
             parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
             return {"task": task.id, "state": "Done", "parent_branch": info["branch"],
                     "cleanup": release_branch(root, config, task, current.get("branch"), info["branch"])}
         parent, info, current, base = resolve(root, adapter, task, config=config)
+        if task.id != parent.id:
+            target.enter_context(target_lock(root, info["branch"], task.id, "finish"))
         tasks = tree(adapter, task)
         # The checklist is the user's own gate, and landing is where it stands:
         # a check nobody can run from here would otherwise stop the subtask, its
@@ -3346,6 +3393,53 @@ def diagnostic_path(failure):
     return public
 
 
+def _start(args, root, binding, config, adapter, task):
+    parent = root_task(task, adapter.get)
+    operation = "begin --resume" if args.command == "begin" and args.resume else args.command
+    with contextlib.ExitStack() as locks:
+        # Starting a subtask can claim its parent too. Use one order for both reservations.
+        for ident in sorted({task.id, parent.id}):
+            locks.enter_context(task_lock(root, ident, operation, holder_task=task.id))
+        with lock(root, "review-budget"), lock(root, "work"):
+            task = adapter.get(task.id)
+            if args.command == "resume":
+                from .workflow_pause import resume
+                result = resume(root, adapter, task, config=config, reserved_parent=parent.id)
+            else:
+                result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id)
+            result["configuration"] = configuration_summary(config)
+        if config.workflow.sync.policy != "off":
+            from .plan_sync import schedule
+            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(task.id), "before")
+        return result
+
+
+def _approve(root, config, adapter, task_id, reason):
+    if not reason.strip():
+        raise AgentBoxError("Human acceptance requires a non-empty reason from the user")
+    with task_lock(root, task_id, "approve"), lock(root, "review-budget"), lock(root, "work"):
+        task = adapter.get(task_id)
+        parent, info, current, base = resolve(root, adapter, task, config=config)
+        if gw.current_branch(root) != (current.get("branch") or info["branch"]):
+            raise AgentBoxError("Switch to the task branch before recording human acceptance")
+        # The user accepts what is committed now; a later commit or base move retires it.
+        require_current_task_base(root, config, task, parent, info, current)
+        base = review_base(root, config, task, parent, info, base)
+        fingerprint = scope(root, base)
+        reasons = completion_reasons(task, tree(adapter, task), str(adapter.identity()["id"]),
+                                     states=("In progress", "In review"), checklist=False)
+        reasons += blocking_reasons(task, adapter.get)
+        if reasons:
+            raise AgentBoxError("Cannot accept: " + "; ".join(reasons))
+        saved = evidence(root, task, fingerprint, base)
+        if saved.get("validation", {}).get("exit") != 0:
+            raise AgentBoxError("Successful validation for this exact scope is required before human acceptance")
+        saved["human_acceptance"] = {"scope": fingerprint, "head": gw.head_sha(root),
+                                     "actor": str(adapter.identity()["id"]), "reason": reason.strip()}
+        save_evidence(root, task, saved)
+    return {"task": task.id, "human_acceptance": saved["human_acceptance"]}
+
+
 def dispatch(args):
     if args.command == "sync":
         require_sync_coordinator()
@@ -3391,18 +3485,9 @@ def dispatch(args):
         # Recording needs no clean scope: application reports a dirty tree or wrong branch as blocked.
         return native_result(args, root, binding, adapter, config, adapter.get(args.task))
     if args.command == "finish":
-        result = finish(root, config, adapter, args.task)
-        if result.get("state") == "Done" and config.workflow.sync.policy != "off":
-            from .plan_sync import schedule as sync
-            result["plan_sync"] = sync(root, binding, adapter, config, adapter.get(args.task), "after")
-        return result
+        return finish(root, config, adapter, args.task, binding=binding)
     if args.command in ("pr", "land"):
-        result = landing(args, root, config, adapter)
-        if (args.command == "land" and args.action == "merge" and config.workflow.sync.policy != "off"
-                and adapter.get(args.task).state == "Done"):
-            from .plan_sync import schedule as sync
-            result["plan_sync"] = sync(root, binding, adapter, config, adapter.get(args.task), "after")
-        return result
+        return landing(args, root, config, adapter, binding=binding)
     if args.command == "inspect":
         task = adapter.resolve(args.task, binding.project, binding.recursive, canonical=True)
         return inspect(root, binding, adapter, task, config, author_vendors(config, args.author))
@@ -3420,58 +3505,27 @@ def dispatch(args):
             state["failures"] = 0
             save_review_state(root, binding, task, state)
             return {"task": task.id, "review_budget": review_budget_summary(state, config.workflow.review.max_rounds)}
-    if args.command in ("pause", "resume"):
+    if args.command == "pause":
         from . import workflow_pause
-        with lock(root, "review-budget"), lock(root, "work"):
+        with task_lock(root, task.id, "pause"), lock(root, "review-budget"), lock(root, "work"):
             task = adapter.get(task.id)
-            if args.command == "pause":
-                return workflow_pause.pause(root, adapter, task,
-                                            push=config.workflow.pause_push if args.push is None else args.push,
-                                            reason=args.reason, resume_when=args.resume_when,
-                                            local_mode=config.workflow.merge_mode == "local")
-            result = {**workflow_pause.resume(root, adapter, task, config=config), "configuration": configuration_summary(config)}
-        if config.workflow.sync.policy != "off":
-            from .plan_sync import schedule as sync
-            result["plan_sync"] = sync(root, binding, adapter, config, adapter.get(args.task), "before")
-        return result
-    if args.command == "begin":
-        with lock(root, "review-budget"), lock(root, "work"):
-            result = {**begin(root, adapter, task, args.resume, config=config), "configuration": configuration_summary(config)}
-        if config.workflow.sync.policy != "off":
-            from .plan_sync import schedule as sync
-            result["plan_sync"] = sync(root, binding, adapter, config, adapter.get(args.task), "before")
-        return result
+            return workflow_pause.pause(root, adapter, task,
+                                        push=config.workflow.pause_push if args.push is None else args.push,
+                                        reason=args.reason, resume_when=args.resume_when,
+                                        local_mode=config.workflow.merge_mode == "local")
+    if args.command in ("begin", "resume"):
+        return _start(args, root, binding, config, adapter, task)
+    if args.command == "approve":
+        return _approve(root, config, adapter, task.id, args.reason)
     parent, info, current, base = resolve(root, adapter, task, config=config)
     tasks = tree(adapter, task)
-    if args.command in ("review", "approve", "validate"):
+    if args.command in ("review", "validate"):
         require_current_task_base(root, config, task, parent, info, current)
     base = review_base(root, config, task, parent, info, base)
     fingerprint = scope(root, base)
     identity = delegation_identity(root, binding)
-    saved = evidence(root, task, fingerprint, base)
-    if args.command == "approve":
-        if not args.reason.strip():
-            raise AgentBoxError("Human acceptance requires a non-empty reason from the user")
-        with lock(root, "review-budget"), lock(root, "work"):
-            task = adapter.get(task.id)
-            tasks = tree(adapter, task)
-            if gw.current_branch(root) != (current.get("branch") or info["branch"]):
-                raise AgentBoxError("Switch to the task branch before recording human acceptance")
-            # The user accepts what is committed now; a later commit or base move retires it.
-            require_current_task_base(root, config, task, parent, info, current)
-            fingerprint = scope(root, base)
-            reasons = completion_reasons(task, tasks, str(adapter.identity()["id"]),
-                                         states=("In progress", "In review"), checklist=False)
-            reasons += blocking_reasons(task, adapter.get)
-            if reasons:
-                raise AgentBoxError("Cannot accept: " + "; ".join(reasons))
-            saved = evidence(root, task, fingerprint, base)
-            if saved.get("validation", {}).get("exit") != 0:
-                raise AgentBoxError("Successful validation for this exact scope is required before human acceptance")
-            saved["human_acceptance"] = {"scope": fingerprint, "head": gw.head_sha(root),
-                                         "actor": str(adapter.identity()["id"]), "reason": args.reason.strip()}
-            save_evidence(root, task, saved)
-        return {"task": task.id, "human_acceptance": saved["human_acceptance"]}
+    # Refuse an unsupported evidence record before running validation or opening a round.
+    evidence(root, task, fingerprint, base)
     if args.command == "validate":
         command = args.arguments
         if not command:

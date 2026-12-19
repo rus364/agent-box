@@ -27,8 +27,8 @@ def box_checkout(cwd, environ=None):
 
 
 class WorkflowSessionStorageTests(IsolatedRuntimeTest):
-    def test_two_checkouts_share_no_writable_records_and_locators_survive_session_exit(self):
-        """Both mount paths name the same checkout without opening a sibling or the global store."""
+    def test_separate_repositories_share_no_writable_records_and_locators_survive_session_exit(self):
+        """Host and box agree on grants without opening another repository's state."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "state"
@@ -85,6 +85,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                                          ([MountSpec(destination, False)], destination),
                                          ([MountSpec(destination, True)], None),
                                          ([MountSpec(destination / "locks", True)], None),
+                                         ([MountSpec(destination / "families", True)], None),
                                          ([MountSpec(destination / "review-inputs", True)], runtime.WORKFLOW_STATE),
                                          ([MountSpec(destination / "workspaces" / ("f" * 24), True)], runtime.WORKFLOW_STATE)):
                     with self.subTest(mounts=mounts):
@@ -308,6 +309,10 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                     self.assertEqual(source is not None, expected)
                     grants = runtime.codex_workflow_storage(settings, [], linked, source)
                     self.assertEqual(bool(grants), expected)
+                    if expected:
+                        primary_grants = runtime.codex_workflow_storage(settings, [], primary, source)
+                        family = source / workflow_state.family_directory(primary)
+                        self.assertEqual(set(grants) & set(primary_grants), {family})
 
     def test_box_mount_planning_survives_git_discovery_refusal(self):
         """Optional Codex handoffs cannot break an ordinary shell with a projected mount."""
@@ -327,6 +332,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "workflow"
+            bind_checkout(root)
             inputs = state / "workspaces"
             inputs.mkdir(parents=True)
             for path in (state, inputs):
@@ -442,7 +448,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             argv = call.call_args.args[0]
             paths = {Path(argv[i + 1]) for i, arg in enumerate(argv) if arg == "--add-dir"}
             key = workflow_state.repository_key(root)
-            self.assertEqual(paths, {state / "workspaces" / key, state / "plan-sync" / key, root / "user"})
+            self.assertEqual(paths, {state / "workspaces" / key, state / workflow_state.family_directory(root), root / "user"})
             self.assertEqual(call.call_args.kwargs["env"][workflow_state.HANDOFF_DIR_ENV], str(state / "workspaces" / key))
             self.assertEqual(call.call_args.kwargs["env"]["AGENT_BOX_WORKFLOW_STATE"], str(state))
             self.assertTrue(all(path.is_dir() for path in paths - {root / "user"}))
@@ -506,8 +512,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 self.assertTrue(expected.isdisjoint(invocation))
                 self.assertTrue(expected.issubset({f"{k}={v}" for k, v in pane_env[2].items()}))
                 paths = {Path(command[i + 1]) for i, arg in enumerate(command) if arg == "--add-dir"}
-                key = workflow_state.repository_key(root)
-                grants = {Path("/mounted/workflow") / kind / key for kind in ("workspaces", "plan-sync")}
+                grants = {Path("/mounted/workflow") / path for path in workflow_state.checkout_directories(root)}
                 self.assertEqual(paths, grants if enabled and not resume else set())
 
     def test_local_external_launch_and_option_values_are_not_session_selectors(self):
@@ -630,6 +635,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "workflow"
+            bind_checkout(root)
             workflow_state.prepare_checkout(state, root)
             mkdir = Path.mkdir
             def scoped_mkdir(path, *args, **kwargs):
@@ -653,6 +659,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             state = root / "state"
+            bind_checkout(root)
             workflow_state.prepare_checkout(state, root)
             original_open = os.open
             def readonly_locks(path, flags, *args, **kwargs):
@@ -666,30 +673,56 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 with workflow_state.lock(root, "work", handoff=True):
                     pass
                 with self.assertRaisesRegex(PermissionError, "protected locks"):
-                    workflow.landing(SimpleNamespace(command="land", action="merge"), root, Config(), adapter)
+                    workflow.landing(SimpleNamespace(command="land", task="1", action="cleanup"), root, Config(), adapter)
                 adapter.get.assert_not_called()
 
-    def test_scoped_nfs_handoffs_exclude_scoped_and_existing_exclusive_writers(self):
-        """Prepared work and sync locks preserve mutual exclusion with read-only NFS handoffs."""
+    def test_scoped_nfs_handoffs_share_checkout_and_family_reservations(self):
+        """An NFS-style read-only checkout inode and a writable family grant both exclude peers."""
         import fcntl
+
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            state = root / "workflow"
-            workflow_state.prepare_checkout(state, root)
-            flock = fcntl.flock
+            root = Path(temp) / "checkout"
+            state = Path(temp) / "workflow"
+            bind_checkout(root)
+            workspace, family = workflow_state.prepare_checkout(state, root)
+            mounted = Path(temp) / "box-workflow"
+            mounted.symlink_to(state, target_is_directory=True)
+            flock, open_file = fcntl.flock, os.open
+
             def nfs_lock(fd, operation):
                 if operation & fcntl.LOCK_EX and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
                     raise OSError("exclusive NFS lock on read-only descriptor")
                 return flock(fd, operation)
+
+            def restricted_open(path, flags, *args, **kwargs):
+                if flags & os.O_ACCMODE != os.O_RDONLY:
+                    path = Path(path).resolve()
+                    if not (path.is_relative_to(state / workspace) or path.is_relative_to(state / family)):
+                        raise PermissionError("outside the checkout and family grants")
+                return open_file(path, flags, *args, **kwargs)
+
             with patch.object(fcntl, "flock", side_effect=nfs_lock), \
                     patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(root)):
-                for purpose in ("work", "sync", "sync-record"):
-                    for outer, inner in ((True, True), (True, False), (False, True)):
-                        with self.subTest(purpose=purpose, outer=outer, inner=inner):
-                            with workflow_state.lock(root, purpose, state=state, handoff=outer):
-                                with self.assertRaisesRegex(AgentBoxError, f"Another local {purpose} operation"):
-                                    with workflow_state.lock(root, purpose, state=state, handoff=inner):
-                                        self.fail("concurrent owners acquired the same reservation")
+                with workflow_state.lock(root, "work", state=state):
+                    with patch.object(os, "open", side_effect=restricted_open):
+                        with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                            with workflow_state.lock(root, "work", state=mounted, handoff=True):
+                                self.fail("scoped handoff bypassed the host work lock")
+                with patch.object(os, "open", side_effect=restricted_open):
+                    with workflow_state.lock(root, "work", state=mounted, handoff=True):
+                        with patch.object(os, "open", open_file):
+                            with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                                with workflow_state.lock(root, "work", state=state):
+                                    self.fail("host work bypassed the scoped handoff")
+                with workflow_state.task_lock(root, "1", "plan sync", state=state):
+                    with patch.object(os, "open", side_effect=restricted_open):
+                        with self.assertRaisesRegex(AgentBoxError, r"task 1 \(plan sync\)"):
+                            with workflow_state.task_lock(root, "1", "begin", state=mounted):
+                                self.fail("scoped task lock bypassed the host")
+                        with (workflow_state.task_lock(root, "2", "finish", state=mounted),
+                              workflow_state.target_lock(root, "main", "2", "finish", state=mounted),
+                              workflow_state.sync_record_lock(root, "2", state=mounted)):
+                            pass
 
     def test_only_a_bound_git_worktree_can_reuse_handoffs_at_the_same_path(self):
         """A copied binding alone must never reopen the checkout's handoffs or plan sync records."""

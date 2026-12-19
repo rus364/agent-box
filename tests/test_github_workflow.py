@@ -258,6 +258,36 @@ class LandingFreshnessTests(LandingCase):
         self.merged = {**self.pr, "state": "MERGED", "mergedAt": "2026-01-01T00:00:00Z",
                        "mergeCommit": {"oid": "merged"}}
 
+    def test_linked_worktree_cannot_open_a_second_pr_during_the_first_lookup(self):
+        """Publishing a task reserves its PR lookup and create as one operation across worktrees."""
+        from pathlib import Path
+        from unittest.mock import patch
+        from agent_box import github_workflow, git_workflow as gw
+        from agent_box.errors import AgentBoxError
+
+        linked = Path(self.temporary.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
+        body = Path(self.temporary.name) / "body.md"
+        body.write_text("Accepted parent work.")
+        args = workflow.parser().parse_args(["pr", "7", "--title", "Parent", "--body-file", str(body)])
+        commands = []
+
+        def gh(root, *command, **options):
+            commands.append(command[:2])
+            if command[:2] == ("pr", "list"):
+                with self.assertRaisesRegex(AgentBoxError, r"task 7 is held by task 7 \(open PR\).*Wait"):
+                    workflow.landing(args, linked, self.config, self.adapter)
+                return []
+            self.assertEqual(command[:2], ("pr", "create"))
+
+        with patch.object(gw, "github_origin", return_value="owner/repo"), \
+                patch.object(gw, "push_parent") as push, \
+                patch.object(github_workflow, "gh", side_effect=gh), \
+                patch.object(github_workflow, "view", return_value=self.pr):
+            self.assertEqual(workflow.landing(args, self.root, self.config, self.adapter), self.pr)
+        push.assert_called_once()
+        self.assertEqual(commands, [("pr", "list"), ("pr", "create")])
+
     def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False):
         from contextlib import ExitStack
         from types import SimpleNamespace
