@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_box import git_workflow as gw
-from agent_box import workflow
+from agent_box import plan_sync, workflow
 from agent_box import workflow_state
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
@@ -884,6 +884,7 @@ class LocalLandTests(LandingCase):
     def test_dispatch_preserves_premerge_acceptance_after_base_advances_further(self):
         """Recovery loads original acceptance but proves inclusion from the live base."""
         self.config.workflow.review.policy = "auto"
+        self.config.workflow.sync.policy = "always"
         self.saved["review"] = {"verdict": "SKIPPED"}
         workflow.save_evidence(self.root, self.parent, self.saved)
         self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
@@ -893,6 +894,46 @@ class LocalLandTests(LandingCase):
         self.adapter.set_state.side_effect = None
         result = self.dispatch(["land", "7", "merge"])
         self.assertEqual(result["state"], "Done")
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
+                         ("REQUIRED", self.saved["head"]))
+
+    def test_done_land_from_an_unrelated_worktree_preserves_the_after_request(self):
+        """A cleanup-only retry must leave the original integration request usable from the base."""
+        self.config.workflow.sync.policy = "always"
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        request = self.dispatch(["land", "7", "merge"])["plan_sync"]
+        self.assertEqual(request["head"], self.saved["head"])
+        self.parent.state = "Done"
+        scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
+        receipt = plan_sync.record_path(self.root, self.parent, scope)
+        original = receipt.read_bytes()
+        linked = Path(self.temporary.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), self.saved["base_head"])
+        gw.git(linked, "commit", "--allow-empty", "-m", "unrelated work")
+        args = workflow.parser().parse_args(["land", "7", "merge"])
+        self.adapter.get.reset_mock()
+        result = workflow.landing(args, linked, self.config, self.adapter, binding=BINDING)
+        self.adapter.get.assert_called_once_with("7")
+        self.assertEqual(result["plan_sync"], request)
+        self.assertEqual(receipt.read_bytes(), original)
+
+    def test_done_land_recovers_a_missing_request_only_with_integration_evidence(self):
+        """A linked checkout can recover the accepted head only when it has the recorded acceptance."""
+        self.config.workflow.sync.policy = "always"
+        self.operate("merge")
+        self.parent.state = "Done"
+        linked = Path(self.temporary.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), self.saved["base_head"])
+        args = workflow.parser().parse_args(["land", "7", "merge"])
+        scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
+        result = workflow.landing(args, linked, self.config, self.adapter, binding=BINDING)
+        self.assertEqual(result["plan_sync"]["status"], "SKIPPED")
+        self.assertIn("integrated task head", result["plan_sync"]["reason"])
+        self.assertIsNone(plan_sync.last_result(self.root, self.parent, scope))
+        workflow.save_evidence(linked, self.parent, self.saved)
+        result = workflow.landing(args, linked, self.config, self.adapter, binding=BINDING)
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
+                         ("REQUIRED", self.saved["head"]))
 
     def test_snapshot_write_failure_stops_before_git_mutation(self):
         """A tracker failure must never strand a merge without its acceptance snapshot."""

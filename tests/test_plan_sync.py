@@ -486,7 +486,7 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(result["head"], opened["head"])
         self.assertEqual(result["route"], blocked["route"])
         self.assertEqual(plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
-                                            self.task, "after"), result)
+                                            self.task, "after", head=opened["head"]), result)
         self.assertNotIn("next_step", plan_sync.describe(self.root, self.task, self.sync_scope, self.config))
         self.adapter.update.assert_not_called()
         self.adapter.set_state.assert_not_called()
@@ -576,8 +576,8 @@ class PlanSyncTests(WorkflowCase):
                     prior = {"status": "BLOCKED", "head": reconciled_head, "event": "after",
                              "report": "Blocker reported after a tracker edit.\nSync: BLOCKED\n"}
                     plan_sync.save(self.root, self.task, self.sync_scope, prior)
-                    gw.git(self.root, "switch", "--detach", queued_head)
-                    scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
+                    scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                                   self.task, "after", head=queued_head)
                     queued = scheduled["queued"]
                     self.assertEqual(queued["head"], queued_head)
                     gw.git(self.root, "switch", "--detach", later)
@@ -698,7 +698,7 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(result["status"], "SKIPPED")
             execute.assert_not_called()
         self.assertEqual(plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
-                                            self.task, "after")["status"], "SKIPPED")
+                                            self.task, "after", head=workflow.gw.head_sha(self.root))["status"], "SKIPPED")
         settings = self.config.workflow.sync
         self.assertTrue(plan_sync.decision(self.root, self.task, settings, "manual")[0])
         settings.events = ["before", "plan", "after"]
@@ -759,13 +759,15 @@ class PlanSyncTests(WorkflowCase):
         """Planning may change task text without a commit; interrupted writes need reconciliation."""
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["before", "after", "plan"]
+        head = workflow.gw.head_sha(self.root)
         for event in ("before", "after", "plan"):
-            plan_sync.save(self.root, self.task, self.sync_scope, {"event": event, "head": workflow.gw.head_sha(self.root),
-                                                 "status": "UNCHANGED"})
-            scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, event)
+            plan_sync.save(self.root, self.task, self.sync_scope, {"event": event, "head": head, "status": "UNCHANGED"})
+            scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                           self.task, event, head=head if event == "after" else None)
             self.assertEqual(scheduled["status"], "UNCHANGED" if event == "after" else "REQUIRED")
         plan_sync.save(self.root, self.task, self.sync_scope, {"event": "plan", "status": "ERROR", "reason": "response lost"})
-        scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
+        scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                       self.task, "after", head=head)
         self.assertEqual(scheduled["status"], "ERROR")
         queued = scheduled.pop("queued")
         self.assertEqual(plan_sync.describe(self.root, self.task, self.sync_scope, self.config)["last_result"], scheduled)
@@ -898,6 +900,27 @@ class PlanSyncTests(WorkflowCase):
                 execute.assert_not_called()
                 self.assertEqual(receipt.read_bytes(), saved)
                 self.assertEqual(queue.read_bytes() if queue.exists() else None, saved_queue)
+
+    def test_after_sync_accepts_a_base_containing_the_integrated_head(self):
+        """An after request names the accepted commit even when scheduled from a later base tip."""
+        self.config.workflow.sync.policy = "always"
+        gw = workflow.gw
+        gw.git(self.root, "switch", "main")
+        self.task.state = "Done"
+        linked = Path(self.directory.name) / "unrelated"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), gw.head_sha(self.root))
+        gw.git(linked, "commit", "--allow-empty", "-m", "unrelated work")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "integrated task")
+        integrated = gw.head_sha(self.root)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "later base work")
+        plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after", head=integrated)
+        self.assertIn("workflow sync 1 --event after", self.run_workflow("inspect", "1")["next_step"])
+
+        with patch.object(workflow, "repository_root", return_value=linked), \
+                self.assertRaisesRegex(AgentBoxError, rf"{integrated}.*checkout containing it"):
+            self.run_workflow("sync", "1", "--event", "after", "--native")
+        result = self.run_workflow("sync", "1", "--event", "after", "--native")
+        self.assertEqual(result["head"], gw.head_sha(self.root))
 
     def test_automatic_sync_rechecks_the_request_after_provider_selection(self):
         """Scheduling during provider selection can supersede the request before any sync starts."""
@@ -1153,7 +1176,8 @@ class PlanSyncTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "head changed"):
             self.run_workflow("sync", "1", "--result", str(self.report))
 
-    def test_begin_and_integrated_finish_request_configured_event_without_launching_twice(self):
+    def test_begin_requests_the_configured_before_event_without_launching_sync(self):
+        """Begin hands off a configured event for the coordinator to run."""
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["before", "after"]
         with patch.object(workflow, "begin", return_value={"task": "1"}), \
@@ -1161,21 +1185,12 @@ class PlanSyncTests(WorkflowCase):
             begun = self.run_workflow("begin", "1")
             self.assertEqual(begun["plan_sync"]["event"], "before")
             execute.assert_not_called()
-        self.task.state = "Done"
-        with patch.object(workflow, "_finish", return_value={"task": "1", "state": "Done"}):
-            finished = self.run_workflow("finish", "1")
-        self.assertEqual(finished["plan_sync"]["event"], "after")
 
-    def test_parent_after_event_waits_for_merge_and_is_visible_after_interruption(self):
-        """Finishing a parent for review is not integration; landing must leave a recoverable request."""
+    def test_finishing_a_parent_for_review_does_not_request_after_sync(self):
+        """The transition to In review leaves after sync for landing."""
         self.config.workflow.sync.policy = "always"
         with patch.object(workflow, "_finish", return_value={"task": "1", "state": "In review"}):
             self.assertNotIn("plan_sync", self.run_workflow("finish", "1"))
-        self.task.state = "Done"
-        with patch.object(workflow, "_landing", return_value={"task": "1", "state": "Done"}):
-            result = self.run_workflow("land", "1", "merge")
-        self.assertEqual(result["plan_sync"]["status"], "REQUIRED")
-        self.assertIn("workflow sync 1 --event after", self.run_workflow("inspect", "1")["next_step"])
 
     def test_sync_stdio_delivers_long_text_once_after_source_read(self):
         """No shell or command-size filter may reinterpret an assigned Unicode description."""

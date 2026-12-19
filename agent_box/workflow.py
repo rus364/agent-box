@@ -2484,20 +2484,60 @@ def _require_canonical_task_id(task, requested_id):
         raise AgentBoxError(f"Rerun with the canonical task ID {task.id!r}")
 
 
+def _recover_integrated_head(root, config, task, result):
+    """A Done retry needs the accepted head and proof from its integration target."""
+    if not task.parent and config.workflow.merge_mode == "github":
+        # GitHub cleanup only deletes a parent ref at the exact head of its merged PR.
+        cleanup = result["cleanup"]
+        return next((cleanup[kind]["head"] for kind in ("local", "remote")
+                     if cleanup[kind]["status"] == "deleted"), None)
+    saved = read_evidence(root, task)
+    head, fork = saved.get("head"), saved.get("base_head")
+    if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
+            or not isinstance(fork, str) or saved.get("validation", {}).get("exit") != 0
+            or saved.get("scope") != scope_fingerprint(head, fork)):
+        return None
+    try:
+        target = result["parent_branch"] if task.parent else gw.tracking_base(root, allow_missing=True)
+        target_head = target and gw.local_branch_head(root, target, required=False)
+        if not target_head or not gw._is_ancestor(root, head, target_head):
+            return None
+        if task.parent:
+            # A linked checkout can have validation for an older child head
+            # that the parent also contains.
+            branch = gw.task_branch(root, task)
+            branch_head = branch and gw.local_branch_head(root, branch, required=False)
+            if branch_head:
+                return head if branch_head == head else None
+            cleanup = result["cleanup"]
+            if any(cleanup[kind].get("head") == head and cleanup[kind]["status"] == "deleted"
+                   for kind in ("local", "remote")):
+                return head
+        # After a ref is released, the guarded update can still prove the accepted range.
+        return head if gw.verified_local_integration(root, target, head, fork) else None
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _schedule_after(root, binding, adapter, config, task, result, *, retry=False):
+    if binding is not None and config.workflow.sync.policy != "off" and result.get("state") == "Done":
+        from .plan_sync import schedule
+
+        recover_head = (lambda: _recover_integrated_head(root, config, task, result)) if retry else None
+        result["plan_sync"] = schedule(root, binding, adapter, config, task, "after",
+                                       head=result.get("integrated_head"), recover_head=recover_head)
+    return result
+
+
 def landing(args, root, config, adapter, *, binding=None):
     if args.command == "land" and args.action == "inspect":
         return _landing(args, root, config, adapter)
     operation = "open PR" if args.command == "pr" else f"land {args.action}"
     with task_lock(root, args.task, operation):
-        result = _landing(args, root, config, adapter)
-        if (binding is not None and args.command == "land" and args.action == "merge"
-                and config.workflow.sync.policy != "off" and adapter.get(args.task).state == "Done"):
-            from .plan_sync import schedule
-            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(args.task), "after")
-        return result
+        return _landing(args, root, config, adapter, binding=binding)
 
 
-def _landing(args, root, config, adapter):
+def _landing(args, root, config, adapter, *, binding=None):
     merge = args.command == "land" and args.action == "merge"
     # Routing and acceptance share one snapshot. Every workflow lock is taken without
     # waiting, so reserving the destination after the locked read cannot deadlock.
@@ -2509,7 +2549,8 @@ def _landing(args, root, config, adapter):
             # Merging is idempotent, and a Done parent has only its branches left
             # to release; each deletion proves integration for itself.
             from .branch_cleanup import retry
-            return retry(root, config, task, adapter)
+            result = retry(root, config, task, adapter)
+            return _schedule_after(root, binding, adapter, config, task, result, retry=True) if merge else result
         target = None
         if merge:
             select_base = gw.tracking_base if config.workflow.merge_mode == "local" else gw.default_base
@@ -2521,23 +2562,21 @@ def _landing(args, root, config, adapter):
             # Local acceptance resolves the recorded base itself; keep it on the reserved ref.
             token = _LOCAL_LANDING_TARGET.set(target)
             try:
-                return operate(args, root, config, adapter, task)
+                result = operate(args, root, config, adapter, task)
             finally:
                 _LOCAL_LANDING_TARGET.reset(token)
-        from .github_workflow import operate
-        return operate(args, root, config, adapter, task, reserved_base=target)
+        else:
+            from .github_workflow import operate
+            result = operate(args, root, config, adapter, task, reserved_base=target)
+        return _schedule_after(root, binding, adapter, config, task, result) if merge else result
 
 
 def finish(root, config, adapter, task_id, *, binding=None):
     with task_lock(root, task_id, "finish"):
-        result = _finish(root, config, adapter, task_id)
-        if binding is not None and result.get("state") == "Done" and config.workflow.sync.policy != "off":
-            from .plan_sync import schedule
-            result["plan_sync"] = schedule(root, binding, adapter, config, adapter.get(task_id), "after")
-        return result
+        return _finish(root, config, adapter, task_id, binding=binding)
 
 
-def _finish(root, config, adapter, task_id):
+def _finish(root, config, adapter, task_id, *, binding=None):
     # Every workflow lock is taken without waiting, so reserving the parent branch
     # after the locked task read cannot deadlock and spends no extra tracker read.
     with lock(root, "review-budget"), lock(root, "work"), contextlib.ExitStack() as target:
@@ -2546,8 +2585,9 @@ def _finish(root, config, adapter, task_id):
         if task.parent and task.state == "Done":
             # An integrated subtask only has its branch left to release.
             parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
-            return {"task": task.id, "state": "Done", "parent_branch": info["branch"],
-                    "cleanup": release_branch(root, config, task, current.get("branch"), info["branch"])}
+            result = {"task": task.id, "state": "Done", "parent_branch": info["branch"],
+                      "cleanup": release_branch(root, config, task, current.get("branch"), info["branch"])}
+            return _schedule_after(root, binding, adapter, config, task, result, retry=True)
         parent, info, current, base = resolve(root, adapter, task, config=config)
         if task.id != parent.id:
             target.enter_context(target_lock(root, info["branch"], task.id, "finish"))
@@ -2568,7 +2608,7 @@ def _finish(root, config, adapter, task_id):
             if config.workflow.merge_mode == "local":
                 if warning := gw.tracking_base_warning(root, info["base"]):
                     result["warnings"] = [warning]
-            return result
+            return _schedule_after(root, binding, adapter, config, task, result)
         if gw.current_branch(root) != info["branch"]:
             raise AgentBoxError("Switch to the parent branch before finishing parent work")
         require_current_task_base(root, config, task, parent, info, current)
@@ -2642,7 +2682,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     if (gw.local_branch_head(root, branch) != head
             or gw.local_branch_head(root, base) != (base_head if integrated else head)):
         raise AgentBoxError("Child or parent head changed during integration; reconcile before completion")
-    result = {"task": task.id, "state": "Done", "parent_branch": base}
+    result = {"task": task.id, "state": "Done", "parent_branch": base, "integrated_head": head}
     if (config.workflow.merge_mode == "github" and config.workflow.auto_push
             and (config.credentials.github.token or config.credentials.github.config)):
         parent_head = base_head if integrated else head

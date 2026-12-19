@@ -365,7 +365,8 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
             raise AgentBoxError("Cannot complete merged task: " + "; ".join(reasons))
         if task.state != "Done":
             adapter.set_state(task, "Done")
-        return after_done({"task": task.id, "state": "Done", "merge": pr["mergeCommit"], "url": pr["url"]},
+        return after_done({"task": task.id, "state": "Done", "integrated_head": pr["headRefOid"],
+                           "merge": pr["mergeCommit"], "url": pr["url"]},
                           root, config, task, adapter, branch=info["branch"], base=info["base"],
                           expected_head=pr["headRefOid"])
     feedback = threads(root, repo, pr["number"])
@@ -418,6 +419,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     if reasons:
         raise AgentBoxError("Cannot complete merged task: " + "; ".join(reasons))
     adapter.set_state(task, "Done")
-    return after_done({"task": task.id, "state": "Done", "url": merged["url"], "merge": merged["mergeCommit"]},
+    return after_done({"task": task.id, "state": "Done", "integrated_head": merged["headRefOid"],
+                       "url": merged["url"], "merge": merged["mergeCommit"]},
                       root, config, task, adapter, branch=info["branch"], base=info["base"],
                       expected_head=merged["headRefOid"])

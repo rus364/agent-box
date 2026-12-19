@@ -124,6 +124,6 @@ def _operate(args, root, config, adapter, task):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
     publication = _publish(root, task, base, task_head, reviewed_fork, url)
     adapter.set_state(task, "Done")
-    return after_done({"task": task.id, "state": "Done",
+    return after_done({"task": task.id, "state": "Done", "integrated_head": task_head,
                        "merge": {"base": base, "head": task_head}, "publication": publication},
                       root, config, task, adapter, branch=branch, base=base, expected_head=task_head)

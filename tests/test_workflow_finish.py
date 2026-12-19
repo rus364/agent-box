@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
-from agent_box import workflow
+from agent_box import plan_sync, workflow
 from agent_box.errors import AgentBoxError
 from agent_box.tracker.core import Task
 from workflow_fixtures import BINDING, LandingCase
@@ -37,6 +37,58 @@ class ChildFinishTests(LandingCase):
         self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
         self.adapter.set_state.side_effect = None
         self.adapter.reset_mock()
+
+    def test_finish_schedules_the_accepted_child_head_even_after_the_parent_advances(self):
+        """Completion recovered after a tracker failure names the child commit in its advancing parent."""
+        self.config.workflow.sync.policy = "always"
+        self.interrupted_finish()
+        self.commit("later-parent.py")
+        self.assertNotEqual(gw.head_sha(self.root), self.head)
+        result = self.dispatch(["finish", "8"])
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", self.head))
+
+    def test_done_finish_from_an_unrelated_worktree_preserves_after_receipts(self):
+        """An unrelated HEAD must not supersede an after request, a queued request or a result."""
+        self.config.workflow.sync.policy = "always"
+        request = self.dispatch(["finish", "8"])["plan_sync"]
+        self.assertEqual((request["status"], request["head"]), ("REQUIRED", self.head))
+        self.child.state = "Done"
+        scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
+        receipt = plan_sync.record_path(self.root, self.child, scope)
+        queued = plan_sync.queued_path(self.root, self.child, scope)
+        linked = Path(self.temporary.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
+        gw.git(linked, "commit", "--allow-empty", "-m", "unrelated work")
+        self.assertFalse(gw._is_ancestor(linked, self.head, gw.head_sha(linked)))
+        for status in ("REQUIRED", "UNCHANGED", "ERROR"):
+            with self.subTest(status=status):
+                prior = {**request, "status": status}
+                if status == "ERROR":
+                    prior["event"] = "plan"
+                    plan_sync._save_queued_request(self.root, self.child, scope, request)
+                plan_sync.save(self.root, self.child, scope, prior)
+                before = receipt.read_bytes(), queued.read_bytes() if queued.exists() else None
+                result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
+                self.assertEqual(result["plan_sync"]["status"], status)
+                self.assertEqual((receipt.read_bytes(), queued.read_bytes() if queued.exists() else None), before)
+
+    def test_done_finish_recovers_only_the_accepted_child_head(self):
+        """Validation for an older child tip cannot recover a request even if the parent contains it."""
+        earlier = workflow.read_evidence(self.root, self.child)
+        linked = Path(self.temporary.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
+        workflow.save_evidence(linked, self.child, earlier)
+        self.commit("later-child.py")
+        accepted = self.dispatch(["validate", "8", "--", "true"])
+        self.dispatch(["finish", "8"])
+        self.child.state = "Done"
+        self.config.workflow.sync.policy = "always"
+        result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
+        self.assertEqual(result["plan_sync"]["status"], "SKIPPED")
+        workflow.save_evidence(linked, self.child, accepted)
+        result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
+                         ("REQUIRED", accepted["head"]))
 
     def begin_ready_child(self, *, snapshot_state=None, resume=False):
         initial = replace(self.child, state=snapshot_state or self.child.state)
@@ -873,6 +925,7 @@ class TransitionReadTests(LandingCase):
 
         self.config.workflow.merge_mode = "github"
         self.config.credentials.github.token = True
+        self.config.workflow.sync.policy = "always"
         workflow.save_evidence(self.root, self.parent, {**self.saved, "review": {"verdict": "PASS"}})
         events = []
 
@@ -896,7 +949,10 @@ class TransitionReadTests(LandingCase):
              patch.object(gw, "remote_branch_head", side_effect=remote), \
              patch.object(workflow, "tree", wraps=workflow.tree) as tree, \
              patch.object(workflow, "scope", wraps=workflow.scope) as scope:
-            self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+            result = self.dispatch(["land", "7", "merge"])
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
+                         ("REQUIRED", merged["headRefOid"]))
         self.assertEqual(events, ["task", "remote", "task"])
         tree.assert_called_once()
         scope.assert_called_once()
@@ -1000,6 +1056,7 @@ class TransitionReadTests(LandingCase):
         self.adapter.get.side_effect = lambda ident: {"7": self.parent, "8": child}[ident]
         self.config.workflow.merge_mode = "github"
         self.config.credentials.github.token = True
+        self.config.workflow.sync.policy = "always"
         self.saved["scope"] = workflow.scope(self.root, "main")
         self.saved["review"] = {"verdict": "PASS"}
         workflow.save_evidence(self.root, self.parent, self.saved)
@@ -1020,8 +1077,13 @@ class TransitionReadTests(LandingCase):
                  patch.object(github, "gh", return_value=[]), \
                  patch.object(workflow, "tree", wraps=workflow.tree) as tree, \
                  patch.object(workflow, "scope", wraps=workflow.scope) as scope:
-                self.dispatch(arguments)
+                result = self.dispatch(arguments)
             merging = arguments[-1] == "merge"
+            if merging:
+                self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
+                                 ("REQUIRED", pr["headRefOid"]))
+            else:
+                self.assertNotIn("plan_sync", result)
             self.assertEqual(self.adapter.get.call_count, 2 if arguments[0] == "pr" else 5 if merging else 3)
             self.assertEqual(tree.call_count, 2 if merging else 1)
             self.assertEqual(scope.call_count, 2 if merging else 1)

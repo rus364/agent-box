@@ -201,7 +201,7 @@ def managed_workflow_only(root, base, head):
     return versions[0] == versions[1]
 
 
-def decision(root, task, settings, event):
+def decision(root, task, settings, event, *, source_head=None):
     if event == "manual":
         return True, "manual"
     if settings.policy == "off" or event not in settings.events:
@@ -211,7 +211,7 @@ def decision(root, task, settings, event):
     from . import workflow
     saved = workflow.read_evidence(root, task)
     base, head = saved.get("base_head"), saved.get("head")
-    if not base or not head:
+    if not base or not head or (source_head is not None and head != source_head):
         # Missing provenance cannot safely mean an unchanged source.
         return True, "source range unavailable; inspect Git history"
     paths = workflow.gw.changed_paths(root, base, head)
@@ -349,21 +349,33 @@ def _require_request_head(root, head, event, prior, queued):
                             "Run the command from a checkout containing it.")
 
 
-def schedule(root, binding, adapter, config, task, event):
-    required, reason = decision(root, task, config.workflow.sync, event)
-    if not required:
-        return {"status": "SKIPPED", "reason": reason}
+def schedule(root, binding, adapter, config, task, event, *, head=None, recover_head=None):
+    """Use the integration result for after-events, recovering only a missing receipt."""
+    settings = config.workflow.sync
+    if event != "manual" and (settings.policy == "off" or event not in settings.events):
+        return {"status": "SKIPPED", "reason": "automatic event disabled"}
     from . import workflow
     scope = tracker_scope(root, binding, adapter)
-    head = workflow.gw.head_sha(root)
-    result = {"status": "REQUIRED", "task": task.id, "head": head, "event": event,
-            "command": f"agent-box workflow sync {task.id} --event {event}",
-            # Not describe(): reading a pending report there can fail after the caller's operation.
-            "execution": workflow.execution(config, "sync", config.workflow.effective_tier(task.tier), task.id)}
     with sync_record_lock(root, task.id):
         prior = _saved_result(root, task, scope)
         prior_status = prior.get("status") if prior else None
         queued = queued_request(root, task, scope)
+        if recover_head is not None:
+            if any(record and record.get("event") == "after" for record in (prior, queued)):
+                if prior_status in PENDING and queued:
+                    return {**checked_result(prior, config), "queued": checked_result(queued, config)}
+                return checked_result(queued if queued and queued.get("event") == "after" else prior, config)
+            head = recover_head()
+        if event == "after" and head is None:
+            return {"status": "SKIPPED", "reason": "Could not verify the integrated task head"}
+        required, reason = decision(root, task, settings, event, source_head=head)
+        if not required:
+            return {"status": "SKIPPED", "reason": reason}
+        if head is None:
+            head = workflow.gw.head_sha(root)
+        result = {"status": "REQUIRED", "task": task.id, "head": head, "event": event,
+                  "command": f"agent-box workflow sync {task.id} --event {event}",
+                  "execution": workflow.execution(config, "sync", config.workflow.effective_tier(task.tier), task.id)}
         replaces_queue = _can_replace_request(root, head, queued)
         # Do not hide an interrupted run behind a new automatic request. Queue it
         # instead: the running sync started before this event and may not cover it.
