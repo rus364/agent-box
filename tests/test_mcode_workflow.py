@@ -1911,7 +1911,8 @@ class MixedWorkflowTests(WorkflowCase):
             with patch.object(workflow_state, "WORKFLOW_STATE", state), workflow_state.lock(self.root, "work"):
                 role_tools.server({}, "worker", private, self.root, [])
                 protected = json.loads((private / "scope.json").read_bytes())["protected"]
-                lock, = (state / "locks").iterdir()
+                # The holder note beside the lock is informational; the lock file is what excludes workers.
+                lock, = (path for path in (state / "locks").iterdir() if path.suffix != ".holder")
                 for name, arguments in (("remove_file", dict(path=lock)), ("save_file", dict(path=lock, text="lost")),
                                         ("move_file", dict(path=lock, destination="moved"))):
                     with self.subTest(name=name), self.assertRaises(ValueError):

@@ -146,7 +146,7 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
             gw.advance_local_base(root, base, task_head, base_head)
         else:
             gw.require_worktree_access(occupant)
-            with lock(occupant, "work"):
+            with lock(occupant, "work", operation="land merge"):
                 dirty = gw.fast_forward_worktree(root, occupant, base, task_head, base_head,
                                                  allow_dirty=url is not None)
             if dirty:

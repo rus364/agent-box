@@ -8,6 +8,7 @@ import re
 import stat
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -25,6 +26,7 @@ HANDOFF_DIR_ENV = "AGENT_BOX_HANDOFF_DIR"
 CHECKOUT_HASH = r"[0-9a-f]{24}"
 CHECKOUT_KEY = rf"(?:{CHECKOUT_HASH}\.)?{CHECKOUT_HASH}"
 _CHECKOUT_CONTEXT = ContextVar("workflow_checkout", default=None)
+_WORK_LOCK_NOTE = ContextVar("workflow_work_lock_note", default=None)
 
 
 def repository_key(root):
@@ -282,7 +284,32 @@ class BusyWorkflowLock(AgentBoxError):
     """A live operation still owns the reservation."""
 
 
-def work_lock_held(scope, common_dir, *, state=None):
+def _work_note_path(path):
+    return path.with_suffix(".holder")
+
+
+def _write_work_note(path, note):
+    # Diagnostic metadata must never interfere with a valid reservation.
+    with suppress(OSError):
+        atomic_write_json(_work_note_path(path), note, mode=0o600)
+
+
+def note_work_child(pid):
+    if holder := _WORK_LOCK_NOTE.get():
+        path, note = holder
+        _write_work_note(path, {**note, "child_pid": pid})
+
+
+def _clear_work_note(path):
+    # A managed child may still own the inherited lock. Leave its note available
+    # until the lock is free, when readers ignore it and the next owner overwrites it.
+    with suppress(AgentBoxError, OSError), _open_lock(path, create=False) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _work_note_path(path).unlink(missing_ok=True)
+
+
+def work_lock_holder(scope, common_dir, *, state=None):
+    """Report only a live reservation, even if an interrupted launcher left a note."""
     state = state or WORKFLOW_STATE
     key = managed_checkout_key(scope, common_dir)
     path = scratch(state, key) / f".{_lock_path(state, scope, 'work').name}"
@@ -290,14 +317,20 @@ def work_lock_held(scope, common_dir, *, state=None):
         with _open_lock(path, read_only=True, create=False) as fd:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except FileNotFoundError:
-        return False
+        return None
     except BlockingIOError:
-        return True
-    return False
+        with suppress(AgentBoxError, OSError, ValueError):
+            with _open_lock(_work_note_path(path), read_only=True, create=False) as fd:
+                note = json.loads(os.pread(fd, 4096, 0))
+            if (isinstance(note, dict) and isinstance(note.get("pid"), int)
+                    and isinstance(note.get("operation"), str) and isinstance(note.get("started"), str)):
+                return note
+        return "unknown"
+    return None
 
 
 @contextmanager
-def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None, task=None):
+def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None, task=None, operation=None):
     """Yield all locked descriptors so a child can retain the same reservation.
 
     A None scope shares one lock across different host and box mount paths.
@@ -314,7 +347,7 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
             path = scratch(state, managed_key) / f".{path.name}"
     key = checkout_key() if handoff and not managed_key else ""
     wait = 0 if blocking else fcntl.LOCK_NB
-    with ExitStack() as locks:
+    with ExitStack() as notes, ExitStack() as locks:
         fd = locks.enter_context(_open_lock(path, read_only=bool(key)))
         descriptors = [fd]
         try:
@@ -323,7 +356,8 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
                 # lock fences them on NFS too. Scoped peers serialize on their own writable inode.
                 fcntl.flock(fd, fcntl.LOCK_SH | wait)
                 directory = scratch(state, key if scope == "/" else repository_key(scope))
-                fd = locks.enter_context(_open_lock(directory / f".{path.name}"))
+                path = directory / f".{path.name}"
+                fd = locks.enter_context(_open_lock(path))
                 descriptors.append(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | wait)
         except BlockingIOError:
@@ -334,6 +368,12 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
                            "Wait for the original execution if available. Once the lock is free, inspect the checkout "
                            "and reconcile any changes before delegating again.")
             raise BusyWorkflowLock(reason) from None
+        if purpose == "work":
+            note = {"pid": os.getpid(), "operation": operation or purpose,
+                    "started": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            _write_work_note(path, note)
+            notes.callback(_clear_work_note, path)
+            locks.callback(_WORK_LOCK_NOTE.reset, _WORK_LOCK_NOTE.set((path, note)))
         yield tuple(descriptors)
 
 

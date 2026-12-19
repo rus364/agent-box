@@ -1411,7 +1411,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     from .git_workflow import ORIGINAL_OBJECTS
     from .runtime import provider_transport_environment
     from .herdr import PRIVATE_ENV
-    from .workflow_state import checkout_key, managed_storage_key, scratch
+    from .workflow_state import checkout_key, managed_storage_key, note_work_child, scratch
     try:
         setup = "provider configuration"
         env = builtin_environment(os.environ)
@@ -1737,6 +1737,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             except OSError:
                                 raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable",
                                                       stage="launch") from None
+                            if role == "worker" and work_fds:
+                                note_work_child(process.pid)
                             with _managed_group(process), _monitor_provider(
                                     process, stdout, stderr, result, listener, work_fds,
                                     check_stdout=check_stdout, checkpoint=checkpoint):

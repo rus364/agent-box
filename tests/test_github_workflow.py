@@ -383,7 +383,46 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual((user_checkout / "note.txt").read_text(), "user edit\n")
         self.assertEqual(gw.current_branch(user_checkout), "main")
 
-    def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False, cwd=None):
+    def test_squash_after_sync_pins_the_source_after_managed_cleanup(self):
+        """After landing and releasing the task ref, sync reads the original source of a squash merge."""
+        from contextlib import chdir
+        from unittest.mock import patch
+
+        from agent_box import git_workflow as gw
+        from agent_box.repo_binding import Binding
+        from workflow_fixtures import BINDING, candidate, install_profiles, routing_session
+
+        main = self.move_parent_to_managed_worktree()
+        head = self.saved["head"]
+        squash = gw.git(main, "commit-tree", f"{head}^{{tree}}", "-p", self.saved["base_head"],
+                        "-m", "Squash accepted parent work")
+        self.merged["mergeCommit"]["oid"] = squash
+        self.config.workflow.cleanup_local_branches = True
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.models = [candidate("codex", "sync-model", "high")]
+        install_profiles(self.config)
+
+        landed = self.run_land(cwd=main, binding=BINDING)
+
+        self.assertEqual(landed["plan_sync"]["head"], head)
+        self.assertEqual(landed["cleanup"]["worktree"]["status"], "removed")
+        self.assertEqual(landed["cleanup"]["local"]["status"], "deleted")
+        self.parent.state = "Done"
+        gw.git(main, "merge", "--ff-only", squash)
+        self.assertFalse(gw._is_ancestor(main, head, squash))
+
+        args = workflow.parser().parse_args(["sync", "7", "--event", "after", "--native"])
+        with (chdir(main), routing_session("codex"),
+              patch.object(workflow, "effective_config", return_value=self.config),
+              patch.object(Binding, "load", return_value=BINDING),
+              patch.object(workflow, "make_adapter", return_value=self.adapter)):
+            result = workflow.dispatch(args)
+
+        self.assertEqual((result["launch"], result["head"]), ("native", head))
+        self.assertEqual(gw.head_sha(main), squash)
+
+    def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False, cwd=None,
+                 binding=None):
         from contextlib import ExitStack
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -419,7 +458,7 @@ class LandingFreshnessTests(LandingCase):
             stack.enter_context(patch.object(github_review, "paginate", side_effect=lambda *a: list(self.reviews)))
             self.command = stack.enter_context(patch.object(github, "gh", side_effect=gh_command))
             return workflow.landing(SimpleNamespace(command="land", task=self.parent.id, action=action, method="squash"),
-                                    cwd or self.root, self.config, self.adapter)
+                                    cwd or self.root, self.config, self.adapter, binding=binding)
 
     def dispatch_with_pr(self, arguments, pr):
         from unittest.mock import patch

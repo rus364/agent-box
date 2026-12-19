@@ -1,4 +1,5 @@
 """Managed worktree commands use real Git and a simulated tracker."""
+import os
 import shlex
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 from agent_box import git_workflow as gw, migrations, provider_runner, text_delivery, workflow, workflow_state
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
-from agent_box.repo_binding import Binding
+from agent_box.repo_binding import Binding, git_dir
 from agent_box.tracker.core import Task
 from workflow_fixtures import (
     BINDING, answer, candidate, clone, install_profiles, managed_runner, patch_agent_homes, repository,
@@ -888,6 +889,28 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(evidence["review"]["verdict"], "PASS")
             self.assertEqual(workflow.read_review_budget(checkout, BINDING, self.parent, 3)["used"], 2)
 
+    def test_read_review_receipt_from_main_when_managed_worktree_is_missing(self):
+        """The family receipt stays readable while applying it still needs the task checkout."""
+        target = Path(self.begin()["worktree"]["path"])
+        self.commit(target, "task-only.txt", "reviewed work")
+        self.config.workflow.review.policy = "always"
+        self.config.workflow.review.models = [candidate("codex", "task-model", "high")]
+        patch_agent_homes(self, self.directory)
+        install_profiles(self.config)
+        answer_path = self.directory / "answer.md"
+        answer_path.write_text("Verdict: PASS\n\nReviewed the task scope.\n")
+        with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
+            opened = self.dispatch("review", "7", "--native")
+            receipt = self.dispatch("review", "7", "--result", str(answer_path), f"--round={opened['round']}",
+                                    "--provider", "codex", "--model", "task-model", "--effort", "high")
+
+        shutil.rmtree(target)
+        with patch.object(self.adapter, "get", side_effect=AssertionError("receipt lookup reads the tracker")):
+            saved = self.dispatch("review-result", "7", f"--round={opened['round']}")
+        self.assertEqual((saved["result_path"], saved["verdict"]), (receipt["result_path"], "PASS"))
+        with self.assertRaisesRegex(AgentBoxError, r"missing.*resume 7 --worktree"):
+            self.dispatch("review-result", "7", f"--round={opened['round']}", "--reconcile")
+
     def test_sync_from_main_pins_the_task_commit_and_reports_the_checkout(self):
         """The native sync handoff points to the managed checkout and its committed files."""
         target = Path(self.begin()["worktree"]["path"])
@@ -954,8 +977,11 @@ class ManagedWorktreeTests(unittest.TestCase):
         gw.git(self.root, "worktree", "add", "--detach", user_tree, "main")
         shutil.rmtree(user_tree)
 
-        for command in (("resume", "7", "--worktree"), ("begin", "7", "--resume", "--worktree")):
-            with self.subTest(command=command):
+        for command, retain_index in ((("resume", "7", "--worktree"), True),
+                                      (("begin", "7", "--resume", "--worktree"), False)):
+            with self.subTest(command=command, retain_index=retain_index):
+                if not retain_index:
+                    (git_dir(target) / "index").unlink()
                 shutil.rmtree(target)
                 inspection = self.dispatch("inspect", "7")
                 self.assertEqual(inspection["worktrees"], [
@@ -968,18 +994,59 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertEqual(workflow.read_evidence(target, self.parent), evidence)
                 self.assertIn(user_tree, gw.worktree_inventory(self.root)[1])
 
+    def test_recovery_keeps_the_index_of_a_missing_managed_worktree_with_staged_changes(self):
+        """A surviving branch cannot recover staged edits held only in Git's worktree index."""
+        sibling = self.directory / "user" / "7-parent"
+        sibling.parent.mkdir()
+        gw.git(self.root, "worktree", "add", "--detach", sibling, "main")
+        target = Path(self.begin()["worktree"]["path"])
+        (target / "draft").write_text("staged work")
+        gw.git(target, "add", "draft")
+        index = git_dir(target) / "index"
+        staged = index.read_bytes()
+        shutil.rmtree(target)
+
+        with self.assertRaisesRegex(AgentBoxError, r"had staged changes.*git worktree repair.*"
+                                                   r"git worktree remove --force.*git worktree prune"):
+            self.dispatch("resume", "7", "--worktree")
+
+        self.assertEqual(index.read_bytes(), staged)
+        self.assertEqual(gw.worktree_inventory(self.root)[1][target], gw.branch_name(self.parent))
+        self.assertTrue(sibling.is_dir())
+        self.assertFalse(target.exists())
+
+    def test_inspect_reports_the_work_lock_holder_until_it_is_released(self):
+        """Inspect shows the operation and launcher while a reservation is live."""
+        target = Path(self.begin()["worktree"]["path"])
+        with workflow_state.lock(target, "work", operation="finish"):
+            entry, = self.dispatch("inspect", "7")["worktrees"]
+            self.assertTrue(entry["work_locked"])
+            holder = entry["work_lock_holder"]
+            self.assertEqual((holder["pid"], holder["operation"]), (os.getpid(), "finish"))
+            self.assertTrue(holder["started"])
+        entry, = self.dispatch("inspect", "7")["worktrees"]
+        self.assertFalse(entry["work_locked"])
+        self.assertNotIn("work_lock_holder", entry)
+        with patch.object(workflow_state, "_write_work_note"), workflow_state.lock(target, "work"):
+            entry, = self.dispatch("inspect", "7")["worktrees"]
+            self.assertEqual((entry["work_locked"], entry["work_lock_holder"]), (True, "unknown"))
+
     def test_resume_preserves_a_missing_registration_held_by_a_surviving_worker(self):
         """An inherited work lock fences recreation even after the launcher closes its descriptor."""
         target = Path(self.begin()["worktree"]["path"])
-        with workflow_state.lock(target, "work") as fds:
+        with workflow_state.lock(target, "work", operation="delegate worker") as fds:
             worker = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                                       stdin=subprocess.PIPE, pass_fds=fds)
+            workflow_state.note_work_child(worker.pid)
         with worker:
             try:
                 shutil.rmtree(target)
                 entry, = self.dispatch("inspect", "7")["worktrees"]
                 self.assertEqual(entry["status"], "missing")
                 self.assertTrue(entry["work_locked"])
+                holder = entry["work_lock_holder"]
+                self.assertEqual((holder["pid"], holder["child_pid"], holder["operation"]),
+                                 (os.getpid(), worker.pid, "delegate worker"))
                 with self.assertRaisesRegex(AgentBoxError, "managed worker can still hold the lock"):
                     self.dispatch("resume", "7", "--worktree")
                 self.assertIn(target, gw.worktree_inventory(self.root)[1])
@@ -1004,6 +1071,34 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(result["cleanup"]["local"]["status"], "deleted")
         self.assertFalse(target.exists())
         self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(self.parent)), head)
+
+    def test_child_after_sync_opens_from_main_after_finish_removes_its_checkout(self):
+        """A finished child's source stays readable from main while its parent holds the integrated branch."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.cleanup_local_branches = True
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        head = self.commit(target, "integrated", "accepted work")
+        self.validate(child, target)
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.models = [candidate("codex", "task-model", "high")]
+        patch_agent_homes(self, self.directory)
+        install_profiles(self.config)
+        base_head = gw.head_sha(self.root)
+
+        finished = self.dispatch("finish", child.id)
+
+        self.assertEqual(finished["plan_sync"]["head"], head)
+        self.assertEqual(finished["cleanup"]["worktree"]["status"], "removed")
+        self.assertEqual(finished["cleanup"]["local"]["status"], "deleted")
+        self.assertFalse(gw._is_ancestor(self.root, head, base_head))
+        with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
+            result = self.dispatch("sync", child.id, "--event", "after", "--native")
+            answer_path = self.directory / "sync.md"
+            answer_path.write_text("Sync: UNCHANGED\n")
+            completed = self.dispatch("sync", child.id, "--result", str(answer_path))
+        self.assertEqual((result["launch"], result["head"], completed["status"]), ("native", head, "UNCHANGED"))
+        self.assertEqual(gw.head_sha(self.root), base_head)
 
     def test_finish_preserves_files_that_appear_after_integration(self):
         """Cleanup checks the working tree again after the completion write, and finish can retry."""

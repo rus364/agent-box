@@ -246,7 +246,7 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
             raise AgentBoxError(preserve_reason)
         common = git_dir(root, common=True)
         reservation = (nullcontext() if path == held_checkout else
-                       lock(path, "work", managed_key=managed_checkout_key(path, common)))
+                       lock(path, "work", managed_key=managed_checkout_key(path, common), operation="cleanup"))
         with reservation:
             main, live = gw.worktree_inventory(root)
             if gw.task_worktree(registered, main, live) != (path, "managed"):
@@ -254,7 +254,8 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
             if gw.worktree_missing(path):
                 command = f"git worktree remove -- {shlex.quote(str(path))}"
                 raise AgentBoxError("Registered directory is missing. Reconnect a moved checkout with "
-                                    f"git worktree repair NEW_PATH. If the directory is gone, verify its branch and run {command}")
+                                    "git worktree repair NEW_PATH. If the directory is gone, verify the branch "
+                                    f"and its retained Git index before running {command}")
             gw.verify_task_worktree(root, path, registered)
             local, names = _local_refs(root, prefix)
             names.update(name for name in (branch, registered) if name)

@@ -57,7 +57,7 @@ from .usage import usage_snapshot
 from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, checkout_context,
                              checkout_storage_key, family_directory, lock, managed_checkout_key,
                              managed_storage_key, open_directory, repository_family_key, scout_slot,
-                             scratch, target_lock, task_lock, work_lock_held)
+                             scratch, target_lock, task_lock, work_lock_holder)
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -1381,7 +1381,10 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
         ident = task.id if branch == task_branch else match[1] if match else None
         entry = {"task": ident, "branch": branch, "path": str(path), "status": "unavailable", "work_locked": None}
         try:
-            entry["work_locked"] = work_lock_held(path, common)
+            holder = work_lock_holder(path, common)
+            entry["work_locked"] = holder is not None
+            if holder is not None:
+                entry["work_lock_holder"] = holder
         except (AgentBoxError, OSError) as exc:
             entry["lock_error"] = str(exc)
         try:
@@ -2403,7 +2406,8 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             common = git_dir(root, common=True)
             for path in sorted(set(paths.values())):
                 key = managed_checkout_key(path, common)
-                locks.enter_context(lock(path, "work", managed_key=key))
+                operation = "resume" if resume else "begin"
+                locks.enter_context(lock(path, "work", managed_key=key, operation=operation))
             for name, path in paths.items():
                 if os.path.lexists(path):
                     gw.verify_task_worktree(root, path, name)
@@ -2545,7 +2549,8 @@ def parser():
         description = {
             "pause": "Preserve committed task work in its managed checkout or return a regular checkout to the base",
             "resume": "Resume verified branches in the task checkout; use --worktree to recreate a missing managed checkout",
-            "sync": "Synchronize tracker tasks with a separate agent. Repository access is read-only. "
+            "sync": "Synchronize tracker tasks with a separate agent using read-only repository access. "
+                    "A scheduled run can read a locally available source commit after checkout cleanup. "
                     "A managed run may use a scout for an oversized report.",
             "inspect": "Read branch, managed worktrees, acceptance, review budget and next step",
             "delegate": "Run a worker or scout and print its Markdown answer, or return a native handoff when the session's profile runs the pick; "
@@ -2554,7 +2559,7 @@ def parser():
                       "reviewer candidate. Before opening a round, follow ab-review. "
                       "New cloud requests post task descriptions and any brief to the GitHub PR. "
                       "--native writes the input for a native reviewer and --result records its answer.",
-            "review-result": "Read a private completed result or apply it without spending another review attempt",
+            "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
             "validate": f"Run the project validation command on the clean task scope: {VALIDATE_FORM}",
             "finish": "Integrate a subtask into its parent branch and mark the subtask Done. "
                       "For a parent, move it to In review. Landing records Done after merge.",
@@ -2712,7 +2717,8 @@ def _landing(args, root, config, adapter, *, binding=None):
         reserved.enter_context(lock(checkout, "review-budget", task=args.task))
         held_checkout, busy = checkout, None
         try:
-            reserved.enter_context(lock(checkout, "work"))
+            operation = "pr" if args.command == "pr" else f"land {args.action}"
+            reserved.enter_context(lock(checkout, "work", operation=operation))
         except BusyWorkflowLock as exc:
             if not may_cleanup or managed_storage_key(checkout) is None:
                 raise
@@ -2779,7 +2785,7 @@ def _finish(root, config, adapter, task_id, *, binding=None):
           contextlib.ExitStack() as target):
         held_checkout, busy = root, None
         try:
-            work.enter_context(lock(root, "work"))
+            work.enter_context(lock(root, "work", operation="finish"))
         except BusyWorkflowLock as exc:
             if managed_storage_key(root) is None:
                 raise
@@ -2897,7 +2903,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
                 gw.advance_local_base(root, base, head, base_head)
             else:
                 gw.require_worktree_access(occupant)
-                with lock(occupant, "work"):
+                with lock(occupant, "work", operation="finish"):
                     gw.fast_forward_worktree(root, occupant, base, head, base_head)
     else:
         if staged and not integrated:
@@ -3312,7 +3318,7 @@ def _delegate(args, root, binding, adapter, config, task):
     if args.role == "scout":
         slot = scout_slot(root, config.workflow.scout.limit)
     else:
-        slot = lock(root, "work", handoff=True)
+        slot = lock(root, "work", handoff=True, operation="delegate worker")
     if route:
         issuer = None
         if "mcode" in route["native"]:
@@ -3709,7 +3715,7 @@ def _start(args, root, binding, config, adapter, task):
             for ident in task_ids:
                 starting.enter_context(lock(root, "review-budget", task=ident))
             if not worktree:
-                starting.enter_context(lock(root, "work"))
+                starting.enter_context(lock(root, "work", operation=args.command))
             task = adapter.get(task.id)
             if args.command == "resume":
                 from .workflow_pause import resume
@@ -3730,7 +3736,8 @@ def _start(args, root, binding, config, adapter, task):
 def _approve(root, config, adapter, task_id, reason):
     if not reason.strip():
         raise AgentBoxError("Human acceptance requires a non-empty reason from the user")
-    with task_lock(root, task_id, "approve"), lock(root, "review-budget", task=task_id), lock(root, "work"):
+    with (task_lock(root, task_id, "approve"), lock(root, "review-budget", task=task_id),
+          lock(root, "work", operation="approve")):
         task = adapter.get(task_id)
         parent, info, current, base = resolve(root, adapter, task, config=config)
         if gw.current_branch(root) != (current.get("branch") or info["branch"]):
@@ -3767,11 +3774,13 @@ def dispatch(args):
         args.command == "resume" and not args.worktree)
     invocation = repository_root() if routes_checkout else None
     root = invocation
+    read_review_result = args.command == "review-result" and not args.reconcile
     if args.command == "delegate-result" and args.mcode_scout is not None:
         from .mcode_scout import result_checkout
         root = result_checkout(args.mcode_scout, invocation)
     elif invocation is not None and args.task:
-        allow_missing = args.command == "finish" or args.command == "land" and args.action in ("merge", "cleanup")
+        allow_missing = (read_review_result or args.command == "finish"
+                         or args.command == "land" and args.action in ("merge", "cleanup"))
         root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing)
     routed = root != invocation
     config = effective_config(project_root=root) if routed else effective_config()
@@ -3803,7 +3812,7 @@ def dispatch(args):
     if args.command in ("review-result", "sync", "review", "review-budget", "validate"):
         # A read-only receipt lookup needs no tracker read just to discover its checkout.
         task = SimpleNamespace(id=args.task) if args.command == "review-result" else adapter.get(args.task)
-        checkout = task_checkout(root, task)
+        checkout = task_checkout(root, task, allow_missing=read_review_result)
         with checkout_context(checkout):
             result = _task_command(args, checkout, binding, config, adapter, task)
         return report_checkout(result, checkout, invocation)
@@ -3821,7 +3830,8 @@ def dispatch(args):
         from . import workflow_pause
         with task_lock(root, task.id, "pause"):
             root = task_checkout(root, task)
-            with checkout_context(root), lock(root, "review-budget", task=task.id), lock(root, "work"):
+            with (checkout_context(root), lock(root, "review-budget", task=task.id),
+                  lock(root, "work", operation="pause")):
                 task = adapter.get(task.id)
                 result = workflow_pause.pause(root, adapter, task,
                                               push=config.workflow.pause_push if args.push is None else args.push,
@@ -3872,7 +3882,7 @@ def _task_command(args, root, binding, config, adapter, task):
         command = args.arguments
         if not command:
             raise AgentBoxError(f"Pass the project validation command after --: {VALIDATE_FORM}")
-        with lock(root, "work"):
+        with lock(root, "work", operation="validate"):
             result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
                                     timeout=config.workflow.timeout_seconds)
         with lock(root, "review-budget", task=task.id):

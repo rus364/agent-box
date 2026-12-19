@@ -235,7 +235,7 @@ def native_result(result):
 
 def checked_result(result, config):
     """Status and recovery commands must not redisclose a previously refused report."""
-    internal = ("displaced", "reconciled_attempt")
+    internal = ("displaced", "reconciled_attempt", "checkout_head")
     if result and any(key in result for key in internal):
         result = {key: value for key, value in result.items() if key not in internal}
     if not result or native_result(result):
@@ -343,7 +343,7 @@ def _covers_request(root, head, request):
     from . import git_workflow as gw
 
     request_head = _request_head(request)
-    return request_head is not None and (request_head == head or gw._is_ancestor(root, request_head, head))
+    return bool(request_head and head and (request_head == head or gw._is_ancestor(root, request_head, head)))
 
 
 def _retires_queued(root, head, queued):
@@ -362,7 +362,7 @@ def _require_request_head(root, head, event, request):
     required_head = _request_head(request)
     if required_head and not _covers_request(root, head, request):
         raise AgentBoxError(f"Plan sync for event {event} requires commit {required_head}. "
-                            "Run the command from a checkout containing it.")
+                            "Verify that commit is available in this repository and retry.")
 
 
 def schedule(root, binding, adapter, config, task, event, *, head=None, recover_head=None):
@@ -592,7 +592,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         result = last_result(root, task, scope)
         if not result or result.get("status") != "NATIVE":
             raise AgentBoxError("No pending native sync assignment")
-        if result["head"] != workflow.gw.head_sha(root):
+        if workflow.gw.head_sha(root) not in (result["head"], result.get("checkout_head", result["head"])):
             raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
         result["backend"] = "native"
         complete(root, task, scope, config, result, Path(result_file).read_text())
@@ -619,11 +619,15 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     prompt = (RULES + f"\nAssigned role: sync\nSource: {task.id}\nRead: agent-box tracker get {task.url or task.id} --no-comments\nEvent: {event}\nScope: {target}\n"
               f"References: {str(settings.references).lower()}\n")
     # Writers may continue during the run, so every project read uses this commit.
-    head = workflow.gw.head_sha(root)
+    checkout_head = head = workflow.gw.head_sha(root)
+    if not prior or prior.get("status") not in PENDING:
+        if ((required_head := _request_head(request)) and not _covers_request(root, head, request)
+                and workflow.gw._has_commit(root, required_head)):
+            # Integration may remove the task checkout and leave a squash source outside the base history.
+            head = required_head
+        _require_request_head(root, head, event, request)
     if head is None:
         raise AgentBoxError("Plan sync reads project files at a commit; create the first commit before running it")
-    if not prior or prior.get("status") not in PENDING:
-        _require_request_head(root, head, event, request)
     prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
                "the working tree may change during the run.\n")
     saved = workflow.read_evidence(root, task)
@@ -668,7 +672,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     else:
         workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
     with sync_record_lock(root, task.id):
-        if workflow.gw.head_sha(root) != head:
+        if workflow.gw.head_sha(root) != checkout_head:
             raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
         prior = _saved_result(root, task, scope)
         queued = queued_request(root, task, scope)
@@ -680,6 +684,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)
+            if checkout_head != head:
+                result["checkout_head"] = checkout_head
         displaced = {}
         queued_replacement = None
         if prior and prior["status"] == "REQUIRED":

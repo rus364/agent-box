@@ -87,10 +87,10 @@ applying ambient fetch mappings and invokes begin with existing-only branch
 switching. Every restored branch comes from a verified existing commit.
 
 For `--worktree` recovery, begin or resume reserves the planned checkout's
-work lock, verifies ownership and the surviving branch, and removes the
-specific missing Git registration before opening the checkout. Git's
-repository-wide prune could also remove stale registrations owned by the
-user. A moved checkout can be reconnected with `git worktree repair PATH`.
+work lock and verifies ownership, the surviving branch and any retained Git
+index. A staged change preserves the registration. Recovery removes only the
+verified stale entry because Git's repository-wide prune can also remove
+user-owned registrations. Reconnect a moved checkout with `git worktree repair PATH`.
 Turning off `workflow.worktrees` prevents creating or recreating checkouts
 while existing managed worktrees remain usable.
 
@@ -217,8 +217,10 @@ Validation runs with that checkout as cwd. Workflow inputs supplied as CLI
 paths, such as a review answer or PR body, are relative to the invocation
 directory. Native handoffs also name the resolved checkout. Inspect lists the
 family's managed worktrees with their branch, path, status and work lock.
-A missing directory can still have a held lock because its lock lives in the
-shared workflow state.
+A held work lock also reports the launcher PID, operation, start time and
+managed child PID when available. A missing directory can still have a held
+lock because its lock lives in the shared workflow state. A read-only
+`review-result` can read the family receipt when the task directory is missing.
 
 The family grant contains `evidence/` (including branch provenance),
 `review-budgets/`, `review-inputs/`, `review-results/` and `plan-sync/`.
@@ -235,8 +237,9 @@ can retain the lock after the launcher exits. Wait for them to finish and
 leave the lock file in place. The operating system releases the reservation
 when the last holder exits. Inspect Git and the tracker before retrying an
 interrupted operation. A pending Plan sync receipt still guards replay once
-the lock is free. Submit the original native answer with `--result` from a checkout at the
-recorded commit, or verify the affected tracker text and record recovery with `--reconcile`.
+the lock is free. Submit the original native answer with `--result` from a
+checkout still at its dispatch head or at the recorded commit. Otherwise,
+verify the affected tracker text and record recovery with `--reconcile`.
 
 ## Plan sync
 
@@ -252,6 +255,10 @@ recorded commit, or verify the affected tracker text and record recovery with `-
   saved text. Edit open tasks. For Unknown, require tracker evidence that the
   task is open. Done tasks supply historical evidence. Lifecycle, assignees, dependencies and progress marks
   never change.
+- A scheduled run pins the recorded source commit when the checkout's HEAD
+  lacks it and the commit is available locally. This covers cleaned-up task
+  worktrees whose source is outside the current branch history after a squash.
+  When the current HEAD contains the request commit, the run reads HEAD.
 - Auto after-events ignore changes confined to an intact, checksum-verified
   managed `workflow` block in the root `AGENTS.md`, comparing both committed
   versions; missing files or damaged blocks cannot qualify. Missing source

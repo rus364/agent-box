@@ -59,6 +59,8 @@ inspect TASK` for direct edits and Git commands. Inspect reports the shared
 review budget from any checkout. Run it in the task checkout to check
 acceptance against its current branch and working tree. Scoped file tools show
 only the assigned checkout and give a path hint for another worktree's files.
+A plain `review-result TASK` can read the family receipt even if the task
+directory is missing. Restore the task checkout before using `--reconcile`.
 
 The workflow creates or reuses `<main checkout>/.agent-box/worktrees/<task id>-<slug>`.
 The main checkout is the first worktree listed by Git. A managed worktree must
@@ -81,12 +83,14 @@ need access to the integration target's checkout to fast-forward it in place.
 Turning off **Git worktrees** blocks checkout creation. Existing managed
 checkouts still support pause, resume, finish and landing. The `worktrees`
 field in `workflow inspect TASK` lists the family's managed checkouts with
-their branch, path, status and work lock. If a checkout was moved by hand,
-verify its location and reconnect it with `git worktree repair PATH`.
-When a managed directory is gone and its local task branch survives, begin
-or resume with `--worktree` clears just that stale Git registration and
-recreates the checkout from the branch. A Git worktree lock requires
-inspection before recovery.
+their branch, path, status and work lock. When held, the lock reports the
+operation, launcher PID, start time and managed child PID when available.
+If a checkout was moved by hand, verify its location and reconnect it with
+`git worktree repair PATH`. When a managed directory is gone and its local
+task branch survives, begin or resume with `--worktree` recreates it if
+the retained Git index has no staged changes. If staged work remains and
+you want to discard it, run `git worktree remove --force -- OLD_PATH`
+before retrying. A Git worktree lock requires inspection before recovery.
 
 ### Stopping and resuming work
 
@@ -711,8 +715,11 @@ open tracker tasks to reflect decisions and merged code. Run it on demand with
 
 `begin`, a subtask's `finish` and the parent's landing return a plan sync
 request, which the coordinator runs through `ab-sync`. Linked worktrees
-share the receipt and the task lock. Sync can run alongside work on a
-different task, even in the same checkout. A run reports
+share the receipt and the task lock. If cleanup removes a task checkout,
+run its after-event from another checkout in the family. When that
+checkout's HEAD lacks the recorded source, sync reads the recorded commit
+if it is available locally. Sync can run alongside work on a different
+task, even in the same checkout. A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code

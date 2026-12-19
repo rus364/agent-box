@@ -922,8 +922,8 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(inspected["last_result"], required)
         self.assertIn("workflow sync 1 --event plan", inspected["next_step"])
 
-    def test_automatic_sync_refuses_an_older_linked_worktree(self):
-        """A scheduled event must use a commit containing its recorded source in either receipt."""
+    def test_automatic_sync_pins_a_newer_request_from_an_older_linked_worktree(self):
+        """A scheduled event uses its recorded source from either receipt even from an older checkout."""
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["plan"]
         gw = workflow.gw
@@ -931,9 +931,7 @@ class PlanSyncTests(WorkflowCase):
         gw.git(self.root, "worktree", "add", "--detach", str(linked), gw.head_sha(self.root))
         gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
         required_head = gw.head_sha(self.root)
-        receipt = plan_sync.record_path(self.root, self.task, self.sync_scope)
-        queue = plan_sync.queued_path(self.root, self.task, self.sync_scope)
-
+        original_head = gw.head_sha(linked)
         for queued in (False, True):
             with self.subTest(queued=queued):
                 if queued:
@@ -941,17 +939,29 @@ class PlanSyncTests(WorkflowCase):
                 plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "plan")
                 if queued:
                     plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED"})
-                saved = receipt.read_bytes()
-                saved_queue = queue.read_bytes() if queued else None
 
                 with patch.object(workflow, "repository_root", return_value=linked), \
-                     patch.object(workflow, "candidates") as select, patch.object(workflow, "execute") as execute:
-                    with self.assertRaisesRegex(AgentBoxError, rf"{required_head}.*checkout containing it"):
-                        self.run_workflow("sync", "1", "--event", "plan", "--managed")
-                select.assert_not_called()
-                execute.assert_not_called()
-                self.assertEqual(receipt.read_bytes(), saved)
-                self.assertEqual(queue.read_bytes() if queue.exists() else None, saved_queue)
+                     patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
+                                                                    "diagnostics": {"usage": None}}) as execute:
+                    result = self.run_workflow("sync", "1", "--event", "plan", "--managed")
+                self.assertEqual((result["status"], result["head"]), ("UNCHANGED", required_head))
+                self.assertEqual(execute.call_args.kwargs["assignment"]["pinned_head"], required_head)
+                self.assertEqual(gw.head_sha(linked), original_head)
+                self.assertIsNone(plan_sync.queued_request(linked, self.task, self.sync_scope))
+
+    def test_after_sync_preserves_a_required_request_when_its_commit_is_unavailable(self):
+        """Sync cannot replace an inaccessible source with unrelated checkout contents."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["after"]
+        missing = "f" * len(workflow.gw.head_sha(self.root))
+        request = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                     self.task, "after", head=missing)
+
+        with patch.object(workflow, "execute") as execute:
+            with self.assertRaisesRegex(AgentBoxError, rf"requires commit {missing}"):
+                self.run_workflow("sync", "1", "--event", "after", "--managed")
+        execute.assert_not_called()
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), request)
 
     def test_recorded_after_request_survives_linked_worktree_evidence(self):
         """New shared evidence cannot skip a pending request for an already integrated commit."""
@@ -1007,9 +1017,6 @@ class PlanSyncTests(WorkflowCase):
         plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after", head=integrated)
         self.assertIn("workflow sync 1 --event after", self.run_workflow("inspect", "1")["next_step"])
 
-        with patch.object(workflow, "repository_root", return_value=linked), \
-                self.assertRaisesRegex(AgentBoxError, rf"{integrated}.*checkout containing it"):
-            self.run_workflow("sync", "1", "--event", "after", "--native")
         result = self.run_workflow("sync", "1", "--event", "after", "--native")
         self.assertEqual(result["head"], gw.head_sha(self.root))
 
@@ -1032,7 +1039,7 @@ class PlanSyncTests(WorkflowCase):
         with patch.object(workflow, "repository_root", return_value=older), \
              patch.object(workflow, "candidates", side_effect=schedule_and_select), \
              patch.object(workflow, "execute") as execute:
-            with self.assertRaisesRegex(AgentBoxError, rf"{head}.*checkout containing it"):
+            with self.assertRaisesRegex(AgentBoxError, rf"requires commit {head}"):
                 self.run_workflow("sync", "1", "--event", "plan", "--managed")
         execute.assert_not_called()
         result = plan_sync.last_result(self.root, self.task, self.sync_scope)

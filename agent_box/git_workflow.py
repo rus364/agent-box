@@ -3,6 +3,7 @@
 import os
 import re
 import select
+import shlex
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -814,6 +815,35 @@ def recover_missing_worktree(root, path, branch):
     head = local_branch_head(root, branch)
     if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=root).returncode != 1:
         raise AgentBoxError(f"Cannot verify the surviving branch {branch} at {path}")
+    # Git may suffix the administrative name. Match its back-pointer to the missing checkout.
+    metadata = []
+    for entry in (git_dir(root, common=True) / "worktrees").iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            marker = Path(os.fsdecode((entry / "gitdir").read_bytes()).removesuffix("\n"))
+        except FileNotFoundError:
+            continue
+        if (entry / marker).resolve() == path / ".git":
+            metadata.append(entry)
+    if len(metadata) != 1:
+        raise AgentBoxError(f"Cannot verify the retained Git index for {path}; inspect Git before retrying")
+    admin, = metadata
+    index = admin / "index"
+    if not worktree_missing(index):
+        # Compare the cached index without rewriting it, including split indexes and staged gitlinks.
+        env = dict(os.environ, GIT_DIR=str(admin), GIT_INDEX_FILE=str(index))
+        staged = _run(["git", "diff-index", "--cached", "--quiet", "--no-ext-diff",
+                       "--ignore-submodules=none", head, "--"], cwd=root, environ=env)
+        if staged.returncode == 1:
+            old = shlex.quote(str(path))
+            raise AgentBoxError(f"Missing worktree at {path} had staged changes. If moved, run "
+                                "git worktree repair NEW_PATH. To discard the staged work, run "
+                                f"git worktree remove --force -- {old} or git worktree prune, then retry.")
+        if staged.returncode:
+            raise AgentBoxError(f"Cannot verify the retained Git index for {path}; inspect Git before retrying")
+    if not worktree_missing(path) or local_branch_head(root, branch) != head:
+        raise AgentBoxError(f"Worktree or branch changed at {path}; inspect Git before retrying")
     # Git's prune operation is repository-wide. Remove just this missing entry.
     git(root, "worktree", "remove", "--", path)
     if local_branch_head(root, branch) != head:
