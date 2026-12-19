@@ -201,11 +201,16 @@ def managed_workflow_only(root, base, head):
     return versions[0] == versions[1]
 
 
+def _disabled_event_reason(settings, event):
+    if event != "manual" and (settings.policy == "off" or event not in settings.events):
+        return "automatic event disabled"
+
+
 def decision(root, task, settings, event, *, source_head=None):
     if event == "manual":
         return True, "manual"
-    if settings.policy == "off" or event not in settings.events:
-        return False, "automatic event disabled"
+    if reason := _disabled_event_reason(settings, event):
+        return False, reason
     if settings.policy == "always" or event != "after":
         return True, "selected event"
     from . import workflow
@@ -352,10 +357,13 @@ def _require_request_head(root, head, event, request):
 
 
 def schedule(root, binding, adapter, config, task, event, *, head=None, recover_head=None):
-    """Use the integration result for after-events. Done recovery holds the task lock."""
+    """Use the integration result for after-events.
+
+    With the task lock held, a recovered request names the target's head or the merged PR's source head.
+    """
     settings = config.workflow.sync
-    if event != "manual" and (settings.policy == "off" or event not in settings.events):
-        return {"status": "SKIPPED", "reason": "automatic event disabled"}
+    if reason := _disabled_event_reason(settings, event):
+        return {"status": "SKIPPED", "reason": reason}
     from . import workflow
     scope = tracker_scope(root, binding, adapter)
     if recover_head is not None:
@@ -373,7 +381,9 @@ def schedule(root, binding, adapter, config, task, event, *, head=None, recover_
         prior_status = prior.get("status") if prior else None
         queued = queued_request(root, task, scope)
         if event == "after" and head is None:
-            return {"status": "SKIPPED", "reason": "Could not verify the integrated task head"}
+            return {"status": "SKIPPED",
+                    "reason": "Could not resolve the integration target's head or the merged PR's source head "
+                              "for the after request"}
         required, reason = decision(root, task, settings, event, source_head=head)
         if not required:
             return {"status": "SKIPPED", "reason": reason}
@@ -544,6 +554,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
         result["backend"] = "native"
         return complete(root, task, scope, config, result, Path(result_file).read_text())
+    if reason := _disabled_event_reason(settings, event):
+        return {"task": task.id, "event": event, "status": "SKIPPED", "reason": reason}
     prior = request = None
     if event != "manual":
         with sync_record_lock(root, task.id):
@@ -656,7 +668,15 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     except workflow.NoSyncProvider as exc:
         result.pop("recovery", None)
         result.update(status="REQUIRED", reason=str(exc))
-        save(root, task, scope, result)
+        with sync_record_lock(root, task.id):
+            # A pre-work failure covers no request. Preserve any newer queued request.
+            outstanding = queued_request(root, task, scope)
+            if covers_queued and outstanding is None:
+                _save_queued_request(root, task, scope, queued)
+                outstanding = queued
+            if prior and prior["status"] == "REQUIRED" and prior != outstanding:
+                result = prior
+            save(root, task, scope, result)
         raise
     except (AgentBoxError, OSError) as exc:
         if isinstance(exc, workflow.ProviderFailures) and exc.failures:

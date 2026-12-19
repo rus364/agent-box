@@ -384,6 +384,22 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(execute.call_args.kwargs["assignment"]["scope"],
                          plan_sync.tracker_scope(self.root, self.binding, self.adapter))
 
+    def test_recorded_before_request_obeys_current_automatic_policy(self):
+        """Disabling an automatic event takes effect even when it has a saved request."""
+        settings = self.config.workflow.sync
+        settings.policy, settings.events = "auto", ["before"]
+        request = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "before")
+        self.assertEqual(request["status"], "REQUIRED")
+
+        for policy, events in (("off", ["before"]), ("auto", ["after"])):
+            with self.subTest(policy=policy, events=events), patch.object(workflow, "candidates") as select:
+                settings.policy, settings.events = policy, events
+                result = self.run_workflow("sync", "1", "--event", "before", "--managed")
+                self.assertEqual(result, {"task": "1", "event": "before", "status": "SKIPPED",
+                                          "reason": "automatic event disabled"})
+                select.assert_not_called()
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), request)
+
     def test_sync_refuses_another_checkout_board_or_github_repository_before_reading(self):
         """Two repositories on the same board can both have an issue numbered 1."""
         from dataclasses import replace
@@ -1022,6 +1038,27 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(result["status"], "UNCHANGED")
                 self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), None if covered else queued)
                 self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result if covered else queued)
+
+    def test_failed_manual_sync_keeps_the_scheduled_after_request(self):
+        """A provider rejection before work leaves the after event and commit visible in inspect."""
+        self.config.workflow.sync.policy = "always"
+        head = workflow.gw.head_sha(self.root)
+        failure = workflow.NoSyncProvider("No available plan sync provider", [])
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                if queued:
+                    plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR"})
+                request = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                             self.task, "after", head=head)
+                if queued:
+                    request = request["queued"]
+                    plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED"})
+                self.assertEqual((request["status"], request["event"], request["head"]), ("REQUIRED", "after", head))
+
+                with patch.object(workflow, "execute", side_effect=failure), self.assertRaises(workflow.NoSyncProvider):
+                    self.run_workflow("sync", "1", "--managed")
+                inspected = self.run_workflow("inspect", "1")["plan_sync"]
+                self.assertEqual(inspected["last_result"], request)
 
     def test_initial_quota_rejections_reach_the_first_working_sync_without_reconciliation(self):
         """An exhausted API opens the next configured route, even when two models share its quota."""

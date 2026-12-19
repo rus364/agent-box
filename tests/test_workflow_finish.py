@@ -981,7 +981,7 @@ class TransitionReadTests(LandingCase):
              patch.object(github, "gh", side_effect=[AgentBoxError("GitHub unavailable"), [merged], merged]) as gh:
             skipped = self.dispatch(["land", "7", "merge"])
             self.assertEqual(skipped["plan_sync"]["status"], "SKIPPED")
-            self.assertIn("integrated task head", skipped["plan_sync"]["reason"])
+            self.assertIn("integration target's head", skipped["plan_sync"]["reason"])
 
             gw.git(self.root, "switch", "main")
             gw.git(self.root, "branch", "-D", "ab/7-parent")
