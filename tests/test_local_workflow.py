@@ -1372,6 +1372,21 @@ class LocalPushTests(LandingCase):
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
         self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": later})
 
+    def test_retry_completes_when_origin_holds_exactly_the_accepted_head(self):
+        """A later local landing that never reached origin must not hold an already published parent in review."""
+        self.config.workflow.auto_push = True
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.operate("merge")
+        accepted = self.remote_head()
+        gw.git(self.root, "commit", "--allow-empty", "-m", "another parent, not yet published")
+        self.adapter.set_state.side_effect = None
+        with patch.object(gw, "push_local_base") as push:
+            result = self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
+        push.assert_not_called()
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": accepted})
+
     def test_enabled_publishes_exact_base_without_task_tags_or_github(self):
         """Local transport needs no GitHub integration and publishes only accepted main."""
         self.config.workflow.auto_push = True

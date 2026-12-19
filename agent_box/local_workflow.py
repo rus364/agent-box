@@ -160,7 +160,7 @@ def _operate(args, root, config, adapter, task):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
     live = (gw._live_local_base(root, base, url)
             if integrated and url is not None and gw.local_branch_head(root, base) != task_head else None)
-    if live and live != task_head and gw._is_ancestor(root, task_head, live):
+    if live and (live == task_head or gw._is_ancestor(root, task_head, live)):
         # Another parent landed on top of this one before its Done write; origin already carries it.
         publication = {"status": "published", "pushed": False, "head": live}
     else:
