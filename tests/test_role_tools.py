@@ -77,3 +77,8 @@ class RecordedSourceTests(unittest.TestCase):
                         else:
                             self.assertFalse(result.get("isError", False))
                             self.assertEqual(result["content"][0]["text"], expected)
+
+            # History entries read the same recorded tree, including a directory listing.
+            self.assertEqual(role_tools.history(root, {"entry": "src"}, review_head=head, protected=[str(private)],
+                                                profiles=str(Path(temp) / "profiles")),
+                             "1\tchanged.txt\n2\tdeleted.txt\n")

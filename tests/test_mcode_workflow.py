@@ -1973,6 +1973,8 @@ open('consumed', 'w').close()
                     self.assertTrue(all("isError" not in reply for reply in lookups))
                     self.assertEqual([reply["content"][0]["text"] for reply in lookups],
                                      ["Not found", "Not found", "1\toriginal\n[more at line 2]", "2\tcontext\n"])
+                    # A directory lists the recorded tree, not the later checkout.
+                    self.assertEqual(invoke(server, [dict(entry="recorded")])[0]["content"][0]["text"], "1\tsource\n")
                     self.assertFalse(failed.exists())
                     self.assertFalse(failed.with_name(role_tools.DIAGNOSTIC_FILE).exists())
                 else:
@@ -1980,7 +1982,7 @@ open('consumed', 'w').close()
 
                 rejected = invoke(server, [dict(entry=entry, commit=other), dict(entry=entry, head=other),
                                            dict(entry="../recorded/source"), dict(entry=str(source)),
-                                           dict(entry="recorded/later", start=0), dict(entry="recorded"),
+                                           dict(entry="recorded/later", start=0),
                                            dict(entry="local-state/private"), dict(entry="local-state/absent")])
                 self.assertTrue(all(reply.get("isError") for reply in rejected))
                 self.assertEqual(rejected[-2], rejected[-1])

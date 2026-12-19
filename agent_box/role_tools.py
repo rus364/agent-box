@@ -347,7 +347,7 @@ def tools(role):
         result.append(tool("move_file", "Move a regular project file to a new path.",
                            ["entry", "destination"], entry="string", destination="string"))
     if role in ("reviewer", "sync"):
-        source = " Or read a recorded file with project-relative entry and optional paging fields only. No directories." if role == "reviewer" else ""
+        source = " Or read a recorded file or directory with project-relative entry and optional paging fields only." if role == "reviewer" else ""
         result.append(tool("history", "List commits with no arguments. Pass both base and head for a range or commit for one patch. "
                            "Use full reachable commit IDs (40 or 64 lowercase hex digits). HEAD, ref names and short IDs are invalid. "
                            "Skip commits with skip. Page with start (line 1), limit and character offset." + source,
@@ -573,7 +573,8 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         if (not review_head or args.keys() - {"entry", "start", "limit", "offset"}
                 or path.is_absolute() or not path.parts or ".." in path.parts):
             raise ValueError
-        return recorded_path(root, path, args, read, review_head, protected, home)
+        # A directory entry lists like inspect_path; refusing it failed whole review rounds.
+        return recorded_path(root, path, args, read, review_head, protected, home, allow_directory=True)
     if "commit" in args:
         requested = [commit_id(args["commit"])]
         options = ["-1", "-p", "--root", "--diff-merges=first-parent", *requested]
