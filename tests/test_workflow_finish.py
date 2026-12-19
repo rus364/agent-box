@@ -72,23 +72,18 @@ class ChildFinishTests(LandingCase):
                 self.assertEqual(result["plan_sync"]["status"], status)
                 self.assertEqual((receipt.read_bytes(), queued.read_bytes() if queued.exists() else None), before)
 
-    def test_done_finish_recovers_only_the_accepted_child_head(self):
-        """Validation for an older child tip cannot recover a request even if the parent contains it."""
-        earlier = workflow.read_evidence(self.root, self.child)
+    def test_done_finish_recovers_a_missing_request_at_the_parent_head(self):
+        """Done proves integration even when the retry is on an unrelated commit without validation."""
         linked = Path(self.temporary.name) / "linked"
         gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
-        workflow.save_evidence(linked, self.child, earlier)
-        self.commit("later-child.py")
-        accepted = self.dispatch(["validate", "8", "--", "true"])
         self.dispatch(["finish", "8"])
         self.child.state = "Done"
+        self.commit("later-parent.py")
+        parent_head = gw.local_branch_head(self.root, "ab/7-parent")
+        self.assertNotEqual(parent_head, self.head)
         self.config.workflow.sync.policy = "always"
         result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
-        self.assertEqual(result["plan_sync"]["status"], "SKIPPED")
-        workflow.save_evidence(linked, self.child, accepted)
-        result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
-        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
-                         ("REQUIRED", accepted["head"]))
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", parent_head))
 
     def begin_ready_child(self, *, snapshot_state=None, resume=False):
         initial = replace(self.child, state=snapshot_state or self.child.state)
@@ -969,6 +964,33 @@ class TransitionReadTests(LandingCase):
             with self.subTest(action=action):
                 self.assertEqual(self.dispatch(["land", "7", action])["state"], "Done")
             self.adapter.get.assert_called_once_with("7")
+        self.adapter.set_state.assert_not_called()
+
+    def test_done_github_merge_recovers_a_missing_request_with_cleanup_disabled(self):
+        """The merged PR supplies its source head even after the local task ref is gone."""
+        from agent_box import github_workflow as github
+
+        self.config.workflow.merge_mode = "github"
+        self.config.credentials.github.token = True
+        self.config.workflow.sync.policy = "always"
+        self.parent.state = "Done"
+        head = gw.head_sha(self.root)
+        merged = {"number": 9, "state": "MERGED", "headRefOid": head, "headRefName": "ab/7-parent",
+                  "baseRefName": "main", "mergedAt": "2026-01-01T00:00:00Z", "mergeCommit": {"oid": "merged"}}
+        with patch.object(gw, "effective_push_url", return_value="https://github.com/o/r.git"), \
+             patch.object(github, "gh", side_effect=[AgentBoxError("GitHub unavailable"), [merged], merged]) as gh:
+            skipped = self.dispatch(["land", "7", "merge"])
+            self.assertEqual(skipped["plan_sync"]["status"], "SKIPPED")
+            self.assertIn("integrated task head", skipped["plan_sync"]["reason"])
+
+            gw.git(self.root, "switch", "main")
+            gw.git(self.root, "branch", "-D", "ab/7-parent")
+            self.adapter.get.reset_mock()
+            result = self.dispatch(["land", "7", "merge"])
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", head))
+        self.assertEqual([result["cleanup"][kind]["status"] for kind in ("local", "remote")], ["disabled", "disabled"])
+        self.assertEqual([call.args[1:3] for call in gh.call_args_list], [("pr", "list"), ("pr", "list"), ("pr", "view")])
+        self.adapter.get.assert_called_once_with("7")
         self.adapter.set_state.assert_not_called()
 
     def test_local_merge_refuses_a_default_target_changed_after_reservation(self):

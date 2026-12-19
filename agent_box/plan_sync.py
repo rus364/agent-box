@@ -337,12 +337,14 @@ def _covers_request(root, head, request):
     return request_head is not None and (request_head == head or gw._is_ancestor(root, request_head, head))
 
 
-def _require_request_head(root, head, event, prior, queued):
-    if event == "manual":
-        return
-    request = queued if queued and queued.get("event") == event else prior
-    if not request or request.get("status") != "REQUIRED" or request.get("event") != event:
-        return
+def _required_request(event, prior, queued):
+    if event != "manual":
+        return next((request for request in (queued, prior)
+                     if request and request.get("status") == "REQUIRED" and request.get("event") == event), None)
+    return None
+
+
+def _require_request_head(root, head, event, request):
     required_head = _request_head(request)
     if required_head and not _covers_request(root, head, request):
         raise AgentBoxError(f"Plan sync for event {event} requires commit {required_head}. "
@@ -350,22 +352,26 @@ def _require_request_head(root, head, event, prior, queued):
 
 
 def schedule(root, binding, adapter, config, task, event, *, head=None, recover_head=None):
-    """Use the integration result for after-events, recovering only a missing receipt."""
+    """Use the integration result for after-events. Done recovery holds the task lock."""
     settings = config.workflow.sync
     if event != "manual" and (settings.policy == "off" or event not in settings.events):
         return {"status": "SKIPPED", "reason": "automatic event disabled"}
     from . import workflow
     scope = tracker_scope(root, binding, adapter)
+    if recover_head is not None:
+        with sync_record_lock(root, task.id):
+            prior = _saved_result(root, task, scope)
+            queued = queued_request(root, task, scope)
+        if any(record and record.get("event") == "after" for record in (prior, queued)):
+            if prior and prior.get("status") in PENDING and queued:
+                return {**checked_result(prior, config), "queued": checked_result(queued, config)}
+            return checked_result(queued if queued and queued.get("event") == "after" else prior, config)
+        # The task lock protects recovery while GitHub may need a network read.
+        head = recover_head()
     with sync_record_lock(root, task.id):
         prior = _saved_result(root, task, scope)
         prior_status = prior.get("status") if prior else None
         queued = queued_request(root, task, scope)
-        if recover_head is not None:
-            if any(record and record.get("event") == "after" for record in (prior, queued)):
-                if prior_status in PENDING and queued:
-                    return {**checked_result(prior, config), "queued": checked_result(queued, config)}
-                return checked_result(queued if queued and queued.get("event") == "after" else prior, config)
-            head = recover_head()
         if event == "after" and head is None:
             return {"status": "SKIPPED", "reason": "Could not verify the integrated task head"}
         required, reason = decision(root, task, settings, event, source_head=head)
@@ -427,7 +433,8 @@ def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
         with sync_record_lock(root, task.id):
             save(root, task, scope, delivered)
             head = _request_head(result)
-            if head and _covers_request(root, head, queued_request(root, task, scope)):
+            queued = queued_request(root, task, scope)
+            if head and queued and queued.get("event") == result.get("event") and _covers_request(root, head, queued):
                 clear_queued(root, task, scope)
     else:
         save(root, task, scope, delivered)
@@ -537,9 +544,15 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
         result["backend"] = "native"
         return complete(root, task, scope, config, result, Path(result_file).read_text())
-    required, reason = decision(root, task, settings, event)
-    if not required:
-        return {"task": task.id, "event": event, "status": "SKIPPED", "reason": reason}
+    prior = request = None
+    if event != "manual":
+        with sync_record_lock(root, task.id):
+            prior = _saved_result(root, task, scope)
+            request = _required_request(event, prior, queued_request(root, task, scope))
+    if request is None:
+        required, reason = decision(root, task, settings, event)
+        if not required:
+            return {"task": task.id, "event": event, "status": "SKIPPED", "reason": reason}
     tier = config.workflow.effective_tier(task.tier)
     path, models = config.workflow.models_for("sync", tier)
     if not models:
@@ -554,11 +567,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     head = workflow.gw.head_sha(root)
     if head is None:
         raise AgentBoxError("Plan sync reads project files at a commit; create the first commit before running it")
-    if event != "manual":
-        with sync_record_lock(root, task.id):
-            prior = _saved_result(root, task, scope)
-            if not prior or prior.get("status") not in PENDING:
-                _require_request_head(root, head, event, prior, queued_request(root, task, scope))
+    if not prior or prior.get("status") not in PENDING:
+        _require_request_head(root, head, event, request)
     prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
                "the working tree may change during the run.\n")
     saved = workflow.read_evidence(root, task)
@@ -606,7 +616,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         prior = _saved_result(root, task, scope)
         queued = queued_request(root, task, scope)
         # Scheduling may record a newer request during provider selection.
-        _require_request_head(root, head, event, prior, queued)
+        _require_request_head(root, head, event, _required_request(event, prior, queued))
         covers_queued = _covers_request(root, head, queued)
         if route:
             artifact = text_delivery.publish(prompt, config)

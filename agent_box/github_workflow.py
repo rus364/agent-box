@@ -10,7 +10,7 @@ from urllib.parse import quote
 from .errors import AgentBoxError
 from .tracker.core import completion_reasons, blocking_reasons
 from . import git_workflow as gw
-from .branch_cleanup import after_done, merged_identity
+from .branch_cleanup import _merged_head, after_done, merged_identity
 
 
 def gh(root, *args, json_output=False):
@@ -51,6 +51,19 @@ def find_pr(root, repo, branch, base):
 def view(root, repo, reference):
     return gh(root, "pr", "view", reference, "--repo", repo, "--json",
               "number,url,state,isDraft,headRefName,headRefOid,baseRefName,mergeStateStatus,mergeable,reviewDecision,statusCheckRollup,mergeCommit,mergedAt", json_output=True)
+
+
+def merged_task_head(root, task):
+    """Recover the merged source even if the task branch was released."""
+    branch = gw.task_branch(root, task)
+    base = gw.default_base(root)
+    if not branch:
+        return _merged_head(root, gw.push_destination(root), None, base, prefix=gw.branch_prefix(task.id))
+    repo = gw.github_origin(root)
+    number = find_pr(root, repo, branch, base)
+    if number is not None:
+        return merged_identity(view(root, repo, number), branch, base)
+    return None
 
 
 def threads(root, repo, number):

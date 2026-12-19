@@ -917,23 +917,21 @@ class LocalLandTests(LandingCase):
         self.assertEqual(result["plan_sync"], request)
         self.assertEqual(receipt.read_bytes(), original)
 
-    def test_done_land_recovers_a_missing_request_only_with_integration_evidence(self):
-        """A linked checkout can recover the accepted head only when it has the recorded acceptance."""
-        self.config.workflow.sync.policy = "always"
+    def test_done_land_recovers_a_missing_request_at_the_local_base_head(self):
+        """The recorded local base covers landed work even when the retry has no validation evidence."""
         self.operate("merge")
         self.parent.state = "Done"
+        gw.git(self.root, "commit", "--allow-empty", "-m", "later base work")
+        base_head = gw.local_branch_head(self.root, "main")
+        self.assertNotEqual(base_head, self.saved["head"])
+        self.config.workflow.sync.policy = "always"
         linked = Path(self.temporary.name) / "linked"
         gw.git(self.root, "worktree", "add", "--detach", str(linked), self.saved["base_head"])
         args = workflow.parser().parse_args(["land", "7", "merge"])
-        scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
+        self.adapter.get.reset_mock()
         result = workflow.landing(args, linked, self.config, self.adapter, binding=BINDING)
-        self.assertEqual(result["plan_sync"]["status"], "SKIPPED")
-        self.assertIn("integrated task head", result["plan_sync"]["reason"])
-        self.assertIsNone(plan_sync.last_result(self.root, self.parent, scope))
-        workflow.save_evidence(linked, self.parent, self.saved)
-        result = workflow.landing(args, linked, self.config, self.adapter, binding=BINDING)
-        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]),
-                         ("REQUIRED", self.saved["head"]))
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", base_head))
+        self.adapter.get.assert_called_once_with("7")
 
     def test_snapshot_write_failure_stops_before_git_mutation(self):
         """A tracker failure must never strand a merge without its acceptance snapshot."""

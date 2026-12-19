@@ -591,6 +591,20 @@ class PlanSyncTests(WorkflowCase):
                     self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope),
                                      result if covered else queued)
 
+    def test_reconciling_before_preserves_a_queued_after_at_the_same_head(self):
+        """A verified before run cannot satisfy an after request for the same commit."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["before", "after"]
+        head = workflow.gw.head_sha(self.root)
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR", "event": "before", "head": head})
+        scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                       self.task, "after", head=head)
+        self.report.write_text("Verified the before run's tracker writes.\nSync: UPDATED\n")
+        reconciled = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+        self.assertEqual((reconciled["status"], reconciled["event"], reconciled["head"]), ("UPDATED", "before", head))
+        self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), scheduled["queued"])
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), scheduled["queued"])
+
     def test_invalid_or_unnecessary_reconciliation_preserves_saved_result(self):
         """A bare outcome is not evidence, and successful results need no administrative override."""
         prior = {"status": "BLOCKED", "head": workflow.gw.head_sha(self.root), "event": "after"}
@@ -900,6 +914,43 @@ class PlanSyncTests(WorkflowCase):
                 execute.assert_not_called()
                 self.assertEqual(receipt.read_bytes(), saved)
                 self.assertEqual(queue.read_bytes() if queue.exists() else None, saved_queue)
+
+    def test_recorded_after_request_survives_linked_worktree_evidence(self):
+        """A narrower validation range in another worktree cannot skip a recorded automatic request."""
+        settings = self.config.workflow.sync
+        settings.policy, settings.events, settings.paths = "auto", ["after"], ["*.md"]
+        gw = workflow.gw
+        base = gw.head_sha(self.root)
+        (self.root / "plan.md").write_text("Accepted change\n")
+        gw.git(self.root, "add", "plan.md")
+        gw.git(self.root, "commit", "-m", "Change the plan")
+        plan_head = gw.head_sha(self.root)
+        (self.root / "logic.py").write_text("pass\n")
+        gw.git(self.root, "add", "logic.py")
+        gw.git(self.root, "commit", "-m", "Change the code")
+        head = gw.head_sha(self.root)
+        linked = Path(self.directory.name) / "linked"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), head)
+        workflow.save_evidence(self.root, self.task, {"base_head": base, "head": head})
+        workflow.save_evidence(linked, self.task, {"base_head": plan_head, "head": head})
+        self.assertEqual(plan_sync.decision(linked, self.task, settings, "after"), (False, "no changed path matched"))
+
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                if queued:
+                    plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR", "event": "before"})
+                request = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                             self.task, "after", head=head)
+                if queued:
+                    request = request["queued"]
+                    plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED", "event": "before"})
+                self.assertEqual((request["status"], request["head"]), ("REQUIRED", head))
+                with patch.object(workflow, "repository_root", return_value=linked), \
+                     patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
+                                                                    "diagnostics": {"usage": None}}):
+                    result = self.run_workflow("sync", "1", "--event", "after", "--managed")
+                self.assertEqual((result["status"], result["event"], result["head"]), ("UNCHANGED", "after", head))
+                self.assertIsNone(plan_sync.queued_request(linked, self.task, self.sync_scope))
 
     def test_after_sync_accepts_a_base_containing_the_integrated_head(self):
         """An after request names the accepted commit even when scheduled from a later base tip."""

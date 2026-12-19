@@ -2485,36 +2485,18 @@ def _require_canonical_task_id(task, requested_id):
 
 
 def _recover_integrated_head(root, config, task, result):
-    """A Done retry needs the accepted head and proof from its integration target."""
-    if not task.parent and config.workflow.merge_mode == "github":
-        # GitHub cleanup only deletes a parent ref at the exact head of its merged PR.
-        cleanup = result["cleanup"]
-        return next((cleanup[kind]["head"] for kind in ("local", "remote")
-                     if cleanup[kind]["status"] == "deleted"), None)
-    saved = read_evidence(root, task)
-    head, fork = saved.get("head"), saved.get("base_head")
-    if (not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
-            or not isinstance(fork, str) or saved.get("validation", {}).get("exit") != 0
-            or saved.get("scope") != scope_fingerprint(head, fork)):
-        return None
+    """Done proves integration, so the destination can recover a missing sync request."""
     try:
-        target = result["parent_branch"] if task.parent else gw.tracking_base(root, allow_missing=True)
-        target_head = target and gw.local_branch_head(root, target, required=False)
-        if not target_head or not gw._is_ancestor(root, head, target_head):
-            return None
         if task.parent:
-            # A linked checkout can have validation for an older child head
-            # that the parent also contains.
-            branch = gw.task_branch(root, task)
-            branch_head = branch and gw.local_branch_head(root, branch, required=False)
-            if branch_head:
-                return head if branch_head == head else None
-            cleanup = result["cleanup"]
-            if any(cleanup[kind].get("head") == head and cleanup[kind]["status"] == "deleted"
-                   for kind in ("local", "remote")):
-                return head
-        # After a ref is released, the guarded update can still prove the accepted range.
-        return head if gw.verified_local_integration(root, target, head, fork) else None
+            target = result["parent_branch"]
+        elif config.workflow.merge_mode == "local":
+            target = gw.tracking_base(root, allow_missing=True)
+        else:
+            if not (config.credentials.github.token or config.credentials.github.config):
+                return None
+            from .github_workflow import merged_task_head
+            return merged_task_head(root, task)
+        return gw.local_branch_head(root, target, required=False) if target else None
     except (AgentBoxError, OSError, subprocess.TimeoutExpired):
         return None
 
