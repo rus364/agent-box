@@ -1014,7 +1014,7 @@ PATCH_VIEWS = ("full.diff",)
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
               with_source=False, patch_receipt=None, nav_binding=None, nav_cache=None, pinned_head=None, git=None):
     """Evidence reads also report whether the selected file slice delivered source content."""
-    from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
+    from agent_box.paths import MANAGED_WORKTREES, MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
         NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
         NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_page_listed,
@@ -1030,6 +1030,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     if base is None:
         raise ScopeRejection("path_outside_scope", path="outside the checkout")
     relative = target.relative_to(base)
+    if base == root and relative.parts[:len(MANAGED_WORKTREES.parts)] == MANAGED_WORKTREES.parts:
+        # Another task's managed checkout holds its own uncommitted work.
+        raise ScopeRejection("path_outside_scope", path="protected path")
     if pinned_head is not None and not write and base == root:
         return recorded_path(root, relative, args, git_reader(root, git), pinned_head, protected, home,
                              allow_directory=True)

@@ -1162,6 +1162,19 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertEqual((root / path).read_text(), "change")
             self.assertEqual(outside.read_text(), "keep")
 
+    def test_scoped_tools_never_reach_another_tasks_managed_worktree(self):
+        """A repository-wide grant in the main checkout must not rewrite another task's uncommitted copy."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            copy = root / ".agent-box/worktrees/7-task/module.py"
+            copy.parent.mkdir(parents=True)
+            copy.write_text("keep")
+            for name, args in (("save_file", dict(path=str(copy.relative_to(root)), text="change")),
+                               ("inspect_path", dict(path=str(copy.relative_to(root))))):
+                with self.subTest(tool=name), self.assertRaises(role_tools.ScopeRejection):
+                    role_tools.file_tool(root, [], name, args, ["."])
+            self.assertEqual(copy.read_text(), "keep")
+
     def test_worker_edit_preserves_original_line_separators(self):
         """Reading and replacing a UTF-8 file must not change the unedited lines or append a newline."""
         with tempfile.TemporaryDirectory() as tmp:
