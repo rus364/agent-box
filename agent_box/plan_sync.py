@@ -10,7 +10,8 @@ from .errors import AgentBoxError
 from .markdown import standalone_controls
 from .repo_binding import server_identity
 from .tracker.core import root_task
-from .workflow_state import family_directory, repository_family_key, repository_key, sync_record_lock, task_lock
+from .workflow_state import (ensure_description_lock, family_directory, repository_family_key, repository_key,
+                             sync_record_lock, task_lock)
 
 
 CLI_DELIVERY = "by direct heredoc, without pipes or temporary files"
@@ -620,7 +621,9 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
               "backend": "native" if route else "managed"}
     assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
                   "scope": scope, "pinned_head": head}
-    if not route:
+    if route:
+        ensure_description_lock(root, task.id)
+    else:
         workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
     with sync_record_lock(root, task.id):
         if workflow.gw.head_sha(root) != head:

@@ -160,8 +160,8 @@ class TrackerWorkflowTests(unittest.TestCase):
                 self.assertEqual(claim_task("1").state, "In progress")
             self.assertEqual([call.args[0].id for call in adapter.update.call_args_list], ["1", "2"])
 
-    def test_description_update_waits_only_for_its_destination_across_worktrees(self):
-        """A waiting update rejects a stale revision without delaying another destination."""
+    def test_read_only_description_update_locks_only_its_destination_across_worktrees(self):
+        """An existing lock fences a stale update, and a destination without one can still be edited."""
         from agent_box import git_workflow, workflow_state
         from agent_box.tracker import cli
 
@@ -174,35 +174,47 @@ class TrackerWorkflowTests(unittest.TestCase):
             body.write_text("Replacement")
             tasks = {ident: self.core().Task(ident, BINDING.project, ident, state="Ready", revision="old")
                      for ident in ("1", "2")}
-            reading_destination = Event()
+            state = Path(tmp) / "state"
+            family = state / workflow_state.family_directory(root)
+            opened_lock = Event()
+            open_file = os.open
+
+            def open_read_only_store(path, flags, *args, **kwargs):
+                in_store = isinstance(path, Path) and path.is_relative_to(state)
+                if in_store and flags & (os.O_ACCMODE | os.O_CREAT):
+                    raise OSError(errno.EROFS, "Read-only workflow state")
+                fd = open_file(path, flags, *args, **kwargs)
+                if in_store and path.suffix == ".lock":
+                    opened_lock.set()
+                return fd
+
             adapter = Mock()
+            adapter.get.side_effect = tasks.__getitem__
             adapter.subtree.return_value = [BINDING.project]
             adapter.update.side_effect = lambda task, fields: replace(task, **fields)
-
-            def read(ident):
-                task = tasks[ident]
-                if ident == "1":
-                    reading_destination.set()
-                return task
 
             def update(ident):
                 args = cli.parser().parse_args(["update", ident, "--revision", "old", "--description-file", str(body)])
                 return cli.dispatch(args)
 
-            adapter.get.side_effect = read
             with patch.object(cli, "context", return_value=(adapter, BINDING, linked)), \
-                 patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"), \
+                 patch.object(workflow_state, "WORKFLOW_STATE", state), \
                  patch.dict(os.environ, AGENT_BOX_SYNC_PARENT=""), ThreadPoolExecutor(max_workers=2) as pool:
                 with workflow_state.description_update_lock(root, "1"):
-                    waiting = pool.submit(update, "1")
-                    self.assertTrue(reading_destination.wait(timeout=5))
-                    other = pool.submit(update, "2").result(timeout=5)
-                    self.assertEqual(other.description, "Replacement")
-                    with self.assertRaises(TimeoutError):
-                        waiting.result(timeout=0.1)
-                    tasks["1"] = replace(tasks["1"], revision="fresh", description="First update")
+                    (existing_lock,) = family.glob("description-*.lock")
+                    holder_note = existing_lock.read_bytes()
+                    with patch.object(workflow_state.os, "open", side_effect=open_read_only_store):
+                        waiting = pool.submit(update, "1")
+                        self.assertTrue(opened_lock.wait(timeout=5))
+                        other = pool.submit(update, "2").result(timeout=5)
+                        self.assertEqual(other.description, "Replacement")
+                        with self.assertRaises(TimeoutError):
+                            waiting.result(timeout=0.1)
+                        tasks["1"] = replace(tasks["1"], revision="fresh", description="First update")
                 with self.assertRaisesRegex(cli.TrackerError, "Task changed"):
                     waiting.result(timeout=5)
+            self.assertEqual(list(family.glob("description-*.lock")), [existing_lock])
+            self.assertEqual(existing_lock.read_bytes(), holder_note)
             adapter.update.assert_called_once_with(tasks["2"], {"description": "Replacement"})
 
     def test_check_waits_for_description_update_and_refuses_the_stale_body(self):

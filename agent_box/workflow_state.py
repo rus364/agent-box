@@ -1,4 +1,5 @@
 """Local execution locks and launch allocation, never authoritative task state."""
+import errno
 import fcntl
 import hashlib
 import json
@@ -104,11 +105,13 @@ def _lock_path(state, scope, purpose):
 
 
 @contextmanager
-def _open_lock(path, *, read_only=False):
+def _open_lock(path, *, read_only=False, create=True):
     flags = (os.O_RDONLY if read_only else os.O_RDWR) | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
+        if not create:
+            raise
         if not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, flags | os.O_CREAT, 0o600)
@@ -234,14 +237,15 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
         yield tuple(descriptors)
 
 
-def _family_lock_directory(state, root):
-    state = state.resolve()
+def _family_lock_path(root, resource, key, state, *, create=True):
+    state = (state or WORKFLOW_STATE).resolve()
     family = state / family_directory(root)
     for directory in (state, family.parent, family):
         # A scoped session may create children only inside the prepared family grant.
-        with owned_storage_directory(directory, state, None, create=not directory.exists()):
+        with owned_storage_directory(directory, state, None, create=create and not directory.exists()):
             pass
-    return family
+    name = hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    return family / f"{resource}-{name}.lock"
 
 
 def _holder(fd):
@@ -256,10 +260,23 @@ def _holder(fd):
 
 @contextmanager
 def _family_lock(root, resource, key, task, operation, *, blocking=False, state=None):
-    directory = _family_lock_directory(state or WORKFLOW_STATE, root)
-    name = hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()[:24]
     label = f"target refs/heads/{key}" if resource == "target" else f"task {key}"
-    with _open_lock(directory / f"{resource}-{name}.lock") as fd:
+    read_only = False
+    with ExitStack() as locks:
+        try:
+            fd = locks.enter_context(_open_lock(_family_lock_path(root, resource, key, state)))
+        except OSError as exc:
+            denied = isinstance(exc, PermissionError) or exc.errno in (errno.EROFS, errno.EACCES)
+            if resource != "description" or not denied:
+                raise
+            read_only = True
+            try:
+                path = _family_lock_path(root, resource, key, state, create=False)
+                fd = locks.enter_context(_open_lock(path, read_only=True, create=False))
+            except OSError:
+                # If the sandbox denies the workflow store, tracker revision checks still apply.
+                yield ()
+                return
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError:
@@ -268,10 +285,11 @@ def _family_lock(root, resource, key, task, operation, *, blocking=False, state=
                 "including any managed child still running after its launcher exited. "
                 "Once free, inspect Git and the tracker before retrying."
             ) from None
-        # Keep the note on the inherited inode so it survives launcher loss. Only flock owns exclusion.
-        note = json.dumps({"task": task, "operation": operation}).encode()
-        os.pwrite(fd, note, 0)
-        os.ftruncate(fd, len(note))
+        if not read_only:
+            # Keep the note on the inherited inode so it survives launcher loss. Only flock owns exclusion.
+            note = json.dumps({"task": task, "operation": operation}).encode()
+            os.pwrite(fd, note, 0)
+            os.ftruncate(fd, len(note))
         yield (fd,)
 
 
@@ -288,6 +306,12 @@ def target_lock(root, target, task, operation, *, state=None):
 def sync_record_lock(root, task, *, state=None):
     """Serialize short receipt updates independently of a managed sync's lifetime."""
     return _family_lock(root, "sync-record", task, task, "plan sync record", blocking=True, state=state)
+
+
+def ensure_description_lock(root, task, *, state=None):
+    """Prepare the inode a native sync agent can lock with read-only store access."""
+    with _open_lock(_family_lock_path(root, "description", task, state)):
+        pass
 
 
 def description_update_lock(root, task, *, state=None):

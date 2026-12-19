@@ -13,7 +13,7 @@ import tomllib
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import agent_profiles, config_menu, plan_sync, provider_runner, workflow
+from agent_box import agent_profiles, config_menu, plan_sync, provider_runner, workflow, workflow_state
 from agent_box.config import BalanceConfig, Config
 from agent_box.errors import AgentBoxError
 from agent_box.provider_runner import ProviderFailure
@@ -461,6 +461,14 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(workflow.gw.default_base(self.root), "trunk")
         self.config.workflow.merge_mode = "local"
         self.assertIn("Integration: not yet in main;", self.sync_assignment("1"))
+
+    def test_native_sync_prepares_description_lock_for_its_source_task(self):
+        """A native reader can lock the source task without write access to the workflow store."""
+        name = hashlib.sha256(self.task.id.encode()).hexdigest()[:24]
+        path = workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / f"description-{name}.lock"
+        self.assertFalse(path.exists())
+        self.assertEqual(self.run_workflow("sync", self.task.id, "--native")["status"], "NATIVE")
+        self.assertEqual(path.read_bytes(), b"")
 
     def test_native_result_records_partial_writes_as_blocked_without_touching_lifecycle(self):
         """A native report is an outcome, never code acceptance or task completion."""
