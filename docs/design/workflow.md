@@ -163,9 +163,12 @@ Work, scout slots, validation, review rounds and handoffs stay with the
 checkout because they use its working tree or evidence. Plan sync reads its
 recorded commit, so it can run while a different task uses that checkout.
 Automatic scheduling uses a short task-specific record lock and preserves a
-pending run with a queued request. The next run clears the request only if its
-recorded commit includes the queued commit. Description updates wait on a
-separate family lock per destination task through the revision check and write.
+pending run with a queued request. The next run clears a queued after request
+only if its recorded commit includes the queued commit. A queued before request
+always gets its own run, because it reflects task text the earlier run did not read.
+Description updates wait on a separate family lock per destination task through
+the revision check and write. A sandboxed native sync locks a prepared lock file
+read-only; where that is impossible, it relies on the revision check alone.
 Syncs updating different destinations can proceed independently.
 
 Host and box handoffs keep their checkout lock inodes. A scoped Codex launch

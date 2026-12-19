@@ -734,7 +734,7 @@ Leave it in place if the outcome is uncertain.
 The last task read before a journal entry must still match the authorized
 task. This cannot prevent concurrent edits after that read. Writes require
 an open task and description edits require a matching revision. Updates to
-one destination task serialize across linked worktrees. If the revision has
+one destination task serialize across linked worktrees. A sandboxed native sync that cannot open the lock for writing locks it read-only; where the lock file is missing or NFS refuses that lock, the update relies on the revision check alone. If the revision has
 changed, reread the destination before preparing the update again. Edits must preserve checklist
 length, checkbox states in order, completed item text, its enclosing
 Markdown headings and list labels (including pending parent checkboxes),

@@ -343,6 +343,11 @@ def _covers_request(root, head, request):
     return request_head is not None and (request_head == head or gw._is_ancestor(root, request_head, head))
 
 
+def _retires_queued(root, head, queued):
+    """Only a commit can be covered. A queued before request reflects task text the run never read."""
+    return bool(queued) and queued.get("event") == "after" and _covers_request(root, head, queued)
+
+
 def _required_request(event, prior, queued):
     if event != "manual":
         return next((request for request in (queued, prior)
@@ -445,7 +450,7 @@ def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
             save(root, task, scope, delivered)
             head = _request_head(result)
             queued = queued_request(root, task, scope)
-            if head and queued and queued.get("event") == result.get("event") and _covers_request(root, head, queued):
+            if head and queued and queued.get("event") == result.get("event") and _retires_queued(root, head, queued):
                 clear_queued(root, task, scope)
     else:
         save(root, task, scope, delivered)
@@ -632,7 +637,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         queued = queued_request(root, task, scope)
         # Scheduling may record a newer request during provider selection.
         _require_request_head(root, head, event, _required_request(event, prior, queued))
-        covers_queued = _covers_request(root, head, queued)
+        covers_queued = _retires_queued(root, head, queued)
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)

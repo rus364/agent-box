@@ -629,6 +629,20 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), scheduled["queued"])
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), scheduled["queued"])
 
+    def test_reconciling_before_preserves_a_later_before_request_at_the_same_head(self):
+        """A before request follows task text, which the reconciled run never read."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["before"]
+        head = workflow.gw.head_sha(self.root)
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "BLOCKED", "event": "before", "head": head})
+        scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "before")
+        self.assertEqual(scheduled["queued"]["head"], head)
+        self.report.write_text("Verified the original before run's tracker writes.\nSync: UPDATED\n")
+        reconciled = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+        self.assertEqual((reconciled["status"], reconciled["event"]), ("UPDATED", "before"))
+        self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), scheduled["queued"])
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), scheduled["queued"])
+
     def test_invalid_or_unnecessary_reconciliation_preserves_saved_result(self):
         """A bare outcome is not evidence, and successful results need no administrative override."""
         prior = {"status": "BLOCKED", "head": workflow.gw.head_sha(self.root), "event": "after"}
@@ -1023,10 +1037,10 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual((result["status"], result["head"]), ("REQUIRED", head))
 
     def test_sync_consumes_only_queued_requests_covered_by_its_commit(self):
-        """A queued descendant stays visible after a run at an older commit completes."""
+        """A queued after descendant stays visible after a run at an older commit completes."""
         settings = self.config.workflow.sync
         settings.policy = "always"
-        settings.events = ["plan"]
+        settings.events = ["after"]
         gw = workflow.gw
         earlier = gw.head_sha(self.root)
         gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
@@ -1036,7 +1050,8 @@ class PlanSyncTests(WorkflowCase):
             with self.subTest(queued_head=queued_head, running_head=running_head):
                 gw.git(self.root, "switch", "--detach", queued_head)
                 plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR"})
-                queued = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "plan")["queued"]
+                queued = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after",
+                                            head=queued_head)["queued"]
                 plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED"})
                 gw.git(self.root, "switch", "--detach", running_head)
                 with patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
