@@ -187,18 +187,24 @@ Worker failures list bounded tool names and refusal codes under
 `tool_diagnostics` and provider-reported categories under `provider_tool_issues`
 when available. Check the working tree and reconcile any effects before retrying.
 
-Native agents inherit the coordinator's workspace and credentials.
-Use one coordinator per checkout. Wait for a worker to finish before editing
-or delegating another writer. Managed workers hold the checkout's work lock
-until execution completes. A native worker handoff checks that the lock is
-available at issuance and releases it when the handoff returns. Agent-box
-does not track the native worker after handoff, so a second session cannot
-detect it through the workflow. The coordinator serializes native work through
-completion. Choose managed workers for process-enforced exclusion between
-workflow operations. Participating sessions must resolve the same checkout
-path and share the same underlying workflow state directory (`WORKFLOW_STATE`,
-selected by `AGENT_BOX_WORKFLOW_STATE`). Separate state stores use separate
-locks. All assigned Antigravity roles run managed.
+Use one coordinator per checkout. Use separate worktrees for parallel
+coordinators ([#159](https://github.com/rus364/agent-box/issues/159)).
+The checkout's `work` lock serializes managed workers, validation,
+begin, pause, resume, finish, landing and approval. Native worker handoff
+checks lock availability at issuance. Native agents inherit the coordinator's
+workspace and credentials, so the coordinator must serialize their work
+through completion, including its own edits and Git commands. Locks apply
+to sessions sharing the resolved checkout and underlying `WORKFLOW_STATE`
+(selected by `AGENT_BOX_WORKFLOW_STATE`). All assigned Antigravity roles run
+managed.
+
+Scoped reviewer and sync project reads use the commit recorded for the
+assignment. Review evidence pages retain their hash checks. Native agents
+and non-scoped managed CLIs can read the live checkout. Use the hash-bound
+review evidence and the recorded commit for authoritative source. Scouts
+can read a moving checkout alongside workers. The coordinator verifies
+their advisory findings. Review uses separate round and result locks, and
+[Plan sync](#plan-sync) has its own lock.
 
 ## Models and routing
 
@@ -670,8 +676,8 @@ cannot identify arbitrary edits to copied credentials.
 Keep secrets out of Git history and supplied evidence.
 
 Only Codex supports native Plan sync. Managed candidates use a
-private stdio MCP server for project reads, Git history and bound tracker
-operations. The tracker tool delivers the entire description or journal
+private stdio MCP server for project reads at the recorded sync head,
+Git history and bound tracker operations. The tracker tool delivers the entire description or journal
 entry through stdin, so Bash heredoc length limits do not apply. Managed Codex
 runs read-only with shell access disabled.
 Tracker calls use the same assignment checks across CLIs,
@@ -756,8 +762,12 @@ failed or incomplete scoped operation, a permission refusal or a tool outside
 the role. The reason omits tool inputs and provider error text.
 If the launcher is killed while a provider or tracker child is active,
 `workflow inspect` can read surviving receipts and safe tool diagnostics.
-A missing receipt still leaves the write outcome uncertain. The run stays
-`RUNNING`, and recovery must wait for the writer's work lock. Stop or await the
+A missing receipt still leaves the write outcome uncertain and the run stays
+`RUNNING`. The checkout's `sync` lock serializes scheduling, managed runs,
+result submission and reconciliation while workers, reviews and validation
+can proceed. Managed provider and tracker children retain that lock after
+launcher loss. Native handoff holds it during issuance, and a pending
+record guards the task until submission or reconciliation. Stop or await the
 sync agent and reread affected tasks before `workflow sync TASK --reconcile FILE`.
 Reconciliation retains diagnostics and any saved final report, including an
 available final capture from a lost launcher. Routes with launcher-supplied

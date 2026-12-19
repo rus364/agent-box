@@ -670,7 +670,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 adapter.get.assert_not_called()
 
     def test_scoped_nfs_handoffs_exclude_scoped_and_existing_exclusive_writers(self):
-        """Read-only NFS locks must fence older writers without losing mutual exclusion between handoffs."""
+        """Prepared work and sync locks preserve mutual exclusion with read-only NFS handoffs."""
         import fcntl
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -683,11 +683,13 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 return flock(fd, operation)
             with patch.object(fcntl, "flock", side_effect=nfs_lock), \
                     patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(root)):
-                for outer, inner in ((True, True), (True, False), (False, True)):
-                    with self.subTest(outer=outer, inner=inner), workflow_state.lock(root, "work", state=state, handoff=outer):
-                        with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
-                            with workflow_state.lock(root, "work", state=state, handoff=inner):
-                                self.fail("concurrent owners acquired the same work slot")
+                for purpose in ("work", "sync"):
+                    for outer, inner in ((True, True), (True, False), (False, True)):
+                        with self.subTest(purpose=purpose, outer=outer, inner=inner):
+                            with workflow_state.lock(root, purpose, state=state, handoff=outer):
+                                with self.assertRaisesRegex(AgentBoxError, f"Another local {purpose} operation"):
+                                    with workflow_state.lock(root, purpose, state=state, handoff=inner):
+                                        self.fail("concurrent owners acquired the same reservation")
 
     def test_only_a_bound_git_worktree_can_reuse_handoffs_at_the_same_path(self):
         """A copied binding alone must never reopen the checkout's handoffs or plan sync records."""

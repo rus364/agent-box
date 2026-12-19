@@ -115,7 +115,7 @@ def checkout_directories(root):
 
 
 def checkout_locks(state, root):
-    locks = [(root, "work")]
+    locks = [(root, "work"), (root, "sync")]
     # A project may raise its scout limit while the session can only read these locks.
     locks.extend((root, f"scout-{index}") for index in range(ScoutConfig.MAX_LIMIT))
     locks.append(("/", "texts"))
@@ -218,6 +218,10 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
                 reason += (". A managed worker can still hold the lock after its launcher exits. "
                            "Wait for the original execution if available. Once the lock is free, inspect the checkout "
                            "and reconcile any changes before delegating again.")
+            elif purpose == "sync":
+                reason += (". A managed sync can still hold the lock after its launcher exits. "
+                           "Wait for the original execution if available. Once the lock is free, inspect the result "
+                           "and reconcile any tracker changes before retrying.")
             raise AgentBoxError(reason) from None
         yield tuple(descriptors)
 

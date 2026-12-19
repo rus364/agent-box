@@ -1402,6 +1402,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     ``streams()`` returns a private directory that receives stdout, stderr and the
     result during execution, so a killed runner leaves evidence. Scoped Codex
     worker captures omit successful read content as the CLI emits it.
+    ``work_fds`` carries the caller's workflow reservation through CLI and tool processes.
     """
     from .config import effective_config
     from .external_launch import API_ENV, builtin_environment, prepare

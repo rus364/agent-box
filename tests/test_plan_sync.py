@@ -1442,6 +1442,24 @@ sys.exit(fixture["exit_code"])
         self.assertNotIn(secret, json.dumps(saved))
         self.assertNotIn("recovery", saved)
 
+    def test_running_sync_allows_validation_and_excludes_other_sync_operations(self):
+        """Sync holds its own reservation while validation takes the checkout's work lock."""
+        self.report.write_text("Verified task descriptions.\nSync: UNCHANGED\n")
+
+        def provider(route, role, root, prompt, **options):
+            saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+            self.assertEqual(saved["status"], "RUNNING")
+            self.assertEqual(route["assignment"]["pinned_head"], saved["head"])
+            validation = self.run_workflow("validate", "1", "--", sys.executable, "-c", "pass")
+            self.assertEqual(validation["validation"]["exit"], 0)
+            for flags in (("--managed",), ("--reconcile", str(self.report))):
+                with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
+                    self.run_workflow("sync", "1", *flags)
+            return "Sync: UNCHANGED"
+
+        with patch.object(workflow, "run", side_effect=provider):
+            self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
+
     def test_lost_sync_launcher_keeps_active_writer_diagnostics_and_report(self):
         """A killed launcher leaves one writer and recovery preserves the original refusal evidence."""
         body = "Saved once 🦊"
@@ -1487,10 +1505,10 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual([item["code"] for item in prior["tool_diagnostics"]],
                                  ["invalid_history_args", "prior_denial_blocked_write"])
                 self.assertNotIn(body, json.dumps(prior["tool_diagnostics"]))
-                with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                with self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
                     self.run_workflow("sync", "1")
                 self.report.write_text("Verified the saved description. The journal remains unresolved.\nSync: BLOCKED\n")
-                with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+                with self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
                     self.run_workflow("sync", "1", "--reconcile", str(self.report))
                 self.assertTrue(private.is_dir())
                 self.assertTrue(capture.is_dir())
@@ -1502,7 +1520,7 @@ sys.exit(fixture["exit_code"])
                 try:
                     reconciled = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                 except AgentBoxError as exc:
-                    if "Another local work operation" not in str(exc):
+                    if "Another local sync operation" not in str(exc):
                         raise
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(.01)
@@ -1722,7 +1740,7 @@ sys.exit(fixture["exit_code"])
             runner.TimeoutExpired = subprocess.TimeoutExpired
             with self.assertRaisesRegex(AgentBoxError, "interrupted"):
                 self.run_workflow("sync", "1", "--managed")
-            with self.assertRaisesRegex(AgentBoxError, "Another local work operation"):
+            with self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
                 self.run_workflow("sync", "1", "--reconcile", str(self.report))
         self.assertEqual(self.run_workflow("sync", "1", "--reconcile", str(self.report))["status"], "UPDATED")
 

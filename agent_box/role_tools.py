@@ -59,7 +59,7 @@ def work_socket(private, *, listen=False):
 
 @contextlib.contextmanager
 def work_locks(config):
-    """A late server cannot reacquire a released writer or scout reservation."""
+    """A late server cannot reacquire a released workflow reservation."""
     count = config.get("work_locks", 0)
     if not count:
         yield ()
@@ -472,44 +472,116 @@ def read_diagnostics(private_dir: Path, *, limit: int = 20) -> list[dict]:
     return []
 
 
+def commit_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
+        raise ScopeRejection("invalid_history_args")
+    return value
+
+
+def git_reader(root, git):
+    from agent_box.git_workflow import ORIGINAL_OBJECTS
+    # Ambient Git settings could redirect a query or run an external helper.
+    env = git_environment() | {"GIT_DIR": ".git", "GIT_WORK_TREE": "."} | (git or {}) | ORIGINAL_OBJECTS
+    prefix = ["git", "--no-pager", "-c", "core.fsmonitor=false"]
+
+    def read(*arguments, selection=None):
+        command = [*prefix, *arguments]
+        if selection is None:
+            return subprocess.check_output(command, cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20)
+        with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              encoding="utf-8", env=env) as process:
+            # The deadline covers both a blocked pipe read and waiting for Git to exit.
+            timer = threading.Timer(20, process.kill)
+            timer.start()
+            try:
+                process.stdout.reconfigure(newline="")
+                text, more, _ = _read_slice(process.stdout, *selection)
+                if more and process.poll() is None:
+                    return text
+                if process.wait():
+                    raise subprocess.CalledProcessError(process.returncode, command)
+                return text
+            finally:
+                timer.cancel()
+                if process.poll() is None:
+                    process.kill()
+
+    return read
+
+
+def tree_entries(raw):
+    for row in raw.split(b"\0"):
+        if row:
+            metadata, name = row.split(b"\t", 1)
+            mode, kind, object_id = metadata.split()
+            yield os.fsdecode(name), mode, kind, object_id
+
+
+def recorded_path(root, path, args, read, head, protected, home, *, allow_directory=False):
+    """Use the same private-object exclusions for a snapshot read and history entry."""
+    from agent_box import git_workflow as gw
+    from agent_box.paths import folded_path, native_profile_entry, private_entry
+
+    head = commit_id(head)
+    folded = set(map(folded_path, protected))
+    profile_home = folded_path(home) if home.is_relative_to(root) else None
+
+    def hidden(relative):
+        # Test a child name too so a retired profile root stays hidden with its contents.
+        target = root / relative
+        return (".agent-box.json" in folded_path(relative).parts or private_entry(target, folded, profile_home)
+                or profile_home is not None and native_profile_entry(folded_path(target / "_"), profile_home))
+
+    if hidden(path):
+        raise ScopeRejection("path_outside_scope", path="protected path")
+    selection = _page_selection(args)
+    tree = head
+    if path.parts:
+        entries = read("--literal-pathspecs", "ls-tree", "-z", "--full-tree", head, "--", str(path))
+        if not entries:
+            return "Not found"
+        _, mode, kind, object_id = next(tree_entries(entries))
+        tree = object_id.decode("ascii")
+    else:
+        mode, kind, object_id = None, b"tree", None
+    specs = list(gw.private_specs(root, protected, home, read, head))
+    private = gw.private_blobs(read, head, specs)
+    if kind == b"blob" and not (allow_directory and mode == b"120000"):
+        if object_id in private:
+            raise ScopeRejection("path_outside_scope", path="protected path")
+        return read("cat-file", "blob", tree, selection=selection)
+    if kind != b"tree" or not allow_directory:
+        raise ValueError
+    names = sorted(name for name, _, _, oid in tree_entries(read("ls-tree", "-z", tree))
+                   if not hidden(path / name) and oid not in private)
+    return _read_slice((name + "\n" for name in names), *selection)[0]
+
+
 def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
     from agent_box import git_workflow as gw
-    from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry
+    from agent_box.paths import MCODE_PROFILES_HOME
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
-    def oid(value):
-        if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
-            raise ScopeRejection("invalid_history_args")
-        return value
 
     skip = args.get("skip", 0)
     if type(skip) is not int or skip < 0:
         raise ValueError
+    read = git_reader(root, git)
     requested = []
     if "entry" in args:
         # Only the coordinator's recorded head remains authorized after a ref moves.
         path = Path(args["entry"])
         if (not review_head or args.keys() - {"entry", "start", "limit", "offset"}
-                or path.is_absolute() or not path.parts or ".." in path.parts
-                or private_entry(root / path, set(map(folded_path, protected)), home if home.is_relative_to(root) else None)):
+                or path.is_absolute() or not path.parts or ".." in path.parts):
             raise ValueError
-        options = ["cat-file", "blob", f"{oid(review_head)}:{path}"]
-    elif "commit" in args:
-        requested = [oid(args["commit"])]
+        return recorded_path(root, path, args, read, review_head, protected, home)
+    if "commit" in args:
+        requested = [commit_id(args["commit"])]
         options = ["-1", "-p", "--root", "--diff-merges=first-parent", *requested]
     else:
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
-            requested = [oid(args.get("base")), oid(args.get("head"))]
+            requested = [commit_id(args.get("base")), commit_id(args.get("head"))]
             options.append("..".join(requested))
-    # Use the coordinator's Git. Ambient Git settings could redirect even a
-    # read-only query to a different checkout or trigger an external helper.
-    env = git_environment()
-    env.update({"GIT_DIR": ".git", "GIT_WORK_TREE": "."})
-    env.update(git or {})
-    env.update(gw.ORIGINAL_OBJECTS)
-    prefix = ["git", "--no-pager", "-c", "core.fsmonitor=false"]
-    def read(*arguments):
-        return subprocess.check_output([*prefix, *arguments], cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20)
 
     if requested:
         # --all also includes administrative refs such as refs/replace, even
@@ -518,41 +590,15 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
         if read("rev-list", "-1", *requested, "--not", *gw.PROJECT_REFS, "--"):
             raise ValueError
     selection = _page_selection(args)
-    heads = [review_head] if "entry" in args else requested
-    specs = list(gw.private_specs(root, protected, home, read, *heads))
-    if "entry" in args:
-        blobs = gw.private_blobs(read, review_head, specs)
-        # An empty tree listing distinguishes a missing path from a Git failure.
-        if not read("--literal-pathspecs", "ls-tree", "--full-tree", review_head, "--", str(path)):
-            return "Not found"
-        if blobs and read("rev-parse", "--verify", options[-1]).strip() in blobs:
-            raise ValueError
-    else:
-        if "commit" in args:
-            blobs = gw.private_blobs(read, requested[0], specs)
-            specs.extend(("literal", name) for name in gw.private_patch_paths(read, requested[0], blobs))
-        exclusions = [f":(top,exclude,{kind}){name}" for kind, name in specs]
-        options = ["log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--submodule=short",
-                   "--ignore-submodules=none", "--format=%H %s",
-                   *(["--no-renames", "--full-history", "--sparse"] if exclusions else []), *options, "--", *exclusions]
-    command = [*prefix, *options]
-    with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          encoding="utf-8", env=env) as process:
-        # The deadline covers both a blocked pipe read and waiting for Git to exit.
-        timer = threading.Timer(20, process.kill)
-        timer.start()
-        try:
-            process.stdout.reconfigure(newline="")
-            text, more, _ = _read_slice(process.stdout, *selection)
-            if more and process.poll() is None:
-                return text
-            if process.wait():
-                raise subprocess.CalledProcessError(process.returncode, command)
-            return text
-        finally:
-            timer.cancel()
-            if process.poll() is None:
-                process.kill()
+    specs = list(gw.private_specs(root, protected, home, read, *requested))
+    if "commit" in args:
+        blobs = gw.private_blobs(read, requested[0], specs)
+        specs.extend(("literal", name) for name in gw.private_patch_paths(read, requested[0], blobs))
+    exclusions = [f":(top,exclude,{kind}){name}" for kind, name in specs]
+    return read("log", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-color", "--submodule=short",
+                "--ignore-submodules=none", "--format=%H %s",
+                *(["--no-renames", "--full-history", "--sparse"] if exclusions else []), *options, "--", *exclusions,
+                selection=selection)
 
 
 def sync_environment(assignment):
@@ -965,7 +1011,7 @@ PATCH_VIEWS = ("full.diff",)
 
 
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
-              with_source=False, patch_receipt=None, nav_binding=None, nav_cache=None):
+              with_source=False, patch_receipt=None, nav_binding=None, nav_cache=None, pinned_head=None, git=None):
     """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
@@ -983,6 +1029,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     if base is None:
         raise ScopeRejection("path_outside_scope", path="outside the checkout")
     relative = target.relative_to(base)
+    if pinned_head is not None and not write and base == root:
+        return recorded_path(root, relative, args, git_reader(root, git), pinned_head, protected, home,
+                             allow_directory=True)
     parts = relative.parts
     if (write and (not parts or ".agent-box.json" in parts)
             or private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None)):
@@ -1327,7 +1376,10 @@ def serve(config, work_fds=()):
     role = config["role"]
     root = Path(config["root"])
     catalog = tools(role)
-    reading = config["assignment"].get("required_reads")
+    assignment = config["assignment"]
+    pin_key = {"reviewer": "review_head", "sync": "pinned_head"}.get(role)
+    pinned_head = assignment.get(pin_key) if pin_key else None
+    reading = assignment.get("required_reads")
     nav_binding = None
     if reading is not None and reading.keys() >= {"nav_checksums_sha256", "nav_scope"}:
         nav_binding = (reading["nav_checksums_sha256"], reading["nav_scope"])
@@ -1369,7 +1421,7 @@ def serve(config, work_fds=()):
                 if name == "tracker":
                     text = tracker(root, config, args, work_fds)
                 elif name == "history":
-                    head = config["assignment"].get("review_head") if role == "reviewer" else None
+                    head = pinned_head if role == "reviewer" else None
                     text = history(root, args, config.get("git"), review_head=head, protected=config["protected"],
                                    profiles=config.get("profiles"))
                 else:
@@ -1387,7 +1439,8 @@ def serve(config, work_fds=()):
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
                                            with_source=track, patch_receipt=private / "read-patch",
-                                           nav_binding=nav_binding, nav_cache=nav_cache)
+                                           nav_binding=nav_binding, nav_cache=nav_cache,
+                                           pinned_head=None if evidence else pinned_head, git=config.get("git"))
                         text, source = output if track else (output, False)
                         if source:
                             entry_name = target.relative_to(paths[0]).as_posix() if role == "reviewer" and evidence else target.name
