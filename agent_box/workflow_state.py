@@ -186,7 +186,7 @@ def checkout_directories(root, *, common_dir=None, environ=None):
 
 def checkout_locks(state, root, *, managed=False):
     if managed:
-        # Work and scout locks can be created inside the existing family grant.
+        # Managed checkout locks can be created inside the existing family grant.
         return [_lock_path(state, "/", "texts")]
     locks = [(root, "work")]
     # A project may raise its scout limit while the session can only read these locks.
@@ -272,7 +272,8 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
     """
     state = state or WORKFLOW_STATE
     path = _lock_path(state, scope, purpose)
-    if managed_key is None and scope is not None and (purpose == "work" or purpose.startswith("scout-")):
+    if (managed_key is None and scope is not None
+            and (purpose in ("work", "review-budget") or purpose.startswith("scout-"))):
         managed_key = managed_storage_key(Path(scope))
     if managed_key:
         path = scratch(state, managed_key) / f".{path.name}"

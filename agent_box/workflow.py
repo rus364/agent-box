@@ -55,7 +55,8 @@ from .tracker.core import TrackerError, claim, checkboxes, root_task, completion
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
 from .workflow_state import (HANDOFF_DIR_ENV, balance_vendor, checkout_storage_key, lock, managed_checkout_key,
-                             open_directory, repository_key, scout_slot, scratch, target_lock, task_lock)
+                             managed_storage_key, open_directory, repository_key, scout_slot, scratch,
+                             target_lock, task_lock)
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -1349,6 +1350,15 @@ def worktree_status(path, ownership, task_id):
     return {"path": str(path), "ownership": ownership, "continue": command}
 
 
+def require_task_checkout(root, task, branch=...):
+    branch = gw.task_branch(root, task) if branch is ... else branch
+    if branch is not None:
+        path, ownership = gw.task_worktree(branch, *gw.worktree_inventory(root))
+        if ownership == "managed" and path != root:
+            command = worktree_status(path, ownership, task.id)["continue"]
+            raise AgentBoxError(f"Task {task.id} uses a managed worktree. Continue with {command}")
+
+
 def _inspect(root, binding, adapter, task, config, authors):
     parent, info, current, base = resolve(root, adapter, task, config=config, allow_missing=True)
     tasks = tree(adapter, task)
@@ -2278,9 +2288,17 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
     return "".join(parts)
 
 
+def require_plain_start_checkout(root, task):
+    managed = managed_storage_key(root) is not None
+    if managed and not (gw.current_branch(root) or "").startswith(gw.branch_prefix(task.id)):
+        raise AgentBoxError(f"{root} is a managed worktree for another task. "
+                            "Run from your own checkout or pass --worktree")
+    gw.require_clean(root)
+    return managed
+
+
 def begin(root, adapter, task, resume, *, existing_only=False, config=None, reserved_parent=None, worktree=False):
-    if not worktree:
-        gw.require_clean(root)
+    preserve_checkout = not worktree and require_plain_start_checkout(root, task)
     parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
     if reserved_parent is not None and parent.id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
@@ -2302,17 +2320,20 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             # before either branch or its local evidence can change.
             common = git_dir(root, common=True)
             for path in sorted(set(paths.values())):
-                locks.enter_context(lock(path, "review-budget"))
-                locks.enter_context(lock(path, "work", managed_key=managed_checkout_key(path, common)))
+                key = managed_checkout_key(path, common)
+                locks.enter_context(lock(path, "review-budget", managed_key=key))
+                locks.enter_context(lock(path, "work", managed_key=key))
             for name, path in paths.items():
                 if os.path.lexists(path):
                     gw.verify_task_worktree(root, path, name)
                     if name == task_branch:
                         gw.require_clean(path)
-        return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths)
+        return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths,
+                      preserve_checkout=preserve_checkout)
 
 
-def _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths):
+def _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths, *,
+           preserve_checkout):
     base, existing = info["base"], info["branch"]
     is_child = task.id != parent.id
     task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
@@ -2332,8 +2353,10 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
     # A parent branch already exists once its first subtask started; that is not
     # the interrupted-work case --resume is for.
+    # A managed child can continue without checking out its parent branch here.
     parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
-                                    existing_only=existing_only, worktree=paths.get(branch))
+                                    existing_only=existing_only, worktree=paths.get(branch),
+                                    preserve_checkout=preserve_checkout)
     if parent_start:
         parent_saved = read_evidence(parent_root, parent)
         parent_saved["branch_root"] = parent.id
@@ -2368,7 +2391,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
             save_evidence(task_root, task, saved)
             created = True
         start = gw.switch_branch(root, child, branch, resume=resume or created, existing_only=existing_only,
-                                 worktree=paths.get(child))
+                                 worktree=paths.get(child), preserve_checkout=preserve_checkout)
         if created:
             start = {"branch": child, "from_branch": branch, "commit": pending["head"]}
         head = gw.head_sha(task_root)
@@ -3573,7 +3596,9 @@ def dispatch(args):
         return delegate(args, root, binding, adapter, config)
     if args.command == "review" and args.result is not None:
         # Recording needs no clean scope: application reports a dirty tree or wrong branch as blocked.
-        return native_result(args, root, binding, adapter, config, adapter.get(args.task))
+        task = adapter.get(args.task)
+        require_task_checkout(root, task)
+        return native_result(args, root, binding, adapter, config, task)
     if args.command == "finish":
         return finish(root, config, adapter, args.task, binding=binding)
     if args.command in ("pr", "land"):
@@ -3608,9 +3633,10 @@ def dispatch(args):
     if args.command == "approve":
         return _approve(root, config, adapter, task.id, args.reason)
     parent, info, current, base = resolve(root, adapter, task, config=config)
-    tasks = tree(adapter, task)
     if args.command in ("review", "validate"):
+        require_task_checkout(root, task, current.get("branch") or info["branch"])
         require_current_task_base(root, config, task, parent, info, current)
+    tasks = tree(adapter, task)
     base = review_base(root, config, task, parent, info, base)
     fingerprint = scope(root, base)
     identity = delegation_identity(root, binding)

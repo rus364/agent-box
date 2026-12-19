@@ -228,6 +228,7 @@ class ResolutionTests(unittest.TestCase):
         config.workflow.enabled = True
         with patch.object(workflow, 'effective_config', return_value=config), \
              patch.object(workflow, 'repository_root'), \
+             patch.object(workflow, 'require_task_checkout'), \
              patch.object(Binding, 'session', return_value=self.binding), \
              patch.object(workflow, 'make_adapter', return_value=self.adapter), \
              patch.object(workflow, 'native_result', side_effect=lambda args, root, binding, adapter, config, task: task.id):

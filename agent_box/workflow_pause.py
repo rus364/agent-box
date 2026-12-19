@@ -123,10 +123,10 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
 
 
 def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=False):
-    from .workflow import begin
+    from .workflow import begin, require_plain_start_checkout
 
     if not worktree:
-        gw.require_clean(root)
+        require_plain_start_checkout(root, task)
     tasks = owned_tasks(adapter, task)
     if reserved_parent is not None and tasks[0].id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")

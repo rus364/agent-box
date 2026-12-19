@@ -140,6 +140,44 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.dispatch("resume", "7", "--worktree")
         self.assertEqual(gw.current_branch(target), "ab/7-parent")
 
+    def test_start_reserves_review_budget_inside_the_main_launch_grants(self):
+        """A main launch can reserve a future checkout and shares its budget lock after registration."""
+        self.config.workflow.worktrees = True
+        grants = [self.state / directory for directory in workflow_state.prepare_checkout(self.state, self.root)]
+        open_lock = workflow_state._open_lock
+
+        def scoped_open_lock(path, *, read_only=False, create=True):
+            if not read_only and not any(path.is_relative_to(grant) for grant in grants):
+                raise PermissionError(f"Lock is outside the main launch grants: {path}")
+            return open_lock(path, read_only=read_only, create=create)
+
+        with patch.object(workflow_state, "_open_lock", side_effect=scoped_open_lock):
+            target = Path(self.begin()["worktree"]["path"])
+            with workflow_state.lock(target, "review-budget"):
+                with self.assertRaisesRegex(AgentBoxError, "Another local review-budget"):
+                    self.dispatch("resume", "7", "--worktree")
+            self.assertEqual(self.dispatch("resume", "7", "--worktree")["worktree"]["path"], str(target))
+
+    def test_plain_begin_and_resume_preserve_the_managed_checkout_for_its_task(self):
+        """Only the task already using a managed checkout can continue there without the flag."""
+        task = self.child()
+        target = Path(self.begin(task.id)["worktree"]["path"])
+        other = Task("9", "1", "Other", state="In progress", assignees=["1"])
+        self.tasks[other.id] = other
+        gw.git(self.root, "branch", gw.branch_name(other), "main")
+        self.config.workflow.worktrees = False
+        self.adapter.update.reset_mock()
+
+        for command, flags in (("begin", ("--resume",)), ("resume", ())):
+            with self.subTest(command=command):
+                with self.assertRaisesRegex(AgentBoxError, "your own checkout or pass --worktree"):
+                    self.dispatch(command, other.id, *flags, cwd=target)
+                self.adapter.update.assert_not_called()
+                result = self.dispatch(command, task.id, *flags, cwd=target)
+                self.assertEqual(result["branch"], gw.branch_name(task))
+                self.assertEqual(gw.current_branch(target), gw.branch_name(task))
+                self.adapter.update.reset_mock()
+
     def test_begin_adopts_a_fetched_remote_task_branch_with_tracking(self):
         """Starting from a fetched branch retains published work and its upstream despite the different title."""
         branch = "ab/7-published"
@@ -213,6 +251,25 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.adapter.update.assert_not_called()
         self.assertEqual(gw.current_branch(target), "unrelated")
 
+    def test_creating_the_ignore_rule_preserves_visible_files_in_agent_box(self):
+        """Tracked and visible untracked paths block the wildcard before Git can hide local files."""
+        directory = self.root / ".agent-box"
+        directory.mkdir()
+        visible = directory / "local notes"
+        visible.write_text("user data")
+        branch = gw.branch_name(self.parent)
+        target = directory / "worktrees" / branch.removeprefix("ab/")
+
+        for tracked in (False, True):
+            with self.subTest(tracked=tracked):
+                if tracked:
+                    gw.git(self.root, "add", "--", visible)
+                with self.assertRaisesRegex(AgentBoxError, r"\.agent-box contains"):
+                    gw.switch_branch(self.root, branch, "main", worktree=target)
+                self.assertFalse((directory / ".gitignore").exists())
+                self.assertFalse(target.exists())
+                self.assertEqual(visible.read_text(), "user data")
+
     def test_implicit_parent_and_child_use_separate_checkouts_and_checkout_evidence(self):
         """Starting a child can provision its parent and records the Ready start only in the child checkout."""
         child = self.child()
@@ -269,6 +326,25 @@ class ManagedWorktreeTests(unittest.TestCase):
         storage = self.state / workflow_state.family_directory(self.root) / "worktrees" / workflow_state.repository_key(target)
         self.assertEqual(reply.parent, storage / "delegate-responses")
         self.assertEqual(reply.read_text(), "Worker report")
+
+    def test_validate_and_review_require_the_managed_task_checkout(self):
+        """Commands from the main checkout report the continuation before creating any evidence."""
+        target = Path(self.begin()["worktree"]["path"])
+        self.config.workflow.worktrees = False
+        continuation = self.dispatch("inspect", "7")["worktree"]["continue"]
+        marker = self.directory / "validation-ran"
+        command = ("validate", "7", "--", sys.executable, "-c",
+                   "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker))
+        for args in (command, ("review", "7"), ("review", "7", "--result", "answer.md")):
+            with self.subTest(args=args), self.assertRaises(AgentBoxError) as failure:
+                self.dispatch(*args)
+            self.assertIn(continuation, str(failure.exception))
+        self.assertFalse(marker.exists())
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), {})
+
+        self.dispatch(*command, cwd=target)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.dispatch("review", "7", cwd=target)["review"]["verdict"], "SKIPPED")
 
     def test_inspect_points_at_the_task_checkout_and_validation_stays_there(self):
         """An active task keeps its checkout and validation after the setting is disabled."""

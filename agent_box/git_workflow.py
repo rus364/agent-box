@@ -808,6 +808,8 @@ def _add_task_worktree(root, path, branch, source, *, tracking=False):
         main = local.parent
         if git(main, "ls-files", "--", str(ignore.relative_to(main))):
             raise AgentBoxError(f"Preserving the tracked file {ignore}; restore it before creating worktrees")
+        if git(main, "ls-files", "--cached", "--others", "--exclude-standard", "--", f"{local.name}/"):
+            raise AgentBoxError(f"Cannot install the worktree ignore rule while {local} contains tracked or visible untracked files")
         try:
             atomic_write_file(ignore, lambda stream: stream.write(b"*\n"), 0o644, exclusive=True)
         except FileExistsError:
@@ -820,7 +822,7 @@ def _add_task_worktree(root, path, branch, source, *, tracking=False):
     verify_task_worktree(root, path, branch)
 
 
-def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None):
+def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None, preserve_checkout=False):
     git(root, "check-ref-format", "--branch", branch)
     git(root, "check-ref-format", "--branch", base)
     local = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
@@ -832,7 +834,9 @@ def switch_branch(root, branch, base, *, resume=False, existing_only=False, work
             raise AgentBoxError(f"Branch {branch} already exists; inspect it and use --resume")
         if remote and not _is_ancestor(root, f"refs/remotes/origin/{branch}", branch):
             raise AgentBoxError(f"Branch {branch} and origin/{branch} have diverged; reconcile them before continuing")
-    elif existing_only:
+        if preserve_checkout:
+            return None
+    elif existing_only or preserve_checkout:
         raise AgentBoxError(f"Existing task branch {branch} disappeared; recover it before resuming")
     elif remote:
         source = f"refs/remotes/origin/{branch}"
