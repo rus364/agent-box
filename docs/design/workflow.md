@@ -164,8 +164,9 @@ checkout because they use its working tree or evidence. Plan sync reads its
 recorded commit, so it can run while a different task uses that checkout.
 Automatic scheduling uses a short task-specific record lock and preserves a
 pending run with a queued request. The next run clears a queued after request
-only if its recorded commit includes the queued commit. A queued before request
-always gets its own run, because it reflects task text the earlier run did not read.
+only if its recorded commit includes the queued commit. A queued before or plan
+request reflects task text, so the next run that starts after it fulfills it,
+while reconciling an earlier run never does.
 Description updates wait on a separate family lock per destination task through
 the revision check and write. A sandboxed native sync locks a prepared lock file
 read-only; where that is impossible, it relies on the revision check alone.

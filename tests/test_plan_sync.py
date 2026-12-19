@@ -1062,6 +1062,21 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), None if covered else queued)
                 self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result if covered else queued)
 
+    def test_sync_started_after_a_queued_before_request_fulfills_it(self):
+        """A run that starts after the request reads current task text, so inspect must not ask for it again."""
+        settings = self.config.workflow.sync
+        settings.policy = "always"
+        settings.events = ["before"]
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR"})
+        queued = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "before")["queued"]
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED"})
+        with patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
+                                                           "diagnostics": {"usage": None}}):
+            result = self.run_workflow("sync", "1", "--event", "before", "--managed")
+        self.assertEqual((result["status"], result["event"], result["head"]), ("UNCHANGED", "before", queued["head"]))
+        self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
+
     def test_failed_manual_sync_keeps_the_scheduled_after_request(self):
         """A provider rejection before work leaves the after event and commit visible in inspect."""
         self.config.workflow.sync.policy = "always"

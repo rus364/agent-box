@@ -344,7 +344,7 @@ def _covers_request(root, head, request):
 
 
 def _retires_queued(root, head, queued):
-    """Only a commit can be covered. A queued before request reflects task text the run never read."""
+    """Reconciling a run that predates the queue covers only commits, never newer task text."""
     return bool(queued) and queued.get("event") == "after" and _covers_request(root, head, queued)
 
 
@@ -637,7 +637,9 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         queued = queued_request(root, task, scope)
         # Scheduling may record a newer request during provider selection.
         _require_request_head(root, head, event, _required_request(event, prior, queued))
-        covers_queued = _retires_queued(root, head, queued)
+        # This run starts after the queued request and reads current task text,
+        # so it fulfills a queued before or plan request; an after request needs its commit.
+        covers_queued = bool(queued) and (queued.get("event") != "after" or _covers_request(root, head, queued))
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)
