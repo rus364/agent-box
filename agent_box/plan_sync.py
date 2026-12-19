@@ -1,5 +1,4 @@
 """A tracker-writing delegate reads its own sources; Git remains read-only."""
-import contextlib
 import fnmatch
 import hashlib
 import json
@@ -282,14 +281,9 @@ def schedule(root, binding, adapter, config, task, event):
     result = {"status": "REQUIRED", "task": task.id, "head": gw.head_sha(root), "event": event,
             "command": f"agent-box workflow sync {task.id} --event {event}",
             "execution": describe(root, task, scope, config)["execution"]}
-    with contextlib.ExitStack() as held:
-        try:
-            held.enter_context(lock(root, "sync", handoff=True))
-        except AgentBoxError as exc:
-            if not str(exc).startswith("Another local sync operation"):
-                raise
-            # The calling command has already changed the checkout; report the request instead of failing it.
-            return {**result, "reason": "another plan sync holds this checkout; run the command after it finishes"}
+    # Only the short record lock: a running sync of another task must not fail
+    # or drop the request of a command that has already changed the checkout.
+    with lock(root, "sync-record", blocking=True):
         prior = last_result(root, task, scope)
         if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
                 and prior.get("status") in ("UPDATED", "UNCHANGED")):
@@ -447,7 +441,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
         # The agent reads files at the recorded commit while writers may continue,
         # so uncommitted instructions would contradict what it reads.
         names = [name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config)]
-        if names and workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--", *names):
+        if names and workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names):
             raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: "
                                 + ", ".join(names))
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
@@ -458,31 +452,33 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
     with lock(root, "sync", handoff=True) as sync_fds:
-        prior = last_result(root, task, scope)
-        if prior and prior.get("status") in PENDING:
-            raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
-                                f"then workflow sync {task.id} --reconcile FILE before retrying")
-        if native:
-            route = workflow.execution(config, "sync", tier, task.id)
-            workflow.native_provider(route, provider)
-            workflow.require_native_reserve(config.workflow, route, models[0])
-        else:
-            selected = workflow.candidates(config, "sync", tier)
-            route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
-        result = {"task": task.id, "event": event, "head": workflow.gw.head_sha(root), "status": "RUNNING",
-                  "backend": "native" if route else "managed"}
-        if route:
-            artifact = text_delivery.publish(prompt, config)
-            result.update(status="NATIVE", route=route)
+        # Scheduling records requests under this short lock instead of waiting for a run.
+        with lock(root, "sync-record", blocking=True):
+            prior = last_result(root, task, scope)
+            if prior and prior.get("status") in PENDING:
+                raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
+                                    f"then workflow sync {task.id} --reconcile FILE before retrying")
+            if native:
+                route = workflow.execution(config, "sync", tier, task.id)
+                workflow.native_provider(route, provider)
+                workflow.require_native_reserve(config.workflow, route, models[0])
+            else:
+                selected = workflow.candidates(config, "sync", tier)
+                route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
+            result = {"task": task.id, "event": event, "head": workflow.gw.head_sha(root), "status": "RUNNING",
+                      "backend": "native" if route else "managed"}
+            if route:
+                artifact = text_delivery.publish(prompt, config)
+                result.update(status="NATIVE", route=route)
+                save(root, task, scope, result)
+                from .delegation import bootstrap
+                return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
+                        "message": bootstrap("sync", artifact), "input": artifact,
+                        "result_command": f"agent-box workflow sync {task.id} --result FILE"}
+            assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
+                          "scope": scope, "pinned_head": result["head"]}
+            workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
             save(root, task, scope, result)
-            from .delegation import bootstrap
-            return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
-                    "message": bootstrap("sync", artifact), "input": artifact,
-                    "result_command": f"agent-box workflow sync {task.id} --result FILE"}
-        assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
-                      "scope": scope, "pinned_head": result["head"]}
-        workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
-        save(root, task, scope, result)
 
         def checkpoint(evidence):
             # Save write IDs before parsing, then the redacted answer before

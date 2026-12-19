@@ -1447,19 +1447,26 @@ sys.exit(fixture["exit_code"])
         from agent_box import workflow_state
         self.report.write_text("Verified task descriptions.\nSync: UNCHANGED\n")
 
+        self.config.workflow.worker.models = [candidate("claude", "worker-model", "high")]
+        install_profiles(self.config)
+
         def provider(route, role, root, prompt, **options):
+            if role == "worker":
+                self.assertTrue(options.get("work_fds"))
+                return "## Done\nEdited docs.\n\n## Evidence\n- read back\n\n## Limitations\nNone."
             saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(saved["status"], "RUNNING")
             self.assertEqual(route["assignment"]["pinned_head"], saved["head"])
-            # A managed worker's launcher takes this handoff reservation.
+            with patch.object(workflow, "usage_snapshot", return_value={}):
+                self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
+                                  "--write-path", "docs", "--managed")
             with workflow_state.lock(self.root, "work", handoff=True):
                 pass
             validation = self.run_workflow("validate", "1", "--", sys.executable, "-c", "pass")
             self.assertEqual(validation["validation"]["exit"], 0)
-            # A workflow command that already changed the checkout reports its sync request instead of failing.
+            # Scheduling waits only for the short record lock, never for the running sync.
             scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "manual")
-            self.assertEqual(scheduled["status"], "REQUIRED")
-            self.assertIn("another plan sync holds this checkout", scheduled["reason"])
+            self.assertEqual(scheduled["status"], "RUNNING")
             self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "RUNNING")
             for flags in (("--managed",), ("--reconcile", str(self.report))):
                 with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
@@ -1475,9 +1482,17 @@ sys.exit(fixture["exit_code"])
         workflow.gw.git(self.root, "add", "AGENTS.md")
         workflow.gw.git(self.root, "commit", "-m", "Instructions")
         (self.root / "AGENTS.md").write_text("Uncommitted rule.\n")
-        with patch.object(workflow, "execute") as execute, \
-                self.assertRaisesRegex(AgentBoxError, "Commit or discard changes to repository instructions"):
-            self.run_workflow("sync", "1", "--managed")
+        with patch.object(workflow, "execute") as execute:
+            with self.assertRaisesRegex(AgentBoxError, "Commit or discard changes to repository instructions"):
+                self.run_workflow("sync", "1", "--managed")
+            # An ignored import is absent from the commit too.
+            (self.root / ".gitignore").write_text("local-rules.md\n")
+            (self.root / "AGENTS.md").write_text("Committed rule.\n@local-rules.md\n")
+            workflow.gw.git(self.root, "add", "AGENTS.md", ".gitignore")
+            workflow.gw.git(self.root, "commit", "-m", "Import local rules")
+            (self.root / "local-rules.md").write_text("Local rule.\n")
+            with self.assertRaisesRegex(AgentBoxError, "local-rules.md"):
+                self.run_workflow("sync", "1", "--managed")
         execute.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 

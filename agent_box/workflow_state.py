@@ -115,7 +115,7 @@ def checkout_directories(root):
 
 
 def checkout_locks(state, root):
-    locks = [(root, "work"), (root, "sync")]
+    locks = [(root, "work"), (root, "sync"), (root, "sync-record")]
     # A project may raise its scout limit while the session can only read these locks.
     locks.extend((root, f"scout-{index}") for index in range(ScoutConfig.MAX_LIMIT))
     locks.append(("/", "texts"))
