@@ -238,6 +238,25 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.current_branch(other), "unrelated")
         self.assertEqual((other / "draft").read_text(), "unfinished")
 
+    def test_resume_recovers_a_remote_child_with_its_parent_in_a_user_checkout(self):
+        """Remote recovery can provision the child without moving the local parent."""
+        parent_branch = self.dispatch("begin", self.parent.id)["branch"]
+        child = self.child()
+        child.state, child.assignees = "In progress", ["1"]
+        child_branch = gw.branch_name(child)
+        other = clone(self.directory)
+        gw.git(other, "switch", "-c", child_branch)
+        head = self.commit(other, "published.txt", "child work\n")
+        gw.git(other, "push", "origin", child_branch)
+        self.config.workflow.worktrees = True
+
+        result = self.dispatch("resume", child.id, "--worktree")
+
+        child_root = Path(result["worktree"]["path"])
+        self.assertEqual(gw.head_sha(child_root), head)
+        _, worktrees = gw.worktree_inventory(self.root)
+        self.assertEqual(worktrees, {self.root: parent_branch, child_root: child_branch})
+
     def test_new_worktree_refuses_to_leave_recorded_evidence_in_the_caller(self):
         """An unoccupied branch still needs its existing checkout to retain workflow provenance."""
         initial = self.dispatch("begin", "7")
@@ -330,6 +349,23 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual((other / "draft").read_text(), "user work")
         self.assertEqual(gw.current_branch(other), "ab/7-parent")
         self.assertFalse((self.root / ".agent-box").exists())
+
+    def test_child_begin_refuses_a_user_checkout_holding_the_child_branch(self):
+        """Keeping a user-owned parent in place cannot grant ownership of the child checkout."""
+        self.dispatch("begin", self.parent.id)
+        child = self.child()
+        checkout = self.directory / "user child"
+        child_branch = gw.branch_name(child)
+        gw.git(self.root, "worktree", "add", "-b", child_branch, checkout, "HEAD")
+        (checkout / "draft").write_text("user work")
+
+        with self.assertRaisesRegex(AgentBoxError, "occupied by a user-owned worktree"):
+            self.begin(child.id)
+
+        self.assertEqual(child.state, "Ready")
+        self.assertEqual(gw.current_branch(checkout), child_branch)
+        self.assertEqual((checkout / "draft").read_text(), "user work")
+        self.assertFalse((self.root / ".agent-box/worktrees").exists())
 
     def test_reserved_path_refuses_unregistered_files_and_another_branch(self):
         """A path collision cannot lead to cleanup, checkout or a tracker claim."""
@@ -509,14 +545,30 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.dispatch("finish", sibling.id, cwd=sibling_root)["state"], "Done")
         self.assertEqual(gw.local_branch_head(self.root, parent_branch), resolved_head)
 
-    def test_finish_fast_forwards_the_parent_in_a_clean_user_checkout(self):
-        """A user checkout holding the parent receives the accepted files on its existing branch."""
+    def test_begin_child_keeps_the_parent_in_main_and_finish_fast_forwards_it(self):
+        """A parent started in main retains its checkout and receives the accepted files in place."""
+        parent_branch = self.dispatch("begin", self.parent.id)["branch"]
+        parent_head = self.commit(self.root, "parent.txt", "parent work\n")
+        parent_evidence = workflow.read_evidence(self.root, self.parent)
         child = self.child()
-        child_root = Path(self.begin(child.id)["worktree"]["path"])
-        parent_branch = gw.branch_name(self.parent)
-        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))
-        gw.git(self.root, "worktree", "remove", parent_root)
-        gw.git(self.root, "switch", parent_branch)
+
+        result = self.begin(child.id)
+
+        child_root = Path(result["worktree"]["path"])
+        child_branch = gw.branch_name(child)
+        _, worktrees = gw.worktree_inventory(self.root)
+        self.assertEqual(worktrees, {self.root: parent_branch, child_root: child_branch})
+        self.assertIsNone(result["parent_branch_start"])
+        self.assertEqual(result["branch_start"]["commit"], parent_head)
+        self.assertEqual(gw.head_sha(self.root), parent_head)
+        self.assertFalse(gw.worktree_changes(self.root))
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), parent_evidence)
+        inspected = self.dispatch("inspect", child.id)
+        self.assertEqual(inspected["worktree"], result["worktree"])
+        self.assertEqual(inspected["integration_target"], parent_branch)
+        parent_status = self.dispatch("inspect", self.parent.id, cwd=child_root)["worktree"]
+        self.assertEqual((parent_status["path"], parent_status["ownership"]), (str(self.root), "user-owned"))
+
         head = self.commit(child_root, "accepted.txt", "accepted\n")
         self.validate(child, child_root)
 
@@ -530,13 +582,11 @@ class ManagedWorktreeTests(unittest.TestCase):
     def test_finish_preserves_a_dirty_user_checkout_and_names_it_for_retry(self):
         """Uncommitted user work stops integration even when Git could fast-forward unrelated files."""
         initial = self.commit(self.root, "kept.txt", "committed\n")
+        parent_branch = self.dispatch("begin", self.parent.id)["branch"]
+        (self.root / "kept.txt").write_text("user edit\n")
         child = self.child()
         child_root = Path(self.begin(child.id)["worktree"]["path"])
-        parent_branch = gw.branch_name(self.parent)
-        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))
-        gw.git(self.root, "worktree", "remove", parent_root)
-        gw.git(self.root, "switch", parent_branch)
-        (self.root / "kept.txt").write_text("user edit\n")
+        self.assertEqual((child_root / "kept.txt").read_text(), "committed\n")
         child_head = self.commit(child_root, "accepted.txt", "accepted\n")
         self.validate(child, child_root)
 
@@ -550,6 +600,30 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(child.state, "In progress")
         self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
         self.assertEqual(gw.head_sha(child_root), child_head)
+
+    def test_finish_names_an_unreachable_parent_checkout_for_retry(self):
+        """A registered parent whose files are unavailable must keep its original ref until the checkout is reachable."""
+        parent_root = self.directory / "user parent"
+        gw.git(self.root, "worktree", "add", "--detach", parent_root, "main")
+        started = self.dispatch("begin", self.parent.id, cwd=parent_root)
+        parent_branch, parent_head = started["branch"], started["task_branch_head"]
+        child = self.child()
+        child_root = Path(self.begin(child.id)["worktree"]["path"])
+        head = self.commit(child_root, "accepted.txt", "accepted\n")
+        self.validate(child, child_root)
+
+        hidden = parent_root.rename(self.directory / "hidden parent")
+        self.assertEqual(gw.task_worktree(parent_branch, *gw.worktree_inventory(child_root)),
+                         (parent_root, "user-owned"))
+        with self.assertRaisesRegex(AgentBoxError, "Retry from the host or a session that can access") as blocked:
+            self.dispatch("finish", child.id, cwd=child_root)
+        self.assertIn(str(parent_root), str(blocked.exception))
+        self.assertEqual(gw.local_branch_head(child_root, parent_branch), parent_head)
+        self.assertEqual(child.state, "In progress")
+
+        hidden.rename(parent_root)
+        self.assertEqual(self.dispatch("finish", child.id, cwd=child_root)["integrated_head"], head)
+        self.assertEqual(gw.head_sha(parent_root), head)
 
     def test_finish_advances_an_unoccupied_parent_ref_without_switching(self):
         """The parent can receive accepted work by a guarded ref update when it has no checkout."""

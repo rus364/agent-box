@@ -761,7 +761,8 @@ def task_worktree(branch, main, worktrees):
     return None, None
 
 
-def plan_task_worktrees(root, branches):
+def plan_task_worktrees(root, branches, *, parent_branch=None):
+    """Plan managed checkouts and keep a subtask's parent in its user checkout."""
     main, worktrees = worktree_inventory(root)
     if main is None or not main.is_dir():
         raise AgentBoxError("Managed task worktrees require an accessible main checkout")
@@ -774,6 +775,8 @@ def plan_task_worktrees(root, branches):
     for branch in branches:
         path, ownership = task_worktree(branch, main, worktrees)
         if ownership == "user-owned":
+            if branch == parent_branch:
+                continue
             raise AgentBoxError(f"Branch {branch} is occupied by a user-owned worktree at {path}")
         if path is not None and not path.is_dir():
             raise AgentBoxError(f"Managed worktree for {branch} is registered at missing path {path}; inspect Git worktree state")
@@ -1007,6 +1010,12 @@ def advance_local_base(root, base, head, old):
         _update_direct_ref(root, ref, head, old, reflog=_INTEGRATION_REFLOG + old)
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot fast-forward {base} from the checked scope: {exc}") from None
+
+
+def require_worktree_access(path):
+    if not os.access(path, os.R_OK | os.X_OK) or not path.is_dir():
+        raise AgentBoxError(f"Cannot access target worktree at {path}. "
+                            "Retry from the host or a session that can access that checkout")
 
 
 def fast_forward_worktree(root, path, branch, head, old, *, allow_dirty=False):

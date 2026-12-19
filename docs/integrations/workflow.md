@@ -56,10 +56,13 @@ The workflow creates or reuses `<main checkout>/.agent-box/worktrees/<task id>-<
 The main checkout is the first worktree listed by Git. A managed worktree must
 be registered under that directory and have the task's `ab/<id>-` branch
 checked out. A matching branch in a user-owned worktree is reported and left
-in place. The workflow creates a self-ignoring `.agent-box/.gitignore`
-containing `*` and preserves the user's Git ignore files. Tracker binding and
-project settings still come from the task checkout's `.agent-box.json` and
-the session's launch options.
+in place. If the parent branch is already in a user checkout, starting a
+subtask provisions a managed worktree for the subtask alone. The workflow
+creates a self-ignoring `.agent-box/.gitignore` containing `*` and preserves
+the user's Git ignore files. Tracker binding and project settings still come
+from the task checkout's `.agent-box.json` and the session's launch options.
+Subtask finish and local land need access to the target checkout's files to
+fast-forward it in place.
 
 Turning off **Git worktrees** blocks new uses of `--worktree`. Active
 checkouts and their evidence remain available through `workflow inspect`.

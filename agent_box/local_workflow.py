@@ -147,6 +147,7 @@ def _operate(args, root, config, adapter, task):
         if occupant is None:
             gw.advance_local_base(root, base, task_head, base_head)
         else:
+            gw.require_worktree_access(occupant)
             with lock(occupant, "work"):
                 dirty = gw.fast_forward_worktree(root, occupant, base, task_head, base_head,
                                                  allow_dirty=url is not None)

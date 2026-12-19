@@ -2336,9 +2336,9 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
             if is_child and task_branch == branch:
                 raise AgentBoxError("Subtask branch cannot be the parent branch")
-            paths = gw.plan_task_worktrees(root, {branch, task_branch})
-            # Family task locks are already held by _start. Reserve both checkouts
-            # before either branch or its local evidence can change.
+            paths = gw.plan_task_worktrees(root, {branch, task_branch}, parent_branch=branch if is_child else None)
+            # Family task locks are already held by _start. Reserve the managed
+            # destinations before changing branches or checkout-local evidence.
             common = git_dir(root, common=True)
             for path in sorted(set(paths.values())):
                 key = managed_checkout_key(path, common)
@@ -2361,7 +2361,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
     is_child = task.id != parent.id
     task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
     task_root = paths.get(task_branch, root)
-    parent_root = paths.get(branch, root)
+    parent_worktree = paths.get(branch)
     saved = read_evidence(task_root, task)
     preview, mismatch, advisory = branch_context(root, task, parent, info, current, saved)
     if mismatch:
@@ -2376,11 +2376,13 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
     # A parent branch already exists once its first subtask started; that is not
     # the interrupted-work case --resume is for.
-    # A managed child can continue without checking out its parent branch here.
+    # A user-owned parent checkout already holds the branch the child needs.
+    keep_parent = preserve_checkout or (bool(paths) and parent_worktree is None)
     parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
-                                    existing_only=existing_only, worktree=paths.get(branch),
-                                    preserve_checkout=preserve_checkout)
+                                    existing_only=existing_only, worktree=parent_worktree,
+                                    preserve_checkout=keep_parent)
     if parent_start:
+        parent_root = parent_worktree or root
         parent_saved = read_evidence(parent_root, parent)
         parent_saved["branch_root"] = parent.id
         save_evidence(parent_root, parent, parent_saved)
@@ -2401,7 +2403,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
             if not any(key in saved for key in prior_work):
                 # Preserve the authoritative Ready claim before fallible Git
                 # creation; a retry must use this head even if the parent moves.
-                saved["child_begin"] = {"head": gw.head_sha(parent_root), "parent": parent.id}
+                saved["child_begin"] = {"head": gw.local_branch_head(root, branch), "parent": parent.id}
                 save_evidence(task_root, task, saved)
         pending = saved.get("child_begin")
         created = False
@@ -2785,6 +2787,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
             if occupant is None:
                 gw.advance_local_base(root, base, head, base_head)
             else:
+                gw.require_worktree_access(occupant)
                 with lock(occupant, "work"):
                     gw.fast_forward_worktree(root, occupant, base, head, base_head)
     else:

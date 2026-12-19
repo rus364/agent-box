@@ -1257,6 +1257,25 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.current_branch(self.root), self.info["branch"])
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
+    def test_managed_land_names_an_unreachable_base_checkout_for_retry(self):
+        """A registered base whose files are unavailable cannot be advanced with a ref update."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        gw.git(user_checkout, "switch", "-c", "unrelated")
+        base_checkout = Path(self.temporary.name) / "user base"
+        gw.git(user_checkout, "worktree", "add", base_checkout, "main")
+        hidden = base_checkout.rename(base_checkout.with_name("hidden base"))
+
+        self.assertEqual(gw.task_worktree("main", *gw.worktree_inventory(self.root)), (base_checkout, "user-owned"))
+        with self.assertRaisesRegex(AgentBoxError, "Retry from the host or a session that can access") as blocked:
+            self.dispatch(["land", "7", "merge"])
+        self.assertIn(str(base_checkout), str(blocked.exception))
+        self.assertEqual(gw.local_branch_head(self.root, "main"), self.saved["base_head"])
+        self.adapter.set_state.assert_not_called()
+
+        hidden.rename(base_checkout)
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+        self.assertEqual(gw.head_sha(base_checkout), self.saved["head"])
+
     def test_managed_land_updates_an_unoccupied_base_without_touching_the_user_checkout(self):
         """An unoccupied base can advance even when the user's unrelated branch has edits."""
         user_checkout = self.move_parent_to_managed_worktree()

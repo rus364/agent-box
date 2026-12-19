@@ -141,7 +141,8 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=F
     if not worktree and gw.current_branch(root) not in {base, *(item["branch"] for item in branches)}:
         raise AgentBoxError("Switch to the base or this task's branch before resuming")
     if worktree and any(not item["local"] for item in branches):
-        gw.plan_task_worktrees(root, [item["branch"] for item in branches])
+        parent_branch = branches[0]["branch"] if len(branches) > 1 else None
+        gw.plan_task_worktrees(root, [item["branch"] for item in branches], parent_branch=parent_branch)
     for item in branches:
         if not item["local"]:
             # Fetch objects only; no arbitrary fetch mapping may overwrite refs.
