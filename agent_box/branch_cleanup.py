@@ -270,8 +270,8 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
             merged_head = merged() if merged is not None else None
             _integrated_head(root, head, target, merged_head, exact=exact)
             gw.require_clean(path)
-            if gw.git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory"):
-                raise AgentBoxError("Preserve ignored files outside the checkout before retrying")
+            # Ignored files (caches, build output) go with the checkout, as with `git worktree remove`;
+            # refusing them would keep every worktree that ever ran tests.
             flags = gw.git(path, "ls-files", "-v", "-z", raw=True).split(b"\0")
             if any(row[:1].islower() or row.startswith(b"S ") for row in flags):
                 raise AgentBoxError("Review paths marked assume-unchanged or skip-worktree before retrying")

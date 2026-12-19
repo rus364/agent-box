@@ -1161,6 +1161,22 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(self.parent)), head)
 
+    def test_finish_removes_a_worktree_whose_only_extra_files_are_ignored(self):
+        """Test runs leave ignored caches in every worktree; keeping them would make cleanup never happen."""
+        self.config.workflow.merge_mode = "local"
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, ".gitignore", "__pycache__/\n")
+        self.commit(target, "integrated", "accepted work")
+        (target / "__pycache__").mkdir()
+        (target / "__pycache__" / "module.cpython.pyc").write_bytes(b"cache")
+        self.validate(child, target)
+
+        result = self.dispatch("finish", child.id)
+
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(target.exists())
+
     def test_finish_cli_retains_checkout_when_the_runtime_snapshot_is_a_container(self):
         """The project overlay keeps the session marker used to protect host processes."""
         self.config.workflow.merge_mode = "local"
