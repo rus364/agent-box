@@ -1,4 +1,5 @@
 """A tracker-writing delegate reads its own sources; Git remains read-only."""
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -281,7 +282,14 @@ def schedule(root, binding, adapter, config, task, event):
     result = {"status": "REQUIRED", "task": task.id, "head": gw.head_sha(root), "event": event,
             "command": f"agent-box workflow sync {task.id} --event {event}",
             "execution": describe(root, task, scope, config)["execution"]}
-    with lock(root, "sync", handoff=True):
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(lock(root, "sync", handoff=True))
+        except AgentBoxError as exc:
+            if not str(exc).startswith("Another local sync operation"):
+                raise
+            # The calling command has already changed the checkout; report the request instead of failing it.
+            return {**result, "reason": "another plan sync holds this checkout; run the command after it finishes"}
         prior = last_result(root, task, scope)
         if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
                 and prior.get("status") in ("UPDATED", "UNCHANGED")):
@@ -436,6 +444,12 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     prompt += instructions("sync")
     guidance = workflow.repository_instructions(root, config.workflow, config=config)
     if guidance:
+        # The agent reads files at the recorded commit while writers may continue,
+        # so uncommitted instructions would contradict what it reads.
+        names = [name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config)]
+        if names and workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--", *names):
+            raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: "
+                                + ", ".join(names))
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
     language = config.workflow.languages().tracker
     if language:

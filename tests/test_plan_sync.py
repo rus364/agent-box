@@ -1443,15 +1443,24 @@ sys.exit(fixture["exit_code"])
         self.assertNotIn("recovery", saved)
 
     def test_running_sync_allows_validation_and_excludes_other_sync_operations(self):
-        """Sync holds its own reservation while validation takes the checkout's work lock."""
+        """Sync holds its own reservation while workers and validation take the checkout's work lock."""
+        from agent_box import workflow_state
         self.report.write_text("Verified task descriptions.\nSync: UNCHANGED\n")
 
         def provider(route, role, root, prompt, **options):
             saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(saved["status"], "RUNNING")
             self.assertEqual(route["assignment"]["pinned_head"], saved["head"])
+            # A managed worker's launcher takes this handoff reservation.
+            with workflow_state.lock(self.root, "work", handoff=True):
+                pass
             validation = self.run_workflow("validate", "1", "--", sys.executable, "-c", "pass")
             self.assertEqual(validation["validation"]["exit"], 0)
+            # A workflow command that already changed the checkout reports its sync request instead of failing.
+            scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "manual")
+            self.assertEqual(scheduled["status"], "REQUIRED")
+            self.assertIn("another plan sync holds this checkout", scheduled["reason"])
+            self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "RUNNING")
             for flags in (("--managed",), ("--reconcile", str(self.report))):
                 with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "Another local sync operation"):
                     self.run_workflow("sync", "1", *flags)
@@ -1459,6 +1468,18 @@ sys.exit(fixture["exit_code"])
 
         with patch.object(workflow, "run", side_effect=provider):
             self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
+
+    def test_uncommitted_instructions_refuse_a_sync_that_reads_the_recorded_commit(self):
+        """Instructions from a dirty checkout would contradict the committed files the agent reads."""
+        (self.root / "AGENTS.md").write_text("Committed rule.\n")
+        workflow.gw.git(self.root, "add", "AGENTS.md")
+        workflow.gw.git(self.root, "commit", "-m", "Instructions")
+        (self.root / "AGENTS.md").write_text("Uncommitted rule.\n")
+        with patch.object(workflow, "execute") as execute, \
+                self.assertRaisesRegex(AgentBoxError, "Commit or discard changes to repository instructions"):
+            self.run_workflow("sync", "1", "--managed")
+        execute.assert_not_called()
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_lost_sync_launcher_keeps_active_writer_diagnostics_and_report(self):
         """A killed launcher leaves one writer and recovery preserves the original refusal evidence."""
