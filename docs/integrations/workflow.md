@@ -763,11 +763,12 @@ the role. The reason omits tool inputs and provider error text.
 If the launcher is killed while a provider or tracker child is active,
 `workflow inspect` can read surviving receipts and safe tool diagnostics.
 A missing receipt still leaves the write outcome uncertain and the run stays
-`RUNNING`. The checkout's `sync` lock serializes scheduling, managed runs,
-result submission and reconciliation while workers, reviews and validation
-can proceed. Managed provider and tracker children retain that lock after
-launcher loss. Native handoff holds it during issuance, and a pending
-record guards the task until submission or reconciliation. Stop or await the
+`RUNNING`. The checkout's `sync` lock serializes managed runs, native
+issuance, result submission and reconciliation while workers, reviews and
+validation can proceed. Managed provider and tracker children retain that lock
+after launcher loss, and a pending record guards the task until submission or
+reconciliation. Automatic requests from begin, resume, finish and landing take
+only a short record lock, so they are saved even while another sync runs. Stop or await the
 sync agent and reread affected tasks before `workflow sync TASK --reconcile FILE`.
 Reconciliation retains diagnostics and any saved final report, including an
 available final capture from a lost launcher. Routes with launcher-supplied

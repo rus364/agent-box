@@ -1457,6 +1457,7 @@ sys.exit(fixture["exit_code"])
             saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(saved["status"], "RUNNING")
             self.assertEqual(route["assignment"]["pinned_head"], saved["head"])
+            self.assertIn(f"Recorded commit: {saved['head']}", prompt)
             with patch.object(workflow, "usage_snapshot", return_value={}):
                 self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
                                   "--write-path", "docs", "--managed")
@@ -1483,6 +1484,10 @@ sys.exit(fixture["exit_code"])
         workflow.gw.git(self.root, "commit", "-m", "Instructions")
         (self.root / "AGENTS.md").write_text("Uncommitted rule.\n")
         with patch.object(workflow, "execute") as execute:
+            with self.assertRaisesRegex(AgentBoxError, "Commit or discard changes to repository instructions"):
+                self.run_workflow("sync", "1", "--managed")
+            # A deleted committed instruction file would silently drop its rules.
+            (self.root / "AGENTS.md").unlink()
             with self.assertRaisesRegex(AgentBoxError, "Commit or discard changes to repository instructions"):
                 self.run_workflow("sync", "1", "--managed")
             # An ignored import is absent from the commit too.

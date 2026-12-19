@@ -683,7 +683,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 return flock(fd, operation)
             with patch.object(fcntl, "flock", side_effect=nfs_lock), \
                     patch.object(workflow_state, "checkout_key", return_value=workflow_state.repository_key(root)):
-                for purpose in ("work", "sync"):
+                for purpose in ("work", "sync", "sync-record"):
                     for outer, inner in ((True, True), (True, False), (False, True)):
                         with self.subTest(purpose=purpose, outer=outer, inner=inner):
                             with workflow_state.lock(root, purpose, state=state, handoff=outer):

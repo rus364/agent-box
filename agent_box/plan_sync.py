@@ -283,7 +283,7 @@ def schedule(root, binding, adapter, config, task, event):
             "execution": describe(root, task, scope, config)["execution"]}
     # Only the short record lock: a running sync of another task must not fail
     # or drop the request of a command that has already changed the checkout.
-    with lock(root, "sync-record", blocking=True):
+    with lock(root, "sync-record", blocking=True, handoff=True):
         prior = last_result(root, task, scope)
         if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
                 and prior.get("status") in ("UPDATED", "UNCHANGED")):
@@ -430,6 +430,10 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
               f"project {binding.project}; recursive={str(binding.recursive).lower()}")
     prompt = (RULES + f"\nAssigned role: sync\nSource: {task.id}\nRead: agent-box tracker get {task.url or task.id} --no-comments\nEvent: {event}\nScope: {target}\n"
               f"References: {str(settings.references).lower()}\n")
+    # Writers may continue during the run, so every project read uses this commit.
+    head = workflow.gw.head_sha(root)
+    prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
+               "the working tree may change during the run.\n")
     saved = workflow.read_evidence(root, task)
     if saved.get("base_head") and saved.get("head"):
         prompt += f"Source commits: {saved['base_head']}..{saved['head']}\n"
@@ -437,13 +441,12 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     from .workflow_behavior import instructions
     prompt += instructions("sync")
     guidance = workflow.repository_instructions(root, config.workflow, config=config)
+    # Uncommitted, deleted or ignored instructions would contradict the committed files the agent reads.
+    names = sorted({*workflow.INSTRUCTION_FILES,
+                    *(name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config))})
+    if workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names):
+        raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: " + ", ".join(names))
     if guidance:
-        # The agent reads files at the recorded commit while writers may continue,
-        # so uncommitted instructions would contradict what it reads.
-        names = [name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config)]
-        if names and workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names):
-            raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: "
-                                + ", ".join(names))
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
     language = config.workflow.languages().tracker
     if language:
@@ -453,7 +456,9 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     text_delivery.prepare(config)
     with lock(root, "sync", handoff=True) as sync_fds:
         # Scheduling records requests under this short lock instead of waiting for a run.
-        with lock(root, "sync-record", blocking=True):
+        with lock(root, "sync-record", blocking=True, handoff=True):
+            if workflow.gw.head_sha(root) != head:
+                raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
             prior = last_result(root, task, scope)
             if prior and prior.get("status") in PENDING:
                 raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
@@ -465,7 +470,7 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
             else:
                 selected = workflow.candidates(config, "sync", tier)
                 route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
-            result = {"task": task.id, "event": event, "head": workflow.gw.head_sha(root), "status": "RUNNING",
+            result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
                       "backend": "native" if route else "managed"}
             if route:
                 artifact = text_delivery.publish(prompt, config)
