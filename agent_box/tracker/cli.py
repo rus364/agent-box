@@ -584,15 +584,15 @@ def dispatch(args):
         from ..workflow_state import lock, task_lock
 
         with ExitStack() as reservation:
-            if _uses_workflow_storage(root):
-                reservation.enter_context(task_lock(root, task.id, "claim"))
-            else:
-                try:
-                    reservation.enter_context(lock(root, "claim"))
-                except OSError as exc:
-                    if not isinstance(exc, PermissionError) and exc.errno not in (errno.EROFS, errno.EACCES):
-                        raise
-                    # Tracker-side claim checks still apply when the sandbox denies local storage.
+            # A box can keep a tracker-only snapshot after workflow is enabled on the host,
+            # so a Git claim always meets workflow on the family task lock.
+            try:
+                reservation.enter_context(task_lock(root, task.id, "claim") if _in_git_checkout(root)
+                                          else lock(root, "claim"))
+            except OSError as exc:
+                if not isinstance(exc, PermissionError) and exc.errno not in (errno.EROFS, errno.EACCES):
+                    raise
+                # Tracker-side claim checks still apply when the sandbox denies local storage.
             task, _ = claim(adapter, task.id, args.resume)
             return task
     if args.command in {"update", "check"}:

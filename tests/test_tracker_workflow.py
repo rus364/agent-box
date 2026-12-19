@@ -92,10 +92,11 @@ class TrackerWorkflowTests(unittest.TestCase):
                               (updated, {"assignees": ["7"]})])
             adapter.set_state.assert_called_once_with(assigned, "In progress")
             open_lock.assert_called_once()
-            self.assertFalse(state.exists())
+            # Only the claim tries the family lock; a denied store leaves no lock file behind.
+            self.assertEqual([path for path in state.rglob("*") if path.is_file()], [])
 
-    def test_tracker_only_claim_serializes_with_the_checkout_lock(self):
-        """An active claim blocks a second local claim when the state root is writable."""
+    def test_tracker_only_claim_serializes_with_the_family_task_lock(self):
+        """A tracker-only claim meets workflow's task lock whenever the state root is writable."""
         from agent_box import workflow_state
         from agent_box.errors import AgentBoxError
         from agent_box.tracker import cli
@@ -115,8 +116,8 @@ class TrackerWorkflowTests(unittest.TestCase):
             args = cli.parser().parse_args(["claim", "1"])
             with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
                  patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"):
-                with workflow_state.lock(root, "claim"), \
-                     self.assertRaisesRegex(AgentBoxError, "Another local claim operation"):
+                with workflow_state.task_lock(root, "1", "plan sync"), \
+                     self.assertRaisesRegex(AgentBoxError, r"task 1 \(plan sync\)"):
                     cli.dispatch(args)
                 adapter.update.assert_not_called()
                 self.assertEqual(cli.dispatch(args), started)

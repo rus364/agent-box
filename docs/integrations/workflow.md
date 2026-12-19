@@ -775,8 +775,10 @@ A missing receipt still leaves the write outcome uncertain and the run stays
 result submission and reconciliation for that task. Managed provider and
 tracker children retain it after launcher loss. A pending receipt guards
 against a rerun after the lock is released. Automatic requests take a short
-record lock and queue behind a pending run of the same task. A later run
-clears the queue only if its recorded commit includes the queued commit.
+record lock and queue behind a pending run of the same task. A queued after
+request is cleared only by a run whose recorded commit includes the queued
+commit. A queued before or plan request reflects task text, so the next run
+that starts after it fulfills it, while reconciling an earlier run never does.
 Stop or await the sync agent and reread affected tasks before
 `workflow sync TASK --reconcile FILE`.
 Reconciliation retains diagnostics and any saved final report, including an
