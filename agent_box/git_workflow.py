@@ -1105,8 +1105,7 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_u
     """Publish only the accepted fast-forward result, with no mutable source ref."""
     require_clean(root)
     git(root, "check-ref-format", f"refs/heads/{base}")
-    # A dirty base checkout can stay at the reviewed fork while the task
-    # checkout publishes its accepted head.
+    # The task checkout can publish its accepted head while the local base stays in place.
     expected_branch = task_branch or base
     expected_base_head = expected_base_head or accepted_head
     if (current_branch(root) != expected_branch or local_branch_head(root, base) != expected_base_head
@@ -1124,7 +1123,8 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_u
         raise AgentBoxError("Local base moved before publication; inspect the local branch")
     if push_destination(root) != url:
         raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
-    if live != accepted_head:
+    pushed = live != accepted_head
+    if pushed:
         # The ancestry check permits only a fast-forward. The lease binds it to
         # the read of live origin even when local tracking data was stale.
         lease = f"--force-with-lease=refs/heads/{base}:{live}"
@@ -1140,4 +1140,4 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_u
         raise AgentBoxError("Origin confirmed the accepted head, but the local base or checkout moved during publication")
     if "status" not in tracking:
         tracking = _sync_tracking(root, base, url, accepted_head, tracking)
-    return {"branch": base, "head": accepted_head, "pushed": True, "tracking": tracking}
+    return {"branch": base, "head": accepted_head, "pushed": pushed, "tracking": tracking}

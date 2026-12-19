@@ -492,9 +492,12 @@ records the verdict without provider usage or reviewer wall time.
   still returns to the base branch.
 - A dirty or diverged base checkout is preserved. With publication enabled,
   an otherwise fast-forwardable base held by a dirty checkout may land by
-  publishing the accepted head and reporting the local copy behind. With
-  publication off, a dirty checkout blocks landing. Diverged base history
-  requires integration and fresh acceptance in the parent worktree.
+  publishing the accepted head and reporting the local copy behind. A local
+  base that diverged after acceptance may also land by publication when live
+  origin is still at the reviewed fork; the local ref and its checkout stay
+  unchanged and the result asks for reconciliation. With publication off,
+  both block landing, and diverged history requires integration and fresh
+  acceptance on the task branch.
 - Publication pushes only the accepted base head to the unique effective
   origin, after checking the live default branch and fast-forward ancestry,
   with force, mirror, tag and submodule side pushes disabled. Unknown or

@@ -27,7 +27,7 @@ def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=Non
             root, base, task_head, reviewed_fork=reviewed_fork, expected_url=url,
             task_branch=task_branch, expected_base_head=unadvanced_base)}
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
-        progress = "Local base is behind" if unadvanced_base else "Local merge succeeded"
+        progress = "Local base was left unchanged" if unadvanced_base else "Local merge succeeded"
         raise AgentBoxError(
             f"{progress}, but base publication failed: {exc}. "
             f"Task remains In review; preserve its branch and run workflow land {task.id} merge "
@@ -75,25 +75,34 @@ def _operate(args, root, config, adapter, task):
         raise AgentBoxError(f"Switch to the parent branch {branch} before local landing")
     if integrated and current not in (branch, base):
         raise AgentBoxError(f"Switch to {base} or {branch} before completing the merged parent")
-    # Before the merge Git still names the fork point and must agree with what
-    # acceptance recorded; afterwards only that record names the original diff.
+    # The local tip decides whether the ref can advance. Publication without
+    # that update stays bound to the fork that was actually reviewed.
     change = gw.base_change(root, branch, base, task_head, base_head, task.id)
-    if change and change["status"] == "diverged" and args.action != "inspect":
+    diverged = change is not None and change["status"] == "diverged"
+    saved = read_evidence(root, task)
+    recorded_fork = saved.get("base_head")
+    publish_diverged = (diverged and config.workflow.auto_push and isinstance(recorded_fork, str)
+                        and recorded_fork != task_head and gw._is_ancestor(root, recorded_fork, task_head))
+    if diverged and not publish_diverged and args.action != "inspect":
         raise AgentBoxError("Cannot merge locally. " + change["message"])
     if integrated:
-        fork, saved = None, read_evidence(root, task)
+        fork = None
         if staged:
             saved = integrated_local_evidence(root, task, base, task_head, saved)
+    elif publish_diverged:
+        fork = recorded_fork
     else:
         # A fast-forward can start only at the exact destination we inspected.
-        fork, saved = base_head, evidence(root, task, scope_fingerprint(task_head, base_head))
+        fork = base_head
+        saved = evidence(root, task, scope_fingerprint(task_head, fork), previous=saved)
     reasons, tasks = _constraints(adapter, task)
     try:
         delta = delta_review(root, config, task, tasks, head=task_head, fork=fork or saved.get("base_head"))
         reasons += acceptance_reasons(root, review, tasks, {**saved, "delta_review": delta}, task_head, fork)
         if args.action == "inspect":
-            files, lines = (diff_stats(root, None, review, span=f"{base_head}...{task_head}")
-                            if gw._merge_base(root, task_head, base_head) else ([], 0))
+            diff_base = fork if publish_diverged else base_head
+            files, lines = (diff_stats(root, None, review, span=f"{diff_base}...{task_head}")
+                            if gw._merge_base(root, task_head, diff_base) else ([], 0))
             statistics = {"files": len(files), "lines": lines, "reasons": review_reasons(review, tasks, files, lines),
                           "verdict": saved.get("review", {}).get("verdict"), "delta": delta}
     except gw.MissingGitObject as exc:
@@ -101,28 +110,38 @@ def _operate(args, root, config, adapter, task):
             raise
         reasons.append(str(exc))
         statistics = {"files": None, "lines": None, "reasons": [str(exc)], "verdict": None, "delta": None}
-    if change and change["status"] == "diverged":
+    if diverged and not publish_diverged:
         reasons.insert(0, change["message"])
     if args.action == "inspect":
         warning = gw.tracking_base_warning(root, base)
+        warnings = [warning] if warning else []
+        if publish_diverged:
+            warnings.append(f"Local base {base} has diverged. Landing will check whether origin still points to "
+                            f"the reviewed fork {fork[:12]} or already has the accepted head {task_head[:12]}.")
         return {"task": task.id, "branch": branch, "base": base,
                 "head": task_head, "base_head": base_head,
                 "integrated": integrated, "base_change": change, "blockers": reasons,
-                "warnings": [warning] if warning else [],
+                "warnings": warnings,
                 "configuration": configuration_summary(config), "scope": saved.get("scope"),
                 "review": statistics, "max_rounds": review.max_rounds}
     if reasons:
         raise AgentBoxError("Cannot merge locally: " + "; ".join(reasons))
-    reviewed_fork = saved.get("base_head") if staged else None
+    reviewed_fork = saved.get("base_head") if staged or publish_diverged else None
     url = None
     if config.workflow.auto_push:
         url = gw.preflight_local_publication(root, base, accepted_head=None if integrated else task_head,
                                              reviewed_fork=reviewed_fork)
+    stay_on_task = managed or publish_diverged
     if (gw.local_branch_head(root, branch) != task_head
-            or managed and gw.current_branch(root) != branch):
+            or stay_on_task and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved after acceptance was checked; inspect it again")
     warning = None
-    if not integrated:
+    if publish_diverged:
+        occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root))
+        location = f" at {occupant}" if occupant is not None else ""
+        warning = (f"Local base {base}{location} has diverged from the published head {task_head[:12]}. "
+                   "Reconcile the local base with origin before using it.")
+    elif not integrated:
         occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root)) if managed else (None, None)
         if occupant is None:
             gw.advance_local_base(root, base, task_head, base_head)
@@ -132,10 +151,10 @@ def _operate(args, root, config, adapter, task):
                                                  allow_dirty=url is not None)
             if dirty:
                 warning = f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty}"
-    if not managed and current != base:
+    if not stay_on_task and current != base:
         gw.git(root, "switch", base)
     if (gw.local_branch_head(root, branch) != task_head
-            or managed and gw.current_branch(root) != branch):
+            or stay_on_task and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
     if gw.local_branch_head(root, base) != (base_head if integrated or warning else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
@@ -146,7 +165,7 @@ def _operate(args, root, config, adapter, task):
         publication = {"status": "published", "pushed": False, "head": live}
     else:
         publication = _publish(root, task, base, task_head, reviewed_fork, url,
-                               task_branch=branch if managed else None,
+                               task_branch=branch if stay_on_task else None,
                                unadvanced_base=base_head if warning else None)
     adapter.set_state(task, "Done")
     result = {"task": task.id, "state": "Done", "integrated_head": task_head,

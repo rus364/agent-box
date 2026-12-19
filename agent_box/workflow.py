@@ -2591,11 +2591,11 @@ def _recover_integrated_head(root, config, task, result):
             branches = gw.task_branches(root, task.id) if target and config.workflow.auto_push else []
             if len(branches) == 1:
                 branch = branches[0]
-                path, ownership = gw.task_worktree(branch, *gw.worktree_inventory(root))
-                if ownership == "managed":
+                path, _ = gw.task_worktree(branch, *gw.worktree_inventory(root))
+                if path is not None:
                     head = gw.local_branch_head(root, branch, required=False)
                     if head and (not local or not gw._is_ancestor(root, head, local)):
-                        # Publication can finish the task while the occupied local base stays behind.
+                        # Publication can finish the task while the local base stays behind or diverged.
                         saved = read_evidence(path, task)
                         if saved.get("head") != head or saved.get("validation", {}).get("exit") != 0:
                             return None

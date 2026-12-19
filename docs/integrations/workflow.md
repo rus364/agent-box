@@ -859,8 +859,11 @@ or user checkout, it is fast-forwarded in place on its existing branch.
 Dirty or diverged target checkouts are left untouched. Finish requires the
 parent branch to contain the accepted subtask head. For local landing with a dirty
 checkout of an otherwise fast-forwardable base, `auto_push` lets the command
-publish the accepted head and report that the local base is behind. With
-publication off, landing stops until the checkout can advance.
+publish the accepted head and report that the local base is behind. If the
+local base diverged after acceptance while origin still points to the reviewed
+fork, `auto_push` publishes the accepted head too, leaves the local branch
+untouched and asks you to reconcile it. With publication off, landing stops in
+both cases.
 
 Inspect before reviewing the parent. Both local inspect commands use the
 default branch recorded directly in `refs/remotes/origin/HEAD`. Other online

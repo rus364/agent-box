@@ -1088,6 +1088,127 @@ class LocalPushTests(LandingCase):
         hook.chmod(0o755)
         return hook
 
+    def commit_local_base_work(self, checkout):
+        (checkout / "change.py").write_text("value = 2\n")
+        gw.git(checkout, "add", "change.py")
+        gw.git(checkout, "commit", "-m", "independent local base work")
+        return gw.head_sha(checkout)
+
+    def test_managed_land_publishes_the_accepted_head_with_a_diverged_user_base(self):
+        """Local user commits stay in place while publication lands the original reviewed scope."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        local = self.commit_local_base_work(user_checkout)
+        self.config.workflow.auto_push = True
+        self.config.workflow.review.policy = "always"
+        self.saved["review"] = {"verdict": "PASS"}
+        workflow.save_evidence(self.root, self.parent, self.saved)
+
+        with patch.object(gw, "_query_origin", side_effect=AssertionError("inspection queried origin")):
+            inspected = self.dispatch(["land", "7", "inspect"])
+        self.assertEqual(inspected["blockers"], [])
+        self.assertEqual(inspected["scope"], self.saved["scope"])
+        self.assertEqual(inspected["base_change"]["status"], "diverged")
+
+        result = self.dispatch(["land", "7", "merge"])
+
+        self.assertEqual(result["state"], "Done")
+        self.assertTrue(result["publication"]["pushed"])
+        self.assertEqual(self.remote_head(), self.saved["head"])
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.head_sha(user_checkout), local)
+        self.assertEqual((user_checkout / "change.py").read_text(), "value = 2\n")
+        self.assertEqual(gw.worktree_changes(user_checkout), [])
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        for detail in (str(user_checkout), "diverged", "Reconcile"):
+            self.assertIn(detail, result["warnings"][0])
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+
+    def test_managed_land_with_a_diverged_base_refuses_when_publication_is_disabled(self):
+        """Local-only landing preserves the divergent base and leaves the task open."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        local = self.commit_local_base_work(user_checkout)
+        refs = gw.git(self.root, "show-ref")
+
+        with patch.object(gw, "_query_origin", side_effect=AssertionError("local-only landing queried origin")):
+            with self.assertRaisesRegex(AgentBoxError, "Cannot merge locally.*have diverged"):
+                self.dispatch(["land", "7", "merge"])
+
+        self.assertEqual(gw.git(self.root, "show-ref"), refs)
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.head_sha(user_checkout), local)
+        self.assertEqual((user_checkout / "change.py").read_text(), "value = 2\n")
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(self.remote_head(), self.saved["base_head"])
+        self.adapter.set_state.assert_not_called()
+
+    def test_single_checkout_diverged_base_retry_completes_without_pushing_twice(self):
+        """After publication a failed Done write leaves the task branch ready for an idempotent retry."""
+        gw.git(self.root, "switch", "main")
+        local = self.commit_local_base_work(self.root)
+        gw.git(self.root, "switch", self.info["branch"])
+        self.config.workflow.auto_push = True
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.dispatch(["land", "7", "merge"])
+
+        self.assertEqual(self.remote_head(), self.saved["head"])
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.adapter.set_state.reset_mock(side_effect=True)
+
+        with patch.object(gw, "git", wraps=gw.git) as git:
+            result = self.dispatch(["land", "7", "merge"])
+
+        self.assertFalse(any("push" in call.args[1:] for call in git.call_args_list))
+        self.assertEqual(result["state"], "Done")
+        self.assertFalse(result["publication"]["pushed"])
+        self.assertEqual(gw.local_branch_head(self.root, "main"), local)
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(self.remote_head(), self.saved["head"])
+        self.assertIn("diverged", result["warnings"][0])
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+
+        self.parent.state = "Done"
+        self.config.workflow.sync.policy = "always"
+        recovered = self.dispatch(["land", "7", "merge"])["plan_sync"]
+        self.assertEqual((recovered["status"], recovered["head"]), ("REQUIRED", self.saved["head"]))
+
+    def test_diverged_base_publication_refuses_origin_advanced_past_the_reviewed_fork(self):
+        """An origin advance can change reviewed scope even if the accepted head includes it."""
+        self.config.workflow.auto_push = True
+        middle = self.saved["head"]
+        gw.git(self.root, "commit", "--allow-empty", "-m", "complete reviewed work")
+        self.saved = {**workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main"),
+                      "validation": {"exit": 0}}
+        gw.git(self.root, "push", "origin", f"{middle}:refs/heads/main")
+
+        gw.git(self.root, "switch", "main")
+        local = self.commit_local_base_work(self.root)
+        gw.git(self.root, "switch", self.info["branch"])
+
+        with self.assertRaisesRegex(AgentBoxError, "Origin's base differs from the reviewed fork"):
+            self.operate("merge")
+
+        self.assertEqual(self.remote_head(), middle)
+        self.assertEqual(gw.local_branch_head(self.root, "main"), local)
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.adapter.set_state.assert_not_called()
+
+    def test_diverged_base_publication_refuses_a_changed_task_head(self):
+        """Keeping origin at the recorded fork does not extend validation to new task commits."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        local = self.commit_local_base_work(user_checkout)
+        self.config.workflow.auto_push = True
+        gw.git(self.root, "commit", "--allow-empty", "-m", "new work after acceptance")
+
+        with self.assertRaisesRegex(AgentBoxError, "validation for this head is missing"):
+            self.dispatch(["land", "7", "merge"])
+
+        self.assertEqual(self.remote_head(), self.saved["base_head"])
+        self.assertEqual(gw.head_sha(user_checkout), local)
+        self.adapter.set_state.assert_not_called()
+
     def test_managed_land_fast_forwards_and_publishes_a_clean_user_base_in_place(self):
         """The user checkout receives the accepted tree on its existing branch."""
         user_checkout = self.move_parent_to_managed_worktree()
@@ -1142,6 +1263,7 @@ class LocalPushTests(LandingCase):
         self.assertFalse(any("push" in call.args[1:] for call in git.call_args_list))
         self.assertEqual(result["state"], "Done")
         self.assertEqual(result["publication"]["status"], "published")
+        self.assertFalse(result["publication"]["pushed"])
         self.assertIn("is behind the published head", result["warnings"][0])
         self.assertIn(str(user_checkout), result["warnings"][0])
         self.assertEqual(self.remote_head(), self.saved["head"])
