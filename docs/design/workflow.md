@@ -149,7 +149,9 @@ with existing-only branch switching. It never recreates lost work from base.
 ## Concurrency and recovery
 
 Linked worktrees use the same Git common directory and share task and target
-branch locks. Separate clones have separate locks. Tracker revisions still
+branch locks when their sessions use the same workflow state directory; a
+different `AGENT_BOX_WORKFLOW_STATE` keeps separate locks and receipts, like a
+separate clone. Separate clones have separate locks. Tracker revisions still
 guard competing writes across clones, and lifecycle always comes from the
 tracker. Workflow takes task locks first, in ID order when starting a subtask
 also claims its parent. A finish or merge reserves its target branch after
