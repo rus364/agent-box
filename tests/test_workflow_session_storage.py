@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import provider_runner, runtime, text_delivery, workflow, workflow_state
+from agent_box import git_workflow, provider_runner, runtime, text_delivery, workflow, workflow_state
+from agent_box.paths import MANAGED_WORKTREES
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -19,6 +20,16 @@ BINDING = '{"version":2,"tracker":{"project":"1","provider":"github","connection
 def bind_checkout(root):
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     (root / ".agent-box.json").write_text(BINDING)
+
+
+def add_task_worktree(main, worktree, branch="ab/164-task"):
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    if git_workflow.head_sha(main) is None:
+        git_workflow.git(main, "-c", "user.name=Test", "-c", "user.email=test@invalid",
+                         "commit", "--allow-empty", "-qm", "Initial")
+    git_workflow.git(main, "worktree", "add", "-qb", branch, worktree)
+    (worktree / ".agent-box.json").write_text(BINDING)
+    return worktree
 
 
 def box_checkout(cwd, environ=None):
@@ -67,6 +78,108 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 container = Path("/container/workflow")
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], root / "one", state, destination=container),
                                  [container / path.relative_to(state) for path in directories])
+
+    def test_main_codex_grants_handoffs_and_locks_for_later_managed_worktrees(self):
+        """A launch keeps its original grants as a task worktree appears, without exposing other checkouts."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            main = root / "main"
+            bind_checkout(main)
+            state = root / "state"
+            config = Config()
+            config._session_container = False
+            config.workflow.enabled = config.workflow.worktrees = True
+            grants = runtime.codex_workflow_storage(config, [], main, state)
+            task = add_task_worktree(main, main / MANAGED_WORKTREES / "164-task")
+            external = add_task_worktree(main, root / "external", "ab/165-user")
+            other_branch = add_task_worktree(main, main / MANAGED_WORKTREES / "user", "custom")
+            distinct_family = root / "another"
+            bind_checkout(distinct_family)
+            unrelated = add_task_worktree(distinct_family, distinct_family / MANAGED_WORKTREES / "164-task")
+            sub = task / "sub"
+            sub.mkdir()
+            handoff = state / workflow_state.family_directory(main) / "worktrees" / workflow_state.repository_key(task)
+            self.assertTrue(any(handoff.is_relative_to(grant) for grant in grants))
+            self.assertFalse(handoff.exists())
+            for checkout in (external, other_branch, unrelated):
+                directory = state / workflow_state.checkout_directories(checkout)[0]
+                self.assertFalse(any(directory.is_relative_to(grant) for grant in grants))
+
+            original_open = os.open
+
+            def scoped_open(path, flags, *args, **kwargs):
+                if flags & os.O_ACCMODE != os.O_RDONLY and not any(Path(path).is_relative_to(grant) for grant in grants):
+                    raise PermissionError("outside launch grants")
+                return original_open(path, flags, *args, **kwargs)
+
+            with (
+                patch.object(workflow_state, "WORKFLOW_STATE", state),
+                patch.object(text_delivery, "WORKFLOW_TEXTS", state / "texts"),
+                patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(grants[0])}),
+                chdir(sub),
+            ):
+                with patch.object(os, "open", side_effect=scoped_open):
+                    with workflow_state.lock(task, "work", handoff=True):
+                        with self.assertRaisesRegex(AgentBoxError, "Another local work"):
+                            with workflow_state.lock(task, "work"):
+                                self.fail("An unscoped writer bypassed the managed worktree lock")
+                        item = text_delivery.publish("task handoff", config)
+                    with workflow_state.scout_slot(task, 1):
+                        pass
+                self.assertTrue(Path(item["path"]).is_relative_to(handoff))
+                with chdir(main), patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: ""}):
+                    self.assertEqual(text_delivery.locate(item["id"], config), item)
+                    with patch.object(text_delivery.time, "time", return_value=item["expires_at"] + 1):
+                        text_delivery.prune_checkout_texts(state)
+                self.assertFalse(Path(item["path"]).exists())
+
+    def test_box_main_bind_covers_managed_handoffs_and_antigravity_git(self):
+        """A main checkout mount covers the new worktree and its metadata, with child mount checks intact."""
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            main = root / "main"
+            bind_checkout(main)
+            state, destination = root / "state", root / "box-state"
+            task = add_task_worktree(main, main / MANAGED_WORKTREES / "164-task")
+            config = Config()
+            config.workflow.enabled = config.workflow.worktrees = True
+            binds = {main: (main, False), destination: (state, False)}
+            git_paths = box_checkout(task)
+            family = workflow_state.family_directory(main)
+            spec = SimpleNamespace(name="box", binds=binds, admitted_id=None, workspace_id="workspace")
+            with (
+                patch.object(runtime, "CONTAINER_WORKFLOW_STATE", destination),
+                patch.object(runtime, "running_box_checkout", return_value=box_checkout(main)),
+            ):
+                main_grants = runtime.box_workflow_storage(config, [], spec, main, os.environ)
+                self.assertIn(destination / family, main_grants)
+                self.assertEqual(runtime.workflow_mount_source(binds, task, git_paths), state)
+                with patch.object(runtime, "running_box_checkout", return_value=git_paths):
+                    box_grants = runtime.box_workflow_storage(config, [], spec, task, os.environ)
+                host_grants = runtime.codex_workflow_storage(config, [], task, state)
+                self.assertEqual(box_grants, [destination / grant.relative_to(state) for grant in host_grants])
+                self.assertTrue(box_grants[0].is_relative_to(destination / family))
+                self.assertNotEqual(box_grants[0], destination / family)
+
+                binds[destination / family / "worktrees"] = (root / "unexpected", True)
+                self.assertIsNone(runtime.workflow_mount_source(binds, main, box_checkout(main)))
+                self.assertIsNone(runtime.workflow_mount_source(binds, task, git_paths))
+
+            common = git_paths[-1]
+            self.assertEqual(runtime.agy_workflow_git(config, task, os.environ), common)
+            container = {
+                "Id": "a" * 64, "State": {"Status": "running"},
+                "Mounts": [{"Destination": str(main), "Source": str(main), "Type": "bind", "RW": True}],
+            }
+            with (
+                patch.object(runtime, "inspect_workspace_container", return_value=container),
+                patch.object(runtime, "_container_belongs_to_workspace", return_value=True),
+                patch.object(runtime, "verify_mounted_object"),
+                patch.object(runtime, "running_box_checkout", return_value=git_paths),
+            ):
+                self.assertEqual(runtime.agy_workflow_git(config, task, os.environ, spec=spec), common)
 
     def test_new_box_uses_the_effective_workflow_bind_for_handoffs(self):
         """Explicit mounts take precedence over the configured source, including read-only binds."""

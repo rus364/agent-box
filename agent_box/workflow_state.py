@@ -14,13 +14,15 @@ from .atomicio import atomic_write_json, read_json
 from .config import ScoutConfig
 from .errors import AgentBoxError
 from .migrations import Schema
-from .paths import STATE_ROOT, WORKFLOW_STATE
+from .paths import MANAGED_WORKTREES, STATE_ROOT, WORKFLOW_STATE
 
 
 BALANCE_FORMAT = Schema("workflow balance counters")
 
 
 HANDOFF_DIR_ENV = "AGENT_BOX_HANDOFF_DIR"
+CHECKOUT_HASH = r"[0-9a-f]{24}"
+CHECKOUT_KEY = rf"(?:{CHECKOUT_HASH}\.)?{CHECKOUT_HASH}"
 
 
 def repository_key(root):
@@ -43,17 +45,64 @@ def _cwd_key(cwd):
     return repository_key(repository_root(cwd, fallback=True, require_inside=True))
 
 
+def _in_worktree_directory(path):
+    layout = MANAGED_WORKTREES.parts
+    return any(parent.parts[-len(layout):] == layout for parent in path.parents)
+
+
+def managed_checkout_key(root, common_dir):
+    """Keep a planned checkout addressable before Git creates it."""
+    return f"{repository_key(common_dir)}.{repository_key(root)}"
+
+
+def managed_storage_key(root, *, common_dir=None, environ=None):
+    """Put only registered task worktrees inside the family grant."""
+    marker = root / ".git"
+    if not _in_worktree_directory(root) or marker.is_symlink() or not marker.is_file():
+        return None
+
+    from .git_workflow import task_worktree, worktree_inventory
+    from .repo_binding import git_dir
+
+    main, worktrees = worktree_inventory(root, environ=environ)
+    branch = worktrees.get(root)
+    if branch is None or not re.fullmatch(r"ab/[a-zA-Z0-9_-]+-.*", branch):
+        return None
+    path, ownership = task_worktree(branch, main, worktrees)
+    if path != root or ownership != "managed":
+        return None
+    return managed_checkout_key(root, common_dir if common_dir is not None
+                                else git_dir(root, common=True, environ=environ))
+
+
+def checkout_storage_key(root, *, common_dir=None, environ=None):
+    return managed_storage_key(root, common_dir=common_dir, environ=environ) or repository_key(root)
+
+
 def checkout_key():
-    # A coordinator may cd into another checkout. Its data must stay with that checkout.
-    return _cwd_key(Path.cwd()) if os.environ.get(HANDOFF_DIR_ENV) else ""
+    # Resolve the current checkout because a coordinator can change directories after launch.
+    cwd = Path.cwd()
+    if _in_worktree_directory(cwd):
+        from .repo_binding import repository_root
+        if key := managed_storage_key(repository_root(cwd, fallback=True, require_inside=True)):
+            return key
+    return _cwd_key(cwd) if os.environ.get(HANDOFF_DIR_ENV) else ""
+
+
+def checkout_directory(key):
+    family, _, checkout = key.rpartition(".")
+    if family:
+        return Path("families") / family / "worktrees" / checkout
+    return Path("workspaces") / checkout
 
 
 def scratch(state, key=None):
     key = checkout_key() if key is None else key
     if not key:
         return state
-    path = state / "workspaces" / key
-    if path.resolve() != state.resolve() / "workspaces" / key:
+    relative = checkout_directory(key)
+    path = state / relative
+    if path.resolve() != state.resolve() / relative:
         raise AgentBoxError(f"Refusing a linked workflow storage directory: {path}")
     return path
 
@@ -89,14 +138,20 @@ def owned_storage_directory(path, state, default_state, *, create=False):
         yield fd
 
 
+def _storage_children(root, directory):
+    with suppress(OSError), open_directory(directory, root) as parent:
+        for name in os.listdir(parent):
+            if re.fullmatch(CHECKOUT_HASH, name):
+                with suppress(OSError), open_directory(name, parent) as child:
+                    yield child
+
+
 def storage_directories(root):
-    """Anchor host maintenance to the opened global store and each real checkout directory."""
+    """Anchor maintenance to opened directories, including retired task worktrees."""
     yield root
-    with suppress(OSError), open_directory("workspaces", root) as workspaces:
-        for name in os.listdir(workspaces):
-            if re.fullmatch(r"[0-9a-f]{24}", name):
-                with suppress(OSError), open_directory(name, workspaces) as checkout:
-                    yield checkout
+    yield from _storage_children(root, "workspaces")
+    for family in _storage_children(root, "families"):
+        yield from _storage_children(family, "worktrees")
 
 
 def _lock_path(state, scope, purpose):
@@ -125,11 +180,14 @@ def _open_lock(path, *, read_only=False, create=True):
 
 
 def checkout_directories(root, *, common_dir=None, environ=None):
-    return [Path("workspaces") / repository_key(root),
-            family_directory(root, common_dir=common_dir, environ=environ)]
+    key = checkout_storage_key(root, common_dir=common_dir, environ=environ)
+    return [checkout_directory(key), family_directory(root, common_dir=common_dir, environ=environ)]
 
 
-def checkout_locks(state, root):
+def checkout_locks(state, root, *, managed=False):
+    if managed:
+        # Work and scout locks can be created inside the existing family grant.
+        return [_lock_path(state, "/", "texts")]
     locks = [(root, "work")]
     # A project may raise its scout limit while the session can only read these locks.
     locks.extend((root, f"scout-{index}") for index in range(ScoutConfig.MAX_LIMIT))
@@ -139,14 +197,15 @@ def checkout_locks(state, root):
 
 def prepare_checkout(state, root, *, default_state=None, common_dir=None, environ=None):
     """Share transfer files for this checkout. Locks keep their existing inodes across runtimes."""
-    roots = checkout_directories(root, common_dir=common_dir, environ=environ)
-    for relative in [Path("."), Path("locks"), *(path.parent for path in roots), *roots]:
+    checkout, family = checkout_directories(root, common_dir=common_dir, environ=environ)
+    directories = [Path("."), Path("locks"), family.parent, family, checkout.parent, checkout]
+    for relative in dict.fromkeys(directories):
         with owned_storage_directory(state / relative, state, default_state, create=True):
             pass
-    for path in checkout_locks(state, root):
+    for path in checkout_locks(state, root, managed=checkout.is_relative_to(family)):
         with _open_lock(path, read_only=True):
             pass
-    return roots
+    return [checkout, family]
 
 
 def weighted_turn(weights, credits):
@@ -206,14 +265,18 @@ def balance_vendor(role, tier, weights):
 
 
 @contextmanager
-def lock(scope, purpose, *, blocking=False, state=None, handoff=False):
+def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None):
     """Yield all locked descriptors so a child can retain the same reservation.
 
     A None scope shares one lock across different host and box mount paths.
     """
     state = state or WORKFLOW_STATE
     path = _lock_path(state, scope, purpose)
-    key = checkout_key() if handoff else ""
+    if managed_key is None and scope is not None and (purpose == "work" or purpose.startswith("scout-")):
+        managed_key = managed_storage_key(Path(scope))
+    if managed_key:
+        path = scratch(state, managed_key) / f".{path.name}"
+    key = checkout_key() if handoff and not managed_key else ""
     wait = 0 if blocking else fcntl.LOCK_NB
     with ExitStack() as locks:
         fd = locks.enter_context(_open_lock(path, read_only=bool(key)))

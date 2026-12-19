@@ -44,7 +44,7 @@ from .launch_options import SPEC, parse_spec
 from .paths import WORKFLOW_STATE, coordinator_path
 from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, preflight,
                               require_sync_coordinator, review_report, run, save_private)
-from .repo_binding import Binding, repository_root, server_identity
+from .repo_binding import Binding, git_dir, repository_root, server_identity
 from .review_navigation import (
     NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
     verify_nav_ledger_for_cleanup, verify_review_navigation,
@@ -54,8 +54,8 @@ from .sessions import SESSION_MARKERS
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
 from .usage import usage_snapshot
-from .workflow_state import (HANDOFF_DIR_ENV, balance_vendor, lock, open_directory, repository_key, scout_slot,
-                             target_lock, task_lock)
+from .workflow_state import (HANDOFF_DIR_ENV, balance_vendor, checkout_storage_key, lock, managed_checkout_key,
+                             open_directory, repository_key, scout_slot, scratch, target_lock, task_lock)
 from . import review_results
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -1415,9 +1415,10 @@ def _inspect(root, binding, adapter, task, config, authors):
                                          execution(config, "reviewer", config.workflow.effective_tier(task.tier),
                                                    task.id, authors))}}
     handoff = os.environ.get(HANDOFF_DIR_ENV)
-    expected_handoff = WORKFLOW_STATE / "workspaces" / repository_key(root)
-    if handoff and Path(handoff) == expected_handoff and expected_handoff.is_dir():
-        result["handoff_directory"] = handoff
+    if handoff:
+        expected_handoff = scratch(WORKFLOW_STATE, checkout_storage_key(root))
+        if Path(handoff) == expected_handoff and expected_handoff.is_dir():
+            result["handoff_directory"] = handoff
     from .plan_sync import describe, tracker_scope
     result["plan_sync"] = describe(root, task, tracker_scope(root, binding, adapter), config)
     from .external_config import model_warnings
@@ -2299,9 +2300,10 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             paths = gw.plan_task_worktrees(root, {branch, task_branch})
             # Family task locks are already held by _start. Reserve both checkouts
             # before either branch or its local evidence can change.
+            common = git_dir(root, common=True)
             for path in sorted(set(paths.values())):
                 locks.enter_context(lock(path, "review-budget"))
-                locks.enter_context(lock(path, "work"))
+                locks.enter_context(lock(path, "work", managed_key=managed_checkout_key(path, common)))
             for name, path in paths.items():
                 if os.path.lexists(path):
                     gw.verify_task_worktree(root, path, name)
@@ -3014,7 +3016,7 @@ def scout_diagnostics(config):
 
 def archive_delegate_reply(root, data):
     reference = save_private("delegate-responses", ".md",
-                             lambda path, _: atomic_write_bytes(path, data, 0o600), checkout_key=repository_key(root))
+                             lambda path, _: atomic_write_bytes(path, data, 0o600), checkout_key=checkout_storage_key(root))
     return str(private_path(reference))
 
 

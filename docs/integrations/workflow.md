@@ -41,6 +41,32 @@ You drive it in plain language: "interview #14", "plan it", "take the next
 task". The skills call `agent-box tracker` and `agent-box workflow` for every
 step that has to be checked.
 
+### Git worktrees
+
+Enable **Workflow → Git worktrees** to allow isolated task checkouts. It is
+off by default. A project can override it with `workflow.worktrees`.
+Use `agent-box workflow begin TASK --worktree` or
+`agent-box workflow resume TASK --worktree` from any checkout in the Git
+family or one of its subdirectories. Plain `begin` uses the current checkout.
+Follow the continuation command from `workflow inspect TASK` to delegate,
+validate and review in the task checkout.
+
+The workflow creates or reuses `<main checkout>/.agent-box/worktrees/<task id>-<slug>`.
+The main checkout is the first worktree listed by Git. A managed worktree must
+be registered under that directory and have the task's `ab/<id>-` branch
+checked out. A matching branch in a user-owned worktree is reported and left
+in place. The workflow creates a self-ignoring `.agent-box/.gitignore`
+containing `*` and preserves the user's Git ignore files. Tracker binding and
+project settings still come from the task checkout's `.agent-box.json` and
+the session's launch options.
+
+Turning off **Git worktrees** blocks new uses of `--worktree`. Active
+checkouts and their evidence remain available through `workflow inspect`.
+Finishing a subtask, pull requests, landing, parallel siblings, pausing and
+cleanup do not support managed worktrees yet. Before those steps, commit the
+work, remove the worktree with `git worktree remove PATH` and continue in a
+single checkout.
+
 ## How work flows
 
 A **parent task** is a deliverable; its **subtasks** are steps small enough to
@@ -450,18 +476,23 @@ transfers. `workflow sync TASK --native` reads the bound tracker and saves the a
 Spawning the sync agent gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
-get writable handoffs under `workspaces/<checkout>` and shared locks, plan sync
+get writable handoffs under `workspaces/<checkout>` and shared locks, Plan sync
 receipts and queued requests under `families/<key>` in the workflow state.
-The Git worktree path keys handoffs, and the Git common directory keys the
-family. Plan sync receipts live in `families/<key>/plan-sync`. Handoffs require
-the host store and its box mount to be outside the checkout. Box recreation
-preserves the configured tracker and storage. For a linked worktree in a box,
-include its Git metadata in the workspace or mount it explicitly (for example,
-`--mount /path/to/main/.git:ro` for read-only Git operations).
-Opening a review writes protected assignment pages, evidence and budget records
-and can require host approval. Global balancing, external transfers, and provider credentials keep their existing
-controls. A local fallback gets the same handoff storage. Connected Remote Control, resumed,
-relocated and independent sessions keep their own permissions.
+Managed task worktrees use `families/<key>/worktrees/<checkout>` for handoffs,
+scratch, work locks and scout slots. The main checkout's family grant covers
+worktrees created after launch. Its box mount already includes them and their
+Git metadata. Handoffs require the host store and its box mount to be outside
+the checkout. Box recreation preserves the configured tracker and storage.
+A box launched separately from a linked worktree needs its Git metadata in
+the workspace or in an explicit mount such as `--mount /path/to/main/.git:ro`
+for read-only Git operations.
+
+Codex workspace-write can require approval for Git metadata writes, including
+`git worktree add`, and for writes to protected validation and review records.
+Global balancing, external transfers, and provider credentials keep their
+existing controls. A local fallback gets the same handoff storage. Connected
+Remote Control, resumed, relocated and independent sessions keep their own
+permissions.
 
 If you authorize all four roles, you can put this example in your personal
 agent instructions, such as `~/.codex/AGENTS.md`. Limit the projects, roles,
@@ -870,6 +901,7 @@ expected. A cleanup failure never undoes the merge or Done.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
+| `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create or reuse a managed task checkout |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
 | `workflow.pause_push` | off | Publish and verify unfinished task branches on an explicit pause |

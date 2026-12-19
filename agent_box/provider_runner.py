@@ -895,7 +895,7 @@ def save_private(kind, suffix, write, *, checkout_key=""):
             return reference
 
 
-def save_failure(metadata, directory=None):
+def save_failure(metadata, directory=None, *, checkout_key=""):
     def write(path, reference):
         streams = {}
         if directory is not None:
@@ -909,7 +909,7 @@ def save_failure(metadata, directory=None):
                                      "truncated": source.stat().st_size > len(data)}
         atomic_write_json(path, {"metadata": {**metadata, "artifact": reference},
                                  "created_at": time.time(), "streams": streams}, 0o600)
-    return save_private("provider-failures", ".json", write)
+    return save_private("provider-failures", ".json", write, checkout_key=checkout_key)
 
 
 def check_settings(route):
@@ -1409,7 +1409,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     from .git_workflow import ORIGINAL_OBJECTS
     from .runtime import provider_transport_environment
     from .herdr import PRIVATE_ENV
-    from .workflow_state import checkout_key, scratch
+    from .workflow_state import checkout_key, managed_storage_key, scratch
     try:
         setup = "provider configuration"
         env = builtin_environment(os.environ)
@@ -1417,7 +1417,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         setup = "agent proxy settings or workspace proxy handoff"
         env = provider_transport_environment(api_config, env)
         setup = "workflow scratch directory"
-        key = checkout_key()
+        managed_key = managed_storage_key(Path(root))
+        key = managed_key or checkout_key()
         workdir = scratch(WORKFLOW_STATE, key) if key else None
     except (AgentBoxError, OSError, ValueError):
         # None of these shared inputs can be repaired by a provider switch.
@@ -1555,7 +1556,8 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 metadata[name + "_bytes"] = os.fstat(stream.fileno()).st_size if stream is not None else None
             metadata["result_bytes"] = result.stat().st_size if not json_reply and result.exists() else None
             try:
-                metadata["artifact"] = save_failure(metadata, None if anonymous or role == "sync" else output_directory)
+                metadata["artifact"] = save_failure(metadata, None if anonymous or role == "sync" else output_directory,
+                                                    checkout_key=managed_key or "")
             except (OSError, AgentBoxError):
                 metadata.update(artifact=None, diagnostic_error="cannot persist private diagnostic")
             exc.diagnostic = metadata

@@ -264,7 +264,7 @@ def bound_workflow_checkout(config, root):
 
 
 def codex_workflow_storage(config, rest, cwd, source, *, destination=None, default_state=None, environ=None, checkout=..., common_dir=None, writable=True):
-    """Add local handoff storage only to sessions that start in this checkout."""
+    """Grant checkout handoffs and family storage, including future managed worktrees."""
     if not host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True):
         return []
     from .provider_runner import prune_delegate_responses
@@ -1808,7 +1808,7 @@ def box_workflow_seed(binds, workspace, config, *, scoped_handoffs=True):
     return resolved if resolved == WORKFLOW_STATE.resolve() and not read_only else None
 
 
-def workflow_mount_source(binds, cwd, checkout):
+def workflow_mount_source(binds, cwd, checkout, *, environ=None):
     from .repo_binding import BINDING_FILE
     state = CONTAINER_WORKFLOW_STATE
     source, read_only = binds.get(state, (None, True))
@@ -1834,8 +1834,12 @@ def workflow_mount_source(binds, cwd, checkout):
     children = [(dst, src, ro) for dst, (src, ro) in binds.items() if dst != state and dst.is_relative_to(state)
                 and (ro or src != source / dst.relative_to(state))]
     if children:
-        handoffs = [state / rel for rel in workflow_state.checkout_directories(root, common_dir=git_paths[-1])]
-        locks = workflow_state.checkout_locks(state, root)
+        try:
+            handoff, family = workflow_state.checkout_directories(root, common_dir=git_paths[-1], environ=environ)
+        except (AgentBoxError, OSError, RuntimeError):
+            return None
+        handoffs = [state / handoff, state / family]
+        locks = workflow_state.checkout_locks(state, root, managed=handoff.is_relative_to(family))
         for dst, src, ro in children:
             if any(dst.is_relative_to(path) or path.is_relative_to(dst) for path in handoffs):
                 return None
@@ -1869,10 +1873,10 @@ done"""
 def box_workflow_storage(config, rest, spec, cwd, git_env):
     checkout = running_box_checkout(spec.name, cwd, git_env)
     source, _ = spec.binds.get(CONTAINER_WORKFLOW_STATE, (None, True))
-    writable = workflow_mount_source(spec.binds, cwd, checkout) is not None
+    writable = workflow_mount_source(spec.binds, cwd, checkout, environ=git_env) is not None
     return codex_workflow_storage(config, rest, cwd, source, destination=CONTAINER_WORKFLOW_STATE,
                                   checkout=checkout[0] if checkout else None, common_dir=checkout[-1] if checkout else None,
-                                  writable=writable)
+                                  environ=git_env, writable=writable)
 
 
 def agy_workflow_git(config, cwd, environment, *, spec=None):
@@ -6185,7 +6189,7 @@ def _host_main(
             roots = codex_workflow_storage(config, rest, workspace.cwd, state,
                                            default_state=workspace.cwd / local / "workflow", environ=env)
             if roots and not remote:
-                env["AGENT_BOX_WORKFLOW_STATE"] = os.path.commonpath(roots)
+                env["AGENT_BOX_WORKFLOW_STATE"] = str(state.resolve())
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         desktop_created = desktop_launch(config, agent, rest)

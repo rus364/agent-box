@@ -7,12 +7,12 @@ from contextlib import chdir
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import git_workflow as gw, workflow, workflow_state
+from agent_box import git_workflow as gw, provider_runner, text_delivery, workflow, workflow_state
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker.core import Task
-from workflow_fixtures import BINDING, clone, repository
+from workflow_fixtures import BINDING, candidate, clone, managed_runner, repository
 
 
 class ManagedWorktreeTests(unittest.TestCase):
@@ -243,6 +243,32 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertNotEqual(gw.head_sha(self.root), tip)
         self.assertEqual(workflow.read_evidence(child_root, child)["child_start"]["head"], tip)
         self.assertEqual(gw.current_branch(parent), "ab/7-parent")
+
+    def test_managed_worker_receives_the_task_checkout_and_archives_its_reply_there(self):
+        """Delegating from a subdirectory uses the task root for both the scoped CLI and its reply archive."""
+        target = Path(self.begin()["worktree"]["path"])
+        sub = target / "sub"
+        sub.mkdir()
+        brief = self.directory / "brief.md"
+        brief.write_text("Update the assigned file.")
+        self.config._session_container = False
+        route = candidate("agy", "claude-sonnet-5-5-low", "default")
+        self.config.workflow.worker.models = [route]
+        with (
+            patch.object(provider_runner, "WORKFLOW_STATE", self.state),
+            patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"),
+            patch.object(workflow, "candidates", return_value={**route, "fallbacks": []}),
+            patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: "Worker report")) as run,
+        ):
+            result = self.dispatch("delegate", "7", "--role", "worker", "--managed", "--brief", str(brief),
+                                   "--write-path", "change.py", cwd=sub)
+        self.assertEqual(run.call_args.args[2], target)
+        self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["change.py"]})
+        self.assertTrue(run.call_args.kwargs["work_fds"])
+        reply = Path(result["response_path"])
+        storage = self.state / workflow_state.family_directory(self.root) / "worktrees" / workflow_state.repository_key(target)
+        self.assertEqual(reply.parent, storage / "delegate-responses")
+        self.assertEqual(reply.read_text(), "Worker report")
 
     def test_inspect_points_at_the_task_checkout_and_validation_stays_there(self):
         """An active task keeps its checkout and validation after the setting is disabled."""

@@ -17,12 +17,12 @@ from .atomicio import atomic_write_bytes, atomic_write_json
 from .config import effective_config
 from .errors import AgentBoxError
 from .paths import WORKFLOW_TEXTS
-from .workflow_state import checkout_key, lock, open_directory, scratch, storage_directories
+from .workflow_state import CHECKOUT_KEY, checkout_key, lock, open_directory, scratch, storage_directories
 
 
 PAGE_BYTES = 4096
 METADATA_BYTES = 2048
-IDENTIFIER = re.compile(r"(?:(?P<checkout>[0-9a-f]{24})-)?[0-9a-f]{16}")
+IDENTIFIER = re.compile(rf"(?:(?P<checkout>{CHECKOUT_KEY})-)?[0-9a-f]{{16}}")
 
 
 def reader_bytes():

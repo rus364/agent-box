@@ -7,7 +7,7 @@ from .atomicio import atomic_write_bytes
 from .errors import AgentBoxError
 from . import text_delivery
 from .workflow_behavior import instructions
-from .workflow_state import scout_slot, scratch
+from .workflow_state import managed_storage_key, scout_slot, scratch
 
 
 def compact(text, config, root, *, label, budget=None, protected=()):
@@ -44,7 +44,7 @@ def compact(text, config, root, *, label, budget=None, protected=()):
         raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: {context}; required outcome/finding lines exceed the summary budget; "
                             "original retained. Stop and tell the user.")
     text_delivery.require_store(config)
-    store = scratch(workflow.WORKFLOW_STATE)
+    store = scratch(workflow.WORKFLOW_STATE, managed_storage_key(root))
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     selected = workflow.candidates(config, "scout", None)
     # Temporary pages disappear after the synchronous run; original evidence has its existing retention.

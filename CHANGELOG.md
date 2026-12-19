@@ -71,6 +71,12 @@
   and journal entries bypass Bash permission limits. Preserve safe refusal
   diagnostics and available report evidence during interrupted sync recovery.
 
+- **Workflow → Git worktrees** lets `workflow begin TASK --worktree` and
+  `workflow resume TASK --worktree` create or reuse an isolated task checkout.
+  The setting defaults to off. Main-checkout sessions can delegate from a
+  task worktree through the existing family storage grant and box mounts.
+  [Git worktrees](docs/integrations/workflow.md#git-worktrees)
+
 - Linked worktrees now share workflow task, target, description and Plan sync
   record locks, plus Plan sync receipts. Existing checkout-scoped receipts
   remain on disk outside the active store. Stop running workspaces and

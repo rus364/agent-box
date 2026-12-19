@@ -174,11 +174,22 @@ the revision check and write. A sandboxed native sync locks a prepared lock file
 read-only; where that is impossible, it relies on the revision check alone.
 Syncs updating different destinations can proceed independently.
 
-Host and box handoffs keep their checkout lock inodes. A scoped Codex launch
-adds the family directory inside the existing workflow-state mount so it can
-create family locks as needed. It grants the checkout handoff
-directory separately. Workflow takes exclusive family locks on writable
-descriptors, including on NFS.
+A scoped Codex launch grants its checkout handoff directory and its Git
+family directory inside the existing workflow-state mount. Workflow takes
+exclusive family locks on writable descriptors, including on NFS. Ordinary
+handoff locks coordinate through the pre-created checkout lock inode and an
+exclusive lock inside the checkout's grant.
+
+Managed task worktrees keep handoffs, execution scratch and work and scout
+locks in `families/<family key>/worktrees/<checkout key>`. The Git common
+directory keys the family. Each worktree path has its own checkout key.
+The main checkout's family grant covers worktrees created after launch, so
+their locks can be created on first use. Scoped and unscoped callers take the
+same managed checkout lock and can pass it to a managed child. User-owned
+worktrees keep their separate checkout storage. Validation evidence, review
+inputs, receipts and budgets retain their protected paths keyed by checkout.
+A main-checkout box already mounts both the task worktree files and their Git
+metadata at the same host paths.
 
 Contention names the holder and its operation when the lock has a holder
 note. Managed providers, scoped tool servers and tracker write subprocesses

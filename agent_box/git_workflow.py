@@ -73,8 +73,9 @@ def offline_reads(enabled=True):
 
 
 def _run(args: list[str], cwd: Path | str | None=None, timeout: float=10, *,
-         text: bool=True, stdout=subprocess.PIPE, offline=False, input=None) -> subprocess.CompletedProcess:
-    env = {**os.environ, **ORIGINAL_OBJECTS, "GIT_TERMINAL_PROMPT": "0"}
+         text: bool=True, stdout=subprocess.PIPE, offline=False, input=None,
+         environ=None) -> subprocess.CompletedProcess:
+    env = {**(os.environ if environ is None else environ), **ORIGINAL_OBJECTS, "GIT_TERMINAL_PROMPT": "0"}
     offline = offline or _OFFLINE_READS.get()
     if offline:
         env.update(_OFFLINE_ENV)
@@ -317,9 +318,10 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False)
     return {**change, "status": "diverged", "preview": preview, "message": message}
 
 
-def git(root, *args, timeout=30, raw=False, stdout=subprocess.PIPE):
+def git(root, *args, timeout=30, raw=False, stdout=subprocess.PIPE, environ=None):
     try:
-        result = _run(["git", *map(str, args)], cwd=root, timeout=timeout, text=not raw, stdout=stdout)
+        options = {} if environ is None else {"environ": environ}
+        result = _run(["git", *map(str, args)], cwd=root, timeout=timeout, text=not raw, stdout=stdout, **options)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Git operation failed: {type(exc).__name__}") from None
     if result.returncode:
@@ -726,9 +728,9 @@ def remote_branch_head(root, branch):
     return state.branch_sha if state.branch_exists else None
 
 
-def worktree_inventory(root):
+def worktree_inventory(root, *, environ=None):
     """The first porcelain record is the main worktree, even from a linked checkout."""
-    rows = os.fsdecode(git(root, "worktree", "list", "--porcelain", "-z", raw=True))
+    rows = os.fsdecode(git(root, "worktree", "list", "--porcelain", "-z", raw=True, environ=environ))
     worktrees = {}
     main = None
     for record in filter(None, rows.split("\0\0")):
