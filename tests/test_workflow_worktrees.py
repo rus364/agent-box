@@ -452,7 +452,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         command = ("validate", "7", "--", sys.executable, "-c",
                    "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker))
         for args in (command, ("review", "7"), ("review", "7", "--result", "answer.md"),
-                     ("review-budget", "7", "--limit", "9", "--reason", "user decision")):
+                     ("review-budget", "7", "--limit", "9", "--reason", "user decision"),
+                     ("sync", "7", "--managed")):
             with self.subTest(args=args), self.assertRaises(AgentBoxError) as failure:
                 self.dispatch(*args)
             self.assertIn(continuation, str(failure.exception))

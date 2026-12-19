@@ -3625,7 +3625,10 @@ def dispatch(args):
                              args.round, reconcile=args.reconcile)
     if args.command == "sync":
         from .plan_sync import run as sync
-        return sync(root, binding, adapter, config, adapter.get(args.task), args.event,
+        task = adapter.get(args.task)
+        # Plan sync pins and reads the commit of the checkout it runs in.
+        require_task_checkout(root, task)
+        return sync(root, binding, adapter, config, task, args.event,
                     native=args.native, managed=args.managed, result_file=args.result, reconcile_file=args.reconcile,
                     provider=args.provider)
     if args.command == "delegate":
