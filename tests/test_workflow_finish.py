@@ -957,6 +957,25 @@ class TransitionReadTests(LandingCase):
             else:
                 self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
+    def test_task_alias_cannot_bypass_the_lock_for_finish_or_land_merge(self):
+        """A qualified issue number cannot bypass a sync holding the canonical task lock."""
+        alias = "owner/repo#7"
+        self.adapter.get.side_effect = {alias: self.parent, self.parent.id: self.parent}.__getitem__
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        base_head = gw.local_branch_head(self.root, "main")
+        with workflow.task_lock(self.root, self.parent.id, "plan sync"):
+            for arguments in (["finish", alias], ["land", alias, "merge"]):
+                with self.subTest(arguments=arguments):
+                    self.adapter.get.reset_mock()
+                    with self.assertRaisesRegex(AgentBoxError, "canonical task ID '7'"):
+                        self.dispatch(arguments)
+                    self.adapter.get.assert_called_once_with(alias)
+            self.adapter.get.reset_mock()
+            self.assertEqual(self.dispatch(["land", alias, "inspect"])["task"], self.parent.id)
+            self.adapter.get.assert_called_once_with(alias)
+        self.assertEqual(gw.local_branch_head(self.root, "main"), base_head)
+        self.adapter.set_state.assert_not_called()
+
     def test_finish_and_local_land_have_one_locked_task_tree_scope_read(self):
         """Unused dispatch reads add round trips without making locked acceptance fresher."""
         workflow.save_evidence(self.root, self.parent, self.saved)

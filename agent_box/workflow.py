@@ -2478,6 +2478,12 @@ def parser():
     return p
 
 
+def _require_canonical_task_id(task, requested_id):
+    """An alias cannot authorize mutations under a different task lock."""
+    if task.id != requested_id:
+        raise AgentBoxError(f"Rerun with the canonical task ID {task.id!r}")
+
+
 def landing(args, root, config, adapter, *, binding=None):
     if args.command == "land" and args.action == "inspect":
         return _landing(args, root, config, adapter)
@@ -2497,6 +2503,8 @@ def _landing(args, root, config, adapter):
     # waiting, so reserving the destination after the locked read cannot deadlock.
     with lock(root, "review-budget"), lock(root, "work"), contextlib.ExitStack() as reserved:
         task = adapter.get(args.task)
+        if args.command != "land" or args.action != "inspect":
+            _require_canonical_task_id(task, args.task)
         if args.command == "land" and (args.action == "cleanup" or merge and task.state == "Done"):
             # Merging is idempotent, and a Done parent has only its branches left
             # to release; each deletion proves integration for itself.
@@ -2534,6 +2542,7 @@ def _finish(root, config, adapter, task_id):
     # after the locked task read cannot deadlock and spends no extra tracker read.
     with lock(root, "review-budget"), lock(root, "work"), contextlib.ExitStack() as target:
         task = adapter.get(task_id)
+        _require_canonical_task_id(task, task_id)
         if task.parent and task.state == "Done":
             # An integrated subtask only has its branch left to release.
             parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
