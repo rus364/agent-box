@@ -204,7 +204,7 @@ and non-scoped managed CLIs can read the live checkout. Use the hash-bound
 review evidence and the recorded commit for authoritative source. Scouts
 can read a moving checkout alongside workers. The coordinator verifies
 their advisory findings. Review uses separate round and result locks, and
-[Plan sync](#plan-sync) has its own lock.
+[Plan sync](#plan-sync) uses the repository family's task lock.
 
 ## Models and routing
 
@@ -450,11 +450,14 @@ transfers. `workflow sync TASK --native` reads the bound tracker and saves the a
 Spawning the sync agent gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
-get writable handoffs and plan sync records under `workspaces/<checkout>` and
-`plan-sync/<checkout>` in the workflow state directory. Handoffs require both the host store and its box mount to be outside the checkout.
-Box recreation for a resumed session preserves its configured tracker and storage, including an explicitly chosen checkout-local store. The resolved Git worktree path identifies the checkout. A new bound clone at the same path
-reuses its handoffs, saved reports and plan sync history. For a linked worktree in a box, include its Git metadata
-in the workspace or mount it explicitly (for example, `--mount /path/to/main/.git:ro` for read-only Git operations).
+get writable handoffs under `workspaces/<checkout>` and shared locks, plan sync
+receipts and queued requests under `families/<key>` in the workflow state.
+The Git worktree path keys handoffs, and the Git common directory keys the
+family. Plan sync receipts live in `families/<key>/plan-sync`. Handoffs require
+the host store and its box mount to be outside the checkout. Box recreation
+preserves the configured tracker and storage. For a linked worktree in a box,
+include its Git metadata in the workspace or mount it explicitly (for example,
+`--mount /path/to/main/.git:ro` for read-only Git operations).
 Opening a review writes protected assignment pages, evidence and budget records
 and can require host approval. Global balancing, external transfers, and provider credentials keep their existing
 controls. A local fallback gets the same handoff storage. Connected Remote Control, resumed,
@@ -730,7 +733,9 @@ tracker, then archive the indicated file privately outside `plan-sync`.
 Leave it in place if the outcome is uncertain.
 The last task read before a journal entry must still match the authorized
 task. This cannot prevent concurrent edits after that read. Writes require
-an open task and description edits require a matching revision. Edits must preserve checklist
+an open task and description edits require a matching revision. Updates to
+one destination task serialize across linked worktrees. If the revision has
+changed, reread the destination before preparing the update again. Edits must preserve checklist
 length, checkbox states in order, completed item text, its enclosing
 Markdown headings and list labels (including pending parent checkboxes),
 and the link definitions they reference. A same-line code example can quote a reference label.
@@ -766,13 +771,14 @@ the role. The reason omits tool inputs and provider error text.
 If the launcher is killed while a provider or tracker child is active,
 `workflow inspect` can read surviving receipts and safe tool diagnostics.
 A missing receipt still leaves the write outcome uncertain and the run stays
-`RUNNING`. The checkout's `sync` lock serializes managed runs, native
-issuance, result submission and reconciliation while workers, reviews and
-validation can proceed. Managed provider and tracker children retain that lock
-after launcher loss, and a pending record guards the task until submission or
-reconciliation. Automatic requests from begin, resume, finish and landing take
-only a short record lock, so they are saved even while another sync runs. Stop or await the
-sync agent and reread affected tasks before `workflow sync TASK --reconcile FILE`.
+`RUNNING`. The family's task lock covers managed runs, native issuance,
+result submission and reconciliation for that task. Managed provider and
+tracker children retain it after launcher loss. A pending receipt guards
+against a rerun after the lock is released. Automatic requests take a short
+record lock and queue behind a pending run of the same task. A later run
+clears the queue only if its recorded commit includes the queued commit.
+Stop or await the sync agent and reread affected tasks before
+`workflow sync TASK --reconcile FILE`.
 Reconciliation retains diagnostics and any saved final report, including an
 available final capture from a lost launcher. Routes with launcher-supplied
 credentials keep raw captures anonymous, so their report recovery requires a

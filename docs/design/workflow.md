@@ -153,8 +153,8 @@ branch locks. Separate clones have separate locks. Tracker revisions still
 guard competing writes across clones, and lifecycle always comes from the
 tracker. Workflow takes task locks first, in ID order when starting a subtask
 also claims its parent. A finish or merge reserves its target branch after
-reading the task under the checkout locks. Every workflow lock except the short
-record lock is taken without waiting, so this order cannot deadlock.
+reading the task under the checkout locks. The task, target and checkout work
+locks fail immediately on contention.
 
 Begin, finish, approval, PR creation, landing and Plan sync reserve the task.
 A child finish reserves the parent branch, and a local or GitHub merge
@@ -163,11 +163,14 @@ Work, scout slots, validation, review rounds and handoffs stay with the
 checkout because they use its working tree or evidence. Plan sync reads its
 recorded commit, so it can run while a different task uses that checkout.
 Automatic scheduling uses a short task-specific record lock and preserves a
-pending run with a queued request.
+pending run with a queued request. The next run clears the request only if its
+recorded commit includes the queued commit. Description updates wait on a
+separate family lock per destination task through the revision check and write.
+Syncs updating different destinations can proceed independently.
 
 Host and box handoffs keep their checkout lock inodes. A scoped Codex launch
 adds the family directory inside the existing workflow-state mount so it can
-create task and target locks as needed. It grants the checkout handoff
+create family locks as needed. It grants the checkout handoff
 directory separately. Workflow takes exclusive family locks on writable
 descriptors, including on NFS.
 
@@ -212,9 +215,10 @@ recorded commit, or verify the affected tracker text and record recovery with `-
   verified initial provider rejection. Exhausting those candidates leaves the
   event REQUIRED. A configuration refusal before work stops selection and also
   leaves the event REQUIRED. Possible tracker writes require reconciliation.
-  Records are keyed by checkout, tracker binding (including recursive scope
-  and GitHub repository) and task ID. Rebinding preserves the previous
-  project's record separately. `--reconcile FILE` updates only the local plan sync record
+  Receipts and queued requests live under `families/<key>/plan-sync` in the
+  workflow state. They are keyed by Git common directory, tracker binding
+  (including recursive scope and GitHub repository) and task ID. Rebinding
+  preserves the previous project's receipt. `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
   head. A managed run may send an oversized report to the effective scout.
   Recovery can send only the new file. It gets the full delivery budget,

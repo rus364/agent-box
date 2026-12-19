@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+from contextlib import nullcontext
 from dataclasses import asdict
 from functools import cache
 from pathlib import Path
@@ -14,7 +15,7 @@ from ..config import effective_config
 from .. import migrations
 from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
-from ..repo_binding import BINDING_FILE, Binding, repository_root, server_identity, write_setup
+from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_setup
 from .audit import audit_project
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, DescriptionConflict,
                    Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
@@ -184,6 +185,16 @@ def context(provider=None, require_binding=False, adoption=None):
     if require_binding and binding is None:
         raise TrackerError("This operation needs a repository binding; run ab-setup")
     return make_adapter(binding, provider), binding, root
+
+
+def _in_git_checkout(root):
+    if root is None:
+        return False
+    try:
+        repository_root(root, require_inside=True)
+    except NoWorktree:
+        return False
+    return True
 
 
 def move_journal(root):
@@ -563,36 +574,39 @@ def dispatch(args):
                 "items": [{key: item[key] for key in ("index", "checked", "text")}
                           for item in checkboxes(task.description)]}
     if args.command == "claim":
-        import contextlib
-        from ..repo_binding import git_dir
         from ..workflow_state import lock, task_lock
-        try:
-            git_dir(root, common=True)
-            # The task lock spans linked worktrees; the checkout lock keeps older runtimes out.
-            family = task_lock(root, task.id, "claim")
-        except AgentBoxError:
-            # A binding outside Git has no repository family to share.
-            family = contextlib.nullcontext()
-        with family, lock(root, "claim"):
+
+        reservation = task_lock(root, task.id, "claim") if _in_git_checkout(root) else lock(root, "claim")
+        with reservation:
             task, _ = claim(adapter, task.id, args.resume)
             return task
     if args.command == "update":
-        if args.revision is not None and (not task.revision or task.revision != args.revision):
-            raise TrackerError("Task changed since that revision; reread tracker get before updating", "conflict")
-        fields = {name: value for name in ("title", "priority") if (value := getattr(args, name)) is not None}
-        if args.description_file:
-            fields["description"] = text_file(args.description_file)
-            # Empty input is a failed heredoc or pipe far more often than an intent to erase.
-            if not fields["description"].strip():
-                raise TrackerError("Refusing to replace the description with empty text; nothing was written")
-            if sync and sync_progress(fields["description"]) != sync_progress(task.description):
-                raise TrackerError("Plan sync must preserve checklist progress and completed requirements", "conflict")
-            if fields["description"] == task.description:
-                del fields["description"]
-        if not fields:
-            raise TrackerError("No changes requested")
-        args.adapter_called = True
-        return adapter.update(task, fields)
+        from ..workflow_state import description_update_lock
+
+        guarded = bool(args.description_file) and _in_git_checkout(root)
+        # Reading stdin can take arbitrarily long and does not need the destination lock.
+        description = text_file(args.description_file) if guarded else None
+        reservation = description_update_lock(root, task.id) if guarded else nullcontext()
+        with reservation:
+            # The authorized snapshot may have changed while another writer held the lock.
+            if guarded and adapter.get(task.id) != task:
+                raise TrackerError("Task changed; reread tracker get before updating", "conflict")
+            if args.revision is not None and (not task.revision or task.revision != args.revision):
+                raise TrackerError("Task changed since that revision; reread tracker get before updating", "conflict")
+            fields = {name: value for name in ("title", "priority") if (value := getattr(args, name)) is not None}
+            if args.description_file:
+                fields["description"] = text_file(args.description_file) if description is None else description
+                # Empty input is a failed heredoc or pipe far more often than an intent to erase.
+                if not fields["description"].strip():
+                    raise TrackerError("Refusing to replace the description with empty text; nothing was written")
+                if sync and sync_progress(fields["description"]) != sync_progress(task.description):
+                    raise TrackerError("Plan sync must preserve checklist progress and completed requirements", "conflict")
+                if fields["description"] == task.description:
+                    del fields["description"]
+            if not fields:
+                raise TrackerError("No changes requested")
+            args.adapter_called = True
+            return adapter.update(task, fields)
     if args.command == "state":
         if args.reason is not None and (not args.reason.strip() or args.state != "Done"):
             raise TrackerError("A reason records closing a task without implementation; "

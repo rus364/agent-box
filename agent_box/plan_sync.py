@@ -530,12 +530,16 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     with sync_record_lock(root, task.id):
         if workflow.gw.head_sha(root) != head:
             raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
+        queued = queued_request(root, task, scope)
+        queued_head = queued.get("head") if queued else None
+        covers_queued = (isinstance(queued_head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", queued_head)
+                         and (queued_head == head or workflow.gw._is_ancestor(root, queued_head, head)))
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)
         save(root, task, scope, result)
-        # This run starts at the current head, so it covers any queued request.
-        clear_queued(root, task, scope)
+        if covers_queued:
+            clear_queued(root, task, scope)
     if route:
         from .delegation import bootstrap
         return {**result, "launch": "native", "profile": next(iter(route["native"].values())),

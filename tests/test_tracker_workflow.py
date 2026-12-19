@@ -2,12 +2,17 @@
 import importlib
 import io
 import json
+import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock, patch
+
+from workflow_fixtures import BINDING, repository
 
 
 class TrackerWorkflowTests(unittest.TestCase):
@@ -33,6 +38,82 @@ class TrackerWorkflowTests(unittest.TestCase):
                      redirect_stdout(output):
                     self.assertEqual(cli.main(["claim", "1", "--resume"]), 0)
                 self.assertEqual(json.loads(output.getvalue()), replace(task, state="In progress").to_dict())
+
+    def test_claims_for_different_tasks_overlap_in_one_checkout(self):
+        """Claims reserve their own task without blocking a second task in the same checkout."""
+        from agent_box import workflow_state
+        from agent_box.errors import AgentBoxError
+        from agent_box.tracker import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repository(tmp, remote=False)
+            tasks = {ident: self.core().Task(ident, BINDING.project, ident, state="Ready") for ident in ("1", "2")}
+            adapter = Mock()
+            adapter.get.side_effect = tasks.__getitem__
+            adapter.subtree.return_value = [BINDING.project]
+            adapter.identity.return_value = {"id": "7"}
+
+            def claim_task(ident):
+                return cli.dispatch(cli.parser().parse_args(["claim", ident]))
+
+            def assign(task, fields):
+                with self.assertRaisesRegex(AgentBoxError, rf"task {task.id} is held by task {task.id} \(claim\)"):
+                    with workflow_state.task_lock(root, task.id, "test"):
+                        self.fail("The claim released its task before recording the assignment")
+                if task.id == "1":
+                    self.assertEqual(claim_task("2").state, "In progress")
+                return replace(task, **fields)
+
+            adapter.update.side_effect = assign
+            adapter.set_state.side_effect = lambda task, state: replace(task, state=state)
+            with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
+                 patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"):
+                self.assertEqual(claim_task("1").state, "In progress")
+            self.assertEqual([call.args[0].id for call in adapter.update.call_args_list], ["1", "2"])
+
+    def test_description_update_waits_only_for_its_destination_across_worktrees(self):
+        """A waiting update rejects a stale revision without delaying another destination."""
+        from agent_box import git_workflow, workflow_state
+        from agent_box.tracker import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repository(tmp, remote=False)
+            linked = Path(tmp) / "linked"
+            git_workflow.git(root, "worktree", "add", "--detach", str(linked), "main")
+            body = Path(tmp) / "description.md"
+            body.write_text("Replacement")
+            tasks = {ident: self.core().Task(ident, BINDING.project, ident, state="Ready", revision="old")
+                     for ident in ("1", "2")}
+            reading_destination = Event()
+            adapter = Mock()
+            adapter.subtree.return_value = [BINDING.project]
+            adapter.update.side_effect = lambda task, fields: replace(task, **fields)
+
+            def read(ident):
+                task = tasks[ident]
+                if ident == "1":
+                    reading_destination.set()
+                return task
+
+            def update(ident):
+                args = cli.parser().parse_args(["update", ident, "--revision", "old", "--description-file", str(body)])
+                return cli.dispatch(args)
+
+            adapter.get.side_effect = read
+            with patch.object(cli, "context", return_value=(adapter, BINDING, linked)), \
+                 patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"), \
+                 patch.dict(os.environ, AGENT_BOX_SYNC_PARENT=""), ThreadPoolExecutor(max_workers=2) as pool:
+                with workflow_state.description_update_lock(root, "1"):
+                    waiting = pool.submit(update, "1")
+                    self.assertTrue(reading_destination.wait(timeout=5))
+                    other = pool.submit(update, "2").result(timeout=5)
+                    self.assertEqual(other.description, "Replacement")
+                    with self.assertRaises(TimeoutError):
+                        waiting.result(timeout=0.1)
+                    tasks["1"] = replace(tasks["1"], revision="fresh", description="First update")
+                with self.assertRaisesRegex(cli.TrackerError, "Task changed"):
+                    waiting.result(timeout=5)
+            adapter.update.assert_called_once_with(tasks["2"], {"description": "Replacement"})
 
     def test_untiered_readiness_claim_resume_and_completion_preserve_labels(self):
         """Ordinary tracker lifecycle operations must never invent a routing tier."""

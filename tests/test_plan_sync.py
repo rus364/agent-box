@@ -763,6 +763,31 @@ class PlanSyncTests(WorkflowCase):
             self.run_workflow("sync", "1", "--event", "after", "--managed")
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "UNCHANGED")
 
+    def test_sync_consumes_only_queued_requests_covered_by_its_commit(self):
+        """A queued descendant stays visible after a run at an older commit completes."""
+        settings = self.config.workflow.sync
+        settings.policy = "always"
+        settings.events = ["plan"]
+        gw = workflow.gw
+        earlier = gw.head_sha(self.root)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
+        later = gw.head_sha(self.root)
+
+        for queued_head, running_head, covered in ((later, later, True), (earlier, later, True), (later, earlier, False)):
+            with self.subTest(queued_head=queued_head, running_head=running_head):
+                gw.git(self.root, "switch", "--detach", queued_head)
+                plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR"})
+                queued = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "plan")["queued"]
+                plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED"})
+                gw.git(self.root, "switch", "--detach", running_head)
+                with patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
+                                                                   "diagnostics": {"usage": None}}):
+                    result = self.run_workflow("sync", "1", "--managed")
+                self.assertEqual(result["head"], running_head)
+                self.assertEqual(result["status"], "UNCHANGED")
+                self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), None if covered else queued)
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result if covered else queued)
+
     def test_initial_quota_rejections_reach_the_first_working_sync_without_reconciliation(self):
         """An exhausted API opens the next configured route, even when two models share its quota."""
         first = candidate("claude", "one", "high")

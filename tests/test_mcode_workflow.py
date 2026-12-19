@@ -571,6 +571,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             stdout, stderr = io.StringIO(), io.StringIO()
             with patch.dict(os.environ, env, clear=True), \
                     patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")), \
+                    patch.object(cli, "_in_git_checkout", return_value=False), \
                     patch.multiple(cli.sys, stdin=io.StringIO(input), stdout=stdout, stderr=stderr):
                 code = cli.main(cmd[2:])
             return Mock(returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue())

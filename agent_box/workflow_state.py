@@ -290,6 +290,11 @@ def sync_record_lock(root, task, *, state=None):
     return _family_lock(root, "sync-record", task, task, "plan sync record", blocking=True, state=state)
 
 
+def description_update_lock(root, task, *, state=None):
+    """Keep the revision check and replacement together for a shared tracker task."""
+    return _family_lock(root, "description", task, task, "tracker description update", blocking=True, state=state)
+
+
 @contextmanager
 def scout_slot(scope, limit):
     """Independent read-only scouting can overlap without sharing a worker slot."""
