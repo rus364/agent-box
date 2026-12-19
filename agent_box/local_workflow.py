@@ -139,8 +139,15 @@ def _operate(args, root, config, adapter, task):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
     if gw.local_branch_head(root, base) != (base_head if integrated or warning else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
-    publication = _publish(root, task, base, task_head, reviewed_fork, url,
-                           task_branch=branch if managed else None, unadvanced_base=base_head if warning else None)
+    live = (gw._live_local_base(root, base, url)
+            if integrated and url is not None and gw.local_branch_head(root, base) != task_head else None)
+    if live and live != task_head and gw._is_ancestor(root, task_head, live):
+        # Another parent landed on top of this one before its Done write; origin already carries it.
+        publication = {"status": "published", "pushed": False, "head": live}
+    else:
+        publication = _publish(root, task, base, task_head, reviewed_fork, url,
+                               task_branch=branch if managed else None,
+                               unadvanced_base=base_head if warning else None)
     adapter.set_state(task, "Done")
     result = {"task": task.id, "state": "Done", "integrated_head": task_head,
               "merge": {"base": base, "head": task_head}, "publication": publication}
