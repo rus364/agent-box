@@ -195,11 +195,11 @@ class LocalLandTests(LandingCase):
         workflow.save_evidence(self.root, self.parent, self.saved)
         original_publish = local_workflow._publish
 
-        def publish(*args):
+        def publish(*args, **kwargs):
             with self.assertRaisesRegex(AgentBoxError, "Another local review-budget"):
                 workflow.start_review(self.root, BINDING, self.parent, 3,
                                         "too-late", self.saved["scope"], "managed")
-            return original_publish(*args)
+            return original_publish(*args, **kwargs)
 
         with patch.object(local_workflow, "_publish", publish):
             result = self.dispatch(["land", "7", "merge"])
@@ -1087,6 +1087,151 @@ class LocalPushTests(LandingCase):
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
         return hook
+
+    def test_managed_land_fast_forwards_and_publishes_a_clean_user_base_in_place(self):
+        """The user checkout receives the accepted tree on its existing branch."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        self.config.workflow.auto_push = True
+        self.config.workflow.cleanup_local_branches = True
+
+        result = self.dispatch(["land", "7", "merge"])
+
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual(result["publication"]["status"], "published")
+        self.assertIn("Preserving the current branch", result["cleanup"]["local"]["reason"])
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["head"])
+        self.assertEqual((user_checkout / "change.py").read_text(), "value = 1\n")
+        self.assertEqual(gw.worktree_changes(user_checkout), [])
+        self.assertEqual(self.remote_head(), self.saved["head"])
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+
+    def test_managed_land_updates_an_unoccupied_base_without_touching_the_user_checkout(self):
+        """An unoccupied base can advance even when the user's unrelated branch has edits."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        gw.git(user_checkout, "switch", "-c", "unrelated")
+        note = user_checkout / "note.txt"
+        note.write_text("user edit\n")
+        self.config.workflow.worktrees = False
+
+        result = self.dispatch(["land", "7", "merge"])
+
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual(gw.local_branch_head(self.root, "main"), self.saved["head"])
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(gw.current_branch(user_checkout), "unrelated")
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
+        self.assertEqual(note.read_text(), "user edit\n")
+        self.assertEqual(self.remote_head(), self.saved["base_head"])
+
+    def test_managed_land_publishes_with_a_dirty_user_base_and_reports_it_behind(self):
+        """A publish-only landing preserves a dirty checkout, including an obstructing untracked file."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        obstructing = user_checkout / "change.py"
+        obstructing.write_text("user edit\n")
+        self.config.workflow.auto_push = True
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.dispatch(["land", "7", "merge"])
+        self.adapter.set_state.side_effect = None
+
+        with patch.object(gw, "git", wraps=gw.git) as git:
+            result = self.dispatch(["land", "7", "merge"])
+
+        self.assertFalse(any("push" in call.args[1:] for call in git.call_args_list))
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual(result["publication"]["status"], "published")
+        self.assertIn("is behind the published head", result["warnings"][0])
+        self.assertIn(str(user_checkout), result["warnings"][0])
+        self.assertEqual(self.remote_head(), self.saved["head"])
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
+        self.assertEqual(obstructing.read_text(), "user edit\n")
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+
+        # A missing after request must use the landed task's commit, even while main still lags.
+        self.parent.state = "Done"
+        self.config.workflow.sync.policy = "always"
+        recovered = self.dispatch(["land", "7", "merge"])["plan_sync"]
+        self.assertEqual((recovered["status"], recovered["head"]), ("REQUIRED", self.saved["head"]))
+
+    def test_managed_land_with_a_dirty_user_base_stops_before_done_without_publication(self):
+        """Without publication, an untouched base and an unmodified tracker leave landing retryable."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        note = user_checkout / "note.txt"
+        note.write_text("user edit\n")
+        with self.assertRaisesRegex(AgentBoxError, "Cannot fast-forward main.*clean working tree") as blocked:
+            self.dispatch(["land", "7", "merge"])
+        self.assertIn(str(user_checkout), str(blocked.exception))
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(note.read_text(), "user edit\n")
+        self.assertEqual(self.remote_head(), self.saved["base_head"])
+        self.adapter.set_state.assert_not_called()
+
+    def test_managed_land_rejects_a_base_advanced_after_acceptance(self):
+        """An intermediate destination commit changes the scope even if Git could still fast-forward."""
+        from agent_box import local_workflow
+
+        user_checkout = self.move_parent_to_managed_worktree()
+        self.config.workflow.auto_push = True
+        middle = self.saved["head"]
+        gw.git(self.root, "commit", "--allow-empty", "-m", "head reviewed on the original base")
+        accepted = workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main")
+        accepted["validation"] = {"exit": 0}
+        workflow.save_evidence(self.root, self.parent, accepted)
+        constraints = local_workflow._constraints
+
+        def advance_base(root, task):
+            result = constraints(root, task)
+            gw.git(user_checkout, "merge", "--ff-only", middle)
+            return result
+
+        with patch.object(local_workflow, "_constraints", side_effect=advance_base):
+            with self.assertRaisesRegex(AgentBoxError, "changed or cannot fast-forward from the accepted base"):
+                self.dispatch(["land", "7", "merge"])
+        self.assertEqual(gw.head_sha(user_checkout), middle)
+        self.assertEqual(self.remote_head(), self.saved["base_head"])
+        self.adapter.set_state.assert_not_called()
+        with self.assertRaisesRegex(AgentBoxError, "validation for this head is missing"):
+            self.dispatch(["land", "7", "merge"])
+
+    def test_managed_land_retries_after_failed_publication_and_done_without_reintegrating(self):
+        """The in-place reflog recovers staged acceptance across both interruptions."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        self.config.workflow.auto_push = True
+        review = self.config.workflow.review
+        review.policy, review.final_review = "always", True
+        review.final_reviewer = candidate("codex", "final-model", "high")
+        review.models = [review.final_reviewer]
+        self.saved["review"] = {"verdict": "PASS", "route": review.final_reviewer}
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        hook = self.reject_push()
+
+        with patch.object(gw, "fast_forward_worktree", wraps=gw.fast_forward_worktree) as integrate:
+            with self.assertRaisesRegex(AgentBoxError, "base publication failed"):
+                self.dispatch(["land", "7", "merge"])
+            self.adapter.set_state.assert_not_called()
+            self.assertEqual(gw.head_sha(user_checkout), self.saved["head"])
+            self.assertEqual(self.remote_head(), self.saved["base_head"])
+            hook.unlink()
+
+            self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+            with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+                self.dispatch(["land", "7", "merge"])
+            self.assertEqual(self.remote_head(), self.saved["head"])
+
+            self.adapter.set_state.side_effect = None
+            with patch.object(gw, "git", wraps=gw.git) as git:
+                result = self.dispatch(["land", "7", "merge"])
+            self.assertFalse(any("push" in call.args[1:] for call in git.call_args_list))
+            integrate.assert_called_once()
+
+        self.assertEqual((result["state"], result["integrated_head"]), ("Done", self.saved["head"]))
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(gw.current_branch(user_checkout), "main")
 
     def test_enabled_publishes_exact_base_without_task_tags_or_github(self):
         """Local transport needs no GitHub integration and publishes only accepted main."""

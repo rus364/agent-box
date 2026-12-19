@@ -288,6 +288,96 @@ class LandingFreshnessTests(LandingCase):
         push.assert_called_once()
         self.assertEqual(commands, [("pr", "list"), ("pr", "create")])
 
+    def test_managed_parent_pr_retries_publication_and_reuses_the_open_pr(self):
+        """A lookup outage after a push cannot duplicate the push or the parent PR."""
+        from pathlib import Path
+        from unittest.mock import patch
+        from agent_box import github_workflow, git_workflow as gw
+        from agent_box.errors import AgentBoxError
+
+        user_checkout = self.move_parent_to_managed_worktree()
+        body = Path(self.temporary.name) / "body.md"
+        body.write_text("Accepted parent work.")
+        args = ["pr", "7", "--title", "Parent", "--body-file", str(body)]
+        open_prs = []
+        commands = []
+
+        def gh(root, *command, **options):
+            self.assertEqual(root, self.root)
+            commands.append(command[:2])
+            if command[:2] == ("pr", "list"):
+                if len(commands) == 1:
+                    raise AgentBoxError("GitHub unavailable after push")
+                return open_prs
+            self.assertEqual(command[:2], ("pr", "create"))
+            open_prs.append(self.pr)
+
+        with patch.object(gw, "github_origin", return_value="o/r"), \
+                patch.object(gw, "git", wraps=gw.git) as git, \
+                patch.object(github_workflow, "gh", side_effect=gh), \
+                patch.object(github_workflow, "view", return_value=self.pr):
+            with self.assertRaisesRegex(AgentBoxError, "GitHub unavailable after push"):
+                self.dispatch(args)
+            self.assertEqual(self.dispatch(args), self.pr)
+            self.assertEqual(self.dispatch(args), self.pr)
+
+        self.assertEqual(commands, [("pr", "list"), ("pr", "list"), ("pr", "create"), ("pr", "list")])
+        self.assertEqual(sum("push" in call.args[1:] for call in git.call_args_list), 1)
+        self.assertEqual(gw.remote_branch_head(self.root, self.info["branch"]), self.saved["head"])
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
+
+    def test_managed_parent_land_reconciles_a_github_merge_without_repeating_it(self):
+        """The managed checkout supplies the accepted head on both sides of a tracker outage."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+
+        user_checkout = self.move_parent_to_managed_worktree()
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.run_land()
+        self.assertIn(("pr", "merge"), [call.args[1:3] for call in self.command.call_args_list])
+
+        self.adapter.set_state.side_effect = None
+        self.adapter.set_state.reset_mock()
+        result = self.run_land(merged=True)
+
+        self.assertEqual((result["state"], result["integrated_head"]), ("Done", self.saved["head"]))
+        self.assertNotIn(("pr", "merge"), [call.args[1:3] for call in self.command.call_args_list])
+        self.adapter.set_state.assert_called_once()
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
+
+    def test_github_pr_and_land_from_main_report_the_managed_parent_checkout(self):
+        """A wrong checkout is refused before pushing, looking up a PR or marking Done."""
+        from unittest.mock import patch
+        from agent_box import github_workflow, git_workflow as gw
+        from agent_box.errors import AgentBoxError
+
+        user_checkout = self.move_parent_to_managed_worktree()
+        continuation = workflow.worktree_status(self.root, "managed", "7")["continue"]
+        (user_checkout / "note.txt").write_text("user edit\n")
+        commands = (["pr", "7", "--title", "Parent", "--body-file", "unused.md"],
+                    ["land", "7", "inspect"], ["land", "7", "merge"])
+        with patch.object(gw, "github_origin", return_value="o/r"), \
+                patch.object(gw, "push_parent") as push, patch.object(github_workflow, "gh") as gh:
+            for command in commands:
+                with self.subTest(command=command):
+                    with self.assertRaises(AgentBoxError) as blocked:
+                        workflow.landing(workflow.parser().parse_args(command),
+                                         user_checkout, self.config, self.adapter)
+                    self.assertIn(continuation, str(blocked.exception))
+            self.parent.state = "Done"
+            with self.assertRaises(AgentBoxError) as blocked:
+                workflow.landing(workflow.parser().parse_args(["land", "7", "merge"]),
+                                 user_checkout, self.config, self.adapter)
+            self.assertIn(continuation, str(blocked.exception))
+        push.assert_not_called()
+        gh.assert_not_called()
+        self.adapter.set_state.assert_not_called()
+
     def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False):
         from contextlib import ExitStack
         from types import SimpleNamespace

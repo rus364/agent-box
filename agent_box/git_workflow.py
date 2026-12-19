@@ -1009,16 +1009,20 @@ def advance_local_base(root, base, head, old):
         raise AgentBoxError(f"Cannot fast-forward {base} from the checked scope: {exc}") from None
 
 
-def fast_forward_worktree(root, path, branch, head, old):
-    """Preserve the occupant's branch and index by letting Git perform the fast-forward in place."""
+def fast_forward_worktree(root, path, branch, head, old, *, allow_dirty=False):
+    """Fast-forward in place, or report dirtiness to a caller that can publish separately."""
     try:
         if repository_root(path, require_inside=True) != path or git_dir(path, common=True) != git_dir(root, common=True):
             raise AgentBoxError("The registered checkout no longer belongs to this repository")
-        require_clean(path)
         if current_branch(path) != branch or head_sha(path) != old or not _is_ancestor(root, old, head):
             raise AgentBoxError("The checked-out branch changed or cannot fast-forward from the accepted base")
         if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=path).returncode != 1:
             raise AgentBoxError("The checked-out branch ref is symbolic or unreadable")
+        if changes := worktree_changes(path):
+            reason = dirty_tree_reason(changes)
+            if allow_dirty:
+                return reason
+            raise AgentBoxError(reason)
         # Name the same reviewed fork as the direct-ref path so a Done retry can recover it.
         env = {**os.environ, "GIT_REFLOG_ACTION": _INTEGRATION_REFLOG + old}
         git(path, "-c", "core.logAllRefUpdates=true", "-c", "submodule.recurse=false",
@@ -1096,19 +1100,27 @@ def preflight_local_publication(root, base, *, accepted_head=None, reviewed_fork
     return url
 
 
-def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_url=None):
+def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_url=None,
+                    task_branch=None, expected_base_head=None):
     """Publish only the accepted fast-forward result, with no mutable source ref."""
     require_clean(root)
     git(root, "check-ref-format", f"refs/heads/{base}")
-    if current_branch(root) != base or local_branch_head(root, base) != accepted_head:
-        raise AgentBoxError("Local base must equal the exact accepted head before publication")
+    # A dirty base checkout can stay at the reviewed fork while the task
+    # checkout publishes its accepted head.
+    expected_branch = task_branch or base
+    expected_base_head = expected_base_head or accepted_head
+    if (current_branch(root) != expected_branch or local_branch_head(root, base) != expected_base_head
+            or (task_branch is not None and head_sha(root) != accepted_head)):
+        if task_branch is None:
+            raise AgentBoxError("Local base must equal the exact accepted head before publication")
+        raise AgentBoxError("Task checkout or local base moved before publication of the exact accepted head")
     if _run(["git", "symbolic-ref", "-q", f"refs/heads/{base}"], cwd=root).returncode != 1:
         raise AgentBoxError("Cannot publish a symbolic or unreadable local base ref")
     url = push_destination(root)
     if expected_url is not None and url != expected_url:
         raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
     live, tracking = _local_publication_state(root, base, url, accepted_head, reviewed_fork)
-    if local_branch_head(root, base) != accepted_head:
+    if local_branch_head(root, base) != expected_base_head:
         raise AgentBoxError("Local base moved before publication; inspect the local branch")
     if push_destination(root) != url:
         raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
@@ -1123,7 +1135,8 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_u
     if (published is None or published.default_branch != base or published.branch_symbolic
             or published.branch_sha != accepted_head or published.default_branch_sha != accepted_head):
         raise AgentBoxError("Origin does not confirm the exact published default/base head")
-    if current_branch(root) != base or local_branch_head(root, base) != accepted_head:
+    if (current_branch(root) != expected_branch or local_branch_head(root, base) != expected_base_head
+            or (task_branch is not None and head_sha(root) != accepted_head)):
         raise AgentBoxError("Origin confirmed the accepted head, but the local base or checkout moved during publication")
     if "status" not in tracking:
         tracking = _sync_tracking(root, base, url, accepted_head, tracking)

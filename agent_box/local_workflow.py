@@ -7,6 +7,7 @@ from . import git_workflow as gw
 from .branch_cleanup import after_done
 from .errors import AgentBoxError
 from .tracker.core import blocking_reasons, completion_reasons
+from .workflow_state import lock, managed_storage_key
 
 
 def _constraints(adapter, task):
@@ -18,17 +19,19 @@ def _constraints(adapter, task):
     return reasons, tasks
 
 
-def _publish(root, task, base, task_head, reviewed_fork, url):
+def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=None, unadvanced_base=None):
     if url is None:
         return {"status": "disabled", "pushed": False}
     try:
-        return {"status": "published", **gw.push_local_base(root, base, task_head,
-                                                            reviewed_fork=reviewed_fork, expected_url=url)}
+        return {"status": "published", **gw.push_local_base(
+            root, base, task_head, reviewed_fork=reviewed_fork, expected_url=url,
+            task_branch=task_branch, expected_base_head=unadvanced_base)}
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+        progress = "Local base is behind" if unadvanced_base else "Local merge succeeded"
         raise AgentBoxError(
-            f"Local merge succeeded, but base publication failed: {exc}. "
+            f"{progress}, but base publication failed: {exc}. "
             f"Task remains In review; preserve its branch and run workflow land {task.id} merge "
-            "again after resolving the publication failure; it continues from the merge") from None
+            "again after resolving the publication failure") from None
 
 
 def operate(args, root, config, adapter, task):
@@ -43,23 +46,26 @@ def operate(args, root, config, adapter, task):
 
 def _operate(args, root, config, adapter, task):
     from .workflow import (acceptance_reasons, configuration_summary, delta_review, diff_stats,
-                           evidence, integrated_local_evidence, read_evidence, review_reasons, resolve,
-                           scope_fingerprint)
+                           evidence, integrated_local_evidence, read_evidence, require_task_checkout,
+                           review_reasons, resolve, scope_fingerprint)
 
     # The reviewed scope binds commits. Two branches may share that fork,
     # so discovery alone cannot authorize updating a newly selected ref.
     parent, info, _, _ = resolve(root, adapter, task, config=config, require_recorded_base=True)
     if task.id != parent.id:
         raise AgentBoxError("Land the parent task after all subtasks are integrated")
-    gw.require_clean(root)
     branch, base = info["branch"], info["base"]
+    current = gw.current_branch(root)
+    if current != branch:
+        require_task_checkout(root, task, branch)
+    gw.require_clean(root)
+    managed = managed_storage_key(root) is not None
     if branch == base:
         raise AgentBoxError("Task branch cannot be the base branch")
     base_head = gw.local_branch_head(root, base, required=False)
     if base_head is None:
         raise AgentBoxError(gw.missing_local_base(base))
     task_head = gw.local_branch_head(root, branch)
-    current = gw.current_branch(root)
     review = config.workflow.review
     staged = review.final_review and review.policy != "off"
     # Merging is one idempotent step: an accepted head the base already contains
@@ -112,18 +118,32 @@ def _operate(args, root, config, adapter, task):
     if config.workflow.auto_push:
         url = gw.preflight_local_publication(root, base, accepted_head=None if integrated else task_head,
                                              reviewed_fork=reviewed_fork)
-    if gw.local_branch_head(root, branch) != task_head:
+    if (gw.local_branch_head(root, branch) != task_head
+            or managed and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved after acceptance was checked; inspect it again")
+    warning = None
     if not integrated:
-        gw.advance_local_base(root, base, task_head, base_head)
-    if current != base:
+        occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root)) if managed else (None, None)
+        if occupant is None:
+            gw.advance_local_base(root, base, task_head, base_head)
+        else:
+            with lock(occupant, "work"):
+                dirty = gw.fast_forward_worktree(root, occupant, base, task_head, base_head,
+                                                 allow_dirty=url is not None)
+            if dirty:
+                warning = f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty}"
+    if not managed and current != base:
         gw.git(root, "switch", base)
-    if gw.local_branch_head(root, branch) != task_head:
+    if (gw.local_branch_head(root, branch) != task_head
+            or managed and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
-    if gw.local_branch_head(root, base) != (base_head if integrated else task_head):
+    if gw.local_branch_head(root, base) != (base_head if integrated or warning else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
-    publication = _publish(root, task, base, task_head, reviewed_fork, url)
+    publication = _publish(root, task, base, task_head, reviewed_fork, url,
+                           task_branch=branch if managed else None, unadvanced_base=base_head if warning else None)
     adapter.set_state(task, "Done")
-    return after_done({"task": task.id, "state": "Done", "integrated_head": task_head,
-                       "merge": {"base": base, "head": task_head}, "publication": publication},
-                      root, config, task, adapter, branch=branch, base=base, expected_head=task_head)
+    result = {"task": task.id, "state": "Done", "integrated_head": task_head,
+              "merge": {"base": base, "head": task_head}, "publication": publication}
+    if warning:
+        result["warnings"] = [warning]
+    return after_done(result, root, config, task, adapter, branch=branch, base=base, expected_head=task_head)

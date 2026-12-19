@@ -2587,6 +2587,21 @@ def _recover_integrated_head(root, config, task, result):
             target = result["parent_branch"]
         elif config.workflow.merge_mode == "local":
             target = gw.tracking_base(root, allow_missing=True)
+            local = gw.local_branch_head(root, target, required=False) if target else None
+            branches = gw.task_branches(root, task.id) if target and config.workflow.auto_push else []
+            if len(branches) == 1:
+                branch = branches[0]
+                path, ownership = gw.task_worktree(branch, *gw.worktree_inventory(root))
+                if ownership == "managed":
+                    head = gw.local_branch_head(root, branch, required=False)
+                    if head and (not local or not gw._is_ancestor(root, head, local)):
+                        # Publication can finish the task while the occupied local base stays behind.
+                        saved = read_evidence(path, task)
+                        if saved.get("head") != head or saved.get("validation", {}).get("exit") != 0:
+                            return None
+                        live = gw._live_local_base(root, target, gw.push_destination(root))
+                        return head if gw._is_ancestor(root, head, live) else None
+            return local
         else:
             if not (config.credentials.github.token or config.credentials.github.config):
                 return None
@@ -2626,6 +2641,8 @@ def _landing(args, root, config, adapter, *, binding=None):
         if args.command == "land" and (args.action == "cleanup" or merge and task.state == "Done"):
             # Merging is idempotent, and a Done parent has only its branches left
             # to release; each deletion proves integration for itself.
+            if merge and config.workflow.merge_mode == "github":
+                require_task_checkout(root, task)
             from .branch_cleanup import retry
             result = retry(root, config, task, adapter)
             return _schedule_after(root, binding, adapter, config, task, result, retry=True) if merge else result

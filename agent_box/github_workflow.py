@@ -230,9 +230,11 @@ def merged_review_evidence(root, task, review, current, repo, pr):
 
 def operate(args, root, config, adapter, task, *, reserved_base=None):
     """Consume the fresh task while workflow.landing owns the acceptance locks."""
-    from .workflow import evidence, resolve, scope, tree
+    from .workflow import evidence, require_task_checkout, resolve, scope, tree
 
     parent, info, _, _ = resolve(root, adapter, task)
+    if task.id == parent.id:
+        require_task_checkout(root, task, info["branch"])
     if reserved_base is not None and info["base"] != reserved_base:
         raise AgentBoxError("The integration target changed; inspect origin and retry")
     tasks, saved = [], {}
@@ -283,15 +285,16 @@ def closing_references(adapter, body):
 def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
     from .workflow import (delta_review, evidence, final_review_status, integrated_parent,
                            review_route, save_evidence, scope)
+    from .workflow_state import managed_storage_key
     if not (config.credentials.github.token or config.credentials.github.config):
         raise AgentBoxError("Enable the GitHub integration in agent-box config before workflow GitHub actions")
     if task.id != parent.id:
         raise AgentBoxError("Create and land one PR for the parent task")
     review = config.workflow.review
     staged = review.final_review and review.policy != "off"
-    repo = gw.github_origin(root)
     if gw.current_branch(root) != info["branch"]:
         raise AgentBoxError(f"Switch to the parent branch {info['branch']} for PR operations")
+    repo = gw.github_origin(root)
     if args.command == "pr":
         if task.state != "In review" or not saved.get("validation"):
             raise AgentBoxError("Finish parent acceptance and validation before opening a PR")
@@ -301,7 +304,14 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
                                 "Projects tracker workflow closes tasks itself. Refer to the task without a closing keyword")
         if any(child.state != "Done" for child in tasks if child.id != task.id):
             raise AgentBoxError("All subtasks must be integrated before opening the parent PR")
-        gw.push_parent(root, info["branch"], info["base"])
+        accepted_head = None
+        if managed_storage_key(root) is not None:
+            accepted_head = saved.get("head")
+            if not accepted_head:
+                raise AgentBoxError("Validation does not name the accepted head; validate again before opening a PR")
+            gw.push_parent(root, info["branch"], info["base"], accepted_head=accepted_head)
+        else:
+            gw.push_parent(root, info["branch"], info["base"])
         existing = gh(root, "pr", "list", "--repo", repo, "--head", info["branch"], "--base", info["base"],
                       "--state", "open", "--json", "number,url,body", json_output=True)
         if len(existing) > 1:
@@ -311,6 +321,9 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks):
         if refused:
             raise AgentBoxError(f"PR {existing[0]['url']} would close issues on merge (" + ", ".join(refused) + "); "
                                 "remove the closing keywords from its body; agent-box does not rewrite a PR body")
+        if accepted_head is not None and (gw.current_branch(root) != info["branch"]
+                                          or gw.head_sha(root) != accepted_head):
+            raise AgentBoxError("Parent checkout changed during PR lookup; inspect it again")
         if not existing:
             command = ["pr", "create", "--repo", repo, "--base", info["base"], "--head", info["branch"],
                        "--title", args.title, "--body-file", str(Path(args.body_file).resolve())]

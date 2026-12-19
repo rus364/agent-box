@@ -262,6 +262,17 @@ class LandingCase(unittest.TestCase):
         self.saved = {**workflow.evidence(self.root, self.parent, workflow.scope(self.root, "main"), "main"),
                       "validation": {"command": ["true"], "exit": 0}}
 
+    def move_parent_to_managed_worktree(self):
+        """Keep the base in the user checkout and move landing evidence with the task fixture."""
+        user_checkout = self.root
+        branch, base = self.info["branch"], self.info["base"]
+        gw.git(user_checkout, "switch", base)
+        self.root = gw.plan_task_worktrees(user_checkout, [branch])[branch]
+        gw.switch_branch(user_checkout, branch, base, resume=True, worktree=self.root)
+        self.config.workflow.worktrees = True
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        return user_checkout
+
     def operate(self, action, *, method=None, saved=None):
         args = SimpleNamespace(command="land", task=self.parent.id, action=action, method=method)
         workflow.save_evidence(self.root, self.parent, self.saved if saved is None else saved)
