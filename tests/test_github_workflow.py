@@ -994,7 +994,7 @@ class LandingFreshnessTests(LandingCase):
         with patch.object(workflow, "session_provider", return_value="claude"):
             opened = self.dispatch(["review", "7", "--native", "--provider", "claude"])
             self.dispatch(["review", "7", "--result", str(report), "--provider", "claude", "--model", "m",
-                           "--round", opened["round"]])
+                           f"--round={opened['round']}"])
         inspected = self.dispatch(["inspect", "7"])
         self.assertEqual(inspected["review"]["independent_verdict"], "PASS")
         self.assertEqual(inspected["scope"], validated["scope"])

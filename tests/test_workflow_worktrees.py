@@ -861,12 +861,12 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(workflow.review_evidence_path(target, "7", opened["round"]), package)
             gw.git(target, "commit", "--allow-empty", "-m", "move past the round head")
 
-            result = self.dispatch("review", "7", "--result", str(answer_path), "--round", opened["round"],
+            result = self.dispatch("review", "7", "--result", str(answer_path), f"--round={opened['round']}",
                                    "--provider", "codex", "--model", "task-model", "--effort", "high")
 
         self.assertEqual(result["checkout"], str(target))
         self.assertEqual(result["reconciliation"]["status"], "stale")
-        saved = self.dispatch("review-result", "7", "--round", opened["round"])
+        saved = self.dispatch("review-result", "7", f"--round={opened['round']}")
         self.assertEqual(saved["checkout"], str(target))
         self.assertEqual(saved["reconciliation"]["status"], "stale")
         self.assertNotIn("review", workflow.read_evidence(target, self.parent))
@@ -879,7 +879,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
             fresh = self.dispatch("review", "7", "--native")
             self.assertEqual(fresh["checkout"], str(target))
-            exact = self.dispatch("review", "7", "--result", str(answer_path), "--round", fresh["round"],
+            exact = self.dispatch("review", "7", "--result", str(answer_path), f"--round={fresh['round']}",
                                   "--provider", "codex", "--model", "task-model", "--effort", "high")
         self.assertEqual((exact["checkout"], exact["reconciliation"]["status"]), (str(target), "applied"))
         for checkout in (self.root, target):
