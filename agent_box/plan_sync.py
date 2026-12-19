@@ -302,11 +302,12 @@ def schedule(root, binding, adapter, config, task, event):
     required, reason = decision(root, task, config.workflow.sync, event)
     if not required:
         return {"status": "SKIPPED", "reason": reason}
-    from .workflow import gw
+    from . import workflow
     scope = tracker_scope(root, binding, adapter)
-    result = {"status": "REQUIRED", "task": task.id, "head": gw.head_sha(root), "event": event,
+    result = {"status": "REQUIRED", "task": task.id, "head": workflow.gw.head_sha(root), "event": event,
             "command": f"agent-box workflow sync {task.id} --event {event}",
-            "execution": describe(root, task, scope, config)["execution"]}
+            # Not describe(): reading a pending report there can fail after the caller's operation.
+            "execution": workflow.execution(config, "sync", config.workflow.effective_tier(task.tier), task.id)}
     # Only the short record lock: a running sync of another task must not fail
     # or drop the request of a command that has already changed the checkout.
     with lock(root, "sync-record", blocking=True, handoff=True):
