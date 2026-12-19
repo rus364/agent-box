@@ -1342,6 +1342,10 @@ def inspect(root, binding, adapter, task, config, authors=None):
                 result["worktree"] = worktree_status(path, ownership, task.id)
                 if path != root:
                     result["next_step"] = result["worktree"]["continue"]
+                    if isinstance(result.get("plan_sync"), dict) and "command" in result["plan_sync"]:
+                        # Plan sync reads the checkout it runs in.
+                        result["plan_sync"]["command"] = (f"cd {shlex.quote(str(path))} && "
+                                                          f"{result['plan_sync']['command']}")
         return result
 
 
@@ -1350,10 +1354,16 @@ def worktree_status(path, ownership, task_id):
     return {"path": str(path), "ownership": ownership, "continue": command}
 
 
-def require_task_checkout(root, task, branch=...):
-    branch = gw.task_branch(root, task) if branch is ... else branch
-    if branch is not None:
-        path, ownership = gw.task_worktree(branch, *gw.worktree_inventory(root))
+def require_task_checkout(root, task, branch=None):
+    """Without a resolved branch, only a managed checkout of the task's namespace is enforced.
+
+    Resolving the branch here would make ambiguous refs block commands that never needed one.
+    """
+    main, worktrees = gw.worktree_inventory(root)
+    prefix = gw.branch_prefix(task.id)
+    for name in ([branch] if branch is not None else
+                 sorted({b for b in worktrees.values() if b and b.startswith(prefix)})):
+        path, ownership = gw.task_worktree(name, main, worktrees)
         if ownership == "managed" and path != root:
             command = worktree_status(path, ownership, task.id)["continue"]
             raise AgentBoxError(f"Task {task.id} uses a managed worktree. Continue with {command}")
@@ -2288,11 +2298,12 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
     return "".join(parts)
 
 
-def require_unstranded_evidence(root, task, destination):
-    """A new worktree starts with empty evidence; moving would strand provenance and acceptance elsewhere."""
+def require_unstranded_evidence(root, task, destination, binding=None):
+    """A new worktree starts with empty evidence and budget; moving would strand provenance, acceptance or a limit."""
     _, worktrees = gw.worktree_inventory(root)
     for checkout in dict.fromkeys([root, *worktrees]):
-        if checkout != destination and read_evidence(checkout, task):
+        if checkout != destination and (read_evidence(checkout, task) or binding is not None
+                                        and review_budget_path(checkout, binding, task).exists()):
             raise AgentBoxError(f"Task {task.id} has workflow evidence in {checkout}. "
                                 "Continue in that checkout without --worktree")
 
@@ -2306,7 +2317,8 @@ def require_plain_start_checkout(root, task):
     return managed
 
 
-def begin(root, adapter, task, resume, *, existing_only=False, config=None, reserved_parent=None, worktree=False):
+def begin(root, adapter, task, resume, *, existing_only=False, config=None, reserved_parent=None, worktree=False,
+          binding=None):
     preserve_checkout = not worktree and require_plain_start_checkout(root, task)
     parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
     if reserved_parent is not None and parent.id != reserved_parent:
@@ -2338,7 +2350,7 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
                     if name == task_branch:
                         gw.require_clean(path)
                 else:
-                    require_unstranded_evidence(root, task if name == task_branch else parent, path)
+                    require_unstranded_evidence(root, task if name == task_branch else parent, path, binding)
         return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths,
                       preserve_checkout=preserve_checkout)
 
@@ -3532,10 +3544,11 @@ def _start(args, root, binding, config, adapter, task):
             task = adapter.get(task.id)
             if args.command == "resume":
                 from .workflow_pause import resume
-                result = resume(root, adapter, task, config=config, reserved_parent=parent.id, worktree=args.worktree)
+                result = resume(root, adapter, task, config=config, reserved_parent=parent.id, worktree=args.worktree,
+                                binding=binding)
             else:
                 result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id,
-                               worktree=args.worktree)
+                               worktree=args.worktree, binding=binding)
             result["configuration"] = configuration_summary(config)
         if sync_enabled:
             from .plan_sync import schedule

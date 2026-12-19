@@ -258,6 +258,29 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(result["plan_sync"]["command"],
                          f"cd {shlex.quote(target)} && agent-box workflow sync 7 --event before")
 
+    def test_new_worktree_refuses_to_strand_a_review_limit(self):
+        """A user's review ceiling recorded for the caller's checkout must not reset in a fresh worktree."""
+        self.dispatch("begin", "7")
+        self.dispatch("review-budget", "7", "--limit", "0", "--reason", "user stopped review")
+        workflow.evidence_path(self.root, self.parent).unlink()
+        gw.git(self.root, "switch", "main")
+        self.config.workflow.worktrees = True
+        with self.assertRaisesRegex(AgentBoxError, f"Task 7 has workflow evidence in {self.root}"):
+            self.dispatch("begin", "7", "--worktree", "--resume")
+        self.assertFalse((self.root / ".agent-box/worktrees").exists())
+
+    def test_scouts_ignore_ambiguous_task_refs_without_a_managed_checkout(self):
+        """The checkout guard must not resolve branches that a read-only scout never needed."""
+        gw.git(self.root, "branch", "ab/7-old")
+        gw.git(self.root, "branch", "ab/7-new")
+        workflow.require_task_checkout(self.root, self.parent)
+
+    def test_inspect_from_main_qualifies_the_plan_sync_command(self):
+        """Run from main, a manual sync would read main's head instead of the task revision."""
+        target = Path(self.begin()["worktree"]["path"])
+        result = self.dispatch("inspect", "7")
+        self.assertEqual(result["plan_sync"]["command"], f"cd {shlex.quote(str(target))} && agent-box workflow sync 7")
+
     def test_occupied_branch_in_main_is_preserved(self):
         """Opting in cannot displace the user's current task checkout or claim the task."""
         gw.git(self.root, "switch", "-c", "ab/7-parent")

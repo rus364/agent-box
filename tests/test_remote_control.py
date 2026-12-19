@@ -968,6 +968,18 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertEqual(process.stderr.read(), b'')
         self.assertFalse(any(event['kind'] == 'pairing' for event in self.events()))
 
+    def test_managed_worktree_fallback_keeps_the_shared_state_root(self):
+        """A task worktree's handoffs nest in its family grant; the family must not become the state root."""
+        family = self.home / 'families' / ('a' * 24)
+        roots = [str(family / 'worktrees' / ('b' * 24)), str(family)]
+        process = self.launch('fixture input', session_options=['--no-daemon-fallback', '--local-handoffs', *roots],
+                              RC_TEST_PROBE_METHOD='remoteControl/pairing/start',
+                              RC_TEST_PROBE_RELEASE_FILE=str(self.home / 'pairing-release'))
+        self.assertEqual(process.wait(timeout=8), 23)
+        client, = [event for event in self.events() if event['kind'] == 'client']
+        self.assertEqual(client['handoff_dir'], roots[0])
+        self.assertEqual(client['workflow_state'], str(self.home))
+
     def test_stalled_pairing_start_falls_back_with_checkout_grants(self):
         """An unpaired user keeps local checkout grants when the code request stalls."""
         release = self.home / 'pairing-release'
