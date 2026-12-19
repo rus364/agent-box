@@ -1098,6 +1098,36 @@ class PlanSyncTests(WorkflowCase):
                 inspected = self.run_workflow("inspect", "1")["plan_sync"]
                 self.assertEqual(inspected["last_result"], request)
 
+    def test_required_reconciliation_restores_a_cleared_queue_unless_superseded(self):
+        """A blocked run leaves its original queued request recoverable alongside later scheduling."""
+        settings = self.config.workflow.sync
+        settings.policy, settings.events = "always", ["after", "plan"]
+        gw = workflow.gw
+        earlier = gw.head_sha(self.root)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "Integrated work")
+        integrated = gw.head_sha(self.root)
+
+        for event, head in (("after", earlier), ("plan", integrated)):
+            with self.subTest(event=event, head=head):
+                plan_sync.clear_queued(self.root, self.task, self.sync_scope)
+                plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR"})
+                displaced = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                               self.task, "after", head=integrated)["queued"]
+                plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED"})
+                self.run_workflow("sync", "1", "--native")
+                self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
+
+                self.report.write_text("A decision is still needed.\nSync: BLOCKED\n")
+                blocked = self.run_workflow("sync", "1", "--result", str(self.report))
+                self.assertEqual(blocked["status"], "BLOCKED")
+                self.assertNotIn("displaced", blocked)
+                replacement = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
+                                                 self.task, event, head=head)["queued"]
+                self.report.write_text("Verified that the pending work still requires sync.\nSync: REQUIRED\n")
+                self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope),
+                                 displaced if head == earlier else replacement)
+
     def test_initial_quota_rejections_reach_the_first_working_sync_without_reconciliation(self):
         """An exhausted API opens the next configured route, even when two models share its quota."""
         first = candidate("claude", "one", "high")

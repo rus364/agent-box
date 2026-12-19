@@ -15,7 +15,9 @@ from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker.core import Task
-from workflow_fixtures import BINDING, LandingCase, answer, candidate, clone, repository, selected_route
+from workflow_fixtures import (
+    BINDING, LandingCase, answer, candidate, clone, install_profiles, repository, routing_session, selected_route,
+)
 
 
 class LocalLandTests(LandingCase):
@@ -916,6 +918,40 @@ class LocalLandTests(LandingCase):
         self.adapter.get.assert_called_once_with("7")
         self.assertEqual(result["plan_sync"], request)
         self.assertEqual(receipt.read_bytes(), original)
+
+    def test_required_native_reconciliation_restores_the_landed_after_request(self):
+        """A failed manual spawn must leave the actual landing commit available for after sync."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
+        install_profiles(self.config)
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        request = self.dispatch(["land", "7", "merge"])["plan_sync"]
+        self.assertEqual((request["status"], request["event"], request["head"]),
+                         ("REQUIRED", "after", self.saved["head"]))
+        self.parent.state = "Done"
+        scope = plan_sync.tracker_scope(self.root, BINDING, self.adapter)
+        report = Path(self.temporary.name) / "sync-report.md"
+
+        with routing_session("codex"):
+            opened = self.dispatch(["sync", "7", "--native"])
+            self.assertEqual((opened["status"], opened["event"], opened["head"]),
+                             ("NATIVE", "manual", request["head"]))
+            self.assertNotIn("displaced", opened)
+            pending = self.dispatch(["inspect", "7"])["plan_sync"]["last_result"]
+            self.assertNotIn("displaced", pending)
+            report.write_text("Spawn failed before work and no tracker writes occurred.\nSync: REQUIRED\n")
+            reconciled = self.dispatch(["sync", "7", "--reconcile", str(report)])
+            self.assertEqual(reconciled["status"], "REQUIRED")
+            self.assertEqual(self.dispatch(["inspect", "7"])["plan_sync"]["last_result"], request)
+            saved = plan_sync.last_result(self.root, self.parent, scope)
+            self.assertEqual(saved["reconciled_attempt"], reconciled)
+
+            self.dispatch(["sync", "7", "--native", "--event", "after"])
+            report.write_text("Sync: UNCHANGED\n")
+            completed = self.dispatch(["sync", "7", "--result", str(report)])
+        self.assertEqual((completed["status"], completed["event"], completed["head"]),
+                         ("UNCHANGED", "after", request["head"]))
+        self.assertEqual(plan_sync.last_result(self.root, self.parent, scope), completed)
 
     def test_done_land_recovers_a_missing_request_at_the_local_base_head(self):
         """The recorded local base covers landed work even when the retry has no validation evidence."""

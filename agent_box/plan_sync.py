@@ -235,6 +235,9 @@ def native_result(result):
 
 def checked_result(result, config):
     """Status and recovery commands must not redisclose a previously refused report."""
+    internal = ("displaced", "reconciled_attempt")
+    if result and any(key in result for key in internal):
+        result = {key: value for key, value in result.items() if key not in internal}
     if not result or native_result(result):
         return result
     from .text_delivery import check_size
@@ -436,6 +439,31 @@ def outcome(report, *, reconciliation=False):
     return match[1]
 
 
+def _save_required(root, task, scope, result):
+    delivered = dict(result)
+    displaced = delivered.pop("displaced", None)
+    if not displaced:
+        save(root, task, scope, delivered)
+        return
+
+    prior = displaced.get("prior")
+    restore_queued = displaced.get("queued")
+    with sync_record_lock(root, task.id):
+        queued = queued_request(root, task, scope)
+        # A newer request can arrive after startup. The prior may also have
+        # been parked in the queue by this run and can go back to the main receipt.
+        if restore_queued and (not queued or queued == prior
+                               or not _can_replace_request(root, _request_head(queued), restore_queued)):
+            _save_queued_request(root, task, scope, restore_queued)
+            queued = restore_queued
+        if prior and prior != queued:
+            # Preserve the recovery evidence without changing the original request's event or head.
+            if "reconciliation" in delivered:
+                prior = {**prior, "reconciled_attempt": delivered}
+            delivered = prior
+        save(root, task, scope, delivered)
+
+
 def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
     if not native_result(result):
         # A killed summary scout must leave the original recoverable. Even
@@ -443,8 +471,14 @@ def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
         save(root, task, scope, {**result, "status": "RUNNING"})
         prepare_report(root, config, result, reconciliation=reconciliation)
     # A failed delivery must retain the directory identities for the next reconciliation.
-    delivered = {key: value for key, value in result.items() if key != "recovery"} if reconciliation else result
-    if reconciliation and result["status"] in ("UPDATED", "UNCHANGED"):
+    succeeded = result["status"] in ("UPDATED", "UNCHANGED")
+    omit = {"recovery"} if reconciliation else set()
+    if succeeded:
+        omit.add("displaced")
+    delivered = {key: value for key, value in result.items() if key not in omit} if omit else result
+    if result["status"] == "REQUIRED":
+        _save_required(root, task, scope, delivered)
+    elif reconciliation and succeeded:
         # Publish the coordinator's attestation before retiring the queue.
         with sync_record_lock(root, task.id):
             save(root, task, scope, delivered)
@@ -454,6 +488,8 @@ def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
                 clear_queued(root, task, scope)
     else:
         save(root, task, scope, delivered)
+    if succeeded:
+        result.pop("displaced", None)
     if reconciliation and isinstance(recovery := result.pop("recovery", None), dict):
         from .provider_runner import cleanup_sync_recovery
         cleanup_sync_recovery(recovery)
@@ -559,7 +595,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if result["head"] != workflow.gw.head_sha(root):
             raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
         result["backend"] = "native"
-        return complete(root, task, scope, config, result, Path(result_file).read_text())
+        complete(root, task, scope, config, result, Path(result_file).read_text())
+        return checked_result(result, config)
     if reason := _disabled_event_reason(settings, event):
         return {"task": task.id, "event": event, "status": "SKIPPED", "reason": reason}
     prior = request = None
@@ -643,17 +680,27 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)
-        if prior and prior["status"] == "REQUIRED" and not _covers_request(root, head, prior):
+        displaced = {}
+        queued_replacement = None
+        if prior and prior["status"] == "REQUIRED":
+            displaced["prior"] = prior
             # A subsequent queued request may already supersede the main receipt.
-            if not queued or covers_queued or not _can_replace_request(root, _request_head(queued), prior):
-                _save_queued_request(root, task, scope, prior)
-                covers_queued = False
+            if not _covers_request(root, head, prior) and (
+                    not queued or covers_queued or not _can_replace_request(root, _request_head(queued), prior)):
+                queued_replacement = prior
+        if queued and (covers_queued or queued_replacement):
+            displaced["queued"] = queued
+        if displaced:
+            result["displaced"] = displaced
+        # Persist the requests before changing the queue so recovery can retry either write.
         save(root, task, scope, result)
-        if covers_queued:
+        if queued_replacement:
+            _save_queued_request(root, task, scope, queued_replacement)
+        elif covers_queued:
             clear_queued(root, task, scope)
     if route:
         from .delegation import bootstrap
-        return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
+        return {**checked_result(result, config), "launch": "native", "profile": next(iter(route["native"].values())),
                 "message": bootstrap("sync", artifact), "input": artifact,
                 "result_command": f"agent-box workflow sync {task.id} --result FILE"}
 
@@ -678,15 +725,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     except workflow.NoSyncProvider as exc:
         result.pop("recovery", None)
         result.update(status="REQUIRED", reason=str(exc))
-        with sync_record_lock(root, task.id):
-            # A pre-work failure covers no request. Preserve any newer queued request.
-            outstanding = queued_request(root, task, scope)
-            if covers_queued and outstanding is None:
-                _save_queued_request(root, task, scope, queued)
-                outstanding = queued
-            if prior and prior["status"] == "REQUIRED" and prior != outstanding:
-                result = prior
-            save(root, task, scope, result)
+        _save_required(root, task, scope, result)
         raise
     except (AgentBoxError, OSError) as exc:
         if isinstance(exc, workflow.ProviderFailures) and exc.failures:
