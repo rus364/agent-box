@@ -197,6 +197,12 @@ def _in_git_checkout(root):
     return True
 
 
+def _uses_workflow_storage(root):
+    from ..runtime import bound_workflow_checkout
+
+    return _in_git_checkout(root) and bound_workflow_checkout(effective_config(), root)
+
+
 def move_journal(root):
     """A move's pending states live in workflow state, beside the repository's other runs.
 
@@ -574,9 +580,9 @@ def dispatch(args):
                 "items": [{key: item[key] for key in ("index", "checked", "text")}
                           for item in checkboxes(task.description)]}
     if args.command == "claim":
-        from ..workflow_state import lock, task_lock
+        from ..workflow_state import task_lock
 
-        reservation = task_lock(root, task.id, "claim") if _in_git_checkout(root) else lock(root, "claim")
+        reservation = task_lock(root, task.id, "claim") if _uses_workflow_storage(root) else nullcontext()
         with reservation:
             task, _ = claim(adapter, task.id, args.resume)
             return task
@@ -584,7 +590,7 @@ def dispatch(args):
         from ..workflow_state import description_update_lock
 
         checking = args.command == "check"
-        guarded = (checking or bool(args.description_file)) and _in_git_checkout(root)
+        guarded = (checking or bool(args.description_file)) and _uses_workflow_storage(root)
         # Reading stdin can take arbitrarily long and does not need the destination lock.
         description = text_file(args.description_file) if guarded and not checking else None
         reservation = description_update_lock(root, task.id) if guarded else nullcontext()

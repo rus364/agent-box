@@ -39,12 +39,65 @@ class TrackerWorkflowTests(unittest.TestCase):
                     self.assertEqual(cli.main(["claim", "1", "--resume"]), 0)
                 self.assertEqual(json.loads(output.getvalue()), replace(task, state="In progress").to_dict())
 
+    def configure_tracker(self, *, workflow_enabled):
+        from agent_box.config import Config
+        from agent_box.repo_binding import Binding
+        from agent_box.tracker import cli
+
+        config = Config()
+        config.tracker.enabled = True
+        config.workflow.enabled = workflow_enabled
+        self.enterContext(patch.object(cli, "effective_config", return_value=config))
+        self.enterContext(patch.object(Binding, "session", return_value=BINDING))
+
+    def test_tracker_only_writes_work_without_workflow_storage(self):
+        """A bound tracker-only session can edit and claim tasks without a workflow storage grant."""
+        from agent_box import workflow_state
+        from agent_box.tracker import cli
+
+        self.configure_tracker(workflow_enabled=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repository(tmp, remote=False)
+            state = Path(tmp) / "state"
+            state.write_text("Storage unavailable")
+            body = Path(tmp) / "description.md"
+            body.write_text("Revised description")
+            task = self.core().Task("1", BINDING.project, "Work", state="Ready",
+                                    revision="old", description="- [ ] acceptance")
+            checked = replace(task, description="- [x] acceptance", revision="checked")
+            updated = replace(checked, description=body.read_text(), revision="updated")
+            assigned = replace(updated, assignees=["7"])
+            started = replace(assigned, state="In progress")
+            adapter = Mock()
+            adapter.get.side_effect = [task, checked, updated, updated]
+            adapter.subtree.return_value = [BINDING.project]
+            adapter.identity.return_value = {"id": "7"}
+            adapter.update.side_effect = [checked, updated, assigned]
+            adapter.set_state.return_value = started
+
+            def dispatch(*args):
+                return cli.dispatch(cli.parser().parse_args(args))
+
+            with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
+                 patch.object(workflow_state, "WORKFLOW_STATE", state):
+                self.assertEqual(dispatch("check", "1", "1", "--revision", task.revision), checked)
+                self.assertEqual(dispatch("update", "1", "--revision", checked.revision,
+                                          "--description-file", str(body)), updated)
+                self.assertEqual(dispatch("claim", "1"), started)
+            self.assertEqual([call.args for call in adapter.update.call_args_list],
+                             [(task, {"description": checked.description}),
+                              (checked, {"description": updated.description}),
+                              (updated, {"assignees": ["7"]})])
+            adapter.set_state.assert_called_once_with(assigned, "In progress")
+            self.assertEqual(state.read_text(), "Storage unavailable")
+
     def test_claims_for_different_tasks_overlap_in_one_checkout(self):
         """Claims reserve their own task without blocking a second task in the same checkout."""
         from agent_box import workflow_state
         from agent_box.errors import AgentBoxError
         from agent_box.tracker import cli
 
+        self.configure_tracker(workflow_enabled=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = repository(tmp, remote=False)
             tasks = {ident: self.core().Task(ident, BINDING.project, ident, state="Ready") for ident in ("1", "2")}
@@ -76,6 +129,7 @@ class TrackerWorkflowTests(unittest.TestCase):
         from agent_box import git_workflow, workflow_state
         from agent_box.tracker import cli
 
+        self.configure_tracker(workflow_enabled=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = repository(tmp, remote=False)
             linked = Path(tmp) / "linked"
@@ -120,6 +174,7 @@ class TrackerWorkflowTests(unittest.TestCase):
         from agent_box import workflow_state
         from agent_box.tracker import cli
 
+        self.configure_tracker(workflow_enabled=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = repository(tmp, remote=False)
             task = self.core().Task("1", BINDING.project, "Work", description="- [ ] acceptance", revision="old")

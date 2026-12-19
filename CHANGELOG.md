@@ -71,6 +71,11 @@
   and journal entries bypass Bash permission limits. Preserve safe refusal
   diagnostics and available report evidence during interrupted sync recovery.
 
+- Linked worktrees now share workflow task, target, description and Plan sync
+  record locks, plus Plan sync receipts. Existing checkout-scoped receipts
+  remain on disk outside the active store. Stop running workspaces and
+  relaunch to adopt the change.
+
 - Codex opens the terminal promptly while Remote Control connects. Host
   config apply with Codex Remote Control enabled disables phone access on
   the native Codex daemon to avoid a conflict. To restore native phone

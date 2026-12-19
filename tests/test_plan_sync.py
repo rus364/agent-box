@@ -561,19 +561,30 @@ class PlanSyncTests(WorkflowCase):
         for flag in ("--canonical-id", "--no-comments", "--description-file"):
             self.assertNotIn(flag, prompt)
 
-    def test_reconciliation_never_credits_old_work_to_a_new_head(self):
-        """A moved checkout can reconcile old writes but must still schedule new decisions."""
-        prior = {"status": "BLOCKED", "head": workflow.gw.head_sha(self.root), "event": "after"}
-        plan_sync.save(self.root, self.task, self.sync_scope, prior)
-        workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "new source")
-        self.report.write_text("Prior run verified; only blocker was historical Done text.\nSync: UNCHANGED\n")
-        result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
-        self.assertEqual(result["head"], prior["head"])
+    def test_successful_reconciliation_retires_queue_and_retains_original_head(self):
+        """A verified outcome clears pending work while later events still use their own head."""
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["after"]
-        scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
-        self.assertEqual(scheduled["status"], "REQUIRED")
-        self.assertNotEqual(scheduled["head"], prior["head"])
+        prior = {"status": "BLOCKED", "head": workflow.gw.head_sha(self.root), "event": "after",
+                 "report": "Blocker reported after a tracker edit.\nSync: BLOCKED\n"}
+        workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "new source")
+        head = workflow.gw.head_sha(self.root)
+
+        def schedule():
+            return plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
+
+        for status in ("UPDATED", "UNCHANGED"):
+            with self.subTest(status=status):
+                plan_sync.save(self.root, self.task, self.sync_scope, prior)
+                self.assertEqual(schedule()["queued"]["head"], head)
+                self.report.write_text(f"Reread the affected tasks and verified the scope.\nSync: {status}\n")
+                result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                self.assertEqual((result["status"], result["head"], result["report"]),
+                                 (status, prior["head"], prior["report"]))
+                self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
+                scheduled = schedule()
+                self.assertEqual((scheduled["status"], scheduled["head"]), ("REQUIRED", head))
 
     def test_invalid_or_unnecessary_reconciliation_preserves_saved_result(self):
         """A bare outcome is not evidence, and successful results need no administrative override."""
@@ -764,7 +775,7 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "UNCHANGED")
 
     def test_scheduling_from_an_older_commit_preserves_newer_requests(self):
-        """A stale checkout cannot hide a newer request while pending or after reconciliation."""
+        """A stale checkout cannot hide a newer request during or after an ordinary run."""
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["plan"]
         gw = workflow.gw
@@ -794,6 +805,63 @@ class PlanSyncTests(WorkflowCase):
         self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
         self.assertEqual(schedule(linked), required)
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), required)
+
+    def test_scheduling_at_a_rebased_head_replaces_requests_for_the_old_history(self):
+        """A retained pre-rebase commit cannot keep its queued or main request active."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["plan"]
+        gw = workflow.gw
+        fork = gw.head_sha(self.root)
+        (self.root / "source.txt").write_text("Plan source\n")
+        gw.git(self.root, "add", "source.txt")
+        gw.git(self.root, "commit", "-m", "Source decision")
+        original = gw.head_sha(self.root)
+        old = Path(self.directory.name) / "pre-rebase"
+        gw.git(self.root, "worktree", "add", "--detach", str(old), original)
+        gw.git(self.root, "switch", "-c", "new-base", fork)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "New base")
+        gw.git(self.root, "switch", "ab/1-task")
+        gw.git(self.root, "rebase", "new-base")
+        rebased = gw.head_sha(self.root)
+        self.assertFalse(gw._is_ancestor(self.root, original, rebased))
+        self.assertFalse(gw._is_ancestor(self.root, rebased, original))
+
+        def schedule(root):
+            return plan_sync.schedule(root, self.binding, self.adapter, self.config, self.task, "plan")
+
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR" if pending else "UPDATED"})
+                first, replacement = schedule(old), schedule(self.root)
+                if pending:
+                    first, replacement = first["queued"], replacement["queued"]
+                    self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), replacement)
+                else:
+                    self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), replacement)
+                self.assertEqual((first["head"], replacement["head"]), (original, rebased))
+
+    def test_sync_from_an_older_worktree_preserves_a_newer_required_receipt(self):
+        """Inspect keeps the later Plan sync instruction visible after a stale run succeeds."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["plan"]
+        gw = workflow.gw
+        earlier = gw.head_sha(self.root)
+        linked = Path(self.directory.name) / "earlier"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), earlier)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
+        required = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "plan")
+        self.assertEqual((required["status"], required["head"]), ("REQUIRED", gw.head_sha(self.root)))
+        self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
+
+        with patch.object(workflow, "repository_root", return_value=linked), \
+             patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
+                                                            "diagnostics": {"usage": None}}):
+            result = self.run_workflow("sync", "1", "--managed")
+        self.assertEqual((result["status"], result["head"]), ("UNCHANGED", earlier))
+        self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), required)
+        inspected = self.run_workflow("inspect", "1")["plan_sync"]
+        self.assertEqual(inspected["last_result"], required)
+        self.assertIn("workflow sync 1 --event plan", inspected["next_step"])
 
     def test_sync_consumes_only_queued_requests_covered_by_its_commit(self):
         """A queued descendant stays visible after a run at an older commit completes."""

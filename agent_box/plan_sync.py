@@ -165,7 +165,7 @@ def queued_path(root, task, scope):
 
 
 def queued_request(root, task, scope):
-    """An automatic request that arrived while a sync of the same task was pending."""
+    """A request left outstanding alongside another run of the same task."""
     path = queued_path(root, task, scope)
     try:
         return migrations.read(path, migrations.PLAN_SYNC)
@@ -173,6 +173,12 @@ def queued_request(root, task, scope):
         return None
     except (OSError, ValueError, RecursionError) as exc:
         raise AgentBoxError(f"Cannot read queued plan sync request for task {task.id}: {exc}") from exc
+
+
+def _save_queued_request(root, task, scope, result):
+    path = queued_path(root, task, scope)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    migrations.write(path, result, migrations.PLAN_SYNC)
 
 
 def clear_queued(root, task, scope):
@@ -320,7 +326,15 @@ def _can_replace_request(root, head, request):
     prior_head = _request_head(request)
     if prior_head is None or prior_head == head or not gw._has_commit(root, prior_head):
         return True
-    return head is not None and gw._is_ancestor(root, prior_head, head)
+    # A rebased request supersedes the old history. Only a stale ancestor must yield.
+    return head is None or not gw._is_ancestor(root, head, prior_head)
+
+
+def _covers_request(root, head, request):
+    from . import git_workflow as gw
+
+    request_head = _request_head(request)
+    return request_head is not None and (request_head == head or gw._is_ancestor(root, request_head, head))
 
 
 def schedule(root, binding, adapter, config, task, event):
@@ -343,9 +357,7 @@ def schedule(root, binding, adapter, config, task, event):
         # instead: the running sync started before this event and may not cover it.
         if prior_status in PENDING:
             if replaces_queue:
-                path = queued_path(root, task, scope)
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                migrations.write(path, result, migrations.PLAN_SYNC)
+                _save_queued_request(root, task, scope, result)
                 queued = result
             return {**checked_result(prior, config), "queued": checked_result(queued, config)}
         if not replaces_queue or (prior_status == "REQUIRED" and not _can_replace_request(root, head, prior)):
@@ -386,7 +398,13 @@ def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
         prepare_report(root, config, result, reconciliation=reconciliation)
     # A failed delivery must retain the directory identities for the next reconciliation.
     delivered = {key: value for key, value in result.items() if key != "recovery"} if reconciliation else result
-    save(root, task, scope, delivered)
+    if reconciliation and result["status"] in ("UPDATED", "UNCHANGED"):
+        # Publish the coordinator's attestation before retiring the queue.
+        with sync_record_lock(root, task.id):
+            save(root, task, scope, delivered)
+            clear_queued(root, task, scope)
+    else:
+        save(root, task, scope, delivered)
     if reconciliation and isinstance(recovery := result.pop("recovery", None), dict):
         from .provider_runner import cleanup_sync_recovery
         cleanup_sync_recovery(recovery)
@@ -554,12 +572,17 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     with sync_record_lock(root, task.id):
         if workflow.gw.head_sha(root) != head:
             raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
-        queued_head = _request_head(queued_request(root, task, scope))
-        covers_queued = queued_head is not None and (
-            queued_head == head or workflow.gw._is_ancestor(root, queued_head, head))
+        prior = _saved_result(root, task, scope)
+        queued = queued_request(root, task, scope)
+        covers_queued = _covers_request(root, head, queued)
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)
+        if prior and prior["status"] == "REQUIRED" and not _covers_request(root, head, prior):
+            # A subsequent queued request may already supersede the main receipt.
+            if not queued or covers_queued or not _can_replace_request(root, _request_head(queued), prior):
+                _save_queued_request(root, task, scope, prior)
+                covers_queued = False
         save(root, task, scope, result)
         if covers_queued:
             clear_queued(root, task, scope)

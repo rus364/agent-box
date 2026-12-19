@@ -281,7 +281,7 @@ def task_lock(root, task, operation, *, holder_task=None, state=None):
 
 
 def target_lock(root, target, task, operation, *, state=None):
-    """Reserve the shared destination after the task and before the checkout."""
+    """Reserve the shared destination after taking the task and checkout locks and reading the task."""
     return _family_lock(root, "target", target, task, operation, state=state)
 
 
