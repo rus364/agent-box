@@ -337,6 +337,18 @@ def _covers_request(root, head, request):
     return request_head is not None and (request_head == head or gw._is_ancestor(root, request_head, head))
 
 
+def _require_request_head(root, head, event, prior, queued):
+    if event == "manual":
+        return
+    request = queued if queued and queued.get("event") == event else prior
+    if not request or request.get("status") != "REQUIRED" or request.get("event") != event:
+        return
+    required_head = _request_head(request)
+    if required_head and not _covers_request(root, head, request):
+        raise AgentBoxError(f"Plan sync for event {event} requires commit {required_head}. "
+                            "Run the command from a checkout containing it.")
+
+
 def schedule(root, binding, adapter, config, task, event):
     required, reason = decision(root, task, config.workflow.sync, event)
     if not required:
@@ -402,7 +414,9 @@ def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
         # Publish the coordinator's attestation before retiring the queue.
         with sync_record_lock(root, task.id):
             save(root, task, scope, delivered)
-            clear_queued(root, task, scope)
+            head = _request_head(result)
+            if head and _covers_request(root, head, queued_request(root, task, scope)):
+                clear_queued(root, task, scope)
     else:
         save(root, task, scope, delivered)
     if reconciliation and isinstance(recovery := result.pop("recovery", None), dict):
@@ -528,6 +542,11 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     head = workflow.gw.head_sha(root)
     if head is None:
         raise AgentBoxError("Plan sync reads project files at a commit; create the first commit before running it")
+    if event != "manual":
+        with sync_record_lock(root, task.id):
+            prior = _saved_result(root, task, scope)
+            if not prior or prior.get("status") not in PENDING:
+                _require_request_head(root, head, event, prior, queued_request(root, task, scope))
     prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
                "the working tree may change during the run.\n")
     saved = workflow.read_evidence(root, task)
@@ -574,6 +593,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
         prior = _saved_result(root, task, scope)
         queued = queued_request(root, task, scope)
+        # Scheduling may record a newer request during provider selection.
+        _require_request_head(root, head, event, prior, queued)
         covers_queued = _covers_request(root, head, queued)
         if route:
             artifact = text_delivery.publish(prompt, config)

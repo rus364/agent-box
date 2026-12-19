@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from functools import cache
 from pathlib import Path
@@ -580,10 +581,18 @@ def dispatch(args):
                 "items": [{key: item[key] for key in ("index", "checked", "text")}
                           for item in checkboxes(task.description)]}
     if args.command == "claim":
-        from ..workflow_state import task_lock
+        from ..workflow_state import lock, task_lock
 
-        reservation = task_lock(root, task.id, "claim") if _uses_workflow_storage(root) else nullcontext()
-        with reservation:
+        with ExitStack() as reservation:
+            if _uses_workflow_storage(root):
+                reservation.enter_context(task_lock(root, task.id, "claim"))
+            else:
+                try:
+                    reservation.enter_context(lock(root, "claim"))
+                except OSError as exc:
+                    if not isinstance(exc, PermissionError) and exc.errno not in (errno.EROFS, errno.EACCES):
+                        raise
+                    # Tracker-side claim checks still apply when the sandbox denies local storage.
             task, _ = claim(adapter, task.id, args.resume)
             return task
     if args.command in {"update", "check"}:

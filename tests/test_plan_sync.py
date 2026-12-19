@@ -561,30 +561,35 @@ class PlanSyncTests(WorkflowCase):
         for flag in ("--canonical-id", "--no-comments", "--description-file"):
             self.assertNotIn(flag, prompt)
 
-    def test_successful_reconciliation_retires_queue_and_retains_original_head(self):
-        """A verified outcome clears pending work while later events still use their own head."""
+    def test_successful_reconciliation_clears_only_covered_queued_requests(self):
+        """Reconciliation accounts for the recorded commit, including when the checkout has moved."""
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.events = ["after"]
-        prior = {"status": "BLOCKED", "head": workflow.gw.head_sha(self.root), "event": "after",
-                 "report": "Blocker reported after a tracker edit.\nSync: BLOCKED\n"}
-        workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "new source")
-        head = workflow.gw.head_sha(self.root)
+        gw = workflow.gw
+        earlier = gw.head_sha(self.root)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "new source")
+        later = gw.head_sha(self.root)
 
-        def schedule():
-            return plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
-
-        for status in ("UPDATED", "UNCHANGED"):
-            with self.subTest(status=status):
-                plan_sync.save(self.root, self.task, self.sync_scope, prior)
-                self.assertEqual(schedule()["queued"]["head"], head)
-                self.report.write_text(f"Reread the affected tasks and verified the scope.\nSync: {status}\n")
-                result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
-                self.assertEqual((result["status"], result["head"], result["report"]),
-                                 (status, prior["head"], prior["report"]))
-                self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
-                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
-                scheduled = schedule()
-                self.assertEqual((scheduled["status"], scheduled["head"]), ("REQUIRED", head))
+        for queued_head, reconciled_head in ((earlier, later), (later, earlier)):
+            for status in ("UPDATED", "UNCHANGED"):
+                with self.subTest(queued_head=queued_head, reconciled_head=reconciled_head, status=status):
+                    prior = {"status": "BLOCKED", "head": reconciled_head, "event": "after",
+                             "report": "Blocker reported after a tracker edit.\nSync: BLOCKED\n"}
+                    plan_sync.save(self.root, self.task, self.sync_scope, prior)
+                    gw.git(self.root, "switch", "--detach", queued_head)
+                    scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
+                    queued = scheduled["queued"]
+                    self.assertEqual(queued["head"], queued_head)
+                    gw.git(self.root, "switch", "--detach", later)
+                    self.report.write_text(f"Reread the affected tasks and verified the scope.\nSync: {status}\n")
+                    result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+                    self.assertEqual((result["status"], result["head"], result["report"]),
+                                     (status, reconciled_head, prior["report"]))
+                    covered = queued_head == earlier
+                    self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope),
+                                     None if covered else queued)
+                    self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope),
+                                     result if covered else queued)
 
     def test_invalid_or_unnecessary_reconciliation_preserves_saved_result(self):
         """A bare outcome is not evidence, and successful results need no administrative override."""
@@ -862,6 +867,62 @@ class PlanSyncTests(WorkflowCase):
         inspected = self.run_workflow("inspect", "1")["plan_sync"]
         self.assertEqual(inspected["last_result"], required)
         self.assertIn("workflow sync 1 --event plan", inspected["next_step"])
+
+    def test_automatic_sync_refuses_an_older_linked_worktree(self):
+        """A scheduled event must use a commit containing its recorded source in either receipt."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["plan"]
+        gw = workflow.gw
+        linked = Path(self.directory.name) / "earlier"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), gw.head_sha(self.root))
+        gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
+        required_head = gw.head_sha(self.root)
+        receipt = plan_sync.record_path(self.root, self.task, self.sync_scope)
+        queue = plan_sync.queued_path(self.root, self.task, self.sync_scope)
+
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                if queued:
+                    plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR"})
+                plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "plan")
+                if queued:
+                    plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED"})
+                saved = receipt.read_bytes()
+                saved_queue = queue.read_bytes() if queued else None
+
+                with patch.object(workflow, "repository_root", return_value=linked), \
+                     patch.object(workflow, "candidates") as select, patch.object(workflow, "execute") as execute:
+                    with self.assertRaisesRegex(AgentBoxError, rf"{required_head}.*checkout containing it"):
+                        self.run_workflow("sync", "1", "--event", "plan", "--managed")
+                select.assert_not_called()
+                execute.assert_not_called()
+                self.assertEqual(receipt.read_bytes(), saved)
+                self.assertEqual(queue.read_bytes() if queue.exists() else None, saved_queue)
+
+    def test_automatic_sync_rechecks_the_request_after_provider_selection(self):
+        """Scheduling during provider selection can supersede the request before any sync starts."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["plan"]
+        gw = workflow.gw
+        older = Path(self.directory.name) / "earlier"
+        gw.git(self.root, "worktree", "add", "--detach", str(older), gw.head_sha(self.root))
+        plan_sync.schedule(older, self.binding, self.adapter, self.config, self.task, "plan")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
+        head = gw.head_sha(self.root)
+        select = workflow.candidates
+
+        def schedule_and_select(*args, **kwargs):
+            plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "plan")
+            return select(*args, **kwargs)
+
+        with patch.object(workflow, "repository_root", return_value=older), \
+             patch.object(workflow, "candidates", side_effect=schedule_and_select), \
+             patch.object(workflow, "execute") as execute:
+            with self.assertRaisesRegex(AgentBoxError, rf"{head}.*checkout containing it"):
+                self.run_workflow("sync", "1", "--event", "plan", "--managed")
+        execute.assert_not_called()
+        result = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual((result["status"], result["head"]), ("REQUIRED", head))
 
     def test_sync_consumes_only_queued_requests_covered_by_its_commit(self):
         """A queued descendant stays visible after a run at an older commit completes."""
@@ -1744,7 +1805,8 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual([item["code"] for item in prior["tool_diagnostics"]],
                                  ["invalid_history_args", "prior_denial_blocked_write"])
                 self.assertNotIn(body, json.dumps(prior["tool_diagnostics"]))
-                with self.assertRaisesRegex(AgentBoxError, r"task 1 is held by task 1 \(plan sync\)"):
+                with patch.object(workflow, "repository_root", return_value=linked), \
+                     self.assertRaisesRegex(AgentBoxError, r"task 1 is held by task 1 \(plan sync\)"):
                     self.run_workflow("sync", "1")
                 self.report.write_text("Verified the saved description. The journal remains unresolved.\nSync: BLOCKED\n")
                 with self.assertRaisesRegex(AgentBoxError, r"task 1 is held by task 1 \(plan sync\)"):

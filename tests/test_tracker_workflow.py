@@ -1,4 +1,5 @@
 """Tracker progress and readiness cannot silently erase work or release unavailable code."""
+import errno
 import importlib
 import io
 import json
@@ -59,7 +60,6 @@ class TrackerWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = repository(tmp, remote=False)
             state = Path(tmp) / "state"
-            state.write_text("Storage unavailable")
             body = Path(tmp) / "description.md"
             body.write_text("Revised description")
             task = self.core().Task("1", BINDING.project, "Work", state="Ready",
@@ -79,7 +79,9 @@ class TrackerWorkflowTests(unittest.TestCase):
                 return cli.dispatch(cli.parser().parse_args(args))
 
             with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
-                 patch.object(workflow_state, "WORKFLOW_STATE", state):
+                 patch.object(workflow_state, "WORKFLOW_STATE", state), \
+                 patch.object(workflow_state, "_open_lock",
+                              side_effect=OSError(errno.EROFS, "Read-only filesystem")) as open_lock:
                 self.assertEqual(dispatch("check", "1", "1", "--revision", task.revision), checked)
                 self.assertEqual(dispatch("update", "1", "--revision", checked.revision,
                                           "--description-file", str(body)), updated)
@@ -89,7 +91,41 @@ class TrackerWorkflowTests(unittest.TestCase):
                               (checked, {"description": updated.description}),
                               (updated, {"assignees": ["7"]})])
             adapter.set_state.assert_called_once_with(assigned, "In progress")
-            self.assertEqual(state.read_text(), "Storage unavailable")
+            open_lock.assert_called_once()
+            self.assertFalse(state.exists())
+
+    def test_tracker_only_claim_serializes_with_the_checkout_lock(self):
+        """An active claim blocks a second local claim when the state root is writable."""
+        from agent_box import workflow_state
+        from agent_box.errors import AgentBoxError
+        from agent_box.tracker import cli
+
+        self.configure_tracker(workflow_enabled=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repository(tmp, remote=False)
+            task = self.core().Task("1", BINDING.project, "Work", state="Ready")
+            assigned = replace(task, assignees=["7"])
+            started = replace(assigned, state="In progress")
+            adapter = Mock()
+            adapter.get.return_value = task
+            adapter.subtree.return_value = [BINDING.project]
+            adapter.identity.return_value = {"id": "7"}
+            adapter.update.return_value = assigned
+            adapter.set_state.return_value = started
+            args = cli.parser().parse_args(["claim", "1"])
+            with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
+                 patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"):
+                with workflow_state.lock(root, "claim"), \
+                     self.assertRaisesRegex(AgentBoxError, "Another local claim operation"):
+                    cli.dispatch(args)
+                adapter.update.assert_not_called()
+                self.assertEqual(cli.dispatch(args), started)
+
+                failure = PermissionError("Tracker write denied")
+                with patch.object(adapter, "update", side_effect=failure) as update:
+                    with self.assertRaisesRegex(PermissionError, "Tracker write denied"):
+                        cli.dispatch(args)
+                    update.assert_called_once()
 
     def test_claims_for_different_tasks_overlap_in_one_checkout(self):
         """Claims reserve their own task without blocking a second task in the same checkout."""
