@@ -131,6 +131,8 @@ def _lock(path, schema):
                 locks.callback(os.close, existing)
                 # Earlier writers take this inode exclusively. Current writers serialize below.
                 fcntl.flock(existing, fcntl.LOCK_SH)
+        if schema in (PLAN_SYNC, WORKFLOW_EVIDENCE, REVIEW_BUDGET):
+            # Keep document writes within the writable workflow family grant.
             directory = path.parent
             lock_name = f".{path.name}.write.lock"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)

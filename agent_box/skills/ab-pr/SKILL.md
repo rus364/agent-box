@@ -15,6 +15,6 @@ Write a concise title and body in the `configuration.engineering_language` that 
 
 With a GitHub Projects tracker write no closing keywords (`Closes`, `Fixes`, `Resolves #N`) in the body or commit messages: linking moves the task back to In progress and automatic closure on merge can preempt `workflow land` recording Done. `workflow pr` refuses such a body. Name the task by link or `#N` alone.
 
-Follow `workflow inspect PARENT` to the parent checkout and run `workflow pr PARENT --title TITLE --body-file FILE [--draft]` there. It resolves the parent branch from Git and the base from origin's default branch, then safely pushes only the parent. Existing matching PRs are reused; later commands find the PR on GitHub by head and base, so nothing records its number. Do not force-push, retarget, overwrite a user's PR body or bypass repository policy.
+Run `workflow pr PARENT --title TITLE --body-file FILE [--draft]`. The command finds the parent's managed checkout and resolves the parent branch from Git and the base from origin's default branch, then safely pushes only the parent. Existing matching PRs are reused; later commands find the PR on GitHub by head and base, so nothing records its number. Do not force-push, retarget, overwrite a user's PR body or bypass repository policy.
 
 Report the PR link and continue with ab-land. Use the current `review.route` and optional `final_review.stage` from `workflow inspect PARENT` to run ab-review. A configured PR bot can supply the opening verdict. When inspect advances to the local final reviewer, continue there.

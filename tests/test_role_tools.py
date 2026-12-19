@@ -82,3 +82,49 @@ class RecordedSourceTests(unittest.TestCase):
             self.assertEqual(role_tools.history(root, {"entry": "src"}, review_head=head, protected=[str(private)],
                                                 profiles=str(Path(temp) / "profiles")),
                              "1\tchanged.txt\n2\tdeleted.txt\n")
+
+
+    def test_sibling_worktrees_are_hidden_without_recording_a_denied_call(self):
+        """A direct read or edit receives a path hint and never touches the other task's files."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = repository(temp, remote=False)
+            directory = ".agent-box/worktrees"
+            other = f"{directory}/8-child/change.txt"
+            path = root / other
+            path.parent.mkdir(parents=True)
+            path.write_text("another task's changes\n")
+            source = root / "move-me"
+            source.write_text("assigned change\n")
+            gw.git(root, "add", "-f", other)
+            gw.git(root, "commit", "-qm", "Previously staged worktree content")
+            head = gw.head_sha(root)
+            cases = [("inspect_path", {"entry": ".agent-box"}),
+                     ("inspect_path", {"entry": other}),
+                     ("save_file", {"entry": other, "text": "replaced"}),
+                     ("remove_file", {"entry": other}),
+                     ("move_file", {"entry": source.name, "destination": other})]
+            requests = "".join(json.dumps(dict(id=index, method="tools/call",
+                                              params=dict(name=name, arguments=args))) + "\n"
+                               for index, (name, args) in enumerate(cases))
+            failure = Path(temp) / "failed"
+            config = dict(role="worker", root=str(root), paths=[], failed=str(failure),
+                          protected=[], evidence_protected=[], assignment={"writes": ["./"]})
+            out = io.StringIO()
+            with patch.object(sys, "stdin", io.StringIO(requests)), contextlib.redirect_stdout(out):
+                role_tools.serve(config)
+
+            listing, *direct = [reply["result"] for reply in map(json.loads, out.getvalue().splitlines())]
+            self.assertNotIn("worktrees", listing["content"][0]["text"])
+            for result in direct:
+                self.assertFalse(result.get("isError", False))
+                self.assertTrue(result["content"][0]["text"].startswith("Not found."))
+            self.assertFalse(failure.exists())
+            self.assertEqual(path.read_text(), "another task's changes\n")
+            self.assertEqual(source.read_text(), "assigned change\n")
+            # A managed assignment also hides absolute sibling paths.
+            assigned = root / directory / "7-parent"
+            assigned.mkdir()
+            self.assertEqual(role_tools.file_tool(assigned, [], "inspect_path", {"path": str(path)}),
+                             role_tools.OTHER_WORKTREE_HINT)
+            self.assertNotIn("worktrees", role_tools.history(root, {"entry": ".agent-box"}, review_head=head))
+            self.assertNotIn("another task's changes", role_tools.history(root, {"commit": head}))

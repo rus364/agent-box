@@ -353,7 +353,7 @@ class DelegateCommandTests(WorkflowCase):
                     path = Path(saved["response_path"])
                     self.assertEqual(path.read_bytes(), data)
                     self.assertEqual(path.parent, provider_runner.WORKFLOW_STATE / "workspaces"
-                                     / workflow.repository_key(self.root) / "delegate-responses")
+                                     / workflow_state.repository_key(self.root) / "delegate-responses")
                 run.assert_not_called()
 
     def test_managed_flag_keeps_unbalanced_delegates_managed(self):
@@ -711,7 +711,7 @@ class DelegateCommandTests(WorkflowCase):
             result = self.delegate("worker", "--managed")
         self.assertEqual(result["response"], ANSWER)
         saved = Path(result["response_path"])
-        self.assertEqual(saved.parent, provider_runner.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)
+        self.assertEqual(saved.parent, provider_runner.WORKFLOW_STATE / "workspaces" / workflow_state.repository_key(self.root)
                          / "delegate-responses")
         self.assertEqual(saved.read_text(), ANSWER)
         self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
@@ -986,9 +986,9 @@ class DelegateCommandTests(WorkflowCase):
     def test_refusal_before_launch_still_names_its_reason_and_diagnostic(self):
         """Settings refused before a process starts still name why and where the private diagnostic is."""
         self.config.workflow.scout.models = [candidate("claude", "claude-opus-5", "high") | {"speed": "fast"}]
-        # Popen is patched module-wide, so the Git-backed checkout guard is stubbed too.
+        # Popen is patched module-wide, including Git's checkout discovery.
         with patch.dict("os.environ", {"CLAUDE_CODE_DISABLE_FAST_MODE": "1"}), \
-             patch.object(workflow, "require_task_checkout"), \
+             patch.object(workflow, "task_checkout", return_value=self.root), \
              patch.object(provider_runner.subprocess, "Popen") as popen, \
              contextlib.redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(workflow.main(["delegate", "1", "--role", "scout", "--brief", str(self.review_brief)]), 2)

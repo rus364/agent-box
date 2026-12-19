@@ -166,7 +166,7 @@ class ChildFinishTests(LandingCase):
     def test_finishing_a_subtask_discards_its_raw_review_streams(self):
         """Done ends the need to diagnose the subtask's review rounds; an interrupted finish keeps them."""
         from agent_box import review_results
-        run = review_results.stream_run(workflow.WORKFLOW_STATE, workflow.repository_key(self.root), "8", "round")
+        run = review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "8", "round")
         (run / "stderr").write_text("warning\n")
         streams = run.parent
         self.interrupted_finish()
@@ -892,7 +892,8 @@ class TransitionReadTests(LandingCase):
     def locked_task(self, ident):
         for purpose in ("review-budget", "work"):
             with self.assertRaisesRegex(AgentBoxError, f"Another local {purpose}"):
-                with workflow.lock(self.root, purpose):
+                options = {"task": ident} if purpose == "review-budget" else {}
+                with workflow.lock(self.root, purpose, **options):
                     pass
         return self.parent
 
@@ -1017,10 +1018,10 @@ class TransitionReadTests(LandingCase):
             self.adapter.get.side_effect = lambda ident: replace(self.parent)
 
             @contextmanager
-            def interleave(root, purpose):
+            def interleave(root, purpose, **options):
                 if purpose == "work":
                     self.parent.state = fresh
-                with original_lock(root, purpose):
+                with original_lock(root, purpose, **options):
                     yield
 
             with self.subTest(initial=initial, fresh=fresh), \
@@ -1052,6 +1053,18 @@ class TransitionReadTests(LandingCase):
             self.assertEqual(self.dispatch(["land", alias, "inspect"])["task"], self.parent.id)
             self.adapter.get.assert_called_once_with(alias)
         self.assertEqual(gw.local_branch_head(self.root, "main"), base_head)
+        self.adapter.set_state.assert_not_called()
+
+    def test_land_inspect_routes_a_read_alias_to_the_managed_checkout(self):
+        """A qualified reference can inspect its task without moving the user's checkout."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        checkout = self.root
+        self.root = user_checkout
+        alias = "owner/repo#7"
+        self.adapter.get.side_effect = {alias: self.parent, self.parent.id: self.parent}.__getitem__
+        result = self.dispatch(["land", alias, "inspect"])
+        self.assertEqual((result["task"], result["checkout"]), (self.parent.id, str(checkout)))
+        self.assertEqual(gw.current_branch(user_checkout), "main")
         self.adapter.set_state.assert_not_called()
 
     def test_finish_and_local_land_have_one_locked_task_tree_scope_read(self):

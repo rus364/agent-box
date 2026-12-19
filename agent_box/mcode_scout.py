@@ -14,7 +14,7 @@ from .delegation import bootstrap, profile_instructions
 from .errors import AgentBoxError
 from .external_launch import BASELINE_ENV
 from .provider_runner import RESPONSE_LIMIT
-from .workflow_state import checkout_key, open_directory
+from .workflow_state import checkout_key, managed_storage_key, open_directory
 
 
 ROLE = "ab-scout"
@@ -202,6 +202,20 @@ def answer(rows, owner, child, turn, model, artifact, pages):
             reply, = (part["text"] for part in parts if part["type"] == "text")
     require(page == len(pages) and isinstance(reply, str) and reply.strip())
     return reply.encode()
+
+
+def result_checkout(ident, root):
+    """Find the checkout named by a native handoff within the coordinator's Git family."""
+    match = text_delivery.IDENTIFIER.fullmatch(ident)
+    key = match["checkout"] if match else None
+    if key and "." in key and key != checkout_key():
+        from .git_workflow import worktree_inventory
+        _, worktrees = worktree_inventory(root)
+        matches = [path for path in worktrees if managed_storage_key(path) == key]
+        if len(matches) != 1:
+            raise AgentBoxError(UNVERIFIED)
+        return matches[0]
+    return root
 
 
 def result(config, ident, root):

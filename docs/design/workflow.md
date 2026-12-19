@@ -44,8 +44,8 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   branch from the parent. By default the coordinator integrates each subtask
   before starting the next. `workflow.worktrees` allows unblocked siblings
   and independent parents to run in parallel with `workflow begin ID --worktree`.
-  Follow the inspect continuation and delegate sequentially within each checkout.
-  Branch creation stays with the coordinator.
+  Use the checkout shown by inspect for direct edits and delegate sequentially
+  within each checkout. Branch creation stays with the coordinator.
 - Begin remembers the root ID for a newly created standalone or implicit parent
   branch. A child's existing creation record also identifies its root. A changed
   root blocks resume only when the selected parent branch exists and Git shows
@@ -159,22 +159,23 @@ with existing-only branch switching. It never recreates lost work from base.
 
 ## Concurrency and recovery
 
-Linked worktrees use the same Git common directory and share task and target
-branch locks when their sessions use the same workflow state directory; a
-different `AGENT_BOX_WORKFLOW_STATE` keeps separate locks and receipts, like a
-separate clone. Separate clones have separate locks. Tracker revisions still
-guard competing writes across clones, and lifecycle always comes from the
-tracker. Workflow takes task locks first, in ID order when starting a subtask
-also claims its parent. A finish or merge reserves its target branch after
-reading the task under the checkout locks. The task, target and checkout work
-locks fail immediately on contention.
+Linked worktrees share task and target locks through the Git common directory
+when their sessions use the same workflow state directory. Separate clones and
+distinct `AGENT_BOX_WORKFLOW_STATE` stores have independent records and locks.
+Tracker revisions still guard competing writes across clones, and lifecycle
+comes from the tracker. Workflow takes task locks first, in ID order when
+starting a subtask also claims its parent. A finish or merge resolves the
+task's checkout, locks it and reserves its integration target. Task, target,
+checkout work and review execution locks fail immediately on contention.
 
 Begin, finish, approval, PR creation, landing and Plan sync reserve the task.
 A child finish reserves the parent branch, and a local or GitHub merge
 reserves the base branch. Different task and target locks are independent.
-Work, scout slots, validation, review rounds and handoffs stay with the
-checkout because they use its working tree or evidence. Plan sync reads its
-recorded commit, so it can run while a different task uses that checkout.
+Work locks, scout slots and handoffs stay with the checkout. Each task shares
+its review execution lock and its budget and acceptance lock across checkouts.
+A short family-wide lock serializes receipt writes and stream retention. Plan
+sync reads its recorded commit, so it can run while a different task uses that
+checkout.
 Automatic scheduling uses a short task-specific record lock and preserves a
 pending run with a queued request. The next run clears a queued after request
 only if its recorded commit includes the queued commit. A queued before or plan
@@ -197,10 +198,24 @@ directory keys the family. Each worktree path has its own checkout key.
 The main checkout's family grant covers worktrees created after launch, so
 their locks can be created on first use. Scoped and unscoped callers take the
 same managed checkout lock and can pass it to a managed child. User-owned
-worktrees keep their separate checkout storage. Validation evidence, review
-inputs, receipts and budgets retain their protected paths keyed by checkout.
-A main-checkout box already mounts both the task worktree files and their Git
-metadata at the same host paths.
+worktrees keep their separate handoff and work storage. A main-checkout box
+already mounts the task worktree files and their Git metadata at the same host
+paths.
+
+Task commands resolve a managed checkout from Git's registered worktrees and
+the task branch namespace before checking Git state or running task commands.
+Validation runs with that checkout as cwd. Workflow inputs supplied as CLI
+paths, such as a review answer or PR body, are relative to the invocation
+directory. Native handoffs also name the resolved checkout.
+
+The family grant contains `evidence/` (including branch provenance),
+`review-budgets/`, `review-inputs/`, `review-results/` and `plan-sync/`.
+Each task has the same records from every checkout in the family. Begin and
+resume keep using those records when the branch moves. Review descriptors
+bind the family and retain the tracker binding, task, round and scope checks.
+Previously checkout-keyed validation and review records remain on disk and
+outside the current store. Tasks in flight at upgrade need fresh validation
+and review evidence.
 
 Contention names the holder and its operation when the lock has a holder
 note. Managed providers, scoped tool servers and tracker write subprocesses
@@ -355,7 +370,7 @@ recorded commit, or verify the affected tracker text and record recovery with `-
   process, provider failure or timeout, an unanswered native reviewer, no
   verdict line) spend no attempt; every round start counts as a failure until
   its verdict clears it, so an abandoned run still counts. Two in a row stop
-  review until the user decides. Budget state is keyed by checkout, tracker
+  review until the user decides. Budget state is keyed by Git family, tracker
   provider, server, project and task, survives scope changes and restarts, and
   never resets on its own; `review-budget --limit TOTAL` sets an absolute
   ceiling and always clears the failure count.
@@ -569,7 +584,7 @@ records the verdict without provider usage or reviewer wall time.
 - On a head with no request, `workflow review PARENT` publishes one comment
   asking `@codex review` or `@claude review` for that exact commit; later runs
   read the answer back. A request in the thread counts only when its text is
-  one this checkout published for this scope and reviewer, word for word,
+  one recorded for this task in the Git family, matching the scope and reviewer word for word,
   because anyone may comment. It offers no example verdict, since examples get
   copied back. A round whose own request is not listed yet publishes no second
   one; the wait budget ends it if the request never appears.
@@ -611,15 +626,16 @@ records the verdict without provider usage or reviewer wall time.
   recovered by task and round identity after checking the receipt's `.seal`; an
   unavailable budget stays unknown and blocks application. A receipt is
   operational evidence, not an unforgeable credential.
-- Receipts live in `WORKFLOW_STATE/review-results` (directories 0700, files
-  0400), at most 20 per checkout, 32 MiB total, 8 MiB each and seven days.
+- Receipts live in `WORKFLOW_STATE/families/<family>/review-results`
+  (directories 0700, files 0400), at most 20 per family, 32 MiB total,
+  8 MiB each and seven days.
   Pruning removes only verified owned files.
 - All managed runs sample stdout, stderr and the result file every 100 ms
   and check again after group shutdown. A file over 128 MiB stops the run
   without accepting its output. Bursts can exceed that threshold between
   samples. The final response limit remains 4 MiB.
 - Raw managed reviewer streams go to
-  `review-results/<checkout>/streams/<task>/<round>/<run>`, read-only and cut to
+  `families/<family>/review-results/streams/<task>/<round>/<run>`, read-only and cut to
   8 MiB once finished, removed when the task is Done and otherwise bounded like
   receipts. A failed removal is reported as `review_streams_error` and leaves
   the task Done. If the host denies durable capture for an authorized round, the

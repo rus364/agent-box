@@ -41,7 +41,7 @@ class PlanSyncTests(WorkflowCase):
 
     def test_unbound_sync_recovery_blocks_replay_without_claiming_the_current_tracker(self):
         """A task-only receipt can outlive a checkout rebind or a lost response from another runtime."""
-        directory = workflow.WORKFLOW_STATE / "plan-sync" / workflow.repository_key(self.root)
+        directory = workflow.WORKFLOW_STATE / "plan-sync" / workflow_state.repository_key(self.root)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / (hashlib.sha256(self.task.id.encode()).hexdigest()[:24] + ".json")
         bound = plan_sync.record_path(self.root, self.task, self.sync_scope)
@@ -954,7 +954,7 @@ class PlanSyncTests(WorkflowCase):
                 self.assertEqual(queue.read_bytes() if queue.exists() else None, saved_queue)
 
     def test_recorded_after_request_survives_linked_worktree_evidence(self):
-        """A narrower validation range in another worktree cannot skip a recorded automatic request."""
+        """New shared evidence cannot skip a pending request for an already integrated commit."""
         settings = self.config.workflow.sync
         settings.policy, settings.events, settings.paths = "auto", ["after"], ["*.md"]
         gw = workflow.gw
@@ -969,12 +969,9 @@ class PlanSyncTests(WorkflowCase):
         head = gw.head_sha(self.root)
         linked = Path(self.directory.name) / "linked"
         gw.git(self.root, "worktree", "add", "--detach", str(linked), head)
-        workflow.save_evidence(self.root, self.task, {"base_head": base, "head": head})
-        workflow.save_evidence(linked, self.task, {"base_head": plan_head, "head": head})
-        self.assertEqual(plan_sync.decision(linked, self.task, settings, "after"), (False, "no changed path matched"))
-
         for queued in (False, True):
             with self.subTest(queued=queued):
+                workflow.save_evidence(self.root, self.task, {"base_head": base, "head": head})
                 if queued:
                     plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR", "event": "before"})
                 request = plan_sync.schedule(self.root, self.binding, self.adapter, self.config,
@@ -983,6 +980,11 @@ class PlanSyncTests(WorkflowCase):
                     request = request["queued"]
                     plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UNCHANGED", "event": "before"})
                 self.assertEqual((request["status"], request["head"]), ("REQUIRED", head))
+                evidence = {"base_head": plan_head, "head": head}
+                workflow.save_evidence(linked, self.task, evidence)
+                self.assertEqual(workflow.read_evidence(self.root, self.task), evidence)
+                self.assertEqual(plan_sync.decision(linked, self.task, settings, "after"),
+                                 (False, "no changed path matched"))
                 with patch.object(workflow, "repository_root", return_value=linked), \
                      patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
                                                                     "diagnostics": {"usage": None}}):
@@ -1354,7 +1356,7 @@ class PlanSyncTests(WorkflowCase):
 
         def get_task(_task_id):
             if gw.current_branch(self.root) == "ab/1-task":
-                with workflow.lock(self.root, "review-budget"), workflow.lock(self.root, "work"):
+                with workflow.lock(self.root, "review-budget", task="2"), workflow.lock(self.root, "work"):
                     gw.git(self.root, "switch", "ab/2-other")
             return self.task
 
@@ -1894,7 +1896,7 @@ sys.exit(fixture["exit_code"])
         gw = workflow.gw
         linked = Path(self.directory.name) / "linked"
         gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
-        self.assertNotEqual(workflow.repository_key(self.root), workflow.repository_key(linked))
+        self.assertNotEqual(workflow_state.repository_key(self.root), workflow_state.repository_key(linked))
         self.assertEqual(workflow_state.repository_family_key(self.root), workflow_state.repository_family_key(linked))
 
         def run_linked(*args):

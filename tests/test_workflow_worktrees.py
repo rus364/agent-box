@@ -7,7 +7,7 @@ from contextlib import chdir
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import git_workflow as gw, provider_runner, text_delivery, workflow, workflow_state
+from agent_box import git_workflow as gw, migrations, provider_runner, text_delivery, workflow, workflow_state
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
@@ -167,8 +167,8 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.dispatch("resume", "7", "--worktree")
         self.assertEqual(gw.current_branch(target), "ab/7-parent")
 
-    def test_start_reserves_review_budget_inside_the_main_launch_grants(self):
-        """A main launch can reserve a future checkout and shares its budget lock after registration."""
+    def test_task_record_locks_share_the_family_grant_across_checkouts(self):
+        """Main and managed launches share task record locks while sibling tasks keep independent reservations."""
         self.config.workflow.worktrees = True
         grants = [self.state / directory for directory in workflow_state.prepare_checkout(self.state, self.root)]
         open_lock = workflow_state._open_lock
@@ -180,7 +180,18 @@ class ManagedWorktreeTests(unittest.TestCase):
 
         with patch.object(workflow_state, "_open_lock", side_effect=scoped_open_lock):
             target = Path(self.begin()["worktree"]["path"])
-            with workflow_state.lock(target, "review-budget"):
+            managed_grants = workflow_state.prepare_checkout(self.state, target)
+            self.assertIn(workflow_state.family_directory(self.root), managed_grants)
+            for purpose in ("review", "review-budget", "review-result"):
+                options = {"task": "7"} if purpose != "review-result" else {}
+                with self.subTest(purpose=purpose), workflow_state.lock(self.root, purpose, **options):
+                    with self.assertRaisesRegex(AgentBoxError, f"Another local {purpose}"):
+                        with workflow_state.lock(target, purpose, **options):
+                            self.fail("Both checkouts acquired the same record lock")
+                    if options:
+                        with workflow_state.lock(target, purpose, task="8"):
+                            pass
+            with workflow_state.lock(target, "review-budget", task="7"):
                 with self.assertRaisesRegex(AgentBoxError, "Another local review-budget"):
                     self.dispatch("resume", "7", "--worktree")
             self.assertEqual(self.dispatch("resume", "7", "--worktree")["worktree"]["path"], str(target))
@@ -194,11 +205,20 @@ class ManagedWorktreeTests(unittest.TestCase):
         gw.git(self.root, "branch", gw.branch_name(other), "main")
         self.config.workflow.worktrees = False
         self.adapter.update.reset_mock()
+        ready = Task("11", "1", "Ready task", state="Ready")
+        self.tasks[ready.id] = ready
+        with self.assertRaises(AgentBoxError) as blocked:
+            self.dispatch("begin", ready.id, cwd=target)
+        self.assertIn(f"main checkout at {self.root} or pass --worktree", str(blocked.exception))
+        self.assertEqual(ready.state, "Ready")
+        self.assertEqual(gw.current_branch(target), gw.branch_name(task))
+        self.adapter.update.assert_not_called()
 
         for command, flags in (("begin", ("--resume",)), ("resume", ())):
             with self.subTest(command=command):
-                with self.assertRaisesRegex(AgentBoxError, "your own checkout or pass --worktree"):
+                with self.assertRaises(AgentBoxError) as blocked:
                     self.dispatch(command, other.id, *flags, cwd=target)
+                self.assertIn(f"main checkout at {self.root} or pass --worktree", str(blocked.exception))
                 self.adapter.update.assert_not_called()
                 result = self.dispatch(command, task.id, *flags, cwd=target)
                 self.assertEqual(result["branch"], gw.branch_name(task))
@@ -257,67 +277,108 @@ class ManagedWorktreeTests(unittest.TestCase):
         _, worktrees = gw.worktree_inventory(self.root)
         self.assertEqual(worktrees, {self.root: parent_branch, child_root: child_branch})
 
-    def test_new_worktree_refuses_to_leave_recorded_evidence_in_the_caller(self):
-        """An unoccupied branch still needs its existing checkout to retain workflow provenance."""
-        initial = self.dispatch("begin", "7")
-        evidence_file = workflow.evidence_path(self.root, self.parent)
-        saved = evidence_file.read_bytes()
-        gw.git(self.root, "switch", "main")
-        self.adapter.update.reset_mock()
-        self.config.workflow.worktrees = True
-        target = self.root / ".agent-box/worktrees/7-parent"
-
-        for command, flags in (("begin", ("--resume",)), ("resume", ())):
-            with self.subTest(command=command):
-                with self.assertRaises(AgentBoxError) as failure:
-                    self.dispatch(command, "7", "--worktree", *flags)
-                self.assertIn(f"Task 7 has workflow evidence in {self.root}", str(failure.exception))
-                self.assertIn("without --worktree", str(failure.exception))
-
-        self.assertFalse(target.exists())
-        self.assertFalse(workflow.evidence_path(target, self.parent).exists())
-        self.assertEqual(evidence_file.read_bytes(), saved)
-        self.assertEqual(gw.current_branch(self.root), "main")
-        self.assertEqual(gw.local_branch_head(self.root, initial["branch"]), initial["task_branch_head"])
-        self.adapter.update.assert_not_called()
-
-    def test_child_worktree_refuses_to_strand_the_parent_evidence(self):
-        """An implicitly provisioned parent checkout would start empty while its provenance stays in main."""
+    def test_begin_worktree_reuses_family_evidence_and_budget(self):
+        """Moving a free branch preserves acceptance, provenance and the user's review ceiling."""
         self.dispatch("begin", "7")
-        self.assertTrue(workflow.read_evidence(self.root, self.parent))
+        head = self.commit(self.root, "work.txt", "task work\n")
+        self.validate(self.parent, self.root)
+        self.dispatch("approve", "7", "--reason", "user accepted this head")
+        self.dispatch("review-budget", "7", "--limit", "3", "--reason", "user decision")
+        evidence_file = workflow.evidence_path(self.root, self.parent)
+        budget_file = workflow.review_budget_path(self.root, BINDING, self.parent)
+        evidence_before, budget_before = evidence_file.read_bytes(), budget_file.read_bytes()
+        saved = workflow.read_evidence(self.root, self.parent)
+        gw.git(self.root, "switch", "main")
+        self.config.workflow.worktrees = True
+
+        result = self.dispatch("begin", "7", "--worktree", "--resume")
+        target = Path(result["worktree"]["path"])
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.assertEqual(gw.head_sha(target), head)
+        self.assertEqual(workflow.read_evidence(target, self.parent), saved)
+        self.assertEqual(workflow.evidence_path(target, self.parent), evidence_file)
+        self.assertEqual(workflow.review_budget_path(target, BINDING, self.parent), budget_file)
+        self.assertEqual((evidence_file.read_bytes(), budget_file.read_bytes()), (evidence_before, budget_before))
+        budget = self.dispatch("review-budget", "7", "--reason", "continue")["review_budget"]
+        self.assertEqual((budget["limit"], budget["limit_reason"]), (3, "user decision"))
+
+        gw.git(target, "commit", "--allow-empty", "-m", "change the accepted head")
+        self.validate(self.parent, target)
+        current = workflow.read_evidence(target, self.parent)
+        self.assertNotIn("human_acceptance", current)
+        self.assertEqual(current["branch_root"], self.parent.id)
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), current)
+
+    def test_old_checkout_records_are_ignored_and_left_untouched(self):
+        """Upgrading requires fresh validation and leaves the checkout-keyed files in place."""
+        checkout_key = workflow_state.repository_key(self.root)
+        old_paths = {
+            self.state / "evidence" / checkout_key / workflow.evidence_path(self.root, self.parent).name:
+                (migrations.WORKFLOW_EVIDENCE, {"validation": {"exit": 0}}),
+            self.state / "review-budgets" / checkout_key / workflow.review_budget_path(self.root, BINDING, self.parent).name:
+                (migrations.REVIEW_BUDGET, {"used": 2, "ceiling": 2, "ceiling_reason": "old ceiling"}),
+        }
+        for path, (schema, value) in old_paths.items():
+            migrations.write(path, value, schema)
+        original = {path: path.read_bytes() for path in old_paths}
+
+        target = Path(self.begin()["worktree"]["path"])
+        self.assertNotIn("validation", workflow.read_evidence(target, self.parent))
+        self.assertEqual(workflow.read_review_state(target, BINDING, self.parent), {"used": 0})
+        self.validate(self.parent, target)
+        self.dispatch("review-budget", "7", "--limit", "4", "--reason", "fresh decision")
+        self.assertEqual({path: path.read_bytes() for path in old_paths}, original)
+
+    def test_child_worktree_sees_the_implicit_parents_family_evidence(self):
+        """A parent worktree sees the provenance previously recorded from main."""
+        self.dispatch("begin", "7")
+        self.validate(self.parent, self.root)
+        saved = workflow.read_evidence(self.root, self.parent)
         gw.git(self.root, "switch", "main")
         self.child()
-        with self.assertRaisesRegex(AgentBoxError, f"Task 7 has workflow evidence in {self.root}"):
-            self.begin("8")
-        self.assertFalse((self.root / ".agent-box/worktrees").exists())
+
+        self.begin("8")
+
+        target = self.root / ".agent-box/worktrees/7-parent"
+        self.assertEqual(workflow.read_evidence(target, self.parent), saved)
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), saved)
         self.assertEqual(gw.current_branch(self.root), "main")
 
-    def test_before_sync_command_runs_in_the_task_checkout(self):
-        """Run from the caller's checkout, the sync would read that checkout's code and storage."""
+    def test_before_sync_command_from_begin_can_resolve_the_task_checkout(self):
+        """A scheduled command can be used verbatim from the caller's checkout."""
         self.config.workflow.sync.policy = "always"
         request = {"status": "REQUIRED", "command": "agent-box workflow sync 7 --event before"}
         with patch("agent_box.plan_sync.schedule", return_value=request):
             result = self.begin()
-        target = result["worktree"]["path"]
-        self.assertEqual(result["plan_sync"]["command"],
-                         f"cd {shlex.quote(target)} && agent-box workflow sync 7 --event before")
+        self.assertEqual(result["plan_sync"]["command"], "agent-box workflow sync 7 --event before")
 
-    def test_new_worktree_refuses_to_strand_a_review_limit(self):
-        """A user's review ceiling recorded for the caller's checkout must not reset in a fresh worktree."""
+    def test_resume_worktree_reuses_the_family_budget_without_evidence(self):
+        """The user's review ceiling survives resume even when no evidence file exists."""
         self.dispatch("begin", "7")
         self.dispatch("review-budget", "7", "--limit", "0", "--reason", "user stopped review")
         workflow.evidence_path(self.root, self.parent).unlink()
         gw.git(self.root, "switch", "main")
         self.config.workflow.worktrees = True
-        with self.assertRaisesRegex(AgentBoxError, f"Task 7 has workflow evidence in {self.root}"):
-            self.dispatch("begin", "7", "--worktree", "--resume")
-        self.assertFalse((self.root / ".agent-box/worktrees").exists())
+
+        result = self.dispatch("resume", "7", "--worktree")
+
+        target = Path(result["worktree"]["path"])
+        self.assertEqual(workflow.read_review_budget(target, BINDING, self.parent, 3)["limit"], 0)
+        self.assertEqual(workflow.read_review_budget(self.root, BINDING, self.parent, 3)["limit"], 0)
 
     def test_scouts_ignore_ambiguous_task_refs_without_a_managed_checkout(self):
-        """The checkout guard must not resolve branches that a read-only scout never needed."""
+        """Checkout routing leaves unrelated ambiguity alone when no managed checkout matches."""
         gw.git(self.root, "branch", "ab/7-old")
         gw.git(self.root, "branch", "ab/7-new")
-        workflow.require_task_checkout(self.root, self.parent)
+        self.assertEqual(workflow.task_checkout(self.root, self.parent), self.root)
+
+    def test_several_managed_checkouts_for_one_task_require_reconciliation(self):
+        """Routing refuses to guess which task branch to use when both have worktrees."""
+        self.begin()
+        other = self.root / ".agent-box/worktrees/7-other"
+        gw.git(self.root, "worktree", "add", "-b", "ab/7-other", other, "main")
+        with self.assertRaisesRegex(AgentBoxError, "Several local branches claim task 7"):
+            self.dispatch("review-budget", "7", "--reason", "user decision")
 
     def test_inspect_from_main_qualifies_the_plan_sync_command(self):
         """Run from main, a manual sync would read main's head instead of the task revision."""
@@ -401,8 +462,8 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertFalse(target.exists())
                 self.assertEqual(visible.read_text(), "user data")
 
-    def test_implicit_parent_and_child_use_separate_checkouts_and_checkout_evidence(self):
-        """Starting a child can provision its parent and records the Ready start only in the child checkout."""
+    def test_implicit_parent_and_child_use_separate_checkouts_and_task_evidence(self):
+        """Starting a child can provision its parent and keeps each task's own branch provenance."""
         child = self.child()
         result = self.begin(child.id)
         parent_root = self.root / ".agent-box/worktrees/7-parent"
@@ -415,8 +476,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(result["branch_start"]["from_branch"], "ab/7-parent")
         self.assertEqual(workflow.read_evidence(parent_root, self.parent)["branch_root"], self.parent.id)
         self.assertEqual(workflow.read_evidence(child_root, child)["child_start"]["parent"], self.parent.id)
-        for task in (self.parent, child):
-            self.assertEqual(workflow.read_evidence(self.root, task), {})
+        for checkout, task in ((parent_root, self.parent), (child_root, child)):
+            self.assertEqual(workflow.evidence_path(self.root, task), workflow.evidence_path(checkout, task))
         self.assertEqual(gw.current_branch(self.root), "main")
 
     def test_child_forks_from_the_managed_parent_tip(self):
@@ -686,8 +747,6 @@ class ManagedWorktreeTests(unittest.TestCase):
     def test_native_delegates_receive_the_managed_checkout_in_the_handoff_and_assignment(self):
         """A native child that starts in the coordinator's workspace can locate the task files."""
         target = Path(self.begin()["worktree"]["path"])
-        nested = target / "sub"
-        nested.mkdir()
         brief = self.directory / "brief.md"
         brief.write_text("Inspect the project files.")
         self.config._session_container = False
@@ -700,34 +759,36 @@ class ManagedWorktreeTests(unittest.TestCase):
             for role, instruction in (("worker", "Edit files only under"), ("scout", "Read the task checkout at")):
                 with self.subTest(role=role):
                     result = self.dispatch("delegate", "7", "--role", role, "--native", "--brief", str(brief),
-                                           cwd=nested)
+                                           cwd=self.root)
                     self.assertEqual(result["launch"], "native")
                     self.assertEqual(result["checkout"], str(target))
                     assignment = Path(result["input"]["path"]).with_name("source.txt").read_text(encoding="utf-8")
                     self.assertIn(f"{instruction} `{target}`.", assignment)
 
-    def test_delegates_from_the_main_checkout_report_the_task_worktree_before_launch(self):
-        """Both roles must use the task checkout so they inspect the right files and use its storage."""
-        continuation = self.begin()["worktree"]["continue"]
+    def test_delegates_from_main_launch_and_archive_in_the_managed_checkout(self):
+        """Both managed roles use the task checkout instead of the coordinator's files and storage."""
+        target = Path(self.begin()["worktree"]["path"])
         self.config.workflow.worktrees = False
         brief = self.directory / "brief.md"
         brief.write_text("Inspect the project files.")
         route = candidate("codex", "task-model", "high")
         for role in ("worker", "scout"):
             self.config.workflow.role(role).models = [route]
-
+        reply = {"report": "Delegated work", "route": route, "failures": [], "diagnostics": {"usage": None}}
         with (
+            patch.object(provider_runner, "WORKFLOW_STATE", self.state),
             patch.object(workflow, "candidates", return_value={**route, "fallbacks": []}),
-            patch.object(workflow, "execute") as execute,
-            patch.object(text_delivery, "publish") as publish,
+            patch.object(workflow, "execute", return_value=reply) as execute,
         ):
             for role in ("worker", "scout"):
                 with self.subTest(role=role):
-                    with self.assertRaises(AgentBoxError) as failure:
-                        self.dispatch("delegate", "7", "--role", role, "--managed", "--brief", str(brief))
-                    self.assertIn(continuation, str(failure.exception))
-        execute.assert_not_called()
-        publish.assert_not_called()
+                    result = self.dispatch("delegate", "7", "--role", role, "--managed", "--brief", str(brief))
+                    self.assertEqual(result["checkout"], str(target))
+                    self.assertEqual(execute.call_args.args[3], target)
+                    archive = Path(result["response_path"])
+                    storage = self.state / workflow_state.checkout_directory(workflow_state.managed_storage_key(target))
+                    self.assertEqual(archive.parent, storage / "delegate-responses")
+                    self.assertEqual(archive.read_text(), "Delegated work")
 
     def test_managed_worker_receives_the_task_checkout_and_archives_its_reply_there(self):
         """Delegating from a subdirectory uses the task root for both the scoped CLI and its reply archive."""
@@ -755,26 +816,87 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(reply.parent, storage / "delegate-responses")
         self.assertEqual(reply.read_text(), "Worker report")
 
-    def test_validate_and_review_require_the_managed_task_checkout(self):
-        """Commands from the main checkout report the continuation before creating any evidence."""
+    def test_validation_review_and_budget_use_the_managed_checkout_from_main(self):
+        """Validation cwd, reviewed head and budget follow the task even when new worktrees are disabled."""
         target = Path(self.begin()["worktree"]["path"])
         self.config.workflow.worktrees = False
-        continuation = self.dispatch("inspect", "7")["worktree"]["continue"]
-        marker = self.directory / "validation-ran"
-        command = ("validate", "7", "--", sys.executable, "-c",
-                   "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker))
-        for args in (command, ("review", "7"), ("review", "7", "--result", "answer.md"),
-                     ("review-budget", "7", "--limit", "9", "--reason", "user decision"),
-                     ("sync", "7", "--managed")):
-            with self.subTest(args=args), self.assertRaises(AgentBoxError) as failure:
-                self.dispatch(*args)
-            self.assertIn(continuation, str(failure.exception))
-        self.assertFalse(marker.exists())
-        self.assertEqual(workflow.read_evidence(self.root, self.parent), {})
+        head = self.commit(target, "task-only.txt", "committed in the task checkout")
+        with patch.object(workflow, "effective_config", return_value=self.config) as settings:
+            checked = self.dispatch("validate", "7", "--", sys.executable, "-c",
+                                    "from pathlib import Path; assert Path('task-only.txt').is_file()")
+            settings.assert_called_once_with(project_root=target)
+        self.assertEqual((checked["checkout"], checked["head"]), (str(target), head))
 
-        self.dispatch(*command, cwd=target)
-        self.assertTrue(marker.exists())
-        self.assertEqual(self.dispatch("review", "7", cwd=target)["review"]["verdict"], "SKIPPED")
+        reviewed = self.dispatch("review", "7")
+        self.assertEqual(reviewed["checkout"], str(target))
+        self.assertEqual(reviewed["review"]["verdict"], "SKIPPED")
+        for checkout in (self.root, target):
+            saved = workflow.read_evidence(checkout, self.parent)
+            self.assertEqual(saved["review"], reviewed["review"])
+            self.assertEqual(saved["validation"], checked["validation"])
+
+        budget = self.dispatch("review-budget", "7", "--limit", "9", "--reason", "user decision")
+        self.assertEqual(budget["checkout"], str(target))
+        self.assertEqual(workflow.read_review_budget(target, BINDING, self.parent, 3)["limit"], 9)
+        self.assertEqual(workflow.read_review_budget(self.root, BINDING, self.parent, 3)["limit"], 9)
+
+    def test_native_result_and_reconciliation_from_main_keep_the_moved_rounds_identity(self):
+        """A native round has one input and one receipt across checkouts and applies only to the reviewed scope."""
+        self.dispatch("begin", "7")
+        self.commit(self.root, "task-only.txt", "first task tip")
+        self.config.workflow.review.policy = "always"
+        self.config.workflow.review.models = [candidate("codex", "task-model", "high")]
+        patch_agent_homes(self, self.directory)
+        install_profiles(self.config)
+        answer_path = self.directory / "answer.md"
+        answer_path.write_text("Verdict: PASS\n\nReviewed the task scope.\n")
+        with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
+            opened = self.dispatch("review", "7", "--native")
+            package = workflow.review_evidence_path(self.root, "7", opened["round"])
+            gw.git(self.root, "switch", "main")
+            self.config.workflow.worktrees = True
+            target = Path(self.dispatch("begin", "7", "--resume", "--worktree")["worktree"]["path"])
+            self.assertEqual(workflow.review_evidence_path(target, "7", opened["round"]), package)
+            gw.git(target, "commit", "--allow-empty", "-m", "move past the round head")
+
+            result = self.dispatch("review", "7", "--result", str(answer_path), "--round", opened["round"],
+                                   "--provider", "codex", "--model", "task-model", "--effort", "high")
+
+        self.assertEqual(result["checkout"], str(target))
+        self.assertEqual(result["reconciliation"]["status"], "stale")
+        saved = self.dispatch("review-result", "7", "--round", opened["round"])
+        self.assertEqual(saved["checkout"], str(target))
+        self.assertEqual(saved["reconciliation"]["status"], "stale")
+        self.assertNotIn("review", workflow.read_evidence(target, self.parent))
+        self.assertEqual(saved["review_budget"]["used"], 1)
+        self.assertEqual(saved["result_path"], result["result_path"])
+        self.assertEqual(workflow.read_review_state(self.root, BINDING, self.parent),
+                         workflow.read_review_state(target, BINDING, self.parent))
+
+        self.validate(self.parent, target)
+        with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
+            fresh = self.dispatch("review", "7", "--native")
+            self.assertEqual(fresh["checkout"], str(target))
+            exact = self.dispatch("review", "7", "--result", str(answer_path), "--round", fresh["round"],
+                                  "--provider", "codex", "--model", "task-model", "--effort", "high")
+        self.assertEqual((exact["checkout"], exact["reconciliation"]["status"]), (str(target), "applied"))
+        for checkout in (self.root, target):
+            evidence = workflow.read_evidence(checkout, self.parent)
+            self.assertEqual(evidence["validation"]["exit"], 0)
+            self.assertEqual(evidence["review"]["verdict"], "PASS")
+            self.assertEqual(workflow.read_review_budget(checkout, BINDING, self.parent, 3)["used"], 2)
+
+    def test_sync_from_main_pins_the_task_commit_and_reports_the_checkout(self):
+        """The native sync handoff points to the managed checkout and its committed files."""
+        target = Path(self.begin()["worktree"]["path"])
+        head = self.commit(target, "task-only.txt", "managed sync input")
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.models = [candidate("codex", "task-model", "high")]
+        patch_agent_homes(self, self.directory)
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
+            result = self.dispatch("sync", "7", "--native")
+        self.assertEqual((result["checkout"], result["head"], result["launch"]), (str(target), head, "native"))
 
     def test_inspect_points_at_the_task_checkout_and_validation_stays_there(self):
         """An active task keeps its checkout and validation after the setting is disabled."""
@@ -795,4 +917,4 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(outside["next_step"], command)
         self.assertIsNone(outside["validation"])
         self.assertEqual(self.dispatch("inspect", "7", cwd=target)["validation"]["exit"], 0)
-        self.assertEqual(workflow.read_evidence(self.root, self.parent), {})
+        self.assertEqual(workflow.read_evidence(self.root, self.parent)["validation"]["exit"], 0)

@@ -211,7 +211,7 @@ def move_journal(root):
     this file is the only record of the column it left. It exists only while a
     move is unfinished; workflow state survives a recreated box.
     """
-    from ..workflow import repository_key
+    from ..workflow_state import repository_key
     return WORKFLOW_STATE / "moves" / f"{repository_key(root)}.json"
 
 

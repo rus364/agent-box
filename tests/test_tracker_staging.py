@@ -538,7 +538,7 @@ class StagingTests(unittest.TestCase):
         only record of which staging project copies which source project.
         """
         state = self.workflow_state()
-        from agent_box.workflow import repository_key
+        from agent_box.workflow_state import repository_key
         expected = state / 'adoptions' / repository_key(self.root) / '1.json'
         report = cli.dispatch(cli.parser().parse_args(['adopt', 'clone', '--project', '1', '--apply']))
         self.assertEqual(report['receipt'], str(expected))

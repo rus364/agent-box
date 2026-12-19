@@ -27,7 +27,7 @@ def in_container():
 
 def receipts(root):
     """Receipts live in workflow state: it is mounted into the box, so they survive a recreated container."""
-    from ..workflow import repository_key
+    from ..workflow_state import repository_key
     return WORKFLOW_STATE / "adoptions" / repository_key(root)
 
 

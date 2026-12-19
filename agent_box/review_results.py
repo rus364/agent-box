@@ -10,6 +10,7 @@ from pathlib import Path
 from .atomicio import atomic_write_text
 from . import migrations
 from .errors import AgentBoxError
+from .workflow_state import family_directory, lock
 
 MAX_FILES = 20
 MAX_AGE = 7 * 24 * 3600
@@ -18,15 +19,19 @@ MAX_TOTAL_BYTES = 32 * 1024 * 1024
 OWNER = "agent-box-review-result"
 
 
-def directory(state, repository):
-    target = state / "review-results" / repository
-    for path in (state, state / "review-results", target):
+def directory(state, root):
+    family = state / family_directory(root)
+    target = family / "review-results"
+    for path in (state, family.parent, family, target):
         if path.is_symlink():
             raise AgentBoxError("Review result directory is a symlink; leaving it untouched")
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not path.exists():
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = path.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or (path != state and info.st_mode & 0o077)):
+        restricted = 0o077 if path == target else 0o022
+        if path == state:
+            restricted = 0
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & restricted:
             raise AgentBoxError("Review result directory must be private and owned by the current user")
     return target
 
@@ -72,22 +77,22 @@ def seal_file(path, seal):
         atomic_write_text(target, json.dumps(value, sort_keys=True) + "\n", 0o400)
 
 
-def receipt_directory(state, root, repository):
-    target = directory(state, repository)
+def receipt_directory(state, root):
+    target = directory(state, root)
     if target.resolve().is_relative_to(Path(root).resolve()):
         raise AgentBoxError("Review results must be outside the repository")
     return target
 
 
-def require_writable_receipts(state, root, repository):
+def require_writable_receipts(state, root):
     """Protect a paid round from a known storage refusal before retiring prior acceptance."""
-    with tempfile.NamedTemporaryFile(dir=receipt_directory(state, root, repository)):
+    with tempfile.NamedTemporaryFile(dir=receipt_directory(state, root)):
         pass
 
 
-def save(state, root, repository, value):
+def save(state, root, value):
     """Persist before reconciliation; only verified owned receipts are pruned."""
-    target = receipt_directory(state, root, repository)
+    target = receipt_directory(state, root)
     ident = result_id(value["descriptor"]["binding"], value["descriptor"]["task"], value["descriptor"]["delegation"])
     path = target / (ident + ".json")
     if path.exists() or path.is_symlink():
@@ -135,9 +140,9 @@ def save(state, root, repository, value):
     return {"id": ident, **seal}
 
 
-def find(state, repository, binding, task, round_id=None):
+def find(state, root, binding, task, round_id=None):
     """Recover a receipt whose first index write failed; never guess a budget or route."""
-    target = directory(state, repository)
+    target = directory(state, root)
     paths = ([target / (result_id(binding, task, round_id) + ".json")] if round_id else
              sorted(target.glob("*.json"), key=lambda path: path.lstat().st_mtime, reverse=True))
     for path in paths:
@@ -146,9 +151,9 @@ def find(state, repository, binding, task, round_id=None):
         try:
             sealed, _ = read_file(path.with_suffix(".seal"))
             receipt = sealed["receipt"]
-            value, actual_path = read(state, repository, receipt)
+            value, actual_path = read(state, root, receipt)
             descriptor = value["descriptor"]
-            if (actual_path != path or descriptor["repository"] != repository
+            if (actual_path != path or descriptor["repository"] != target.parent.name
                     or descriptor["binding"] != binding or descriptor["task"] != task
                     or (round_id is not None and descriptor["delegation"] != round_id)):
                 continue
@@ -159,11 +164,11 @@ def find(state, repository, binding, task, round_id=None):
     return None
 
 
-def read(state, repository, receipt):
+def read(state, root, receipt):
     ident = receipt.get("id", "")
     if len(ident) != 64 or any(c not in "0123456789abcdef" for c in ident):
         raise AgentBoxError("Invalid review result reference")
-    path = directory(state, repository) / (ident + ".json")
+    path = directory(state, root) / (ident + ".json")
     record, seal = read_file(path)
     if any(receipt.get(key) != value for key, value in seal.items()):
         raise AgentBoxError("Review result was replaced or modified; no acceptance recorded")
@@ -172,16 +177,16 @@ def read(state, repository, receipt):
     return record, path
 
 
-def streams_root(state, repository, task_id):
-    """The task's stream directory; ``directory`` already refuses linked parents up to the checkout."""
-    streams = directory(state, repository) / "streams"
+def streams_root(state, root, task_id):
+    """The task's stream directory; ``directory`` already refuses linked parents up to the workflow state root."""
+    streams = directory(state, root) / "streams"
     if streams.is_symlink():
         raise AgentBoxError("Review stream directory is a symlink; leaving it untouched")
     return streams / hashlib.sha256(task_id.encode()).hexdigest()[:24]
 
 
-def stream_path(state, repository, task_id, round_id):
-    return streams_root(state, repository, task_id) / hashlib.sha256(round_id.encode()).hexdigest()[:24]
+def stream_path(state, root, task_id, round_id):
+    return streams_root(state, root, task_id) / hashlib.sha256(round_id.encode()).hexdigest()[:24]
 
 
 def remove_tree(path):
@@ -194,7 +199,7 @@ def remove_tree(path):
     path.rmdir()
 
 
-def stream_run(state, repository, task_id, round_id):
+def stream_run(state, root, task_id, round_id):
     """Open an empty private directory for one launched reviewer's raw streams.
 
     Each candidate a round launches gets a numbered run, kept for diagnosis until
@@ -203,27 +208,29 @@ def stream_run(state, repository, task_id, round_id):
     runs already kept. A linked directory is refused like a linked receipt
     directory, so provider output cannot be written or pruned outside workflow state.
     """
-    target = stream_path(state, repository, task_id, round_id)
-    for path in (target.parent.parent, target.parent, target):
-        if path.is_symlink():
-            raise AgentBoxError("Review stream directory is a symlink; leaving it untouched")
-        path.mkdir(mode=0o700, exist_ok=True)
-    runs = sorted((run for task in target.parent.parent.iterdir() if task.is_dir() and not task.is_symlink()
-                   for round_dir in task.iterdir() if round_dir.is_dir() and not round_dir.is_symlink()
-                   for run in round_dir.iterdir() if run.is_dir() and not run.is_symlink()),
-                  key=lambda path: path.lstat().st_mtime, reverse=True)
-    now, total = time.time(), 0
-    for index, run in enumerate(runs):
-        total += sum(path.lstat().st_size for path in run.iterdir())
-        if index >= MAX_FILES - 1 or total > MAX_TOTAL_BYTES or now - run.lstat().st_mtime > MAX_AGE:
-            remove_tree(run)
-    number = 1 + max((int(path.name) for path in target.iterdir() if path.name.isdigit()), default=0)
-    run = target / str(number)
-    run.mkdir(mode=0o700)
-    return run
+    with lock(root, "review-result", blocking=True, state=state):
+        target = stream_path(state, root, task_id, round_id)
+        for path in (target.parent.parent, target.parent, target):
+            if path.is_symlink():
+                raise AgentBoxError("Review stream directory is a symlink; leaving it untouched")
+            path.mkdir(mode=0o700, exist_ok=True)
+        runs = sorted((run for task in target.parent.parent.iterdir() if task.is_dir() and not task.is_symlink()
+                       for round_dir in task.iterdir() if round_dir.is_dir() and not round_dir.is_symlink()
+                       for run in round_dir.iterdir() if run.is_dir() and not run.is_symlink()),
+                      key=lambda path: path.lstat().st_mtime, reverse=True)
+        now, total = time.time(), 0
+        for index, run in enumerate(runs):
+            total += sum(path.lstat().st_size for path in run.iterdir())
+            if index >= MAX_FILES - 1 or total > MAX_TOTAL_BYTES or now - run.lstat().st_mtime > MAX_AGE:
+                remove_tree(run)
+        number = 1 + max((int(path.name) for path in target.iterdir() if path.name.isdigit()), default=0)
+        run = target / str(number)
+        run.mkdir(mode=0o700)
+        return run
 
 
-def discard_streams(state, repository, task_id):
-    path = streams_root(state, repository, task_id)
-    if path.is_dir() and not path.is_symlink():
-        remove_tree(path)
+def discard_streams(state, root, task_id):
+    with lock(root, "review-result", state=state):
+        path = streams_root(state, root, task_id)
+        if path.is_dir() and not path.is_symlink():
+            remove_tree(path)

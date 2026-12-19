@@ -26,6 +26,7 @@ from .atomicio import atomic_write_text
 from . import git_workflow as gw
 from .delegation import REVIEW_SCOPE, review_language
 from .errors import AgentBoxError
+from .workflow_state import repository_family_key
 from .provider_runner import ProviderFailure, review_report
 
 #: The reviewer is one GitHub account, not "some bot": another app's review of the
@@ -341,8 +342,8 @@ def published_requests(root, task, provider, head, base):
     """
     from .workflow import review_evidence_path
 
-    rounds = review_evidence_path(root, task.id, "round").parent
     texts = {}
+    rounds = review_evidence_path(root, task.id, "round").parent
     for path in sorted(rounds.glob("*/handoff.txt")):
         with contextlib.suppress(OSError):
             text = path.read_text()
@@ -374,7 +375,8 @@ def pending_round(root, task, state, fingerprint, provider):
         asked = (path / "handoff.txt").read_text()
     except (OSError, ValueError):
         return None
-    if descriptor.get("scope") != fingerprint or descriptor.get("task") != task.id:
+    if (descriptor.get("scope") != fingerprint or descriptor.get("task") != task.id
+            or descriptor.get("repository") != repository_family_key(root)):
         return None
     return descriptor if asked.startswith(f"@{provider} review") else None
 
@@ -421,9 +423,9 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
     if settings.final_review and settings.policy != "off" and pr_fork(root, repo, pr) != base_head:
         raise AgentBoxError(fork_mismatch(pr))
     # One published request per scope: the lock keeps a second invocation on this
-    # checkout from asking again, or from starting a second round on one answer,
+    # Git family from asking again, or from starting a second round on one answer,
     # between reading the recorded verdict and acting on it.
-    with lock(root, "review"):
+    with lock(root, "review", task=task.id):
         saved = read_evidence(root, task)
         if saved.get("scope") == fingerprint and saved.get("review", {}).get("round"):
             # This scope already has its answer. Asking a bot the same question again
@@ -451,7 +453,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             f"{head[:12]} was already asked about another base, and Codex names only the commit it "
             f"read, so an answer for {base_head[:12]} cannot be told from an answer to that older "
             f"question. Commit this work again, or review this head with workflow review {task.id} --native")
-    with lock(root, "review-budget"):
+    with lock(root, "review-budget", task=task.id):
         state = read_review_state(root, binding, task)
         descriptor = pending_round(root, task, state, fingerprint, provider)
     # A request already in the thread is this round's only when its text is one of
@@ -473,7 +475,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             asked = datetime.datetime.now(datetime.timezone.utc)
             with contextlib.suppress(OSError):
                 asked = datetime.datetime.fromtimestamp(
-                    (review_evidence_path(root, task.id, round_id) / "handoff.txt").stat().st_mtime,
+                    (review_evidence_path(root, task.id, round_id)
+                     / "handoff.txt").stat().st_mtime,
                     datetime.timezone.utc)
             note = "the request this round published is not in the pull request"
         if report is not None:
@@ -493,7 +496,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                                 else f"{note}; no second request published"),
                     "next": f"Run agent-box workflow review {task.id} again to read the answer",
                     "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
-        with lock(root, "review-budget"):
+        with lock(root, "review-budget", task=task.id):
             state = read_review_state(root, binding, task)
             if state.get("pending") == round_id:
                 state.pop("pending", None)

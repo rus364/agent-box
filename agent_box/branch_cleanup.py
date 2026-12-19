@@ -252,7 +252,8 @@ def discard_review_streams(result, root, task):
     """
     from . import review_results, workflow
     try:
-        review_results.discard_streams(workflow.WORKFLOW_STATE, workflow.repository_key(root), task.id)
+        with workflow.lock(root, "review", task=task.id):
+            review_results.discard_streams(workflow.WORKFLOW_STATE, root, task.id)
     except (OSError, AgentBoxError) as exc:
         result["review_streams_error"] = f"Raw review streams were not removed: {exc}"
     return result

@@ -147,7 +147,7 @@ class ReviewResultTests(unittest.TestCase):
         state = workflow.read_review_state(self.root, BINDING, self.task)
         package = workflow.review_evidence_path(self.root, "1", state["pending"])
         self.assertTrue(package.is_dir())
-        with workflow_state.lock(self.root, "review"), \
+        with workflow_state.lock(self.root, "review", task=self.task.id), \
                 self.assertRaisesRegex(AgentBoxError, "Another local review operation owns"):
             self.native_round()
         self.assertTrue(package.is_dir())
@@ -180,7 +180,7 @@ class ReviewResultTests(unittest.TestCase):
             kwargs["on_completed"](report)
             state = workflow.read_review_state(self.root, BINDING, self.task)
             record = state["results"][-1]
-            value, _ = review_results.read(workflow.WORKFLOW_STATE, workflow.repository_key(self.root), record["receipt"])
+            value, _ = review_results.read(workflow.WORKFLOW_STATE, self.root, record["receipt"])
             self.assertEqual(value["output"]["report"], report)
             self.assertTrue(Path(value["descriptor"]["input"]["path"]).exists())
             return report
@@ -230,49 +230,45 @@ class ReviewResultTests(unittest.TestCase):
 
     def test_raw_stream_retention_keeps_twenty_recent_runs_inside_workflow_state(self):
         """A task that never reaches Done cannot grow stream storage without bound or write through links."""
-        repository = workflow.repository_key(self.root)
-        first = review_results.stream_run(workflow.WORKFLOW_STATE, repository, "1", "old")
+        first = review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "1", "old")
         (first / "stdout").write_text("old")
         os.utime(first, (0, 0))
-        second = review_results.stream_run(workflow.WORKFLOW_STATE, repository, "2", "round")
+        second = review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "2", "round")
         self.assertFalse(first.exists())
         self.assertEqual((second.name, second.stat().st_mode & 0o777), ("1", 0o700))
         os.utime(second, (second.stat().st_mtime - 60,) * 2)  # Created runs can share a timestamp.
-        runs = [review_results.stream_run(workflow.WORKFLOW_STATE, repository, "2", "round")
+        runs = [review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "2", "round")
                 for _ in range(review_results.MAX_FILES)]
         self.assertEqual([run.name for run in runs[-2:]], ["20", "21"])
         self.assertFalse(second.exists())
         self.assertEqual(len(list(second.parent.iterdir())), review_results.MAX_FILES)
         outside = Path(self.directory.name) / "outside"
         outside.mkdir()
-        link = review_results.stream_path(workflow.WORKFLOW_STATE, repository, "3", "round").parent
+        link = review_results.stream_path(workflow.WORKFLOW_STATE, self.root, "3", "round").parent
         link.symlink_to(outside, target_is_directory=True)
         with self.assertRaisesRegex(AgentBoxError, "symlink"):
-            review_results.stream_run(workflow.WORKFLOW_STATE, repository, "3", "round")
+            review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "3", "round")
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_stream_retention_also_bounds_total_bytes(self):
         """Twenty large runs would otherwise keep hundreds of MiB; the receipts' byte ceiling applies too."""
-        repository = workflow.repository_key(self.root)
-        old = review_results.stream_run(workflow.WORKFLOW_STATE, repository, "1", "round")
+        old = review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "1", "round")
         (old / "stdout").write_bytes(b"x" * 20)
         os.utime(old, (old.stat().st_mtime - 60,) * 2)
-        newer = review_results.stream_run(workflow.WORKFLOW_STATE, repository, "1", "round")
+        newer = review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "1", "round")
         (newer / "stdout").write_bytes(b"x" * 20)
         with patch.object(review_results, "MAX_TOTAL_BYTES", 30):
-            review_results.stream_run(workflow.WORKFLOW_STATE, repository, "1", "round")
+            review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "1", "round")
         self.assertEqual((old.exists(), newer.exists()), (False, True))
 
     def test_done_never_deletes_through_a_linked_streams_directory_and_reports_it(self):
         """Removal on Done follows no link out of workflow state, and its failure is returned, not swallowed."""
         from agent_box.branch_cleanup import discard_review_streams
-        repository = workflow.repository_key(self.root)
         outside = Path(self.directory.name) / "outside"
-        victim = outside / review_results.streams_root(workflow.WORKFLOW_STATE, repository, "1").name
+        victim = outside / review_results.streams_root(workflow.WORKFLOW_STATE, self.root, "1").name
         victim.mkdir(parents=True)
         (victim / "keep").write_text("user data")
-        review_results.directory(workflow.WORKFLOW_STATE, repository)
-        (workflow.WORKFLOW_STATE / "review-results" / repository / "streams").symlink_to(outside, target_is_directory=True)
+        (review_results.directory(workflow.WORKFLOW_STATE, self.root) / "streams").symlink_to(outside, target_is_directory=True)
         result = discard_review_streams({"state": "Done"}, self.root, self.task)
         self.assertEqual((victim / "keep").read_text(), "user data")
         self.assertIn("symlink", result["review_streams_error"])

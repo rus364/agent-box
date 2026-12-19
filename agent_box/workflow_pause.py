@@ -122,7 +122,7 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
                     "Backlog tasks first need the user's decision to return to Ready"}
 
 
-def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=False, binding=None):
+def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=False):
     from .workflow import begin, require_plain_start_checkout
 
     if not worktree:
@@ -157,7 +157,7 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=F
     # Existing begin owns claim/resume and provenance. It may not create a new
     # base-derived branch here: both expected refs were resolved and preserved.
     result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True, config=config,
-                   reserved_parent=reserved_parent, worktree=worktree, binding=binding)
+                   reserved_parent=reserved_parent, worktree=worktree)
     next_step = (result["worktree"]["continue"] if worktree else
                  f"Run agent-box workflow inspect {task.id}; revalidate if the accepted scope changed")
     return {**result, "warnings": warnings + result["warnings"], "next": next_step}

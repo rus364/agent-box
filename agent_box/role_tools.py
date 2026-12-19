@@ -148,6 +148,22 @@ def private_locations(original, config, root):
     return {Path(name) for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
 
 
+def hidden_worktree_path(relative):
+    from agent_box.paths import MANAGED_WORKTREES, folded_path
+
+    return folded_path(relative).is_relative_to(MANAGED_WORKTREES)
+
+
+OTHER_WORKTREE_HINT = "Not found. Only the assigned checkout is visible here. Use paths relative to its root."
+
+
+def sibling_worktree_path(root, target):
+    from agent_box.paths import MANAGED_WORKTREES
+
+    return any(parent.parts[-len(MANAGED_WORKTREES.parts):] == MANAGED_WORKTREES.parts
+               and target.is_relative_to(parent) for parent in root.parents)
+
+
 def nested_git_paths(root, search, excluded):
     """An alternate object store can be a sibling of its only referring checkout."""
     from .repo_binding import NoWorktree, alternate_object_dirs, git_dir
@@ -158,7 +174,8 @@ def nested_git_paths(root, search, excluded):
     for base, dirs, files in os.walk(root):
         directory = Path(base)
         checkout = ".git" in dirs or ".git" in files
-        dirs[:] = [d for d in dirs if d != ".git" and os.path.join(base, d) not in excluded]
+        dirs[:] = [d for d in dirs if d != ".git" and os.path.join(base, d) not in excluded
+                   and not hidden_worktree_path((directory / d).relative_to(root))]
         if directory == root:
             continue
         dotgit = directory / ".git"
@@ -532,6 +549,8 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
         return (".agent-box.json" in folded_path(relative).parts or private_entry(target, folded, profile_home)
                 or profile_home is not None and native_profile_entry(folded_path(target / "_"), profile_home))
 
+    if hidden_worktree_path(path):
+        return OTHER_WORKTREE_HINT
     if hidden(path):
         raise ScopeRejection("path_outside_scope", path="protected path")
     selection = _page_selection(args)
@@ -553,13 +572,13 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
     if kind != b"tree" or not allow_directory:
         raise ValueError
     names = sorted(name for name, _, _, oid in tree_entries(read("ls-tree", "-z", tree))
-                   if not hidden(path / name) and oid not in private)
+                   if not hidden_worktree_path(path / name) and not hidden(path / name) and oid not in private)
     return _read_slice((name + "\n" for name in names), *selection)[0]
 
 
 def history(root, args, git=None, *, review_head=None, protected=(), profiles=None):
     from agent_box import git_workflow as gw
-    from agent_box.paths import MCODE_PROFILES_HOME
+    from agent_box.paths import MANAGED_WORKTREES, MCODE_PROFILES_HOME
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
 
     skip = args.get("skip", 0)
@@ -592,6 +611,7 @@ def history(root, args, git=None, *, review_head=None, protected=(), profiles=No
             raise ValueError
     selection = _page_selection(args)
     specs = list(gw.private_specs(root, protected, home, read, *requested))
+    specs.append(("icase,literal", MANAGED_WORKTREES.as_posix()))
     if "commit" in args:
         blobs = gw.private_blobs(read, requested[0], specs)
         specs.extend(("literal", name) for name in gw.private_patch_paths(read, requested[0], blobs))
@@ -1014,7 +1034,7 @@ PATCH_VIEWS = ("full.diff",)
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
               with_source=False, patch_receipt=None, nav_binding=None, nav_cache=None, pinned_head=None, git=None):
     """Evidence reads also report whether the selected file slice delivered source content."""
-    from agent_box.paths import MANAGED_WORKTREES, MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
+    from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
         NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
         NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_page_listed,
@@ -1027,12 +1047,12 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     if ".." in path.parts:
         raise ScopeRejection("path_outside_scope", path="protected path")
     base = next((base for base in (root, *paths) if target.is_relative_to(base)), None)
+    if ((base is None and sibling_worktree_path(root, target))
+            or (base == root and hidden_worktree_path(target.relative_to(root)))):
+        return (OTHER_WORKTREE_HINT, False) if with_source else OTHER_WORKTREE_HINT
     if base is None:
         raise ScopeRejection("path_outside_scope", path="outside the checkout")
     relative = target.relative_to(base)
-    if base == root and relative.parts[:len(MANAGED_WORKTREES.parts)] == MANAGED_WORKTREES.parts:
-        # Another task's managed checkout holds its own uncommitted work.
-        raise ScopeRejection("path_outside_scope", path="protected path")
     if pinned_head is not None and not write and base == root:
         return recorded_path(root, relative, args, git_reader(root, git), pinned_head, protected, home,
                              allow_directory=True)
@@ -1118,9 +1138,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             checked_rename(entry, retired, info, parents, retire=True, displaced=file_revision(entry, info))
             return "Removed"
         if name == "move_file":
-            file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)),
-                      writes, protected, profiles)
-            return "Moved"
+            hint = file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)),
+                             writes, protected, profiles)
+            return hint or "Moved"
         if name == "destination":
             if info is not None:
                 raise FileExistsError
@@ -1220,7 +1240,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 raise ValueError
             hidden = {Path(p).name for p in protected if Path(p).parent == target}
             hidden.add(".git")
-            lines = (entry + "\n" for entry in sorted(os.listdir(src)) if entry not in hidden)
+            lines = (entry + "\n" for entry in sorted(os.listdir(src))
+                     if entry not in hidden and (base != root or not hidden_worktree_path(relative / entry)))
         else:
             if re.fullmatch(r"page-[0-9]{6}\.txt", leaf) and not args.keys() & {"start", "limit", "offset"}:
                 # Required pages must fit one call even for a page of blank lines.

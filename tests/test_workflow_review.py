@@ -333,7 +333,7 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_instruction_imports_cannot_copy_git_metadata_or_past_workflow_pages(self):
         """Inline roles and paged reviewers must apply the same exclusions as scoped tools."""
-        state = workflow.WORKFLOW_STATE / "review-inputs/earlier"
+        state = workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs/earlier"
         state.parent.mkdir(parents=True)
         state.write_text("previous report")
         separate = self.root / "relocated"
@@ -407,7 +407,7 @@ class ReviewWorkflowTests(WorkflowCase):
         before = workflow.read_evidence(self.root, self.task)
         original = os.open
         def open_lock(path, flags, *args, **kwargs):
-            if str(path).endswith("-review-result.lock") and flags & os.O_ACCMODE != os.O_RDONLY:
+            if Path(path).name.startswith("review-result-") and flags & os.O_ACCMODE != os.O_RDONLY:
                 raise PermissionError("result lock is read-only")
             return original(path, flags, *args, **kwargs)
         with patch.object(os, "open", side_effect=open_lock), patch.object(workflow, "run") as run, \
@@ -485,7 +485,7 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_inspect_reports_only_the_handoff_directory_for_its_own_checkout(self):
         """A coordinator preparing a brief can use its grant from another working directory."""
-        handoff = workflow.WORKFLOW_STATE / "workspaces" / workflow.repository_key(self.root)
+        handoff = workflow.WORKFLOW_STATE / "workspaces" / workflow_state.repository_key(self.root)
         handoff.mkdir(parents=True)
         for selected in (handoff, handoff.with_name("sibling")):
             with patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(selected)}):
@@ -1971,14 +1971,14 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_native_review_cannot_open_while_the_local_review_lock_is_held(self):
         """A native handoff must leave the active operation's round, budget and input alone."""
-        with workflow_state.lock(self.root, "review"), patch.object(workflow, "run") as provider:
+        with workflow_state.lock(self.root, "review", task=self.task.id), patch.object(workflow, "run") as provider:
             for flags in ((), ("--native",)):
                 with self.subTest(flags=flags), \
                         self.assertRaisesRegex(AgentBoxError, "Another local review operation owns"):
                     self.run_workflow("review", "1", *flags)
         provider.assert_not_called()
         self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
-        self.assertFalse((workflow.WORKFLOW_STATE / "review-inputs").exists())
+        self.assertFalse((workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs").exists())
         self.assertFalse((workflow.WORKFLOW_STATE / "texts").exists())
 
     def test_native_review_refuses_a_head_that_changes_during_selection(self):
@@ -1994,7 +1994,7 @@ class ReviewWorkflowTests(WorkflowCase):
         usage.assert_called_once_with("claude", no_cache=True)
         run.assert_not_called()
         self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
-        self.assertFalse((workflow.WORKFLOW_STATE / "review-inputs").exists())
+        self.assertFalse((workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs").exists())
         self.assertFalse((workflow.WORKFLOW_STATE / "texts").exists())
 
     def test_known_managed_launch_refusals_precede_the_round(self):
@@ -2010,7 +2010,7 @@ class ReviewWorkflowTests(WorkflowCase):
                          self.assertRaisesRegex(AgentBoxError, "Unsupported managed provider"):
                         self.run_workflow("review", "1", "--managed")
                 elif cause == "busy":
-                    with workflow_state.lock(self.root, "review"), \
+                    with workflow_state.lock(self.root, "review", task=self.task.id), \
                          self.assertRaisesRegex(AgentBoxError, "Another local review"):
                         self.run_workflow("review", "1", "--managed")
                 else:
@@ -2068,7 +2068,7 @@ class ReviewWorkflowTests(WorkflowCase):
             self.run_workflow("review-result", "1")
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["pending_round"],
                          {"round": state["pending"], "backend": "managed", "status": "ended_without_response"})
-        with workflow_state.lock(self.root, "review"):
+        with workflow_state.lock(self.root, "review", task=self.task.id):
             with self.assertRaisesRegex(AgentBoxError, "still running"):
                 self.run_workflow("review-result", "1", "--round=" + state["pending"])
 
@@ -2120,7 +2120,7 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_review_budget_lock_corruption_and_binding_isolation(self):
         """Concurrent rounds and unreadable counters fail closed; other projects are distinct."""
-        with workflow_state.lock(self.root, "review-budget"), \
+        with workflow_state.lock(self.root, "review-budget", task=self.task.id), \
              self.assertRaisesRegex(AgentBoxError, "Another local review-budget"):
             workflow.start_review(self.root, BINDING, self.task, 1, "round", "scope", "managed")
         workflow.start_review(self.root, BINDING, self.task, 1, "round", "scope", "managed")

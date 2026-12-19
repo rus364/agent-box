@@ -48,9 +48,17 @@ off by default. A project can override it with `workflow.worktrees`.
 Use `agent-box workflow begin TASK --worktree` or
 `agent-box workflow resume TASK --worktree` from any checkout in the Git
 family or one of its subdirectories. Plain `begin` uses the current checkout.
-Follow the continuation command from `workflow inspect TASK` to delegate,
-validate, review and finish in the task checkout. Open the PR and land from
-the parent checkout.
+If that checkout belongs to another task, the command gives the main checkout
+path and suggests `--worktree`.
+
+Run `validate`, `review` (including `--result`), `review-result`, `review-budget`,
+`sync`, `delegate`, `finish`, `pr` and `land` from any checkout in the family.
+They use the requested task's managed checkout and report its path when they
+route there. Native handoffs name it as well. Use the path from `workflow
+inspect TASK` for direct edits and Git commands. Inspect reports the shared
+review budget from any checkout. Run it in the task checkout to check
+acceptance against its current branch and working tree. Scoped file tools show
+only the assigned checkout and give a path hint for another worktree's files.
 
 The workflow creates or reuses `<main checkout>/.agent-box/worktrees/<task id>-<slug>`.
 The main checkout is the first worktree listed by Git. A managed worktree must
@@ -59,13 +67,19 @@ checked out. A matching branch in a user-owned worktree is reported and left
 in place. If the parent branch is already in a user checkout, starting a
 subtask provisions a managed worktree for the subtask alone. The workflow
 creates a self-ignoring `.agent-box/.gitignore` containing `*` and preserves
-the user's Git ignore files. Tracker binding and project settings still come
-from the task checkout's `.agent-box.json` and the session's launch options.
-Subtask finish and local land need access to the target checkout's files to
-fast-forward it in place.
+the user's Git ignore files. When moving ongoing work, first free the task's
+branch in its previous checkout and preserve any local changes there. Begin or
+resume with `--worktree` continues with the task's validation, review history,
+review limits and branch provenance shared across the Git family. Acceptance
+still requires the recorded head and base. Earlier checkout-keyed records
+remain on disk. Tasks in flight at upgrade need fresh validation and review
+evidence.
+Routed commands read the tracker binding and project settings from the task
+checkout, with the session's launch options. Subtask finish and local land
+need access to the integration target's checkout to fast-forward it in place.
 
-Turning off **Git worktrees** blocks new uses of `--worktree`. Active
-checkouts and their evidence remain available through `workflow inspect`.
+Turning off **Git worktrees** blocks new uses of `--worktree`. Commands
+continue to route to existing managed checkouts.
 Pausing and cleaning up managed worktrees are still unsupported. Commit the
 work, remove the worktree with `git worktree remove PATH` and continue in a
 single checkout for those steps.
@@ -486,8 +500,8 @@ transfers. `workflow sync TASK --native` reads the bound tracker and saves the a
 Spawning the sync agent gives it access to that assignment.
 
 New local interactive Codex sessions launched by agent-box in a bound checkout
-get writable handoffs under `workspaces/<checkout>` and shared locks, Plan sync
-receipts and queued requests under `families/<key>` in the workflow state.
+get writable handoffs under `workspaces/<checkout>` and the shared task
+records and locks under `families/<key>` in the workflow state.
 Managed task worktrees use `families/<key>/worktrees/<checkout>` for handoffs,
 scratch, work locks and scout slots. The main checkout's family grant covers
 worktrees created after launch. Its box mount already includes them and their
@@ -498,7 +512,7 @@ the workspace or in an explicit mount such as `--mount /path/to/main/.git:ro`
 for read-only Git operations.
 
 Codex workspace-write can require approval for Git metadata writes, including
-`git worktree add`, and for writes to protected validation and review records.
+`git worktree add`, and for protected review text outside the family grant.
 Global balancing, external transfers, and provider credentials keep their
 existing controls. A local fallback gets the same handoff storage. Connected
 Remote Control, resumed, relocated and independent sessions keep their own
@@ -837,9 +851,9 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 
 ## Landing
 
-`workflow.merge_mode` chooses how the parent reaches the base branch. Run
-subtask `finish` in the subtask checkout, and parent `finish`, `pr` and `land`
-in the parent checkout.
+`workflow.merge_mode` chooses how the parent reaches the base branch. With
+managed worktrees, `finish`, `pr` and `land` find the task checkout from
+anywhere in the Git family.
 
 **GitHub** (default). `ab-pr` opens one pull request for the parent;
 `ab-land` handles CI, comments and unresolved threads, gets current-head

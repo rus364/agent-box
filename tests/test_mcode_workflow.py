@@ -1163,17 +1163,46 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             self.assertEqual(outside.read_text(), "keep")
 
     def test_scoped_tools_never_reach_another_tasks_managed_worktree(self):
-        """A repository-wide grant in the main checkout must not rewrite another task's uncommitted copy."""
+        """Hidden worktree requests give a hint without recording a denial or changing either checkout."""
+        import subprocess
+
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
+            base = Path(tmp)
+            root = base / "repo"
             copy = root / ".agent-box/worktrees/7-task/module.py"
             copy.parent.mkdir(parents=True)
             copy.write_text("keep")
-            for name, args in (("save_file", dict(path=str(copy.relative_to(root)), text="change")),
-                               ("inspect_path", dict(path=str(copy.relative_to(root))))):
-                with self.subTest(tool=name), self.assertRaises(role_tools.ScopeRejection):
-                    role_tools.file_tool(root, [], name, args, ["."])
+            (root / ".agent-box/notes.md").write_text("visible")
+            own = root / "module.py"
+            own.write_text("original")
+            entry = copy.relative_to(root).as_posix()
+            server, failed = role_tools.server({"assignment": {"writes": ["."]}}, "worker", base, root, [])
+            hidden_requests = [
+                ("inspect_path", {"entry": entry}),
+                ("save_file", {"entry": entry, "text": "change"}),
+                ("remove_file", {"entry": entry}),
+                ("move_file", {"entry": entry, "destination": "moved.py"}),
+                ("move_file", {"entry": "module.py", "destination": entry + ".new"}),
+            ]
+            requests = [("inspect_path", {"entry": ".agent-box"}), *hidden_requests]
+            payload = "".join(
+                json.dumps(dict(id=index, method="tools/call", params=dict(name=name, arguments=args))) + "\n"
+                for index, (name, args) in enumerate(requests, start=1)
+            )
+            output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
+            listing, *hints = [json.loads(line)["result"] for line in output.splitlines()]
+            self.assertEqual(listing["content"][0]["text"], "1\tnotes.md\n")
+            self.assertEqual(len(hints), len(hidden_requests))
+            for (name, _), reply in zip(hidden_requests, hints):
+                with self.subTest(tool=name):
+                    self.assertFalse(reply.get("isError"))
+                    self.assertEqual(reply["content"][0]["text"], role_tools.OTHER_WORKTREE_HINT)
+            self.assertFalse(failed.exists())
+            self.assertFalse(failed.with_name(role_tools.DIAGNOSTIC_FILE).exists())
             self.assertEqual(copy.read_text(), "keep")
+            self.assertEqual(own.read_text(), "original")
+            self.assertFalse((copy.parent / (copy.name + ".new")).exists())
+            self.assertFalse((root / "moved.py").exists())
 
     def test_worker_edit_preserves_original_line_separators(self):
         """Reading and replacing a UTF-8 file must not change the unedited lines or append a newline."""

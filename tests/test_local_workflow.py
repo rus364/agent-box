@@ -108,10 +108,10 @@ class LocalLandTests(LandingCase):
     def test_landing_a_parent_discards_its_raw_review_streams_only_once_it_is_done(self):
         """Streams explain open review rounds; a failed Done write still needs them, a landed parent does not."""
         from agent_box import review_results
-        run = review_results.stream_run(workflow.WORKFLOW_STATE, workflow.repository_key(self.root), "7", "round")
+        run = review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "7", "round")
         (run / "stdout").write_text("events\n")
         streams = run.parent
-        other = review_results.stream_run(workflow.WORKFLOW_STATE, workflow.repository_key(self.root), "9", "round")
+        other = review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "9", "round")
         self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
         with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
             self.operate("merge")
@@ -475,6 +475,7 @@ class LocalLandTests(LandingCase):
         self.config.workflow.review.incremental = "LOW"
         record = {"round": "earlier", "status": "applied", "receipt": "earlier", "changes": [], "reason": ""}
         receipt = {"descriptor": {"task": "7", "delegation": "earlier", "head": reviewed,
+                                  "repository": workflow_state.repository_family_key(partial),
                                   "scope": workflow.scope_fingerprint(reviewed, fork)},
                    "output": {"report": {"verdict": "PASS"}}}
         before = snapshot()
@@ -982,14 +983,17 @@ class LocalLandTests(LandingCase):
         self.adapter.set_state.side_effect = mark_done
         with patch.object(plan_sync, "schedule", side_effect=OSError("request write interrupted")):
             with self.assertRaisesRegex(OSError, "request write interrupted"):
-                self.dispatch(["land", "7", "merge"])
+                workflow.landing(workflow.parser().parse_args(["land", "7", "merge"]), user_checkout,
+                                 self.config, self.adapter, binding=BINDING)
         self.assertEqual(self.parent.state, "Done")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["head"])
         gw.git(user_checkout, "commit", "--allow-empty", "-m", "another parent's landing")
         self.assertNotEqual(gw.head_sha(user_checkout), self.saved["head"])
 
-        result = self.dispatch(["land", "7", "merge"])
+        result = workflow.landing(workflow.parser().parse_args(["land", "7", "merge"]), user_checkout,
+                                  self.config, self.adapter, binding=BINDING)
 
+        self.assertEqual(result["checkout"], str(self.root))
         request = result["plan_sync"]
         self.assertEqual((request["status"], request["event"], request["head"]),
                          ("REQUIRED", "after", self.saved["head"]))

@@ -73,12 +73,12 @@ class WorkflowTextDeliveryTests(WorkflowCase):
 
     def test_the_reviewed_task_counts_with_the_assignment_instead_of_resetting_its_budget(self):
         """Paging related requirements must not let the inline task text escape the delivery limit."""
-        self.config.workflow.text_max_bytes = 16000
         self.task.description = "T" * 2000
-        prompt = len(delivered_bytes(self.native_round()["input"]))
+        prompt_bytes = len(delivered_bytes(self.native_round()["input"]))
         self.native_result()
-        self.assertLess(prompt, 16000)
-        self.task.description = "T" * (2000 + 16000 - prompt + 1)
+        # The manifest and handoff repeat absolute evidence paths, whose lengths vary with storage layout.
+        self.config.workflow.text_max_bytes = prompt_bytes
+        self.task.description += "T"
         for flags in ((), ("--native",)):
             with self.subTest(flags=flags), patch.object(workflow, "run") as run:
                 with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including evidence"):
@@ -91,7 +91,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         child = Task("2", "1", "Child", parent="1", description="Child rule.\n" * 40)
         self.task.children = ["2"]
         self.adapter.get.side_effect = {"1": self.task, "2": child}.get
-        inputs = workflow.WORKFLOW_STATE / "review-inputs"
+        inputs = workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs"
         for source in ("descriptions", "instructions"):
             if source == "instructions":
                 self.task.children = []

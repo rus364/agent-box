@@ -230,11 +230,9 @@ def merged_review_evidence(root, task, review, current, repo, pr):
 
 def operate(args, root, config, adapter, task, *, reserved_base=None):
     """Consume the fresh task while workflow.landing owns the acceptance locks."""
-    from .workflow import evidence, require_task_checkout, resolve, scope, tree
+    from .workflow import evidence, resolve, scope, tree
 
     parent, info, _, _ = resolve(root, adapter, task)
-    if task.id == parent.id:
-        require_task_checkout(root, task, info["branch"])
     if reserved_base is not None and info["base"] != reserved_base:
         raise AgentBoxError("The integration target changed; inspect origin and retry")
     tasks, saved = [], {}

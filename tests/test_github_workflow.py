@@ -350,35 +350,37 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual(gw.current_branch(user_checkout), "main")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
 
-    def test_github_pr_and_land_from_main_report_the_managed_parent_checkout(self):
-        """A wrong checkout is refused before pushing, looking up a PR or marking Done."""
+    def test_github_pr_and_land_from_main_use_the_managed_parent_checkout(self):
+        """A dirty caller can open and land a PR using the managed parent's clean, validated head."""
+        from pathlib import Path
         from unittest.mock import patch
         from agent_box import github_workflow, git_workflow as gw
-        from agent_box.errors import AgentBoxError
 
         user_checkout = self.move_parent_to_managed_worktree()
-        continuation = workflow.worktree_status(self.root, "managed", "7")["continue"]
+        self.config.workflow.worktrees = False
         (user_checkout / "note.txt").write_text("user edit\n")
-        commands = (["pr", "7", "--title", "Parent", "--body-file", "unused.md"],
-                    ["land", "7", "inspect"], ["land", "7", "merge"])
-        with patch.object(gw, "github_origin", return_value="o/r"), \
-                patch.object(gw, "push_parent") as push, patch.object(github_workflow, "gh") as gh:
-            for command in commands:
-                with self.subTest(command=command):
-                    with self.assertRaises(AgentBoxError) as blocked:
-                        workflow.landing(workflow.parser().parse_args(command),
-                                         user_checkout, self.config, self.adapter)
-                    self.assertIn(continuation, str(blocked.exception))
-            self.parent.state = "Done"
-            with self.assertRaises(AgentBoxError) as blocked:
-                workflow.landing(workflow.parser().parse_args(["land", "7", "merge"]),
-                                 user_checkout, self.config, self.adapter)
-            self.assertIn(continuation, str(blocked.exception))
-        push.assert_not_called()
-        gh.assert_not_called()
-        self.adapter.set_state.assert_not_called()
+        body = Path(self.temporary.name) / "body.md"
+        body.write_text("Accepted parent work.")
+        args = workflow.parser().parse_args(["pr", "7", "--title", "Parent", "--body-file", str(body)])
+        with (
+            patch.object(gw, "github_origin", return_value="o/r"),
+            patch.object(github_workflow, "gh", side_effect=[[], None]) as gh,
+            patch.object(github_workflow, "view", return_value=self.pr),
+        ):
+            opened = workflow.landing(args, user_checkout, self.config, self.adapter)
 
-    def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False):
+        self.assertEqual(opened, {**self.pr, "checkout": str(self.root)})
+        self.assertTrue(all(call.args[0] == self.root for call in gh.call_args_list))
+        inspected = self.run_land(action="inspect", cwd=user_checkout)
+        self.assertEqual(inspected["checkout"], str(self.root))
+        landed = self.run_land(cwd=user_checkout)
+        self.assertEqual((landed["checkout"], landed["integrated_head"]), (str(self.root), self.saved["head"]))
+        self.assertIn(("pr", "merge"), [call.args[1:3] for call in self.command.call_args_list])
+        self.assertTrue(all(call.args[0] == self.root for call in self.command.call_args_list))
+        self.assertEqual((user_checkout / "note.txt").read_text(), "user edit\n")
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+
+    def run_land(self, phase=None, change=lambda: None, *, action="merge", merged=False, queued=False, cwd=None):
         from contextlib import ExitStack
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -414,7 +416,7 @@ class LandingFreshnessTests(LandingCase):
             stack.enter_context(patch.object(github_review, "paginate", side_effect=lambda *a: list(self.reviews)))
             self.command = stack.enter_context(patch.object(github, "gh", side_effect=gh_command))
             return workflow.landing(SimpleNamespace(command="land", task=self.parent.id, action=action, method="squash"),
-                                    self.root, self.config, self.adapter)
+                                    cwd or self.root, self.config, self.adapter)
 
     def dispatch_with_pr(self, arguments, pr):
         from unittest.mock import patch

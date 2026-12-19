@@ -35,12 +35,15 @@ class MigrationTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.schema = migrations.Schema("example", 3, {1: move_flag, 2: nest_flag})
 
-    def test_new_plan_sync_record_needs_only_its_checkout_storage(self):
-        """A new sync record must not require a write to the global migration directory."""
+    def test_new_workflow_record_needs_only_its_family_storage(self):
+        """A scoped write must work without access to the global migration directory."""
         self.state.write_text("unavailable")
-        migrations.write(self.path, {"n": 1}, migrations.PLAN_SYNC)
-        migrations.write(self.path, {"n": 2}, migrations.PLAN_SYNC)
-        self.assertEqual(migrations.read(self.path, migrations.PLAN_SYNC), {"n": 2})
+        for schema in (migrations.PLAN_SYNC, migrations.WORKFLOW_EVIDENCE, migrations.REVIEW_BUDGET):
+            with self.subTest(schema=schema.name):
+                path = self.root / f"{schema.name}.json"
+                migrations.write(path, {"n": 1}, schema)
+                migrations.write(path, {"n": 2}, schema)
+                self.assertEqual(migrations.read(path, schema), {"n": 2})
         self.assertEqual(self.state.read_text(), "unavailable")
 
     def test_plan_sync_honors_an_existing_format_lock_and_locks_distinct_records_separately(self):
@@ -56,9 +59,6 @@ class MigrationTests(unittest.TestCase):
                     fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with (self.root / f".{second.name}.write.lock").open("rb") as independent:
                 fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for schema in (migrations.WORKFLOW_EVIDENCE, migrations.REVIEW_BUDGET):
-            with self.subTest(schema=schema.name), migrations._lock(self.path, schema) as directory:
-                self.assertEqual(directory, original.parent)
 
     def test_plan_sync_can_wait_on_a_readonly_existing_nfs_format_lock(self):
         """The old exclusive writer must be excluded without requesting write access to launcher state."""
@@ -305,10 +305,13 @@ class MigrationTests(unittest.TestCase):
                 patch.object(runtime, "AGENT_SKILLS_DIR", installed):
             runtime.install_managed_skill("fixture")
             self.assertTrue(runtime.managed_skill_digest(installed / "fixture"))
+        from agent_box import git_workflow as gw
+        repo = self.root / "repo"
+        gw.git(self.root, "init", "-q", str(repo))
         with patch.object(migrations, "REVIEW_RECEIPT", schema):
-            receipt = review_results.save(self.root / "state", self.root / "repo", "repository",
+            receipt = review_results.save(self.root / "state", repo,
                 {"descriptor": {"binding": "binding", "task": "task", "delegation": "round"}})
-            value, _ = review_results.read(self.root / "state", "repository", receipt)
+            value, _ = review_results.read(self.root / "state", repo, receipt)
             self.assertEqual(value["format_version"], 2)
 
     def test_current_recovery_records_keep_ids_budgets_and_opaque_fields(self):

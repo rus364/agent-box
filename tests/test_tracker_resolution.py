@@ -226,14 +226,16 @@ class ResolutionTests(unittest.TestCase):
         """A read convenience must not retarget a mutating command to a visible number."""
         config = Config()
         config.workflow.enabled = True
+        root = Path('/unused')
         with patch.object(workflow, 'effective_config', return_value=config), \
-             patch.object(workflow, 'repository_root'), \
-             patch.object(workflow, 'require_task_checkout'), \
+             patch.object(workflow, 'repository_root', return_value=root), \
+             patch.object(workflow, 'task_checkout', return_value=root), \
              patch.object(Binding, 'session', return_value=self.binding), \
              patch.object(workflow, 'make_adapter', return_value=self.adapter), \
-             patch.object(workflow, 'native_result', side_effect=lambda args, root, binding, adapter, config, task: task.id):
+             patch.object(workflow, 'native_result') as native_result:
+            native_result.side_effect = lambda args, root, binding, adapter, config, task: {'task': task.id}
             args = workflow.parser().parse_args(['review', '21', '--result', '/unused/report'])
-            self.assertEqual(workflow.dispatch(args), '21')
+            self.assertEqual(workflow.dispatch(args), {'task': '21'})
 
     def test_get_refuses_a_number_that_is_one_tasks_id_and_anothers_visible_number(self):
         """Silently choosing either reading of 21 would show the wrong requirements."""

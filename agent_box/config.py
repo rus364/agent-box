@@ -1769,7 +1769,7 @@ def apply_box_policy(config, policy):
     return config
 
 
-def effective_config(base=None, *, include_project=True) -> Config:
+def effective_config(base=None, *, include_project=True, project_root=None) -> Config:
     """Global (or snapshot) < project < this session's launch flags."""
     from . import launch_options, project_config
     runtime_file = os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
@@ -1844,7 +1844,9 @@ def effective_config(base=None, *, include_project=True) -> Config:
     if problem := source.workflow.review.final_selection_error():
         from .errors import AgentBoxError
         raise AgentBoxError(problem)
-    result = project_config.apply(base, project_config.load())
+    project = (project_config.load(project_root / project_config.BINDING_FILE)
+               if project_root is not None else project_config.load())
+    result = project_config.apply(base, project)
     if hasattr(base, "_network_policy"):
         result.box.network = copy.deepcopy(base._network_policy)
     if box_policy is not None:

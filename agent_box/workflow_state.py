@@ -7,6 +7,7 @@ import os
 import re
 import stat
 from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 
@@ -23,6 +24,7 @@ BALANCE_FORMAT = Schema("workflow balance counters")
 HANDOFF_DIR_ENV = "AGENT_BOX_HANDOFF_DIR"
 CHECKOUT_HASH = r"[0-9a-f]{24}"
 CHECKOUT_KEY = rf"(?:{CHECKOUT_HASH}\.)?{CHECKOUT_HASH}"
+_CHECKOUT_CONTEXT = ContextVar("workflow_checkout", default=None)
 
 
 def repository_key(root):
@@ -79,7 +81,19 @@ def checkout_storage_key(root, *, common_dir=None, environ=None):
     return managed_storage_key(root, common_dir=common_dir, environ=environ) or repository_key(root)
 
 
+@contextmanager
+def checkout_context(root):
+    """Use the resolved task checkout for handoff storage without changing the caller's cwd."""
+    token = _CHECKOUT_CONTEXT.set(root)
+    try:
+        yield
+    finally:
+        _CHECKOUT_CONTEXT.reset(token)
+
+
 def checkout_key():
+    if (root := _CHECKOUT_CONTEXT.get()) is not None:
+        return managed_storage_key(root) or (repository_key(root) if os.environ.get(HANDOFF_DIR_ENV) else "")
     # Resolve the current checkout because a coordinator can change directories after launch.
     cwd = Path.cwd()
     if _in_worktree_directory(cwd):
@@ -265,18 +279,21 @@ def balance_vendor(role, tier, weights):
 
 
 @contextmanager
-def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None):
+def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None, task=None):
     """Yield all locked descriptors so a child can retain the same reservation.
 
     A None scope shares one lock across different host and box mount paths.
     """
     state = state or WORKFLOW_STATE
-    path = _lock_path(state, scope, purpose)
-    if (managed_key is None and scope is not None
-            and (purpose in ("work", "review-budget") or purpose.startswith("scout-"))):
-        managed_key = managed_storage_key(Path(scope))
-    if managed_key:
-        path = scratch(state, managed_key) / f".{path.name}"
+    if task is not None or purpose == "review-result":
+        path = _family_lock_path(scope, purpose, task or "", state)
+    else:
+        path = _lock_path(state, scope, purpose)
+        if (managed_key is None and scope is not None
+                and (purpose == "work" or purpose.startswith("scout-"))):
+            managed_key = managed_storage_key(Path(scope))
+        if managed_key:
+            path = scratch(state, managed_key) / f".{path.name}"
     key = checkout_key() if handoff and not managed_key else ""
     wait = 0 if blocking else fcntl.LOCK_NB
     with ExitStack() as locks:
@@ -292,7 +309,8 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
                 descriptors.append(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | wait)
         except BlockingIOError:
-            reason = f"Another local {purpose} operation owns {scope}"
+            holder = f"task {task}" if task is not None else scope
+            reason = f"Another local {purpose} operation owns {holder}"
             if purpose == "work":
                 reason += (". A managed worker can still hold the lock after its launcher exits. "
                            "Wait for the original execution if available. Once the lock is free, inspect the checkout "

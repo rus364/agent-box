@@ -482,7 +482,7 @@ class InspectTests(unittest.TestCase):
         """The early dirty refusal leaves evidence intact; moving the same brief enables a native round."""
         # Completion owns its lock before checking cleanliness; lock-file creation
         # does not spend review budget or change acceptance evidence.
-        with workflow.lock(self.root, "review-budget"), workflow.lock(self.root, "work"):
+        with workflow.lock(self.root, "review-budget", task=self.task.id), workflow.lock(self.root, "work"):
             pass
         brief = self.root / ".review-brief.md"
         brief.write_text("Changes/reasons: implementation. Risks: none known. Validation: tests only.")

@@ -46,7 +46,7 @@ def operate(args, root, config, adapter, task):
 
 def _operate(args, root, config, adapter, task):
     from .workflow import (acceptance_reasons, configuration_summary, delta_review, diff_stats,
-                           evidence, integrated_local_evidence, read_evidence, require_task_checkout,
+                           evidence, integrated_local_evidence, read_evidence,
                            review_reasons, resolve, scope_fingerprint)
 
     # The reviewed scope binds commits. Two branches may share that fork,
@@ -56,8 +56,6 @@ def _operate(args, root, config, adapter, task):
         raise AgentBoxError("Land the parent task after all subtasks are integrated")
     branch, base = info["branch"], info["base"]
     current = gw.current_branch(root)
-    if current != branch:
-        require_task_checkout(root, task, branch)
     gw.require_clean(root)
     managed = managed_storage_key(root) is not None
     if branch == base:
