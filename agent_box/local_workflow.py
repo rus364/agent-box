@@ -117,7 +117,7 @@ def _operate(args, root, config, adapter, task):
         warnings = [warning] if warning else []
         if publish_diverged:
             warnings.append(f"Local base {base} has diverged. Landing will check whether origin still points to "
-                            f"the reviewed fork {fork[:12]} or already has the accepted head {task_head[:12]}.")
+                            f"the reviewed fork {fork[:12]} or contains the accepted head {task_head[:12]}.")
         return {"task": task.id, "branch": branch, "base": base,
                 "head": task_head, "base_head": base_head,
                 "integrated": integrated, "base_change": change, "blockers": reasons,
@@ -127,19 +127,20 @@ def _operate(args, root, config, adapter, task):
     if reasons:
         raise AgentBoxError("Cannot merge locally: " + "; ".join(reasons))
     reviewed_fork = saved.get("base_head") if staged or publish_diverged else None
-    url = None
+    url = published_head = None
     if config.workflow.auto_push:
-        url = gw.preflight_local_publication(root, base, accepted_head=None if integrated else task_head,
-                                             reviewed_fork=reviewed_fork)
+        url, published_head = gw.preflight_local_publication(
+            root, base, task_head, reviewed_fork=reviewed_fork, integrated=integrated)
     stay_on_task = managed or publish_diverged
     if (gw.local_branch_head(root, branch) != task_head
             or stay_on_task and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved after acceptance was checked; inspect it again")
     warning = None
-    if publish_diverged:
+    if not integrated and (publish_diverged or published_head is not None):
         occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root))
         location = f" at {occupant}" if occupant is not None else ""
-        warning = (f"Local base {base}{location} has diverged from the published head {task_head[:12]}. "
+        relation = "has diverged from" if diverged else "is behind"
+        warning = (f"Local base {base}{location} {relation} the published head {task_head[:12]}. "
                    "Reconcile the local base with origin before using it.")
     elif not integrated:
         occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root)) if managed else (None, None)
@@ -151,18 +152,15 @@ def _operate(args, root, config, adapter, task):
                                                  allow_dirty=url is not None)
             if dirty:
                 warning = f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty}"
-    if not stay_on_task and current != base:
+    if published_head is None and not stay_on_task and current != base:
         gw.git(root, "switch", base)
     if (gw.local_branch_head(root, branch) != task_head
             or stay_on_task and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")
     if gw.local_branch_head(root, base) != (base_head if integrated or warning else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
-    live = (gw._live_local_base(root, base, url)
-            if integrated and url is not None and gw.local_branch_head(root, base) != task_head else None)
-    if live and (live == task_head or gw._is_ancestor(root, task_head, live)):
-        # Another parent landed on top of this one before its Done write; origin already carries it.
-        publication = {"status": "published", "pushed": False, "head": live}
+    if published_head is not None:
+        publication = {"status": "published", "pushed": False, "head": published_head}
     else:
         publication = _publish(root, task, base, task_head, reviewed_fork, url,
                                task_branch=branch if stay_on_task else None,

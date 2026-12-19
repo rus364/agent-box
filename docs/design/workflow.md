@@ -489,7 +489,7 @@ records the verdict without provider usage or reviewer wall time.
   head. From a managed worktree it advances an unoccupied ref directly, or
   fast-forwards a clean managed or user base checkout on its existing branch.
   The parent worktree stays on the parent branch. The single-checkout route
-  still returns to the base branch.
+  returns to the base branch after a local fast-forward.
 - A dirty or diverged base checkout is preserved. With publication enabled,
   an otherwise fast-forwardable base held by a dirty checkout may land by
   publishing the accepted head and reporting the local copy behind. A local
@@ -507,14 +507,18 @@ records the verdict without provider usage or reviewer wall time.
   after rewrites, and unsuitable mappings are skipped. `publication.tracking`
   reports `updated`, `skipped` or `failed`; a tracking failure never repeats
   the push, blocks Done or touches another branch.
-- The command is idempotent: a failure keeps the merge and branch and leaves
-  the task In review, and rerunning continues from the failed step. A head the
-  base already contains is not merged twice; anything but the accepted head is
-  never published. A retry proves acceptance from the two recorded commits, so
-  the current policy applies to the original diff rather than the empty one.
-  When the base already contains the head, only an independent PASS or explicit
-  human acceptance of the complete implementation can cover it; unclear scope
-  is INCONCLUSIVE.
+- The command is idempotent: a failure keeps the branch and any integration in
+  place, and rerunning continues from the failed step. When the local base
+  contains the accepted head, the retry skips local integration. With publication
+  enabled, if live origin contains the accepted head, the retry skips both
+  integration and publication, even if the local base is behind. A retry proves
+  acceptance from the two recorded commits, so the current policy still applies
+  to the original diff.
+  When acceptance has to be reconstructed after integration, it requires an
+  independent PASS or explicit human acceptance of the complete implementation.
+  Unclear scope is INCONCLUSIVE. If Done was recorded before an after-sync
+  request was saved, recovery prefers the task checkout's validated head once
+  the local or live published base is confirmed to contain it.
 
 ## GitHub landing
 

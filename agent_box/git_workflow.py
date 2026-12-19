@@ -1067,7 +1067,7 @@ def _live_local_base(root, base, url):
     return state.branch_sha
 
 
-def _local_publication_state(root, base, url, accepted_head, reviewed_fork):
+def _local_publication_state(root, base, url, accepted_head, reviewed_fork, *, live=None):
     """Check the live tip and capture the corresponding local tracking state."""
     try:
         tracking = _tracking_snapshot(root, base, url)
@@ -1075,7 +1075,8 @@ def _local_publication_state(root, base, url, accepted_head, reviewed_fork):
         tracking = {"status": "skipped", "reason": str(exc)}
     except (OSError, subprocess.TimeoutExpired):
         tracking = {"status": "skipped", "reason": "Cannot inspect local remote-tracking ref"}
-    live = _live_local_base(root, base, url)
+    if live is None:
+        live = _live_local_base(root, base, url)
     tracking_note = ""
     if "old" in tracking and tracking["old"] != live:
         tracking_note = f" Local tracking ref {tracking['ref']} is stale or missing."
@@ -1088,16 +1089,16 @@ def _local_publication_state(root, base, url, accepted_head, reviewed_fork):
     return live, tracking
 
 
-def preflight_local_publication(root, base, *, accepted_head=None, reviewed_fork=None):
-    """Check the live destination before moving refs for a new integration."""
+def preflight_local_publication(root, base, accepted_head, *, reviewed_fork=None, integrated=False):
+    """Return the publication destination and any live tip that proves prior publication."""
     url = push_destination(root)
-    if accepted_head is None:
-        _live_local_base(root, base, url)
-    else:
-        _local_publication_state(root, base, url, accepted_head, reviewed_fork)
+    live = _live_local_base(root, base, url)
+    published = live if live == accepted_head or _is_ancestor(root, accepted_head, live) else None
+    if published is None and not integrated:
+        _local_publication_state(root, base, url, accepted_head, reviewed_fork, live=live)
     if push_destination(root) != url:
         raise AgentBoxError("Origin destination changed during local preflight; inspect the remote configuration")
-    return url
+    return url, published
 
 
 def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_url=None,

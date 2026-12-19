@@ -969,6 +969,35 @@ class LocalLandTests(LandingCase):
         self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", base_head))
         self.adapter.get.assert_called_once_with("7")
 
+    def test_done_land_recovers_sync_at_the_validated_task_head_after_local_base_advances(self):
+        """A recovered after request must still run from the landed parent's worktree."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
+        install_profiles(self.config)
+
+        def mark_done(task, state):
+            task.state = state
+
+        self.adapter.set_state.side_effect = mark_done
+        with patch.object(plan_sync, "schedule", side_effect=OSError("request write interrupted")):
+            with self.assertRaisesRegex(OSError, "request write interrupted"):
+                self.dispatch(["land", "7", "merge"])
+        self.assertEqual(self.parent.state, "Done")
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["head"])
+        gw.git(user_checkout, "commit", "--allow-empty", "-m", "another parent's landing")
+        self.assertNotEqual(gw.head_sha(user_checkout), self.saved["head"])
+
+        result = self.dispatch(["land", "7", "merge"])
+
+        request = result["plan_sync"]
+        self.assertEqual((request["status"], request["event"], request["head"]),
+                         ("REQUIRED", "after", self.saved["head"]))
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+        with routing_session("codex"):
+            opened = self.dispatch(["sync", "7", "--native", "--event", "after"])
+        self.assertEqual((opened["status"], opened["head"]), ("NATIVE", self.saved["head"]))
+
     def test_snapshot_write_failure_stops_before_git_mutation(self):
         """A tracker failure must never strand a merge without its acceptance snapshot."""
         with patch.object(workflow, "save_evidence", side_effect=OSError("disk full")):
@@ -1278,6 +1307,41 @@ class LocalPushTests(LandingCase):
         recovered = self.dispatch(["land", "7", "merge"])["plan_sync"]
         self.assertEqual((recovered["status"], recovered["head"]), ("REQUIRED", self.saved["head"]))
 
+    def test_publish_only_landing_retry_completes_after_origin_advances(self):
+        """A later origin tip proves publication even while a dirty local base still lags."""
+        user_checkout = self.move_parent_to_managed_worktree()
+        dirty_file = user_checkout / "change.py"
+        dirty_file.write_text("user edit\n")
+        self.config.workflow.auto_push = True
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.dispatch(["land", "7", "merge"])
+        accepted = self.saved["head"]
+        self.assertEqual(self.remote_head(), accepted)
+        self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
+
+        later_checkout = Path(self.temporary.name) / "later-parent"
+        gw.git(self.root, "worktree", "add", "-b", "ab/8-later", later_checkout, accepted)
+        gw.git(later_checkout, "commit", "--allow-empty", "-m", "later parent work")
+        later = gw.head_sha(later_checkout)
+        gw.git(later_checkout, "push", "origin", "HEAD:refs/heads/main")
+        refs = gw.git(self.root, "show-ref")
+        self.adapter.set_state.reset_mock(side_effect=True)
+
+        with patch.object(gw, "push_local_base", wraps=gw.push_local_base) as push:
+            result = self.dispatch(["land", "7", "merge"])
+
+        push.assert_not_called()
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+        self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
+        self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": later})
+        self.assertIn(f"Local base main at {user_checkout} is behind", result["warnings"][0])
+        self.assertEqual(gw.git(self.root, "show-ref"), refs)
+        self.assertEqual(self.remote_head(), later)
+        self.assertEqual(gw.current_branch(user_checkout), "main")
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(dirty_file.read_text(), "user edit\n")
+
     def test_managed_land_with_a_dirty_user_base_stops_before_done_without_publication(self):
         """Without publication, an untouched base and an unmodified tracker leave landing retryable."""
         user_checkout = self.move_parent_to_managed_worktree()
@@ -1373,19 +1437,29 @@ class LocalPushTests(LandingCase):
         self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": later})
 
     def test_retry_completes_when_origin_holds_exactly_the_accepted_head(self):
-        """A later local landing that never reached origin must not hold an already published parent in review."""
+        """An already published parent can finish while a later landing remains local."""
+        user_checkout = self.move_parent_to_managed_worktree()
         self.config.workflow.auto_push = True
         self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
         with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
-            self.operate("merge")
-        accepted = self.remote_head()
-        gw.git(self.root, "commit", "--allow-empty", "-m", "another parent, not yet published")
-        self.adapter.set_state.side_effect = None
-        with patch.object(gw, "push_local_base") as push:
-            result = self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
+            self.dispatch(["land", "7", "merge"])
+        accepted = self.saved["head"]
+        self.assertEqual(self.remote_head(), accepted)
+        gw.git(user_checkout, "commit", "--allow-empty", "-m", "another parent, not yet published")
+        self.assertNotEqual(gw.head_sha(user_checkout), accepted)
+        refs = gw.git(self.root, "show-ref")
+        self.adapter.set_state.reset_mock(side_effect=True)
+
+        with patch.object(gw, "push_local_base", wraps=gw.push_local_base) as push:
+            result = self.dispatch(["land", "7", "merge"])
+
         push.assert_not_called()
-        self.assertEqual(result["state"], "Done")
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
+        self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
         self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": accepted})
+        self.assertNotIn("warnings", result)
+        self.assertEqual(gw.git(self.root, "show-ref"), refs)
+        self.assertEqual(self.remote_head(), accepted)
 
     def test_enabled_publishes_exact_base_without_task_tags_or_github(self):
         """Local transport needs no GitHub integration and publishes only accepted main."""

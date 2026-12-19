@@ -2581,23 +2581,26 @@ def _require_canonical_task_id(task, requested_id):
 
 
 def _recover_integrated_head(root, config, task, result):
-    """Done proves integration, so the destination can recover a missing sync request."""
+    """Recover a missing after-sync request using Git and evidence from the task checkout."""
     try:
         if task.parent:
             target = result["parent_branch"]
         elif config.workflow.merge_mode == "local":
             target = gw.tracking_base(root, allow_missing=True)
             local = gw.local_branch_head(root, target, required=False) if target else None
-            branches = gw.task_branches(root, task.id) if target and config.workflow.auto_push else []
+            branches = gw.task_branches(root, task.id) if target else []
             if len(branches) == 1:
                 branch = branches[0]
                 path, _ = gw.task_worktree(branch, *gw.worktree_inventory(root))
-                if path is not None:
-                    head = gw.local_branch_head(root, branch, required=False)
-                    if head and (not local or not gw._is_ancestor(root, head, local)):
-                        # Publication can finish the task while the local base stays behind or diverged.
-                        saved = read_evidence(path, task)
-                        if saved.get("head") != head or saved.get("validation", {}).get("exit") != 0:
+                head = gw.local_branch_head(root, branch, required=False)
+                if path is not None and head:
+                    saved = read_evidence(path, task)
+                    validated = saved.get("head") == head and saved.get("validation", {}).get("exit") == 0
+                    if local and gw._is_ancestor(root, head, local):
+                        return head if validated else local
+                    if config.workflow.auto_push:
+                        # A publish-only landing can leave the local base behind.
+                        if not validated:
                             return None
                         live = gw._live_local_base(root, target, gw.push_destination(root))
                         return head if gw._is_ancestor(root, head, live) else None
