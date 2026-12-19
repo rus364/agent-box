@@ -307,28 +307,52 @@ def describe(root, task, scope, config):
     return result
 
 
+def _request_head(request):
+    head = request.get("head") if request else None
+    if isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        return head
+    return None
+
+
+def _can_replace_request(root, head, request):
+    from . import git_workflow as gw
+
+    prior_head = _request_head(request)
+    if prior_head is None or prior_head == head or not gw._has_commit(root, prior_head):
+        return True
+    return head is not None and gw._is_ancestor(root, prior_head, head)
+
+
 def schedule(root, binding, adapter, config, task, event):
     required, reason = decision(root, task, config.workflow.sync, event)
     if not required:
         return {"status": "SKIPPED", "reason": reason}
     from . import workflow
     scope = tracker_scope(root, binding, adapter)
-    result = {"status": "REQUIRED", "task": task.id, "head": workflow.gw.head_sha(root), "event": event,
+    head = workflow.gw.head_sha(root)
+    result = {"status": "REQUIRED", "task": task.id, "head": head, "event": event,
             "command": f"agent-box workflow sync {task.id} --event {event}",
             # Not describe(): reading a pending report there can fail after the caller's operation.
             "execution": workflow.execution(config, "sync", config.workflow.effective_tier(task.tier), task.id)}
     with sync_record_lock(root, task.id):
-        prior = last_result(root, task, scope)
-        if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
-                and prior.get("status") in ("UPDATED", "UNCHANGED")):
-            return checked_result(prior, config)
+        prior = _saved_result(root, task, scope)
+        prior_status = prior.get("status") if prior else None
+        queued = queued_request(root, task, scope)
+        replaces_queue = _can_replace_request(root, head, queued)
         # Do not hide an interrupted run behind a new automatic request. Queue it
         # instead: the running sync started before this event and may not cover it.
-        if prior and prior.get("status") in PENDING:
-            queued = queued_path(root, task, scope)
-            queued.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            migrations.write(queued, result, migrations.PLAN_SYNC)
-            return {**checked_result(prior, config), "queued": result}
+        if prior_status in PENDING:
+            if replaces_queue:
+                path = queued_path(root, task, scope)
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                migrations.write(path, result, migrations.PLAN_SYNC)
+                queued = result
+            return {**checked_result(prior, config), "queued": checked_result(queued, config)}
+        if not replaces_queue or (prior_status == "REQUIRED" and not _can_replace_request(root, head, prior)):
+            return checked_result(queued or prior, config)
+        if (not queued and prior_status in ("UPDATED", "UNCHANGED") and event == "after"
+                and prior.get("event") == event and prior.get("head") == head):
+            return checked_result(prior, config)
         save(root, task, scope, result)
         clear_queued(root, task, scope)
     return result
@@ -530,10 +554,9 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     with sync_record_lock(root, task.id):
         if workflow.gw.head_sha(root) != head:
             raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
-        queued = queued_request(root, task, scope)
-        queued_head = queued.get("head") if queued else None
-        covers_queued = (isinstance(queued_head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", queued_head)
-                         and (queued_head == head or workflow.gw._is_ancestor(root, queued_head, head)))
+        queued_head = _request_head(queued_request(root, task, scope))
+        covers_queued = queued_head is not None and (
+            queued_head == head or workflow.gw._is_ancestor(root, queued_head, head))
         if route:
             artifact = text_delivery.publish(prompt, config)
             result.update(status="NATIVE", route=route)

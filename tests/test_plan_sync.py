@@ -763,6 +763,38 @@ class PlanSyncTests(WorkflowCase):
             self.run_workflow("sync", "1", "--event", "after", "--managed")
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "UNCHANGED")
 
+    def test_scheduling_from_an_older_commit_preserves_newer_requests(self):
+        """A stale checkout cannot hide a newer request while pending or after reconciliation."""
+        self.config.workflow.sync.policy = "always"
+        self.config.workflow.sync.events = ["plan"]
+        gw = workflow.gw
+        earlier = gw.head_sha(self.root)
+        linked = Path(self.directory.name) / "earlier"
+        gw.git(self.root, "worktree", "add", "--detach", str(linked), earlier)
+
+        def schedule(root):
+            return plan_sync.schedule(root, self.binding, self.adapter, self.config, self.task, "plan")
+
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR"})
+        self.assertEqual(schedule(linked)["queued"]["head"], earlier)
+        gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
+        later = gw.head_sha(self.root)
+        queued = schedule(self.root)["queued"]
+        self.assertEqual(queued["head"], later)
+        self.assertEqual(schedule(linked)["queued"], queued)
+        self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), queued)
+
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "UPDATED"})
+        self.assertEqual(schedule(linked), queued)
+        self.assertEqual(plan_sync.queued_request(self.root, self.task, self.sync_scope), queued)
+
+        required = schedule(self.root)
+        self.assertEqual(required["status"], "REQUIRED")
+        self.assertEqual(required["head"], later)
+        self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
+        self.assertEqual(schedule(linked), required)
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), required)
+
     def test_sync_consumes_only_queued_requests_covered_by_its_commit(self):
         """A queued descendant stays visible after a run at an older commit completes."""
         settings = self.config.workflow.sync

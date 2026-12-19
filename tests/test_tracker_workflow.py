@@ -115,6 +115,38 @@ class TrackerWorkflowTests(unittest.TestCase):
                     waiting.result(timeout=5)
             adapter.update.assert_called_once_with(tasks["2"], {"description": "Replacement"})
 
+    def test_check_waits_for_description_update_and_refuses_the_stale_body(self):
+        """A checklist edit cannot replace a description updated while it waits for the lock."""
+        from agent_box import workflow_state
+        from agent_box.tracker import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = repository(tmp, remote=False)
+            task = self.core().Task("1", BINDING.project, "Work", description="- [ ] acceptance", revision="old")
+            snapshot_read = Event()
+            adapter = Mock()
+            adapter.subtree.return_value = [BINDING.project]
+
+            def read(_):
+                snapshot = task
+                snapshot_read.set()
+                return snapshot
+
+            adapter.get.side_effect = read
+            args = cli.parser().parse_args(["check", "1", "1", "--revision", "old"])
+            with patch.object(cli, "context", return_value=(adapter, BINDING, root)), \
+                 patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"), \
+                 ThreadPoolExecutor(max_workers=1) as pool:
+                with workflow_state.description_update_lock(root, "1"):
+                    waiting = pool.submit(cli.dispatch, args)
+                    self.assertTrue(snapshot_read.wait(timeout=5))
+                    with self.assertRaises(TimeoutError):
+                        waiting.result(timeout=0.1)
+                    task = replace(task, revision="fresh", description="New requirements\n\n- [ ] acceptance")
+                with self.assertRaisesRegex(cli.TrackerError, "Task changed; reread tracker checklist"):
+                    waiting.result(timeout=5)
+            adapter.update.assert_not_called()
+
     def test_untiered_readiness_claim_resume_and_completion_preserve_labels(self):
         """Ordinary tracker lifecycle operations must never invent a routing tier."""
         c = self.core()

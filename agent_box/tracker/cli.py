@@ -580,19 +580,26 @@ def dispatch(args):
         with reservation:
             task, _ = claim(adapter, task.id, args.resume)
             return task
-    if args.command == "update":
+    if args.command in {"update", "check"}:
         from ..workflow_state import description_update_lock
 
-        guarded = bool(args.description_file) and _in_git_checkout(root)
+        checking = args.command == "check"
+        guarded = (checking or bool(args.description_file)) and _in_git_checkout(root)
         # Reading stdin can take arbitrarily long and does not need the destination lock.
-        description = text_file(args.description_file) if guarded else None
+        description = text_file(args.description_file) if guarded and not checking else None
         reservation = description_update_lock(root, task.id) if guarded else nullcontext()
+        reread = "reread tracker checklist before editing" if checking else "reread tracker get before updating"
         with reservation:
             # The authorized snapshot may have changed while another writer held the lock.
             if guarded and adapter.get(task.id) != task:
-                raise TrackerError("Task changed; reread tracker get before updating", "conflict")
-            if args.revision is not None and (not task.revision or task.revision != args.revision):
-                raise TrackerError("Task changed since that revision; reread tracker get before updating", "conflict")
+                raise TrackerError(f"Task changed; {reread}", "conflict")
+            if checking and not task.revision:
+                raise TrackerError("This provider returned no revision for the task, so an edit cannot prove it "
+                                   "read the current checklist", "configuration")
+            if (checking or args.revision is not None) and (not task.revision or task.revision != args.revision):
+                raise TrackerError(f"Task changed since that revision; {reread}", "conflict")
+            if checking:
+                return adapter.update(task, {"description": set_checkboxes(task.description, args.index, not args.undo)})
             fields = {name: value for name in ("title", "priority") if (value := getattr(args, name)) is not None}
             if args.description_file:
                 fields["description"] = text_file(args.description_file) if description is None else description
@@ -648,13 +655,6 @@ def dispatch(args):
             raise TrackerError("Adoption can only move tasks inside staging" if args.adoption else
                                "Target project is outside the repository binding", "conflict")
         return move(adapter, root, tasks, project, args.adoption)
-    if args.command == "check":
-        if not task.revision:
-            raise TrackerError("This provider returned no revision for the task, so an edit cannot prove it "
-                               "read the current checklist", "configuration")
-        if task.revision != args.revision:
-            raise TrackerError("Task changed since that revision; reread tracker checklist before editing", "conflict")
-        return adapter.update(task, {"description": set_checkboxes(task.description, args.index, not args.undo)})
     if args.command == "comment":
         text = text_file(args.file)
         args.adapter_called = True

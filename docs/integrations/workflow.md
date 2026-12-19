@@ -664,10 +664,10 @@ YC credentials and AWS login and SSO caches retain these exclusions at
 their resolved link targets too. Default accounts
 and workflow storage remain private when redirected. Private names
 also exclude case variants, even on a case-sensitive checkout, since
-historical entries may come from another filesystem. In an editable
-installation, every scoped role starts its tool server from a frozen package
-copy. Managed workers and their follow-up scouts also keep the pre-edit package
-for lazy imports and subscription probes.
+historical entries may come from another filesystem. A scoped role starts
+its tool server from a frozen package copy when the installed package source
+is inside the assigned checkout. Managed workers and their follow-up scouts
+also keep the pre-edit package for lazy imports and subscription probes.
 The reader refuses files with multiple hard links because their other
 names may be outside the assignment. History takes full 40- or 64-character
 lowercase hexadecimal commit IDs. Omit all arguments to list commits, pass both
