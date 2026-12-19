@@ -301,9 +301,9 @@ def server(route, role, private, root, read_paths, *, config=None):
                                   assignment=route.get("assignment", {})), 0o600)
     import agent_box
     script = Path(agent_box.__path__[0]) / "role_tools.py"
-    if role == "worker" and script.parent.is_relative_to(Path(root).resolve()):
-        # Editable installs can run from the very tree the worker will edit.
-        # Freeze both the server and lazy imports before granting any writes.
+    if script.parent.is_relative_to(Path(root).resolve()):
+        # Editable installs can run from the very tree a worker edits, and read-only
+        # roles now run beside workers. Freeze the server and its lazy imports.
         from . import runtime_bundle
         script = runtime_bundle.prepare(script.parent, private / "runtime") / script.name
     server = dict(type="stdio", command=sys.executable,

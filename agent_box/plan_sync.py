@@ -91,6 +91,13 @@ def check_unbound_record(directory, task):
 
 
 def last_result(root, task, scope):
+    result = _saved_result(root, task, scope)
+    if (result is None or result.get("status") not in PENDING) and (queued := queued_request(root, task, scope)):
+        return queued
+    return result
+
+
+def _saved_result(root, task, scope):
     path = record_path(root, task, scope)
     check_unbound_record(path.parent, task)
     try:
@@ -142,6 +149,25 @@ def save(root, task, scope, result):
     path = record_path(root, task, scope)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     migrations.write(path, result, migrations.PLAN_SYNC)
+
+
+def queued_path(root, task, scope):
+    return record_path(root, task, scope).with_suffix(".queued.json")
+
+
+def queued_request(root, task, scope):
+    """An automatic request that arrived while a sync of the same task was pending."""
+    path = queued_path(root, task, scope)
+    try:
+        return migrations.read(path, migrations.PLAN_SYNC)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError) as exc:
+        raise AgentBoxError(f"Cannot read queued plan sync request for task {task.id}: {exc}") from exc
+
+
+def clear_queued(root, task, scope):
+    queued_path(root, task, scope).unlink(missing_ok=True)
 
 
 def managed_workflow_only(root, base, head):
@@ -288,10 +314,15 @@ def schedule(root, binding, adapter, config, task, event):
         if (event == "after" and prior and prior.get("event") == event and prior.get("head") == result["head"]
                 and prior.get("status") in ("UPDATED", "UNCHANGED")):
             return checked_result(prior, config)
-        # Do not hide an interrupted run behind a new automatic request.
+        # Do not hide an interrupted run behind a new automatic request. Queue it
+        # instead: the running sync started before this event and may not cover it.
         if prior and prior.get("status") in PENDING:
-            return checked_result(prior, config)
+            queued = queued_path(root, task, scope)
+            queued.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            migrations.write(queued, result, migrations.PLAN_SYNC)
+            return {**checked_result(prior, config), "queued": result}
         save(root, task, scope, result)
+        clear_queued(root, task, scope)
     return result
 
 
@@ -432,6 +463,8 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
               f"References: {str(settings.references).lower()}\n")
     # Writers may continue during the run, so every project read uses this commit.
     head = workflow.gw.head_sha(root)
+    if head is None:
+        raise AgentBoxError("Plan sync reads project files at a commit; create the first commit before running it")
     prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
                "the working tree may change during the run.\n")
     saved = workflow.read_evidence(root, task)
@@ -455,35 +488,39 @@ def run(root, binding, adapter, config, task, event="manual", *, native=False, m
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
     with lock(root, "sync", handoff=True) as sync_fds:
-        # Scheduling records requests under this short lock instead of waiting for a run.
+        # Only sync lock holders write pending records, so this check stays valid.
+        prior = last_result(root, task, scope)
+        if prior and prior.get("status") in PENDING:
+            raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
+                                f"then workflow sync {task.id} --reconcile FILE before retrying")
+        # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
+        if native:
+            route = workflow.execution(config, "sync", tier, task.id)
+            workflow.native_provider(route, provider)
+            workflow.require_native_reserve(config.workflow, route, models[0])
+        else:
+            selected = workflow.candidates(config, "sync", tier)
+            route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
+        result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
+                  "backend": "native" if route else "managed"}
+        assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
+                      "scope": scope, "pinned_head": head}
+        if not route:
+            workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
         with lock(root, "sync-record", blocking=True, handoff=True):
             if workflow.gw.head_sha(root) != head:
                 raise AgentBoxError("The checkout moved while plan sync was prepared; retry the command")
-            prior = last_result(root, task, scope)
-            if prior and prior.get("status") in PENDING:
-                raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
-                                    f"then workflow sync {task.id} --reconcile FILE before retrying")
-            if native:
-                route = workflow.execution(config, "sync", tier, task.id)
-                workflow.native_provider(route, provider)
-                workflow.require_native_reserve(config.workflow, route, models[0])
-            else:
-                selected = workflow.candidates(config, "sync", tier)
-                route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
-            result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
-                      "backend": "native" if route else "managed"}
             if route:
                 artifact = text_delivery.publish(prompt, config)
                 result.update(status="NATIVE", route=route)
-                save(root, task, scope, result)
-                from .delegation import bootstrap
-                return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
-                        "message": bootstrap("sync", artifact), "input": artifact,
-                        "result_command": f"agent-box workflow sync {task.id} --result FILE"}
-            assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
-                          "scope": scope, "pinned_head": result["head"]}
-            workflow.managed_prompt(config.workflow, selected, "sync", root, prompt, assignment=assignment)
             save(root, task, scope, result)
+            # This run starts at the current head, so it covers any queued request.
+            clear_queued(root, task, scope)
+        if route:
+            from .delegation import bootstrap
+            return {**result, "launch": "native", "profile": next(iter(route["native"].values())),
+                    "message": bootstrap("sync", artifact), "input": artifact,
+                    "result_command": f"agent-box workflow sync {task.id} --result FILE"}
 
         def checkpoint(evidence):
             # Save write IDs before parsing, then the redacted answer before

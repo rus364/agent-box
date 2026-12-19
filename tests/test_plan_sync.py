@@ -751,8 +751,17 @@ class PlanSyncTests(WorkflowCase):
         plan_sync.save(self.root, self.task, self.sync_scope, {"event": "plan", "status": "ERROR", "reason": "response lost"})
         scheduled = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after")
         self.assertEqual(scheduled["status"], "ERROR")
+        queued = scheduled.pop("queued")
         self.assertEqual(plan_sync.describe(self.root, self.task, self.sync_scope, self.config)["last_result"], scheduled)
         self.assertIn("Reconcile", self.run_workflow("inspect", "1")["next_step"])
+        # The request survives the pending run and appears once that run is resolved.
+        plan_sync.save(self.root, self.task, self.sync_scope, {"event": "plan", "status": "UPDATED"})
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), queued)
+        self.assertIn("workflow sync 1 --event after", self.run_workflow("inspect", "1")["next_step"])
+        with patch.object(workflow, "execute", return_value={"report": "Sync: UNCHANGED\n", "route": {},
+                                                           "diagnostics": {"usage": None}}):
+            self.run_workflow("sync", "1", "--event", "after", "--managed")
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "UNCHANGED")
 
     def test_initial_quota_rejections_reach_the_first_working_sync_without_reconciliation(self):
         """An exhausted API opens the next configured route, even when two models share its quota."""
