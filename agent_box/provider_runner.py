@@ -170,7 +170,8 @@ FINDING = re.compile(
     + r"|(?P<unlocated>[^\s:][^:\r\n]*?))"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
     # A leading severity label after the separator means two findings were joined.
-    + r"(?![*_]*\[(?i:" + "|".join(SEVERITIES) + r")\]|[*_]{2}(?i:" + "|".join(SEVERITIES) + r")[*_]{2})"
+    + r"(?![*_]*\[(?i:" + "|".join(SEVERITIES) + r")\]|[*_]{2}(?i:" + "|".join(SEVERITIES) + r")[*_]{2}"
+    + r"|(?(unlocated)(?:" + "|".join(SEVERITIES) + r")\b|(?!)))"
 )
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
@@ -568,6 +569,10 @@ class VerdictCountError(ProviderFailure):
                          "invalid-report", stage="verdict", reason=reason)
 
 
+# A PASS note naming a higher severity may hide a joined finding; fail safe instead.
+_ESCALATED_NOTE = re.compile(r"\b(?:MEDIUM|HIGH|CRITICAL)\b|\[(?i:medium|high|critical)\]")
+
+
 def review_report(text):
     """Parse one decision without guessing between conflicting verdicts.
 
@@ -583,15 +588,16 @@ def review_report(text):
     fences = report_fences(text, VERDICT_LINE, FINDING)
     if fences is None:
         invalid("verdict", "Verdict and findings must be standalone lines outside examples or quotes")
-    findings = []
+    findings, escalated = [], False
     for line in marker_lines(text, fences):
         match = FINDING.match(line)
         if list(finding_markers(line)) != ([match[1]] if match else []):
             invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")
         if match:
             findings.append({"severity": match[1], "location": None if match["unlocated"] else match[2]})
+            escalated |= bool(_ESCALATED_NOTE.search(line[match.end():]))
     if verdict[1] == "PASS" and findings:
-        if any(item["severity"] != "LOW" for item in findings):
+        if escalated or any(item["severity"] != "LOW" for item in findings):
             invalid("verdict", "PASS must not list findings")
         return {"verdict": "PASS", "findings": [], "notes": findings}
     if verdict[1] == "NEEDS_WORK" and not findings:
@@ -1870,8 +1876,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         return tracker_attempts is None or key is None or key in tracker_attempts
                     return False
 
-                # A recorded scope refusal must still stop the chain after an interruption.
-                if reviewer and not (scoped and failed.exists()) and process.returncode in (
+                if reviewer and process.returncode in (
                         -signal.SIGHUP, -signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL, 129, 130, 143, 137):
                     raise ProviderFailure("Reviewer process was interrupted", "interrupted")
                 if route["provider"] == "codex":
@@ -2004,6 +2009,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             except ProviderFailure as exc:
                 if scoped and exc.before_work and (failed.exists() or (private / "tool-called").exists()):
                     exc.stage = "execution"
+                if reviewer and scoped and failed.exists():
+                    # A recorded scope refusal stops the chain whatever else ended the run.
+                    exc.category = "denied"
                 if scoped and role == "sync":
                     exc.sync_read_only = sync_read_only()
                     if not exc.sync_read_only or (private / "tracker-read").exists() or any(private.glob("pending-read-*")):

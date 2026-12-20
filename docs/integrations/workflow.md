@@ -668,7 +668,8 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   INCONCLUSIVE. Scope violations still stop the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.
   PASS may include LOW notes. The result keeps these under `notes`, separate
-  from findings that require work. A higher severity conflicts with PASS.
+  from findings that require work. A higher severity conflicts with PASS,
+  including an uppercase or bracketed MEDIUM, HIGH or CRITICAL inside a note.
   NEEDS_WORK requires at least one finding in the form
   `- [HIGH] path:line — problem`. If the line number is missing, the location
   is unknown and the original Markdown keeps the path and explanation.

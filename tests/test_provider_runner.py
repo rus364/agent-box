@@ -693,6 +693,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             runner.review_report(text + "\n- [MEDIUM] app.py — missing guard")
         for joined in ("- [LOW] ui.py - [HIGH] auth.py — missing authorization",
                        "- [LOW] ui.py:12 - [HIGH] auth.py — missing authorization",
+                       "- [LOW] ui.py - HIGH: auth.py:31 — missing authorization",
+                       "- [LOW] ui.py:12 - HIGH: auth.py:31 — missing authorization",
                        "- [LOW] ui.py - **HIGH** auth.py — missing authorization"):
             with self.subTest(joined=joined), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: PASS\n" + joined)
@@ -2466,8 +2468,10 @@ print(json.dumps(dict(type="turn.completed")))
         from agent_box import role_tools
         (self.root / "failed").write_text("")
         route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
-        with patch.object(role_tools, "server", return_value=({}, self.root / "failed")):
-            self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM, route=route).category, "denied")
+        late_quota = json.dumps({"is_error": True, "num_turns": 2, "result": "API Error: 429 Too Many Requests"}).encode()
+        for output, code in ((b"", -signal.SIGTERM), (late_quota, 1)):
+            with self.subTest(code=code), patch.object(role_tools, "server", return_value=({}, self.root / "failed")):
+                self.assertEqual(self.fail_response(output, code=code, route=route).category, "denied")
 
     def test_claude_text_only_outage_after_activity_allows_only_reviewer_fallback(self):
         """An API error prefix identifies an outage without proving the agent did no work."""
