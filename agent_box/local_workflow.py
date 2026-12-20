@@ -35,8 +35,9 @@ def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=Non
             "again after resolving the publication failure") from None
 
 
-def _catch_up_hint(occupant, head, task):
-    return (f"Once the checkout is clean, run git -C {shlex.quote(str(occupant))} merge --ff-only --no-overwrite-ignore {head}, "
+def _catch_up_hint(occupant, base, head, task):
+    return (f"Once the checkout is clean and still on {base}, run git -C {shlex.quote(str(occupant))} "
+            f"merge --ff-only --no-overwrite-ignore {head}, "
             f"then agent-box workflow land {shlex.quote(str(task.id))} cleanup.")
 
 
@@ -152,7 +153,7 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
         location = f" at {occupant}" if occupant is not None else ""
         relation = "has diverged from" if diverged else "is behind"
         warning = (f"Local base {base}{location} {relation} the published head {task_head[:12]}. "
-                   + (_catch_up_hint(occupant, task_head, task) if occupant is not None and not diverged
+                   + (_catch_up_hint(occupant, base, task_head, task) if occupant is not None and not diverged
                       else "Reconcile the local base with origin before using it."))
     elif not integrated:
         if occupant is None:
@@ -164,7 +165,7 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
                                                  allow_dirty=url is not None)
             if dirty:
                 warning = (f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty} "
-                           + _catch_up_hint(occupant, task_head, task))
+                           + _catch_up_hint(occupant, base, task_head, task))
     if published_head is None and not stay_on_task and current != base:
         gw.git(root, "switch", base)
     if (gw.local_branch_head(root, branch) != task_head

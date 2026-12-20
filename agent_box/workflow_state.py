@@ -367,6 +367,14 @@ def _contended_work_holder(path, fd, state, handoff_scope):
     return _read_work_note(path)
 
 
+def _pid_namespace():
+    # A box and the host share workflow state but not process IDs.
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
 def _work_contention_hint(note):
     if not isinstance(note, dict):
         return (". A managed worker can still hold the lock after its launcher exits. "
@@ -376,9 +384,14 @@ def _work_contention_hint(note):
     activity = f"task {task} running {operation}" if isinstance(task, str) else f"operation {operation}"
     child = note.get("child_pid")
     pids = f"launcher PID {note['pid']}"
+    namespace = note.get("pid_namespace")
+    foreign = isinstance(namespace, str) and namespace != _pid_namespace()
+    if foreign:
+        pids += " in another PID namespace, such as a workspace box"
     if isinstance(child, int) and child > 0:
         pids += f", child PID {child}"
-        recovery = f"If the launcher has exited and child PID {child} is still running, wait for it or stop it. "
+        where = " from the session that launched it" if foreign else ""
+        recovery = f"If the launcher has exited and child PID {child} is still running, wait for it or stop it{where}. "
     else:
         recovery = ""
     return (f". The lock is held by {activity} ({pids}). "
@@ -433,6 +446,8 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
                     "started": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             if work_task is not None:
                 note["task"] = str(work_task)
+            if namespace := _pid_namespace():
+                note["pid_namespace"] = namespace
             _write_work_note(path, note)
             notes.callback(_clear_work_note, path)
             locks.callback(_WORK_LOCK_NOTE.reset, _WORK_LOCK_NOTE.set((path, note)))

@@ -1327,6 +1327,24 @@ class ManagedWorktreeTests(unittest.TestCase):
                 worker.communicate(timeout=10)
         self.assertEqual(self.dispatch("resume", "7", "--worktree")["worktree"]["path"], str(target))
 
+    def test_contention_with_a_box_worker_does_not_offer_host_pids_as_local(self):
+        """A box PID read on the host may name an unrelated process; recovery must point to its own session."""
+        target = Path(self.begin()["worktree"]["path"])
+        with patch.object(workflow_state, "_pid_namespace", return_value="pid:[4026531836]"):
+            holding = workflow_state.lock(target, "work", operation="delegate worker", work_task=self.parent.id)
+            holding.__enter__()
+            workflow_state.note_work_child(4242)
+        try:
+            with patch.object(workflow_state, "_pid_namespace", return_value="pid:[4026532999]"):
+                with self.assertRaises(AgentBoxError) as blocked:
+                    with workflow_state.lock(target, "work"):
+                        self.fail("A box worker's lock must exclude host writers")
+            message = str(blocked.exception)
+            self.assertIn("in another PID namespace", message)
+            self.assertIn("stop it from the session that launched it", message)
+        finally:
+            holding.__exit__(None, None, None)
+
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""
         self.config.workflow.merge_mode = "local"
