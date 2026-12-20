@@ -207,7 +207,7 @@ def fixture_cli(home, args):
     from agent_box import agy, cli, external_launch, git_workflow, github_workflow, runtime
     from agent_box.tracker.github import GitHubAdapter
 
-    def local_gh(repo, *command, json_output=False):
+    def local_gh(repo, *command, json_output=False, stdin=None):
         require(repo == home / "repo", "Unexpected forge checkout")
         if command[0] == "api":
             return [] if command[1] == "graphql" else [[]]
@@ -222,6 +222,8 @@ def fixture_cli(home, args):
             return [info] if info else []
         if kind == "create":
             require(info is None, "Fixture pull request already exists")
+            require(value("--body-file") == "-" and stdin == (home / "pr.md").read_text(),
+                    "Fixture PR must receive the complete body on stdin")
             head = git_workflow.head_sha(repo)
             branch = value("--head")
             require(git(repo, "rev-parse", f"origin/{branch}") == head,
@@ -230,7 +232,7 @@ def fixture_cli(home, args):
                         state="OPEN", isDraft=False, headRefName=branch, headRefOid=head,
                         baseRefName="main", mergeStateStatus="CLEAN", mergeable="MERGEABLE",
                         reviewDecision="", statusCheckRollup=[], mergeCommit=None,
-                        mergedAt=None, body="Sample garden total.")
+                        mergedAt=None, body=stdin)
             write_json(path, info)
             return info["url"]
         if kind == "merge":

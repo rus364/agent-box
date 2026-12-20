@@ -864,7 +864,7 @@ a verified update awaiting its journal (`verified`), or an update whose
 reply and first reread both failed to show the submitted description
 (`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
-such as submitting an unchanged description, permits a corrected write
+such as submitting a stale revision, permits a corrected write
 after rereading that task. If the reread confirms the intended change is
 already present and no write was dispatched, report `Sync: UNCHANGED`.
 An uncertain write requires reconciliation.
@@ -1145,7 +1145,10 @@ that a model complied with these instructions.
 `--output reference` keeps reports up to the reader’s default page size inline. For larger reports
 within the total limit it replaces the `response` (delegate) or `report` (sync) text
 with a reading instruction and adds `response_text` or `report_text` locator metadata.
-When the original exceeded the total limit, these pages contain the labelled scout summary.
+For oversized reports these pages contain the labelled scout summary. With no
+scout configured, both output modes page the full archived delegate answer
+up to the 4 MiB response bound. If delivery fails, use the printed command
+to read the archive. Do not rerun the delegate.
 Each checkout keeps up to 20 original worker and scout replies for seven days. For native Claude and Codex replies, run `result_command` from the launching checkout
 with the unchanged answer on stdin. For MiniMax, run it without stdin in the
 same session to verify the scout and retrieve the final text from its own turn. A fresh local
@@ -1162,8 +1165,9 @@ its original receipt meaning. Read the pages for the report instead of the raw r
 
 **Input size and summaries.** Workflow → Delegation has positive global-only
 settings `text_max_bytes` (65,536) and `text_retention_days` (7). The limit covers
-ordinary stored texts, complete role assignments and managed report deliveries. Required
-task text, role instructions and repository instructions remain exact. Root
+ordinary stored texts, complete role assignments and managed report deliveries
+except for the archived answers described above. Required task text, role
+instructions and repository instructions remain exact. Root
 AGENTS.md/CLAUDE.md imports are collected recursively, counted once and checked
 before launch; missing, symlinked or more than four-hop imports fail explicitly.
 Markdown code spans/blocks are examples, not imports.
@@ -1238,15 +1242,16 @@ guarantee applies to each emitted navigation page. Independent shell commands,
 unrestricted search, arbitrary combined tool calls, lower downstream limits
 and model comprehension are outside that guarantee.
 
-Oversized supplemental notes and captured managed reports get one managed summary
-from the effective scout route. A session `--scout` pin takes precedence over
+The configured scout summarizes oversized supplemental notes and captured
+managed reports once. A session `--scout` pin takes precedence over
 `workflow.scout.models` and its fallbacks. This step can run while preparing
 a native assignment or reconciling a managed result.
-Only the scout may read the oversized source, through temporary bounded pages.
+Only the scout reads the temporary source pages for summarization.
 Each attempt must fetch every complete page in order with `inspect_path`
 using only `entry`. The source is capped at the existing 4 MiB managed-response bound. Its own short
 assignment and final summary obey the normal delivery limit. No recursive summary
-or automatic limit increase is allowed. Empty scout configuration, provider failure,
+or automatic limit increase is allowed. An empty scout list stops delivery
+except for the archived delegate answers described above. Provider failure,
 an oversized/invalid summary or oversized authoritative input stops delivery.
 
 A summary is explicitly labelled and carries source size/hash, route and usage

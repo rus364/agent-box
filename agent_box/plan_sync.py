@@ -659,7 +659,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     if language:
         prompt += f"Working language: {language}\n"
     from . import text_delivery
-    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
+    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment", suggest_cut=True)
     text_delivery.prepare(config)
     # Only task lock holders write pending records, so this check stays valid.
     prior = last_result(root, task, scope)

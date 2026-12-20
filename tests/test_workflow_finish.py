@@ -650,7 +650,7 @@ class NoCodeChildFinishTests(LandingCase):
                 self.parent.children = [ident]
                 self.adapter.get.side_effect = lambda key: self.parent if key == "7" else self.child
                 current = self.child
-                with self.assertRaisesRegex(AgentBoxError, "already In progress"):
+                with self.assertRaisesRegex(AgentBoxError, f"already {state}"):
                     self.begin_ready_child(snapshot_state="Ready")
                 self.begin_ready_child(snapshot_state="Ready", resume=True)
                 self.assertEqual(current.state, state)

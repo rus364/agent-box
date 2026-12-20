@@ -647,7 +647,8 @@ def dispatch(args):
                     raise TrackerError("Plan sync must preserve checklist progress and completed requirements", "conflict")
             if not fields:
                 raise TrackerError("Specify --title, --description-file or --priority to update a task")
-            changes = {key: value for key, value in fields.items() if value != getattr(task, key)}
+            # Jira reads unknown priorities as 0, but writing 0 clears the field.
+            changes = {key: value for key, value in fields.items() if key == "priority" or value != getattr(task, key)}
             if not changes:
                 return {**task.to_dict(), "unchanged": True, **resolution}
             args.adapter_called = True

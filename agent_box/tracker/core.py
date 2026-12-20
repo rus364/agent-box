@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import re
+import shlex
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Protocol
@@ -532,7 +533,8 @@ def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False)
         raise TrackerError(f"Task {task.id} is assigned to another user", "conflict")
     if task.state in ("In progress", "In review"):
         if not resume or task.assignees != [user]:
-            raise TrackerError("Task is already In progress; use --resume after checking existing work", "conflict")
+            raise TrackerError(f"Task {task.id} is already {task.state}. Check existing work and ownership before "
+                               f"running agent-box tracker claim {shlex.quote(task.id)} --resume", "conflict")
     elif task.state != "Ready":
         raise TrackerError(f"Task must be Ready, currently {task.state}", "conflict")
     blockers = blocking_reasons(task, get)

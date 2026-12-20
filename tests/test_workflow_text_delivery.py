@@ -135,22 +135,24 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(delivered_bytes(result["response_text"]).endswith(summary.encode()))
         self.assertEqual(Path(result["response_path"]).read_text(), report)
 
-    def test_refused_managed_reports_are_saved_without_inline_prefix_or_readable_locator(self):
-        """Refusing consumption must preserve diagnostics without rerunning the paid provider."""
-        report = "SENSITIVE_REPORT_PREFIX" + "x" * 65536
+    def test_oversized_worker_answer_without_a_scout_is_paged_once_in_both_output_modes(self):
+        """A completed worker's last byte must be recoverable without another paid run."""
+        report = "!" + "é" * 32768
         self.config.workflow.scout.models = []
         for mode in ("inline", "reference"):
-            with patch.object(workflow, "run", return_value=report) as run, \
-                    contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
+            with (self.subTest(mode=mode), patch.object(workflow, "run", return_value=report) as run,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout,
+                  contextlib.redirect_stderr(io.StringIO()) as stderr):
                 code = workflow.main(["delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
-                                      "--output", mode])
-            self.assertEqual(code, 2)
-            self.assertIn("TEXT_LIMIT_EXCEEDED", stdout.getvalue())
-            self.assertNotIn("SENSITIVE_REPORT_PREFIX", stdout.getvalue())
-            self.assertNotIn("response_path", stdout.getvalue())
-            run.assert_called_once()
-        self.assertTrue(any(p.read_text() == report for p in workflow.WORKFLOW_STATE.rglob("*.md")))
-        self.assertFalse(list(text_delivery.WORKFLOW_TEXTS.glob("*/page-*.txt")))
+                                      "--managed", "--output", mode])
+                self.assertEqual(code, 0)
+                run.assert_called_once()
+                result = json.loads(stderr.getvalue())
+                pages = result["response_text"]
+                self.assertEqual(stdout.getvalue().strip(), text_delivery.message(pages))
+                self.assertEqual(delivered_bytes(pages), report.encode())
+                self.assertEqual(Path(result["response_path"]).read_bytes(), report.encode())
+                self.assertNotIn("summary", result)
 
     def test_fallback_reuses_exact_prepared_input_and_preparation_prunes_expired_records(self):
         """Changing provider cannot reset a delivery's budget or postpone cleanup forever."""
@@ -168,8 +170,9 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         report = "Verdict: PASS\n" + "x" * 65536
         self.config.workflow.scout.models = []
         with patch.object(workflow, "run", return_value=answer(report)):
-            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*reviewer report"):
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*reviewer report") as refusal:
                 self.run_workflow("review", "1", "--managed")
+            self.assertNotIn("cut at least", str(refusal.exception))
         state = workflow.read_review_state(self.root, BINDING, self.task)
         self.assertEqual(state["used"], 1)
         self.assertEqual(state["results"][-1]["status"], "saved")
@@ -212,6 +215,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with patch.object(workflow, "run", return_value=oversized):
             with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED") as refusal:
                 self.run_workflow("sync", "1")
+        self.assertNotIn("cut at least", str(refusal.exception))
         for detail in ("Tracker writes may have completed", "plan_sync.last_result",
                        "agent-box workflow sync 1 --reconcile FILE"):
             self.assertIn(detail, str(refusal.exception))
@@ -803,8 +807,10 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             for summary in (verdict, verdict + "\n" + finding.replace(":7", ":8"),
                             verdict + "\n" + finding + "\n- [LOW] extra.py:1 — Invented.", finding):
                 with self.subTest(role=role, summary=summary), patch.object(workflow, "run", side_effect=[report, summary]) as run:
-                    with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
+                    with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED") as refusal:
                         self.run_workflow(*args)
+                    self.assertNotIn("cut at least", str(refusal.exception))
+                    self.assertIn("less -- ", str(refusal.exception))
                 self.assertEqual(run.call_count, 2)
             with patch.object(workflow, "run", side_effect=[report, verdict + "\n" + finding + "\nEvidence retained."]) as run:
                 result = self.run_workflow(*args)

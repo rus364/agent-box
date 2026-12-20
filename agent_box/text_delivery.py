@@ -40,13 +40,15 @@ def text_store(key):
 
 
 def limit_hint(excess):
-    unit = "byte" if excess == 1 else "bytes"
-    return (f"For your own brief, cut at least {excess} UTF-8 {unit} and retry. "
-            "Keep required text and original reports intact. Never split a delivery to bypass the limit. "
+    hint = ("Keep required text and original reports intact. Never split a delivery to bypass the limit. "
             "Ask the user only before raising workflow.text_max_bytes.")
+    if excess is None:
+        return hint
+    unit = "byte" if excess == 1 else "bytes"
+    return f"For your own brief, cut at least {excess} UTF-8 {unit} and retry. " + hint
 
 
-def check_size(size, settings, label="text", *, lower_bound=False):
+def check_size(size, settings, label="text", *, lower_bound=False, suggest_cut=False):
     limit = settings.text_max_bytes
     if type(limit) is not int or limit < 1:
         raise AgentBoxError("workflow.text_max_bytes must be a positive integer")
@@ -54,7 +56,7 @@ def check_size(size, settings, label="text", *, lower_bound=False):
         observed = f"at least {size}" if lower_bound else str(size)
         raise AgentBoxError(
             f"TEXT_LIMIT_EXCEEDED: {label}: {observed} UTF-8 bytes; "
-            f"workflow.text_max_bytes={limit}. {limit_hint(size - limit)}")
+            f"workflow.text_max_bytes={limit}. {limit_hint(size - limit if suggest_cut else None)}")
 
 
 def require_store(config):
@@ -230,15 +232,15 @@ def prepare(config):
 
 def publish(text, config, *, page_bytes=None, protected=False, issuer=None):
     raw = text.encode("utf-8")
-    check_size(len(raw), config.workflow)
+    check_size(len(raw), config.workflow, suggest_cut=True)
     return _publish(raw, config, page_bytes, protected, issuer)
 
 
-def native_answer(raw, config):
-    """Page an already verified native reply. The transcript bound applies before extraction."""
+def archived_answer(raw, config):
+    """Recover a completed delegate's answer without relaxing the assignment limit."""
     from .provider_runner import RESPONSE_LIMIT
     if len(raw) > RESPONSE_LIMIT:
-        raise AgentBoxError("Native answer exceeds the transcript bound")
+        raise AgentBoxError("Archived answer exceeds the response bound")
     raw.decode("utf-8")
     return _publish(raw, config, None, False)
 
@@ -352,7 +354,7 @@ def main(argv):
         if args.command == "write":
             check_size(0, config.workflow)
             raw = sys.stdin.buffer.read(config.workflow.text_max_bytes + 1)
-            check_size(len(raw), config.workflow, lower_bound=True)
+            check_size(len(raw), config.workflow, lower_bound=True, suggest_cut=True)
             result = publish(raw.decode("utf-8"), config, page_bytes=args.page_bytes)
         else:
             result = locate(args.id, config)

@@ -279,7 +279,8 @@ def _instruction_snapshot(root, settings, *, reading=False, config=None, private
                 blob = oid.decode("ascii")
                 size += int(read("cat-file", "-s", blob))
             if not reading:
-                check_size(size, settings, "repository instructions including imports", lower_bound=head is None)
+                check_size(size, settings, "repository instructions including imports", lower_bound=head is None,
+                           suggest_cut=True)
             elif size > bound:
                 raise reading_refusal(size, lower_bound=True)
             if head is not None:
@@ -1881,12 +1882,14 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
     """Check every possible delivery before reserving a round or recording possible writes."""
     from .role_tools import role_prompt, uses_scope
     from .text_delivery import check_size
-    check_size(len(prompt.encode("utf-8")), config, f"{role} assignment")
+    pages_only = (assignment or {}).get("pages_only")
+    check_size(len(prompt.encode("utf-8")), config, f"{role} assignment", suggest_cut=not pages_only)
     for candidate in [selected, *selected["fallbacks"]]:
         if uses_scope(candidate, role, assignment):
-            base = read_paths[0] if (assignment or {}).get("pages_only") else root
+            base = read_paths[0] if pages_only else root
             scoped = role_prompt(role, base, prompt, assignment)
-            check_size(len(scoped.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
+            check_size(len(scoped.encode("utf-8")), config, f"{candidate['provider']} {role} assignment",
+                       suggest_cut=not pages_only)
             return scoped
 
 
@@ -2544,7 +2547,7 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
                  for name in ("task.md", "author-report.md") if name in manifest["artifacts"])]
     parts = [prompt]
     size = len(prompt.encode("utf-8"))
-    check_size(size, settings, "reviewer assignment")
+    check_size(size, settings, "reviewer assignment", suggest_cut=True)
     for name, source, digest in sources:
         path = Path(source)
         if path.parent != directory or path.is_symlink() or not path.is_file():
@@ -2562,13 +2565,13 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
                   f"\n----- Saved evidence: {name} ({len(raw)} UTF-8 bytes) -----\n")
         if not supplemental:
             check_size(size + len(header.encode("utf-8")) + len(raw), settings, "reviewer assignment including evidence",
-                       lower_bound=len(raw) > settings.text_max_bytes)
+                       lower_bound=len(raw) > settings.text_max_bytes, suggest_cut=True)
         if hashlib.sha256(raw).hexdigest() != digest:
             raise AgentBoxError(f"Review evidence changed before delivery: {name}")
         text = raw.decode("utf-8")
         if supplemental:
             from .text_summary import compact
-            text, _ = compact(text, config, root, label="review notes",
+            text, _ = compact(text, config, root, label="review notes", suggest_cut=True,
                               budget=settings.text_max_bytes - size - len(header.encode("utf-8")))
         part = header + text
         size += len(part.encode("utf-8"))
@@ -3526,7 +3529,8 @@ def _delegate(args, root, binding, adapter, config, task):
         assignment_scope += f"\nAssigned writable files or subtrees: {json.dumps(writes)}\n"
     fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + assignment_scope
     from . import text_delivery
-    text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
+    text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment",
+                             suggest_cut=True)
     if args.native and args.model is None:
         route = execution(config, args.role, tier, task.id)
         native_provider(route, args.provider)
@@ -3541,11 +3545,11 @@ def _delegate(args, root, binding, adapter, config, task):
     if not route:
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
     from .text_summary import compact
-    brief, brief_summary = compact(brief, config, root, label="assignment notes",
+    brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
     prompt += assignment_scope
-    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
+    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment", suggest_cut=True)
     text_delivery.prepare(config)
     if args.role == "scout":
         slot = scout_slot(root, config.workflow.scout.limit)
@@ -3585,11 +3589,22 @@ def _delegate(args, root, binding, adapter, config, task):
         except ProviderFailures as exc:
             exc.failures = [diagnostic_path(item) for item in exc.failures]
             raise
-        response_path = archive_delegate_reply(root, output["report"].encode("utf-8"))
-        report, report_summary = compact(output["report"], config, root, label=f"{args.role} report")
-    size = len(report.encode("utf-8"))
-    text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
-    artifact = text_delivery.publish(report, config) if args.output == "reference" and size > text_delivery.reader_bytes() else None
+        report = output["report"]
+        raw = report.encode("utf-8")
+        response_path = archive_delegate_reply(root, raw)
+        try:
+            if len(raw) > config.workflow.text_max_bytes and not config.workflow.models_for("scout", None)[1]:
+                report_summary = None
+                artifact = text_delivery.archived_answer(raw, config)
+            else:
+                report, report_summary = compact(report, config, root, label=f"{args.role} report")
+                size = len(report.encode("utf-8"))
+                text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
+                artifact = (text_delivery.publish(report, config)
+                            if args.output == "reference" and size > text_delivery.reader_bytes() else None)
+        except (AgentBoxError, OSError) as exc:
+            raise AgentBoxError(f"{exc}\nDo not rerun the {args.role}. Read the archived answer with "
+                                f"less -- {shlex.quote(response_path)}") from exc
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
@@ -4084,7 +4099,7 @@ def _dispatch(args, *, resolved_binding=None):
                 report = mcode_scout.result(config, args.mcode_scout, root)
                 path = archive_delegate_reply(root, report)
                 try:
-                    pages = text_delivery.native_answer(report, config)
+                    pages = text_delivery.archived_answer(report, config)
                 except (OSError, AgentBoxError) as exc:
                     raise AgentBoxError(f"Verified MiniMax answer archived at {path}. Cannot deliver pages: {exc}") from exc
             return report_checkout({"response_path": path, "response_text": pages}, root, invocation)

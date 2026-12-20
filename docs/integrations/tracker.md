@@ -123,8 +123,9 @@ For unlinked decisions, search by a relevant term with `--include-done`.
   moves the task to In progress. Outside staging, `state 123 "In progress"`
   runs the same checks and reports `action: claim`. Coordinate when several
   machines share one account because assignment is a cooperative lock.
-- **Updates** with matching fields return `unchanged: true` and preserve the
-  revision. Stale revisions and empty description input still fail.
+- **Updates** that supply only matching titles or descriptions return
+  `unchanged: true` and preserve the revision. An explicit `--priority` always
+  goes to the provider. Stale revisions and empty description input still fail.
 - **Done** follows verified integration. `agent-box workflow finish CHILD` marks
   a subtask Done after integrating it into its parent. `agent-box workflow finish PARENT`
   moves the parent to In review. `agent-box workflow land PARENT merge` marks it

@@ -61,6 +61,10 @@ class TrackerWorkflowTests(unittest.TestCase):
             ready.blockers = ["2"]
             with self.assertRaisesRegex(cli.TrackerError, "Dependency 2"):
                 cli.dispatch(cli.parser().parse_args(["state", "1", "In progress"]))
+            for state in ("In progress", "In review"):
+                tasks["2"] = replace(ready, id="2", state=state, assignees=["7"], blockers=[])
+                with self.assertRaisesRegex(cli.TrackerError, f"already {state}.*agent-box tracker claim 2 --resume"):
+                    cli.dispatch(cli.parser().parse_args(["state", "2", "In progress"]))
             adapter.update.assert_not_called()
             adapter.set_state.assert_not_called()
             ready.blockers = []
