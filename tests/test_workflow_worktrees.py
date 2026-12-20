@@ -12,10 +12,12 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import git_workflow as gw, migrations, provider_runner, review_results, text_delivery, workflow, workflow_state
+from agent_box import (
+    git_workflow as gw, migrations, project_config, provider_runner, review_results, text_delivery, workflow, workflow_state,
+)
 from agent_box.config import Config, ScoutConfig, effective_config
 from agent_box.errors import AgentBoxError
-from agent_box.repo_binding import Binding, git_dir
+from agent_box.repo_binding import BINDING_FILE, Binding, binding_document, git_dir
 from agent_box.tracker.core import Task
 from workflow_fixtures import (
     BINDING, answer, candidate, clone, install_profiles, managed_runner, patch_agent_homes, repository,
@@ -41,9 +43,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         adapter.identity.return_value = {"id": 1}
         adapter.update.side_effect = self.update
         adapter.set_state.side_effect = lambda task, state: self.update(task, {"state": state})
+        self.binding_patch = patch.object(Binding, "load", return_value=BINDING)
         for setting in (
             patch.object(workflow, "effective_config", return_value=self.config),
-            patch.object(Binding, "load", return_value=BINDING),
+            self.binding_patch,
             patch.object(workflow, "make_adapter", return_value=adapter),
             patch.object(workflow, "WORKFLOW_STATE", self.state),
             patch.object(workflow_state, "WORKFLOW_STATE", self.state),
@@ -134,6 +137,36 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIsNone(gw.current_branch(second))
         self.assertTrue(nested.is_dir())
         self.assertEqual(gw.head_sha(second), before)
+
+    def test_validate_inherits_an_uncommitted_binding_from_main(self):
+        """Starting before setup is committed still lets both checkouts validate the task."""
+        self.binding_patch.stop()
+        main_file = self.root / BINDING_FILE
+        document = binding_document(self.root, BINDING)
+        document["workflow"] = {"worktrees": True, "merge_mode": "local"}
+        project_config.save(main_file, document)
+        main_bytes = main_file.read_bytes()
+        with patch.object(workflow, "effective_config",
+                          side_effect=lambda **kwargs: effective_config(self.config, **kwargs)):
+            target = Path(self.dispatch("begin", self.parent.id, "--worktree")["worktree"]["path"])
+            command = ("from pathlib import Path; import sys; "
+                       "assert Path.cwd() == Path(sys.argv[1])")
+            for cwd in (self.root, target):
+                with self.subTest(cwd=cwd):
+                    result = self.dispatch("validate", self.parent.id, "--", sys.executable,
+                                           "-c", command, str(target), cwd=cwd)
+                    self.assertEqual(result["validation"]["exit"], 0)
+                    self.assertEqual(workflow.make_adapter.call_args.args[0], BINDING)
+
+        self.assertEqual(effective_config(self.config, project_root=target).workflow.merge_mode, "local")
+        self.assertEqual(main_file.read_bytes(), main_bytes)
+        self.assertFalse((target / BINDING_FILE).exists())
+        self.assertEqual(gw.current_branch(self.root), "main")
+
+        override = Binding(BINDING.provider, BINDING.server, BINDING.project, recursive=True)
+        project_config.save(target / BINDING_FILE, binding_document(target, override))
+        self.assertEqual(Binding.session(target), override)
+        self.assertFalse(effective_config(self.config, project_root=target).workflow.worktrees)
 
     def test_new_worktree_can_start_from_a_dirty_detached_main_subdirectory(self):
         """Isolating work leaves the calling index, tracked edits and untracked files in place."""
@@ -799,7 +832,14 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIsNone(gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))[0])
 
     def test_interrupted_github_child_finish_reuses_integration_and_publication(self):
-        """An outage at Done preserves the staged acceptance and resumes after the confirmed parent push."""
+        """An outage at Done preserves staged acceptance and resumes after the confirmed parent push."""
+        self._check_interrupted_github_child_finish(managed_child=True)
+
+    def test_plain_github_child_finishes_with_parent_in_another_worktree(self):
+        """A child started plainly publishes the verified parent tip and retries without switching."""
+        self._check_interrupted_github_child_finish(managed_child=False)
+
+    def _check_interrupted_github_child_finish(self, *, managed_child):
         self.config.workflow.merge_mode = "github"
         self.config.credentials.github.token = True
         settings = self.config.workflow.review
@@ -808,9 +848,15 @@ class ManagedWorktreeTests(unittest.TestCase):
         settings.final_reviewer = candidate("claude", "m", "high")
         settings.models = [settings.final_reviewer]
         child = self.child()
-        child_root = Path(self.begin(child.id)["worktree"]["path"])
+        if managed_child:
+            child_root = Path(self.begin(child.id)["worktree"]["path"])
+        else:
+            self.begin()
+            self.dispatch("begin", child.id)
+            child_root = self.root
         parent_branch = gw.branch_name(self.parent)
-        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(child_root))
+        parent_root, ownership = gw.task_worktree(parent_branch, *gw.worktree_inventory(child_root))
+        self.assertEqual(ownership, "managed")
         head = self.commit(child_root, "accepted.txt", "accepted\n")
         self.validate(child, child_root)
         self.dispatch("approve", child.id, "--reason", "Reviewed this implementation", cwd=child_root)
@@ -834,9 +880,11 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(sum("push" in call.args[1:] for call in git.call_args_list), 1)
         self.adapter.set_state.assert_called_once_with(child, "Done")
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", head))
+        self.assertEqual(result["push"], {"branch": parent_branch, "head": head, "pushed": False})
         self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
         self.assertEqual(gw.current_branch(parent_root), parent_branch)
-        self.assertEqual(gw.current_branch(self.root), "main")
+        if managed_child:
+            self.assertEqual(gw.current_branch(self.root), "main")
 
     def test_native_delegates_receive_the_managed_checkout_in_the_handoff_and_assignment(self):
         """A native child that starts in the coordinator's workspace can locate the task files."""

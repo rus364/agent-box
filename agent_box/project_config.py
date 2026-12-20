@@ -157,6 +157,17 @@ def project_path(cwd=None):
     return repository_root(cwd, fallback=True) / BINDING_FILE
 
 
+def effective_path(root=None):
+    """A managed worktree can start from a commit older than repository setup."""
+    path = project_path() if root is None else root / BINDING_FILE
+    if path.exists() or path.is_symlink():
+        return path
+    from .workflow_state import managed_main_checkout
+
+    main = managed_main_checkout(path.parent)
+    return main / BINDING_FILE if main is not None else path
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -167,7 +178,7 @@ def _unique_object(pairs):
 
 
 def load(path=None):
-    path = project_path() if path is None else Path(path)
+    path = effective_path() if path is None else Path(path)
     if path.is_symlink():
         raise AgentBoxError(f"Refusing symlink: {path}")
     if not path.exists():

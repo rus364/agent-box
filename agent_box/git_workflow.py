@@ -1013,7 +1013,7 @@ def github_repository(url):
 
 
 def push_parent(root, branch, base, *, accepted_head=None):
-    """A managed child can publish its parent's checked tip without changing branches."""
+    """Publish the verified parent tip when the child stays in its checkout."""
     require_clean(root)
     if (accepted_head is None and current_branch(root) != branch) or branch in (base, "main", "master"):
         raise AgentBoxError("Only the current task's parent branch may be pushed")

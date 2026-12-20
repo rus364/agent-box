@@ -316,7 +316,10 @@ variables.
 `agent-box config --project` edits `.agent-box.json` at the Git repository or
 worktree root; commands from subdirectories use that root too. Outside Git the
 current directory is used for launch settings. Tracker and workflow commands
-need a complete tracker binding.
+need a complete tracker binding. When a managed task worktree has no
+`.agent-box.json`, agent-box reads the main checkout's file for effective
+settings and the tracker binding. A task checkout's own file takes precedence
+when present.
 
 The global `agent-box config` menu also has **Project settings**. It opens the
 project menu with saved global values. If the global draft has changes, choose

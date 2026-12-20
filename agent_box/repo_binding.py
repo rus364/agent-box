@@ -86,12 +86,13 @@ class Binding:
         write the file itself. Returns None for an unbound repository.
         """
         from .launch_options import session_overrides
-        from .project_config import load
+        from .project_config import effective_path, load
         if launch is None:
             launch = session_overrides()
-        data = load(root / BINDING_FILE).get("tracker", {})
+        path = effective_path(root)
+        data = load(path).get("tracker", {})
         if not launch.keys() & {"tracker", "project"}:
-            return cls.load(root) if "project" in data else None
+            return cls.load(path.parent) if "project" in data else None
         from .config import effective_config
         provider = data.get("provider") or (config or effective_config()).tracker.provider
         server = launch.get("tracker") or data.get("connections", {}).get(provider, {}).get("url")

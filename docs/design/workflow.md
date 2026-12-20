@@ -228,8 +228,12 @@ its registered directory name, keeping its checkout locks and handoffs.
 Disagreement between the location and branch stops routing. Inspect reports
 an in-progress Git operation. Validation runs with the task checkout as cwd. Workflow inputs supplied as CLI
 paths, such as a review answer or PR body, are relative to the invocation
-directory. Native handoffs also name the resolved checkout. Inspect lists the
-family's managed worktrees with their branch, path, status and work lock.
+directory. Native handoffs also name the resolved checkout. When a managed
+checkout lacks `.agent-box.json`, project configuration and the tracker binding
+come from the main checkout. This covers task branches created before the
+binding is committed. A file present in the task checkout takes precedence.
+Inspect lists the family's managed worktrees with their branch, path, status
+and work lock.
 A held work lock also reports the launcher PID, operation, start time and
 managed child PID when available. A missing directory can still have a held
 lock because its lock lives in the shared workflow state. A read-only

@@ -59,14 +59,13 @@ def managed_checkout_key(root, common_dir):
     return f"{repository_key(common_dir)}.{repository_key(root)}"
 
 
-def managed_storage_key(root, *, common_dir=None, environ=None):
-    """Put only registered task worktrees inside the family grant."""
+def managed_main_checkout(root, *, environ=None):
+    """Find the main checkout for a registered managed task worktree."""
     marker = root / ".git"
     if not _in_worktree_directory(root) or marker.is_symlink() or not marker.is_file():
         return None
 
     from .git_workflow import task_worktree, worktree_inventory, worktree_location_task
-    from .repo_binding import git_dir
 
     main, worktrees = worktree_inventory(root, environ=environ)
     branch = worktrees.get(root)
@@ -78,6 +77,15 @@ def managed_storage_key(root, *, common_dir=None, environ=None):
         path, ownership = task_worktree(branch, main, worktrees)
         if path != root or ownership != "managed":
             return None
+    return main
+
+
+def managed_storage_key(root, *, common_dir=None, environ=None):
+    """Put only registered task worktrees inside the family grant."""
+    if managed_main_checkout(root, environ=environ) is None:
+        return None
+    from .repo_binding import git_dir
+
     return managed_checkout_key(root, common_dir if common_dir is not None
                                 else git_dir(root, common=True, environ=environ))
 

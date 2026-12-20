@@ -1844,7 +1844,7 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
     if problem := source.workflow.review.final_selection_error():
         from .errors import AgentBoxError
         raise AgentBoxError(problem)
-    project = (project_config.load(project_root / project_config.BINDING_FILE)
+    project = (project_config.load(project_config.effective_path(project_root))
                if project_root is not None else project_config.load())
     result = project_config.apply(base, project)
     if hasattr(base, "_network_policy"):

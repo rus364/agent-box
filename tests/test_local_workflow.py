@@ -71,6 +71,36 @@ class LocalLandTests(LandingCase):
         self.assertEqual(gw.worktree_changes(checkout), [])
         self.assertEqual(gw.current_branch(self.root), self.info["branch"])
 
+    def test_retry_after_tracker_failure_keeps_the_task_branch_when_base_is_occupied(self):
+        """A retry completes Done after a fast-forward in another checkout."""
+        checkout = Path(self.temporary.name) / "base-checkout"
+        gw.git(self.root, "worktree", "add", checkout, "main")
+        saved = self.staged_pass()
+        workflow.save_evidence(self.root, self.parent, saved)
+
+        def set_state(task, state):
+            if self.adapter.set_state.call_count == 1:
+                raise AgentBoxError("tracker unavailable")
+            task.state = state
+
+        self.adapter.set_state.side_effect = set_state
+        command = ["land", self.parent.id, "merge"]
+        with patch.object(gw, "fast_forward_worktree", wraps=gw.fast_forward_worktree) as integrate:
+            with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+                self.dispatch(command)
+            self.assertEqual(self.parent.state, "In review")
+            self.assertEqual(gw.head_sha(checkout), saved["head"])
+            self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+
+            self.assertEqual(self.dispatch(command)["state"], "Done")
+            integrate.assert_called_once()
+
+        self.assertEqual(self.parent.state, "Done")
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
+        self.assertEqual(gw.current_branch(checkout), "main")
+        self.assertEqual(gw.head_sha(checkout), saved["head"])
+        self.assertEqual(gw.worktree_changes(checkout), [])
+
     def test_staged_retry_reuses_a_guarded_merge_but_rejects_a_new_external_integration(self):
         """A recorded fast-forward proves the original fork only while its integration remains in place."""
         middle = gw.head_sha(self.root)

@@ -83,9 +83,11 @@ review limits and branch provenance shared across the Git family. Acceptance
 still requires the recorded head and base. Earlier checkout-keyed records
 remain on disk. Tasks in flight at upgrade need fresh validation and review
 evidence.
-Routed commands read the tracker binding and project settings from the task
-checkout, with the session's launch options. Subtask finish and local land
-need access to the integration target's checkout to fast-forward it in place.
+Routed commands read the task checkout's tracker binding and project settings,
+with the session's launch options. If a managed checkout lacks
+`.agent-box.json`, they read the main checkout's file. Subtask finish and local
+land need access to the integration target's checkout to fast-forward it in
+place.
 
 Turning off **Git worktrees** stops creating or recreating task worktrees. Existing managed
 checkouts still support pause, resume, finish and landing. The `worktrees`

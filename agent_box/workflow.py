@@ -2961,7 +2961,8 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     occupant, operation = gw.branch_occupant(root, base, *gw.worktree_inventory(root))
     if not integrated and operation:
         raise gw.busy_worktree(occupant, operation)
-    if occupant is not None and occupant != root:
+    separate_checkout = occupant is not None and occupant != root
+    if separate_checkout:
         if not integrated:
             gw.require_worktree_access(occupant)
             with lock(occupant, "work", operation="finish"):
@@ -2985,7 +2986,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
         parent_head = base_head if integrated else head
         if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head:
             raise AgentBoxError("Child or parent head changed before publication; inspect before completion")
-        if managed:
+        if managed or separate_checkout:
             result["push"] = gw.push_parent(root, base, info["base"], accepted_head=parent_head)
         else:
             result["push"] = gw.push_parent(root, base, info["base"])
