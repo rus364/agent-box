@@ -711,13 +711,12 @@ class GitHubAdapter:
             if not text.strip():
                 raise TrackerError("Comment must not be empty")
             raw, _, bound = self.writable(task_id)
-            if expected is not None:
-                check_journal_task(self.normalize(raw, bound), expected)
+            hints = check_journal_task(self.normalize(raw, bound), expected) if expected is not None else {}
         node = api.mutate(self.client, "AddComment", subjectId=raw["id"], body=text)
         for key in ("addComment", "commentEdge", "node"):
             node = node.get(key) if isinstance(node, dict) else None
         confirmed_comment(node)
-        return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text)}
+        return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text), **hints}
 
     def related_to(self, task_id, kind, other):
         task = self.get(task_id)

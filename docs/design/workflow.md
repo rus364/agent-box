@@ -221,6 +221,14 @@ the revision check and write. A sandboxed native sync locks a prepared lock file
 read-only; where that is impossible, it relies on the revision check alone.
 Syncs updating different destinations can proceed independently.
 
+A journal comment appends a human note without replacing the description.
+Managed sync still requires a reread. If the update reply or a reread showed
+the submitted text, a later description change does not block the journal.
+The agent gets a hint to confirm its edit is still present. The tracker checks
+the authorized task again before posting, and only a confirmed comment ID
+clears the journal obligation. If neither the reply nor the first reread
+showed the submitted text, the write remains unresolved.
+
 A scoped Codex launch grants its checkout handoff directory and its Git
 family directory inside the existing workflow-state mount. Workflow takes
 exclusive family locks on writable descriptors, including on NFS. Ordinary
@@ -301,6 +309,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
   lacks it and the commit is available locally. This covers cleaned-up task
   worktrees whose source is outside the current branch history after a squash.
   When the current HEAD contains the request commit, the run reads HEAD.
+  In both cases the assignment loads repository instructions and their imports
+  from the same recorded commit as project files. Local instruction edits
+  cannot change the assignment or prevent dispatch.
 - Auto after-events ignore changes confined to an intact, checksum-verified
   managed `workflow` block in the root `AGENTS.md`, comparing both committed
   versions; missing files or damaged blocks cannot qualify. Missing source

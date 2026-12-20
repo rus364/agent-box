@@ -1511,6 +1511,8 @@ elif action == "comment":
     sys.exit(0)
 else:
     assert action == "get"
+if action == "get" and description.exists() and (base / "concurrent-edit").exists():
+    (base / "concurrent-edit").replace(description)
 text = description.read_bytes().decode("utf-8") if description.exists() else ""
 print(json.dumps({"id": "1", "description": text, "revision": revision}))
 """)
@@ -1602,6 +1604,25 @@ sys.exit(fixture["exit_code"])
                 self.assertEqual((base / "operations").read_text().splitlines(), ["get", "update", "get", "comment"])
                 self.assertEqual((base / "description").read_bytes(), body.encode())
                 self.assertEqual((base / "journal").read_bytes(), journal.encode())
+
+    def test_concurrent_edit_before_the_first_reread_still_finishes_managed_sync(self):
+        """An update confirmed by its reply can be edited before the agent gets to reread it."""
+        base = Path(self.directory.name) / "concurrent-edit"
+        calls = [("tracker", dict(action="get", task="1")),
+                 ("tracker", dict(action="update", task="1", text="Correction\n- [ ] item", revision="r1")),
+                 ("tracker", dict(action="get", task="1", canonical_id=True)),
+                 ("tracker", dict(action="comment", task="1", text="Corrected the requirement"))]
+        edited = "Correction\n- [x] item"
+        with self.claude_sync_fixture(base, calls, "Sync: UPDATED") as runner:
+            (base / "concurrent-edit").write_text(edited)
+            result = self.run_workflow("sync", "1")
+        self.assertEqual(len(runner), 1)
+        self.assertEqual(result["status"], "UPDATED")
+        self.assertEqual(result["confirmed_updates"], [{"task": "1", "comment": "73"}])
+        self.assertNotIn("outstanding_updates", result)
+        self.assertNotIn("tool_diagnostics", result)
+        self.assertEqual((base / "description").read_text(), edited)
+        self.assertEqual((base / "journal").read_text(), "Corrected the requirement")
 
     def test_codex_events_distinguish_unassigned_failed_and_unfinished_operations(self):
         """A scope server name alone does not grant Codex access to a tool."""
@@ -2224,27 +2245,44 @@ sys.exit(fixture["exit_code"])
         with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including imports"):
             workflow.repository_instructions(self.root, self.config.workflow, config=self.config, head=head)
 
-    def test_uncommitted_instructions_refuse_a_sync_that_reads_the_recorded_commit(self):
-        """Instructions from a dirty checkout would contradict the committed files the agent reads."""
-        (self.root / "AGENTS.md").write_text("Committed rule.\n")
-        workflow.gw.git(self.root, "add", "AGENTS.md")
-        workflow.gw.git(self.root, "commit", "-m", "Instructions")
-        (self.root / "AGENTS.md").write_text("Uncommitted rule.\n")
-        with patch.object(workflow, "execute") as execute:
-            with self.assertRaisesRegex(AgentBoxError, "Commit or discard changes to repository instructions"):
-                self.run_workflow("sync", "1", "--managed")
-            # A deleted committed instruction file would silently drop its rules.
-            (self.root / "AGENTS.md").unlink()
-            with self.assertRaisesRegex(AgentBoxError, "Commit or discard changes to repository instructions"):
-                self.run_workflow("sync", "1", "--managed")
-            # An ignored import is absent from the commit too.
-            (self.root / ".gitignore").write_text("local-rules.md\n")
-            (self.root / "AGENTS.md").write_text("Committed rule.\n@local-rules.md\n")
-            workflow.gw.git(self.root, "add", "AGENTS.md", ".gitignore")
-            workflow.gw.git(self.root, "commit", "-m", "Import local rules")
-            (self.root / "local-rules.md").write_text("Local rule.\n")
-            with self.assertRaisesRegex(AgentBoxError, "local-rules.md"):
-                self.run_workflow("sync", "1", "--managed")
+    def test_sync_uses_committed_instructions_and_imports_despite_checkout_edits(self):
+        """A worker may edit or delete the rules while sync reads the same commit as HEAD."""
+        gw = workflow.gw
+        agents = self.root / "AGENTS.md"
+        rules = self.root / "rules.md"
+        agents.write_text("Committed rule.\n@rules.md\n")
+        rules.write_text("Committed import.\n")
+        (self.root / ".gitignore").write_text("CLAUDE.md\n")
+        gw.git(self.root, "add", "AGENTS.md", "rules.md", ".gitignore")
+        gw.git(self.root, "commit", "-m", "Instructions")
+        head = gw.head_sha(self.root)
+        (self.root / "CLAUDE.md").write_text("Local ignored rule.\n")
+        agents.write_text("Local rule.\n@missing.md\n")
+        rules.write_text("Local import.\n")
+        for deleted in (False, True):
+            if deleted:
+                agents.unlink()
+                rules.unlink()
+            with self.subTest(deleted=deleted), patch.object(
+                    workflow, "execute", return_value={"report": "Sync: UNCHANGED", "route": {},
+                                                       "diagnostics": {"usage": None}}) as execute:
+                result = self.run_workflow("sync", "1", "--managed")
+                self.assertEqual((result["status"], result["head"]), ("UNCHANGED", head))
+                prompt = execute.call_args.args[4]
+                self.assertIn("Committed rule.", prompt)
+                self.assertIn("Committed import.", prompt)
+                for local in ("Local rule.", "Local import.", "Local ignored rule."):
+                    self.assertNotIn(local, prompt)
+
+    def test_sync_cannot_supply_a_missing_committed_import_from_an_ignored_file(self):
+        """Local instructions cannot fill a gap in the recorded commit."""
+        (self.root / ".gitignore").write_text("local-rules.md\n")
+        (self.root / "AGENTS.md").write_text("@local-rules.md\n")
+        workflow.gw.git(self.root, "add", "AGENTS.md", ".gitignore")
+        workflow.gw.git(self.root, "commit", "-m", "Import local rules")
+        (self.root / "local-rules.md").write_text("Local rule.\n")
+        with patch.object(workflow, "execute") as execute, self.assertRaisesRegex(AgentBoxError, "local-rules.md.*missing"):
+            self.run_workflow("sync", "1", "--managed")
         execute.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 

@@ -127,17 +127,19 @@ class BoundaryTests(unittest.TestCase):
 
 
 class FieldWriteTests(unittest.TestCase):
-    def test_final_issue_read_cannot_overwrite_or_journal_an_intervening_edit(self):
-        """The writable issue can differ from the task read just before the write."""
+    def test_final_issue_edit_blocks_overwriting_but_allows_journaling(self):
+        """A concurrent description edit must survive both sync operations."""
         tracker, client = writable([issue(1, status="Ready", body="verified")])
         task = tracker.get("1")
         raw(client, 1)["body"] = "newer"
         with patch.object(tracker, "get", return_value=task):
             with self.assertRaisesRegex(TrackerError, "Task changed"):
                 tracker.update(task, {"description": "overwrite"})
-            with self.assertRaisesRegex(TrackerError, "description changed"):
-                tracker.comment("1", "journal", expected=task)
-        self.assertEqual(client.writes, [])
+            self.assertEqual(client.writes, [])
+            result = tracker.comment("1", "journal", expected=task)
+        self.assertIn("Confirm your edit", result["hint"])
+        self.assertEqual(raw(client, 1)["body"], "newer")
+        self.assertEqual(raw(client, 1)["comments"], ["journal"])
 
     def test_update_refuses_a_task_changed_since_it_was_read(self):
         """A Status move changes only the card's timestamp; it must still count as a change."""

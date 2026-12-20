@@ -428,7 +428,7 @@ DIAGNOSTIC_MESSAGES = {
     "unverified_update": "Verify the updated task with canonical_id=true before writing its journal comment",
     "missing_revision": "Tracker update requires a revision",
     "tracker_write_refused": "Tracker refused a write before dispatch",
-    "tracker_description_conflict": "Task description changed before journaling",
+    "tracker_description_conflict": "The update reply and reread did not confirm the submitted description",
     "tracker_read_failed": "Tracker read failed. Retry the same read before proceeding.",
     "source_encoding": "Cannot read source as UTF-8",
     "source_permission": "Cannot establish source access (permission denied)",
@@ -744,6 +744,7 @@ def tracker_attempts(private):
 
 def tracker(root, config, args, work_fds=()):
     from agent_box.atomicio import atomic_write_json
+    from agent_box.tracker.core import DESCRIPTION_CHANGED_HINT, TrackerError, confirmed_comment
 
     failed = Path(config["failed"])
     source = config["assignment"].get("source")
@@ -842,12 +843,6 @@ def tracker(root, config, args, work_fds=()):
                         return "Use get with a task reference, then retry with its exact ID."
                     if detail.get("category") == "not-found":
                         return "Not found"
-                if (action == "comment" and source and isinstance(detail, dict)
-                        and detail.get("description_conflict") is True):
-                    failed.with_name("pending-read-conflict-" + journal.name).touch()
-                    failed.with_name("tracker-pending").unlink()
-                    diagnostic("tracker_description_conflict")
-                    return f"Verification conflict for task {task}. Stop and report Sync: ERROR."
                 # Only a proved pre-dispatch refusal can be retried in this turn.
                 if (action in ("comment", "update") and isinstance(detail, dict)
                         and detail.get("write_dispatched") is False):
@@ -913,15 +908,17 @@ def tracker(root, config, args, work_fds=()):
                 clear_transient(failed.with_name("pending-read-refused-" + journal.name))
                 if journal.exists():
                     update = json.loads(journal.read_text())
-                    # A conflicting readback is evidence for reconciliation.
-                    # Do not let a later read clear it or fail the MCP turn.
+                    # A later edit can race even the first get. Keep a conflict only
+                    # if neither the update reply nor a reread ever showed our text.
                     conflict = failed.with_name("pending-read-conflict-" + journal.name)
-                    if hashlib.sha256(found["description"].encode()).hexdigest() != update["digest"]:
+                    changed = hashlib.sha256(found["description"].encode()).hexdigest() != update["digest"]
+                    if changed and not (update["verified"] or update["reply_matched"]):
                         conflict.touch()
                     if conflict.exists():
                         diagnostic("tracker_description_conflict")
-                        return f"Verification conflict for task {canonical}. Stop and report Sync: ERROR."
-                    # A later read may observe an edit before journaling.
+                        return f"Could not confirm the update to task {canonical}. Stop and report Sync: ERROR."
+                    if changed:
+                        result.stdout = json.dumps({**found, "hint": DESCRIPTION_CHANGED_HINT}, ensure_ascii=False)
                     if not update["verified"]:
                         atomic_write_json(journal, {**update, "verified": True}, 0o600)
                         failed.with_name("tracker-verified").touch()
@@ -932,13 +929,14 @@ def tracker(root, config, args, work_fds=()):
                 clear_transient(pending.with_name("pending-read-" + key))
     else:
         if source and action == "update":
-            canonical = str(json.loads(result.stdout)["id"])
+            saved = json.loads(result.stdout)
+            canonical = str(saved["id"])
             # Retain the target until the journal is confirmed, even if
             # the CLI stops before it can report the affected tasks.
             digest = hashlib.sha256(data.encode()).hexdigest()
-            atomic_write_json(obligation(canonical), {"task": canonical, "digest": digest, "verified": False}, 0o600)
+            atomic_write_json(obligation(canonical), {"task": canonical, "digest": digest, "verified": False,
+                                                      "reply_matched": saved.get("description") == data}, 0o600)
         elif action == "comment":
-            from agent_box.tracker.core import TrackerError, confirmed_comment
             try:
                 comment = str(confirmed_comment(json.loads(result.stdout))["id"])
             except TrackerError:

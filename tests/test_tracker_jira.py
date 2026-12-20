@@ -81,12 +81,21 @@ def adapter(cloud=False):
 
 
 class JiraContractTests(unittest.TestCase):
-    def test_journal_refuses_a_description_changed_on_the_final_issue_read(self):
-        """A moved or edited task cannot receive stale verification from Plan sync."""
+    def test_journal_allows_description_and_revision_changes_on_the_final_issue_read(self):
+        """An intervening text edit changes Jira's revision without invalidating the human note."""
         tracker, fixture = adapter()
         task = tracker.get("TEST-1")
-        fixture.issues["TEST-1"]["fields"]["description"] = "changed"
-        with self.assertRaisesRegex(TrackerError, "description changed"):
+        fixture.issues["TEST-1"]["fields"].update(description="changed", updated="two")
+        result = tracker.comment(task.id, "journal", expected=task)
+        self.assertIn("Confirm your edit", result["hint"])
+        self.assertEqual(fixture.journal, [{"id": "1", "body": "journal"}])
+
+    def test_description_change_cannot_hide_a_closed_issue_before_journaling(self):
+        """A concurrent edit cannot grant permission to write to a task that left scope."""
+        tracker, fixture = adapter()
+        task = tracker.get("TEST-1")
+        fixture.issues["TEST-1"] = issue(state="Done", description="changed")
+        with self.assertRaisesRegex(TrackerError, "Task changed"):
             tracker.comment(task.id, "journal", expected=task)
         self.assertFalse(fixture.writes)
 

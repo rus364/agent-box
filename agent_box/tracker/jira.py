@@ -334,11 +334,11 @@ class JiraAdapter:
 
     def comment(self, task_id, text, *, expected=None):
         with write_preflight():
-            check_journal_task(self.writable(task_id), expected)
+            hints = check_journal_task(self.writable(task_id), expected)
             if not text.strip():
                 raise TrackerError("Comment must not be empty")
         result = self.client.request("POST", f"/issue/{task_id}/comment", {"body": text})
-        return confirmed_comment(result)
+        return {**confirmed_comment(result), **hints}
 
     def labels(self, task_id, transform):
         task = self.writable(task_id)

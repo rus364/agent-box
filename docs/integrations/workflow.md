@@ -739,9 +739,10 @@ request, which the coordinator runs through `ab-sync`. Linked worktrees
 share the receipt and the task lock. If cleanup removes a task checkout,
 run its after-event from another checkout in the family. When that
 checkout's HEAD lacks the recorded source, sync reads the recorded commit
-if it is available locally, including repository instructions and their
-imports. Sync can run alongside work on a different
-task, even in the same checkout. A run reports
+if it is available locally. Every run takes repository instructions and
+their imports from its selected commit. Local changes, deletions and ignored
+files have no effect. A missing import in the commit still blocks dispatch.
+Sync can run alongside work on a different task, even in the same checkout. A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
@@ -815,17 +816,20 @@ Diagnostics carry allowlisted tool names, actions and codes. They exclude operat
 including task references, and omit journal text, credentials and raw streams.
 Use the separate `confirmed_updates`, `outstanding_updates` and `unconfirmed_write`
 records to find the affected tracker tasks. Use the canonical task ID
-for writes. For each updated description the scoped tool requires a
-matching reread followed by a journal comment on that task before accepting
-completion. The comment command checks the description again on its own
-task read. A conflicting edit stops the write and requires reconciliation.
+for writes. For each updated description the scoped tool requires a reread
+and a confirmed journal comment on that task. If the update reply or a
+reread showed the submitted text, a subsequent edit can surface on another
+read or when posting the comment. Finish the journal once and follow the
+hint to confirm your edit is still present. The concurrent change alone
+does not affect the sync outcome.
 The runner stops remaining processes in the managed CLI's group before
 checking the result, including when the CLI exits during a tracker operation.
 An already dispatched request may still take effect. After an interruption,
 inspect `outstanding_updates` in the saved
-result. Each entry identifies an update awaiting readback (`updated`), a
-matching readback awaiting a journal comment (`verified`), or a mismatched
-description (`conflict`). A write with no confirmed result appears as
+result. Each entry identifies an update awaiting readback (`updated`),
+a verified update awaiting its journal (`verified`), or an update whose
+reply and first reread both failed to show the submitted description
+(`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
 such as submitting an unchanged description, permits a corrected write
 after rereading that task. If the reread confirms the intended change is
@@ -841,10 +845,10 @@ so `--reconcile` cannot attribute it to the current project. Stop or await
 the original agent, verify the affected tasks and comments on the original
 tracker, then archive the indicated file privately outside `plan-sync`.
 Leave it in place if the outcome is uncertain.
-The last task read before a journal entry must still match the authorized
-task. This cannot prevent concurrent edits after that read. Writes require
-an open task and description edits require a matching revision. Updates to
-one destination task serialize across linked worktrees. A sandboxed native sync that cannot open the lock for writing locks it read-only; where the lock file is missing or NFS refuses that lock, the update relies on the revision check alone. If the revision has
+On the last read before posting, a change to the description and its
+revision is allowed. Other changes to the authorized task still block the
+comment. Writes require an open task and description edits require a matching
+revision. Updates to one destination task serialize across linked worktrees. A sandboxed native sync that cannot open the lock for writing locks it read-only; where the lock file is missing or NFS refuses that lock, the update relies on the revision check alone. If the revision has
 changed, reread the destination before preparing the update again. Edits must preserve checklist
 length, checkbox states in order, completed item text, its enclosing
 Markdown headings and list labels (including pending parent checkboxes),

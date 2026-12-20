@@ -535,7 +535,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             with self.assertRaises(ValueError):
                 role_tools.tracker(".", settings, dict(args, action="comment", text="note"))
 
-    def test_sync_needs_matching_reread_then_journal_for_each_task(self):
+    def test_sync_needs_confirmation_and_a_separate_journal_for_each_task(self):
         """A comment on the source cannot confirm a different task or an unsaved description."""
         with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
             root = Path(tmp)
@@ -550,8 +550,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 call("comment", "1")
             run.assert_called_once()
             self.assertFalse((root / "tracker-verified").exists())
-            for task in ("1", "2"):
-                call("update", task)
+            call("update", "1")
+            call("update", "2", "not saved")
             self.assertFalse((root / "tracker-verified").exists())
             call("get", "1")
             self.assertTrue((root / "tracker-verified").exists())
@@ -566,17 +566,17 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             self.assertTrue(list(root.glob("pending-read-*")))
             with self.assertRaises(role_tools.TrackerCheck):
                 call("comment", "2")
-            self.assertEqual(len(list(root.glob("journal-*"))), 1)
-            # A concurrent edit is not a transient failure. Later reads
-            # cannot authorize writes or erase the conflict.
+            self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "2", "stage": "conflict"}])
+            # Neither the update reply nor the first read showed our text.
+            # A later read cannot erase that unknown outcome.
             call("get", "2")
             self.assertTrue(list(root.glob("pending-read-*")))
             for action, task in (("comment", "2"), ("update", "3")):
                 with self.assertRaises(role_tools.TrackerCheck):
                     call(action, task)
 
-    def test_verified_update_stays_subject_to_readback_until_the_journal_lands(self):
-        """A subsequent edit observed through another reference must stop the journal and acceptance."""
+    def test_another_reference_can_show_an_edit_without_revoking_verification(self):
+        """A fresh read must expose the changed text and still allow the verified task's journal."""
         with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
             root = Path(tmp)
             settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "1"},
@@ -586,15 +586,15 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 return role_tools.tracker(root, settings, dict(action=action, task=task, text="saved", revision="r"))
 
             call("get", "#1")
-            call("update", "1")
+            call("update", "1", "not yet visible")
             call("get", "#1")
-            call("get", "#1")
+            edited = json.loads(call("get", "https://tracker/1", "edited"))
+            self.assertEqual(edited["description"], "edited")
+            self.assertIn("Confirm your edit", edited["hint"])
             self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "verified"}])
-            self.assertIn("Sync: ERROR", call("get", "https://tracker/1", "edited"))
-            self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "conflict"}])
-            with self.assertRaises(role_tools.TrackerCheck):
-                call("comment", "1")
-            self.assertEqual(run.call_count, 5)
+            call("comment", "1")
+            self.assertEqual(role_tools.sync_evidence(root, str),
+                             {"confirmed_updates": [{"task": "1", "comment": "1"}]})
 
     @staticmethod
     def tracker_cli(adapter):
@@ -780,43 +780,51 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 self.assertEqual(client.mock_calls, [])
                 self.assertFalse((root / "tracker-pending").exists())
 
-    def test_comment_checks_the_description_on_its_own_read_before_posting(self):
-        """A concurrent edit after successful verification must remain visible for reconciliation."""
+    def test_sync_journals_after_a_checklist_toggle_or_another_description_edit(self):
+        """A coordinator can edit a verified task without losing the journal or triggering replay."""
+        from dataclasses import replace
         from agent_box.tracker.core import Task
-        for edited in (True, False):
-            with self.subTest(edited=edited), tempfile.TemporaryDirectory() as tmp:
+
+        for edit in ("check", "text", None):
+            with self.subTest(edit=edit), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "1"},
-                                failed=str(root / "failed"))
-                task = Task("1", "p", "title", state="Ready", revision="r", description="saved")
                 adapter = Mock()
-                adapter.get.return_value = task
+                adapter.get.return_value = Task("1", "p", "title", description="- [ ] item", revision="r")
                 adapter.subtree.return_value = ["p"]
                 adapter.comment.return_value = {"id": 7}
 
-                def call(action):
-                    return role_tools.tracker(root, settings, dict(action=action, task="1", text="note"))
+                def save(task, fields):
+                    adapter.get.return_value = replace(task, **fields, revision=task.revision + "1")
+                    return adapter.get.return_value
 
-                saved = Mock(returncode=0, stdout=json.dumps(dict(id="1", description="saved")))
-                with patch.object(role_tools.subprocess, "run", return_value=saved) as run:
-                    call("get")
-                    role_tools.tracker(root, settings, dict(action="update", task="1", text="saved", revision="r"))
-                    call("get")
-                    if edited:
-                        task.description = "concurrent edit"
-                    run.side_effect = self.tracker_cli(adapter)
-                    result = call("comment")
-                    adapter.get.assert_called_once_with("1")
-                    self.assertFalse((root / "tracker-pending").exists())
-                    if edited:
-                        adapter.comment.assert_not_called()
-                        self.assertIn("Sync: ERROR", result)
-                        self.assertEqual(role_tools.outstanding_updates(root, str), [{"task": "1", "stage": "conflict"}])
-                        with self.assertRaisesRegex(role_tools.TrackerCheck, "failed tracker reads"):
-                            call("comment")
-                    else:
-                        adapter.comment.assert_called_once_with("1", "note", expected=task)
-                        self.assertEqual(role_tools.outstanding_updates(root, str), [])
+                adapter.update.side_effect = save
+                launch = self.tracker_cli(adapter)
+                get = dict(action="get", task="1", canonical_id=True)
+                update = dict(action="update", task="1", text="Correction\n- [ ] item", revision="r")
+                comment = dict(action="comment", task="1", text="note")
+                with patch.object(role_tools.subprocess, "run", side_effect=launch):
+                    replies = self.scoped_sync_calls(root, [("tracker", get), ("tracker", update), ("tracker", get)])
+                    self.assertFalse(any(reply.get("isError") for reply in replies))
+                    if edit == "check":
+                        checked = launch(["agent-box", "tracker", "check", "1", "1", "--revision", "r1"],
+                                         env={}, input="")
+                        self.assertEqual(checked.returncode, 0, checked.stderr)
+                        self.assertEqual(adapter.get.return_value.description, "Correction\n- [x] item")
+                    elif edit == "text":
+                        save(adapter.get.return_value, {"description": "Correction plus another edit"})
+                    reply, = self.scoped_sync_calls(root, [("tracker", comment)])
+                self.assertFalse(reply.get("isError"))
+                result = json.loads(reply["content"][0]["text"])
+                self.assertEqual(result["id"], 7)
+                if edit:
+                    self.assertIn("Confirm your edit is still present", result["hint"])
+                else:
+                    self.assertNotIn("hint", result)
+                adapter.comment.assert_called_once_with("1", "note", expected=adapter.get.return_value)
+                self.assertEqual(role_tools.sync_evidence(root, str),
+                                 {"confirmed_updates": [{"task": "1", "comment": "7"}]})
+                self.assertFalse(list(root.glob("pending-read-*")))
+                self.assertEqual(role_tools.read_diagnostics(root), [])
 
     def test_zero_exit_without_a_comment_id_retains_the_journal_and_blocks_replay(self):
         """A missing receipt cannot clear a verified update, even if the tracker exits successfully."""

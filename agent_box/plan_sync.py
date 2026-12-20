@@ -44,7 +44,7 @@ def rules_text(*, tool: bool = False) -> str:
 Edit only in-scope open task descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership; otherwise report uncertainty without editing. Done is read-only history; superseded text never blocks. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
 Correct concrete stale assertions; apply decisions affecting task scope/acceptance. Omit recaps, Git or plan sync bookkeeping and restated instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
 When enabled, repair missing/stale implementation references only in affected tasks. Keep its heading/location; add missing References under Context. Verify path#heading and purpose; avoid line numbers or invented decisions.
-Reread before editing. Send the full description {update}. Verify via {verify}. Journal via {journal}. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. Verification failed? report the unknown outcome with Sync: ERROR and stop.
+Reread before editing. Send the full description {update}. Verify via {verify}. Journal via {journal}. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. If still unverified, report the unknown outcome with Sync: ERROR and stop.
 Report in English: IDs, saved/partial corrections, evidence, unresolved issues. Include exactly one standalone line: Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision; ERROR means reading/writing/verification failed.
 """
 
@@ -652,15 +652,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     prompt += integration(root, adapter, task, config) + "\n"
     from .workflow_behavior import instructions
     prompt += instructions("sync")
-    if head != checkout_head:
-        guidance = workflow.repository_instructions(root, config.workflow, config=config, head=head)
-    else:
-        guidance = workflow.repository_instructions(root, config.workflow, config=config)
-        # Uncommitted, deleted or ignored instructions would contradict the committed files the agent reads.
-        names = sorted({*workflow.INSTRUCTION_FILES,
-                        *(name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config))})
-        if workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names):
-            raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: " + ", ".join(names))
+    guidance = workflow.repository_instructions(root, config.workflow, config=config, head=head)
     if guidance:
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
     language = config.workflow.languages().tracker

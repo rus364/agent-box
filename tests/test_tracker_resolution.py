@@ -63,12 +63,12 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(self.client.writes, [])
 
     def test_journal_rechecks_the_canonical_vikunja_task_before_posting(self):
-        """A conflicting edit on ID 21 must block its journal even when visible #21 is unchanged."""
+        """An edit to ID 21 should prompt a check and the journal must stay off visible #21."""
         previous = self.adapter.get("21")
         self.client.tasks[21]["description"] = "newer"
-        with self.assertRaisesRegex(TrackerError, "description changed"):
-            self.adapter.comment("21", "journal", expected=previous)
-        self.assertEqual(self.client.writes, [])
+        result = self.adapter.comment("21", "journal", expected=previous)
+        self.assertIn("Confirm your edit", result["hint"])
+        self.assertEqual(self.client.journal, {21: [{"id": 1, "comment": "journal"}]})
 
     def test_get_without_comments_preserves_reference_resolution_and_revision_without_fetching_history(self):
         """Reading a sync candidate must not load its whole journal just to obtain the description."""

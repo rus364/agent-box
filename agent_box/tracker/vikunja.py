@@ -561,10 +561,9 @@ class VikunjaAdapter:
         with write_preflight():
             if not text.strip():
                 raise TrackerError("Comment must not be empty")
-            if expected is not None:
-                check_journal_task(self.get(task_id), expected)
+            hints = check_journal_task(self.get(task_id), expected) if expected is not None else {}
         result = self.client.post(f"/tasks/{int(task_id)}/comments?format=markdown", {"comment": text})
-        return confirmed_comment(result)
+        return {**confirmed_comment(result), **hints}
 
     def relate(self, task_id, kind, other, remove=False):
         mapping = api.TASK_RELATION_KINDS

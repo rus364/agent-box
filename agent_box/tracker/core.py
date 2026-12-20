@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import re
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
@@ -37,8 +37,7 @@ def write_preflight():
         raise
 
 
-class DescriptionConflict(TrackerError):
-    """The comment was refused before dispatch because its verified text changed."""
+DESCRIPTION_CHANGED_HINT = "The description changed after your update. Confirm your edit is still present."
 
 
 def confirmed_comment(result):
@@ -51,11 +50,13 @@ def confirmed_comment(result):
 
 
 def check_journal_task(current, expected):
-    """Any later adapter read must still agree with the task authorized by Plan sync."""
-    if expected is not None and current != expected:
-        if current.description != expected.description:
-            raise DescriptionConflict("Task description changed before journaling", "conflict")
-        raise TrackerError("Task changed before journaling", "conflict")
+    """A journal appends a note. A new description and its revision cannot redirect the write."""
+    if expected is None or current == expected:
+        return {}
+    if (current.description != expected.description
+            and replace(current, description=expected.description, revision=expected.revision) == expected):
+        return {"hint": DESCRIPTION_CHANGED_HINT}
+    raise TrackerError("Task changed before journaling", "conflict")
 
 
 class InvalidTaskReference(TrackerError):

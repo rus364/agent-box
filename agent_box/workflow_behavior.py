@@ -58,7 +58,12 @@ ROLE_RULES = {
         "coordinator, never claim to have run them.\n"
     ),
     "scout": "Answer only the assigned research question with source locations and uncertainty. Identify the smallest check that resolves an assumption; do not implement or change requirements.\n",
-    "sync": "Apply this reasoning only to evidenced stale task assertions. Do not invent requirements, backfill policy text into tasks or broaden synchronization scope. Preserve the sync role's existing write limits.\n",
+    "sync": (
+        "Apply this reasoning only to evidenced stale task assertions. Do not invent requirements, backfill policy "
+        "text into tasks or broaden synchronization scope. Preserve the sync role's existing write limits. "
+        "If the description changes after your update, finish the journal and confirm your edit is still present. "
+        "Never repeat a saved comment.\n"
+    ),
 }
 
 

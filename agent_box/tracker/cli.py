@@ -18,8 +18,8 @@ from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_setup
 from .audit import audit_project
-from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, DescriptionConflict, InvalidTaskReference,
-                   Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
+from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
+                   InvalidTaskReference, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
                    root_task, set_checkboxes, sync_progress, task_context)
 from .registry import make_adapter
 
@@ -571,9 +571,6 @@ def dispatch(args):
             raise SyncScopeError("Plan sync requires an open task in the assigned scope", "conflict")
         if task.id != args.task:
             raise InvalidTaskReference(args.task, "Plan sync writes require the canonical task ID from get", "conflict")
-        if args.command == "comment" and "AGENT_BOX_SYNC_DIGEST" in os.environ:
-            if hashlib.sha256(task.description.encode()).hexdigest() != os.environ["AGENT_BOX_SYNC_DIGEST"]:
-                raise DescriptionConflict("Task description changed before journaling", "conflict")
     if args.command == "get":
         if args.canonical_id and task.id != args.task:
             raise TrackerError("Use the exact canonical task ID", "conflict")
@@ -678,7 +675,13 @@ def dispatch(args):
     if args.command == "comment":
         text = text_file(args.file)
         args.adapter_called = True
-        return adapter.comment(task.id, text, expected=task) if sync else adapter.comment(task.id, text)
+        if not sync:
+            return adapter.comment(task.id, text)
+        result = adapter.comment(task.id, text, expected=task)
+        digest = os.environ.get("AGENT_BOX_SYNC_DIGEST")
+        if digest is not None and hashlib.sha256(task.description.encode()).hexdigest() != digest:
+            return {**result, "hint": DESCRIPTION_CHANGED_HINT}
+        return result
     if args.command == "normalized":
         return [adapter.set_normalized(found.id, not args.undo).to_dict(full=False) for found in tasks]
     if args.command == "tier":
@@ -722,8 +725,6 @@ def main(argv):
         if (isinstance(exc, InvalidTaskReference) and "AGENT_BOX_SYNC_PARENT" in os.environ
                 and args and exc.reference == getattr(args, "task", None)):
             detail["invalid_reference"] = True
-        if isinstance(exc, DescriptionConflict):
-            detail["description_conflict"] = True
         if isinstance(exc, AmbiguousReference) and "AGENT_BOX_SYNC_PARENT" in os.environ:
             detail = {"error": "Use an explicit task reference", "ambiguous_ids": exc.ids}
         print(json.dumps(detail), file=sys.stderr)
