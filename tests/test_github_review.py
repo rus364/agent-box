@@ -504,8 +504,7 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(expired["fallback"], "local")
         self.assertEqual((expired["review_budget"]["used"], expired["review_budget"]["failures"]), (0, 0))
 
-    def test_an_ambiguous_cloud_restatement_fails_once_without_an_attempt(self):
-        """The second malformed answer ends the paid question instead of posting another follow-up."""
+    def reject_ambiguous_repair(self):
         self.review()
         self.comments.append(self.request_comment())
         ambiguous = CLAUDE_PASS + "\n\nVerdict: NEEDS_WORK"
@@ -515,10 +514,27 @@ class CloudReviewTests(LandingCase):
         self.answer(ambiguous)
         with self.assertRaisesRegex(AgentBoxError, "more than one Verdict line"):
             self.review()
+
+    def test_an_ambiguous_cloud_restatement_fails_once_without_an_attempt(self):
+        """The second malformed answer ends the paid question instead of posting another follow-up."""
+        self.reject_ambiguous_repair()
         state = workflow.read_review_state(self.root, BINDING, self.parent)
         self.assertEqual((state["used"], state["failures"]), (0, 1))
         self.assertNotIn("pending", state)
         self.assertIsNone(self.published())
+
+    def test_reopened_cloud_request_skips_a_rejected_repair_and_accepts_a_new_reply(self):
+        """Rereading a rejected reply cannot exhaust the failure budget or hide a later verdict."""
+        self.reject_ambiguous_repair()
+        self.review()
+        self.assertIsNone(self.published())
+        waiting = self.review()
+        self.assertEqual((waiting["review_budget"]["used"], waiting["review_budget"]["failures"]), (0, 1))
+        self.assertIsNone(self.published())
+        self.answer(CLAUDE_PASS)
+        result = self.review()
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
 
     def test_a_malformed_finding_reports_the_missing_evidence_on_the_pull_request_route(self):
         """A valid verdict line alone cannot make an incomplete LOW finding actionable."""

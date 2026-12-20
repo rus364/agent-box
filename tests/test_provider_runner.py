@@ -699,6 +699,14 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
         self.assertEqual(runner.review_report(text)["findings"], [
             {"severity": "HIGH", "location": None}, {"severity": "LOW", "location": "doc:5"}])
 
+    def test_a_coordinate_in_the_explanation_cannot_locate_a_file_level_finding(self):
+        """A reference to another file after the separator belongs to the explanation."""
+        from agent_box import provider_runner as runner
+        for separator in ("—", "–", "-"):
+            with self.subTest(separator=separator):
+                text = f"Verdict: NEEDS_WORK\n- [HIGH] app.py {separator} inconsistent with helper.py:31 — wrong result"
+                self.assertEqual(runner.review_report(text)["findings"], [{"severity": "HIGH", "location": None}])
+
     def test_review_report_accepts_backticked_and_ranged_locations_across_many_findings(self):
         """A large review must keep each cited location and severity so the coordinator can verify every defect."""
         from agent_box import provider_runner as runner
@@ -2319,6 +2327,16 @@ print(json.dumps(dict(type="turn.completed")))
             self.r.run(route, "reviewer", self.root, "review")
         self.assertEqual(start.call_count, 2)
 
+    def test_a_malformed_repair_cannot_turn_missing_evidence_into_a_retryable_verdict_error(self):
+        """Unread pages must stop fallback even if the reviewer never supplies a verdict."""
+        from agent_box import role_tools
+        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        with patch.object(role_tools, "server", return_value=({}, self.root / "failed")) as server:
+            failure = self.fail_response(b'{"result":"All clear"}', route=route)
+        self.assertEqual(server.call_count, 2)
+        self.assertEqual(failure.stage, "evidence")
+        self.assertIn("did not read required pages", failure.reason)
+
     def test_envelope_and_verdict_failures_remain_distinct(self):
         """A missing answer, an empty one and an ambiguous verdict each fail with their own stage."""
         cases = [(b"not json", "envelope", "Claude envelope has no result text"),
@@ -2432,6 +2450,16 @@ print(json.dumps(dict(type="turn.completed")))
                 worker = self.fail_response(response, code=1, route=route, role="worker")
                 self.assertEqual(worker.category, "provider-error")
         self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM).category, "interrupted")
+
+    def test_claude_text_only_outage_after_activity_allows_only_reviewer_fallback(self):
+        """An API error prefix identifies an outage without proving the agent did no work."""
+        for message in ("API Error: 503 Service Unavailable", "API Error: Request rejected (503)"):
+            with self.subTest(message=message):
+                response = json.dumps({"is_error": True, "num_turns": 2, "result": message}).encode()
+                reviewer = self.fail_response(response, code=1)
+                self.assertEqual((reviewer.category, reviewer.before_work), ("unavailable", False))
+                worker = self.fail_response(response, code=1, role="worker")
+                self.assertEqual((worker.category, worker.before_work), ("provider-error", False))
 
     def test_claude_quota_with_missing_or_contradictory_activity_cannot_restart_sync(self):
         """HTTP status alone also describes an API failure after a tool call."""

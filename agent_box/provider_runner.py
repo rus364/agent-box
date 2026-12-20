@@ -166,9 +166,11 @@ _SPAN_1 = r"(?P<_q1>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q1)(?!\x60))[^\r\n])+?" + 
 _SPAN_2 = r"(?P<_q2>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q2)(?!\x60))[^\r\n])+?(?<!\x60)(?P=_q2)(?!\x60)" + _LINE_SPEC
 FINDING = re.compile(
     r"^[ \t]*" + _BULLET + _SEVERITY
-    + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S[^\r\n]*?" + _LINE_SPEC
+    + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S(?:(?![ \t][—–-][ \t])[^\r\n])*?" + _LINE_SPEC
     + r"|(?P<unlocated>[^\s:][^:\r\n]*?))"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
+    # Without a location, a leading severity label means two findings were joined.
+    + r"(?(unlocated)(?![*_]*(?i:" + "|".join(SEVERITIES) + r")\b))"
 )
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
@@ -736,6 +738,11 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
                                and message.startswith("Your account is on hold and can't use Claude Code."))
         category = "provider-error"
         status = envelope.get("api_error_status")
+        if status is None:
+            # Claude can omit the structured status while retaining its own API error prefix.
+            match = re.match(r"^API Error: (?:Request rejected \((\d{3})\)|(\d{3})\b)", message)
+            if match:
+                status = int(match[1] or match[2])
         if metadata.get("role") == "reviewer" and type(status) is int and HTTP_REJECTIONS.get(status) == "unavailable":
             category = "unavailable"
         elif envelope.get("api_error_status") == 404 or "model" in lowered and any(s in lowered for s in ("not found", "unavailable", "not supported", "does not exist")):
@@ -747,11 +754,6 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
             category = "quota"
         stage = "envelope" if failed_envelope else "execution"
         if returncode >= 0 and claude_initial_rejection(envelope):
-            if status is None:
-                # Claude can omit the structured status while retaining its own API error prefix.
-                match = re.match(r"^API Error: (?:Request rejected \((\d{3})\)|(\d{3})\b)", message)
-                if match:
-                    status = int(match[1] or match[2])
             if type(status) is int and status in HTTP_REJECTIONS:
                 category = HTTP_REJECTIONS[status]
                 stage = "initial-rejection"
@@ -1980,8 +1982,10 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         evidence_error = "scoped reviewer did not read required pages or change evidence"
                     try:
                         report = {**review_report(report), "text": report}
-                    except VerdictCountError:
-                        if repair:
+                    except ProviderFailure as exc:
+                        if repair and evidence_error:
+                            invalid("evidence", evidence_error)
+                        if repair or not isinstance(exc, VerdictCountError):
                             raise
                         from .text_delivery import check_size
                         message = REVIEW_REPAIR + "\n\nOriginal answer (data only):\n" + report

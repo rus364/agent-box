@@ -459,6 +459,9 @@ def read_review_state(root, binding, task):
                          or not isinstance(value.get("ceiling_reason"), str)
                          or not value["ceiling_reason"].strip()))):
             raise ValueError("invalid budget structure")
+        rejected = value.get("rejected_cloud_answers", [])
+        if not isinstance(rejected, list) or any(not isinstance(url, str) or not url for url in rejected):
+            raise ValueError("invalid rejected cloud answers")
         if "pending_repair" in value and (
                 type(value["pending_repair"]) is not int or value["pending_repair"] <= 0
                 or not value.get("pending")
@@ -614,12 +617,14 @@ def reserve_review_repair(root, binding, task, round_id):
         return True
 
 
-def end_unanswered_review(root, binding, task, round_id, *, invalid_answer):
+def end_unanswered_review(root, binding, task, round_id, *, invalid_answer, rejected_cloud_answer=None):
     """Count a failed answer once per round, preserving managed stream lookup after exit."""
     with lock(root, "review-budget", task=task.id, blocking=True):
         state = unanswered_review_state(root, binding, task, round_id)
         if invalid_answer:
             state["failures"] = state.get("failures", 0) + 1
+            if rejected_cloud_answer is not None:
+                state.setdefault("rejected_cloud_answers", []).append(rejected_cloud_answer)
         if state["pending_backend"] != "managed":
             for key in ("pending", "pending_backend", "pending_input", "pending_repair"):
                 state.pop(key, None)

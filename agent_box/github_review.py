@@ -475,6 +475,9 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
         repair_started = None
         if request is not None:
             asked = moment(request["created_at"])
+            # Reopening the published question must not charge the same bot reply twice.
+            if rejected := state.get("rejected_cloud_answers"):
+                comments = [item for item in comments if item.get("html_url") not in rejected]
             report, url, note = read_answer(root, repo, number, provider, comments, head, base_head, asked)
             if isinstance(note, VerdictCountError):
                 # The bot can read its original answer in the thread. Only a later, scope-bound reply
@@ -515,7 +518,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             return review_result(root, binding, adapter, task, config, round_id, reconcile=True)
         # Keep the exact published question and route for any later poll of this scope.
         if url is not None:
-            failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=True)
+            failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=True,
+                                             rejected_cloud_answer=url)
             reason = note.reason if isinstance(note, ProviderFailure) else note
             raise AgentBoxError(
                 f"{provider} published no verdict for {head[:12]} in {url}; {reason}. "
