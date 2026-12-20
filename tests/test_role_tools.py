@@ -226,7 +226,7 @@ class RecordedSourceTests(unittest.TestCase):
             gw.git(root, "commit", "-qm", "Record a private copy")
             head = gw.head_sha(root)
             copy.write_text("public replacement")
-            for entry in (copy.name, str(copy)):
+            for entry in (copy.name, str(copy), "/" + str(copy)):
                 with self.subTest(entry=entry), self.assertRaises(role_tools.ScopeRejection) as refusal:
                     role_tools.history(root, {"entry": entry}, review_head=head, protected=[str(login)])
                 self.assertEqual(refusal.exception.path, "protected path")

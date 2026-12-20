@@ -153,7 +153,8 @@ def request_target(root, entry, *, read_paths=None):
     # Never resolve a link on the agent's behalf.
     if not isinstance(entry, (str, Path)) or not entry or "\0" in str(entry):
         raise RequestHint("Not found")
-    path = Path(entry)
+    # POSIX keeps a leading "//" distinct; Linux resolves it like "/".
+    path = Path("/" + str(entry).lstrip("/")) if str(entry).startswith("//") else Path(entry)
     target = Path(os.path.normpath(root / path))
     # An absolute traversal may classify a refused read, but it must never
     # select a granted file, earn a page receipt or authorize a write.

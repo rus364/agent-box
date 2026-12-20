@@ -560,3 +560,22 @@ class ResolutionTests(unittest.TestCase):
         self.binding = None
         with self.assertRaisesRegex(TrackerError, 'binding'):
             self.resolve('21')
+
+
+class SyncMembershipTests(unittest.TestCase):
+    def test_unknown_project_after_a_failed_lookup_stays_unverified(self):
+        """Only a known other project proves exclusion; an empty project must keep the pending-read safeguard."""
+        from unittest.mock import Mock
+        from agent_box.tracker.core import Task
+        adapter = Mock()
+        adapter.get.side_effect = TrackerError("membership lookup failed", "provider")
+        adapter.subtree.return_value = ["owner/repo"]
+        adapter.context_relations.return_value = None
+        binding = Mock(project="owner/repo", recursive=False)
+        args = cli.parser().parse_args(["get", "5", "--no-comments"])
+        with patch.dict(os.environ, AGENT_BOX_SYNC_SOURCE="1", AGENT_BOX_SYNC_PARENT=""):
+            for project, expected in (("", cli.TrackerError), ("other/repo", cli.SyncReadScopeError)):
+                adapter.context_neighbor.return_value = Task("5", project, "Neighbor")
+                with self.subTest(project=project), self.assertRaises(expected) as caught:
+                    cli.sync_task(adapter, binding, args)
+                self.assertEqual(type(caught.exception) is cli.SyncReadScopeError, bool(project))
