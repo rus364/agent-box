@@ -178,6 +178,12 @@ class InspectTests(unittest.TestCase):
         self.assertIn("agent-box workflow review 1 [--native]", step)
         self.assertIn("concurrently on this committed head", step)
         self.assertIn("execution.reviewer", step)
+        # A round already open for this head continues; only validation is relaunched.
+        pending = {**workflow.read_review_state(self.root, BINDING, self.task),
+                   "pending": "r1", "pending_backend": "native", "results": []}
+        with patch.object(workflow, "read_review_state", return_value=pending):
+            self.assertEqual(self.inspect_readonly()["next_step"],
+                             f"Validate this head with {validate}; the open review round continues")
 
         validation_only = f"Validate this head with {validate}"
         self.config.workflow.review.policy = "off"

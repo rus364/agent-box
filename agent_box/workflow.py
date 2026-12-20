@@ -1418,7 +1418,7 @@ def completed_step(task, parent):
     return (f"Task {task.id} is Done; do not restart it — select the next task with agent-box tracker ready")
 
 
-def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_recovery=False):
+def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_recovery=False, pending_round=False):
     """The one step this head's own record calls for, rather than the whole cycle every time.
 
     A hint that always named validation and review survived the evidence it
@@ -1442,9 +1442,14 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
     if blockers and not cloud:
         review = f"agent-box workflow review {task.id} [--native]"
         route = "choose the backend from execution.reviewer, for_this_session when present"
-        if needs_validation:
+        if needs_validation and pending_round:
+            # Relaunching review would replace the round already open for this head.
+            return f"Validate this head with {validate}; the open review round continues"
+        if needs_validation and config.workflow.review.policy != "off":
             return (f"Run {validate} and {review} concurrently on this committed head. "
                     f"Use ab-review to {route}")
+        if needs_validation:
+            return f"Validate this head with {validate}"
         return f"Obtain acceptance for this head with ab-review: {review}; {route}"
     if needs_validation:
         return f"Validate this head with {validate}"
@@ -1751,7 +1756,8 @@ def _inspect(root, binding, adapter, task, config, authors):
     result.update(scope=fingerprint, validation=saved.get("validation"),
                   next_step=recorded_step(
                       task, parent, config, saved, blockers,
-                      merged_recovery=merged_recovery, no_work=no_work))
+                      merged_recovery=merged_recovery, no_work=no_work,
+                      pending_round="pending_round" in review))
     if "next_step" in result["plan_sync"]:
         result["next_step"] = result["plan_sync"]["next_step"]
     if mismatch and "Done" not in (task.state, parent.state):
