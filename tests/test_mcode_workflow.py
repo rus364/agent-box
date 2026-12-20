@@ -322,11 +322,11 @@ class MiniMaxTests(unittest.TestCase):
             self.assertEqual(role_tools.read_diagnostics(root), [])
 
     def test_unresolved_dispatch_blocks_the_next_write_without_overwriting_the_target(self):
-        """An unknown write outcome survives a retry, even when the agent changes tasks."""
+        """A not-found reply without proof of refusal still leaves the first write unresolved."""
         with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
             root = Path(tmp)
             (root / "tracker-read").touch()
-            run.return_value = Mock(returncode=1, stderr="private error")
+            run.return_value = Mock(returncode=1, stderr='{"category":"not-found","error":"private"}')
             update = dict(action="update", task="1", text="secret", revision="r")
             replies = self.scoped_sync_calls(root, [("tracker", update), ("tracker", dict(update, task="2"))])
             self.assertTrue(all(reply.get("isError") for reply in replies))
@@ -612,7 +612,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         return launch
 
     def test_bad_tracker_references_leave_no_obligation_under_an_unusable_spelling(self):
-        """A rejected alias or malformed comments lookup must allow a verified canonical edit."""
+        """A rejected alias, missing issue or malformed lookup must allow a verified canonical edit."""
         from agent_box.tracker.core import Task
         from agent_box.tracker.github import GitHubAdapter
 
@@ -620,9 +620,10 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             root = Path(tmp)
             task = Task("42", "p", "title", state="Ready", revision="r", description="before")
             github = GitHubAdapter("", "", client=Mock(), repository="owner/repo")
+            github.client.graphql.return_value = {"repository": {"issue": None}}
             adapter = Mock()
             adapter.subtree.return_value = ["p"]
-            adapter.get.side_effect = lambda ref: task if github.issue_ref(ref) == ("owner/repo", 42) else None
+            adapter.get.side_effect = lambda ref: task if github.issue_ref(ref) == ("owner/repo", 42) else github.get(ref)
             adapter.context_neighbor.side_effect = github.context_neighbor
             adapter.comments.return_value = []
             adapter.comment.return_value = {"id": "73"}
@@ -637,8 +638,10 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
                 replies = self.scoped_sync_calls(root, [
                     ("tracker", get), ("tracker", dict(update, task="owner/repo#42")),
-                    ("tracker", dict(action="comments", task="#42"))], source="42")
-                for reply in replies[1:]:
+                    ("tracker", dict(action="comments", task="#42")), ("tracker", dict(update, task="43"))], source="42")
+                self.assertFalse(replies[-1].get("isError"))
+                self.assertEqual(replies[-1]["content"][0]["text"], "Not found")
+                for reply in replies[1:-1]:
                     self.assertFalse(reply.get("isError"))
                     self.assertIn("exact", reply["content"][0]["text"])
                     self.assertNotIn("42", str(reply))
@@ -655,6 +658,32 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                              {"confirmed_updates": [{"task": "42", "comment": "73"}]})
             self.assertFalse((root / "tool-failed").exists())
             self.assertEqual(role_tools.read_diagnostics(root), [])
+
+    def test_only_vikunja_missing_task_errors_allow_sync_without_a_reread(self):
+        """A different 404 or a provider outage still requires a successful retry before writing."""
+        from agent_box.tracker import vikunja_api
+        from agent_box.tracker.vikunja import VikunjaAdapter
+
+        for status, code in ((404, 4002), (404, 4001), (503, 4002)):
+            with self.subTest(status=status, code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                client = Mock(url="https://tracker.invalid")
+                client.get.side_effect = vikunja_api.APIError(status, "private", code)
+                adapter = VikunjaAdapter(client.url, "", client=client)
+                with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
+                    replies = self.scoped_sync_calls(root, [
+                        ("tracker", dict(action="get", task="43", canonical_id=True)),
+                        ("tracker", dict(action="comments", task="43"))])
+                self.assertFalse(any(reply.get("isError") for reply in replies))
+                self.assertFalse((root / "tool-failed").exists())
+                diagnostics = role_tools.read_diagnostics(root)
+                if (status, code) == (404, 4002):
+                    self.assertEqual([reply["content"][0]["text"] for reply in replies], ["Not found"] * 2)
+                    self.assertFalse(list(root.glob("pending-read-*")))
+                    self.assertEqual(diagnostics, [])
+                else:
+                    self.assertEqual(len(list(root.glob("pending-read-*"))), 2)
+                    self.assertEqual([row["code"] for row in diagnostics], ["tracker_read_failed"] * 2)
 
     def test_tracker_input_category_alone_does_not_prove_a_bad_reference(self):
         """The CLI also reports I/O errors as input, so a generic error still requires a retry."""

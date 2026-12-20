@@ -720,6 +720,28 @@ def sync_environment(assignment):
     return env
 
 
+def tracker_write_key(arguments):
+    """Match an exact CLI destination without retaining write text or revisions."""
+    if not isinstance(arguments, dict):
+        return None
+    action, task = arguments.get("action"), arguments.get("task")
+    if action not in ("update", "comment") or not isinstance(task, str) or not task:
+        return None
+    return hashlib.sha256(json.dumps([action, task]).encode()).hexdigest()
+
+
+def tracker_attempts(private):
+    """Only complete receipts can distinguish a refusal from a lost reply."""
+    keys = set()
+    with contextlib.suppress(OSError), open_private_file(private / "tracker-attempted") as stream:
+        while line := stream.readline(66):
+            if not re.fullmatch(rb"[0-9a-f]{64}\n", line):
+                return None
+            keys.add(line[:-1].decode("ascii"))
+        return keys or None
+    return None
+
+
 def tracker(root, config, args, work_fds=()):
     from agent_box.atomicio import atomic_write_json
 
@@ -825,12 +847,11 @@ def tracker(root, config, args, work_fds=()):
                     failed.with_name("tracker-pending").unlink()
                     diagnostic("tracker_description_conflict")
                     return f"Verification conflict for task {task}. Stop and report Sync: ERROR."
-                # Only a proved local refusal can be retried in this turn.
-                # MCP errors terminate MiniMax, so return data and require
-                # a fresh canonical read before allowing another write.
+                # Only a proved pre-dispatch refusal can be retried in this turn.
                 if (action in ("comment", "update") and isinstance(detail, dict)
                         and detail.get("write_dispatched") is False):
-                    if source and not bad_reference and not detail.get("outside_sync_scope"):
+                    missing = detail.get("category") == "not-found"
+                    if source and not (missing or bad_reference or detail.get("outside_sync_scope")):
                         failed.with_name("pending-read-refused-" + journal.name).touch()
                     # A refused first request has no effects. A later
                     # refusal cannot retract an earlier dispatched write.
@@ -841,6 +862,8 @@ def tracker(root, config, args, work_fds=()):
                         raise ScopeRejection("tracker_outside_scope")
                     if bad_reference:
                         return "Use the exact task ID returned by get."
+                    if missing:
+                        return "Not found"
                     diagnostic("tracker_write_refused")
                     if source:
                         return (f"Tracker refused {action} before dispatch. Reread the task with canonical_id=true "
@@ -927,6 +950,10 @@ def tracker(root, config, args, work_fds=()):
             receipt_id = comment if DISPLAY_COMMENT_ID.fullmatch(comment) else "(opaque comment ID)"
             atomic_write_json(failed.with_name("confirmed-" + key), {"task": task, "comment": receipt_id}, 0o600)
             journal.unlink(missing_ok=True)
+        # The journal is retired after the comment lands. Keep both operation keys
+        # until the launcher can compare the provider's failed calls.
+        with open_private_file(attempted, append=True) as stream:
+            stream.write((tracker_write_key(args) + "\n").encode("ascii"))
         failed.with_name("tracker-pending").unlink(missing_ok=True)
     return result.stdout
 

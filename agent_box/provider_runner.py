@@ -1798,6 +1798,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                                 on_sync_checkpoint(evidence)
                 denial = None
                 tracker_writes = scoped and role == "sync" and not sync_read_only()
+                tracker_attempts = role_tools.tracker_attempts(private) if tracker_writes else set()
                 file_attempts = role_tools.worker_attempts(private) if scoped and role == "worker" else {}
                 if file_attempts is None:
                     denial = "Managed file operation did not complete; inspect effects"
@@ -1809,7 +1810,10 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         # Missing arguments cannot distinguish two edits by the same tool.
                         key = role_tools.file_write_key(Path(root), name, arguments)
                         return key is None or key in keys
-                    return tracker_writes and unverified_write(name, arguments)
+                    if tracker_writes and unverified_write(name, arguments):
+                        key = role_tools.tracker_write_key(arguments)
+                        return tracker_attempts is None or key is None or key in tracker_attempts
+                    return False
 
                 if route["provider"] == "codex":
                     counters = codex_usage(stdout.buffer, scope_tools=scope_tools, write_possible=write_possible)

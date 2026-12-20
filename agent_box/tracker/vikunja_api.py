@@ -71,6 +71,7 @@ class APIError(VikunjaError):
             suffix += ". Retry only the failed read; the command may have completed earlier writes"
         super().__init__(f"{prefix}: {detail}{suffix}",
                          "unknown-outcome" if unknown else "conflict" if status in (409, 412) else
+                         "not-found" if not writing and status == 404 and code == 4002 else
                          "authentication" if status in (401, 403) else "transport" if transient else "provider",
                          transient and not writing)
 

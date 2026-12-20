@@ -1630,6 +1630,63 @@ sys.exit(fixture["exit_code"])
         ])
         self.assertNotIn("private-test-id", repr(diagnostic))
 
+    def test_refused_tracker_write_is_compared_with_the_dispatched_action_and_task(self):
+        """A failed update on another task must not invalidate a verified edit and journal."""
+        from agent_box import config, role_tools
+        from workflow_fixtures import codex_reply
+
+        spec = dict(candidate("codex", "fixture", "high"), assignment={"parent": "", "source": "1"})
+        get = dict(action="get", task="1", canonical_id=True)
+        update = dict(action="update", task="1", revision="r", text="saved")
+        comment = dict(action="comment", task="1", text="verified")
+        other = dict(update, task="2")
+
+        def launch(argv, **kwargs):
+            scope = json.loads((Path(kwargs["cwd"]).parent / "scope.json").read_text())
+            output = kwargs["stdout"]
+            item = dict(type="mcp_tool_call", id="failed", server="scope", tool="tracker",
+                        status="failed", arguments=refused)
+            output.write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+            calls = [get, update, get]
+            replies = [dict(id="1"), dict(id="1"), dict(id="1", description="saved")]
+            if journal:
+                calls.append(comment)
+                replies.append(dict(id="73"))
+            with patch.object(role_tools.subprocess, "run",
+                              side_effect=[Mock(returncode=0, stdout=json.dumps(row)) for row in replies]):
+                for args in calls:
+                    role_tools.tracker(self.root, scope, args)
+            if receipts == "damaged":
+                Path(scope["failed"]).with_name("tracker-attempted").write_bytes(b"partial")
+            if "-o" in argv:
+                Path(argv[argv.index("-o") + 1]).write_text(report)
+            codex_reply(output, report)
+            return Mock(returncode=0)
+
+        with (patch.object(config, "effective_config", return_value=self.config),
+              patch.object(provider_runner, "subprocess", wraps=subprocess) as runner):
+            runner.Popen.side_effect = launch
+            for refused, receipts, denied in (
+                    (other, "journaled", False), (update, "journaled", True), (comment, "journaled", True),
+                    (comment, "verified", False), ({"action": "update"}, "journaled", True),
+                    ({"task": "2"}, "journaled", True), (other, "damaged", True)):
+                with self.subTest(refused=refused, receipts=receipts):
+                    journal = receipts != "verified"
+                    report = "Sync: UPDATED" if journal else "Sync: ERROR"
+                    if denied:
+                        with self.assertRaises(ProviderFailure) as caught:
+                            provider_runner.run(spec, "sync", self.root, "brief")
+                        self.assertEqual(caught.exception.category, "denied")
+                        self.assertFalse(caught.exception.sync_read_only)
+                    else:
+                        diagnostics = {}
+                        result = provider_runner.run(spec, "sync", self.root, "brief", diagnostics=diagnostics)
+                        self.assertEqual(result, report)
+                        self.assertEqual(diagnostics["provider_tool_issues"],
+                                         [{"category": "operation_failed", "tool": "tracker"}])
+                        if journal:
+                            self.assertEqual(diagnostics["confirmed_updates"], [{"task": "1", "comment": "73"}])
+
     def test_unfinished_scoped_reads_reject_the_response_but_allow_sync_fallback(self):
         """An unfinished read cannot attest to success, while an unfinished update also blocks replay."""
         from agent_box import agy_launch, config, mcode_launch, role_tools
@@ -1655,6 +1712,9 @@ sys.exit(fixture["exit_code"])
                 call = dict(id="pending", type="tool_call", toolCall=dict(
                     name=f"mcp__scope__{tool}", status=1, arguments=arguments))
                 rows.insert(3, dict(rows[3], item=call))
+                if truncated_tail is not None:
+                    output.buffer.write(stream(rows[:4]) + truncated_tail)
+                    return Mock(returncode=1)
                 output.buffer.write(stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)]))
             else:
                 params = dict(ServerName="scope", ToolName=tool, Arguments=arguments)
@@ -1676,16 +1736,22 @@ sys.exit(fixture["exit_code"])
               patch.object(provider_runner, "subprocess", wraps=subprocess) as runner,
               patch.object(workflow, "run", side_effect=run) as dispatch):
             runner.Popen.side_effect = launch
-            for provider, name in (("codex", "fixture"), ("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
+            for provider, name, truncated_tail in (
+                    ("codex", "fixture", None), ("agy", ROUTE["model"], None),
+                    ("mcode", "minimax/MiniMax-M3", None), ("mcode", "minimax/MiniMax-M3", b""),
+                    ("mcode", "minimax/MiniMax-M3", b'{"type":')):
                 selected = dict(candidate(provider, name, "default"), fallbacks=[candidate("codex", "backup", "high")])
                 for tool, arguments in (("history", {}), ("tracker", {"action": "get"}), ("tracker", {"action": "update"})):
-                    with self.subTest(provider=provider, tool=tool, arguments=arguments):
+                    with self.subTest(provider=provider, tool=tool, arguments=arguments, tail=truncated_tail):
                         dispatch.reset_mock()
                         if arguments.get("action") == "update":
                             with self.assertRaises(workflow.ProviderFailures) as caught:
                                 workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
                             dispatch.assert_called_once()
-                            self.assertEqual(caught.exception.failures[0]["category"], "denied")
+                            failure, = caught.exception.failures
+                            self.assertEqual(failure["category"], "denied")
+                            self.assertEqual(failure["provider_tool_issues"],
+                                             [{"category": "operation_incomplete", "tool": tool}])
                         else:
                             result = workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
                             self.assertEqual(result["route"]["model"], "backup")

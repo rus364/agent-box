@@ -54,7 +54,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
     """A denied tool can still produce exit zero and a successful final message."""
     prefix = ("exec.started", "session.started", "turn.started")
     ids = turn = result = message = None
-    denial = None
+    denial = stream_error = None
     active = {}
     try:
         for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
@@ -116,6 +116,9 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                     message = item.get("content") if item["type"] == "agent_message" else None
             else:
                 invalid("stream", "unknown MiniMax event")
+    except ProviderFailure as exc:
+        # A truncated final line can fail validation while a write is still active.
+        stream_error = exc
     finally:
         for (item_type, name), read_only in active.values():
             if item_type == "tool_call" and name in DENIED_BUILTINS:
@@ -125,6 +128,10 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                 note_tool_issue(metadata, "operation_incomplete", name)
                 if not read_only:
                     denial = denial or "MiniMax did not complete a role operation"
+    if not diagnostics_only and denial and (stream_error or result is None):
+        raise ProviderFailure(denial, "denied", reason=tool_failure_reason(metadata))
+    if stream_error:
+        raise stream_error
     if diagnostics_only:
         return
     if result is None and exit_code and ids is None:

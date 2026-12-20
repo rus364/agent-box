@@ -272,8 +272,11 @@ releases the reservation when the last holder exits. Inspect Git and the tracker
 interrupted operation. After normal provider shutdown the runner can check
 the private tracker receipts. It records `tracker-pending` and
 `tracker-attempted` before dispatch. Only a confirmed pre-dispatch refusal
-can retract the first attempt. A pending write blocks another dispatch, and a
-confirmed write still prevents automatic replay after a later failure.
+can retract the first attempt. Each completed write adds a digest of the action
+and destination to `tracker-attempted`. A failed call matching a completed
+write, or one that cannot be distinguished from it, prevents acceptance.
+A pending write blocks another dispatch, and a confirmed write still prevents
+automatic replay after a later failure.
 If the launcher dies before checking, missing receipts prove nothing.
 A pending Plan sync receipt still guards replay once
 the lock is free. Submit the original native answer with `--result` from a

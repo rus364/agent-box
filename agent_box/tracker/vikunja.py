@@ -323,7 +323,7 @@ class VikunjaAdapter:
             try:
                 by_id = read(text)
             except api.APIError as exc:
-                if not (exc.status == 404 and exc.code == 4002):
+                if exc.category != "not-found":
                     raise
                 by_id = None
             # Plan sync authorizes each candidate separately, including
@@ -367,7 +367,7 @@ class VikunjaAdapter:
                         f"?format=markdown{expand}")
                 except api.APIError as exc:
                     # Only a missing task is absence; incomplete reads cannot prove uniqueness.
-                    if exc.status == 404 and exc.code == 4002:
+                    if exc.category == "not-found":
                         continue
                     raise
                 tasks.append(self.evidence_task(raw) if evidence else self.normalize(raw))
@@ -469,7 +469,7 @@ class VikunjaAdapter:
             try:
                 self.get(ident)
             except api.APIError as exc:
-                if not (exc.status == 404 and exc.code == 4002):
+                if exc.category != "not-found":
                     raise
                 del pending[ident]
                 checkpoint(pending)
