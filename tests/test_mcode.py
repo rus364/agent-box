@@ -19,6 +19,27 @@ from test_notify_service import fixture_route, planned_notification_launch
 from test_runtime import IsolatedRuntimeTest
 
 
+def _image_versions(directory):
+    """Exercise admission and doctor against the same executable, including a failed probe with valid stdout."""
+    cli = directory / "mcode"
+    for version, code, problem in (
+        (None, 0, "missing"),
+        ("0.8.5", 0, "0.8.5 is too old"),
+        ("0.7.99", 0, "0.7.99 is too old"),
+        ("0.9.0", 0, "0.9.0 is incompatible"),
+        ("0.8.10-rc.1", 0, "malformed"),
+        ("0.8.9", 7, "probe failed (exit 7, reported 0.8.9)"),
+        ("0.8.8", 0, None),
+        ("0.8.9", 0, None),
+        ("0.8.10", 0, None),
+    ):
+        if version:
+            cli.write_text('#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\n'
+                           f'echo {version}\nexit {code}\n')
+            cli.chmod(0o755)
+        yield version, problem
+
+
 def _mountinfo(*destinations):
     return "".join(f"{index} 1 1:2 / {path} rw - ext4 /dev/fixture rw\n"
                    for index, path in enumerate(("/", *destinations), 2)).encode()
@@ -403,7 +424,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             start.assert_not_called()
 
     def test_literal_help_is_an_interactive_prompt(self):
-        """MiniMax 0.8.8 accepts a help flag, but has no help subcommand."""
+        """MiniMax Code 0.8 accepts a help flag, but has no help subcommand."""
         self.assertTrue(mcode.interactive(["help"]))
         self.assertIn(mcode.PROFILE_DIR_ENV, mcode.workspace_environment(runtime.CONTAINER_MCODE_ROOT, ["help"], {}))
 
@@ -970,7 +991,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(Path, "read_bytes", return_value=_mountinfo()),
               mock.patch.dict(os.environ, {"NODE_OPTIONS": "--require=/absent"})):
             cli = Path(directory) / "mcode"
-            cli.write_text(f'#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\necho {mcode.VERSION}\n')
+            cli.write_text(f'#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\necho {mcode.IMAGE_VERSION}\n')
             cli.chmod(0o755)
             self.config.box.env.set = {"NODE_OPTIONS": ""}
             with mock.patch.object(mcode, "BINARY", str(cli)):
@@ -1557,6 +1578,13 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertIn("AGENT_BOX_RUNTIME_CONFIG", received)
                 self.assertFalse(path.exists())
 
+    def test_only_plain_release_versions_can_establish_compatibility(self):
+        """A banner, prefix or prerelease can hide a different CLI contract."""
+        for value in ("", "0.8", "0.8.8.1", "v0.8.9", "0.8.9\n0.7.1", "0.8.10+build",
+                      "0.8.09", "0.8.-1", "0.8.９", "0.8." + "9" * 5000):
+            with self.subTest(value=value[:30]):
+                self.assertEqual(mcode.version_status(value), "malformed")
+
     def test_nested_launch_rejects_missing_or_stale_workspace_binary(self):
         """Installing a host CLI cannot repair the executable in an already running box."""
         with (tempfile.TemporaryDirectory() as directory,
@@ -1566,11 +1594,11 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
             cli = Path(directory) / "mcode"
             with mock.patch.object(mcode, "BINARY", str(cli)):
-                for version in (None, "0.8.5", mcode.VERSION):
+                for version in (None, "0.8.5", mcode.IMAGE_VERSION):
                     if version:
                         cli.write_text(f"#!/bin/sh\necho {version}\n")
                         cli.chmod(0o755)
-                    if version == mcode.VERSION:
+                    if version == mcode.IMAGE_VERSION:
                         runtime.host_main("mcode", ["--version"])
                         call.assert_called_once()
                     else:
@@ -1590,28 +1618,29 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                           shlex.quote(str(runtime.PACKAGE_ROOT.parent)))
                  .replace("mcode.check_local_image_mounts()",
                           f"mcode.check_local_image_mounts(mcode.Path({str(mountinfo)!r}))")
-                 .replace(mcode.BINARY, "./mcode"))
+                 .replace("version, _ = probe_image()", 'mcode.BINARY = "./mcode"\n    version, _ = probe_image()'))
         return subprocess.check_output(["bash", "-c", probe], cwd=directory, text=True,
                                        env={"NODE_OPTIONS": "--require=/missing.cjs"})
 
     def test_doctor_checks_the_image_independently_of_project_preloads(self):
         """A missing project preload must not trigger a rebuild of a healthy image."""
         with tempfile.TemporaryDirectory() as directory:
-            cli = Path(directory) / "mcode"
-            for version in (None, "0.8.5", mcode.VERSION):
-                if version:
-                    cli.write_text(f'#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\necho {version}\n')
-                    cli.chmod(0o755)
-                report = self.doctor_mcode_report(Path(directory), "/project")
-                self.assertEqual(report.split()[:2], ["mcode:", version or "missing"])
-                self.assertEqual("agent-box build" in report, version != mcode.VERSION)
+            for version, problem in _image_versions(Path(directory)):
+                with self.subTest(version=version, problem=problem):
+                    report = self.doctor_mcode_report(Path(directory), "/project")
+                    if problem:
+                        self.assertIn(problem, report)
+                        self.assertIn("0.8.8", report)
+                        self.assertIn("agent-box build", report)
+                    else:
+                        self.assertEqual(report.split(), ["mcode:", version])
 
     def test_doctor_blocks_overlaid_mcode_before_the_version_probe(self):
         """An overlaid runtime can print the expected version and still be unsafe to run."""
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             cli = directory / "mcode"
-            cli.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > called\necho {mcode.VERSION}\n')
+            cli.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > called\necho {mcode.IMAGE_VERSION}\n')
             cli.chmod(0o755)
             called = directory / "called"
 
@@ -1622,15 +1651,23 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
             clean = self.doctor_mcode_report(directory, "/project")
             self.assertEqual(called.read_text(), "--version\n")
-            self.assertEqual(clean.split(), ["mcode:", mcode.VERSION])
+            self.assertEqual(clean.split(), ["mcode:", mcode.IMAGE_VERSION])
 
     def test_local_image_probe_is_clean_from_the_first_process(self):
         """A clean inner version command cannot undo a preload in the outer shell."""
+        probe = subprocess.CompletedProcess([], 0, b"PATH=/bin\0\0" b"0.8.8\n")
         with mock.patch.object(runtime, "inside_box", return_value=False), \
                 mock.patch.dict(os.environ, LD_PRELOAD="/untrusted", NODE_OPTIONS="--require=untrusted"), \
-                mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"PATH=/bin\0")) as run:
+                mock.patch.object(subprocess, "run", return_value=probe) as run:
             mcode.check_image()
             self.assertEqual(run.call_args.kwargs["env"], {"PATH": os.defpath})
+
+    def test_image_version_output_cannot_add_a_pane_environment_variable(self):
+        """Even a valid first line must not let the CLI forge the launcher baseline."""
+        probe = subprocess.CompletedProcess([], 0, b"BASE=kept\0\0" b"0.8.10\0EXTRA=bad\0")
+        with (mock.patch.object(subprocess, "run", return_value=probe),
+              self.assertRaisesRegex(AgentBoxError, "malformed.*agent-box build")):
+            mcode.check_image("admitted-id", "/project")
 
     def test_local_image_probe_rejects_protected_mounts_before_running(self):
         """A version string from an overlaid executable cannot establish image ownership."""
@@ -1654,10 +1691,11 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_local_image_probe_accepts_normal_workspace_mounts(self):
         """The root filesystem and unrelated mounts still permit the version probe."""
+        probe = subprocess.CompletedProcess([], 0, b"BASE=kept\0\0" b"0.8.10\n")
         with (mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.object(Path, "read_bytes", autospec=True,
                                 return_value=_mountinfo("/project", "/proc", "/tmp", "/opt/other", "/opt\r")) as mounts,
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"BASE=kept\0")) as run):
+              mock.patch.object(subprocess, "run", return_value=probe) as run):
             self.assertEqual(mcode.check_image(), {"BASE": "kept"})
         mounts.assert_called_once_with(Path("/proc/self/mountinfo"))
         run.assert_called_once()
@@ -1687,7 +1725,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         run.assert_not_called()
         call.assert_not_called()
 
-    def test_admitted_image_requires_the_pinned_binary(self):
+    def test_admitted_image_requires_a_compatible_binary(self):
         """Probe the actual launch target before a disappearing pane can hide a version error."""
         execute = subprocess.run
         def local(argv, **kwargs):
@@ -1697,12 +1735,12 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(subprocess, "run", side_effect=local):
             cli = Path(directory) / "mcode"
             with mock.patch.object(mcode, "BINARY", str(cli)):
-                for version in (None, "0.8.5", mcode.VERSION):
-                    if version:
-                        cli.write_text(f"#!/bin/sh\necho {version}\n")
-                        cli.chmod(0o755)
-                    if version == mcode.VERSION:
-                        self.assertEqual(mcode.check_image("admitted-id", "/project")["BASE"], "a=b")
-                    else:
-                        with self.assertRaisesRegex(AgentBoxError, "agent-box build.*agent-box stop"):
-                            mcode.check_image("admitted-id", "/project")
+                for version, problem in _image_versions(Path(directory)):
+                    with self.subTest(version=version, problem=problem):
+                        if problem:
+                            with self.assertRaisesRegex(AgentBoxError, "agent-box build.*agent-box stop") as error:
+                                mcode.check_image("admitted-id", "/project")
+                            self.assertIn(problem, str(error.exception))
+                            self.assertIn("0.8.8", str(error.exception))
+                        else:
+                            self.assertEqual(mcode.check_image("admitted-id", "/project")["BASE"], "a=b")

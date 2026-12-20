@@ -154,7 +154,7 @@ def host_binary(private, env, original):
     try:
         binary = resolve("mcode")
         if not binary:
-            raise OSError
+            raise AgentBoxError(mcode.version_error("is missing", workspace=False))
         # Standalone distributions can run even with an unconfigured Node shim.
         try:
             node = resolve("node")
@@ -162,14 +162,13 @@ def host_binary(private, env, original):
             node = None
         if node:
             env["PATH"] = probe["PATH"] = str(node.parent) + os.pathsep + search
-        result = subprocess.run([str(binary), "--version"], env=probe, cwd=private, stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=15, check=True)
-        if result.stdout.strip() == mcode.VERSION.encode():
-            return str(binary)
+        mcode.probe_version(str(binary), env=probe, cwd=private)
+        return str(binary)
+    except AgentBoxError as exc:
+        message = str(exc)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        pass
-    raise ProviderFailure(f"Managed roles require MiniMax Code {mcode.VERSION} on the host PATH",
-                          "unavailable", stage="preflight")
+        message = mcode.version_error("version probe failed during executable lookup", workspace=False)
+    raise ProviderFailure(message, "unavailable", stage="preflight")
 
 
 def role_environment(private, env):

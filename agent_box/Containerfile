@@ -496,9 +496,9 @@ RUN --mount=type=cache,id=agent-box-npm,target=/root/.npm \
 # Keep the pinned CLI in an image-owned prefix outside npm's global update path.
 RUN --mount=type=cache,id=agent-box-npm,target=/root/.npm \
     set -eux; \
-    version=0.8.8; \
+    version=0.8.9; \
     curl -fsSL --retry 3 "https://registry.npmjs.org/@minimax-ai/code/-/code-${version}.tgz" -o /tmp/mcode.tgz; \
-    echo "4ba008f0586aaa9a8456a9af0733662475a1f15a3609ab5647e7a0aa4497f6c267100e9486ba456aa6f8d0ea833ebc96bba8eab633b54cb47131e5663430858f  /tmp/mcode.tgz" | sha512sum -c -; \
+    echo "6b49e1fb3631e6fdc3a1195839bda2f5e3e07bac78f2397831c8776a54cc1384e9ffc77fdaa8546da57f3ffefda51e982cd766a12b55110f6f83980ab106ce9a  /tmp/mcode.tgz" | sha512sum -c -; \
     npm install --global --prefix /opt/agent-box-mcode --registry https://registry.npmjs.org/ \
         --include=optional --ignore-scripts=false --allow-scripts=@minimax-ai/code,better-sqlite3 \
         /tmp/mcode.tgz; \

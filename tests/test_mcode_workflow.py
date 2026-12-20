@@ -149,7 +149,8 @@ class MiniMaxTests(unittest.TestCase):
         self.assertEqual(mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, set(), meta), b"Verdict: PASS")
         self.assertEqual(meta["usage"]["input_tokens"], 12)
         self.assertNotIn("private", str(meta))
-        for i, change in [(0, {"schemaVersion": True}), (2, {"sequence": 4}), (3, {"turnId": "other"}),
+        for i, change in [(0, {"schemaVersion": True}), (0, {"schemaVersion": 2}),
+                          (2, {"sequence": 4}), (3, {"turnId": "other"}),
                           (3, {"item": dict(id="a", type="tool_call", toolCall=dict(name="task"))}),
                           (5, {"type": "turn.failed"}), (6, {"result": dict(rows[-1]["result"], model={})}),
                           (6, {"result": dict(rows[-1]["result"], output="other")})]:
@@ -1307,28 +1308,76 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertEqual(binary, str(tools / "mcode"))
                 self.assertNotIn("MISE_DATA_DIR", env)
 
+    def test_missing_minimax_explains_the_installation_before_preflight(self):
+        """Selection can filter out the only CLI before the role gets to probe it."""
+        from agent_box import runtime
+
+        conf = config.Config()
+        conf.workflow.scout.models = [candidate("mcode", "minimax/MiniMax-M4", "low")]
+        for workspace, remedy in ((False, "@minimax-ai/code"), (True, "agent-box build")):
+            with (self.subTest(workspace=workspace), patch.object(runtime, "inside_box", return_value=workspace),
+                  patch.object(runtime, "KEEPER_PATH", Path(__file__)),
+                  patch.object(workflow, "usage_snapshot", return_value={}),
+                  patch.object(workflow.shutil, "which", return_value=None),
+                  self.assertRaisesRegex(AgentBoxError, "MiniMax Code is missing.*0.8.8.*" + remedy)):
+                workflow.candidates(conf, "scout", None)
+
     def test_host_role_checks_the_resolved_version_before_account_access(self):
         """An unsupported executable gets neither role instructions nor credentials."""
+        from agent_box import runtime
+
         route = parse_spec("--scout", "mcode@fixture:org/model:high")[0]
+        review = dict(candidate("mcode", "minimax/MiniMax-M4", "low"),
+                      fallbacks=[candidate("codex", "alternative", "high")])
         conf = config.Config()
         conf.agents.external_apis = connection()
-        with tempfile.TemporaryDirectory() as tmp:
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(runtime, "inside_box", return_value=False),
+              patch.object(runtime, "runtime_config_base", return_value=conf)):
             root = Path(tmp)
             tool = root / "mcode"
-            for version in ("0.8.5", "0.8.8"):
-                private = root / version
-                private.mkdir()
-                tool.write_text('#!/bin/sh\n[ "$1" = --version ] && [ -z "$AGENT_BOX_EXTERNAL_API_KEY$SECRET" ] || exit 1\n'
-                                f'echo {version}\n')
-                tool.chmod(0o700)
-                env = dict(PATH=tmp, SECRET="private", AGENT_BOX_EXTERNAL_API_KEY="previous")
-                if version == "0.8.5":
-                    with self.assertRaisesRegex(provider_runner.ProviderFailure, "0.8.8"):
-                        mcode_launch.managed(route, "scout", conf, private, env, root, [])
-                    self.assertFalse((private / "profile/config.yaml").exists())
-                else:
-                    cmd, *_ = mcode_launch.managed(route, "scout", conf, private, env, root, [])
-                    self.assertEqual(cmd[0], str(tool))
+            fallback = root / "codex"
+            fallback.write_text("#!/bin/sh\nexit 1\n")
+            fallback.chmod(0o700)
+            env = dict(PATH=tmp, SECRET="private", AGENT_BOX_EXTERNAL_API_KEY="previous")
+            for version, code, problem in (
+                (None, 0, "missing"),
+                ("0.8.5", 0, "0.8.5 is too old"),
+                ("0.7.10", 0, "0.7.10 is too old"),
+                ("0.9.0", 0, "0.9.0 is incompatible"),
+                ("private-output", 0, "malformed"),
+                ("0.8.9", 1, "probe failed (exit 1, reported 0.8.9)"),
+                ("0.8.8", 0, None),
+                ("0.8.9", 0, None),
+                ("0.8.10", 0, None),
+            ):
+                with self.subTest(version=version, code=code):
+                    private = root / f"{version}-{code}"
+                    private.mkdir()
+                    if version:
+                        tool.write_text('#!/bin/sh\n[ "$1" = --version ] && '
+                                        '[ -z "$AGENT_BOX_EXTERNAL_API_KEY$SECRET" ] || exit 2\n'
+                                        f'echo {version}\nexit {code}\n')
+                        tool.chmod(0o700)
+                    with patch.dict(os.environ, env, clear=True):
+                        selected, failures = workflow.managed_review_route(review)
+                    if problem:
+                        self.assertEqual(selected["provider"], "codex")
+                        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                            mcode_launch.managed(route, "scout", conf, private, env, root, [])
+                        self.assertTrue(caught.exception.before_work)
+                        self.assertEqual(caught.exception.category, "unavailable")
+                        message = str(caught.exception)
+                        self.assertEqual(failures[0]["reason"], message)
+                        for detail in (problem, "0.8.8", "0.8.x", "@minimax-ai/code", "host PATH"):
+                            self.assertIn(detail, message)
+                        self.assertNotIn("private-output", message)
+                        self.assertNotIn("agent-box build", message)
+                        self.assertFalse((private / "profile/config.yaml").exists())
+                    else:
+                        self.assertEqual(selected["provider"], "mcode")
+                        self.assertEqual(failures, [])
+                        cmd, *_ = mcode_launch.managed(route, "scout", conf, private, env, root, [])
+                        self.assertEqual(cmd[0], str(tool))
 
     def test_scoped_script_must_explicitly_request_execution(self):
         """Ordinary new files stay private, while an executable can be created, edited and demoted."""
@@ -3591,7 +3640,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
         bin_dir.mkdir()
         model = dict(providerId="custom_provider:agentbox", providerKind="custom", modelId="org/model",
                      protocol="openai-completions", providerSource="custom_provider", variant="thinking")
-        version = "import sys\nif sys.argv[1:] == ['--version']: print('0.8.8'); sys.exit()\n"
+        version = "import sys\nif sys.argv[1:] == ['--version']: print('0.8.10'); sys.exit()\n"
         answer = "sys.stdout.buffer.write(" + repr(stream(events(model, "Verdict: PASS"))) + ")"
         for name, script in (("claude", "open('change', 'w').write('done')\nprint('{\u0022result\u0022:\u0022Edited\u0022}')"),
                              ("mcode", version + answer)):

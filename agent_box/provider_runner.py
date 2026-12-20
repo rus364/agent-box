@@ -966,7 +966,6 @@ def preflight(route):
             check_model_effort(config, route)
         except AgentBoxError as exc:
             raise ProviderFailure(str(exc), 'unsupported') from None
-    from .mcode import managed_binary
     from .external_launch import builtin_environment
     env = builtin_environment(os.environ)
     if route["provider"] == "agy":
@@ -986,8 +985,6 @@ def preflight(route):
             raise ProviderFailure("Cannot prepare private Antigravity version or workspace mount check",
                                   "configuration", stage="preflight") from None
         return
-    if not shutil.which(managed_binary(route["provider"]), path=coordinator_path(env)):
-        raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
     if route["provider"] == "mcode":
         from .mcode_launch import role_environment
         from .runtime import provider_transport_environment, runtime_config_base
@@ -999,6 +996,8 @@ def preflight(route):
             raise
         except (OSError, AgentBoxError):
             raise ProviderFailure("Cannot prepare MiniMax version probe", "configuration", stage="preflight") from None
+    elif not shutil.which(route["provider"], path=coordinator_path(env)):
+        raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
 
 
 def build_command(route, role, root, result_path, read_paths=()):

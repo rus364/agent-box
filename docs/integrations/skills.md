@@ -6,8 +6,9 @@ them into the shared tree `~/.agents/skills` (override with
 that tree is also linked into `~/.claude/skills`, so host and container agents
 read one copy.
 
-MiniMax Code 0.8.8 reads `~/.agents/skills` and workspace `AGENTS.md`
-directly. Keep external skill discovery enabled in its settings. With a
+[MiniMax Code 0.8.x starting at 0.8.8](minimax.md#managed-workflow-roles)
+reads `~/.agents/skills` and workspace `AGENTS.md` directly.
+Keep external skill discovery enabled in its settings. With a
 custom `AGENT_BOX_AGENTS_DIR`, agent-box links each shared skill into the
 selected MiniMax profile during host and box sessions. Each process
 resolves those temporary links through its own open skills directory
@@ -20,7 +21,7 @@ directory against the host selection before it starts. If a running box
 has a missing or stale mount, finish its sessions and run `agent-box stop`
 before relaunching with the required mounts.
 The MiniMax process receives the current launch's `AGENT_BOX_AGENTS_DIR`.
-MiniMax 0.8.8 filters the environment of command hooks. A `Stop` hook
+MiniMax Code 0.8 filters the environment of command hooks. A `Stop` hook
 cannot rely on inheriting this variable or `MINIMAX_DATA_DIR`.
 The links can look broken in another process and are removed after the
 last session exits.

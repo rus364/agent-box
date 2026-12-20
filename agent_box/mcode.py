@@ -10,7 +10,10 @@ from typing import NamedTuple
 from .errors import AgentBoxError
 from .paths import CONTAINER_MCODE_ROOT, expand_user
 
-VERSION = "0.8.8"
+MIN_VERSION = (0, 8, 8)
+IMAGE_VERSION = "0.8.9"
+VERSION_REQUIREMENT = (f"{'.'.join(map(str, MIN_VERSION))} or newer in the "
+                       f"{MIN_VERSION[0]}.{MIN_VERSION[1]}.x line")
 # Pinned local catalog. provider list --json reports no models for built-in accounts.
 BUILTIN_MODELS = ("minimax/MiniMax-M4", "minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M3")
 EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
@@ -305,30 +308,78 @@ def managed_binary(provider):
     return provider
 
 
-def version_command():
-    """Project preloads must not affect the installed image version."""
-    return f"/usr/bin/env -i PATH=/usr/bin:/bin {shlex.quote(BINARY)} --version"
+def version_status(text: str) -> str:
+    """Patch releases can share a CLI contract. A new line needs fresh evidence."""
+    parts = text.split(".")
+    if len(parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]{0,8}", part) for part in parts):
+        return "malformed"
+    version = tuple(map(int, parts))
+    if version < MIN_VERSION:
+        return "too_old"
+    return "compatible" if version[:2] == MIN_VERSION[:2] else "incompatible"
 
 
-def check_image(container=None, cwd=None):
-    """Probe inside the admitted box and capture its clean environment before tmux."""
-    if container is None and managed_binary("mcode") == BINARY:
-        check_local_image_mounts()
-    error = (f"Workspace needs MiniMax Code {VERSION}. Run agent-box build, then "
-             "stop the workspace with agent-box stop after saving active sessions and relaunch.")
+def version_error(problem, *, workspace):
+    remedy = ("Run agent-box build on the host, save active sessions, run agent-box stop and relaunch."
+              if workspace else "Install a compatible @minimax-ai/code on the host PATH.")
+    name = "Workspace MiniMax Code" if workspace else "MiniMax Code"
+    return f"{name} {problem}. Requires {VERSION_REQUIREMENT}. {remedy}"
+
+
+def _checked_version(raw, returncode, *, workspace):
+    # Failure reasons are saved. Never copy arbitrary CLI output into them.
+    version = raw.strip().decode("ascii", errors="replace")
+    status = version_status(version)
+    if returncode:
+        reported = f", reported {version}" if status != "malformed" else ""
+        problem = f"version probe failed (exit {returncode}{reported})"
+        if returncode == 127 and not raw:
+            problem += ". Check for a missing CLI or Node"
+    elif status == "malformed":
+        problem = "returned malformed --version output"
+    elif status == "too_old":
+        problem = f"{version} is too old"
+    elif status == "incompatible":
+        problem = f"{version} is incompatible"
+    else:
+        return version
+    raise AgentBoxError(version_error(problem, workspace=workspace))
+
+
+def probe_version(binary, *, env, cwd=None, workspace=False):
+    try:
+        probe = subprocess.run([binary, "--version"], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=15)
+    except FileNotFoundError:
+        raise AgentBoxError(version_error("is missing", workspace=workspace)) from None
+    except (OSError, subprocess.SubprocessError):
+        raise AgentBoxError(version_error("version probe failed", workspace=workspace)) from None
+    return _checked_version(probe.stdout, probe.returncode, workspace=workspace)
+
+
+def probe_image(container=None, cwd=None):
+    """Capture the pane baseline first so malformed version output cannot inject environment entries."""
     prefix = ["podman", "exec", f"--workdir={cwd}", container] if container else []
     try:
         probe = subprocess.run(
             [*prefix, "/bin/sh", "-c",
-             f'version=$({version_command()}) && [ "$version" = "$1" ] && exec /usr/bin/env -0',
-             "agent-box", VERSION],
+             "/usr/bin/env -0 && printf '\\0' && "
+             f"exec /usr/bin/env -i PATH=/usr/bin:/bin {shlex.quote(BINARY)} --version"],
             # Local probes start inside the box. Only the host-side Podman
             # invocation needs its normal environment and returns a pane baseline.
             **({} if container else {"env": {"PATH": os.defpath}}),
             stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise AgentBoxError(f"Could not check MiniMax Code in the workspace: {exc}") from exc
-    if probe.returncode or not probe.stdout.endswith(b"\0"):
-        raise AgentBoxError(error)
-    return dict(os.fsdecode(item).split("=", 1) for item in probe.stdout.split(b"\0") if item)
+    except (OSError, subprocess.SubprocessError):
+        raise AgentBoxError(version_error("version probe failed", workspace=True)) from None
+    environment, separator, raw = probe.stdout.partition(b"\0\0")
+    if not separator:
+        raise AgentBoxError(version_error("workspace probe failed", workspace=True))
+    version = _checked_version(raw, probe.returncode, workspace=True)
+    return version, dict(os.fsdecode(item).split("=", 1) for item in environment.split(b"\0") if item)
+
+
+def check_image(container=None, cwd=None):
+    if container is None and managed_binary("mcode") == BINARY:
+        check_local_image_mounts()
+    return probe_image(container, cwd)[1]

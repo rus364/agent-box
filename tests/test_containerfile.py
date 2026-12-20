@@ -252,6 +252,20 @@ class GitLabCliTests(unittest.TestCase):
                     self.assertFalse(installed.exists())
 
 
+class MiniMaxCliTests(unittest.TestCase):
+    def test_image_verifies_the_exact_release_before_accepting_the_cli(self):
+        """A compatible patch alone cannot establish which tarball the image installed."""
+        from agent_box import mcode
+
+        layer = next(part for part in containerfile_text().split("\n\n") if "@minimax-ai/code/-/" in part)
+        self.assertIn(f"version={mcode.IMAGE_VERSION};", layer)
+        self.assertEqual(mcode.version_status(mcode.IMAGE_VERSION), "compatible")
+        self.assertIn("code-${version}.tgz", layer)
+        self.assertRegex(layer, r'echo "[0-9a-f]{128}  /tmp/mcode.tgz" \| sha512sum -c -')
+        self.assertLess(layer.index("sha512sum -c -"), layer.index("npm install"))
+        self.assertIn('test "$(mcode --version)" = "$version"', layer)
+
+
 class AntigravityCliTests(unittest.TestCase):
     def test_release_manifest_selects_architecture_and_verifies_payload(self):
         """Only verified Linux artifacts may reach the image-owned install prefix."""

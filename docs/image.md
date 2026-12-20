@@ -74,11 +74,17 @@ use writer locks; a later write removes abandoned files older than one day in th
 same directory, preserving active writers. These are internal retention rules,
 not cleanup of installed tools, workflow evidence or user project data.
 
-MiniMax Code is pinned to `@minimax-ai/code@0.8.8`. The build verifies the
-tarball SHA-512 and installs the CLI and native SQLite dependency in a
-root-owned prefix. The launcher uses the image's Node.js even in projects
-with their own Node version. Launches that admit MiniMax cannot mount over the MiniMax
-wrappers in `/usr/local/bin`, `/usr/bin/node` or `/opt/agent-box-mcode`.
+The build pins `@minimax-ai/code@0.8.9`, verifies the tarball SHA-512,
+installs the CLI and native SQLite dependency in a root-owned prefix and
+checks the exact installed version. Workspace admission and `agent-box doctor`
+accept [MiniMax Code 0.8.x starting at 0.8.8](integrations/minimax.md#managed-workflow-roles).
+A compatible patch requires no rebuild. Running boxes keep their original
+launcher. To pick up a new compatibility rule, save active sessions, run
+`agent-box stop` and relaunch.
+
+The launcher uses the image's Node.js even in projects with their own Node
+version. Launches that admit MiniMax cannot mount over the MiniMax wrappers
+in `/usr/local/bin`, `/usr/bin/node` or `/opt/agent-box-mcode`.
 Choose a narrower project or mount if a parent directory overlaps them.
 To adopt a new pin, run `agent-box build` and
 restart the workspace after saving active sessions. Check `agent-box doctor`

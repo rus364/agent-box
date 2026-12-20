@@ -33,6 +33,9 @@ path. Native `--host` launches always retain their own permission settings.
 
 See the [integration matrix and verification notes](integrations/minimax.md)
 for browser access, status, notifications, recovery and troubleshooting.
+Workspace launches, [managed roles](integrations/minimax.md#managed-workflow-roles)
+and native scouts support MiniMax Code 0.8.x starting at 0.8.8. A compatible
+host update requires no workspace rebuild.
 
 Run `agent-box mcode login --region global --no-browser` and follow the device
 verification instructions in your terminal. Keep the link and code private.
@@ -61,7 +64,7 @@ For a shared account, explicitly mount a dedicated directory on a filesystem
 that supports hard links and select it on each launch. Include the mount
 when creating the box. An explicit data directory overrides profile selection.
 Use the same database on the host and in a box **in turn**. MiniMax Code
-0.8.8 checks ownership by process ID. A process in another PID namespace
+0.8 checks ownership by process ID. A process in another PID namespace
 can mistake an active turn for an abandoned one and cancel it. Agent-box
 refuses that second launch until the first group exits. You can run
 several sessions on one host or in one box, or use separate data directories
