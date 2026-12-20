@@ -144,15 +144,20 @@ Hook removal only ever touches agent-box's own commands.
 ## Commands
 
 ```bash
-python3 tests/run_suite.py              # full suite; isolated paths, no outer PTY
+python3 tests/run_suite.py                        # full suite in parallel, no outer PTY
 python3 -m agent_box selftest                     # fast, no Podman
 uvx ruff check --select E4,E9,F agent_box/ tests/   # what CI lints
 python3 -m agent_box config show                  # inspect the live config, tokens redacted
 ```
 
-The runner uses unittest discovery, temporary state/integration paths and piped
-stdio. For focused runs: `python3 tests/run_suite.py discover -s tests -p test_browser.py`.
-Test modules import each other by bare name, so keep discovery.
+By default the runner starts the largest test modules first, with one worker
+per CPU. Set `AGENT_BOX_TEST_JOBS` to override the worker count. Use
+`AGENT_BOX_TEST_JOBS=1` to run serially. Each module gets its own child process,
+temporary state and integration paths, and piped stdio.
+
+Explicit arguments still run in one child, for example
+`python3 tests/run_suite.py discover -s tests -p test_browser.py`.
+Keep unittest discovery so test modules can import each other by bare name.
 
 ## Gotchas
 
