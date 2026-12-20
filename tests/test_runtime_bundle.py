@@ -186,4 +186,8 @@ class BundleVersionTests(unittest.TestCase):
             with mock.patch.object(metadata, "version", side_effect=metadata.PackageNotFoundError):
                 self.assertEqual(runtime_bundle.package_version(bundle), "9.8.7")
                 self.assertIsNone(runtime_bundle.package_version(Path(temp)))
+            with mock.patch.object(metadata, "version", return_value="9.8.7"):
+                # Box reuse and Herdr admission compare these digests.
+                self.assertEqual(runtime_bundle.identity(PACKAGE_ROOT), runtime_bundle.identity(bundle))
+                self.assertEqual(bundle.parent.name, runtime_bundle.identity(bundle))
 

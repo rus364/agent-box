@@ -152,8 +152,16 @@ def _digest(files) -> str:
     return digest.hexdigest()
 
 
+def _inventory(package: Path):
+    """One ordered file set for an installed package and its bundle, release version included."""
+    files = {relative: content for relative, content in _files(package) if relative != Path(VERSION_FILE)}
+    if version := package_version(package):
+        files[Path(VERSION_FILE)] = version.encode() + b"\n"
+    return sorted(files.items())
+
+
 def identity(package: Path) -> str:
-    return _digest(_files(package))
+    return _digest(_inventory(package))
 
 
 VERSION_FILE = "_version.txt"
@@ -173,9 +181,7 @@ def package_version(package: Path) -> str | None:
 
 def prepare(package: Path, root: Path, *, managed: bool = False) -> Path:
     """Publish a complete copy atomically; never replace a live directory inode."""
-    files = [item for item in _files(package) if item[0] != Path(VERSION_FILE)]
-    if version := package_version(package):
-        files.append((Path(VERSION_FILE), version.encode() + b"\n"))
+    files = _inventory(package)
     destination = root / _digest(files)
     root.mkdir(parents=True, exist_ok=True)
     fd = os.open(root.parent / ".bundles.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)

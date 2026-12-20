@@ -908,6 +908,9 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(cleanup._inaccessible_file_origin(self.root, str(origin)))
         with patch.object(cleanup.os, 'access', side_effect=lambda path, mode: not mode & os.X_OK):
             self.assertTrue(cleanup._inaccessible_file_origin(self.root, str(origin)))
+        # An untraversable ancestor raises on Python before 3.14 instead of answering False.
+        with patch.object(cleanup.Path, 'is_dir', side_effect=PermissionError):
+            self.assertTrue(cleanup._inaccessible_file_origin(self.root, str(origin)))
 
     def test_transport_failure_preserves_remote_and_retry_uses_fresh_proof(self):
         """A failed query for a visible origin remains an error even inside a box."""

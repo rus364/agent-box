@@ -71,6 +71,9 @@ def _inaccessible_file_origin(root, url):
         # Git must also search an origin directory; a box can lack the host's groups.
         path = Path(root) / url
         return not os.access(path, os.R_OK | (os.X_OK if path.is_dir() else 0))
+    except PermissionError:
+        # An ancestor the box cannot traverse hides the origin just the same.
+        return True
     except ValueError:
         # A malformed URL is still a Git error, even inside a box.
         return False
