@@ -48,11 +48,12 @@ off by default. A project can override it with `workflow.worktrees`.
 Use `agent-box workflow begin TASK --worktree` or
 `agent-box workflow resume TASK --worktree` from any checkout in the Git
 family or one of its subdirectories. Plain `begin` uses the current checkout.
+From another task's managed worktree with worktrees enabled, it defaults to
+`--worktree`. A detached or rebranched managed checkout stays reserved.
 If a child's parent branch is checked out elsewhere, plain `begin` starts the
 child from the parent ref and switches directly to the child branch.
-A registered checkout under the managed worktree directory is reserved even
-with a detached HEAD or a different branch. For another task, plain `begin`
-gives the main checkout path and suggests `--worktree`.
+In an ordinary checkout Git carries unrelated untracked files across the
+switch. Tracked changes and files Git would overwrite still block it.
 
 Run `validate`, `approve`, `review` (including `--result`), `review-result`,
 `review-budget`, `sync`, `delegate`, `finish`, `pr` and `land` from any checkout
@@ -116,12 +117,13 @@ switches the clean checkout to the base. Lifecycle, assignment and
 dependencies stay as they were. Pass `--push` to publish and verify the
 checkpoint or `--no-push` to preserve it locally.
 
-Cancellation and a crash leave the checkout and branch in place. A managed
-worker can retain the work lock after its launcher exits. If the error names a
-worker PID that is still running, wait for it or stop it. Once the lock clears,
-inspect the files and branches, then run `agent-box workflow resume
-TASK` to reuse the managed checkout or add `--worktree` to recreate a missing
-one from verified work. After a failed pause, check Git and the journal
+A work lock in the task checkout blocks pause.
+A worker in a related checkout can leave uncommitted edits outside the
+checkpoint. Check any warnings and wait for the worker to finish.
+A managed Codex worker normally exits within seconds after its launcher dies.
+Once the lock clears, inspect the files and branches, then run
+`agent-box workflow resume TASK` to reuse the managed checkout or add
+`--worktree` to recreate a missing one from verified work. After a failed pause, check Git and the journal
 before retrying because publication or the comment may already have succeeded.
 
 ## How work flows
@@ -179,6 +181,11 @@ branch, including one adopted from an origin tracking ref, `branch_start` is
 null and `task_branch_head` gives its commit. These observations use the
 checkout's local and tracking refs.
 
+After `tracker claim TASK`, use ordinary `workflow begin TASK` if the task
+is In progress, assigned only to you and has no branch or workflow evidence.
+For interrupted work, check ownership and existing work before using
+`workflow begin TASK --resume`.
+
 If a task's recorded root differs from its tracker root and its branch lacks
 the selected parent's tip, both resume commands stop before claiming or switching.
 Inspect reports the reason in `resume_blocker` and still shows the diff when available.
@@ -196,6 +203,11 @@ approval are recorded for the exact head and base commits. A new commit or a
 moved base retires them; editing the task description does not. Put every
 decision that matters into the task description, because that is what the
 reviewer reads — never comments or conversation.
+
+Start validation in a clean checkout. An exit code of zero records success
+if tracked files, the task head and the base fingerprint stay unchanged.
+Validation lists up to ten untracked outputs in a warning. Inspect and move
+or remove those outputs before the next clean-tree check.
 
 Workflow Git operations and validation commands ignore local `git replace`
 overrides and `info/grafts`. The review patch, source reads and ancestry checks use the
@@ -265,8 +277,8 @@ documentation edits when `docs` is a directory. End a new directory
 with `/`, for example `--write-path docs/`. Other new paths and existing
 files grant only the exact file, even after a move or deletion.
 Use `--write-path .` only for project-wide work.
-Explicit write paths require managed execution. Omit `--native` when
-supplying them. Every candidate uses the same file tools, including
+Explicit write paths select managed execution even with `--native`.
+Every candidate uses the same file tools, including
 fallbacks. Without a path grant, ordinary Codex and Claude Code worker
 launches retain their existing tools.
 
@@ -413,7 +425,9 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   and effort unpinned. To restore a missing or stale profile, move any custom
   profile aside, run `agent-box config apply` and start a new session. You can
   also configure reviewer candidates. Outside a detected session, pass
-  `--provider codex|claude`. The sync agent needs a configured model list.
+  `--native --provider codex|claude`. For delegate, review and sync, a
+  standalone `--provider` is ignored with a warning. Keep it on
+  `review --result` to identify the reviewer. Sync needs a configured model list.
 
   Agent-box Codex reviewer profiles and managed review commands disable automatic
   memories. Native review trusts the role loaded by the active Codex session.
@@ -956,7 +970,8 @@ branch protection and reviewed scope still determine whether it can land.
 **Local.** `workflow land PARENT merge` fast-forwards the local base to the
 accepted head and, with `auto_push` on, pushes exactly that commit to origin
 before marking the parent Done. All review rounds are local, and publication
-updates only the origin base branch.
+updates only the origin base branch. An explicit `--method merge` also
+fast-forwards. Local mode cannot squash or rebase.
 
 From separate task checkouts, subtask finish and local land can advance the
 target branch without switching the task checkout. They fast-forward an
@@ -970,8 +985,9 @@ an otherwise fast-forwardable base checkout, `auto_push` lets the command
 publish the accepted head and report that the local base is behind. If the
 local base diverged after acceptance while origin still points to the reviewed
 fork, `auto_push` publishes the accepted head too, leaves the local branch
-untouched and asks you to reconcile it. With publication off, landing stops in
-both cases.
+untouched and asks you to reconcile it. Run `git fetch origin` before
+reconciling the local base, including after an interrupted `land merge`.
+With publication off, landing stops in both cases.
 
 Inspect before reviewing the parent. Both local inspect commands use the
 default branch recorded directly in `refs/remotes/origin/HEAD`. Other online
@@ -1361,10 +1377,12 @@ even an incorrect Done status cannot authorize deleting unmerged commits.
 Resume reads live origin and reuses existing local/remote branches, including
 in a fresh clone. It refuses missing work, stale-only tracking refs, diverged
 history and foreign ownership instead of recreating a branch from the base.
-It claims the task through the normal begin path; a task deliberately deferred
-to Backlog first needs your decision to return it to Ready. Read its journal
-and run `workflow inspect` afterwards: review and validation evidence remains
-valid only for its recorded scope. Handle any returned plan sync request.
+If untracked files block a plain resume, preserve them or use
+`workflow resume TASK --worktree` with worktrees enabled and the task branch free.
+Resume claims the task through the normal begin path. A task deliberately
+deferred to Backlog first needs your decision to return it to Ready. Read
+its journal and run `workflow inspect` afterwards. Review and validation evidence
+remains valid only for its recorded scope. Handle any returned plan sync request.
 
 ## When something goes wrong
 

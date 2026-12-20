@@ -925,6 +925,13 @@ class ReviewWorkflowTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "pass them with --result"):
             self.run_workflow("review", "1", "--native", "--model", "m")
 
+    def test_provider_without_native_does_not_redirect_a_managed_review(self):
+        """Only a native request or answer needs the supplied reviewer CLI."""
+        with patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())):
+            result = self.run_workflow("review", "1", "--provider", "codex", "--managed")
+        self.assertEqual((result["route"]["provider"], result["verdict"]), ("claude", "PASS"))
+        self.assertIn("Ignoring --provider", result["warnings"][0])
+
     def test_a_native_round_is_refused_where_the_sessions_route_is_managed(self):
         """A same-named profile of a later candidate is a fallback; spawning it skipped the preferred reviewer.
 
@@ -939,8 +946,6 @@ class ReviewWorkflowTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "--provider codex differs from this claude session"):
             self.native_round("--provider", "codex")
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
-        with self.assertRaisesRegex(AgentBoxError, "pass it with --native or --result"):
-            self.run_workflow("review", "1", "--provider", "claude")
         self.run_as(None)
         with self.assertRaisesRegex(AgentBoxError, "Cannot tell this session's CLI; name it with --provider"):
             self.native_round()

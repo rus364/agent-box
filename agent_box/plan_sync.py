@@ -565,8 +565,6 @@ def tracker_scope(root, binding, adapter):
 
 def run(root, binding, adapter, config, task, event="manual", *, native=False, managed=False, result_file=None,
         reconcile_file=None, provider=None):
-    if provider and not native:
-        raise AgentBoxError("--provider names the session of a native run; pass it with --native")
     operation = ("plan sync reconcile" if reconcile_file is not None else
                  "plan sync result" if result_file is not None else "plan sync")
     with task_lock(root, task.id, operation) as sync_fds:

@@ -1135,7 +1135,14 @@ class LocalLandTests(LandingCase):
         result = self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
         self.assertEqual(result["merge"]["head"], task_head)
 
-    def test_local_mode_rejects_pull_requests_and_merge_methods_without_github(self):
+    def test_local_merge_method_preserves_fast_forward_semantics(self):
+        """Spelling out merge must still land exactly the accepted commit without a merge commit."""
+        result = self.operate("merge", method="merge")
+        self.assertIn("fast-forward", result["warnings"][0])
+        self.assertEqual(gw.local_branch_head(self.root, "main"), self.saved["head"])
+        self.assertEqual(result["state"], "Done")
+
+    def test_local_mode_rejects_pull_requests_and_squash_without_github(self):
         """Local landing is fast-forward only, and a cloud reviewer has no pull request to answer in."""
         from agent_box import local_workflow
         with patch("agent_box.github_workflow.gh") as github:
@@ -1239,6 +1246,7 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.current_branch(self.root), self.info["branch"])
         self.assertEqual(self.remote_head(), self.saved["head"])
         self.assertIn("diverged", result["warnings"][0])
+        self.assertRegex(result["warnings"][0], "git fetch origin.*Reconcile the local base")
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
         self.parent.state = "Done"

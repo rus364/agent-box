@@ -204,6 +204,19 @@ class PauseTests(WorkflowCase):
         self.assertEqual(result['local']['status'], 'error')
         self.assertEqual(gw.local_branch_head(self.root, self.branch), self.head)
 
+    def test_resume_with_untracked_work_offers_a_separate_checkout(self):
+        """A draft in the base checkout must survive recovery without blocking the isolated retry."""
+        self.stop('--no-push')
+        draft = self.root / 'draft'
+        draft.write_text('keep')
+        self.config.workflow.worktrees = True
+        with self.assertRaisesRegex(AgentBoxError, 'draft.*workflow resume 1 --worktree'):
+            self.run_workflow('resume', '1')
+        result = self.run_workflow('resume', '1', '--worktree')
+        self.assertEqual(result['branch'], self.branch)
+        self.assertEqual(gw.current_branch(self.root), 'main')
+        self.assertEqual(draft.read_text(), 'keep')
+
     def test_resume_keeps_the_same_branch_and_existing_acceptance(self):
         """An unchanged checkpoint retains its evidence; resume itself must not bless a changed scope."""
         saved = accepted_evidence(self.root, self.task, review={'verdict': 'PASS'})

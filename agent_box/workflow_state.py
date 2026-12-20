@@ -347,11 +347,13 @@ def _locked_work_holder(path):
     return None
 
 
-def work_lock_holder(scope, common_dir, *, state=None):
-    """Report only a live reservation, even if an interrupted launcher left a note."""
+def work_lock_holder(scope, common_dir=None, *, state=None):
+    """Pass the common Git directory for managed checkouts, including missing ones."""
     state = state or WORKFLOW_STATE
-    key = managed_checkout_key(scope, common_dir)
-    return _locked_work_holder(scratch(state, key) / f".{_lock_path(state, scope, 'work').name}")
+    path = _lock_path(state, scope, "work")
+    if common_dir is not None:
+        path = scratch(state, managed_checkout_key(scope, common_dir)) / f".{path.name}"
+    return _locked_work_holder(path)
 
 
 def _contended_work_holder(path, fd, state, handoff_scope):
@@ -376,10 +378,11 @@ def _pid_namespace():
 
 
 def _work_contention_hint(note):
+    worker_hint = ("A managed Codex worker normally exits within seconds after its launcher dies. "
+                   "A worker may leave uncommitted edits. ")
     if not isinstance(note, dict):
-        return (". A managed worker can still hold the lock after its launcher exits. "
-                "Wait for the original execution if available. Once the lock is free, inspect the checkout "
-                "and reconcile any changes before delegating again.")
+        return (f". {worker_hint}Wait for the original execution if available. Once the lock is free, "
+                "inspect the checkout and reconcile any changes before delegating again.")
     task, operation = note.get("task"), note["operation"]
     activity = f"task {task} running {operation}" if isinstance(task, str) else f"operation {operation}"
     child = note.get("child_pid")
@@ -395,7 +398,8 @@ def _work_contention_hint(note):
     else:
         recovery = ""
     return (f". The lock is held by {activity} ({pids}). "
-            f"Wait for its command or managed worker to finish. {recovery}"
+            f"Wait for its command or managed worker to finish. "
+            f"{worker_hint if operation == 'delegate worker' else ''}{recovery}"
             "Once the lock is free, inspect the checkout and reconcile any changes before retrying.")
 
 

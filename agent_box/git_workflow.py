@@ -493,13 +493,17 @@ def worktree_changes(root, *, include_untracked=True):
     return output.removesuffix("\n").split("\n") if output else []
 
 
-def dirty_tree_reason(changes, *, include_untracked=True):
+def change_sample(changes):
     sample = "; ".join(line[:197] + "..." if len(line) > 200 else line for line in changes[:10])
     if len(changes) > 10:
         sample += f"; ... {len(changes) - 10} more"
+    return sample
+
+
+def dirty_tree_reason(changes, *, include_untracked=True):
     files = "tracked and untracked files" if include_untracked else "tracked files"
     return (f"This workflow operation requires a clean working tree ({files}). "
-            f"Commit intended changes or preserve unrelated work outside the working tree. Changes: {sample}")
+            f"Commit intended changes or preserve unrelated work outside the working tree. Changes: {change_sample(changes)}")
 
 
 def require_clean(root):
@@ -839,7 +843,9 @@ def plan_task_worktrees(root, branches, *, parent_branch=None):
         if ownership == "user-owned":
             if branch == parent_branch:
                 continue
-            raise AgentBoxError(f"Branch {branch} is occupied by a user-owned worktree at {path}")
+            raise AgentBoxError(f"Branch {branch} is occupied by a user-owned worktree at {path}. "
+                                "Continue there without --worktree, or preserve its changes and switch "
+                                "that checkout to another branch before retrying")
         if path is not None:
             paths[branch] = path
             continue
@@ -983,9 +989,9 @@ def switch_branch(root, branch, base, *, resume=False, existing_only=False, work
     if worktree is not None:
         _add_task_worktree(root, worktree, branch, source, tracking=remote and not local)
     elif source is None:
-        git(root, "switch", branch)
+        git(root, "switch", "--no-overwrite-ignore", branch)
     else:
-        git(root, "switch", "-c", branch, source)
+        git(root, "switch", "--no-overwrite-ignore", "-c", branch, source)
     if start:
         return {"branch": branch, "from_branch": base, "commit": head_sha(worktree or root)}
 

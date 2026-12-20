@@ -19,7 +19,7 @@ from agent_box import (
 from agent_box.config import Config, ScoutConfig, effective_config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import BINDING_FILE, Binding, binding_document, git_dir
-from agent_box.tracker.core import Task
+from agent_box.tracker.core import Task, TrackerError, claim
 from workflow_fixtures import (
     BINDING, answer, candidate, clone, install_profiles, managed_runner, patch_agent_homes, repository,
     routing_session, selected_route,
@@ -235,6 +235,70 @@ class ManagedWorktreeTests(unittest.TestCase):
                     self.dispatch("resume", "7", "--worktree")
             self.assertEqual(self.dispatch("resume", "7", "--worktree")["worktree"]["path"], str(target))
 
+    def test_plain_begin_from_a_managed_sibling_uses_a_separate_checkout(self):
+        """The first sibling's worker can keep editing while a plain begin isolates the second."""
+        first = self.child()
+        source = Path(self.begin(first.id)["worktree"]["path"])
+        other = self.child("9", "Other")
+        with workflow_state.lock(source, "work", operation="delegate worker", work_task=first.id):
+            (source / "draft").write_text("keep")
+            result = self.dispatch("begin", other.id, cwd=source)
+        target = Path(result["worktree"]["path"])
+        self.assertNotEqual(target, source)
+        self.assertEqual(gw.current_branch(target), gw.branch_name(other))
+        self.assertEqual(gw.current_branch(source), gw.branch_name(first))
+        self.assertEqual((source / "draft").read_text(), "keep")
+
+    def test_plain_begin_after_tracker_claim_starts_parent_and_child_once(self):
+        """A separate claim still allows first branch creation and records the child's original tip."""
+        child = self.child()
+        for task in (self.parent, child):
+            with self.subTest(task=task.id):
+                claim(self.adapter, task.id)
+                self.adapter.set_state.reset_mock()
+                preview = self.dispatch("inspect", task.id)
+                self.assertIn(f"workflow begin {task.id}", preview["next_step"])
+                self.assertNotIn("--resume", preview["next_step"])
+                result = self.dispatch("begin", task.id)
+                self.assertEqual(result["branch"], gw.branch_name(task))
+                self.assertEqual(result["branch_start"], preview["branch_start"])
+                self.adapter.set_state.assert_not_called()
+                with self.assertRaisesRegex(TrackerError, "--resume"):
+                    self.dispatch("begin", task.id)
+        saved = workflow.read_evidence(self.root, child)
+        self.assertTrue(workflow.unmoved_child(saved, gw.head_sha(self.root), self.parent.id))
+
+    def test_plain_begin_preserves_unrelated_untracked_files_and_refuses_collisions(self):
+        """Git can carry a draft across branches, but a path needed by the target must survive unchanged."""
+        self.commit(self.root, "target.txt", "committed")
+        gw.git(self.root, "switch", "-c", "other", "HEAD^")
+        draft = self.root / "draft"
+        draft.write_text("keep")
+        collision = self.root / "target.txt"
+        collision.write_text("mine")
+        with self.assertRaisesRegex(AgentBoxError, "target.txt"):
+            self.dispatch("begin", "7")
+        self.assertEqual(gw.current_branch(self.root), "other")
+        self.assertEqual(collision.read_text(), "mine")
+        (self.root / ".gitignore").write_text("target.txt\n")
+        with self.assertRaisesRegex(AgentBoxError, "target.txt"):
+            self.dispatch("begin", "7")
+        self.assertEqual(collision.read_text(), "mine")
+        collision.rename(self.directory / "saved")
+        result = self.dispatch("begin", "7")
+        self.assertEqual(result["branch"], gw.branch_name(self.parent))
+        self.assertEqual(collision.read_text(), "committed")
+        self.assertEqual(draft.read_text(), "keep")
+
+    def test_plain_begin_still_refuses_tracked_edits_before_claim(self):
+        """Unrelated tracked edits would contaminate the new branch even if Git could carry them."""
+        self.commit(self.root, "tracked", "original")
+        (self.root / "tracked").write_text("local change")
+        with self.assertRaisesRegex(AgentBoxError, "clean working tree.*tracked"):
+            self.dispatch("begin", "7")
+        self.assertEqual(self.parent.state, "Ready")
+        self.assertEqual(gw.current_branch(self.root), "main")
+
     def test_plain_begin_and_resume_preserve_the_managed_checkout_for_its_task(self):
         """An unrelated start gets the main checkout hint even when the managed checkout is locked."""
         task = self.child()
@@ -448,7 +512,7 @@ class ManagedWorktreeTests(unittest.TestCase):
     def test_occupied_branch_in_main_is_preserved(self):
         """Opting in cannot displace the user's current task checkout or claim the task."""
         gw.git(self.root, "switch", "-c", "ab/7-parent")
-        with self.assertRaisesRegex(AgentBoxError, "occupied by a user-owned worktree"):
+        with self.assertRaisesRegex(AgentBoxError, "occupied by a user-owned worktree.*without --worktree"):
             self.begin()
         self.assertEqual(gw.current_branch(self.root), "ab/7-parent")
         self.adapter.update.assert_not_called()
@@ -614,8 +678,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.head_sha(sibling_root), sibling_head)
 
         gw.git(sibling_root, "merge", "--no-edit", parent_branch)
-        with self.assertRaisesRegex(AgentBoxError, "Local validation for this head is missing"):
+        with self.assertRaisesRegex(AgentBoxError, "Local validation for this head is missing") as stale:
             self.dispatch("finish", sibling.id, cwd=sibling_root)
+        self.assertIn(f"workflow validate {sibling.id} --", str(stale.exception))
+        self.assertNotIn("switch to", str(stale.exception).lower())
         self.validate(sibling, sibling_root)
         with self.assertRaisesRegex(AgentBoxError, "fresh independent PASS"):
             self.dispatch("finish", sibling.id, cwd=sibling_root)
@@ -1009,7 +1075,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), str(self.root))
         self.assertEqual(gw.current_branch(other), "explore")
 
-    def test_unoccupied_task_branch_blocks_validation_and_review_before_execution(self):
+    def test_unoccupied_task_branch_names_the_switch_before_execution(self):
         """A clean unrelated checkout cannot supply evidence when the task branch is free."""
         self.dispatch("begin", "7")
         self.commit(self.root, "task.txt", "accepted work\n")
@@ -1018,8 +1084,12 @@ class ManagedWorktreeTests(unittest.TestCase):
         gw.git(self.root, "switch", "main")
         marker = self.directory / "validation-ran"
         command = (sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(marker))
-        for args in (("validate", "7", "--", *command), ("review", "7")):
-            with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "ab/7-parent"):
+        self.assertIn("git switch ab/7-parent", self.dispatch("inspect", "7")["next_step"])
+        for args in (("validate", "7", "--", *command), ("review", "7"), ("approve", "7", "--reason", "Accepted"),
+                     ("finish", "7"), ("land", "7", "inspect"), ("pr", "7", "--title", "Work", "--body-file", "body")):
+            self.config.workflow.merge_mode = "github" if args[0] == "pr" else "local"
+            self.config.credentials.github.token = args[0] == "pr"
+            with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "git switch ab/7-parent"):
                 self.dispatch(*args)
         self.assertFalse(marker.exists())
         self.assertEqual(workflow.read_evidence(self.root, self.parent), accepted)
@@ -1279,6 +1349,39 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.dispatch("review-budget", ident, "--reason", "user decision")
             self.assertIn(f"{target} names task 7 but holds branch ab/9-other", str(blocked.exception))
 
+    def test_pause_from_base_warns_about_worker_in_user_owned_task_checkout(self):
+        """The base's lock says nothing about edits a worker can still make on the task branch."""
+        branch = self.dispatch("begin", "7")["branch"]
+        gw.git(self.root, "switch", "main")
+        other = self.directory / "user checkout"
+        gw.git(self.root, "worktree", "add", other, branch)
+        command = ("pause", "7", "--reason", "Interrupted", "--resume-when", "Ready")
+        with workflow_state.lock(other, "work", handoff=True, operation="delegate worker", work_task="7"):
+            result = self.dispatch(*command)
+        warning, = result["warnings"]
+        self.assertIn(str(other), warning)
+        self.assertIn("uncommitted edits", warning)
+        self.assertEqual(gw.current_branch(other), branch)
+        self.assertFalse(self.dispatch(*command)["warnings"])
+
+    def test_pause_warns_about_parent_worker_and_preserves_own_checkout_lock(self):
+        """Only committed work is checkpointed while a related checkout has an independent writer."""
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        parent, _ = gw.task_worktree(gw.branch_name(self.parent), *gw.worktree_inventory(self.root))
+        command = ("pause", child.id, "--reason", "Interrupted", "--resume-when", "Ready")
+        with workflow_state.lock(target, "work", operation="delegate worker", work_task=child.id):
+            with self.assertRaisesRegex(workflow_state.BusyWorkflowLock, "uncommitted edits"):
+                self.dispatch(*command)
+        self.adapter.comment.assert_not_called()
+        with workflow_state.lock(parent, "work", operation="delegate worker", work_task=self.parent.id):
+            result = self.dispatch(*command)
+        warning, = result["warnings"]
+        self.assertIn(str(parent), warning)
+        self.assertIn("uncommitted edits", warning)
+        self.assertIn("inspect", warning)
+        self.assertEqual(result["preservation"], "local-only")
+
     def test_pause_and_plain_resume_route_to_the_child_even_after_disabling_creation(self):
         """An occupied base and parent stay checked out while the child is paused and resumed."""
         child = self.child()
@@ -1441,6 +1544,7 @@ class ManagedWorktreeTests(unittest.TestCase):
                 message = str(blocked.exception)
                 self.assertIn(f"task {self.parent.id} running delegate worker", message)
                 self.assertIn(f"launcher PID {os.getpid()}, child PID {worker.pid}", message)
+                self.assertIn("Codex worker normally exits within seconds", message)
                 self.assertIn(f"If the launcher has exited and child PID {worker.pid} is still running, "
                               "wait for it or stop it", message)
                 self.assertIn("inspect the checkout", message)

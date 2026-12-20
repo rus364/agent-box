@@ -192,7 +192,8 @@ class DeltaReviewTests(WorkflowCase):
             saved = workflow.evidence(self.root, self.task, workflow.scope_fingerprint(head, base))
             saved.update(head=head, base_head=base, validation={"exit": 0})
             workflow.save_evidence(self.root, self.task, saved)
-            self.assertTrue(workflow.acceptance_reasons(self.root, self.config.workflow.review, [self.task], saved, head))
+            self.assertTrue(workflow.acceptance_reasons(self.root, self.config.workflow.review, [self.task],
+                                                        saved, head, task_id=self.task.id))
             sync = self.config.workflow.sync
             sync.policy, sync.paths = "auto", ["auth/*"]
             self.assertTrue(plan_sync.decision(self.root, self.task, sync, "after")[0])

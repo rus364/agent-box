@@ -95,7 +95,7 @@ class ParentSubtaskBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.side_effect = lambda ident: {"7": parent, "8": child}[ident]
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, allow_claimed=False):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]
@@ -141,7 +141,7 @@ class FreshCloneBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.return_value = parent
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, allow_claimed=False):
                 starting = parent.state == "Ready"
                 parent.state, parent.assignees = "In progress", ["1"]
                 return parent, starting
@@ -172,7 +172,7 @@ class FreshCloneBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.side_effect = lambda ident: {"7": parent, "8": child}[ident]
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, allow_claimed=False):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]
@@ -242,7 +242,7 @@ class SubtaskIntegrationTests(unittest.TestCase):
             config.workflow.merge_mode = "local"
             config.workflow.auto_push = True
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, allow_claimed=False):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]
