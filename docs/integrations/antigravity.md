@@ -46,7 +46,8 @@ file, evidence or tracker tools. A worker needs `--write-path` grants and holds
 the checkout's exclusive managed-worker lock. A scout or reviewer has read
 tools. Sync may update descriptions and add journal comments through the
 bounded tracker tools. Shell, general file writes and child delegation are
-unavailable. A denied tool invalidates the result even at exit zero. For
+unavailable. A CLI permission refusal leaves a complete answer usable.
+An unauthorized tool step or unconfirmed write still invalidates the answer. For
 billing, model IDs, effort and fallback rules, see
 [managed Antigravity roles](workflow.md#managed-antigravity-roles).
 

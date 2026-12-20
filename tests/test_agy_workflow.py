@@ -79,6 +79,19 @@ class AntigravityResultTests(unittest.TestCase):
             read([early_error, active, done], dict(terminal, status="ERROR"), exit_code=1)
         self.assertFalse(failure.exception.before_work)
 
+    def test_refused_scoped_read_keeps_a_complete_response(self):
+        """A completed read refusal has no effects, and the CLI can still finish its turn."""
+        params = dict(ServerName="scope", ToolName="inspect_path", Arguments={"entry": "private"})
+        info = dict(name="call_mcp_tool", parameters=params)
+        start = dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="call_mcp_tool", tool_info=info)
+        answer = dict(step_type="agent_response", state="DONE", step_index=2)
+        terminal = dict(status="SUCCESS", response="Report", num_turns=1, usage=USAGE)
+        metadata = {}
+        data = events(steps=[start, dict(start, state="ERROR"), answer], result=terminal)
+        self.assertEqual(agy_result.final_message(data, 0, "", ROUTE["model"], "/private/work",
+                                                  {"inspect_path"}, metadata), b"Report")
+        self.assertEqual(metadata["provider_tool_issues"], [{"category": "operation_failed", "tool": "inspect_path"}])
+
     def test_tracker_failure_and_unfinished_tracker_step_keep_safe_evidence(self):
         """Terminal success can coexist with a failed allowed MCP operation."""
         params = dict(ServerName="scope", ToolName="tracker", Arguments={"task": "private-test-id"})
@@ -129,10 +142,9 @@ class AntigravityResultTests(unittest.TestCase):
                         permission_denials=denials)
         answer = dict(step_type="agent_response", state="DONE", step_index=1)
         metadata = {}
-        with self.assertRaises(provider_runner.ProviderFailure) as caught:
-            agy_result.final_message(events(steps=[answer], result=terminal), 0, "", ROUTE["model"],
-                                     "/private/work", {"inspect_path", "tracker"}, metadata)
-        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(agy_result.final_message(events(steps=[answer], result=terminal), 0, "", ROUTE["model"],
+                                                  "/private/work", {"inspect_path", "tracker"}, metadata),
+                         b"Sync: UNCHANGED")
         self.assertEqual(metadata["provider_tool_issues"], [
             {"category": "permission_denied", "tool": "tracker"},
             {"category": "permission_denied", "tool": "inspect_path"},
@@ -151,8 +163,8 @@ class AntigravityResultTests(unittest.TestCase):
             provider_runner.parse_result("agy", 0, json.dumps(dict(report, status="ERROR")), "")
         denied = dict(report, permission_denials=[{"tool_name": "mcp__scope__inspect_path"}])
         metadata = {}
-        with self.assertRaises(provider_runner.ProviderFailure):
-            provider_runner.parse_result("agy", 0, json.dumps(denied), "", metadata=metadata)
+        self.assertEqual(json.loads(provider_runner.parse_result("agy", 0, json.dumps(denied), "", metadata=metadata)),
+                         {"result": "value"})
         self.assertEqual(metadata["provider_tool_issues"], [{"category": "permission_denied", "tool": "inspect_path"}])
 
     def test_only_matching_first_request_rejections_can_retry(self):

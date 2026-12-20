@@ -13,6 +13,82 @@ from workflow_fixtures import repository
 
 
 class RecordedSourceTests(unittest.TestCase):
+    @staticmethod
+    def calls(root, failed, role, calls, **assignment):
+        config = dict(role=role, root=str(root), paths=[], failed=str(failed), protected=[], assignment=assignment)
+        requests = [dict(id=i, method="tools/call", params=dict(name=name, arguments=args))
+                    for i, (name, args) in enumerate(calls)]
+        output = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO("".join(json.dumps(row) + "\n" for row in requests))), \
+                contextlib.redirect_stdout(output):
+            role_tools.serve(config)
+        return [json.loads(line)["result"] for line in output.getvalue().splitlines()]
+
+    def test_mistaken_reads_return_fixed_hints_without_receipts_or_failure(self):
+        """A bad path, page or history selector must allow a subsequent read in the same run."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = repository(temp, remote=False)
+            (root / "source").write_text("first\nsecond\n")
+            failed = Path(temp) / "failed"
+            for role in ("worker", "scout", "reviewer", "sync"):
+                requests = [("inspect_path", args) for args in (
+                    {}, {"entry": 12}, {"entry": "mistyped"}, {"entry": "source/private"},
+                    {"entry": "source", "offset": 999}, {"entry": "source", "start": 500},
+                    {"entry": "source", "limit": 0})]
+                if role in ("reviewer", "sync"):
+                    requests += [("history", args) for args in (
+                        {"commit": "a" * 42}, {"head": "private-ref"}, {"skip": -1}, {"start": 0})]
+                requests.append(("inspect_path", {"entry": "unopened/../source", "limit": 1}))
+                with self.subTest(role=role):
+                    results = self.calls(root, failed, role, requests)
+                    self.assertEqual(len(results), len(requests))
+                    self.assertFalse(any(reply.get("isError") for reply in results))
+                    for reply in results[:-1]:
+                        hint = reply["content"][0]["text"]
+                        self.assertTrue(hint)
+                        self.assertNotIn("private", hint)
+                        self.assertNotIn("second", hint)
+                    self.assertIn("first", results[-1]["content"][0]["text"])
+                    self.assertFalse(failed.exists())
+                    self.assertEqual(role_tools.read_diagnostics(failed.parent), [])
+
+    def test_normalized_paths_obey_both_move_grants_and_private_exclusions(self):
+        """A lexical shortcut can select an assigned file, never an unassigned destination."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = repository(temp, remote=False)
+            failed = Path(temp) / "failed"
+            path = "ignored/../docs/file"
+            results = self.calls(root, failed, "worker", [
+                ("save_file", dict(entry=path, text="kept")),
+                ("move_file", dict(entry=path, destination="docs/other/../moved")),
+                ("inspect_path", dict(entry="docs/../docs/moved"))], writes=["docs/"])
+            self.assertFalse(failed.exists())
+            self.assertEqual(results[-1]["content"][0]["text"], "1\tkept")
+            rejected = self.calls(root, failed, "worker", [
+                ("move_file", dict(entry="docs/moved", destination="docs/../outside")),
+                ("save_file", dict(entry="docs/../../outside", text="no")),
+                ("inspect_path", dict(entry="docs/../.git/config", limit=0)),
+                ("history", {})], writes=["docs/"])
+            self.assertTrue(all(reply.get("isError") for reply in rejected))
+            self.assertTrue(failed.exists())
+            self.assertEqual((root / "docs/moved").read_text(), "kept")
+            self.assertFalse((root / "outside").exists())
+            self.assertFalse((root.parent / "outside").exists())
+
+    def test_unexpected_read_errors_are_not_mistakes(self):
+        """Neither a broken Git executable nor a failed source read can look like an absent entry."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = repository(temp, remote=False)
+            failed = Path(temp) / "failed"
+            with patch.object(role_tools, "git_reader", side_effect=FileNotFoundError), \
+                    patch.object(role_tools, "file_tool", side_effect=OSError("private failure")):
+                replies = self.calls(root, failed, "reviewer", [
+                    ("history", {}), ("inspect_path", dict(entry="source"))])
+            self.assertTrue(all(reply.get("isError") for reply in replies))
+            self.assertTrue(failed.exists())
+            self.assertNotIn("private failure", repr(replies))
+            self.assertEqual(len(role_tools.read_diagnostics(failed.parent)), 2)
+
     def test_reviewer_and_sync_read_their_recorded_tree_after_edits_and_branch_switch(self):
         """A checkout switch or uncommitted edit cannot change source evidence or expose private entries."""
         with tempfile.TemporaryDirectory() as temp:
@@ -150,16 +226,28 @@ class RecordedSourceTests(unittest.TestCase):
         """Argumentless history must list the assignment's snapshot, the same commit its file reads use."""
         with tempfile.TemporaryDirectory() as temp:
             root = repository(temp, remote=False)
+            initial = gw.head_sha(root)
             gw.git(root, "switch", "-c", "ab/7-task")
             (root / "task.txt").write_text("task\n")
             gw.git(root, "add", "task.txt")
             gw.git(root, "commit", "-m", "task commit")
             head = gw.head_sha(root)
             gw.git(root, "switch", "main")
+            self.assertIn(head, role_tools.history(root, {"head": head[:12]}, sync_head=initial))
             gw.git(root, "branch", "-D", "ab/7-task")
             self.assertNotIn(head, role_tools.history(root, {}))
             self.assertIn(head, role_tools.history(root, {}, review_head=head))
             self.assertIn(head, role_tools.history(root, {}, sync_head=head))
+            for pin in (dict(review_head=head), dict(sync_head=head)):
+                for commit in ("HEAD", head[:12]):
+                    self.assertIn("+task", role_tools.history(root, {"commit": commit}, **pin))
+                self.assertIn(head, role_tools.history(root, {"base": initial[:12]}, **pin))
+            self.assertIn(head, role_tools.history(root, {"base": initial, "head": "HEAD"}, sync_head=head))
+            self.assertEqual(role_tools.history(root, {"entry": "unused/../task.txt"}, review_head=head), "1\ttask\n")
+            failed = Path(temp) / "failed"
+            denied, = self.calls(root, failed, "sync", [("history", {"commit": head})], pinned_head=initial)
+            self.assertTrue(denied.get("isError"))
+            self.assertTrue(failed.exists())
 
     def test_parent_traversal_hints_for_hidden_worktrees_and_rejects_other_paths(self):
         """Relative spellings of hidden worktrees return the usual hint without a failed call."""

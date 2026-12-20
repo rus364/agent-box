@@ -59,11 +59,14 @@ SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
 
 def tool_prompt(prompt):
     """The managed tracker tool supplies stdin and never exposes a shell."""
+    from .role_tools import HISTORY_HELP
+
     prompt = prompt.replace(RULES, rules_text(tool=True), 1)
     prompt = re.sub(r"^Read: agent-box tracker get (\S+) --no-comments$",
                     r"Read: tracker get with task=\1 and comments=false", prompt, count=1, flags=re.M)
-    return (prompt.rstrip("\n") + "\nWhen using the history tool, pass full 40- or 64-character lowercase "
-            "hex commit IDs only (never HEAD, ref names, or abbreviated hashes).\n")
+    return (prompt.rstrip("\n") + "\nHistory tool. " + HISTORY_HELP
+            + "\nCorrect request hints and pre-dispatch refusals. If a dispatched write remains unconfirmed, "
+              "stop writing and report Sync: ERROR.\n")
 
 
 def outcome_lines(report):
@@ -716,6 +719,11 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     def checkpoint(evidence):
         # Save write IDs before parsing, then the redacted answer before
         # checking its claims. Neither can release the replay guard.
+        if "recovery" in evidence:
+            # A fallback gets a fresh scope server. Its receipt must never
+            # inherit a previous attempt's answer or unresolved read.
+            for key in ("report", *SYNC_EVIDENCE):
+                result.pop(key, None)
         result.update(evidence)
         save(root, task, scope, result)
 

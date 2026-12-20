@@ -287,6 +287,10 @@ def unintegrated(root, adapter, task):
     return None
 
 
+class SyncScopeError(TrackerError):
+    """A refused write outside the assignment must not look like a stale revision."""
+
+
 def sync_readable(projects, task, get):
     parent = os.environ["AGENT_BOX_SYNC_PARENT"]
     return task.project in projects and (not parent or root_task(task, get).id == parent)
@@ -427,11 +431,11 @@ def dispatch(args):
                                     args.adoption)
     sync = "AGENT_BOX_SYNC_PARENT" in os.environ
     if sync and not binding:
-        raise TrackerError("Plan sync requires a repository binding", "conflict")
+        raise SyncScopeError("Plan sync requires a repository binding", "conflict")
     if sync and "AGENT_BOX_SYNC_SCOPE" in os.environ:
         from ..plan_sync import tracker_scope
         if not root or tracker_scope(root, binding, adapter) != os.environ["AGENT_BOX_SYNC_SCOPE"]:
-            raise TrackerError("Plan sync requires the assigned repository and tracker binding", "conflict")
+            raise SyncScopeError("Plan sync requires the assigned repository and tracker binding", "conflict")
     if sync and args.command in {"get", "comments"}:
         task = sync_task(adapter, binding, args)
         if args.command == "comments":
@@ -551,8 +555,9 @@ def dispatch(args):
         scope = set(adapter.subtree(binding.project, binding.recursive or bool(args.adoption)))
         outside = [found.id for found in tasks if found.project not in scope]
         if outside:
-            raise TrackerError(("Adoption can only change staging tasks: " if args.adoption else
-                                "Tasks outside the repository binding: ") + ", ".join(outside), "conflict")
+            error = SyncScopeError if sync else TrackerError
+            raise error(("Adoption can only change staging tasks: " if args.adoption else
+                         "Tasks outside the repository binding: ") + ", ".join(outside), "conflict")
         if args.command == "relation" and adapter.get(args.other).project not in scope:
             raise TrackerError("Adoption relations must stay inside staging" if args.adoption else
                                "Relations must stay inside the repository binding", "conflict")
@@ -565,7 +570,7 @@ def dispatch(args):
         is_open = task.state in STATES and task.state != "Done" or task.state == "Unknown" and task.open_confirmed
         if (not binding or not is_open
                 or parent and root_task(task, adapter.get).id != parent):
-            raise TrackerError("Plan sync requires an open task in the assigned scope", "conflict")
+            raise SyncScopeError("Plan sync requires an open task in the assigned scope", "conflict")
         if args.command == "comment" and "AGENT_BOX_SYNC_DIGEST" in os.environ:
             if hashlib.sha256(task.description.encode()).hexdigest() != os.environ["AGENT_BOX_SYNC_DIGEST"]:
                 raise DescriptionConflict("Task description changed before journaling", "conflict")
@@ -712,6 +717,8 @@ def main(argv):
         if (args and args.command in {"update", "comment"} and "AGENT_BOX_SYNC_PARENT" in os.environ
                 and (exc.write_refused or not getattr(args, "adapter_called", False))):
             detail["write_dispatched"] = False
+            if isinstance(exc, SyncScopeError):
+                detail["outside_sync_scope"] = True
         if isinstance(exc, DescriptionConflict):
             detail["description_conflict"] = True
         if isinstance(exc, AmbiguousReference) and "AGENT_BOX_SYNC_PARENT" in os.environ:

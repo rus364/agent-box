@@ -272,10 +272,15 @@ launches retain their existing tools.
 
 For scoped source reads, pass a limit of 1 through 2000 lines to
 `inspect_path`. Use the returned start line and character offset to continue.
-A worker can correct an invalid range on an authorized read in the same run.
-Worker failures list bounded tool names and refusal codes under
-`tool_diagnostics` and provider-reported categories under `provider_tool_issues`
-when available. Check the working tree and reconcile any effects before retrying.
+Any role can correct a mistyped path, invalid page or malformed history
+request in the same run. The reader returns a hint without recording a tool
+issue or granting reading credit. Relative paths such as `docs/../README.md`
+are simplified before checking the assignment, private paths and write grants.
+A complete answer can include `provider_tool_issues` when the CLI refused a
+call before dispatch. Scope violations, failed integrity checks and uncertain
+writes still prevent acceptance. Worker failures include bounded tool names
+and refusal codes under `tool_diagnostics` when available. Check the working
+tree and reconcile any effects before retrying.
 
 Use one coordinator per checkout. Use separate worktrees for parallel
 coordinators ([#159](https://github.com/rus364/agent-box/issues/159)).
@@ -320,14 +325,14 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   tree is clean before switching. Pre-existing edits allow a retry when the
   provider rejected the attempt before work.
   Reviewers may also fall back after authentication, quota or timeout failures.
-  Stricter rules apply to candidate lists containing MiniMax or Antigravity, to Plan sync
-  and to scouts summarizing supplied pages. Every candidate in these lists
-  needs evidence of unavailability or an initial rejection before work.
+  Stricter rules apply to candidate lists containing MiniMax or Antigravity
+  and to scouts summarizing supplied pages. Switching requires evidence of
+  unavailability or an initial rejection before work. [Plan sync](#plan-sync)
+  can also switch after a verified read-only failure.
   CLI, reserve and version filtering preserve these rules. Managed candidates
   on such a list share the assigned scope across fallbacks. Workers retain the
   same write paths and exclusive worker lock. Reviewers retain the evidence
-  directory and recorded head. A failed attempt after tool activity, an
-  ambiguous error or a timeout stops the chain. Inspect the attempt's
+  directory and recorded head. Ambiguous effects stop the chain. Inspect the attempt's
   diagnostics and reconcile any changes before launching again.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
@@ -521,10 +526,11 @@ edits and child delegation are disabled. A reviewer runs in a fresh
 process and must read the round's required evidence before returning a
 verdict.
 
-The runner checks the CLI's events and terminal result, so a denied tool
-invalidates the answer even at exit zero. A CLI retry can finish within
-the same turn. A switch to another candidate requires a confirmed
-pre-work rejection or preflight unavailability. Correct unsupported
+The runner checks the CLI's events and terminal result. A permission refusal
+can accompany a complete answer. An unauthorized operation or unfinished
+write invalidates it even at exit zero. A CLI retry can finish within
+the same turn. The [routing rules](#models-and-routing) govern switches
+between candidates. Correct unsupported
 model/effort combinations before retrying. Failure diagnostics identify
 the attempt and point to private captures when available. Keep raw streams
 private. Reported usage counters describe the completed call and do not
@@ -768,10 +774,11 @@ its tool server from a frozen package copy when the installed package source
 is inside the assigned checkout. Managed workers and their follow-up scouts
 also keep the pre-edit package for lazy imports and subscription probes.
 The reader refuses files with multiple hard links because their other
-names may be outside the assignment. History takes full 40- or 64-character
-lowercase hexadecimal commit IDs. Omit all arguments to list commits, pass both
-`base` and `head` for a range, or pass `commit` for one patch. The tool denies
-symbolic names such as `HEAD` and abbreviated hashes. History accepts only commits reachable
+names may be outside the assignment. Omit all arguments to `history` to list
+commits, pass `base` or `head` or both for a range, or pass `commit` for one
+patch. Use full lowercase hexadecimal commit IDs or unique prefixes of at
+least four hex digits. `HEAD` and a missing range end mean the recorded
+commit. Other symbolic names are unsupported. History accepts only commits reachable
 from this checkout's HEAD, branches, remote-tracking branches or tags,
 including both ends of a range, plus the commit a review or plan sync
 assignment recorded and its ancestors, which may be the only route to that
@@ -794,8 +801,10 @@ server. Named Claude endpoints also use `--bare`. The tracker runs with
 the coordinator's transport settings. Endpoint proxy overrides stay with
 the model process.
 
-An unsuccessful tracker read needs a successful retry before further writes.
-A denied tool call blocks further tracker writes in that run. Inspect
+Correct a tracker protocol hint in the same run. For example, supply a missing
+revision or verify the saved text before journaling. A failed tracker read
+still requires a successful retry. A write with an unresolved outcome blocks
+all later tracker writes in that run. Inspect
 `tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
 provider-reported operations outside the assigned tool catalog, allowed
 operations that failed or were denied, and operations without a confirmed
@@ -858,7 +867,11 @@ A rejected native or managed report is retained with its diagnostic.
 For managed runs this includes a redacted final answer that contradicts
 tracker activity, such as a claimed update without a confirmed comment.
 The stored status governs recovery even when the answer claims success.
-If all attempts ended before work, the sync stays `REQUIRED`. Restore an
+When a managed provider fails after reads alone, the runner can try the next
+configured candidate. If all candidates were unavailable or failed after
+reads alone, the sync stays `REQUIRED`. A scope violation or uncertain
+operation stops the run for inspection. A handled interruption stops
+automatic fallback. Restore an
 available provider or correct the reported configuration error and rerun the same event.
 This includes an unreadable workspace proxy handoff before the CLI starts.
 If the CLI failed after possible tracker writes, the sync records `ERROR`.

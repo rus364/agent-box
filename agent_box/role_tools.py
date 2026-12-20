@@ -148,6 +148,20 @@ def private_locations(original, config, root):
     return {Path(name) for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
 
 
+def request_target(root, entry):
+    # Select the grant, snapshot and delivery receipt from the same lexical path.
+    # Never resolve a link on the agent's behalf.
+    if not isinstance(entry, (str, Path)) or not entry or "\0" in str(entry):
+        raise RequestHint("Not found")
+    path = Path(entry)
+    if path.is_absolute() and ".." in path.parts:
+        raise ScopeRejection("path_outside_scope", path="protected path")
+    target = Path(os.path.normpath(root / path))
+    if ".." in target.parts:
+        raise ScopeRejection("path_outside_scope", path="protected path")
+    return target
+
+
 def hidden_worktree_path(relative):
     from agent_box.paths import MANAGED_WORKTREES, folded_path
 
@@ -355,13 +369,21 @@ def uses_scope(route, role, assignment=None):
             or role == "scout" and (assignment or {}).get("pages_only") is True)
 
 
+HISTORY_HELP = ("Use HEAD for the recorded commit, a full lowercase hex commit ID or a unique prefix "
+                "of at least four digits in the allowed history. Omitted range ends default to HEAD.")
 PAGE_MAX_LINES = 2000
 PAGE_RANGE_HELP = f"Use start >= 1, limit 1..{PAGE_MAX_LINES}, and offset >= 0."
 
 
+def read_only_call(name, arguments=None):
+    return (name in ("inspect_path", "history")
+            or name == "tracker" and isinstance(arguments, dict)
+            and arguments.get("action") in ("get", "comments", "search"))
+
+
 def tools(role):
     def tool(name, description, required, **fields):
-        read_only = name in ("inspect_path", "history")
+        read_only = read_only_call(name)
         return dict(name=name, description=description,
                     annotations=dict(readOnlyHint=read_only, destructiveHint=not read_only, openWorldHint=name == "tracker"),
                     inputSchema=dict(
@@ -383,10 +405,8 @@ def tools(role):
                            ["entry", "destination"], entry="string", destination="string"))
     if role in ("reviewer", "sync"):
         source = " Or read a recorded file or directory with project-relative entry and optional paging fields only." if role == "reviewer" else ""
-        result.append(tool("history", "List commits with no arguments. Pass both base and head for a range or commit for one patch. "
-                           "Use full commit IDs (40 or 64 lowercase hex digits) in project history or the assignment's recorded history. "
-                           "HEAD, ref names and short IDs are invalid. "
-                           "Skip commits with skip. Page with start (line 1), limit and character offset." + source,
+        result.append(tool("history", "List commits with no arguments. Pass base and/or head for a range or commit for one patch. "
+                           + HISTORY_HELP + " Skip commits with skip. Page with start (line 1), limit and character offset." + source,
                            [], base="string", head="string", commit="string", skip="integer", start="integer",
                            limit="integer", offset="integer", **({"entry": "string"} if source else {})))
     if role == "sync":
@@ -399,8 +419,8 @@ def tools(role):
 
 
 DIAGNOSTIC_MESSAGES = {
-    "invalid_history_args": "History requires full 40- or 64-character lowercase hex commit IDs (no HEAD, ref names, or short IDs)",
-    "prior_denial_blocked_write": "Tracker writes are blocked after a prior denied tool call in this run",
+    "prior_denial_blocked_write": "A tracker write has no confirmed result. Stop and report Sync: ERROR.",
+    "tracker_outside_scope": "Tracker write is outside the assigned scope",
     "pending_read_blocked_write": "Tracker writes are blocked until failed tracker reads are resolved",
     "empty_text": "Tracker text must be non-empty",
     "missing_tracker_read": "Read the source task before writing to the tracker",
@@ -425,6 +445,15 @@ DIAGNOSTIC_COUNT = 50
 DIAGNOSTIC_BYTES = DIAGNOSTIC_COUNT * 512
 TASK_ID = re.compile(r"(?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+#|[a-zA-Z][a-zA-Z0-9_]*-)?[0-9]+")
 DISPLAY_COMMENT_ID = re.compile(r"[\x21-\x7e]{1,256}")
+
+
+class RequestHint(ValueError):
+    """A correctable request. Only fixed, agent-safe text may cross this boundary."""
+
+
+class TrackerCheck(RequestHint):
+    def __init__(self, code):
+        super().__init__(DIAGNOSTIC_MESSAGES[code])
 
 
 class ScopeRejection(ValueError):
@@ -510,7 +539,7 @@ def read_diagnostics(private_dir: Path, *, limit: int = 20) -> list[dict]:
 
 def commit_id(value):
     if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value):
-        raise ScopeRejection("invalid_history_args")
+        raise ValueError("Invalid recorded commit")
     return value
 
 
@@ -520,9 +549,9 @@ def git_reader(root, git):
     env = git_environment() | {"GIT_DIR": ".git", "GIT_WORK_TREE": "."} | (git or {}) | ORIGINAL_OBJECTS
     prefix = ["git", "--no-pager", "-c", "core.fsmonitor=false"]
 
-    def read(*arguments, selection=None):
+    def read(*arguments, selection=None, prefix_match=None):
         command = [*prefix, *arguments]
-        if selection is None:
+        if selection is None and prefix_match is None:
             return subprocess.check_output(command, cwd=root, env=env, stderr=subprocess.DEVNULL, timeout=20)
         with subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               encoding="utf-8", env=env) as process:
@@ -531,7 +560,18 @@ def git_reader(root, git):
             timer.start()
             try:
                 process.stdout.reconfigure(newline="")
-                text, more, _ = _read_slice(process.stdout, *selection)
+                if prefix_match is not None:
+                    # Rev-parse also searches unreachable objects and private refs.
+                    # Stream the authorized graph to bound memory on large repositories.
+                    text = None
+                    for line in process.stdout:
+                        if line.startswith(prefix_match):
+                            if text is not None:
+                                raise RequestHint(HISTORY_HELP)
+                            text = commit_id(line.strip())
+                    more = False
+                else:
+                    text, more, _ = _read_slice(process.stdout, *selection)
                 if more and process.poll() is None:
                     return text
                 if process.wait():
@@ -572,7 +612,6 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
         return OTHER_WORKTREE_HINT
     if hidden(path):
         raise ScopeRejection("path_outside_scope", path="protected path")
-    selection = _page_selection(args)
     tree = head
     if path.parts:
         entries = read("--literal-pathspecs", "ls-tree", "-z", "--full-tree", head, "--", str(path))
@@ -588,12 +627,12 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
         # A committed symlink's blob is its target text. Reading it never follows the link.
         if object_id in private:
             raise ScopeRejection("path_outside_scope", path="protected path")
-        return read("cat-file", "blob", tree, selection=selection)
+        return read("cat-file", "blob", tree, selection=_page_selection(args))
     if kind != b"tree" or not allow_directory:
-        raise ValueError
+        raise RequestHint("Not found")
     names = sorted(name for name, _, _, oid in tree_entries(read("ls-tree", "-z", tree))
                    if not hidden_worktree_path(path / name) and not hidden(path / name) and oid not in private)
-    return _read_slice((name + "\n" for name in names), *selection)[0]
+    return page((name + "\n" for name in names), args)
 
 
 def history(root, args, git=None, *, review_head=None, sync_head=None, protected=(), profiles=None):
@@ -602,46 +641,63 @@ def history(root, args, git=None, *, review_head=None, sync_head=None, protected
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
 
     skip = args.get("skip", 0)
-    if type(skip) is not int or skip < 0:
-        raise ValueError
     read = git_reader(root, git)
-    requested = []
+    pinned = review_head if review_head is not None else sync_head
+    if pinned is not None:
+        pinned = commit_id(pinned)
     if "entry" in args:
-        # Only the coordinator's recorded head remains authorized after a ref moves.
-        path = Path(args["entry"])
-        if ".." in path.parts and not path.is_absolute():
-            # Same classification as inspect_path: a sibling spelling gets the hint, not a failed call.
-            target = Path(os.path.normpath(Path(root) / path))
-            if ((not target.is_relative_to(root) and sibling_worktree_path(Path(root), target))
-                    or target.is_relative_to(root) and hidden_worktree_path(target.relative_to(root))):
-                return OTHER_WORKTREE_HINT
-        if (not review_head or args.keys() - {"entry", "start", "limit", "offset"}
-                or path.is_absolute() or not path.parts or ".." in path.parts):
-            raise ValueError
-        # A directory entry lists like inspect_path; refusing it failed whole review rounds.
-        return recorded_path(root, path, args, read, review_head, protected, home, allow_directory=True)
+        if not review_head:
+            raise ScopeRejection("tool_outside_scope")
+        target = request_target(root, args["entry"])
+        if not target.is_relative_to(root) and sibling_worktree_path(root, target):
+            return OTHER_WORKTREE_HINT
+        if Path(args["entry"]).is_absolute() or not target.is_relative_to(root):
+            raise ScopeRejection("path_outside_scope", path="outside the checkout")
+        if args.keys() - {"entry", "start", "limit", "offset"}:
+            raise RequestHint("Use entry with optional start, limit and offset only.")
+        return recorded_path(root, target.relative_to(root), args, read, review_head, protected, home,
+                             allow_directory=True)
+
+    if type(skip) is not int or skip < 0:
+        raise RequestHint("Use a nonnegative integer for skip.")
+    if args.keys() - {"commit", "base", "head", "skip", "start", "limit", "offset"}:
+        raise RequestHint(HISTORY_HELP)
+    if "commit" in args and args.keys() & {"base", "head"}:
+        raise RequestHint("Use commit or a range. " + HISTORY_HELP)
+    # Administrative refs and the shared object store cannot authorize a
+    # commit. Resolve abbreviations and check both ends against the same refs.
+    allowed = (*gw.PROJECT_REFS, pinned) if pinned else gw.PROJECT_REFS
+
+    def resolve(value):
+        if value == "HEAD" and pinned:
+            return pinned
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{4,64}", value):
+            raise RequestHint(HISTORY_HELP)
+        width = len(pinned) if pinned else len(commit_id(read("rev-parse", "--verify", "HEAD").decode().strip()))
+        if len(value) > width:
+            raise RequestHint(HISTORY_HELP)
+        if len(value) == width:
+            return value
+        match = read("rev-list", *allowed, "--", prefix_match=value)
+        if match is None:
+            raise RequestHint(HISTORY_HELP)
+        return match
+
+    requested = []
     if "commit" in args:
-        requested = [commit_id(args["commit"])]
+        requested = [resolve(args["commit"])]
         options = ["-1", "-p", "--root", "--diff-merges=first-parent", *requested]
     else:
         options = ["--name-only", "-100", f"--skip={skip}"]
         if "base" in args or "head" in args:
-            requested = [commit_id(args.get("base")), commit_id(args.get("head"))]
+            requested = [resolve(args.get(key, "HEAD")) for key in ("base", "head")]
             options.append("..".join(requested))
-        elif review_head or sync_head:
-            # List the assignment's snapshot, not whatever the checkout has switched to since.
-            requested = [commit_id(review_head or sync_head)]
-            options.append(requested[0])
+        elif pinned:
+            requested = [pinned]
+            options.append(pinned)
 
-    if requested:
-        # --all also includes administrative refs such as refs/replace, even
-        # with substitution disabled. They can name a foreign object store's
-        # commits. Only ordinary project history and the assignment's verified
-        # pin may authorize either end.
-        pinned = review_head or sync_head
-        allowed = (*gw.PROJECT_REFS, commit_id(pinned)) if pinned else gw.PROJECT_REFS
-        if read("rev-list", "-1", *requested, "--not", *allowed, "--"):
-            raise ValueError
+    if requested and read("rev-list", "-1", *requested, "--not", *allowed, "--"):
+        raise ScopeRejection("tool_outside_scope")
     selection = _page_selection(args)
     specs = list(gw.private_specs(root, protected, home, read, *requested))
     specs.append(("icase,literal", MANAGED_WORKTREES.as_posix()))
@@ -673,14 +729,17 @@ def tracker(root, config, args, work_fds=()):
     def obligation(task_id):
         return failed.with_name("journal-" + hashlib.sha256(task_id.encode()).hexdigest())
 
-    action, task = args["action"], args["task"]
+    action, task = args.get("action"), args.get("task")
     if action == "get" and isinstance(task, str) and not args.get("canonical_id"):
         # A successful retry with the same reference must clear its failed read.
         task = task.strip()
-    if action not in TRACKER_ACTIONS or not isinstance(task, str) or action != "search" and not task:
-        raise ValueError
-    if action in ("update", "comment", "comments") and task.startswith("-"):
-        raise ValueError
+    if not isinstance(action, str) or not action:
+        raise RequestHint("Specify a tracker action and task.")
+    if action not in TRACKER_ACTIONS:
+        raise ScopeRejection("tool_outside_scope")
+    if (not isinstance(task, str) or "\0" in task or action != "search" and not task
+            or action in ("update", "comment", "comments") and task.startswith("-")):
+        raise RequestHint("Specify a valid task reference or search query.")
 
     data = args.get("text") if action in ("comment", "update") else ""
     env = dict(config["environment"])
@@ -689,26 +748,27 @@ def tracker(root, config, args, work_fds=()):
     env["AGENT_BOX_SYNC_EXECUTOR"] = "1"
     env.update(sync_environment(config["assignment"]))
     if action in ("comment", "update"):
-        if failed.exists():
+        if failed.with_name("tracker-pending").exists():
             raise ScopeRejection("prior_denial_blocked_write")
         if any(failed.parent.glob("pending-read-*")):
-            raise ScopeRejection("pending_read_blocked_write")
+            raise TrackerCheck("pending_read_blocked_write")
         if not isinstance(data, str) or not data.strip():
-            raise ScopeRejection("empty_text")
+            raise TrackerCheck("empty_text")
         if source and not failed.with_name("tracker-read").exists():
-            raise ScopeRejection("missing_tracker_read")
+            raise TrackerCheck("missing_tracker_read")
         journal = obligation(task)
         if action == "update":
             if journal.exists():
-                raise ScopeRejection("pending_journal")
-            if not args.get("revision"):
-                raise ScopeRejection("missing_revision")
+                raise TrackerCheck("pending_journal")
+            revision = args.get("revision")
+            if not isinstance(revision, str) or not revision.strip() or "\0" in revision:
+                raise TrackerCheck("missing_revision")
         elif source:
             if not journal.exists():
-                raise ScopeRejection("unverified_update")
+                raise TrackerCheck("unverified_update")
             receipt = json.loads(journal.read_text())
             if not receipt["verified"]:
-                raise ScopeRejection("unverified_update")
+                raise TrackerCheck("unverified_update")
             env["AGENT_BOX_SYNC_DIGEST"] = receipt["digest"]
 
     def diagnostic(code):
@@ -748,11 +808,14 @@ def tracker(root, config, args, work_fds=()):
         result = subprocess.run(cmd, cwd=root, env=env, input=data, encoding="utf-8", capture_output=True, timeout=90,
                                 pass_fds=work_fds if action in ("comment", "update") else ())
         if result.returncode:
-            if action in ("get", "comment", "update") and isinstance(result.stderr, str):
+            if isinstance(result.stderr, str):
                 try:
                     detail = json.loads(result.stderr)
                 except ValueError:
                     detail = None
+                if (action in ("get", "comments") and isinstance(detail, dict)
+                        and detail.get("category") == "not-found"):
+                    return "Not found"
                 if (action == "comment" and source and isinstance(detail, dict)
                         and detail.get("description_conflict") is True):
                     failed.with_name("pending-read-conflict-" + journal.name).touch()
@@ -764,17 +827,20 @@ def tracker(root, config, args, work_fds=()):
                 # a fresh canonical read before allowing another write.
                 if (action in ("comment", "update") and isinstance(detail, dict)
                         and detail.get("write_dispatched") is False):
-                    if source:
+                    if source and not detail.get("outside_sync_scope"):
                         failed.with_name("pending-read-refused-" + journal.name).touch()
                     # A refused first request has no effects. A later
                     # refusal cannot retract an earlier dispatched write.
                     if first_attempt:
                         attempted.unlink()
                     failed.with_name("tracker-pending").unlink()
+                    if detail.get("outside_sync_scope"):
+                        raise ScopeRejection("tracker_outside_scope")
                     diagnostic("tracker_write_refused")
                     if source:
-                        return (f"Tracker refused {action} before dispatch. Reread task {task} with canonical_id=true "
+                        return (f"Tracker refused {action} before dispatch. Reread the task with canonical_id=true "
                                 "before correcting the write or report Sync: ERROR.")
+                    return DIAGNOSTIC_MESSAGES["tracker_write_refused"]
                 if action == "get" and isinstance(detail, dict) and (choices := detail.get("ambiguous_ids")):
                     # The tracker has already checked read scope for each ID.
                     # Never pass through stderr or choose between candidates here.
@@ -1045,12 +1111,9 @@ class NavigationEvidenceError(Exception):
     pass
 
 
-class InvalidSliceError(Exception):
-    pass
-
-
-class InvalidPageRange(ValueError):
-    pass
+class InvalidPageRange(RequestHint):
+    def __init__(self):
+        super().__init__("Invalid read range. " + PAGE_RANGE_HELP + " Retry the read with a valid range.")
 
 
 @contextlib.contextmanager
@@ -1069,25 +1132,20 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
-        NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
+        NAV_CHECKSUMS, NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
         NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_page_listed,
         nav_patch_delivered, verify_nav_page_digest,
     )
-    path = Path(args["path"])
-    target = root / path
+    target = request_target(root, args.get("path"))
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     write = name != "inspect_path"
-    traversal = ".." in path.parts
-    # Normalize only for worktree hints. File access still rejects traversal.
-    scope_target = Path(os.path.normpath(target)) if traversal else target
-    base = next((base for base in (root, *paths) if scope_target.is_relative_to(base)), None)
-    if ((base is None and sibling_worktree_path(root, scope_target))
-            or (base == root and hidden_worktree_path(scope_target.relative_to(root)))):
+    base = next((base for base in (root, *paths) if target.is_relative_to(base)), None)
+    if ((base is None and sibling_worktree_path(root, target))
+            or (base == root and hidden_worktree_path(target.relative_to(root)))):
         return (OTHER_WORKTREE_HINT, False) if with_source else OTHER_WORKTREE_HINT
-    if traversal:
-        raise ScopeRejection("path_outside_scope", path="protected path")
     if base is None:
-        raise ScopeRejection("path_outside_scope", path="outside the checkout")
+        label = "protected path" if ".." in Path(args["path"]).parts else "outside the checkout"
+        raise ScopeRejection("path_outside_scope", path=label)
     relative = target.relative_to(base)
     if pinned_head is not None and not write and base == root:
         return recorded_path(root, relative, args, git_reader(root, git), pinned_head, protected, home,
@@ -1099,16 +1157,17 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     leaf = parts[-1] if parts else "."
     in_nav = not write and base in paths and parts[:1] == (NAV_DIR,)
     if in_nav and (len(parts) != 2 or len(leaf) > 64 or not NAV_PAGE_PATTERN.fullmatch(leaf)):
-        if len(parts) == 2 and leaf.endswith(".txt"):
-            selector = ascii(leaf[:48])[1:-1] + ("..." if len(leaf) > 48 else "")
-            raise InvalidSliceError(
-                f"Invalid navigation page selector: {selector}. Use exact filenames linked from nav/index-000001.txt."
-            )
-        raise ValueError
+        if NAV_CHECKSUMS in parts:
+            raise ScopeRejection("path_outside_scope", path="protected path")
+        raise RequestHint("Invalid navigation page selector. Use exact filenames linked from nav/index-000001.txt.")
     if write and (base != root or not any(
             root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):
         refused = "outside the checkout" if base != root else relative.as_posix()
         raise ScopeRejection("path_outside_scope", path=refused if _safe_diagnostic_path(refused) else "invalid path")
+    if name == "save_file" and (not isinstance(args.get("text"), str) or type(args.get("executable", False)) is not bool):
+        raise RequestHint("Use text and an optional boolean executable.")
+    if name == "move_file" and not args.get("destination"):
+        raise RequestHint("Supply a destination.")
     # The same entry can have another spelling on a case-insensitive mount.
     # Compare identities before descending into a directory or changing a leaf.
     excluded = private_identities(protected)
@@ -1142,7 +1201,21 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 stack.enter_context(write_parent(fd, part))
             if fd is not None:
                 parent /= part
-            fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError as exc:
+                if fd is None or create or in_nav:
+                    raise
+                raise RequestHint("Not found") from exc
+            except NotADirectoryError as exc:
+                # O_NOFOLLOW can also return ENOTDIR for a symlink.
+                if fd is None or write or in_nav:
+                    raise
+                info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                check_entry(info)
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    raise RequestHint("Not found") from exc
+                raise
             stack.callback(os.close, fd)
             if base_fd is None:
                 base_fd = fd
@@ -1158,15 +1231,16 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                 listed = nav_page_listed(base_fd, fd, leaf, binding=nav_binding, cache=nav_cache)
                 if listed is not False:
                     raise NavigationEvidenceError from exc
-                # Close the evidence guard so the selector miss can reach serve().
-                stack.close()
             if not create:
-                raise
+                raise RequestHint("Not found") from exc
             info = None
         if in_nav and (not stat.S_ISREG(info.st_mode) or info.st_size > NAV_PAGE_MAX_BYTES):
             raise NavigationEvidenceError
-        if info and not stat.S_ISREG(info.st_mode) and (write or not stat.S_ISDIR(info.st_mode)):
-            raise ValueError
+        if info and not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError
+            if write:
+                raise RequestHint("Not found")
         entry = Path(f"/proc/self/fd/{fd}") / leaf
         parents = [(fd, parent)]
         if name == "remove_file":
@@ -1179,7 +1253,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             return hint or "Moved"
         if name == "destination":
             if info is not None:
-                raise FileExistsError
+                raise RequestHint("Move requires an unused destination.")
             source, old, original, opened = args["source"]
             move_file(original, entry, opened, [(source, old), *parents])
             return
@@ -1198,8 +1272,6 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                     if info:
                         preserve_access(tmp, info, displaced[1])
                     if "executable" in args:
-                        if type(args["executable"]) is not bool:
-                            raise ValueError
                         mode = info.st_mode & 0o777 if info else 0o600
                         mode = mode | stat.S_IXUSR if args["executable"] else mode & ~0o111
                         os.fchmod(tmp, mode)
@@ -1242,13 +1314,12 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             if recovery:
                 try:
                     text, _, source = _read_page(lines, args)
-                except ValueError as exc:
-                    raise InvalidSliceError(
+                except InvalidPageRange as exc:
+                    raise RequestHint(
                         f"Invalid navigation slice arguments: start >= 1, 1 <= limit <= {PAGE_MAX_LINES}, offset >= 0"
                     ) from exc
                 if text == "":
-                    total_lines = page_text.count("\n")
-                    text = f"End of navigation page ({leaf}): requested start/offset is past line {total_lines}."
+                    text = "End of navigation page. Retry with an earlier start or offset."
                     source = False
             else:
                 text = "".join(f"{i}\t{line}" for i, line in enumerate(lines, 1))
@@ -1377,6 +1448,9 @@ def _read_slice(lines, start, count, offset, *, selected=None):
     for i, line in chunks():
         if i < start:
             continue
+        if i > start and offset > cursor and previous is None:
+            # An unread tail still needs early Git process shutdown.
+            return "", True, False
         if i >= start + count or size == 65536 and i != previous:
             result.append(f"[more at line {i}]")
             return "".join(result), True, source
@@ -1432,7 +1506,26 @@ def reading_delivered(private, reading):
     return not reading["changes"] or all((private / name).exists() for name in ("read-inventory", "read-patch"))
 
 
+@contextlib.contextmanager
+def worker_write(failed):
+    """Distinguish a client refusal from a lost reply, even across server restarts."""
+    pending = failed.with_name("file-pending-" + secrets.token_hex(16))
+    pending.touch(exist_ok=False)
+    try:
+        yield
+    except (RequestHint, ScopeRejection):
+        pending.unlink()
+        raise
+    else:
+        pending.replace(failed.with_name("file-attempted"))
+
+
 def serve(config, work_fds=()):
+    """Only explicit request mistakes and pre-dispatch protocol checks are hints.
+    They deliver no evidence and cannot clear an earlier failure. Scope violations,
+    untrusted evidence, uncertain writes and unexpected Git or I/O failures fail
+    closed. Unreadable review evidence permits only an INCONCLUSIVE verdict.
+    """
     from agent_box.review_navigation import NAV_DIR
     role = config["role"]
     root = Path(config["root"])
@@ -1476,9 +1569,11 @@ def serve(config, work_fds=()):
             try:
                 # A later API rejection cannot erase evidence of an earlier tool call.
                 failed.with_name("tool-called").touch()
-                name, args = params["name"], params["arguments"]
+                name, args = params["name"], params.get("arguments", {})
                 if name not in [tool["name"] for tool in catalog]:
                     raise ScopeRejection("tool_outside_scope")
+                if not isinstance(args, dict):
+                    raise RequestHint("Pass tool arguments as an object.")
                 if name == "tracker":
                     text = tracker(root, config, args, work_fds)
                 elif name == "history":
@@ -1487,30 +1582,30 @@ def serve(config, work_fds=()):
                                    review_head=pinned_head if role == "reviewer" else None,
                                    sync_head=pinned_head if role == "sync" else None)
                 else:
-                    try:
-                        paths = list(map(Path, config["paths"]))
-                        evidence = name == "inspect_path" and any((root / args["entry"]).is_relative_to(p) for p in paths)
-                        protected = config["evidence_protected"] if evidence else config["protected"]
-                        target = root / args["entry"]
-                        # A summary scout has only the page directory as its
-                        # root. A reviewer receives it alongside the checkout.
-                        track = (name == "inspect_path" and reading is not None and (
-                            role == "reviewer" and evidence and target.parent in (paths[0], paths[0] / NAV_DIR)
-                            or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
-                        private = Path(config["failed"]).parent
+                    paths = list(map(Path, config["paths"]))
+                    target = request_target(root, args.get("entry"))
+                    evidence = name == "inspect_path" and any(target.is_relative_to(p) for p in paths)
+                    protected = config["evidence_protected"] if evidence else config["protected"]
+                    # A summary scout has only the page directory as its
+                    # root. A reviewer receives it alongside the checkout.
+                    track = (name == "inspect_path" and reading is not None and (
+                        role == "reviewer" and evidence and target.parent in (paths[0], paths[0] / NAV_DIR)
+                        or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
+                    private = Path(config["failed"]).parent
+                    with worker_write(failed) if name != "inspect_path" else contextlib.nullcontext():
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
                                            with_source=track, patch_receipt=private / "read-patch",
                                            nav_binding=nav_binding, nav_cache=nav_cache,
                                            pinned_head=None if evidence else pinned_head, git=config.get("git"))
-                        text, source = output if track else (output, False)
-                        if source:
-                            entry_name = target.relative_to(paths[0]).as_posix() if role == "reviewer" and evidence else target.name
-                            delivered = (private, reading, entry_name, text)
-                    except FileNotFoundError:
-                        if name != "inspect_path":
-                            raise
-                        text = "Not found"
+                        if name != "inspect_path" and output == OTHER_WORKTREE_HINT:
+                            raise RequestHint(OTHER_WORKTREE_HINT)
+                    text, source = output if track else (output, False)
+                    if source:
+                        entry_name = target.relative_to(paths[0]).as_posix() if role == "reviewer" and evidence else target.name
+                        delivered = (private, reading, entry_name, text)
+                if name in ("inspect_path", "history") and text == "" and (args.get("start", 1) != 1 or args.get("offset")):
+                    raise RequestHint("Not found")
                 result = {"content": [{"type": "text", "text": text}]}
             except ScopeRejection as exc:
                 result = refuse(exc.code, path=exc.path)
@@ -1527,15 +1622,7 @@ def serve(config, work_fds=()):
                     result = {"content": [{"type": "text", "text": message}]}
                 else:
                     result = refuse(code)
-            except InvalidPageRange:
-                if role == "worker" and name == "inspect_path":
-                    # Range validation follows source access checks. A paging hint
-                    # delivers no evidence and keeps any earlier denial in force.
-                    message = "Invalid read range. " + PAGE_RANGE_HELP + " Retry the read with a valid range."
-                    result = {"content": [{"type": "text", "text": message}]}
-                else:
-                    result = refuse("tool_error")
-            except InvalidSliceError as exc:
+            except RequestHint as exc:
                 result = {"content": [{"type": "text", "text": str(exc)}]}
             except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
                 result = refuse("tool_error")

@@ -857,7 +857,7 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
     descriptor, output = value["descriptor"], value["output"]
     findings = output["report"]["findings"]
     streams = review_results.stream_path(WORKFLOW_STATE, root, task.id, record["round"])
-    from .provider_runner import coverage_lines
+    from .provider_runner import coverage_lines, tool_issue_fields
     cov = coverage_lines(output["report"]["text"])
     if cov:
         joined = " ".join(line.strip() for line in cov)
@@ -879,6 +879,8 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
               "reconciliation": {key: record[key] for key in ("status", "changes", "reason")},
               "review_budget": (review_budget_summary(state, config.workflow.review.max_rounds)
                                 if state is not None else None)}
+    if issues := tool_issue_fields(output.get("diagnostics", {}).get("provider_tool_issues")):
+        result["provider_tool_issues"] = issues
     if final := descriptor.get("final_reviewer"):
         result["final_review"] = {"candidate_at_launch": final, "round_stage": round_stage(descriptor, output["route"])}
     if current_final and record["status"] == "applied":
@@ -1831,7 +1833,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                              **({"api_provider": candidate["api_provider"]} if candidate.get("api_provider") else {}),
                              "category": exc.category, **exc.diagnostic})
             if exc.category == "interrupted":
-                raise ProviderFailures(
+                failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
+                raise failure(
                     f"Managed {role} was interrupted by a signal; no provider fallback runs"
                     + {"worker": "; reconcile files and task progress before retrying",
                        "reviewer": "; the round counts as a failure without spending an attempt"}.get(role, ""),
@@ -1842,6 +1845,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             settings_error = (f"Managed {role} failed before work started ({exc.category}). "
                               "Correct the candidate settings before rerunning." if before_work else None)
             if role == "sync":
+                if exc.sync_read_only and not before_work:
+                    continue
                 if not before_work:
                     raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None
                 if not retryable:
@@ -2373,7 +2378,7 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
     }
     prompt = (
         "If mcp__scope__inspect_path is available, your ONLY tools are mcp__scope__inspect_path and "
-        "mcp__scope__history. Built-in tools (including bash, read, glob and grep) invalidate this run. "
+        "mcp__scope__history. Do not use built-ins. After a request hint or CLI refusal, correct the scoped read. "
         "Ignore the CLI working directory. List the project with inspect_path(entry='.'). "
         "Use project-relative source paths like 'src/main.py' and absolute paths only for supplied evidence. "
         "To read a recorded file use history(entry='src/main.py'). For a directory use inspect_path.\n"
@@ -3492,6 +3497,7 @@ def _delegate(args, root, binding, adapter, config, task):
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
             "usage": output["diagnostics"]["usage"], "response_path": response_path,
+            **({"provider_tool_issues": issues} if (issues := output["diagnostics"].get("provider_tool_issues")) else {}),
             **({"summary": report_summary} if report_summary else {}),
             **({"assignment_summary": brief_summary} if brief_summary else {})}
 

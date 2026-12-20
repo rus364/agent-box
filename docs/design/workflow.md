@@ -106,6 +106,17 @@ while existing managed worktrees remain usable.
   credentials. The worker and scout contract also applies to managed
   delegation. Managed MiniMax and Antigravity lists use private scope tools
   across provider fallbacks. Workers and scouts are only launched, never tracked.
+- The scoped server distinguishes request hints from failures. A bad selector,
+  missing file or unmet tracker prerequisite returns guidance without granting
+  reading credit. A CLI permission refusal can appear in the diagnostics of a
+  complete answer. Scope violations, damaged evidence, Git and I/O errors and
+  unconfirmed writes still prevent acceptance. Reviewers can report
+  INCONCLUSIVE when they cannot read required evidence.
+- A scoped worker records a pending file operation before entering the file
+  tool. A completed edit leaves an attempt marker. After shutdown, a pending
+  operation or a failed write event alongside a possible edit prevents
+  acceptance. A client-side cancellation with no file dispatch is diagnostic
+  only. These markers stay in the private run directory.
 - `delegate` runs the role's selected usable candidate once as a fresh process
   and prints its Markdown answer on stdout; the route, token usage and the path
   of a private copy of the answer follow on stderr as one JSON line. The prompt
@@ -258,7 +269,13 @@ can retain the lock after the launcher exits. Wait for them to finish and
 leave the lock file in place. If a reported worker PID is still running after
 its launcher exits, wait for the worker or stop it. The operating system
 releases the reservation when the last holder exits. Inspect Git and the tracker before retrying an
-interrupted operation. A pending Plan sync receipt still guards replay once
+interrupted operation. After normal provider shutdown the runner can check
+the private tracker receipts. It records `tracker-pending` and
+`tracker-attempted` before dispatch. Only a confirmed pre-dispatch refusal
+can retract the first attempt. A pending write blocks another dispatch, and a
+confirmed write still prevents automatic replay after a later failure.
+If the launcher dies before checking, missing receipts prove nothing.
+A pending Plan sync receipt still guards replay once
 the lock is free. Submit the original native answer with `--result` from a
 checkout still at its dispatch head or at the recorded commit. Otherwise,
 verify the affected tracker text and record recovery with `--reconcile`.
@@ -288,7 +305,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
 - Managed Codex, Claude Code, MiniMax and Antigravity use a private stdio MCP server
   for project reads, Git history and bound tracker operations. The server
   enforces the assignment. Its history tool accepts commits reachable from
-  ordinary project refs or from the recorded commit. Codex runs read-only
+  ordinary project refs or from the recorded commit. It resolves unique
+  prefixes within that history. `HEAD` and omitted range ends name the
+  recorded commit even after the checkout moves. Codex runs read-only
   with its shell disabled. Native agents inherit session permissions and
   follow the no-edit rule by contract. Description updates require a revision
   and a verification read.
@@ -297,10 +316,11 @@ verify the affected tracker text and record recovery with `--reconcile`.
   callers before configuration, tracker access or locks. Managed Antigravity
   exposes only its assigned scope tools. The coordinator passes a task
   reference and scope, never assembled texts.
-- Managed sync advances past an unavailable candidate before launch or on a
-  verified initial provider rejection. Exhausting those candidates leaves the
-  event REQUIRED. A configuration refusal before work stops selection and also
-  leaves the event REQUIRED. Possible tracker writes require reconciliation.
+- Managed sync advances past an unavailable candidate before launch, a
+  verified initial provider rejection or a failed read-only attempt. The
+  runner checks for possible writes before switching. Exhaustion leaves the
+  event REQUIRED. Configuration errors and handled interruptions stop selection.
+  Possible tracker writes require reconciliation.
   Receipts and queued requests live under `families/<key>/plan-sync` in the
   workflow state. They are keyed by Git common directory, tracker binding
   (including recursive scope and GitHub repository) and task ID. Rebinding
@@ -507,7 +527,8 @@ records the verdict without provider usage or reviewer wall time.
 - Every managed role can advance on a recognized initial API rejection. Claude
   must report an unsuccessful first API turn with zero usage and no model activity.
   Codex must end its first turn with a recognized provider error and no agent
-  items or final answer. Incomplete evidence leaves sync writes uncertain.
+  items or final answer. [Plan sync](#plan-sync) also uses the tracker receipts
+  to determine whether a failed attempt was read-only.
 - A managed worker can advance past a verified initial rejection even with
   pre-existing edits. After possible work, unavailability, model unavailability
   or quota failure allows a retry only with a clean tree. Other failures stop

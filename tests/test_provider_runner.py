@@ -183,9 +183,39 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertNotIn("private-answer", json.dumps(failure.diagnostic))
             completed.assert_not_called()
 
-    def test_scoped_worker_rejects_client_side_cancellation_even_with_a_success_message(self):
-        """Codex exec can cancel a write before the scope server sees it and still exit zero."""
-        from agent_box import config, provider_runner as runner, workflow
+    def test_complete_worker_report_survives_refused_reads_and_cli_permission_checks(self):
+        """A refused operation remains diagnosable without dropping a finished worker report."""
+        from agent_box import config, provider_runner as runner
+
+        def launch(command, **kwargs):
+            if provider == "codex":
+                item = dict(type="mcp_tool_call", server="scope", tool="inspect_path", status="failed")
+                kwargs["stdout"].write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text("Report")
+                codex_reply(kwargs["stdout"], "Report")
+            else:
+                denial = dict(tool_name="mcp__scope__save_file", tool_input={"entry": "private"})
+                kwargs["stdout"].write(json.dumps(dict(result="Report", permission_denials=[denial])))
+            return unittest.mock.Mock(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for provider, tool, category in (("codex", "inspect_path", "operation_failed"),
+                                             ("claude", "save_file", "permission_denied")):
+                route = dict(provider=provider, model="fixture", effort="high", assignment={"writes": ["change.txt"]})
+                diagnostics = {}
+                self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Report")
+                self.assertEqual(diagnostics["provider_tool_issues"], [{"category": category, "tool": tool}])
+
+    def test_worker_cancellation_requires_proof_the_write_never_reached_the_server(self):
+        """Only a completed refusal with no dispatch can keep the answer after a failed save."""
+        import tomllib
+        from agent_box import config, provider_runner as runner, role_tools, workflow
 
         def launch(command, **kwargs):
             self.assertNotIn("workspace-write", command)
@@ -193,11 +223,23 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual({arg for arg in command if "approval_mode" in arg},
                              {f'mcp_servers.scope.tools.{tool}.approval_mode="approve"'
                               for tool in ("save_file", "move_file", "remove_file")})
-            item = dict(type="mcp_tool_call", server="scope", tool="save_file", status="failed")
-            kwargs["stdout"].write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+            setting = next(arg for arg in command if arg.startswith("mcp_servers.scope.args="))
+            path = tomllib.loads(setting)["mcp_servers"]["scope"]["args"][-1]
+            scope = json.loads(Path(path).read_bytes())
+            if mode == "dispatched":
+                args = {"entry": "docs", "text": "saved"}
+                request = dict(id=1, method="tools/call", params=dict(name="save_file", arguments=args))
+                with patch.object(sys, "stdin", io.StringIO(json.dumps(request))), patch.object(sys, "stdout", io.StringIO()):
+                    role_tools.serve(scope)
+            elif mode == "lost":
+                Path(scope["failed"]).with_name("file-pending-test").touch()
+            item = dict(type="mcp_tool_call", id="write", server="scope", tool="save_file", status="failed")
+            event = "item.started" if mode == "unfinished" else "item.completed"
+            if mode != "lost":
+                kwargs["stdout"].write(json.dumps(dict(type=event, item=item)) + "\n")
             if "-o" in command:
-                Path(command[command.index("-o") + 1]).write_text("saved")
-            codex_reply(kwargs["stdout"], "saved")
+                Path(command[command.index("-o") + 1]).write_text("Worker report")
+            codex_reply(kwargs["stdout"], "Worker report")
             return unittest.mock.Mock(returncode=0)
 
         with (tempfile.TemporaryDirectory() as tmp,
@@ -207,11 +249,17 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             root = Path(tmp) / "repo"
             root.mkdir()
             route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["docs"]})
-            with self.assertRaises(runner.ProviderFailure) as caught:
-                runner.run(route, "worker", root, "brief")
-            self.assertEqual(caught.exception.category, "denied")
-            self.assertEqual(caught.exception.reason, "scoped tool operation failed")
-            self.assertFalse(caught.exception.before_work)
+            mode = "refused"
+            diagnostics = {}
+            self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Worker report")
+            self.assertEqual(diagnostics["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
+            self.assertFalse((root / "docs").exists())
+            for mode in ("unfinished", "lost", "dispatched"):
+                with self.subTest(mode=mode), self.assertRaises(runner.ProviderFailure) as caught:
+                    runner.run(route, "worker", root, "brief")
+                self.assertEqual(caught.exception.category, "denied")
+                self.assertFalse(caught.exception.before_work)
+            self.assertEqual((root / "docs").read_text(), "saved")
             diagnostic = workflow.diagnostic_path(caught.exception.diagnostic)
             self.assertEqual(diagnostic["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
 
@@ -313,6 +361,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 tool, args, _, _ = rejection
                 calls.append(dict(method="tools/call", params=dict(name=tool, arguments=args)))
             for tool, args in (
+                    ("save_file", {"entry": "private-write.txt", "text": "private argument", "executable": 17}),
                     ("inspect_path", {"entry": "source.txt", "limit": 9000}),
                     ("inspect_path", {"entry": "source.txt", "start": 2, "limit": 2000}),
                     ("save_file", {"entry": "change.txt", "text": "worker edit"})):
@@ -327,7 +376,10 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertIn("limit 1..2000", read_tool["description"])
             if rejection:
                 self.assertTrue(results.pop(0)["isError"])
-            retry, read, save = results
+            malformed, retry, read, save = results
+            self.assertFalse(malformed.get("isError"))
+            self.assertIn("boolean", malformed["content"][0]["text"])
+            self.assertFalse((root / "private-write.txt").exists())
             self.assertFalse(retry.get("isError"))
             self.assertIn("limit 1..2000", retry["content"][0]["text"])
             self.assertEqual(read["content"][0]["text"].splitlines(), ["2\tsource line"])
@@ -354,9 +406,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     None,
                     ("inspect_path", {"entry": outside}, "path_outside_scope", "outside the checkout"),
                     ("save_file", {"entry": str(root / "docs/denied.txt"), "text": "private argument"},
-                     "path_outside_scope", "docs/denied.txt"),
-                    ("save_file", {"entry": "private-write.txt", "text": "private argument", "executable": 17},
-                     "tool_error", None)):
+                     "path_outside_scope", "docs/denied.txt")):
                 with self.subTest(rejection=rejection):
                     popen.reset_mock()
                     (root / "change.txt").unlink(missing_ok=True)
