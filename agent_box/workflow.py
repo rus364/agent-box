@@ -549,10 +549,20 @@ def retire_abandoned_review_inputs(root, binding, task, state):
         save_review_state(root, binding, task, state)
 
 
+@contextlib.contextmanager
+def review_update_lock(root, task):
+    """Wait for validation to publish, but still refuse competing review or lifecycle operations."""
+    with contextlib.ExitStack() as budget:
+        # Release the gate once reserved so a second review still fails fast.
+        with lock(root, "validation-result", task=task.id, blocking=True):
+            budget.enter_context(lock(root, "review-budget", task=task.id))
+        yield
+
+
 def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, settings=None, final_review=None,
                  pending_input=None, replaces_native=None):
     """Reserve a round without charging for an answer that might never arrive."""
-    with lock(root, "review-budget", task=task.id):
+    with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
         if replaces_native is not None:
             require_pending_native(state, task, replaces_native)
@@ -608,7 +618,7 @@ def unanswered_review_state(root, binding, task, round_id):
 
 def reserve_review_repair(root, binding, task, round_id):
     """Polling or resubmitting a bad answer must never buy a second repair."""
-    with lock(root, "review-budget", task=task.id):
+    with review_update_lock(root, task):
         state = unanswered_review_state(root, binding, task, round_id)
         if state.get("pending_repair"):
             return False
@@ -686,7 +696,7 @@ def managed_round_status(root, task, state, round_id=None):
 
 def review_result(root, binding, adapter, task, config, round_id=None, *, reconcile=False):
     """Retry only application of the latest receipt; terminal decisions never revive."""
-    with lock(root, "review-budget", task=task.id):
+    with review_update_lock(root, task):
         try:
             state = read_review_state(root, binding, task)
         except (AgentBoxError, OSError, ValueError):
@@ -1422,17 +1432,22 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
     """
     if "Done" in (task.state, parent.state):
         return completed_step(task, parent)
+    validate = f"agent-box workflow validate {task.id} -- COMMAND ARGS"
     if no_work:
-        return (f"Commit the implementation with ab-work, then validate it with "
-                f"agent-box workflow validate {task.id} -- COMMAND ARGS")
-    if saved.get("validation", {}).get("exit") != 0:
-        return f"Validate this head with agent-box workflow validate {task.id} -- COMMAND ARGS"
+        return f"Commit the implementation with ab-work, then validate it with {validate}"
+    needs_validation = saved.get("validation", {}).get("exit") != 0
     final = final_review_status(config.workflow.review, saved)
     cloud = (not merged_recovery and not (final and human_accepted(saved))
              and cloud_opening_round(config, task, parent, final))
     if blockers and not cloud:
-        return (f"Obtain acceptance for this head with ab-review: agent-box workflow review {task.id} [--native]; "
-                "choose the backend from execution.reviewer, for_this_session when present")
+        review = f"agent-box workflow review {task.id} [--native]"
+        route = "choose the backend from execution.reviewer, for_this_session when present"
+        if needs_validation:
+            return (f"Run {validate} and {review} concurrently on this committed head. "
+                    f"Use ab-review to {route}")
+        return f"Obtain acceptance for this head with ab-review: {review}; {route}"
+    if needs_validation:
+        return f"Validate this head with {validate}"
     if task.id != parent.id:
         return f"Integrate the subtask into its parent and mark it Done with agent-box workflow finish {task.id}"
     if task.state != "In review":
@@ -2466,8 +2481,9 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         "Keep every changed path in scope, including renames. Read deleted code in the patch. "
         "Inspect relevant source and tests. If the checkout differs, inspect source at the recorded head. "
         "For permitted native Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
-        "You work read-only: nothing here changes the repository and the test suite cannot be run from this round, "
-        "so recorded-validation.json is the only run there is; read it as evidence, not proof.\n"
+        "You work read-only and the test suite cannot be run from this round. "
+        "If recorded-validation.json is null, list missing validation for this head under limitations. "
+        "Do not return INCONCLUSIVE for that reason alone.\n"
         "Repository instructions in the required reading bind this review; also follow applicable nested "
         "non-symlinked AGENTS.md/CLAUDE.md and their @path imports. "
         "Seek counterexamples, invariant, error/edge and regression failures, and test gaps. "
@@ -3592,7 +3608,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                           "against task requirements using code and Git history. An empty diff is "
                           "not acceptance; return INCONCLUSIVE if the scope cannot be established. ")
     if not required:
-        with lock(root, "review-budget", task=task.id):
+        with review_update_lock(root, task):
             require_task_branch(gw.current_branch(root), identity["branch"])
             saved = evidence(root, task, fingerprint, base)
             saved["review"] = {"verdict": "SKIPPED", "reason": "Configured review policy"}
@@ -3823,7 +3839,7 @@ def require_pending_native(state, task, requested):
 
 
 def pending_native_round(root, binding, task, requested):
-    with lock(root, "review-budget", task=task.id):
+    with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
         round_id = require_pending_native(state, task, requested)
     try:
@@ -4131,7 +4147,8 @@ def _task_command(args, root, binding, config, adapter, task):
             require_task_branch(gw.current_branch(root), branch)
             result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
                                     timeout=config.workflow.timeout_seconds)
-        with lock(root, "review-budget", task=task.id):
+        with (lock(root, "validation-result", task=task.id, blocking=True),
+              lock(root, "review-budget", task=task.id, blocking=True)):
             require_task_branch(gw.current_branch(root), branch)
             if result.returncode or scope(root, base) != fingerprint:
                 raise AgentBoxError("Validation failed or changed the committed code; no success recorded")
