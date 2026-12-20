@@ -37,6 +37,16 @@ DELEGATION_APPROVAL = (
     "never through a fallback. Stop if the authorized retry is refused.\n"
 )
 
+COORDINATOR_REVIEW = (
+    "Keep LOW notes on PASS as optional observations. Treat an omitted line number as an unknown location. "
+    "Zero or multiple verdict lines get one free format repair. Send a native repair to the same reviewer and "
+    "submit its reply unchanged. With --result the sole pending native round is the default, including staged review. "
+    "On quota, timeout, interruption or unavailability use the next configured reviewer immediately. "
+    "Only invalid answers count toward the two-failure stop. Ask the user at that stop or on verdict budget exhaustion. "
+    "On PR bot timeout report the switch and run local_command automatically within the approved scope. "
+    "Obtain consent first for uncovered transfers.\n"
+)
+
 ROLE_RULES = {
     "coordinator": "Discuss material scope/requirement alternatives with the user; routine implementation choices need no extra approval. Verify delegated claims and close required executable checks.\n",
     "worker": "Stay within the assignment. Send evidenced scope conflicts and costly alternatives to the coordinator before expanding work; the coordinator owns requirements and user decisions.\n",
@@ -73,7 +83,7 @@ def instructions(role):
         raise AgentBoxError("Unknown workflow behavior role")
     text = f"Workflow behavior ({role}).\n" + COMMON + ("" if role == "reviewer" else CHOICES) + ROLE_RULES[role]
     if role == "coordinator":
-        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL
+        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL + COORDINATOR_REVIEW
     return text
 
 

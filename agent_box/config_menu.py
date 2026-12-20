@@ -201,7 +201,7 @@ HELP = {
     "workflow.review.policy": "Off skips workflow review. Auto triggers on file/line thresholds, sensitive paths, or the review label. Always requires review for every task and the complete parent diff. GitHub merge may still require independent approval.",
     "workflow.review.max_files": "Automatic-review threshold for changed file count. The Review preset action can set this together with max lines.",
     "workflow.review.max_lines": "Automatic-review threshold for changed line count. The Review preset action can set this together with max files.",
-    "workflow.review.max_rounds": "Maximum review verdicts, local or read back from a pull request, before explicit user allowance is required. A round that ended without a verdict spends none of them and is counted as a failure instead.",
+    "workflow.review.max_rounds": "Maximum review verdicts, local or read back from a pull request, before explicit user allowance is required. A round that ended without a verdict spends none of them. Only the reviewer's own invalid answer counts toward the two-failure stop; quota, timeout, interruption and unavailability move to the next candidate.",
     "workflow.review.sensitive_paths": "JSON list of glob patterns that always trigger automatic review regardless of size thresholds, e.g. [\"**/auth/**\", \".github/**\"]. Paths are repository-relative and * also matches /.",
     "workflow.review.ignored_paths": "JSON list of glob patterns excluded from automatic-review file/line counts, e.g. [\"**/*.md\", \"docs/**\"]. Same matching as sensitive paths, which still win. The reviewer still sees the whole diff.",
     "workflow.review.incremental": "After an applied review round, decide whether new commits need another round from their delta to that round's head instead of the whole task diff. Off uses the whole diff. A level accepts a NEEDS_WORK round whose findings are all at or below it; a PASS always counts. The delta uses the same triggers and records no PASS.",
@@ -209,7 +209,7 @@ HELP = {
     "workflow.review.github_provider": "Provider requested for GitHub PR review: auto/local uses local review, Codex cannot pin model or effort, and Claude uses its configured Action.",
     "workflow.review.github_model": "Model expected in a Claude GitHub Action. Codex GitHub review rejects model overrides; leave empty unless the Claude Action pins it.",
     "workflow.review.github_effort": "Effort expected in a Claude GitHub Action. Codex GitHub review rejects effort overrides; leave empty unless the Claude Action pins it.",
-    "workflow.review.wait_seconds": "How long a cloud review round waits for the bot's answer in the pull request, in seconds (default 3600). Past it the round ends as a failure and the user decides; silence is never approval. Must be a positive integer.",
+    "workflow.review.wait_seconds": "How long a cloud review round waits for the bot's answer in the pull request, in seconds (default 3600). Past it the round ends without a verdict and the coordinator switches to the local route when it is within the approval scope, reporting the switch; silence is never approval. Must be a positive integer.",
     "workflow.cleanup_local_branches": "Delete a proven merged local parent branch after Done. Checked-out and unproven branches are preserved.",
     "workflow.cleanup_remote_branches": "Delete a proven merged parent branch on origin with an exact head lease. Disabled by default.",
 }

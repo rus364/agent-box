@@ -315,7 +315,7 @@ class CloudReviewTests(LandingCase):
                 patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
             opened = self.review("--native")
             self.assertEqual(opened["launch"], "native")
-            self.assertEqual(opened["review_budget"]["failures"], 1)
+            self.assertEqual(opened["review_budget"]["failures"], 0)
             native_input = workflow.review_evidence_path(self.root, "7", opened["round"])
             retry = json.loads((native_input / "descriptor.json").read_text())["native"]["managed"]
             command = shlex.split(retry)
@@ -441,8 +441,7 @@ class CloudReviewTests(LandingCase):
         package = workflow.review_evidence_path(self.root, "7", opened["round"])
         self.assertTrue(package.is_dir())
         self.comments.append({**self.request_comment(created=when(3600)), "body": asked})
-        with self.assertRaisesRegex(AgentBoxError, "published no verdict"):
-            self.review()
+        self.assertEqual(self.review()["fallback"], "local")
         self.assertIsNone(workflow.read_review_state(self.root, BINDING, self.parent).get("pending"))
         self.assertTrue((package / "descriptor.json").is_file())
         self.assertEqual((package / "handoff.txt").read_text(), asked)
@@ -463,13 +462,79 @@ class CloudReviewTests(LandingCase):
         self.assertIn("no answer", self.review()["outcome"])
         self.assertNotIn("review", workflow.read_evidence(self.root, self.parent))
 
-    def test_an_answer_about_this_head_without_a_verdict_ends_the_round_at_once(self):
-        """A finished answer that names no single verdict will not improve by waiting."""
+    def test_cloud_repair_asks_claude_once_and_accepts_a_later_scope_bound_restatement(self):
+        """Polling a published answer twice must neither repost the repair nor spend two attempts."""
+        opened = self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."), created=when(40))
+        waiting = self.review()
+        prompt = self.published()
+        self.assertIn("@claude", prompt)
+        self.assertIn("exactly one Verdict:", prompt)
+        self.assertIn(self.comments[-1]["html_url"], prompt)
+        self.assertEqual(waiting["round"], opened["round"])
+        self.assertEqual(waiting["review_budget"]["used"], 0)
+        # Editing an earlier comment to quote the repair cannot turn the original into a second bad answer.
+        self.comments.insert(1, {**self.request_comment(created=when(50)), "body": prompt})
+        self.assertEqual(self.review()["review_budget"]["failures"], 0)
+        self.assertIsNone(self.published())
+        self.comments.append({**self.request_comment(created=when(20)), "body": prompt})
+        self.answer(CLAUDE_PASS, base="f" * 40)
+        self.assertIn("no answer", self.review()["outcome"])
+        self.answer(CLAUDE_PASS)
+        result = self.review()
+        self.assertEqual((result["round"], result["verdict"]), (opened["round"], "PASS"))
+        self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
+        self.assertIsNone(self.published())
+
+    def test_a_missing_repair_comment_has_its_own_bounded_wait_and_no_second_post(self):
+        """An older request must not time out a just-posted repair or make an ambiguous post retryable."""
+        self.config.workflow.review.wait_seconds = 30
+        self.review()
+        self.comments.append(self.request_comment(created=when(3600)))
+        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."), created=when(120))
+        waiting = self.review()
+        self.assertIn("repair", waiting["outcome"])
+        self.assertIsNotNone(self.published())
+        state = workflow.read_review_state(self.root, BINDING, self.parent)
+        state["pending_repair"] -= 60
+        workflow.save_review_state(self.root, BINDING, self.parent, state)
+        expired = self.review()
+        self.assertIsNone(self.published())
+        self.assertEqual(expired["fallback"], "local")
+        self.assertEqual((expired["review_budget"]["used"], expired["review_budget"]["failures"]), (0, 0))
+
+    def reject_ambiguous_repair(self):
         self.review()
         self.comments.append(self.request_comment())
-        self.answer(CLAUDE_PASS + "\n\nVerdict: NEEDS_WORK")
+        ambiguous = CLAUDE_PASS + "\n\nVerdict: NEEDS_WORK"
+        self.answer(ambiguous, created=when(40))
+        self.review()
+        self.comments.append({**self.request_comment(created=when(20)), "body": self.published()})
+        self.answer(ambiguous)
         with self.assertRaisesRegex(AgentBoxError, "more than one Verdict line"):
             self.review()
+
+    def test_an_ambiguous_cloud_restatement_fails_once_without_an_attempt(self):
+        """The second malformed answer ends the paid question instead of posting another follow-up."""
+        self.reject_ambiguous_repair()
+        state = workflow.read_review_state(self.root, BINDING, self.parent)
+        self.assertEqual((state["used"], state["failures"]), (0, 1))
+        self.assertNotIn("pending", state)
+        self.assertIsNone(self.published())
+
+    def test_reopened_cloud_request_skips_a_rejected_repair_and_accepts_a_new_reply(self):
+        """Rereading a rejected reply cannot exhaust the failure budget or hide a later verdict."""
+        self.reject_ambiguous_repair()
+        self.review()
+        self.assertIsNone(self.published())
+        waiting = self.review()
+        self.assertEqual((waiting["review_budget"]["used"], waiting["review_budget"]["failures"]), (0, 1))
+        self.assertIsNone(self.published())
+        self.answer(CLAUDE_PASS)
+        result = self.review()
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
 
     def test_a_malformed_finding_reports_the_missing_evidence_on_the_pull_request_route(self):
         """A valid verdict line alone cannot make an incomplete LOW finding actionable."""
@@ -622,8 +687,7 @@ class CloudReviewTests(LandingCase):
         self.commit_action("uses: anthropics/claude-code-action@v1\n  claude_args: '--model opus --effort high'\n")
         first = self.review()
         self.comments.append({**self.request_comment(created=when(60)), "body": self.published()})
-        with self.assertRaisesRegex(AgentBoxError, "published no verdict"):
-            self.review()
+        self.assertEqual(self.review()["fallback"], "local")
         settings.github_model = settings.github_effort = ""
         self.answer(CLAUDE_PASS)
         reopened = self.review()
@@ -645,8 +709,7 @@ class CloudReviewTests(LandingCase):
         round_id = workflow.read_review_state(self.root, BINDING, self.parent)["pending"]
         handoff = workflow.review_evidence_path(self.root, "7", round_id) / "handoff.txt"
         os.utime(handoff, (1, 1))
-        with self.assertRaisesRegex(AgentBoxError, "published no verdict"):
-            self.review()
+        self.assertEqual(self.review()["fallback"], "local")
         settings.github_model = "different"
         with self.assertRaisesRegex(AgentBoxError, "claude_args with --model different"):
             self.review()
@@ -731,23 +794,42 @@ class CloudReviewTests(LandingCase):
         self.assertIsNone(self.published())
         self.assertIn("no answer", waiting["outcome"])
 
-    def test_silence_past_the_wait_budget_ends_the_round_and_asks_the_user(self):
-        """Absence of an answer is never approval, and the coordinator must not decide alone."""
-        self.config.workflow.review.wait_seconds = 1
+    def test_cloud_timeout_returns_an_approval_scoped_local_command_that_bypasses_the_bot(self):
+        """The coordinator must be able to run the configured local list immediately without another poll."""
+        settings = self.config.workflow.review
+        settings.wait_seconds = 1
+        settings.models = [candidate("codex", "local-model", "high")]
+        settings.other_vendor_first = True
         opened = self.review()
         self.comments.append(self.request_comment(created=when(3600)))
-        with self.assertRaisesRegex(AgentBoxError, "published no verdict"):
-            self.review()
+        expired = self.review("--author", "claude")
+        self.assertEqual((expired["round"], expired["fallback"]), (opened["round"], "local"))
+        self.assertIn("timed out", expired["outcome"])
+        self.assertIn("Report the timeout", expired["next"])
+        self.assertIn("approval scope", expired["next"])
+        self.assertIn("consent", expired["next"])
         state = workflow.read_review_state(self.root, BINDING, self.parent)
         self.assertIsNone(state.get("pending"))
-        self.assertEqual(state["failures"], 1)
-        # The request stays published, so a retry opens a new round and reads the
-        # same head's answer without asking the bot a second time.
-        self.answer(CLAUDE_PASS)
-        reopened = self.review()
-        self.assertNotEqual(reopened["round"], opened["round"])
+        self.assertEqual((state["used"], state["failures"]), (0, 0))
+        command = shlex.split(expired["local_command"])
+        self.assertEqual(command, ["agent-box", "workflow", "review", "7", "--managed", "--author", "claude"])
+        with routing_session("claude"), patch.object(workflow.shutil, "which", return_value="/fixture/codex"), \
+                patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())) as run:
+            result = self.review(*command[4:])
+        run.assert_called_once()
         self.assertIsNone(self.published())
-        self.assertEqual(self.review()["verdict"], "PASS")
+        self.assertEqual((result["route"]["model"], result["verdict"]), ("local-model", "PASS"))
+        self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
+
+    def test_timeout_with_an_empty_local_list_names_the_independent_native_route(self):
+        """An empty list cannot run a managed reviewer and silence cannot become acceptance."""
+        self.config.workflow.review.wait_seconds = 1
+        self.review()
+        self.comments.append(self.request_comment(created=when(3600)))
+        expired = self.review()
+        self.assertEqual(expired["local_command"], "agent-box workflow review 7 --native")
+        self.assertNotIn("verdict", expired)
+        self.assertNotIn("review", workflow.read_evidence(self.root, self.parent))
 
     def test_a_pinned_model_is_refused_before_anything_is_published(self):
         """Codex cannot pin a model, and a Claude Action pins it in the workflow, not in a comment."""
@@ -884,8 +966,7 @@ class CloudReviewTests(LandingCase):
         self.config.workflow.review.wait_seconds = 1
         handoff = workflow.review_evidence_path(self.root, "7", opened["round"]) / "handoff.txt"
         os.utime(handoff, (0, handoff.stat().st_mtime - 3600))
-        with self.assertRaisesRegex(AgentBoxError, "not in the pull request"):
-            self.review()
+        self.assertIn("not in the pull request", self.review()["outcome"])
         reopened = self.review()
         self.assertNotEqual(reopened["round"], opened["round"])
         self.assertIsNotNone(self.published())
