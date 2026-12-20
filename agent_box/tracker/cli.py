@@ -291,6 +291,13 @@ class SyncScopeError(TrackerError):
     """A refused write outside the assignment must not look like a stale revision."""
 
 
+class SyncReadScopeError(TrackerError):
+    """Only a verified task exclusion can excuse a missing sync read."""
+
+    def __init__(self):
+        super().__init__("Task is outside the assigned Plan sync read scope", "conflict")
+
+
 def sync_readable(projects, task, get):
     parent = os.environ["AGENT_BOX_SYNC_PARENT"]
     return task.project in projects and (not parent or root_task(task, get).id == parent)
@@ -320,13 +327,15 @@ def sync_task(adapter, binding, args):
         except TrackerError:
             # Linked requirements remain evidence without a working board.
             task = adapter.context_neighbor(reference)
-            readable = False
+            readable = None
         if not readable:
             links = linked()
             if not any(task.id in ids for ids in links.by_kind.values()):
                 if links.errors:
                     raise TrackerError("Cannot verify Plan sync read scope from incomplete links", "provider")
-                raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
+                if readable is None:
+                    raise TrackerError("Cannot verify Plan sync task membership", "provider")
+                raise SyncReadScopeError
         # URLs may use a different repository casing from the canonical ID.
         if not url and task.id != reference:
             raise InvalidTaskReference(reference, "Use the exact canonical task ID", "conflict")
@@ -342,14 +351,19 @@ def sync_task(adapter, binding, args):
                                    preserve_collisions=True)
     except AmbiguousReference as exc:
         visible = []
+        unresolved = False
         for candidate in dict.fromkeys(exc.ids):
             try:
                 visible.append(read(candidate).id)
-            except TrackerError:
+            except SyncReadScopeError:
                 continue
+            except TrackerError:
+                unresolved = True
         # Even a single visible candidate may be the wrong interpretation.
         if not visible:
-            raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict") from None
+            if unresolved or not exc.ids:
+                raise TrackerError("Cannot verify Plan sync task membership", "provider") from None
+            raise SyncReadScopeError from None
         raise AmbiguousReference("Ambiguous task reference", *visible) from None
     return read(resolved.id)
 
@@ -742,6 +756,8 @@ def main(argv):
         return 2
     except TrackerError as exc:
         detail = error_detail(exc)
+        if isinstance(exc, SyncReadScopeError):
+            detail["outside_sync_scope"] = True
         if (args and args.command in {"update", "comment"} and "AGENT_BOX_SYNC_PARENT" in os.environ
                 and (exc.write_refused or not getattr(args, "adapter_called", False))):
             detail["write_dispatched"] = False

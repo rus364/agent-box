@@ -801,6 +801,35 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual(metadata["route"]["model"], "scout-model")
         self.assertTrue(Path(metadata["response_path"]).exists())
 
+    def test_managed_delegate_returns_safe_outside_read_diagnostics_beside_the_answer(self):
+        """After private captures disappear the coordinator still needs the refusal, without its arguments."""
+        from agent_box import config, role_tools
+
+        def launch(command, **kwargs):
+            server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_bytes())
+            request = dict(id=1, method="tools/call", params=dict(
+                name="inspect_path", arguments={"entry": "../unassigned-name"}))
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(request))), contextlib.redirect_stdout(io.StringIO()):
+                role_tools.serve(scope)
+            kwargs["stdout"].write(json.dumps({"result": ANSWER}))
+            return unittest.mock.Mock(pid=None, returncode=0)
+
+        selected = dict(candidate("claude", "fixture", "high"), scope_required=True, fallbacks=[])
+        for role, flags in (("worker", ["--write-path", "change.py"]), ("scout", [])):
+            with (self.subTest(role=role), patch.object(config, "effective_config", return_value=self.config),
+                  patch.object(workflow, "candidates", return_value=selected),
+                  patch.object(provider_runner, "subprocess", wraps=subprocess) as runner,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr):
+                runner.Popen.side_effect = launch
+                code = workflow.main(["delegate", "1", "--role", role, "--managed",
+                                      "--brief", str(self.review_brief), *flags])
+                self.assertEqual(code, 0)
+                self.assertEqual(stdout.getvalue(), ANSWER + "\n")
+                self.assertEqual(json.loads(stderr.getvalue())["tool_diagnostics"], [
+                    {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
+                self.assertNotIn("unassigned-name", stderr.getvalue())
+
     def test_prompt_carries_the_brief_rules_and_repository_instructions(self):
         """Claude's managed run is in safe mode, so the repository's own rules travel in the prompt."""
         (self.root / "AGENTS.md").write_text("Never add a compatibility shim.\n")

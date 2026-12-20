@@ -35,7 +35,7 @@ def request(entry, index):
 
 requests = [request("source.txt", 1)]
 if mode == "denied":
-    requests.append(request("../private-path", 2))
+    requests.append(request("../.git/private-path", 2))
 reply = subprocess.run([server["command"], *server["args"]], check=True, capture_output=True,
                        input="".join(json.dumps(row) + "\n" for row in requests), text=True)
 results = [json.loads(row)["result"] for row in reply.stdout.splitlines()]
@@ -60,7 +60,7 @@ while size <= target:
     index += 1
 if mode == "denied":
     assert results[1]["isError"]
-    tool(index, results[1], "../private-path")
+    tool(index, results[1], "../.git/private-path")
 if mode == "rejection":
     emit(dict(type="turn.failed", error=dict(message="unexpected status 429")))
     sys.exit(1)

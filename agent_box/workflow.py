@@ -168,7 +168,7 @@ def private_inputs(root, config):
     from .paths import coordinator_path
     from .role_tools import project_scope
     original = builtin_environment(os.environ)
-    protected, state, _ = project_scope(root, original, config, coordinator_path(original))
+    protected, state, _, _ = project_scope(root, original, config, coordinator_path(original))
     locations = {Path(p) for p in (*protected, *state, WORKFLOW_STATE)}
     # The project itself may double as a CLI home. Its sensitive entries
     # are listed individually alongside the home directory.
@@ -3645,7 +3645,8 @@ def _delegate(args, root, binding, adapter, config, task):
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
             "usage": output["diagnostics"]["usage"], "response_path": response_path,
-            **({"provider_tool_issues": issues} if (issues := output["diagnostics"].get("provider_tool_issues")) else {}),
+            **{key: output["diagnostics"][key] for key in ("provider_tool_issues", "tool_diagnostics")
+               if output["diagnostics"].get(key)},
             **({"summary": report_summary} if report_summary else {}),
             **({"assignment_summary": brief_summary} if brief_summary else {})}
 

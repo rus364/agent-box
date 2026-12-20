@@ -148,16 +148,17 @@ def private_locations(original, config, root):
     return {Path(name) for path in paths for name in (os.path.abspath(path), os.path.realpath(path))}
 
 
-def request_target(root, entry):
+def request_target(root, entry, *, read_paths=None):
     # Select the grant, snapshot and delivery receipt from the same lexical path.
     # Never resolve a link on the agent's behalf.
     if not isinstance(entry, (str, Path)) or not entry or "\0" in str(entry):
         raise RequestHint("Not found")
     path = Path(entry)
-    if path.is_absolute() and ".." in path.parts:
-        raise ScopeRejection("path_outside_scope", path="protected path")
     target = Path(os.path.normpath(root / path))
-    if ".." in target.parts:
+    # An absolute traversal may classify a refused read, but it must never
+    # select a granted file, earn a page receipt or authorize a write.
+    if ".." in target.parts or (path.is_absolute() and ".." in path.parts and (
+            read_paths is None or any(target.is_relative_to(base) for base in (root, *read_paths)))):
         raise ScopeRejection("path_outside_scope", path="protected path")
     return target
 
@@ -292,8 +293,15 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
     if project in workflow_roots and not pages_only:
         from .errors import AgentBoxError
         raise AgentBoxError("Workflow storage cannot be the checkout root. Select a separate workflow directory.")
-    workflow_paths = sorted({str(path) for path in map(project_name, family_names(workflow_roots))
-                             if roots is None or path.is_relative_to(project)})
+    # Names outside the grants still classify refusals. Keep them out of
+    # live identity checks and Git pathspecs, especially for page-only scouts.
+    outside = set()
+    workflow_paths = set()
+    for path in map(project_name, family_names(workflow_roots)):
+        if roots is None or path.is_relative_to(project):
+            workflow_paths.add(str(path))
+        else:
+            outside.add(str(path))
     # Protect the resolved paths even when the project refers to the
     # launcher directory through a different spelling. Never hide a whole
     # checkout just because it doubles as the configuration directory.
@@ -301,12 +309,16 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
     if checkouts:
         locations.update(map(Path, protected))
     for location in sorted(map(project_name, family_names(locations))):
-        if (roots is None or any(base in location.parents for base in roots)) and str(location) not in protected:
+        if roots is not None and not any(base in location.parents for base in roots):
+            outside.add(str(location))
+        elif str(location) not in protected:
             protected.append(str(location))
     if not pages_only:
-        excluded = set(protected + workflow_paths)
+        excluded = set(protected) | workflow_paths
         for path in family_names(nested_git_paths(project, probe["PATH"], excluded)):
-            if (roots is None or path.is_relative_to(project)) and str(path) not in excluded:
+            if roots is not None and not path.is_relative_to(project):
+                outside.add(str(path))
+            elif str(path) not in excluded:
                 protected.append(str(path))
                 excluded.add(str(path))
     if explicit_history:
@@ -320,7 +332,7 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
         git = dict(stores, GIT_DIR=str(local), GIT_WORK_TREE=str(Path(root).resolve()), GIT_COMMON_DIR=str(common))
     if history:
         git["PATH"] = probe["PATH"]
-    return protected, workflow_paths, git
+    return protected, sorted(workflow_paths), git, sorted(outside)
 
 
 def server(route, role, private, root, read_paths, *, config=None):
@@ -338,7 +350,7 @@ def server(route, role, private, root, read_paths, *, config=None):
         environment = anchor_ca_paths(environment) | anchored_launch_paths(original)
     pages_only = role == "scout" and route.get("assignment", {}).get("pages_only")
     roots = {Path(p).resolve() for p in (root, *read_paths)}
-    protected, workflow_paths, git = project_scope(
+    protected, workflow_paths, git, outside = project_scope(
         root, original, config, None if pages_only else git_path(private, original),
         roots=roots, history=role in ("sync", "reviewer"), pages_only=pages_only)
     failed = private / "tool-failed"
@@ -346,6 +358,7 @@ def server(route, role, private, root, read_paths, *, config=None):
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
                                   protected=protected + workflow_paths, evidence_protected=protected,
+                                  outside_protected=outside,
                                   profiles=str(MCODE_PROFILES_HOME), work_locks=route.get("work_locks", 0),
                                   assignment=route.get("assignment", {})), 0o600)
     import agent_box
@@ -421,6 +434,7 @@ def tools(role):
 DIAGNOSTIC_MESSAGES = {
     "prior_denial_blocked_write": "A tracker write has no confirmed result. Stop and report Sync: ERROR.",
     "tracker_outside_scope": "Tracker write is outside the assigned scope",
+    "tracker_read_outside_scope": "Tracker read is outside the assigned scope",
     "pending_read_blocked_write": "Tracker writes are blocked until failed tracker reads are resolved",
     "empty_text": "Tracker text must be non-empty",
     "missing_tracker_read": "Read the source task before writing to the tracker",
@@ -468,15 +482,16 @@ class ScopeRejection(ValueError):
         self.code, self.message, self.path = code, DIAGNOSTIC_MESSAGES[code], path
         super().__init__(self.message)
 
-    @classmethod
-    def outside_path(cls, target, protected, home):
-        from agent_box.paths import folded_path, private_entry
 
-        # A rejected absolute history selector can still name a private checkout entry.
-        if (".agent-box.json" in folded_path(target).parts
-                or private_entry(target, set(map(folded_path, protected)), home)):
-            return cls("path_outside_scope", path="protected path")
-        return cls("path_outside_scope", path=OUTSIDE_CHECKOUT)
+def outside_path(root, target, protected, home):
+    from agent_box.paths import folded_path, private_entry
+
+    if (".agent-box.json" in folded_path(target).parts
+            or private_entry(target, set(map(folded_path, protected)), home)):
+        raise ScopeRejection("path_outside_scope", path="protected path")
+    if sibling_worktree_path(root, target):
+        return OTHER_WORKTREE_HINT
+    raise ScopeRejection("path_outside_scope", path=OUTSIDE_CHECKOUT)
 
 
 def _safe_task(task):
@@ -611,7 +626,7 @@ def tree_entries(raw):
             yield os.fsdecode(name), mode, kind, object_id
 
 
-def recorded_path(root, path, args, read, head, protected, home, *, allow_directory=False):
+def recorded_path(root, path, args, read, head, protected, home, *, allow_directory=False, check_only=False):
     """Use the same private-object exclusions for a snapshot read and history entry."""
     from agent_box import git_workflow as gw
     from agent_box.paths import folded_path, native_profile_entry, private_entry
@@ -626,10 +641,10 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
         return (".agent-box.json" in folded_path(relative).parts or private_entry(target, folded, profile_home)
                 or profile_home is not None and native_profile_entry(folded_path(target / "_"), profile_home))
 
-    if hidden_worktree_path(path):
-        return OTHER_WORKTREE_HINT
     if hidden(path):
         raise ScopeRejection("path_outside_scope", path="protected path")
+    if hidden_worktree_path(path):
+        return OTHER_WORKTREE_HINT
     tree = head
     if path.parts:
         entries = read("--literal-pathspecs", "ls-tree", "-z", "--full-tree", head, "--", str(path))
@@ -641,10 +656,12 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
         kind, object_id = b"tree", None
     specs = list(gw.private_specs(root, protected, home, read, head))
     private = gw.private_blobs(read, head, specs)
+    if kind == b"blob" and object_id in private:
+        raise ScopeRejection("path_outside_scope", path="protected path")
+    if check_only:
+        return
     if kind == b"blob":
         # A committed symlink's blob is its target text. Reading it never follows the link.
-        if object_id in private:
-            raise ScopeRejection("path_outside_scope", path="protected path")
         return read("cat-file", "blob", tree, selection=_page_selection(args))
     if kind != b"tree" or not allow_directory:
         raise RequestHint("Not found")
@@ -653,7 +670,8 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
     return page((name + "\n" for name in names), args)
 
 
-def history(root, args, git=None, *, review_head=None, sync_head=None, protected=(), profiles=None):
+def history(root, args, git=None, *, review_head=None, sync_head=None, protected=(), profiles=None,
+            outside_protected=()):
     from agent_box import git_workflow as gw
     from agent_box.paths import MANAGED_WORKTREES, MCODE_PROFILES_HOME
     home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
@@ -666,11 +684,14 @@ def history(root, args, git=None, *, review_head=None, sync_head=None, protected
     if "entry" in args:
         if not review_head:
             raise ScopeRejection("tool_outside_scope")
-        target = request_target(root, args["entry"])
-        if not target.is_relative_to(root) and sibling_worktree_path(root, target):
-            return OTHER_WORKTREE_HINT
-        if Path(args["entry"]).is_absolute() or not target.is_relative_to(root):
-            raise ScopeRejection.outside_path(target, protected, home)
+        target = request_target(root, args["entry"], read_paths=())
+        if not target.is_relative_to(root):
+            return outside_path(root, target, (*protected, *outside_protected), home)
+        if Path(args["entry"]).is_absolute():
+            # A forbidden selector can name a copy of a login under an ordinary
+            # filename. Check the pinned object without fetching its contents.
+            recorded_path(root, target.relative_to(root), args, read, review_head, protected, home, check_only=True)
+            raise ScopeRejection("path_outside_scope", path=OUTSIDE_CHECKOUT)
         if args.keys() - {"entry", "start", "limit", "offset"}:
             raise RequestHint("Use entry with optional start, limit and offset only.")
         return recorded_path(root, target.relative_to(root), args, read, review_head, protected, home,
@@ -859,6 +880,9 @@ def tracker(root, config, args, work_fds=()):
                     detail = None
                 bad_reference = isinstance(detail, dict) and detail.get("invalid_reference") is True
                 if action in ("get", "comments") and isinstance(detail, dict):
+                    if detail.get("outside_sync_scope") is True:
+                        diagnostic("tracker_read_outside_scope")
+                        return DIAGNOSTIC_MESSAGES["tracker_read_outside_scope"]
                     if bad_reference:
                         return "Use get with a task reference, then retry with its exact ID."
                     if detail.get("category") == "not-found":
@@ -1192,7 +1216,8 @@ PATCH_VIEWS = ("full.diff",)
 
 
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
-              with_source=False, patch_receipt=None, nav_binding=None, nav_cache=None, pinned_head=None, git=None):
+              with_source=False, patch_receipt=None, nav_binding=None, nav_cache=None, pinned_head=None, git=None,
+              outside_protected=()):
     """Evidence reads also report whether the selected file slice delivered source content."""
     from agent_box.paths import MCODE_PROFILES_HOME, folded_path, private_entry, private_identities
     from agent_box.review_navigation import (
@@ -1200,17 +1225,15 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_page_listed,
         nav_patch_delivered, verify_nav_page_digest,
     )
-    target = request_target(root, args.get("path"))
-    home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     write = name != "inspect_path"
+    target = request_target(root, args.get("path"), read_paths=None if write else paths)
+    home = Path(profiles) if profiles is not None else MCODE_PROFILES_HOME
     base = next((base for base in (root, *paths) if target.is_relative_to(base)), None)
-    if ((base is None and sibling_worktree_path(root, target))
-            or (base == root and hidden_worktree_path(target.relative_to(root)))):
-        return (OTHER_WORKTREE_HINT, False) if with_source else OTHER_WORKTREE_HINT
     if base is None:
-        if ".." in Path(args["path"]).parts:
-            raise ScopeRejection("path_outside_scope", path="protected path")
-        raise ScopeRejection.outside_path(target, protected, home)
+        hint = outside_path(root, target, (*protected, *outside_protected), home)
+        return (hint, False) if with_source else hint
+    if base == root and hidden_worktree_path(target.relative_to(root)):
+        return (OTHER_WORKTREE_HINT, False) if with_source else OTHER_WORKTREE_HINT
     relative = target.relative_to(base)
     if pinned_head is not None and not write and base == root:
         return recorded_path(root, relative, args, git_reader(root, git), pinned_head, protected, home,
@@ -1314,7 +1337,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             return "Removed"
         if name == "move_file":
             hint = file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)),
-                             writes, protected, profiles)
+                             writes, protected, profiles, outside_protected=outside_protected)
             return hint or "Moved"
         if name == "destination":
             if info is not None:
@@ -1615,11 +1638,12 @@ def worker_attempts(private):
 
 
 def serve(config, work_fds=()):
-    """Request mistakes, unmet prerequisites and refused reads outside the
-    assignment are hints. An outside read delivers no data, so record the
-    refusal without ending the turn, granting evidence or clearing a failure.
-    Protected entries, unauthorized tools or commits, out-of-scope or uncertain
-    writes, untrusted evidence and unexpected Git or I/O errors fail closed.
+    """Request mistakes and unmet prerequisites are hints. A confirmed
+    refusal to read an unassigned path or tracker task delivers no data.
+    Record it as a hint without granting evidence or clearing a failure.
+    Protected or private entries, unauthorized tools or commits, unresolved
+    tracker reads, out-of-scope or uncertain writes, untrusted evidence and
+    unexpected Git or I/O errors fail closed.
     Unreadable review evidence permits only an INCONCLUSIVE verdict.
     """
     from agent_box.review_navigation import NAV_DIR
@@ -1627,6 +1651,7 @@ def serve(config, work_fds=()):
     root = Path(config["root"])
     catalog = tools(role)
     assignment = config["assignment"]
+    outside_protected = config.get("outside_protected", ())
     pin_key = {"reviewer": "review_head", "sync": "pinned_head"}.get(role)
     pinned_head = assignment.get(pin_key) if pin_key else None
     reading = assignment.get("required_reads")
@@ -1677,12 +1702,12 @@ def serve(config, work_fds=()):
                     text = tracker(root, config, args, work_fds)
                 elif name == "history":
                     text = history(root, args, config.get("git"), protected=config["protected"],
-                                   profiles=config.get("profiles"),
+                                   profiles=config.get("profiles"), outside_protected=outside_protected,
                                    review_head=pinned_head if role == "reviewer" else None,
                                    sync_head=pinned_head if role == "sync" else None)
                 else:
                     paths = list(map(Path, config["paths"]))
-                    target = request_target(root, args.get("entry"))
+                    target = request_target(root, args.get("entry"), read_paths=paths if name == "inspect_path" else None)
                     evidence = name == "inspect_path" and any(target.is_relative_to(p) for p in paths)
                     protected = config["evidence_protected"] if evidence else config["protected"]
                     # A summary scout has only the page directory as its
@@ -1694,6 +1719,7 @@ def serve(config, work_fds=()):
                     with worker_write(failed, root, name, args) if name != "inspect_path" else contextlib.nullcontext():
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
+                                           outside_protected=outside_protected,
                                            with_source=track, patch_receipt=private / "read-patch",
                                            nav_binding=nav_binding, nav_cache=nav_cache,
                                            pinned_head=None if evidence else pinned_head, git=config.get("git"))

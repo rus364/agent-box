@@ -399,7 +399,8 @@ class MiniMaxTests(unittest.TestCase):
             ]
             requests = "\n".join(json.dumps(dict(id=i, method="tools/call", params=dict(name=name, arguments=args)))
                                  for i, (name, args, _) in enumerate(calls))
-            scope = dict(role="worker", root=str(root), paths=[str(evidence)], protected=[str(protected)],
+            scope = dict(role="worker", root=str(root), paths=[str(evidence)],
+                         protected=[str(protected), str(base / "private-neighbor")],
                          evidence_protected=[], failed=str(base / "tool-failed"), assignment={"writes": ["source.txt"]})
             replies = io.StringIO()
             with patch.multiple(role_tools.sys, stdin=io.StringIO(requests), stdout=replies):
@@ -1236,8 +1237,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         self.assertIn("malformed URL", error)
         self.assertEqual(provider["mcode"]["url"], "https://[")
 
-    def test_missing_optional_instructions_are_data_but_parent_traversal_still_fails(self):
-        """MiniMax can probe an optional file while a protected parent traversal must still deny the run."""
+    def test_optional_and_outside_reads_allow_completion_until_a_protected_probe(self):
+        """A parent component alone cannot turn an ordinary outside read into a protected one."""
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1265,7 +1266,11 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 (root / name).write_bytes(content)
                 reply, = invoke(request("inspect_path", name))
                 self.assertEqual(reply["content"][0]["text"].encode(), content)
-            self.assertTrue(invoke(request("inspect_path", "../absent"))[0]["isError"])
+            hint, = invoke(request("inspect_path", "../absent"))
+            self.assertFalse(hint.get("isError"))
+            self.assertEqual(hint["content"][0]["text"], "File operation is outside the assigned scope")
+            self.assertFalse(failed.exists())
+            self.assertTrue(invoke(request("inspect_path", "../.git/config"))[0]["isError"])
             self.assertTrue(failed.exists())
 
     def test_editable_worker_cannot_change_lazy_imports_of_its_own_file_server(self):
@@ -2063,6 +2068,37 @@ class MixedWorkflowTests(WorkflowCase):
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 
+    def test_external_credentials_and_other_review_pages_still_deny_the_run(self):
+        """Only the assigned page grant may cross the private workflow storage boundary."""
+        import subprocess
+        from agent_box import workflow_state
+
+        base = self.root.parent
+        account, state = base / "account", base / "private-workflow"
+        current = state / "reviews/current"
+        current.mkdir(parents=True)
+        (current / "page").write_text("assigned")
+        route = {"assignment": {"review_head": workflow.gw.head_sha(self.root)}}
+        for tool in ("inspect_path", "history"):
+            for target in (account / "auth.json", state / "reviews/prior/page"):
+                with (self.subTest(tool=tool, target=target), tempfile.TemporaryDirectory() as tmp,
+                      patch.dict(os.environ, CODEX_HOME=str(account)),
+                      patch.object(workflow_state, "WORKFLOW_STATE", state)):
+                    private = Path(tmp)
+                    server, failed = role_tools.server(route, "reviewer", private, self.root, [current])
+                    granted = self.inspect_reply(server, current / "page")
+                    self.assertIn("assigned", granted["content"][0]["text"])
+                    self.assertFalse(failed.exists())
+                    entries = (str(target), os.path.relpath(target, self.root))
+                    payload = "".join(json.dumps(dict(id=i, method="tools/call", params=dict(
+                        name=tool, arguments=dict(entry=entry)))) + "\n" for i, entry in enumerate(entries))
+                    output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
+                    replies = [json.loads(line)["result"] for line in output.splitlines()]
+                    self.assertEqual([reply.get("isError") for reply in replies], [True, True])
+                    self.assertTrue(failed.exists())
+                    self.assertEqual([row["path"] for row in role_tools.read_diagnostics(private)],
+                                     ["protected path", "protected path"])
+
     def test_in_tree_workflow_reads_are_limited_to_assigned_evidence(self):
         """A fresh reviewer needs the current pages without access to any earlier handoff."""
         import subprocess
@@ -2857,7 +2893,7 @@ open('consumed', 'w').close()
             ("worker", "nested/AGENTS.md", "nested", False),
             ("scout", "nested/AGENTS.md", "nested", False),
             ("scout", "nested/AGENTS.md", "AGENTS.md", False),
-            ("reviewer", "../AGENTS.md", "AGENTS.md", False),
+            ("reviewer", "../.git/AGENTS.md", "AGENTS.md", False),
             ("reviewer", ".git/AGENTS.md", "AGENTS.md", False),
             ("reviewer", "nested/.git/config", "nested", False),
             ("reviewer", "nested/../.git/config", "nested", False),

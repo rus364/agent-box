@@ -62,12 +62,15 @@ class RecordedSourceTests(unittest.TestCase):
                 outside = root.parent / "private-name"
                 outside.write_text("private contents")
                 failed = root.parent / "failed"
-                reply, = self.calls(root, failed, role, [(tool, {"entry": str(outside)})], review_head="a" * 40)
+                entries = (str(outside), "../private-name", "missing/../../private-name", str(root / "../private-name"))
+                replies = self.calls(root, failed, role, [(tool, {"entry": entry}) for entry in entries],
+                                     review_head="a" * 40)
                 message = "File operation is outside the assigned scope"
-                self.assertEqual(reply, {"content": [{"type": "text", "text": message}]})
+                self.assertEqual(replies, [{"content": [{"type": "text", "text": message}]}] * len(entries))
                 self.assertFalse(failed.exists())
                 self.assertEqual(role_tools.read_diagnostics(failed.parent), [
-                    dict(tool=tool, code="path_outside_scope", path="outside the checkout", message=message)])
+                    dict(tool=tool, code="path_outside_scope", path="outside the checkout", message=message)
+                    for _ in entries])
 
     def test_outside_hint_cannot_clear_a_protected_history_denial(self):
         """An absolute history selector must not disguise a private entry as a harmless mistake."""
@@ -192,6 +195,23 @@ class RecordedSourceTests(unittest.TestCase):
                              "1\tchanged.txt\n2\tdeleted.txt\n")
 
 
+    def test_absolute_history_selector_cannot_downgrade_a_private_blob_to_a_hint(self):
+        """A public filename can still identify the recorded bytes of a private login."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = repository(temp, remote=False)
+            login = root / "login"
+            login.write_text("synthetic login")
+            copy = root / "copy"
+            copy.write_bytes(login.read_bytes())
+            gw.git(root, "add", "login", "copy")
+            gw.git(root, "commit", "-qm", "Record a private copy")
+            head = gw.head_sha(root)
+            copy.write_text("public replacement")
+            for entry in (copy.name, str(copy)):
+                with self.subTest(entry=entry), self.assertRaises(role_tools.ScopeRejection) as refusal:
+                    role_tools.history(root, {"entry": entry}, review_head=head, protected=[str(login)])
+                self.assertEqual(refusal.exception.path, "protected path")
+
     def test_history_reads_committed_symlink_as_target_text(self):
         """Requesting a symlink entry reads the recorded link without opening the target."""
         with tempfile.TemporaryDirectory() as temp:
@@ -281,8 +301,8 @@ class RecordedSourceTests(unittest.TestCase):
             self.assertTrue(denied.get("isError"))
             self.assertTrue(failed.exists())
 
-    def test_parent_traversal_hints_for_hidden_worktrees_and_rejects_other_paths(self):
-        """Relative spellings of hidden worktrees return the usual hint without a failed call."""
+    def test_parent_traversal_distinguishes_hidden_worktrees_from_other_outside_reads(self):
+        """The normalized target determines the hint, and neither refusal invalidates the run."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "repo"
             worktrees = root / ".agent-box/worktrees"
@@ -309,10 +329,10 @@ class RecordedSourceTests(unittest.TestCase):
                     with patch.object(sys, "stdin", io.StringIO(request + "\n")), contextlib.redirect_stdout(output):
                         role_tools.serve(config)
                     result = json.loads(output.getvalue())["result"]
-                    self.assertEqual(result.get("isError", False), not hidden)
-                    self.assertEqual(failure.exists(), not hidden)
-                    if hidden:
-                        self.assertEqual(result["content"][0]["text"], role_tools.OTHER_WORKTREE_HINT)
+                    self.assertFalse(result.get("isError"))
+                    self.assertFalse(failure.exists())
+                    expected = role_tools.OTHER_WORKTREE_HINT if hidden else "File operation is outside the assigned scope"
+                    self.assertEqual(result["content"][0]["text"], expected)
                     if hidden:
                         # A history entry with the same spelling must not fail a managed review either.
                         self.assertEqual(role_tools.history(checkout, {"entry": entry}, review_head="0" * 40),

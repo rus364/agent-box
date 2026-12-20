@@ -913,7 +913,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 run.assert_not_called()
 
     def test_summary_requires_delivery_of_every_original_page_in_order(self):
-        """A plausible reply cannot replace worker evidence after a partial or failed read."""
+        """Outside probes leave diagnostics, but only complete ordered page reads can earn a summary."""
         import sys
         from unittest.mock import Mock
         from agent_box import role_tools
@@ -932,7 +932,8 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             elif mode == "changed":
                 pages[-1].chmod(0o600)
                 pages[-1].write_text("agent-box text altered")
-            calls = []
+            calls = [json.dumps(dict(id=-1, method="tools/call", params=dict(
+                name="inspect_path", arguments={"entry": str(self.root / "unassigned-source")})))]
             for index in indexes:
                 args = dict(entry=str(pages[index]) if index % 2 else pages[index].name)
                 if mode == "slice" and index == 0:
@@ -950,8 +951,10 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                   patch.object(provider_runner.subprocess, "Popen", side_effect=launch) as started):
                 source = "work 🧪\r\n" * 7000
                 if mode == "complete":
-                    summary, _ = text_summary.compact(source, self.config, self.root, label="worker")
+                    summary, provenance = text_summary.compact(source, self.config, self.root, label="worker")
                     self.assertIn("Worker evidence.", summary)
+                    self.assertEqual(provenance["tool_diagnostics"], [
+                        {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
                 else:
                     with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED.*Original retained"):
                         text_summary.compact(source, self.config, self.root, label="worker")

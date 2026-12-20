@@ -110,13 +110,14 @@ while existing managed worktrees remain usable.
   delegation. Managed MiniMax and Antigravity lists use private scope tools
   across provider fallbacks. Workers and scouts are only launched, never tracked.
 - The scoped server returns guidance for a bad selector, missing file or
-  unmet tracker prerequisite. When a read targets a path outside the
-  assignment, the server records the refusal and returns its text as a hint.
-  The read delivers no data or evidence credit, so a completed report,
-  verdict or sync outcome stands. A CLI permission refusal can also appear
-  in the diagnostics of a complete answer. Protected or private entries,
-  unauthorized tools or commits, damaged evidence, unexpected Git or I/O
-  errors and out-of-scope or unconfirmed writes still prevent acceptance.
+  unmet tracker prerequisite. When the server confirms that a path or
+  tracker task lies outside the read assignment, it records the refusal
+  and returns its text as a hint. The read delivers no data or evidence
+  credit, so a completed report, verdict or sync outcome stands. A CLI
+  permission refusal can also appear in the diagnostics of a complete
+  answer. Protected or private entries, unauthorized tools or commits,
+  damaged evidence, unresolved tracker reads, unexpected Git or I/O errors
+  and out-of-scope or unconfirmed writes still prevent acceptance.
   Reviewers can report INCONCLUSIVE when they cannot read required evidence.
 - A scoped worker records a pending file operation before entering the file
   tool. Each completed edit leaves a private marker keyed by tool and a
@@ -124,10 +125,10 @@ while existing managed worktrees remain usable.
   could match a completed edit prevents acceptance. A cancellation of a
   different operation remains diagnostic only.
 - `delegate` runs the role's selected usable candidate once as a fresh process
-  and prints its Markdown answer on stdout; the route, token usage and the path
-  of a private copy of the answer follow on stderr as one JSON line. The prompt
-  asks for `## Done`, `## Evidence` and `## Limitations`; nothing parses the
-  answer. Workflow records nothing about the run, so editing the task or
+  and prints its Markdown answer on stdout. The route, token usage, tool
+  diagnostics and path of a private copy follow on stderr as one JSON line.
+  The prompt asks for `## Done`, `## Evidence` and `## Limitations`. Workflow
+  leaves the answer unparsed and records no run, so editing the task or
   committing while a delegate works affects no later command.
 - A managed worker needs the task branch checked out. Managed CLIs inherit
   checkout locks until they exit. A managed Codex worker normally exits

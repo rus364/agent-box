@@ -1508,6 +1508,9 @@ description = base / "description"
 revision = "r2" if description.exists() else "r1"
 with (base / "operations").open("a") as operations:
     operations.write(action + "\\n")
+if action in ("get", "comments") and sys.argv[-1] == "unrelated":
+    print(json.dumps({"category": "conflict", "outside_sync_scope": True}), file=sys.stderr)
+    sys.exit(2)
 if action == "update":
     assert sys.argv[1:] == ["tracker", "update", "1", "--revision=" + revision, "--description-file", "-"]
     with description.open("xb") as target:
@@ -1791,19 +1794,25 @@ sys.exit(fixture["exit_code"])
                             self.assertNotEqual(failure["category"], "denied")
 
     def test_finished_sync_keeps_an_outside_read_diagnostic_without_reconciliation(self):
-        """A refused file probe cannot invalidate a completed audit with no tracker writes."""
+        """Refused file and tracker probes cannot invalidate a completed audit with no writes."""
         base = Path(self.directory.name) / "outside-read"
         calls = [("tracker", dict(action="get", task="1")),
-                 ("inspect_path", {"entry": str(base / "private-location")})]
+                 ("inspect_path", {"entry": str(base / "private-location")}),
+                 ("tracker", dict(action="get", task="unrelated")),
+                 ("tracker", dict(action="comments", task="unrelated"))]
         report = "Checked the current task.\nSync: UNCHANGED"
         with self.claude_sync_fixture(base, calls, report) as launches:
             result = self.run_workflow("sync", "1", "--managed")
         self.assertEqual(len(launches), 1)
-        self.assertEqual((base / "operations").read_text().splitlines(), ["get"])
+        self.assertEqual((base / "operations").read_text().splitlines(), ["get", "get", "comments"])
         self.assertEqual((result["status"], result["report"]), ("UNCHANGED", report))
         self.assertEqual(result["tool_diagnostics"], [
             {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout",
-             "message": "File operation is outside the assigned scope"}])
+             "message": "File operation is outside the assigned scope"},
+            {"tool": "tracker", "action": "get", "code": "tracker_read_outside_scope",
+             "message": "Tracker read is outside the assigned scope"},
+            {"tool": "tracker", "action": "comments", "code": "tracker_read_outside_scope",
+             "message": "Tracker read is outside the assigned scope"}])
         self.assertNotIn("recovery", result)
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
 
