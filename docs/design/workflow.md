@@ -216,8 +216,10 @@ already mounts the task worktree files and their Git metadata at the same host
 paths.
 
 Task commands resolve a managed checkout from Git's registered worktrees and
-the task branch namespace before checking Git state or running task commands.
-Validation runs with that checkout as cwd. Workflow inputs supplied as CLI
+the task branch namespace. A detached worktree is resolved by the task ID in
+its registered directory name, keeping its checkout locks and handoffs.
+Disagreement between the location and branch stops routing. Inspect reports
+an in-progress Git operation. Validation runs with the task checkout as cwd. Workflow inputs supplied as CLI
 paths, such as a review answer or PR body, are relative to the invocation
 directory. Native handoffs also name the resolved checkout. Inspect lists the
 family's managed worktrees with their branch, path, status and work lock.
@@ -583,8 +585,14 @@ records the verdict without provider usage or reviewer wall time.
 - Finish and landing attempt managed worktree removal before optional ref
   deletion. They reuse the integration proof below and require an owned
   registration, an unchanged branch tip, a clean checkout, and its work
-  reservation. Ignored files, an unfinished Git operation and index flags
-  that can hide local changes preserve the checkout. Non-force Git removal
+  reservation. Cleanup also reserves every scout slot for that checkout
+  through removal because a managed scout can run from a private directory.
+  An unfinished Git operation and index flags that can hide local changes
+  preserve the checkout. Ignored paths can be removed if they match the
+  built-in list of cache and build outputs or are regular files byte-identical
+  to the corresponding files in the main checkout. Other ignored paths
+  preserve the checkout. The result names up to ten paths and gives the manual
+  removal command to use after saving local files. Non-force Git removal
   checks the registration, Git lock and final working tree state.
 - The invocation directory and current directories of visible host processes
   protect live checkouts. A workspace container cannot verify processes

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_box import git_workflow as gw, migrations, provider_runner, review_results, text_delivery, workflow, workflow_state
-from agent_box.config import Config, effective_config
+from agent_box.config import Config, ScoutConfig, effective_config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding, git_dir
 from agent_box.tracker.core import Task
@@ -202,7 +202,7 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(self.dispatch("resume", "7", "--worktree")["worktree"]["path"], str(target))
 
     def test_plain_begin_and_resume_preserve_the_managed_checkout_for_its_task(self):
-        """Only the task already using a managed checkout can continue there without the flag."""
+        """An unrelated start gets the main checkout hint even when the managed checkout is locked."""
         task = self.child()
         target = Path(self.begin(task.id)["worktree"]["path"])
         other = Task("9", "1", "Other", state="In progress", assignees=["1"])
@@ -212,7 +212,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.adapter.update.reset_mock()
         ready = Task("11", "1", "Ready task", state="Ready")
         self.tasks[ready.id] = ready
-        with self.assertRaises(AgentBoxError) as blocked:
+        with workflow_state.lock(target, "work"), self.assertRaises(AgentBoxError) as blocked:
             self.dispatch("begin", ready.id, cwd=target)
         self.assertIn(f"main checkout at {self.root} or pass --worktree", str(blocked.exception))
         self.assertEqual(ready.state, "Ready")
@@ -221,7 +221,7 @@ class ManagedWorktreeTests(unittest.TestCase):
 
         for command, flags in (("begin", ("--resume",)), ("resume", ())):
             with self.subTest(command=command):
-                with self.assertRaises(AgentBoxError) as blocked:
+                with workflow_state.lock(target, "work"), self.assertRaises(AgentBoxError) as blocked:
                     self.dispatch(command, other.id, *flags, cwd=target)
                 self.assertIn(f"main checkout at {self.root} or pass --worktree", str(blocked.exception))
                 self.adapter.update.assert_not_called()
@@ -1013,6 +1013,44 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.dispatch("inspect", "7", cwd=target)["validation"]["exit"], 0)
         self.assertEqual(workflow.read_evidence(self.root, self.parent)["validation"]["exit"], 0)
 
+    def test_conflicted_rebase_keeps_the_managed_checkout_and_its_work_lock(self):
+        """A detached rebase stays visible to inspection and task commands from main."""
+        self.commit(self.root, "conflict.txt", "base\n")
+        target = Path(self.begin()["worktree"]["path"])
+        self.commit(target, "conflict.txt", "task\n")
+        self.commit(self.root, "conflict.txt", "main\n")
+
+        with workflow_state.lock(target, "work", operation="test worker"):
+            with self.assertRaises(AgentBoxError):
+                gw.git(target, "rebase", "main")
+            self.assertIsNone(gw.current_branch(target))
+            result = self.dispatch("inspect", self.parent.id)
+            self.assertEqual(result["worktree"]["path"], str(target))
+            entry, = result["worktrees"]
+            self.assertEqual((entry["task"], entry["branch"], entry["status"]), ("7", None, "dirty"))
+            self.assertEqual(entry["git_operation"], "rebase in progress")
+            self.assertTrue(entry["work_locked"])
+            self.assertEqual(entry["work_lock_holder"]["operation"], "test worker")
+
+        with self.assertRaises(AgentBoxError) as blocked:
+            self.validate(self.parent, self.root)
+        self.assertIn(str(target), str(blocked.exception))
+        self.assertIn("rebase in progress", str(blocked.exception))
+        with patch("agent_box.plan_sync.run", return_value={}) as sync:
+            result = self.dispatch("sync", self.parent.id)
+        self.assertEqual(sync.call_args.args[0], target)
+        self.assertEqual(result["checkout"], str(target))
+        self.assertEqual(gw.current_branch(self.root), "main")
+
+    def test_conflicting_worktree_path_and_branch_refuse_routing_for_both_tasks(self):
+        """Neither the checkout's original task nor the new branch may claim a mismatched worktree."""
+        target = Path(self.begin()["worktree"]["path"])
+        gw.git(target, "switch", "-c", "ab/9-other")
+        for ident in ("7", "9"):
+            with self.subTest(task=ident), self.assertRaises(AgentBoxError) as blocked:
+                self.dispatch("review-budget", ident, "--reason", "user decision")
+            self.assertIn(f"{target} names task 7 but holds branch ab/9-other", str(blocked.exception))
+
     def test_pause_and_plain_resume_route_to_the_child_even_after_disabling_creation(self):
         """An occupied base and parent stay checked out while the child is paused and resumed."""
         child = self.child()
@@ -1161,20 +1199,74 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(gw.local_branch_head(self.root, gw.branch_name(self.parent)), head)
 
-    def test_finish_removes_a_worktree_whose_only_extra_files_are_ignored(self):
+    def test_finish_removes_a_worktree_with_only_ignored_caches(self):
         """Test runs leave ignored caches in every worktree; keeping them would make cleanup never happen."""
         self.config.workflow.merge_mode = "local"
         child = self.child()
         target = Path(self.begin(child.id)["worktree"]["path"])
-        self.commit(target, ".gitignore", "__pycache__/\n")
+        self.commit(target, ".gitignore", "__pycache__/\n*.pyc\n")
         self.commit(target, "integrated", "accepted work")
         (target / "__pycache__").mkdir()
         (target / "__pycache__" / "module.cpython.pyc").write_bytes(b"cache")
+        (target / "module.pyc").write_bytes(b"cache")
         self.validate(child, target)
 
         result = self.dispatch("finish", child.id)
 
         self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(target.exists())
+
+    def test_finish_preserves_ignored_config_unique_to_the_worktree(self):
+        """Even a clean Git status can hide local configuration that removal would erase."""
+        self.config.workflow.merge_mode = "local"
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, ".gitignore", ".env\n")
+        (target / ".env").write_bytes(b"LOCAL_SETTING=worktree\n")
+        self.validate(child, target)
+
+        result = self.dispatch("finish", child.id)
+
+        cleanup = result["cleanup"]["worktree"]
+        self.assertEqual(cleanup["status"], "preserved")
+        self.assertIn("Ignored paths may contain local data: .env", cleanup["reason"])
+        self.assertIn(f"git worktree remove --force -- {shlex.quote(str(target))}", cleanup["reason"])
+        self.assertEqual((target / ".env").read_bytes(), b"LOCAL_SETTING=worktree\n")
+
+    def test_finish_removes_ignored_config_identical_to_the_main_checkout(self):
+        """An identical regular file in main lets cleanup remove the redundant local copy."""
+        self.config.workflow.merge_mode = "local"
+        self.commit(self.root, ".gitignore", ".env\n")
+        (self.root / ".env").write_bytes(b"LOCAL_SETTING=shared\n")
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, "integrated", "accepted work")
+        shutil.copyfile(self.root / ".env", target / ".env")
+        self.validate(child, target)
+
+        result = self.dispatch("finish", child.id)
+
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(target.exists())
+        self.assertEqual((self.root / ".env").read_bytes(), b"LOCAL_SETTING=shared\n")
+
+    def test_finish_preserves_worktree_until_all_scout_slots_are_free(self):
+        """A private-directory scout can keep a checkout in use beyond the current configured scout limit."""
+        self.config.workflow.merge_mode = "local"
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, "integrated", "accepted work")
+        self.validate(child, target)
+        slot = f"scout-{ScoutConfig.MAX_LIMIT - 1}"
+
+        with workflow_state.lock(target, slot, handoff=True):
+            cleanup = self.dispatch("finish", child.id)["cleanup"]["worktree"]
+            self.assertEqual(cleanup["status"], "preserved")
+            self.assertIn(slot, cleanup["reason"])
+            self.assertIn("Wait for the scout", cleanup["reason"])
+            self.assertTrue(target.is_dir())
+
+        self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
         self.assertFalse(target.exists())
 
     def test_finish_cli_retains_checkout_when_the_runtime_snapshot_is_a_container(self):

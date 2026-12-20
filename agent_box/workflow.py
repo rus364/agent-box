@@ -1350,18 +1350,24 @@ def inspect(root, binding, adapter, task, config, authors=None):
         result = _inspect(root, binding, adapter, task, config, authors)
         main, worktrees = gw.worktree_inventory(root)
         result["worktrees"] = inspect_worktrees(root, main, worktrees, task, result["task_branch"], binding.provider)
-        if branch := result["task_branch"]:
+        match = managed_task_worktree(root, task, main, worktrees)
+        if match is not None:
+            path, _ = match
+            ownership = "managed"
+        elif branch := result["task_branch"]:
             path, ownership = gw.task_worktree(branch, main, worktrees)
-            if path is not None and (ownership == "managed" or config.workflow.worktrees):
-                result["worktree"] = worktree_status(path, ownership, task.id)
-                if ownership == "managed" and gw.worktree_missing(path):
-                    result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(task.id)
-                elif path != root:
-                    result["next_step"] = result["worktree"]["continue"]
-                    if isinstance(result.get("plan_sync"), dict) and "command" in result["plan_sync"]:
-                        # Plan sync reads the checkout it runs in.
-                        result["plan_sync"]["command"] = (f"cd {shlex.quote(str(path))} && "
-                                                          f"{result['plan_sync']['command']}")
+        else:
+            path, ownership = None, None
+        if path is not None and (ownership == "managed" or config.workflow.worktrees):
+            result["worktree"] = worktree_status(path, ownership, task.id)
+            if ownership == "managed" and gw.worktree_missing(path):
+                result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(task.id)
+            elif path != root:
+                result["next_step"] = result["worktree"]["continue"]
+                if isinstance(result.get("plan_sync"), dict) and "command" in result["plan_sync"]:
+                    # Plan sync reads the checkout it runs in.
+                    result["plan_sync"]["command"] = (f"cd {shlex.quote(str(path))} && "
+                                                      f"{result['plan_sync']['command']}")
         return result
 
 
@@ -1369,16 +1375,16 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
     entries = []
     common = None
     for path, branch in worktrees.items():
-        if not gw.is_managed_worktree(main, path, branch):
+        location_id = gw.worktree_location_task(main, path)
+        if location_id is None and not gw.is_managed_worktree(main, path, branch):
             continue
         if common is None:
             common = git_dir(root, common=True)
         # Titles are mutable and some tracker IDs are lossy in a Git ref.
-        # Report an ID only when it can be identified from the branch.
-        match = re.match(r"ab/(\d+)-", branch)
+        match = re.match(r"ab/(\d+)-", branch or "")
         if provider == "jira":
-            match = re.match(r"ab/([a-zA-Z][a-zA-Z0-9_]*-\d+)-", branch)
-        ident = task.id if branch == task_branch else match[1] if match else None
+            match = re.match(r"ab/([a-zA-Z][a-zA-Z0-9_]*-\d+)-", branch or "")
+        ident = location_id or (task.id if branch and branch == task_branch else match[1] if match else None)
         entry = {"task": ident, "branch": branch, "path": str(path), "status": "unavailable", "work_locked": None}
         try:
             holder = work_lock_holder(path, common)
@@ -1388,10 +1394,14 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
         except (AgentBoxError, OSError) as exc:
             entry["lock_error"] = str(exc)
         try:
+            if location_id is not None and branch and not branch.startswith(gw.branch_prefix(location_id)):
+                raise worktree_task_conflict(path, branch, location_id)
             if gw.worktree_missing(path):
                 entry["status"] = "missing"
             else:
                 gw.verify_task_worktree(root, path, branch)
+                if operation := gw.worktree_operation(path):
+                    entry["git_operation"] = operation
                 entry["status"] = "dirty" if gw.worktree_changes(path) else "clean"
         except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
             entry["error"] = str(exc)
@@ -1408,30 +1418,52 @@ def worktree_status(path, ownership, task_id):
     return {"path": str(path), "ownership": ownership, "continue": command}
 
 
+def worktree_task_conflict(path, branch, location_id):
+    return AgentBoxError(f"Managed worktree at {path} names task {location_id} but holds branch {branch}. "
+                         "Reconcile the branch and worktree path before retrying")
+
+
+def managed_task_worktree(root, task, main, worktrees):
+    if main is None:
+        return None
+    directory = main / MANAGED_WORKTREES
+    prefix = gw.branch_prefix(task.id)
+    matches = {}
+    for path, branch in worktrees.items():
+        if directory not in path.parents:
+            continue
+        ident = gw.worktree_location_task(main, path)
+        on_task_branch = bool(branch and branch.startswith(prefix))
+        if not on_task_branch and ident != str(task.id):
+            continue
+        if branch and ident is not None and not branch.startswith(gw.branch_prefix(ident)):
+            raise worktree_task_conflict(path, branch, ident)
+        matches[path] = branch
+    if len(matches) > 1:
+        gw.task_branch(root, task)  # Report conflicting task refs when Git can name them.
+        raise AgentBoxError(f"Several managed worktrees claim task {task.id}; reconcile its branches and worktrees")
+    match = next(iter(matches.items()), None)
+    if match is not None and match[1] is not None:
+        gw.task_worktree(match[1], main, worktrees)  # Check for duplicate Git registrations.
+    return match
+
+
 def task_checkout(root, task, *, allow_missing=False):
     """Resolve only managed checkouts. Unrelated refs need not resolve for read-only commands."""
     main, worktrees = gw.worktree_inventory(root)
-    if main is None:
+    match = managed_task_worktree(root, task, main, worktrees)
+    if match is None:
         return root
-    directory = main / MANAGED_WORKTREES
-    prefix = gw.branch_prefix(task.id)
-    matches = {path: branch for path, branch in worktrees.items()
-               if branch and branch.startswith(prefix) and directory in path.parents}
-    if len(matches) > 1:
-        branch = gw.task_branch(root, task)
-        matches = {path: name for path, name in matches.items() if name == branch}
-        if len(matches) != 1:
-            raise AgentBoxError(f"Several managed worktrees claim task {task.id}; reconcile its branches and worktrees")
-    if matches:
-        path, branch = next(iter(matches.items()))
-        gw.task_worktree(branch, main, worktrees)  # Check for duplicate Git registrations.
-        if gw.worktree_missing(path):
-            if allow_missing:
-                return root
-            raise AgentBoxError(f"Managed worktree for {branch} is missing at {path}. {missing_worktree_hint(task.id)}")
-        gw.verify_task_worktree(root, path, branch)
-        return path
-    return root
+    path, branch = match
+    if gw.worktree_missing(path):
+        if allow_missing and branch is not None:
+            return root
+        if branch is None:
+            raise AgentBoxError(f"Detached managed worktree for task {task.id} is missing at {path}. "
+                                "If moved, reconnect it with git worktree repair NEW_PATH before retrying")
+        raise AgentBoxError(f"Managed worktree for {branch} is missing at {path}. {missing_worktree_hint(task.id)}")
+    gw.verify_task_worktree(root, path, branch)
+    return path
 
 
 def report_checkout(result, checkout, invocation):
@@ -2372,16 +2404,24 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
     return "".join(parts)
 
 
-def require_plain_start_checkout(root, task):
+def require_plain_start_ownership(root, task):
     main, worktrees = gw.worktree_inventory(root)
     # A registered checkout in the managed layout stays reserved even after leaving its task branch.
     managed = main is not None and root in worktrees and main / MANAGED_WORKTREES in root.parents
     if managed:
         branch = worktrees[root]
-        if not (branch or "").startswith(gw.branch_prefix(task.id)):
-            raise AgentBoxError(f"{root} is a managed worktree for another task. "
+        ident = gw.worktree_location_task(main, root)
+        if (branch is None or not branch.startswith(gw.branch_prefix(task.id))
+                or ident is not None and ident != str(task.id)):
+            owner = f"task {ident}" if ident is not None else "a managed task"
+            raise AgentBoxError(f"{root} is a managed worktree reserved for {owner}. "
                                 f"Run from the main checkout at {main} or pass --worktree")
         gw.task_worktree(branch, main, worktrees)
+    return managed
+
+
+def require_plain_start_checkout(root, task):
+    managed = require_plain_start_ownership(root, task)
     gw.require_clean(root)
     return managed
 
@@ -3717,6 +3757,8 @@ def _start(args, root, binding, config, adapter, task):
             if not managed_storage_key(existing) or not (gw.current_branch(existing) or "").startswith(gw.branch_prefix(task.id)):
                 raise AgentBoxError("Enable Workflow → Git worktrees in agent-box config to create a managed checkout")
             root, worktree = existing, False
+        if not worktree:
+            require_plain_start_ownership(root, task)
         with checkout_context(root), contextlib.ExitStack() as starting:
             for ident in task_ids:
                 starting.enter_context(lock(root, "review-budget", task=ident))
@@ -3879,6 +3921,9 @@ def _task_command(args, root, binding, config, adapter, task):
             state["failures"] = 0
             save_review_state(root, binding, task, state)
             return {"task": task.id, "review_budget": review_budget_summary(state, config.workflow.review.max_rounds)}
+    if managed_storage_key(root) is not None and gw.current_branch(root) is None:
+        state = gw.worktree_operation(root) or "detached HEAD"
+        raise AgentBoxError(f"Managed worktree at {root} has {state}. Restore the task branch before retrying")
     parent, info, current, base = resolve(root, adapter, task, config=config)
     require_current_task_base(root, config, task, parent, info, current)
     tasks = tree(adapter, task)

@@ -4,13 +4,23 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
-from contextlib import nullcontext
+from contextlib import ExitStack
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from . import git_workflow as gw
+from .config import ScoutConfig
 from .errors import AgentBoxError
 from .repo_binding import git_dir
-from .workflow_state import lock, managed_checkout_key
+from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key
+
+
+# Common generated paths can be recreated by the tools that produced them.
+_DISPOSABLE_IGNORED_PATHS = (
+    "__pycache__/", "*.pyc", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".nox/",
+    "node_modules/", ".venv/", "venv/", "build/", "dist/", "target/", ".gradle/", ".cache/",
+    "*.egg-info/", ".coverage", "htmlcov/",
+)
 
 
 def _local_refs(root, prefix):
@@ -54,9 +64,11 @@ def _unoccupied(root, branch, base):
         raise AgentBoxError("Preserving the base/default branch")
     if gw.current_branch(root) == branch:
         raise AgentBoxError(f"Preserving the current branch; switch to {base} and retry cleanup")
-    rows = gw.git(root, "worktree", "list", "--porcelain")
-    if f"branch {ref}" in rows.splitlines():
-        raise AgentBoxError("Preserving branch used by a worktree; release it before retrying cleanup")
+    main, worktrees = gw.worktree_inventory(root)
+    for path, attached in worktrees.items():
+        ident = gw.worktree_location_task(main, path)
+        if attached == branch or ident is not None and branch.startswith(gw.branch_prefix(ident)):
+            raise AgentBoxError("Preserving branch used by a worktree; release it before retrying cleanup")
     result = gw._run(["git", "symbolic-ref", "-q", ref], cwd=root)
     if result.returncode != 1:
         raise AgentBoxError("Preserving symbolic ref or unreadable branch")
@@ -230,25 +242,69 @@ def _require_idle_worktree(path, config):
             raise AgentBoxError(f"Process {entry.name} is using the checkout; leave it or stop that session")
 
 
+def _disposable_ignored_path(root, main, relative):
+    path = root / relative
+    directories = relative.parts if path.is_dir() and not path.is_symlink() else relative.parts[:-1]
+    for pattern in _DISPOSABLE_IGNORED_PATHS:
+        if pattern.endswith("/"):
+            if any(fnmatchcase(part, pattern[:-1]) for part in directories):
+                return True
+        elif fnmatchcase(relative.name, pattern) and path.is_file() and not path.is_symlink():
+            return True
+
+    source = main / relative
+    # A symlink in the main checkout could point back into the worktree being removed.
+    if not all(candidate.is_file() and candidate.resolve() == candidate for candidate in (path, source)):
+        return False
+    with path.open("rb") as copy, source.open("rb") as original:
+        while chunk := copy.read(65536):
+            if chunk != original.read(len(chunk)):
+                return False
+        return not original.read(1)
+
+
+def _require_disposable_ignored_paths(path, main):
+    rows = gw.git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", raw=True)
+    retained = []
+    for row in filter(None, rows.split(b"\0")):
+        relative = Path(os.fsdecode(row))
+        if not _disposable_ignored_path(path, main, relative):
+            retained.append(shlex.quote(str(relative)))
+            if len(retained) == 10:
+                break
+    if retained:
+        command = f"git worktree remove --force -- {shlex.quote(str(path))}"
+        paths = ", ".join(retained)
+        raise AgentBoxError(f"Ignored paths may contain local data: {paths}. "
+                            f"Review and save any local files you need, then run {command}")
+
+
 def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=None,
                       branch=None, base=None, expected_head=None, merged=None, exact=True, preserve_reason=None):
-    prefix = gw.branch_prefix(task.id)
-    candidates = {path: ref for path, ref in worktrees.items() if ref.startswith(prefix)}
-    if not candidates:
+    if not worktrees:
         return None
+    prefix = gw.branch_prefix(task.id)
     outcome = {"status": "preserved", "retry": f"cd {shlex.quote(str(root))} && agent-box workflow {retry}"}
-    if len(candidates) != 1:
-        return {**outcome, "reason": "Several managed checkouts claim this task; reconcile their branches and worktrees"}
-    path, registered = next(iter(candidates.items()))
-    outcome.update(path=str(path), branch=registered)
     try:
+        main, _ = gw.worktree_inventory(root)
+        candidates = {path: ref for path, ref in worktrees.items()
+                      if (ref or "").startswith(prefix) or gw.worktree_location_task(main, path) == str(task.id)}
+        if not candidates:
+            return None
+        if len(candidates) != 1:
+            raise AgentBoxError("Several managed checkouts claim this task. Reconcile their branches and worktrees")
+        path, registered = next(iter(candidates.items()))
+        outcome.update(path=str(path), branch=registered)
         if preserve_reason:
             raise AgentBoxError(preserve_reason)
-        common = git_dir(root, common=True)
-        reservation = (nullcontext() if path == held_checkout else
-                       lock(path, "work", managed_key=managed_checkout_key(path, common), operation="cleanup"))
-        with reservation:
+        key = managed_checkout_key(path, git_dir(root, common=True))
+        with ExitStack() as reservations:
+            if path != held_checkout:
+                reservations.enter_context(lock(path, "work", managed_key=key, operation="cleanup"))
             main, live = gw.worktree_inventory(root)
+            if not registered or not registered.startswith(prefix):
+                raise AgentBoxError("The checkout is detached or holds another task's branch. "
+                                    "Finish any Git operation and restore the task branch before retrying")
             if gw.task_worktree(registered, main, live) != (path, "managed"):
                 raise AgentBoxError("Worktree ownership changed; inspect the registered paths")
             if gw.worktree_missing(path):
@@ -270,18 +326,21 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
             merged_head = merged() if merged is not None else None
             _integrated_head(root, head, target, merged_head, exact=exact)
             gw.require_clean(path)
-            # Ignored files (caches, build output) go with the checkout, as with `git worktree remove`;
-            # refusing them would keep every worktree that ever ran tests.
             flags = gw.git(path, "ls-files", "-v", "-z", raw=True).split(b"\0")
             if any(row[:1].islower() or row.startswith(b"S ") for row in flags):
                 raise AgentBoxError("Review paths marked assume-unchanged or skip-worktree before retrying")
-            metadata = git_dir(path)
-            if any((metadata / name).exists() for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
-                                                            "BISECT_START", "sequencer", "rebase-merge", "rebase-apply")):
-                raise AgentBoxError("Finish the Git operation in the checkout before retrying")
+            if operation := gw.worktree_operation(path):
+                raise AgentBoxError(f"Checkout has {operation}. Finish it before retrying")
             if gw.local_branch_head(root, registered) != head:
                 raise AgentBoxError("Task branch moved during cleanup")
             _integrated_head(root, head, target, merged_head, exact=exact)
+            # Managed scouts can use a private cwd and can outlive the launcher that started them.
+            try:
+                for index in range(ScoutConfig.MAX_LIMIT):
+                    reservations.enter_context(lock(path, f"scout-{index}", managed_key=key))
+            except BusyWorkflowLock as exc:
+                raise AgentBoxError(f"{exc}. Wait for the scout to finish before retrying") from None
+            _require_disposable_ignored_paths(path, main)
             _require_idle_worktree(path, config)
             gw.git(root, "worktree", "remove", "--", path)
         return {"status": "removed", "path": str(path), "branch": registered}
@@ -294,7 +353,8 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
 def cleanup_context(root):
     """Use a stable checkout for cleanup that can remove the task's checkout."""
     main, inventory = gw.worktree_inventory(root)
-    worktrees = {path: branch for path, branch in inventory.items() if gw.is_managed_worktree(main, path, branch)}
+    worktrees = {path: branch for path, branch in inventory.items()
+                 if gw.is_managed_worktree(main, path, branch) or gw.worktree_location_task(main, path) is not None}
     return (main if root in worktrees else root), worktrees
 
 

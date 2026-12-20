@@ -750,11 +750,20 @@ def worktree_inventory(root, *, environ=None):
     return main, worktrees
 
 
+def worktree_location_task(main, path):
+    """Recognize the task ID in the flat layout created by plan_task_worktrees."""
+    if main is None or path.parent != main / MANAGED_WORKTREES:
+        return None
+    match = re.match(r"(\d+|[a-zA-Z][a-zA-Z0-9_]*-\d+)-", path.name)
+    return match[1] if match else None
+
+
 def is_managed_worktree(main, path, branch):
     return (main is not None and branch is not None
             and re.fullmatch(r"ab/[a-zA-Z0-9_-]+-.*", branch) is not None
             and main / MANAGED_WORKTREES in path.parents
-            and path.resolve() == path)
+            and path.resolve() == path
+            and ((task := worktree_location_task(main, path)) is None or branch.startswith(branch_prefix(task))))
 
 
 def task_worktree(branch, main, worktrees):
@@ -788,8 +797,11 @@ def plan_task_worktrees(root, branches, *, parent_branch=None):
             paths[branch] = path
             continue
         target = directory / branch.removeprefix("ab/").replace("/", "-")
-        if target in worktrees and worktrees[target] != branch:
-            raise AgentBoxError(f"Managed worktree path {target} holds {worktrees[target] or 'a detached HEAD'}")
+        for registered, attached in worktrees.items():
+            ident = worktree_location_task(main, registered)
+            if (registered == target or ident is not None and branch.startswith(branch_prefix(ident))) and attached != branch:
+                raise AgentBoxError(f"Managed worktree path {registered} holds {attached or 'a detached HEAD'}; "
+                                    "finish any Git operation and reconcile the checkout before retrying")
         if target not in worktrees and os.path.lexists(target):
             raise AgentBoxError(f"Managed worktree path {target} exists without a registered worktree")
         paths[branch] = target
@@ -851,6 +863,18 @@ def recover_missing_worktree(root, path, branch, *, session_container=False):
     git(root, "worktree", "remove", "--", path)
     if local_branch_head(root, branch) != head:
         raise AgentBoxError(f"Branch {branch} moved during worktree recovery; inspect Git before retrying")
+
+
+def worktree_operation(root):
+    metadata = git_dir(root)
+    for marker, operation in (
+        ("rebase-merge", "rebase"), ("rebase-apply/applying", "git am"), ("rebase-apply", "rebase"),
+        ("BISECT_START", "bisect"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"), ("sequencer", "Git sequencer operation"),
+    ):
+        if (metadata / marker).exists():
+            return operation + " in progress"
+    return None
 
 
 def verify_task_worktree(root, path, branch):

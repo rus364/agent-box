@@ -65,16 +65,19 @@ def managed_storage_key(root, *, common_dir=None, environ=None):
     if not _in_worktree_directory(root) or marker.is_symlink() or not marker.is_file():
         return None
 
-    from .git_workflow import task_worktree, worktree_inventory
+    from .git_workflow import task_worktree, worktree_inventory, worktree_location_task
     from .repo_binding import git_dir
 
     main, worktrees = worktree_inventory(root, environ=environ)
     branch = worktrees.get(root)
     if branch is None:
-        return None
-    path, ownership = task_worktree(branch, main, worktrees)
-    if path != root or ownership != "managed":
-        return None
+        # A rebase or bisect leaves HEAD detached while existing sessions still own checkout locks.
+        if root not in worktrees or worktree_location_task(main, root) is None or root.resolve() != root:
+            return None
+    else:
+        path, ownership = task_worktree(branch, main, worktrees)
+        if path != root or ownership != "managed":
+            return None
     return managed_checkout_key(root, common_dir if common_dir is not None
                                 else git_dir(root, common=True, environ=environ))
 

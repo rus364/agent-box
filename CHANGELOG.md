@@ -74,17 +74,22 @@
 - **Workflow → Git worktrees** lets `workflow begin TASK --worktree` and
   `workflow resume TASK --worktree` create or reuse an isolated task checkout.
   The setting defaults to off. With it on, unblocked siblings can run in
-  parallel and finish in their own worktrees. Open the parent PR and land
-  from the parent worktree. Fast-forwards preserve the checked-out branch
-  in clean target checkouts and leave dirty or diverged checkouts untouched.
-  Main-checkout sessions can delegate from a task worktree through the
-  existing family storage grant and box mounts.
+  parallel in their own worktrees. Workflow commands (validate, review,
+  delegate, sync, approve, finish, PR and land) find the task's checkout from
+  any checkout of the repository and report the one they used. Fast-forwards
+  preserve the checked-out branch in clean target checkouts and leave dirty or
+  diverged checkouts untouched. Pause keeps a task worktree, resume recreates
+  a missing one, `workflow inspect` lists them, and finish or land removes a
+  clean, integrated, idle worktree; worktrees with local changes, unknown
+  ignored files or a live session are kept with a hint.
   [Git worktrees](docs/integrations/workflow.md#git-worktrees)
 
-- Linked worktrees now share workflow task, target, description and Plan sync
-  record locks, plus Plan sync receipts. Existing checkout-scoped receipts
-  remain on disk outside the active store. Stop running workspaces and
-  relaunch to adopt the change.
+- Workflow task records (validation evidence, review budgets and state, review
+  inputs, results and streams, Plan sync receipts) are now shared by every
+  checkout of a repository. Records under the former checkout-scoped keys stay
+  on disk but are no longer read: tasks in progress at upgrade need a fresh
+  `workflow validate` and review. Stop running workspaces and relaunch to adopt
+  the change.
 
 - Codex opens the terminal promptly while Remote Control connects. Host
   config apply with Codex Remote Control enabled disables phone access on

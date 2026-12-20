@@ -65,10 +65,13 @@ A plain `review-result TASK` can read the family receipt even if the task
 directory is missing. Restore the task checkout before using `--reconcile`.
 
 The workflow creates or reuses `<main checkout>/.agent-box/worktrees/<task id>-<slug>`.
-The main checkout is the first worktree listed by Git. A managed worktree must
-be registered under that directory and have the task's `ab/<id>-` branch
-checked out. A matching branch in a user-owned worktree is reported and left
-in place. If the parent branch is already in a user checkout, starting a
+The main checkout is the first worktree listed by Git. A managed worktree is
+registered under that directory with the task's `ab/<id>-` branch checked
+out. During a detached HEAD, such as a conflicted rebase or bisect, commands
+use the task ID in the registered directory name. Inspect reports the ongoing
+Git operation. Finish it and restore the task branch before validating. If
+the directory name and branch name claim different tasks, reconcile them
+before retrying. A matching branch in a user-owned worktree stays in place. If the parent branch is already in a user checkout, starting a
 subtask provisions a managed worktree for the subtask alone. The workflow
 creates a self-ignoring `.agent-box/.gitignore` containing `*` and preserves
 the user's Git ignore files. When moving ongoing work, first free the task's
@@ -961,11 +964,15 @@ agent-box workflow land PARENT cleanup    # retry worktree and branch cleanup
 
 **Managed checkout cleanup.** After subtask finish or parent landing, the
 workflow removes an agent-box-owned worktree when it proves the branch was
-integrated and the checkout is clean and idle. Ignored files, Git worktree
-locks, active work locks and sessions in the checkout also protect it. If
-cleanup preserves a worktree, the result gives the reason and a retry
-command. Leave the checkout before retrying. Run cleanup from the host when
-a workspace container cannot check other sessions. Retry parent and Done
+integrated and the checkout is clean and idle. Git worktree locks, active
+work locks, scout slots and sessions in the checkout protect it. Cleanup can
+remove ignored caches and build output from a built-in list, plus ignored
+regular files that match the bytes of the same file in the main checkout.
+Other ignored paths preserve the worktree. The result lists up to ten such
+paths and gives the exact `git worktree remove --force` command to use after
+saving local files. If cleanup preserves a worktree, the result gives the
+reason and a retry command. Leave the checkout before retrying. Run cleanup
+from the host when a workspace container cannot check other sessions. Retry parent and Done
 descendant worktrees with `workflow land PARENT cleanup`, or a finished
 subtask with `workflow finish TASK`.
 
