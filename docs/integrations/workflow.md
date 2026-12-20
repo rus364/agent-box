@@ -1274,11 +1274,14 @@ agent-box workflow resume 123
 ```
 
 Pause preserves the task's lifecycle, assignment and dependencies. It keeps the
-task branch (and the root parent's branch for a subtask), switches a clean
-checkout to origin's default base, verifies the saved heads, and journals the
-reason and resumption condition. Other task branches are untouched. It also
-works from the base to retry a partially completed pause. An occupied base
-worktree, foreign ownership or ambiguous/diverged branches require reconciliation.
+task branch (and the root parent's branch for a subtask), verifies the saved
+heads, and journals the reason and resumption condition. In a single checkout
+it switches the clean checkout to origin's default base; it also works from
+the base to retry a partially completed pause, and an occupied base worktree
+requires releasing it first. A task in a managed worktree keeps that worktree
+on its task branch and switches no other checkout; `workflow resume` continues
+there. Other task branches are untouched. Foreign ownership or
+ambiguous/diverged branches require reconciliation.
 
 `workflow.pause_push` defaults **off**, independently of delivery `auto_push`.
 Use `--push` to publish unfinished branches for this pause, or `--no-push` to
