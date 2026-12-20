@@ -167,7 +167,7 @@ _SPAN_2 = r"(?P<_q2>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q2)(?!\x60))[^\r\n])+?(?<!
 FINDING = re.compile(
     r"^[ \t]*" + _BULLET + _SEVERITY
     + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S(?:(?![ \t][—–-][ \t])[^\r\n])*?" + _LINE_SPEC
-    + r"|(?P<unlocated>[^\s:][^:\r\n]*?))"
+    + r"|(?P<unlocated>[^\s:](?:(?![ \t][—–-][ \t])[^:\r\n])*?))"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
     # A leading severity label after the separator means two findings were joined.
     + r"(?![*_]*\[(?i:" + "|".join(SEVERITIES) + r")\]|[*_]{2}(?i:" + "|".join(SEVERITIES) + r")[*_]{2}"
@@ -1895,9 +1895,11 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         metadata["response_source"] = "stdout.turn.failed"
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
-                    if reviewer and (category := counters.get("terminal_failure")):
-                        metadata["response_source"] = "stdout.turn.failed"
-                        raise ProviderFailure(f"Codex review failed ({category})", category)
+                # A partial answer file does not change why a read-only reviewer's turn failed.
+                if (route["provider"] == "codex" and reviewer and not denial and process.returncode > 0
+                        and (category := counters.get("terminal_failure"))):
+                    metadata["response_source"] = "stdout.turn.failed"
+                    raise ProviderFailure(f"Codex review failed ({category})", category)
                 stderr.buffer.seek(0)
                 error = stderr.buffer.read(STDERR_LIMIT).decode("utf-8", errors="replace")
                 if mini:

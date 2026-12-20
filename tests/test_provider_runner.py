@@ -695,6 +695,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                        "- [LOW] ui.py:12 - [HIGH] auth.py — missing authorization",
                        "- [LOW] ui.py - HIGH: auth.py:31 — missing authorization",
                        "- [LOW] ui.py:12 - HIGH: auth.py:31 — missing authorization",
+                       "- [LOW] ui.py — **HIGH** auth.py — missing authorization",
                        "- [LOW] ui.py - **HIGH** auth.py — missing authorization"):
             with self.subTest(joined=joined), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: PASS\n" + joined)
@@ -2549,6 +2550,9 @@ print(json.dumps(dict(type="turn.completed")))
         for data, result in ((clean_trace.splitlines()[-1], None), (b"not json\n" + clean_trace, None),
                              (clean_trace + b"\nbroken", None), (clean_trace, b"partial work")):
             self.assertFalse(self.fail_response(data, code=1, route=route, result=result).before_work)
+        # A partial answer file still leaves the reviewer's outage visible for fallback.
+        self.assertEqual(self.fail_response(clean_trace, code=1, route=route, result=b"partial work").category,
+                         "unavailable")
 
     def test_delegate_answers_are_the_final_markdown_message_without_a_schema(self):
         """A worker or scout answer is returned as written; only an empty or missing answer fails."""
