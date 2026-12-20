@@ -701,6 +701,9 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 runner.review_report("Verdict: PASS\n" + joined)
         self.assertEqual(runner.review_report("Verdict: PASS\n- [LOW] ui.py — High-level overview is stale")["notes"],
                          [{"severity": "LOW", "location": None}])
+        # Following prose with a coordinate is not part of the note's own severity.
+        prose = "Verdict: PASS\n- [LOW] a.py:3 — spelling\nCoverage: checked HIGH priority handling at alerts.py:42"
+        self.assertEqual(runner.review_report(prose)["notes"], [{"severity": "LOW", "location": "a.py:3"}])
 
     def test_missing_line_keeps_severity_without_inventing_a_coordinate(self):
         """A reviewer can identify a file-level issue without a precise line."""
@@ -2516,6 +2519,14 @@ print(json.dumps(dict(type="turn.completed")))
                               ("Task output mentions 429 and quota", "envelope")):
             failure = self.fail_response(json.dumps({**refusal, "result": result}).encode(), code=1)
             self.assertEqual((failure.category, failure.stage), ("quota", stage))
+
+    def test_an_initial_request_timeout_keeps_the_shared_pre_work_classification(self):
+        """Only the read-only reviewer treats 408 as a timeout; sync keeps its verified read-only fallback path."""
+        refusal = json.loads((Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text())
+        refusal.update(api_error_status=408, result="API Error: 408 Request Timeout")
+        self.assertEqual(self.fail_response(json.dumps(refusal).encode(), code=1).category, "timeout")
+        sync = self.fail_response(json.dumps(refusal).encode(), code=1, role="sync")
+        self.assertEqual(sync.category, "provider-error")
 
     def test_claude_initial_internal_error_counts_as_provider_unavailability(self):
         """The shared HTTP category applies when the CLI confirms an unused API turn."""

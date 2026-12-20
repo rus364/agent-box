@@ -3,7 +3,7 @@ import json
 import re
 
 from .provider_runner import (
-    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue,
+    HTTP_REJECTIONS, RESPONSE_LIMIT, REVIEWER_HTTP, ProviderFailure, invalid, json_events, note_tool_issue,
     response_metadata, unverified_denials, unverified_write,
 )
 from .role_tools import DIAGNOSTIC_TOOLS, read_only_call
@@ -96,7 +96,7 @@ def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, 
         if (category == "provider-error" and metadata.get("role") == "reviewer"
                 and isinstance(result.get("error"), str) and (match := HTTP_ERROR.match(result["error"]))):
             # A read-only reviewer may fall back after activity; the code alone names the cause.
-            category = HTTP_REJECTIONS.get(int(match[1]), category)
+            category = REVIEWER_HTTP.get(int(match[1]), category)
         initial = (exit_code > 0 and status == "ERROR" and recognized and initial_turns is not None
                    and type(result.get("num_turns")) is int and result["num_turns"] == initial_turns
                    and response == "" and "structured_output" not in result and _zero_usage(usage))

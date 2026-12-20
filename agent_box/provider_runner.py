@@ -595,7 +595,8 @@ def review_report(text):
             invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")
         if match:
             findings.append({"severity": match[1], "location": None if match["unlocated"] else match[2]})
-            escalated |= bool(_ESCALATED_NOTE.search(line[match.end():]))
+            # Only the note's own line; marker_lines may append following prose with a coordinate.
+            escalated |= bool(_ESCALATED_NOTE.search(line[match.end():].split("\n", 1)[0]))
     if verdict[1] == "PASS" and findings:
         if escalated or any(item["severity"] != "LOW" for item in findings):
             invalid("verdict", "PASS must not list findings")
@@ -662,8 +663,10 @@ def response_metadata(result, *, model_usage=None):
     return {"usage": safe or None}
 
 
-HTTP_REJECTIONS = {401: "authentication", 403: "authentication", 404: "model-unavailable", 408: "timeout",
+HTTP_REJECTIONS = {401: "authentication", 403: "authentication", 404: "model-unavailable",
                    429: "quota", 500: "unavailable", 502: "unavailable", 503: "unavailable", 504: "unavailable"}
+# A request timeout is no pre-work rejection, but a read-only reviewer may still fall back on it.
+REVIEWER_HTTP = {**HTTP_REJECTIONS, 408: "timeout"}
 
 
 def claude_initial_rejection(result):
@@ -749,9 +752,9 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
             match = re.match(r"^API Error: (?:Request rejected \((\d{3})\)|(\d{3})\b)", message)
             if match:
                 status = int(match[1] or match[2])
-        if metadata.get("role") == "reviewer" and type(status) is int and status in HTTP_REJECTIONS:
+        if metadata.get("role") == "reviewer" and type(status) is int and status in REVIEWER_HTTP:
             # A read-only reviewer may fall back after activity; only the cause matters.
-            category = HTTP_REJECTIONS[status]
+            category = REVIEWER_HTTP[status]
         elif envelope.get("api_error_status") == 404 or "model" in lowered and any(s in lowered for s in ("not found", "unavailable", "not supported", "does not exist")):
             category = "model-unavailable"
         elif (claude_account_hold or envelope.get("api_error_status") in (401, 403)
