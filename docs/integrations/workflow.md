@@ -102,7 +102,7 @@ no staged changes. If staged work remains and you want to discard it, run
 `git worktree remove --force -- OLD_PATH` before retrying. A Git worktree lock
 requires inspection before recovery.
 
-### Stopping and resuming work
+### Pausing a task in a worktree
 
 Commit intended task work in the task checkout and preserve unrelated edits.
 Run `agent-box workflow pause TASK --reason TEXT --resume-when TEXT` from

@@ -1371,7 +1371,8 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
         self.assertEqual(obstructing.read_text(), "user edit\n")
         self.assertEqual(gw.current_branch(self.root), self.info["branch"])
-        self.assertIn(f"merge --ff-only {self.saved['head']}", result["warnings"][0])
+        # The recovery command keeps the guarded merge's protection for ignored user files.
+        self.assertIn(f"merge --ff-only --no-overwrite-ignore {self.saved['head']}", result["warnings"][0])
         self.assertIn("workflow land 7 cleanup", result["warnings"][0])
 
         # A missing after request must use the landed task's commit, even while main still lags.

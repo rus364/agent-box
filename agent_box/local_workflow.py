@@ -36,7 +36,7 @@ def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=Non
 
 
 def _catch_up_hint(occupant, head, task):
-    return (f"Once the checkout is clean, run git -C {shlex.quote(str(occupant))} merge --ff-only {head}, "
+    return (f"Once the checkout is clean, run git -C {shlex.quote(str(occupant))} merge --ff-only --no-overwrite-ignore {head}, "
             f"then agent-box workflow land {shlex.quote(str(task.id))} cleanup.")
 
 
