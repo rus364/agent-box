@@ -526,7 +526,8 @@ records the verdict without provider usage or reviewer wall time.
 
 ## Local landing
 
-- Run `land merge` in the parent's checkout. Under the base's family target
+- `land merge` runs in the parent's checkout, which it finds from any checkout
+  of the repository. Under the base's family target
   lock it verifies that the local base can fast-forward to the exact accepted
   head. From a managed worktree it advances an unoccupied ref directly, or
   fast-forwards a clean managed or user base checkout on its existing branch.
@@ -564,7 +565,8 @@ records the verdict without provider usage or reviewer wall time.
 
 ## GitHub landing
 
-- Run `workflow pr` and `workflow land` from the parent checkout. Publish
+- `workflow pr` and `workflow land` run in the parent checkout, which they
+  find from any checkout of the repository. Publish
   only the parent branch. One PR represents the complete parent. Commands
   find it by head branch and base without storing its number. An existing open
   PR is reused, a single merged one answers a repeated merge, and several

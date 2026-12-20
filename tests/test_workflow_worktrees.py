@@ -1216,6 +1216,22 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(result["cleanup"]["worktree"]["status"], "removed")
         self.assertFalse(target.exists())
 
+    def test_finish_preserves_ignored_build_output(self):
+        """General output directories can hold a one-off capture, so they keep the worktree."""
+        self.config.workflow.merge_mode = "local"
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, ".gitignore", "build/\n")
+        self.commit(target, "integrated", "accepted work")
+        (target / "build" / "diagnostics").mkdir(parents=True)
+        (target / "build" / "diagnostics" / "capture.log").write_text("only copy")
+        self.validate(child, target)
+
+        result = self.dispatch("finish", child.id)
+
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "preserved")
+        self.assertTrue((target / "build" / "diagnostics" / "capture.log").exists())
+
     def test_finish_preserves_ignored_config_unique_to_the_worktree(self):
         """Even a clean Git status can hide local configuration that removal would erase."""
         self.config.workflow.merge_mode = "local"

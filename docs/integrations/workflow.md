@@ -966,7 +966,8 @@ agent-box workflow land PARENT cleanup    # retry worktree and branch cleanup
 workflow removes an agent-box-owned worktree when it proves the branch was
 integrated and the checkout is clean and idle. Git worktree locks, active
 work locks, scout slots and sessions in the checkout protect it. Cleanup can
-remove ignored caches and build output from a built-in list, plus ignored
+remove ignored tool caches and installed dependencies from a built-in list
+(such as `__pycache__`, `.pytest_cache`, `node_modules` and `.venv`), plus ignored
 regular files that match the bytes of the same file in the main checkout.
 Other ignored paths preserve the worktree. The result lists up to ten such
 paths and gives the exact `git worktree remove --force` command to use after

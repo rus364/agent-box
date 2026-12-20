@@ -16,10 +16,12 @@ from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key
 
 
 # Common generated paths can be recreated by the tools that produced them.
+# Only tool caches and installed dependencies are known to be regenerable. General
+# output directories (build/, dist/, target/) can hold a one-off capture, so their
+# contents keep the worktree and are listed for the agent instead.
 _DISPOSABLE_IGNORED_PATHS = (
     "__pycache__/", "*.pyc", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".nox/",
-    "node_modules/", ".venv/", "venv/", "build/", "dist/", "target/", ".gradle/", ".cache/",
-    "*.egg-info/", ".coverage", "htmlcov/",
+    "node_modules/", ".venv/", "venv/", "*.egg-info/", ".coverage",
 )
 
 
