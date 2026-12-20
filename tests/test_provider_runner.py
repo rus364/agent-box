@@ -692,6 +692,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
         with self.assertRaises(runner.ProviderFailure):
             runner.review_report(text + "\n- [MEDIUM] app.py — missing guard")
         for joined in ("- [LOW] ui.py - [HIGH] auth.py — missing authorization",
+                       "- [LOW] ui.py:12 - [HIGH] auth.py — missing authorization",
                        "- [LOW] ui.py - **HIGH** auth.py — missing authorization"):
             with self.subTest(joined=joined), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: PASS\n" + joined)
@@ -2461,12 +2462,19 @@ print(json.dumps(dict(type="turn.completed")))
                 worker = self.fail_response(response, code=1, route=route, role="worker")
                 self.assertEqual(worker.category, "provider-error")
         self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM).category, "interrupted")
+        # An earlier scope refusal outranks the interruption, so the chain stops instead of falling back.
+        from agent_box import role_tools
+        (self.root / "failed").write_text("")
+        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        with patch.object(role_tools, "server", return_value=({}, self.root / "failed")):
+            self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM, route=route).category, "denied")
 
     def test_claude_text_only_outage_after_activity_allows_only_reviewer_fallback(self):
         """An API error prefix identifies an outage without proving the agent did no work."""
         for message, category in (("API Error: 503 Service Unavailable", "unavailable"),
                                   ("API Error: Request rejected (503)", "unavailable"),
-                                  ("API Error: 429 Too Many Requests", "quota")):
+                                  ("API Error: 429 Too Many Requests", "quota"),
+                                  ("API Error: 408 Request Timeout", "timeout")):
             with self.subTest(message=message):
                 response = json.dumps({"is_error": True, "num_turns": 2, "result": message}).encode()
                 reviewer = self.fail_response(response, code=1)

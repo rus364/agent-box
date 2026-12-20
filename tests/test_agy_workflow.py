@@ -194,6 +194,16 @@ class AntigravityResultTests(unittest.TestCase):
                 if label == "matched":
                     self.assertEqual(failure.exception.category, category)
 
+    def test_reviewer_outage_after_activity_keeps_its_category_without_a_restart(self):
+        """A read-only reviewer can fall back on a late outage; only a proven first rejection restarts."""
+        detail = "agent executor error: generating and executing: Error 504, Message: Test, Status: DEADLINE_EXCEEDED, Details: []"
+        result = dict(status="ERROR", response="", error=detail, num_turns=3, usage=USAGE, finished_reason="error")
+        for role, category in (("reviewer", "unavailable"), ("worker", "provider-error")):
+            with self.subTest(role=role), self.assertRaises(provider_runner.ProviderFailure) as failure:
+                agy_result.final_message(events(result=result), 1, "", ROUTE["model"], "/private/work", set(),
+                                         {"role": role})
+            self.assertEqual((failure.exception.category, failure.exception.before_work), (category, False))
+
     def test_local_model_and_effort_rejections_require_zero_usage(self):
         """CLI selection failures carry no conversation, tool call or model request."""
         for detail, category in (

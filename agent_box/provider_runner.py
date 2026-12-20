@@ -169,8 +169,8 @@ FINDING = re.compile(
     + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S(?:(?![ \t][—–-][ \t])[^\r\n])*?" + _LINE_SPEC
     + r"|(?P<unlocated>[^\s:][^:\r\n]*?))"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
-    # Without a location, a leading severity label means two findings were joined.
-    + r"(?(unlocated)(?![*_]*\[(?i:" + "|".join(SEVERITIES) + r")\]|[*_]{2}(?i:" + "|".join(SEVERITIES) + r")[*_]{2}))"
+    # A leading severity label after the separator means two findings were joined.
+    + r"(?![*_]*\[(?i:" + "|".join(SEVERITIES) + r")\]|[*_]{2}(?i:" + "|".join(SEVERITIES) + r")[*_]{2})"
 )
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
@@ -656,7 +656,7 @@ def response_metadata(result, *, model_usage=None):
     return {"usage": safe or None}
 
 
-HTTP_REJECTIONS = {401: "authentication", 403: "authentication", 404: "model-unavailable",
+HTTP_REJECTIONS = {401: "authentication", 403: "authentication", 404: "model-unavailable", 408: "timeout",
                    429: "quota", 500: "unavailable", 502: "unavailable", 503: "unavailable", 504: "unavailable"}
 
 
@@ -1870,7 +1870,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         return tracker_attempts is None or key is None or key in tracker_attempts
                     return False
 
-                if reviewer and process.returncode in (
+                # A recorded scope refusal must still stop the chain after an interruption.
+                if reviewer and not (scoped and failed.exists()) and process.returncode in (
                         -signal.SIGHUP, -signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL, 129, 130, 143, 137):
                     raise ProviderFailure("Reviewer process was interrupted", "interrupted")
                 if route["provider"] == "codex":
