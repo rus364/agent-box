@@ -1411,7 +1411,8 @@ def inspect(root, binding, adapter, task, config, authors=None):
         if path is not None and (ownership == "managed" or config.workflow.worktrees):
             result["worktree"] = worktree_status(path, ownership, task.id)
             if ownership == "managed" and gw.worktree_missing(path):
-                result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(task.id)
+                result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(
+                    task.id, path=path, done=task.state == "Done", parent=not task.parent)
             elif path != root:
                 result["next_step"] = result["worktree"]["continue"]
                 if isinstance(result.get("plan_sync"), dict) and "command" in result["plan_sync"]:
@@ -1459,8 +1460,14 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
     return entries
 
 
-def missing_worktree_hint(task_id):
-    return f"From an accessible checkout, run agent-box workflow resume {shlex.quote(str(task_id))} --worktree"
+def missing_worktree_hint(task_id, *, path=None, done=False, parent=True):
+    ident = shlex.quote(str(task_id))
+    if done and path is not None:
+        # A Done task cannot resume; only its leftover registration needs cleanup.
+        retry = f"agent-box workflow land {ident} cleanup" if parent else f"agent-box workflow finish {ident}"
+        return (f"Task {task_id} is Done. From an accessible checkout, verify its branch is integrated, run "
+                f"git worktree remove -- {shlex.quote(str(path))}, then retry {retry}")
+    return f"From an accessible checkout, run agent-box workflow resume {ident} --worktree"
 
 
 def worktree_status(path, ownership, task_id):

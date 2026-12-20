@@ -1329,6 +1329,16 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertEqual(workflow.read_evidence(target, self.parent), evidence)
                 self.assertIn(user_tree, gw.worktree_inventory(self.root)[1])
 
+    def test_missing_worktree_of_a_done_task_points_to_cleanup_not_resume(self):
+        """A Done task cannot resume, so the hint must name the registration cleanup instead."""
+        target = Path(self.begin()["worktree"]["path"])
+        self.parent.state = "Done"
+        shutil.rmtree(target)
+        step = self.dispatch("inspect", "7")["next_step"]
+        self.assertNotIn("resume", step)
+        self.assertIn(f"git worktree remove -- {shlex.quote(str(target))}", step)
+        self.assertIn("agent-box workflow land 7 cleanup", step)
+
     def test_container_retries_missing_worktree_recovery_on_the_host(self):
         """A missing mount in a container cannot authorize deleting the checkout registration."""
         target = Path(self.begin()["worktree"]["path"])

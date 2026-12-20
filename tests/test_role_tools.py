@@ -146,6 +146,21 @@ class RecordedSourceTests(unittest.TestCase):
             self.assertNotIn("worktrees", role_tools.history(root, {"entry": ".agent-box"}, review_head=head))
             self.assertNotIn("another task's changes", role_tools.history(root, {"commit": head}))
 
+    def test_history_listing_follows_the_recorded_head_after_a_branch_switch(self):
+        """Argumentless history must list the assignment's snapshot, the same commit its file reads use."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = repository(temp, remote=False)
+            gw.git(root, "switch", "-c", "ab/7-task")
+            (root / "task.txt").write_text("task\n")
+            gw.git(root, "add", "task.txt")
+            gw.git(root, "commit", "-m", "task commit")
+            head = gw.head_sha(root)
+            gw.git(root, "switch", "main")
+            gw.git(root, "branch", "-D", "ab/7-task")
+            self.assertNotIn(head, role_tools.history(root, {}))
+            self.assertIn(head, role_tools.history(root, {}, review_head=head))
+            self.assertIn(head, role_tools.history(root, {}, sync_head=head))
+
     def test_parent_traversal_hints_for_hidden_worktrees_and_rejects_other_paths(self):
         """Relative spellings of hidden worktrees return the usual hint without a failed call."""
         with tempfile.TemporaryDirectory() as temp:

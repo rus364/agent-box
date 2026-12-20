@@ -628,6 +628,10 @@ def history(root, args, git=None, *, review_head=None, sync_head=None, protected
         if "base" in args or "head" in args:
             requested = [commit_id(args.get("base")), commit_id(args.get("head"))]
             options.append("..".join(requested))
+        elif review_head or sync_head:
+            # List the assignment's snapshot, not whatever the checkout has switched to since.
+            requested = [commit_id(review_head or sync_head)]
+            options.append(requested[0])
 
     if requested:
         # --all also includes administrative refs such as refs/replace, even
