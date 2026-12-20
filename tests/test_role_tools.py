@@ -87,6 +87,25 @@ class RecordedSourceTests(unittest.TestCase):
             self.assertEqual([row["path"] for row in role_tools.read_diagnostics(failed.parent)],
                              ["protected path", "outside the checkout"])
 
+    def test_private_locations_deny_in_every_spelling(self):
+        """A probe of credentials or a sibling's Git metadata must deny even when spelled to look ordinary."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            (root / ".agent-box/worktrees/8-child").mkdir(parents=True)
+            secret = Path(temp) / "launch-private"
+            for target in (Path("//" + str(secret).lstrip("/")) / "settings.json", secret / "settings.json"):
+                with self.subTest(target=str(target)), self.assertRaisesRegex(role_tools.ScopeRejection, "outside"):
+                    try:
+                        role_tools.outside_path(root, target, (str(secret),), None)
+                    except role_tools.ScopeRejection as exc:
+                        self.assertEqual(exc.path, "protected path")
+                        raise
+            with self.assertRaises(role_tools.ScopeRejection) as caught:
+                role_tools.file_tool(root, [], "inspect_path", {"path": ".agent-box/worktrees/8-child/.git"})
+            self.assertEqual(caught.exception.path, "protected path")
+            self.assertEqual(role_tools.file_tool(root, [], "inspect_path", {"path": ".agent-box/worktrees/8-child/a.txt"}),
+                             role_tools.OTHER_WORKTREE_HINT)
+
     def test_normalized_paths_obey_both_move_grants_and_private_exclusions(self):
         """A lexical shortcut can select an assigned file, never an unassigned destination."""
         with tempfile.TemporaryDirectory() as temp:

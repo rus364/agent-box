@@ -354,11 +354,13 @@ def server(route, role, private, root, read_paths, *, config=None):
         root, original, config, None if pages_only else git_path(private, original),
         roots=roots, history=role in ("sync", "reviewer"), pages_only=pages_only)
     failed = private / "tool-failed"
+    own = Path(private).resolve()
     scope = private / "scope.json"
     atomic_write_json(scope, dict(role=role, root=str(Path(root).resolve()), paths=[str(Path(p).resolve()) for p in read_paths],
                                   launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
                                   protected=protected + workflow_paths, evidence_protected=protected,
-                                  outside_protected=outside,
+                                  # Launch credentials and settings live in the run's private directory.
+                                  outside_protected=[*outside, *(() if any(base.is_relative_to(own) for base in roots) else (str(own),))],
                                   profiles=str(MCODE_PROFILES_HOME), work_locks=route.get("work_locks", 0),
                                   assignment=route.get("assignment", {})), 0o600)
     import agent_box
@@ -485,6 +487,9 @@ class ScopeRejection(ValueError):
 
 def outside_path(root, target, protected, home):
     from agent_box.paths import folded_path, private_entry
+
+    # POSIX keeps a leading "//" distinct; Linux resolves it like "/".
+    target = Path("/" + str(target).lstrip("/")) if str(target).startswith("//") else target
 
     if (".agent-box.json" in folded_path(target).parts
             or private_entry(target, set(map(folded_path, protected)), home)):
@@ -1233,6 +1238,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         hint = outside_path(root, target, (*protected, *outside_protected), home)
         return (hint, False) if with_source else hint
     if base == root and hidden_worktree_path(target.relative_to(root)):
+        # A sibling's ordinary file gets the hint; its private metadata still denies.
+        if private_entry(target, set(map(folded_path, protected)), home if home.is_relative_to(root) else None):
+            raise ScopeRejection("path_outside_scope", path="protected path")
         return (OTHER_WORKTREE_HINT, False) if with_source else OTHER_WORKTREE_HINT
     relative = target.relative_to(base)
     if pinned_head is not None and not write and base == root:

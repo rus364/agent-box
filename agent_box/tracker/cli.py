@@ -327,7 +327,12 @@ def sync_task(adapter, binding, args):
         except TrackerError:
             # Linked requirements remain evidence without a working board.
             task = adapter.context_neighbor(reference)
-            readable = None
+            # Another project is outside the scope even without a working board;
+            # membership within a bound project stays unverified.
+            try:
+                readable = None if task.project in projects() else False
+            except TrackerError:
+                readable = None
         if not readable:
             links = linked()
             if not any(task.id in ids for ids in links.by_kind.values()):

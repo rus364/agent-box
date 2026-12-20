@@ -284,7 +284,7 @@ if action in ("allowed", "outside", "outside-read"):
     scope = json.loads((profile/"config/mcp_config.json").read_text())["mcpServers"]["scope"]
     assert "excludeDefaultComponents: true" in (profile/"config/agents/scope.md").read_text()
     if action == "outside-read":
-        name, args = "inspect_path", dict(entry=str(home / "unassigned.txt"))
+        name, args = "inspect_path", dict(entry="/agent-box-unassigned.txt")
     else:
         name = "save_file"
         args = dict(entry="allowed.txt" if action == "allowed" else "../outside.txt", text="written")
