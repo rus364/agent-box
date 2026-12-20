@@ -93,7 +93,8 @@ Turning off **Git worktrees** stops creating or recreating task worktrees. Exist
 checkouts still support pause, resume, finish and landing. The `worktrees`
 field in `workflow inspect TASK` lists the family's managed checkouts with
 their branch, path, status and work lock. When held, the lock reports the
-operation, launcher PID, start time and managed child PID when available.
+task when known, the operation, launcher PID, start time and managed child
+PID when available.
 If a checkout was moved by hand, verify its location and reconnect it with
 `git worktree repair PATH`. Run missing-worktree recovery from the host, where
 you can verify that the directory is gone. If its local task branch survives,
@@ -113,8 +114,9 @@ dependencies stay as they were. Pass `--push` to publish and verify the
 checkpoint or `--no-push` to preserve it locally.
 
 Cancellation and a crash leave the checkout and branch in place. A managed
-worker can retain the work lock after its launcher exits. Wait for the lock
-to clear, inspect the files and branches, then run `agent-box workflow resume
+worker can retain the work lock after its launcher exits. If the error names a
+worker PID that is still running, wait for it or stop it. Once the lock clears,
+inspect the files and branches, then run `agent-box workflow resume
 TASK` to reuse the managed checkout or add `--worktree` to recreate a missing
 one from verified work. After a failed pause, check Git and the journal
 before retrying because publication or the comment may already have succeeded.
@@ -962,7 +964,9 @@ If the default changed, verify the new default, refresh the recorded
 use `git fetch origin` and `git remote set-head origin --auto`), then inspect
 again. If local refs moved, inspect the local branches. If the live base tip
 changed, fetch and inspect it before retrying. A retry checks the exact accepted
-head before it continues with publication.
+head before it continues. If live origin already contains that head, the retry
+reconciles the tracking ref to the verified live tip without another push.
+`publication.tracking` reports the outcome.
 
 ```bash
 agent-box workflow land PARENT inspect    # derived refs and blockers

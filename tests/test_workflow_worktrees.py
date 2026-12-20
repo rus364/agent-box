@@ -1259,14 +1259,34 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertTrue(sibling.is_dir())
         self.assertFalse(target.exists())
 
+    def test_begin_names_the_other_task_holding_its_checkout(self):
+        """A competing begin identifies the worker using the checkout, including scoped handoffs."""
+        contender = Task("8", "1", "Unrelated", state="Ready")
+        self.tasks[contender.id] = contender
+        workflow_state.prepare_checkout(self.state, self.root)
+        key = workflow_state.repository_key(self.root)
+        with patch.object(workflow_state, "checkout_key", return_value=key):
+            for handoff in (False, True):
+                with self.subTest(handoff=handoff), workflow_state.lock(
+                        self.root, "work", handoff=handoff, operation="delegate worker", work_task=self.parent.id):
+                    with self.assertRaises(AgentBoxError) as blocked:
+                        self.dispatch("begin", contender.id)
+                    message = str(blocked.exception)
+                    self.assertIn(f"task {self.parent.id} running delegate worker", message)
+                    self.assertIn(f"launcher PID {os.getpid()}", message)
+                    self.assertIn("Wait for its command or managed worker to finish", message)
+                    self.assertIn("inspect the checkout", message)
+        self.assertEqual(contender.state, "Ready")
+
     def test_inspect_reports_the_work_lock_holder_until_it_is_released(self):
-        """Inspect shows the operation and launcher while a reservation is live."""
+        """Inspect shows the task, operation and launcher while a reservation is live."""
         target = Path(self.begin()["worktree"]["path"])
-        with workflow_state.lock(target, "work", operation="finish"):
+        with workflow_state.lock(target, "work", operation="finish", work_task=self.parent.id):
             entry, = self.dispatch("inspect", "7")["worktrees"]
             self.assertTrue(entry["work_locked"])
             holder = entry["work_lock_holder"]
-            self.assertEqual((holder["pid"], holder["operation"]), (os.getpid(), "finish"))
+            self.assertEqual((holder["task"], holder["pid"], holder["operation"]),
+                             (self.parent.id, os.getpid(), "finish"))
             self.assertTrue(holder["started"])
         entry, = self.dispatch("inspect", "7")["worktrees"]
         self.assertFalse(entry["work_locked"])
@@ -1274,11 +1294,14 @@ class ManagedWorktreeTests(unittest.TestCase):
         with patch.object(workflow_state, "_write_work_note"), workflow_state.lock(target, "work"):
             entry, = self.dispatch("inspect", "7")["worktrees"]
             self.assertEqual((entry["work_locked"], entry["work_lock_holder"]), (True, "unknown"))
+            with self.assertRaisesRegex(AgentBoxError, "Wait for the original execution"):
+                with workflow_state.lock(target, "work"):
+                    self.fail("A work lock without a note must still exclude other writers")
 
     def test_resume_preserves_a_missing_registration_held_by_a_surviving_worker(self):
         """An inherited work lock fences recreation even after the launcher closes its descriptor."""
         target = Path(self.begin()["worktree"]["path"])
-        with workflow_state.lock(target, "work", operation="delegate worker") as fds:
+        with workflow_state.lock(target, "work", operation="delegate worker", work_task=self.parent.id) as fds:
             worker = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
                                       stdin=subprocess.PIPE, pass_fds=fds)
             workflow_state.note_work_child(worker.pid)
@@ -1291,8 +1314,14 @@ class ManagedWorktreeTests(unittest.TestCase):
                 holder = entry["work_lock_holder"]
                 self.assertEqual((holder["pid"], holder["child_pid"], holder["operation"]),
                                  (os.getpid(), worker.pid, "delegate worker"))
-                with self.assertRaisesRegex(AgentBoxError, "managed worker can still hold the lock"):
+                with self.assertRaises(AgentBoxError) as blocked:
                     self.dispatch("resume", "7", "--worktree")
+                message = str(blocked.exception)
+                self.assertIn(f"task {self.parent.id} running delegate worker", message)
+                self.assertIn(f"launcher PID {os.getpid()}, child PID {worker.pid}", message)
+                self.assertIn(f"If the launcher has exited and child PID {worker.pid} is still running, "
+                              "wait for it or stop it", message)
+                self.assertIn("inspect the checkout", message)
                 self.assertIn(target, gw.worktree_inventory(self.root)[1])
             finally:
                 worker.communicate(timeout=10)

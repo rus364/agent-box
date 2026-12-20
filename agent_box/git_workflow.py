@@ -1077,15 +1077,21 @@ def _tracking_target(root, base, url):
 
 
 def _tracking_snapshot(root, base, url):
-    target = _tracking_target(root, base, url)
-    refs = git(root, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", target)
-    for line in refs.splitlines():
-        fields = line.split()
-        if fields[0] == target:
-            if len(fields) != 2:
-                raise AgentBoxError("Remote-tracking ref is symbolic")
-            return {"ref": target, "old": fields[1]}
-    return {"ref": target, "old": "0" * len(head_sha(root))}
+    """Capture the ref before reading origin so a concurrent fetch can win the update."""
+    try:
+        target = _tracking_target(root, base, url)
+        refs = git(root, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", target)
+        for line in refs.splitlines():
+            fields = line.split()
+            if fields[0] == target:
+                if len(fields) != 2:
+                    raise AgentBoxError("Remote-tracking ref is symbolic")
+                return {"ref": target, "old": fields[1]}
+        return {"ref": target, "old": "0" * len(head_sha(root))}
+    except AgentBoxError as exc:
+        return {"status": "skipped", "reason": str(exc)}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "skipped", "reason": "Cannot inspect local remote-tracking ref"}
 
 
 def _update_direct_ref(root, target, head, old, *, reflog=None):
@@ -1197,6 +1203,8 @@ def verified_local_integration(root, base, head, old):
 
 
 def _sync_tracking(root, base, url, head, snapshot):
+    if "status" in snapshot:
+        return snapshot
     try:
         if _tracking_target(root, base, url) != snapshot["ref"]:
             raise AgentBoxError("Fetch mapping changed during publication")
@@ -1218,16 +1226,7 @@ def _live_local_base(root, base, url):
     return state.branch_sha
 
 
-def _local_publication_state(root, base, url, accepted_head, reviewed_fork, *, live=None):
-    """Check the live tip and capture the corresponding local tracking state."""
-    try:
-        tracking = _tracking_snapshot(root, base, url)
-    except AgentBoxError as exc:
-        tracking = {"status": "skipped", "reason": str(exc)}
-    except (OSError, subprocess.TimeoutExpired):
-        tracking = {"status": "skipped", "reason": "Cannot inspect local remote-tracking ref"}
-    if live is None:
-        live = _live_local_base(root, base, url)
+def _require_local_publication_base(root, base, accepted_head, reviewed_fork, live, tracking):
     tracking_note = ""
     if "old" in tracking and tracking["old"] != live:
         tracking_note = f" Local tracking ref {tracking['ref']} is stale or missing."
@@ -1237,19 +1236,19 @@ def _local_publication_state(root, base, url, accepted_head, reviewed_fork, *, l
     if not _is_ancestor(root, live, accepted_head):
         raise AgentBoxError(f"Live origin base {base} at {live[:12]} is unknown or diverged."
                             + tracking_note + " Fetch origin and inspect it before retrying.")
-    return live, tracking
 
 
 def preflight_local_publication(root, base, accepted_head, *, reviewed_fork=None, integrated=False):
-    """Return the publication destination and any live tip that proves prior publication."""
+    """Return origin's destination, prior publication proof and the local tracking snapshot."""
     url = push_destination(root)
+    tracking = _tracking_snapshot(root, base, url)
     live = _live_local_base(root, base, url)
     published = live if live == accepted_head or _is_ancestor(root, accepted_head, live) else None
     if published is None and not integrated:
-        _local_publication_state(root, base, url, accepted_head, reviewed_fork, live=live)
+        _require_local_publication_base(root, base, accepted_head, reviewed_fork, live, tracking)
     if push_destination(root) != url:
         raise AgentBoxError("Origin destination changed during local preflight; inspect the remote configuration")
-    return url, published
+    return url, published, tracking
 
 
 def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_url=None,
@@ -1270,7 +1269,9 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_u
     url = push_destination(root)
     if expected_url is not None and url != expected_url:
         raise AgentBoxError("Origin destination changed before publication; inspect the remote configuration")
-    live, tracking = _local_publication_state(root, base, url, accepted_head, reviewed_fork)
+    tracking = _tracking_snapshot(root, base, url)
+    live = _live_local_base(root, base, url)
+    _require_local_publication_base(root, base, accepted_head, reviewed_fork, live, tracking)
     if local_branch_head(root, base) != expected_base_head:
         raise AgentBoxError("Local base moved before publication; inspect the local branch")
     if push_destination(root) != url:
@@ -1290,6 +1291,5 @@ def push_local_base(root, base, accepted_head, *, reviewed_fork=None, expected_u
     if (current_branch(root) != expected_branch or local_branch_head(root, base) != expected_base_head
             or (task_branch is not None and head_sha(root) != accepted_head)):
         raise AgentBoxError("Origin confirmed the accepted head, but the local base or checkout moved during publication")
-    if "status" not in tracking:
-        tracking = _sync_tracking(root, base, url, accepted_head, tracking)
-    return {"branch": base, "head": accepted_head, "pushed": pushed, "tracking": tracking}
+    return {"branch": base, "head": accepted_head, "pushed": pushed,
+            "tracking": _sync_tracking(root, base, url, accepted_head, tracking)}

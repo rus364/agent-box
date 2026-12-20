@@ -131,9 +131,9 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     if reasons:
         raise AgentBoxError("Cannot merge locally: " + "; ".join(reasons))
     reviewed_fork = saved.get("base_head") if staged or publish_diverged else None
-    url = published_head = None
+    url = published_head = tracking = None
     if config.workflow.auto_push:
-        url, published_head = gw.preflight_local_publication(
+        url, published_head, tracking = gw.preflight_local_publication(
             root, base, task_head, reviewed_fork=reviewed_fork, integrated=integrated)
     main, worktrees = gw.worktree_inventory(root)
     if not integrated and (publish_diverged or published_head is not None):
@@ -159,7 +159,7 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
             gw.advance_local_base(root, base, task_head, base_head)
         else:
             gw.require_worktree_access(occupant)
-            with lock(occupant, "work", operation="land merge"):
+            with lock(occupant, "work", operation="land merge", work_task=task.id):
                 dirty = gw.fast_forward_worktree(root, occupant, base, task_head, base_head,
                                                  allow_dirty=url is not None)
             if dirty:
@@ -173,7 +173,8 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     if gw.local_branch_head(root, base) != (base_head if integrated or warning else task_head):
         raise AgentBoxError("Local base moved during local landing; inspect it before completion")
     if published_head is not None:
-        publication = {"status": "published", "pushed": False, "head": published_head}
+        publication = {"status": "published", "pushed": False, "head": published_head,
+                       "tracking": gw._sync_tracking(root, base, url, published_head, tracking)}
     else:
         publication = _publish(root, task, base, task_head, reviewed_fork, url,
                                task_branch=branch if stay_on_task else None,

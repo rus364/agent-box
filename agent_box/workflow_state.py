@@ -319,11 +319,17 @@ def _clear_work_note(path):
         _work_note_path(path).unlink(missing_ok=True)
 
 
-def work_lock_holder(scope, common_dir, *, state=None):
-    """Report only a live reservation, even if an interrupted launcher left a note."""
-    state = state or WORKFLOW_STATE
-    key = managed_checkout_key(scope, common_dir)
-    path = scratch(state, key) / f".{_lock_path(state, scope, 'work').name}"
+def _read_work_note(path):
+    with suppress(AgentBoxError, OSError, ValueError):
+        with _open_lock(_work_note_path(path), read_only=True, create=False) as fd:
+            note = json.loads(os.pread(fd, 4096, 0))
+        if (isinstance(note, dict) and isinstance(note.get("pid"), int)
+                and isinstance(note.get("operation"), str) and isinstance(note.get("started"), str)):
+            return note
+    return None
+
+
+def _locked_work_holder(path):
     try:
         with ExitStack() as locks:
             try:
@@ -337,18 +343,52 @@ def work_lock_holder(scope, common_dir, *, state=None):
     except FileNotFoundError:
         return None
     except BlockingIOError:
-        with suppress(AgentBoxError, OSError, ValueError):
-            with _open_lock(_work_note_path(path), read_only=True, create=False) as fd:
-                note = json.loads(os.pread(fd, 4096, 0))
-            if (isinstance(note, dict) and isinstance(note.get("pid"), int)
-                    and isinstance(note.get("operation"), str) and isinstance(note.get("started"), str)):
-                return note
-        return "unknown"
+        return _read_work_note(path) or "unknown"
     return None
 
 
+def work_lock_holder(scope, common_dir, *, state=None):
+    """Report only a live reservation, even if an interrupted launcher left a note."""
+    state = state or WORKFLOW_STATE
+    key = managed_checkout_key(scope, common_dir)
+    return _locked_work_holder(scratch(state, key) / f".{_lock_path(state, scope, 'work').name}")
+
+
+def _contended_work_holder(path, fd, state, handoff_scope):
+    if handoff_scope is not None:
+        # A scoped worker holds the primary inode shared and records its note beside the second inode.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            workspace = scratch(state, repository_key(handoff_scope))
+            return _locked_work_holder(workspace / f".{path.name}")
+    return _read_work_note(path)
+
+
+def _work_contention_hint(note):
+    if not isinstance(note, dict):
+        return (". A managed worker can still hold the lock after its launcher exits. "
+                "Wait for the original execution if available. Once the lock is free, inspect the checkout "
+                "and reconcile any changes before delegating again.")
+    task, operation = note.get("task"), note["operation"]
+    activity = f"task {task} running {operation}" if isinstance(task, str) else f"operation {operation}"
+    child = note.get("child_pid")
+    pids = f"launcher PID {note['pid']}"
+    if isinstance(child, int) and child > 0:
+        pids += f", child PID {child}"
+        recovery = f"If the launcher has exited and child PID {child} is still running, wait for it or stop it. "
+    else:
+        recovery = ""
+    return (f". The lock is held by {activity} ({pids}). "
+            f"Wait for its command or managed worker to finish. {recovery}"
+            "Once the lock is free, inspect the checkout and reconcile any changes before retrying.")
+
+
 @contextmanager
-def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None, task=None, operation=None):
+def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_key=None, task=None,
+         operation=None, work_task=None):
     """Yield all locked descriptors so a child can retain the same reservation.
 
     A None scope shares one lock across different host and box mount paths.
@@ -382,13 +422,17 @@ def lock(scope, purpose, *, blocking=False, state=None, handoff=False, managed_k
             holder = f"task {task}" if task is not None else scope
             reason = f"Another local {purpose} operation owns {holder}"
             if purpose == "work":
-                reason += (". A managed worker can still hold the lock after its launcher exits. "
-                           "Wait for the original execution if available. Once the lock is free, inspect the checkout "
-                           "and reconcile any changes before delegating again.")
+                note = None
+                with suppress(AgentBoxError, OSError, RuntimeError):
+                    handoff_scope = scope if not key and not managed_key else None
+                    note = _contended_work_holder(path, fd, state, handoff_scope)
+                reason += _work_contention_hint(note)
             raise BusyWorkflowLock(reason) from None
         if purpose == "work":
             note = {"pid": os.getpid(), "operation": operation or purpose,
                     "started": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            if work_task is not None:
+                note["task"] = str(work_task)
             _write_work_note(path, note)
             notes.callback(_clear_work_note, path)
             locks.callback(_WORK_LOCK_NOTE.reset, _WORK_LOCK_NOTE.set((path, note)))

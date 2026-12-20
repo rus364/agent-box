@@ -1408,7 +1408,10 @@ class LocalPushTests(LandingCase):
         push.assert_not_called()
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
-        self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": later})
+        self.assertEqual(result["publication"], {
+            "status": "published", "pushed": False, "head": later,
+            "tracking": {"status": "updated", "ref": "refs/remotes/origin/main", "head": later},
+        })
         self.assertIn(f"Local base main at {user_checkout} is behind", result["warnings"][0])
         self.assertEqual(gw.git(self.root, "show-ref"), refs)
         self.assertEqual(self.remote_head(), later)
@@ -1510,7 +1513,36 @@ class LocalPushTests(LandingCase):
             result = self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
         push.assert_not_called()
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
-        self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": later})
+        self.assertEqual(result["publication"], {
+            "status": "published", "pushed": False, "head": later,
+            "tracking": {"status": "updated", "ref": "refs/remotes/origin/main", "head": later},
+        })
+
+    def test_retry_repairs_stale_tracking_after_origin_already_has_the_accepted_head(self):
+        """A push interrupted before its local tracking update can finish without pushing twice."""
+        self.config.workflow.auto_push = True
+        accepted = self.saved["head"]
+        ref = "refs/remotes/origin/main"
+        old = gw.git(self.root, "rev-parse", ref)
+        with patch.object(gw, "_sync_tracking", side_effect=AgentBoxError("interrupted before tracking update")):
+            with self.assertRaisesRegex(AgentBoxError, "interrupted before tracking update"):
+                self.operate("merge")
+        self.adapter.set_state.assert_not_called()
+        self.assertEqual(self.remote_head(), accepted)
+        self.assertEqual(gw.git(self.root, "rev-parse", ref), old)
+        self.assertNotEqual(old, accepted)
+
+        with patch.object(gw, "git", wraps=gw.git) as git:
+            result = self.dispatch(["land", self.parent.id, "merge"])
+
+        self.assertFalse(any("push" in call.args[1:] for call in git.call_args_list))
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual(result["publication"], {
+            "status": "published", "pushed": False, "head": accepted,
+            "tracking": {"status": "updated", "ref": ref, "head": accepted},
+        })
+        self.assertEqual(gw.git(self.root, "rev-parse", ref), accepted)
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
     def test_retry_completes_when_origin_holds_exactly_the_accepted_head(self):
         """An already published parent can finish while a later landing remains local."""
@@ -1532,7 +1564,10 @@ class LocalPushTests(LandingCase):
         push.assert_not_called()
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
         self.assertEqual((result["state"], result["integrated_head"]), ("Done", accepted))
-        self.assertEqual(result["publication"], {"status": "published", "pushed": False, "head": accepted})
+        self.assertEqual(result["publication"], {
+            "status": "published", "pushed": False, "head": accepted,
+            "tracking": {"status": "updated", "ref": "refs/remotes/origin/main", "head": accepted},
+        })
         self.assertNotIn("warnings", result)
         self.assertEqual(gw.git(user_checkout, "show-ref"), refs)
         self.assertEqual(gw.remote_branch_head(user_checkout, "main"), accepted)

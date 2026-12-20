@@ -234,9 +234,9 @@ come from the main checkout. This covers task branches created before the
 binding is committed. A file present in the task checkout takes precedence.
 Inspect lists the family's managed worktrees with their branch, path, status
 and work lock.
-A held work lock also reports the launcher PID, operation, start time and
-managed child PID when available. A missing directory can still have a held
-lock because its lock lives in the shared workflow state. A read-only
+A held work lock also reports the task when known, the launcher PID, operation,
+start time and managed child PID when available. A missing directory can still
+have a held lock because its lock lives in the shared workflow state. A read-only
 `review-result` can read the family receipt when the task directory is missing.
 
 The family grant contains `evidence/` (including branch provenance),
@@ -251,8 +251,9 @@ and review evidence.
 Contention names the holder and its operation when the lock has a holder
 note. Managed providers, scoped tool servers and tracker write subprocesses
 can retain the lock after the launcher exits. Wait for them to finish and
-leave the lock file in place. The operating system releases the reservation
-when the last holder exits. Inspect Git and the tracker before retrying an
+leave the lock file in place. If a reported worker PID is still running after
+its launcher exits, wait for the worker or stop it. The operating system
+releases the reservation when the last holder exits. Inspect Git and the tracker before retrying an
 interrupted operation. A pending Plan sync receipt still guards replay once
 the lock is free. Submit the original native answer with `--result` from a
 checkout still at its dispatch head or at the recorded commit. Otherwise,
@@ -565,10 +566,11 @@ records the verdict without provider usage or reviewer wall time.
 - The command is idempotent: a failure keeps the branch and any integration in
   place, and rerunning continues from the failed step. When the local base
   contains the accepted head, the retry skips local integration. With publication
-  enabled, if live origin contains the accepted head, the retry skips both
-  integration and publication, even if the local base is behind. A retry proves
-  acceptance from the two recorded commits, so the current policy still applies
-  to the original diff.
+  enabled, if live origin contains the accepted head, the retry skips local
+  integration and the push, even if the local base is behind. It reconciles
+  the tracking ref to the verified live tip using the same mapping and
+  compare-and-swap guards. A retry proves acceptance from the two recorded
+  commits, so the current policy still applies to the original diff.
   When acceptance has to be reconstructed after integration, it requires an
   independent PASS or explicit human acceptance of the complete implementation.
   Unclear scope is INCONCLUSIVE. If Done was recorded before an after-sync

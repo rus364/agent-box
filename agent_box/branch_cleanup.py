@@ -314,7 +314,7 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
         key = managed_checkout_key(path, git_dir(root, common=True))
         with ExitStack() as reservations:
             if path != held_checkout:
-                reservations.enter_context(lock(path, "work", managed_key=key, operation="cleanup"))
+                reservations.enter_context(lock(path, "work", managed_key=key, operation="cleanup", work_task=task.id))
             main, live = gw.worktree_inventory(root)
             if not registered or not registered.startswith(prefix):
                 raise AgentBoxError("The checkout is detached or holds another task's branch. "

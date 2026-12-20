@@ -761,8 +761,9 @@ class DelegateCommandTests(WorkflowCase):
                         for options in (("--managed", "--write-path", "change.py"), ("--native",)):
                             with self.assertRaisesRegex(AgentBoxError, "Another local work operation") as refusal:
                                 self.delegate("worker", *options)
-                            for guidance in ("after its launcher exits", "Wait for the original execution",
-                                             "reconcile any changes before delegating again"):
+                            for guidance in (f"task {self.task.id} running delegate worker",
+                                             "Wait for its command or managed worker to finish",
+                                             "inspect the checkout"):
                                 self.assertIn(guidance, str(refusal.exception))
                 with workflow_state.lock(self.root, "work"):
                     pass
