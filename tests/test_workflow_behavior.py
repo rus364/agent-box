@@ -102,7 +102,11 @@ class BehaviorConfigTests(unittest.TestCase):
             if role == "coordinator":
                 for subject in ("reviewer, worker, scout and sync roles", "scout summaries",
                                 "session pins and fallbacks", "during recovery", "standing grants",
-                                "GitHub and the pull request audience", "uncovered transfers", "host refusals"):
+                                "GitHub and the pull request audience", "uncovered transfers", "host refusals",
+                                "LOW notes on PASS", "unknown location", "one free format repair",
+                                "sole pending native round", "Only invalid answers count",
+                                "next configured reviewer immediately", "verdict budget exhaustion",
+                                "report the switch and run local_command automatically within the approved scope"):
                     self.assertIn(subject, result["instructions"])
                 for subject in ("Codex voice handoff", "send_message_to_user_async when available and allowed",
                                 "Keep routine progress in commentary"):

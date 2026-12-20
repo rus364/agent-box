@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
@@ -42,7 +43,7 @@ from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
 from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
-from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, preflight,
+from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, VerdictCountError, preflight,
                               require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, git_dir, repository_root, server_identity
 from .review_navigation import (
@@ -66,6 +67,7 @@ REVIEW_HANDOFF_MAX_BYTES = 32768
 # This fixed bound only stops a round whose mandatory reading alone would crowd out the review.
 REVIEW_READING_MAX_BYTES = 262144
 REVIEW_FAILURE_LIMIT = 2
+REVIEW_UNAVAILABLE = {"unavailable", "model-unavailable", "quota", "limit", "timeout", "interrupted"}
 REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "task.md", "parent.md", "full.diff",
                          "changed-paths.txt", "author-report.md", "recorded-validation.json",
                          *INSTRUCTION_FILES)
@@ -457,6 +459,11 @@ def read_review_state(root, binding, task):
                          or not isinstance(value.get("ceiling_reason"), str)
                          or not value["ceiling_reason"].strip()))):
             raise ValueError("invalid budget structure")
+        if "pending_repair" in value and (
+                type(value["pending_repair"]) is not int or value["pending_repair"] <= 0
+                or not value.get("pending")
+                or value.get("pending_backend") not in ("native", "cloud")):
+            raise ValueError("invalid pending review repair")
         if "pending_input" in value and (
                 not value.get("pending") or value.get("pending_backend") not in ("native", "managed")
                 or not valid_review_input_binding(value["pending_input"])):
@@ -507,7 +514,7 @@ def require_review_budget(task, budget):
             f"Ask the user; after their decision run workflow review-budget {task.id} --limit TOTAL --reason TEXT")
     if budget["failures"] >= REVIEW_FAILURE_LIMIT:
         raise AgentBoxError(
-            f"Review stopped: {budget['failures']} rounds in a row ended without a verdict; the user must decide. "
+            f"Review stopped: {budget['failures']} rounds in a row returned invalid answers; the user must decide. "
             f"Read their streams with workflow review-result {task.id}; after the user's decision run "
             f"workflow review-budget {task.id} --reason TEXT")
 
@@ -540,16 +547,12 @@ def retire_abandoned_review_inputs(root, binding, task, state):
 
 
 def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, settings=None, final_review=None,
-                 pending_input=None):
-    """Open a round under the caller's review lock.
-
-    Every start counts as a failure until a verdict clears it: a killed process
-    runs no code afterwards, and an abandoned native reviewer reports nothing, so
-    counting on failure would miss both. Two failures in a row stop review for the
-    user's decision instead of retrying forever.
-    """
+                 pending_input=None, replaces_native=None):
+    """Reserve a round without charging for an answer that might never arrive."""
     with lock(root, "review-budget", task=task.id):
         state = read_review_state(root, binding, task)
+        if replaces_native is not None:
+            require_pending_native(state, task, replaces_native)
         budget = review_budget_summary(state, limit)
         require_review_budget(task, budget)
         previous_evidence = read_evidence(root, task)
@@ -570,7 +573,8 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         # this same lock so a late verdict cannot slip between these writes.
         try:
             retire_abandoned_review_inputs(root, binding, task, state)
-            state.update(pending=round_id, pending_backend=backend, failures=budget["failures"] + 1)
+            state.update(pending=round_id, pending_backend=backend, failures=budget["failures"])
+            state.pop("pending_repair", None)
             state.pop("pending_input", None)
             if pending_input is not None:
                 state["pending_input"] = {key: pending_input[key] for key in ("directory", "manifest_sha256")}
@@ -590,6 +594,37 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
                                     "acceptance evidence and budget; request permission for the review command") from exc
             raise
     return review_budget_summary(state, limit)
+
+
+def unanswered_review_state(root, binding, task, round_id):
+    state = read_review_state(root, binding, task)
+    if state.get("pending") != round_id or any(item["round"] == round_id for item in state.get("results", [])):
+        raise AgentBoxError("Review round is no longer pending")
+    return state
+
+
+def reserve_review_repair(root, binding, task, round_id):
+    """Polling or resubmitting a bad answer must never buy a second repair."""
+    with lock(root, "review-budget", task=task.id):
+        state = unanswered_review_state(root, binding, task, round_id)
+        if state.get("pending_repair"):
+            return False
+        state["pending_repair"] = int(time.time())
+        save_review_state(root, binding, task, state)
+        return True
+
+
+def end_unanswered_review(root, binding, task, round_id, *, invalid_answer):
+    """Count a failed answer once per round, preserving managed stream lookup after exit."""
+    with lock(root, "review-budget", task=task.id, blocking=True):
+        state = unanswered_review_state(root, binding, task, round_id)
+        if invalid_answer:
+            state["failures"] = state.get("failures", 0) + 1
+        if state["pending_backend"] != "managed":
+            for key in ("pending", "pending_backend", "pending_input", "pending_repair"):
+                state.pop(key, None)
+        save_review_state(root, binding, task, state)
+        return state.get("failures", 0)
 
 
 def store_review_result(root, binding, task, descriptor, output, backend):
@@ -630,8 +665,8 @@ def managed_round_status(root, task, state, round_id=None):
     """A managed round's liveness is its execution lock, never a stored status.
 
     A provider or tool server can retain the lock after launcher loss. A pending
-    managed round with a free lock and no saved response has ended, counting as
-    a failure without spending an attempt.
+    managed round with a free lock and no saved response has ended. Its
+    liveness says nothing about whether a reviewer returned a bad answer.
     """
     pending = state.get("pending") if state else None
     if (not pending or state.get("pending_backend") != "managed" or round_id not in (None, pending)
@@ -676,8 +711,8 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
             streams = review_results.stream_path(WORKFLOW_STATE, root, task.id, pending)
             detail = f" Raw streams: {streams}." if streams.is_dir() else ""
             raise AgentBoxError(
-                f"Review round {pending} ended without a verdict, by failure or interruption; it spent no attempt "
-                f"and counts as failure {state.get('failures', 0)} of {REVIEW_FAILURE_LIMIT}.{detail} "
+                f"Review round {pending} ended without a verdict and spent no attempt. "
+                f"Invalid answer streak: {state.get('failures', 0)} of {REVIEW_FAILURE_LIMIT}.{detail} "
                 f"Rerun workflow review {task.id}")
         elif record is not None:
             value, path = review_results.read(WORKFLOW_STATE, root, record["receipt"])
@@ -699,6 +734,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     parsed = review_report(text)
                     original = value["output"]["report"]
                     if ((parsed["verdict"], parsed["findings"]) != (original["verdict"], original["findings"])
+                            or parsed.get("notes") != original.get("notes")
                             or coverage_lines(text) != orig_coverage):
                         raise AgentBoxError("TEXT_SUMMARY_FAILED: reviewer summary changed the verdict, findings or coverage; original retained")
                     record["report_delivery"] = {"text": text, "summary": summary}
@@ -798,6 +834,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             state.pop("pending", None)
                             state.pop("pending_backend", None)
                             state.pop("pending_input", None)
+                            state.pop("pending_repair", None)
             except (AgentBoxError, OSError, ValueError) as exc:
                 # Error text can include tracker/provider payloads; retain only its type publicly.
                 record.update(status="error", changes=[], reason=stage + " failed: " + type(exc).__name__,
@@ -879,6 +916,10 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
               "reconciliation": {key: record[key] for key in ("status", "changes", "reason")},
               "review_budget": (review_budget_summary(state, config.workflow.review.max_rounds)
                                 if state is not None else None)}
+    if notes := output["report"].get("notes"):
+        result["notes"] = {"LOW": len(notes)}
+    if "repair_usage" in output.get("diagnostics", {}):
+        result["repair_usage"] = output["diagnostics"]["repair_usage"]
     if issues := tool_issue_fields(output.get("diagnostics", {}).get("provider_tool_issues")):
         result["provider_tool_issues"] = issues
     if final := descriptor.get("final_reviewer"):
@@ -1598,6 +1639,8 @@ def _inspect(root, binding, adapter, task, config, authors):
         review["pending_round"] = {
             "round": review_state["pending"], "backend": backend,
             "status": "awaiting --result" if backend == "native" else "awaiting the pull request answer"}
+        if review_state.get("pending_repair"):
+            review["pending_round"]["repair"] = REVIEW_REPAIR if backend == "native" else "requested"
     result = {"task": task.id, **info, **starts, "task_branch": expected, "current_branch": branch,
               "head": head, "scope": None, "configuration": configuration_summary(config),
               "session_provider": session_provider(),
@@ -1752,7 +1795,7 @@ def authors_missing(config, authors):
             and "reviewer" not in config.workflow.pins)
 
 
-def candidates(config, role, tier, authors=(), *, final_reviewer=None):
+def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None):
     """Consume one launch choice, with ordered fallbacks bound to their APIs."""
     models = ([final_reviewer] if final_reviewer is not None else config.workflow.models_for(role, tier, authors)[1])
     # Every role reserves headroom in applicable subscription windows;
@@ -1765,6 +1808,7 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None):
     result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
                     available=[p for p in AGENT_PROVIDERS
                                if shutil.which(agy_binary() if p == "agy" else mcode.managed_binary(p), path=search)],
+                    **({"unavailable_reviewer": unavailable_reviewer} if unavailable_reviewer is not None else {}),
                     **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}))
     for candidate in [result, *result["fallbacks"]]:
         bind_api_route(candidate, config)
@@ -1832,12 +1876,18 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             failures.append({"provider": candidate["provider"],
                              **({"api_provider": candidate["api_provider"]} if candidate.get("api_provider") else {}),
                              "category": exc.category, **exc.diagnostic})
+            if role == "reviewer":
+                # A read-only reviewer can switch even after starting work, with the same evidence grants.
+                if exc.category in REVIEW_UNAVAILABLE:
+                    continue
+                if exc.category == "invalid-report" and exc.stage == "verdict":
+                    failures[-1]["stage"] = exc.stage
+                    continue
             if exc.category == "interrupted":
                 failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
                 raise failure(
                     f"Managed {role} was interrupted by a signal; no provider fallback runs"
-                    + {"worker": "; reconcile files and task progress before retrying",
-                       "reviewer": "; the round counts as a failure without spending an attempt"}.get(role, ""),
+                    + ("; reconcile files and task progress before retrying" if role == "worker" else ""),
                     failures) from None
             # Scope applies to the assignment, even when only a backup needs the tool server.
             retryable = exc.category in ("unavailable", "model-unavailable", "authentication", "quota")
@@ -1860,10 +1910,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                     continue
                 raise ProviderFailures(settings_error or f"Managed {role} failed ({exc.category}) without a confirmed "
                                        "pre-work rejection; no provider fallback", failures) from None
-            if role == "reviewer" and exc.category not in (
-                    "unavailable", "model-unavailable", "authentication", "quota", "timeout"):
-                raise ProviderFailures(settings_error or "Reviewer failure does not establish provider unavailability; "
-                                       "no provider fallback", failures) from None
+            if role == "reviewer" and exc.category != "authentication":
+                raise ProviderFailures(settings_error or "Reviewer failure does not permit provider fallback", failures) from None
             # A worker may have edited files before an error; never restart it blindly.
             if (role == "worker" and exc.category not in ("unavailable", "model-unavailable", "quota")
                     and not (before_work and exc.category == "authentication")):
@@ -1885,7 +1933,7 @@ def managed_review_route(selected):
             preflight(candidate)
             candidates.append(candidate)
         except ProviderFailure as exc:
-            if index == 0 and exc.category != "unavailable":
+            if index == 0 and exc.category not in REVIEW_UNAVAILABLE:
                 raise AgentBoxError(f"Managed review preflight failed; correct the route before review: {exc}") from None
             failures.append({"provider": candidate.get("provider"), "category": exc.category,
                              **({"api_provider": candidate["api_provider"]} if candidate.get("api_provider") else {}),
@@ -2690,6 +2738,7 @@ def parser():
             "review": "Apply review policy in the clean task branch checkout and run a required review on the first available "
                       "reviewer candidate. Before opening a round, follow ab-review. "
                       "New cloud requests post task descriptions and any brief to the GitHub PR. "
+                      "Polling may post one format repair request to Claude. "
                       "--native writes the input for a native reviewer and --result records its answer.",
             "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
             "validate": f"Run the project validation command in the clean task branch checkout: {VALIDATE_FORM}",
@@ -2765,7 +2814,8 @@ def parser():
             mode.add_argument("--managed", action="store_true",
                               help="Run configured local reviewer candidates as managed CLIs, bypassing native and cloud review")
             mode.add_argument("--result", metavar="FILE", help="Record the pending native answer from Claude Code or Codex")
-            cmd.add_argument("--round", help="Native result round from result_command; required for staged review")
+            cmd.add_argument("--round", help="With --result, default to the pending native round. With --managed, "
+                             "skip that round's unavailable native reviewer and run its fallbacks")
             cmd.add_argument("--project-native", action="append", nargs=2, metavar=("MODEL", "EFFORT"), default=[],
                              help="Allow a model and effort pair verified for the project Codex spawn tool; repeatable")
             cmd.add_argument("--provider", choices=("codex", "claude"),
@@ -3509,8 +3559,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     """Route a required review to a managed CLI, a native reviewer or the pull request."""
     if args.model or args.effort:
         raise AgentBoxError("--model and --effort describe a native answer; pass them with --result")
-    if args.round is not None:
-        raise AgentBoxError("--round identifies a native answer; pass it with --result")
+    if args.round is not None and not args.managed:
+        raise AgentBoxError("--round identifies a native round with --result or a fallback with --managed")
     if args.provider and not args.native:
         raise AgentBoxError("--provider names the session of a native round; pass it with --native or --result")
     files, lines = diff_stats(root, base, config.workflow.review)
@@ -3610,6 +3660,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 "message": bootstrap("reviewer", artifact), "input": artifact,
                 **({"profile": profile} if profile else {}),
                 **({"managed_retry": managed_retry} if expected else {}),
+                **({"fallback_command": f"{managed_retry} --round={round_id}"}
+                   if expected and not final_reviewer and len(config.workflow.models_for("reviewer", tier)[1]) > 1 else {}),
                 **({"spawn_options": spawn_options} if spawn_options else {}),
                 "instructions": "Start a new read-only reviewer in fresh context without the parent's history"
                                 + (f" on profile {profile}" if profile else "")
@@ -3619,6 +3671,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                 + "Save its final message unchanged to a "
                                 "file outside the working tree and record it with result_command, naming the provider "
                                 "and model that ran, and the effort for a configured reviewer. "
+                                "If the result requests repair, send it once to that reviewer and resubmit. "
                                 "A new commit before then makes the verdict stale.",
                 "result_command": f"agent-box workflow review {task.id} --result FILE --round={round_id} "
                                   + (f"--provider {expected['provider']} --model {shlex.quote(expected['model'])} "
@@ -3646,8 +3699,20 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     if not args.managed and cloud_opening_round(config, task, parent, final) and base == gw.default_base(root):
         prepare(config)
         from .github_review import review as in_pull_request
-        return in_pull_request(root, binding, adapter, config, task, parent, tasks, base, fingerprint,
-                               identity, brief, review_context)
+        result = in_pull_request(root, binding, adapter, config, task, parent, tasks, base, fingerprint,
+                                 identity, brief, review_context)
+        if result.get("fallback") == "local":
+            # Approval belongs to the coordinator. Explicit local flags prevent another bot poll.
+            _, models = config.workflow.models_for("reviewer", tier)
+            command = ["agent-box", "workflow", "review", task.id, "--managed" if models else "--native"]
+            if args.brief:
+                command.extend(["--brief", args.brief])
+            if models and args.author:
+                command.extend(["--author", *args.author])
+            elif models and authors_missing(config, None):
+                result["next"] += f" Append {AUTHOR_FORM}."
+            result["local_command"] = shlex.join(command)
+        return result
     path, models = config.workflow.models_for("reviewer", tier)
     if not models and not final_reviewer:
         if (session := session_provider()) in SCOPED_PROVIDERS:
@@ -3661,8 +3726,17 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         raise AgentBoxError(f"workflow.review.other_vendor_first orders reviewers by the code's authors; "
                             f"rerun workflow review {task.id}{mode} {AUTHOR_FORM}")
     require_review_budget(task, read_review_budget(root, binding, task, limit))
-    selected = candidates(config, "reviewer", tier, authors=authors or (),
-                          **({"final_reviewer": final_reviewer} if final_reviewer else {}))
+    selection = {"final_reviewer": final_reviewer} if final_reviewer else {}
+    if args.round is not None:
+        previous, _ = pending_native_round(root, binding, task, args.round)
+        native = previous.get("native")
+        if final_reviewer or not isinstance(native, dict) or previous.get("scope") != fingerprint:
+            raise AgentBoxError("No native fallback for this stage or scope. Inspect the current review route")
+        unavailable = next((model for model in models if same_reviewer(model, native)), None)
+        if not unavailable:
+            raise AgentBoxError("The native reviewer list changed. Inspect the current review route")
+        selection["unavailable_reviewer"] = unavailable
+    selected = candidates(config, "reviewer", tier, authors=authors or (), **selection)
     route = None
     if not args.managed:
         route = (final_execution(config, task, final_reviewer) if final_reviewer else
@@ -3705,18 +3779,23 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                     review_artifact_revision(package_path, page_name(index), pkg_fd, digest,
                                              label="Review required reading", max_bytes=PAGE_BYTES + METADATA_BYTES)
             start_review(root, binding, task, limit, round_id, fingerprint, "managed",
-                         settings=settings, final_review=final, pending_input=descriptor["input"])
+                         settings=settings, final_review=final, pending_input=descriptor["input"],
+                         replaces_native=args.round)
             try:
                 completed(execute(config.workflow, selected, "reviewer", root, prompt,
                         assignment=assignment, work_fds=review_fds,
                         read_paths=[package_path], on_completed=completed,
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, root, task.id, round_id)))
             except ProviderFailures as exc:
-                failures = read_review_budget(root, binding, task, limit)["failures"]
+                invalid_answer = any(item["category"] == "invalid-report" and item.get("stage") == "verdict"
+                                     for item in exc.failures)
+                failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=invalid_answer)
+                status = (f"failure {failures} of {REVIEW_FAILURE_LIMIT} in a row" if invalid_answer else
+                          f"invalid answer streak unchanged at {failures} of {REVIEW_FAILURE_LIMIT}")
                 raw = review_results.stream_path(WORKFLOW_STATE, root, task.id, round_id)
                 detail = f". Raw streams: {raw}" if raw.is_dir() else ""
                 raise ProviderFailures(
-                    f"{exc.message}; no attempt spent, failure {failures} of {REVIEW_FAILURE_LIMIT} in a row{detail}",
+                    f"{exc.message}; no attempt spent, {status}{detail}",
                     [diagnostic_path(item) for item in exc.failures]) from None
     finally:
         if output is None:
@@ -3726,6 +3805,33 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 with contextlib.suppress(AgentBoxError, OSError):
                     cleanup_input_directory(package_path, manifest_sha256=manifest_sha256)
     return review_result(root, binding, adapter, task, config, round_id, reconcile=True)
+
+
+def require_pending_native(state, task, requested):
+    round_id = state.get("pending")
+    if not round_id or state.get("pending_backend") != "native" or any(
+            item["round"] == round_id for item in state.get("results", [])):
+        raise AgentBoxError(f"No native review round is pending; choose a new round via agent-box workflow inspect {task.id}")
+    if requested is not None and requested != round_id:
+        raise AgentBoxError(f"Native review round {requested} is no longer pending; use the command from the matching launch")
+    return round_id
+
+
+def pending_native_round(root, binding, task, requested):
+    with lock(root, "review-budget", task=task.id):
+        state = read_review_state(root, binding, task)
+        round_id = require_pending_native(state, task, requested)
+    try:
+        location = review_evidence_path(root, task.id, round_id)
+        descriptor = json.loads((location / "descriptor.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise AgentBoxError(f"Cannot read the native round: {exc}") from exc
+    if (not isinstance(descriptor, dict) or descriptor.get("task") != task.id
+            or descriptor.get("delegation") != round_id or descriptor.get("repository") != repository_family_key(root)
+            or descriptor.get("binding") != [binding.provider, server_identity(binding.server),
+                                             binding.project, binding.recursive]):
+        raise AgentBoxError("Native review descriptor differs from the pending round")
+    return descriptor, state.get("pending_input")
 
 
 def native_result(args, root, binding, adapter, config, task):
@@ -3738,33 +3844,14 @@ def native_result(args, root, binding, adapter, config, task):
     """
     if not args.provider or not args.model:
         raise AgentBoxError("Name the native reviewer that ran: --result FILE --provider PROVIDER --model MODEL")
-    with lock(root, "review-budget", task=task.id):
-        state = read_review_state(root, binding, task)
-        round_id = state.get("pending")
-        pending_input = state.get("pending_input")
-        if state.get("pending_backend") != "native" or any(item["round"] == round_id for item in state.get("results", [])):
-            raise AgentBoxError(f"No native review round is pending; choose a new round via agent-box workflow inspect {task.id}")
-        if args.round is not None and args.round != round_id:
-            raise AgentBoxError(f"Native review round {args.round} is no longer pending; use the command from the matching launch")
+    descriptor, pending_input = pending_native_round(root, binding, task, args.round)
+    round_id = descriptor["delegation"]
     if (session := session_provider()) in SCOPED_PROVIDERS:
         cli = "Antigravity" if session == "agy" else "MiniMax"
         raise AgentBoxError(
             f"{cli} cannot submit an unverified native verdict. Submit the original answer in Claude Code or "
             "Codex with the round's result_command. For an already recorded answer use agent-box workflow "
             f"review-result {task.id} --round={round_id} --reconcile. If no reviewer ran, use the managed route.")
-    try:
-        location = review_evidence_path(root, task.id, round_id)
-        descriptor = json.loads((location / "descriptor.json").read_text())
-    except (OSError, ValueError) as exc:
-        raise AgentBoxError(f"Cannot read the native round: {exc}") from exc
-    if (not isinstance(descriptor, dict) or descriptor.get("task") != task.id
-            or descriptor.get("delegation") != round_id or descriptor.get("repository") != repository_family_key(root)
-            or descriptor.get("binding") != [binding.provider, server_identity(binding.server),
-                                             binding.project, binding.recursive]):
-        raise AgentBoxError("Native review descriptor differs from the pending round")
-    review = config.workflow.review
-    if args.round is None and (descriptor.get("final_reviewer") or review.final_review and review.policy != "off"):
-        raise AgentBoxError("Staged native answers require --round=ROUND from that launch's result_command")
     try:
         text = Path(args.result).read_text(encoding="utf-8")
     except (OSError, ValueError) as exc:
@@ -3796,17 +3883,15 @@ def native_result(args, root, binding, adapter, config, task):
     except ProviderFailure as exc:
         if input_error is not None:
             raise input_error from None
-        # Like a managed answer without a verdict: the round ends as a failure and a rerun opens a new one.
-        with lock(root, "review-budget", task=task.id):
-            state = read_review_state(root, binding, task)
-            if state.get("pending") == round_id:
-                state.pop("pending", None)
-                state.pop("pending_backend", None)
-                state.pop("pending_input", None)
-                save_review_state(root, binding, task, state)
+        if isinstance(exc, VerdictCountError) and reserve_review_repair(root, binding, task, round_id):
+            return {"task": task.id, "round": round_id, "repair": REVIEW_REPAIR,
+                    "next": "Send repair once to the same native reviewer and resubmit its unchanged reply "
+                            "with the original result_command",
+                    "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}
+        failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=True)
         with contextlib.suppress(AgentBoxError, OSError):
             cleanup_delegation_input(root, descriptor)
-        raise AgentBoxError(f"{exc}; the round ended as failure {state.get('failures', 0)} of "
+        raise AgentBoxError(f"{exc}; the round ended as failure {failures} of "
                             f"{REVIEW_FAILURE_LIMIT} in a row without spending an attempt. Rerun the reviewer "
                             f"via agent-box workflow inspect {task.id}") from None
     if input_error is not None and report["verdict"] != "INCONCLUSIVE":

@@ -36,7 +36,7 @@ def eligible_weights(config, models):
 
 
 def select(config, role, tier, usage=None, *, now=None, available=None, authors=(), balance=balance_vendor,
-           final_reviewer=None):
+           final_reviewer=None, unavailable_reviewer=None):
     """Choose a usable opener, retaining list order for all remaining fallbacks.
 
     Static vendor weights describe subscriptions, independently of how many
@@ -60,6 +60,11 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     now = time.time() if now is None else now
     usage = usage or {}
     available = set(AGENT_PROVIDERS if available is None else available)
+    # A native reviewer already took the opening turn. Its backups keep list order.
+    if unavailable_reviewer is not None:
+        models = [spec for spec in models if spec != unavailable_reviewer]
+        if not models:
+            raise AgentBoxError(f"No other reviewer candidate configured in {path}")
     allowed = [spec for spec in models if spec["provider"] in available]
     if not allowed and models:
         raise AgentBoxError(f"No configured candidate in {path} has its CLI installed here")
@@ -74,7 +79,7 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     if not allowed:
         raise AgentBoxError(f"No {role} candidate configured in {path}")
     reason = f"Pinned for this session by --{role}" if pinned else "First available candidate"
-    if final_reviewer is None and not pinned and config.balance.mode == "weighted":
+    if final_reviewer is None and unavailable_reviewer is None and not pinned and config.balance.mode == "weighted":
         group = allowed
         if role == "reviewer" and authors and config.review.other_vendor_first:
             # Author weights cannot displace a usable independent reviewer.

@@ -74,10 +74,10 @@ class ReviewRoutingTests(unittest.TestCase):
                     workflow.candidates(Config(workflow=config), "reviewer", 2)
                 run.assert_not_called()
 
-    def test_provider_fallback_requires_observed_unavailability(self):
-        """Only availability failures permit another provider, never an unknown or malformed response."""
+    def test_review_infrastructure_failures_advance_without_replaying_unknown_errors(self):
+        """An infrastructure failure can switch providers while an unclassified response still stops."""
         config = reviewer_config()
-        allowed = ("unavailable", "model-unavailable", "authentication", "quota", "timeout")
+        allowed = ("unavailable", "model-unavailable", "authentication", "quota", "timeout", "interrupted", "limit")
         for first, second in (("codex", "claude"), ("claude", "codex")):
             config.review.tiers["2"] = [model_entry({"provider": p, "model": p + "-reviewer"}) for p in (first, second)]
             selected = select(config, "reviewer", 2, {})
@@ -97,6 +97,22 @@ class ReviewRoutingTests(unittest.TestCase):
                                 workflow.execute(config, route, "reviewer", Path("/unused"), "test")
                         expected = [primary, second] if category in allowed and fallback else [primary]
                         self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], expected)
+
+    def test_a_failed_format_repair_can_fall_back_but_evidence_checks_still_stop(self):
+        """A fallback may review the full assignment only after a genuine answer or availability failure."""
+        config = reviewer_config()
+        route = select(config, "reviewer", 2, {})
+        for stage in ("verdict", "evidence", "stream", "envelope"):
+            failure = ProviderFailure("Invalid reply", "invalid-report", stage=stage)
+            with self.subTest(stage=stage), patch.object(workflow, "run", side_effect=[failure, "backup"]) as run:
+                if stage == "verdict":
+                    result = workflow.execute(config, route, "reviewer", Path("/unused"), "original")
+                    self.assertEqual((result["route"]["provider"], result["report"]), ("claude", "backup"))
+                    self.assertEqual(run.call_args.args[3], "original")
+                else:
+                    with self.assertRaises(workflow.ProviderFailures):
+                        workflow.execute(config, route, "reviewer", Path("/unused"), "original")
+                    run.assert_called_once()
 
     def test_review_verdict_never_triggers_provider_fallback(self):
         """A negative or inconclusive verdict must reach the coordinator without verdict shopping."""
@@ -124,8 +140,8 @@ class ReviewRoutingTests(unittest.TestCase):
         self.assertEqual(selected["provider"], "claude")
         self.assertEqual(failures[0]["category"], "unavailable")
 
-    def test_filtered_minimax_cannot_relax_the_remaining_reviewers_retry_rule(self):
-        """Removing an unavailable CLI must not permit replay of a timed-out reviewer."""
+    def test_filtered_minimax_preserves_scope_across_reviewer_timeouts(self):
+        """The next read-only reviewer gets the same evidence grants after reserve or CLI filtering."""
         config = reviewer_config()
         config.review.tiers["2"].insert(0, model_entry({"provider": "mcode", "model": "minimax/MiniMax-M3"}))
         exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
@@ -139,9 +155,10 @@ class ReviewRoutingTests(unittest.TestCase):
             self.assertEqual(chain(selected), ["codex-reviewer", "claude-reviewer"])
             with self.subTest(cause=cause), patch.object(workflow, "run", side_effect=[
                     ProviderFailure("Timed out", "timeout"), "backup"]) as run:
-                with self.assertRaises(workflow.ProviderFailures):
-                    workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
-                run.assert_called_once()
+                result = workflow.execute(config, selected, "reviewer", Path("/unused"), "test")
+                self.assertEqual(result["report"], "backup")
+                self.assertEqual(run.call_count, 2)
+                self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))
             with patch.object(workflow, "run", side_effect=[
                     ProviderFailure("Expired", "authentication", stage="initial-rejection"), "backup"]) as run:
                 grant = {"review_head": "f" * 40}

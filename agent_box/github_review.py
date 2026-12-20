@@ -27,7 +27,7 @@ from . import git_workflow as gw
 from .delegation import REVIEW_SCOPE, review_language
 from .errors import AgentBoxError
 from .workflow_state import repository_family_key
-from .provider_runner import ProviderFailure, review_report
+from .provider_runner import REVIEW_REPAIR, ProviderFailure, VerdictCountError, review_report
 
 #: The reviewer is one GitHub account, not "some bot": another app's review of the
 #: same commit is not the answer we asked for, and a no-findings reading of it
@@ -69,9 +69,9 @@ Reviewed-Commit: {head}
 Reviewed-Base: {base}
 Verdict: PASS|NEEDS_WORK|INCONCLUSIVE
 
-A PASS lists no findings. NEEDS_WORK requires at least one finding with a path,
-positive line number and explanation. Write exactly one Verdict line and no example
-verdicts anywhere in the answer.{context}{brief}
+PASS may include only advisory LOW notes. NEEDS_WORK requires at least one finding.
+Give a positive line number when known. Write exactly one Verdict line and no
+example verdicts anywhere in the answer.{context}{brief}
 
 ---
 
@@ -187,8 +187,7 @@ def claude_answer(root, repo, number, comments, head, base, since):
         try:
             return {**review_report(comment["body"]), "text": comment["body"]}, comment["html_url"], None
         except ProviderFailure as exc:
-            # A finished answer for this head cannot improve by waiting.
-            return None, comment["html_url"], exc.reason
+            return None, comment["html_url"], exc
     return None, None, None
 
 
@@ -205,9 +204,10 @@ def codex_findings(root, repo, number, head, since):
         if (comment["user"]["login"] != BOT["codex"] or comment.get("commit_id") != head
                 or not priority or moment(comment["created_at"]) <= since):
             continue
-        location = f"{comment['path']}:{comment.get('line') or comment.get('original_line') or 0}"
+        line = comment.get("line") or comment.get("original_line")
+        location = f"{comment['path']}:{line}" if line else None
         findings.append({"severity": CODEX_SEVERITY[priority[1]], "location": location})
-        text.append(f"- [{CODEX_SEVERITY[priority[1]]}] {location} —\n\n{comment['body']}")
+        text.append(f"- [{CODEX_SEVERITY[priority[1]]}] {location or comment['path']} —\n\n{comment['body']}")
     return findings, text
 
 
@@ -385,9 +385,8 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
            brief, review_context):
     """Publish one request per head, then read that head's verdict back.
 
-    Waiting is not a failure and spends nothing: the same command reads the
-    answer later. Only the wait budget ends the round, so the user decides what
-    to do about a bot that never answered.
+    A timeout returns control to the coordinator, which knows the user's
+    approval scope for local reviewers. Only an invalid answer counts.
     """
     from .github_workflow import find_pr, fork_mismatch, pr_fork, view
     from .workflow import lock, read_evidence, review_result, scope_fingerprint
@@ -436,14 +435,22 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
                       brief, review_context, repo, number, pr, head, base_head, settings)
 
 
+def post_comment(root, repo, number, body):
+    from .github_workflow import gh
+    with tempfile.TemporaryDirectory(prefix="agent-box-pr-") as temporary:
+        file = Path(temporary) / "comment.md"
+        file.write_text(body)
+        gh(root, "pr", "comment", number, "--repo", repo, "--body-file", file)
+
+
 def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity, brief,
            review_context, repo, number, pr, head, base_head, settings):
     """Open or continue the one round this scope's published request belongs to."""
-    from .github_workflow import fork_mismatch, gh, pr_fork
-    from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, evidence, final_review_status, lock, read_review_budget,
-                           read_review_state, review_descriptions, review_descriptor,
-                           review_evidence_path, review_result, save_review_state, start_review,
-                           store_review_result)
+    from .github_workflow import fork_mismatch, pr_fork
+    from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, end_unanswered_review, evidence,
+                           final_review_status, lock, read_review_budget, read_review_state, reserve_review_repair,
+                           review_descriptions, review_descriptor, review_evidence_path, review_result,
+                           start_review, store_review_result)
 
     comments = paginate(root, repo, f"issues/{number}/comments?per_page=100")
     provider = settings.github_provider
@@ -465,9 +472,28 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     if descriptor is not None:
         round_id = descriptor["delegation"]
         report, url, note = None, None, None
+        repair_started = None
         if request is not None:
             asked = moment(request["created_at"])
             report, url, note = read_answer(root, repo, number, provider, comments, head, base_head, asked)
+            if isinstance(note, VerdictCountError):
+                # The bot can read its original answer in the thread. Only a later, scope-bound reply
+                # can satisfy the follow-up, even when a previous poll lost the post acknowledgement.
+                repair = (f"@claude {REVIEW_REPAIR}\n\nOriginal answer: {quoted(url)}\n"
+                          f"Keep these lines:\nReviewed-Commit: {head}\nReviewed-Base: {base_head}")
+                answered = next(moment(item["created_at"]) for item in comments if item.get("html_url") == url)
+                follow_up = find_request((item for item in comments if moment(item["created_at"]) >= answered), [repair])
+                if follow_up is not None:
+                    asked = moment(follow_up["created_at"])
+                    report, url, note = read_answer(root, repo, number, provider, comments, head, base_head, asked)
+                else:
+                    if reserve_review_repair(root, binding, task, round_id):
+                        post_comment(root, repo, number, repair)
+                        asked = datetime.datetime.now(datetime.timezone.utc)
+                    else:
+                        repair_started = state["pending_repair"]
+                    url = None
+                    note = "waiting for the reviewer's format repair"
         else:
             # GitHub may have accepted the comment while gh reported an error, and a
             # fresh comment may not be listed yet. Publishing a second request would
@@ -487,29 +513,28 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                                 {"route": {**descriptor["cloud"]["route"], "answer": url},
                                  "report": report, "diagnostics": {"usage": None}}, "cloud")
             return review_result(root, binding, adapter, task, config, round_id, reconcile=True)
-        waited = (datetime.datetime.now(datetime.timezone.utc) - asked).total_seconds()
-        if url is None and waited <= settings.wait_seconds:
-            return {"task": task.id, "round": round_id, "scope": fingerprint, "provider": provider,
-                    "pull_request": pr["url"], "requested_head": head,
-                    "waited_seconds": int(waited), "wait_seconds": settings.wait_seconds,
-                    "outcome": ("no answer for this head yet; silence is not approval" if request is not None
-                                else f"{note}; no second request published"),
-                    "next": f"Run agent-box workflow review {task.id} again to read the answer",
-                    "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
-        with lock(root, "review-budget", task=task.id):
-            state = read_review_state(root, binding, task)
-            if state.get("pending") == round_id:
-                state.pop("pending", None)
-                state.pop("pending_backend", None)
-                save_review_state(root, binding, task, state)
-            failures = state.get("failures", 0)
-        # The budget closes this round. The exact request and route are needed
-        # when a later round reads an answer to the same published question.
-        raise AgentBoxError(
-            f"{provider} published no verdict for {head[:12]} in " + (url or pr["url"])
-            + (f"; {note}. " if note else f" within {settings.wait_seconds}s. ")
-            + f"The round ended as failure {failures} of {REVIEW_FAILURE_LIMIT} without spending an attempt. "
-            f"Ask the user before rerunning workflow review {task.id} or reviewing this head another way")
+        # Keep the exact published question and route for any later poll of this scope.
+        if url is not None:
+            failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=True)
+            reason = note.reason if isinstance(note, ProviderFailure) else note
+            raise AgentBoxError(
+                f"{provider} published no verdict for {head[:12]} in {url}; {reason}. "
+                f"The round ended as failure {failures} of {REVIEW_FAILURE_LIMIT} without spending an attempt. "
+                f"Check workflow inspect {task.id} before another round")
+        waited = datetime.datetime.now(datetime.timezone.utc).timestamp() - (repair_started or asked.timestamp())
+        result = {"task": task.id, "round": round_id, "scope": fingerprint, "provider": provider,
+                  "pull_request": pr["url"], "requested_head": head,
+                  "waited_seconds": int(waited), "wait_seconds": settings.wait_seconds,
+                  "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
+        if waited <= settings.wait_seconds:
+            return {**result, "outcome": note or "no answer for this head yet; silence is not approval",
+                    "next": f"Run agent-box workflow review {task.id} again to read the answer"}
+        end_unanswered_review(root, binding, task, round_id, invalid_answer=False)
+        return {**result, "fallback": "local",
+                "outcome": f"{provider} timed out after {settings.wait_seconds}s. "
+                           + (f"{note}. " if note else "") + "No attempt or failure charged.",
+                "next": "Report the timeout and switch to local review immediately within the approval scope. "
+                        "Obtain consent first for any uncovered transfer."}
     body = (request["body"] if request is not None
             else request_body(provider, head, base_head, descriptions, review_context, brief,
                               config.workflow.languages().engineering))
@@ -540,10 +565,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     atomic_write_text(path / "handoff.txt", body, 0o400)
     bind_delegation_input(root, descriptor, body)
     if request is None:
-        with tempfile.TemporaryDirectory(prefix="agent-box-pr-") as temporary:
-            file = Path(temporary) / "comment.md"
-            file.write_text(body)
-            gh(root, "pr", "comment", number, "--repo", repo, "--body-file", file)
+        post_comment(root, repo, number, body)
     return {"task": task.id, "round": round_id, "scope": fingerprint, "provider": provider,
             "pull_request": pr["url"], "requested_head": head, "wait_seconds": settings.wait_seconds,
             "outcome": ("request published; the reviewer answers in the pull request" if request is None

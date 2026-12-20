@@ -682,6 +682,23 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual((caught.exception.category, caught.exception.stage, caught.exception.reason),
                              ("invalid-report", "verdict", reason))
 
+    def test_pass_keeps_only_low_notes_outside_actionable_findings(self):
+        """An advisory note survives a PASS without masking a higher-severity objection."""
+        from agent_box import provider_runner as runner
+        text = "Verdict: PASS\n- [LOW] README.md:5 — typo\n- [LOW] `docs/my file.md` — clarify"
+        self.assertEqual(runner.review_report(text), {
+            "verdict": "PASS", "findings": [],
+            "notes": [{"severity": "LOW", "location": "README.md:5"}, {"severity": "LOW", "location": None}]})
+        with self.assertRaises(runner.ProviderFailure):
+            runner.review_report(text + "\n- [MEDIUM] app.py — missing guard")
+
+    def test_missing_line_keeps_severity_without_inventing_a_coordinate(self):
+        """A reviewer can identify a file-level issue without a precise line."""
+        from agent_box import provider_runner as runner
+        text = "Verdict: NEEDS_WORK\n- [HIGH] src/app.py — missing check\n- [LOW] doc:5 — typo"
+        self.assertEqual(runner.review_report(text)["findings"], [
+            {"severity": "HIGH", "location": None}, {"severity": "LOW", "location": "doc:5"}])
+
     def test_review_report_accepts_backticked_and_ranged_locations_across_many_findings(self):
         """A large review must keep each cited location and severity so the coordinator can verify every defect."""
         from agent_box import provider_runner as runner
@@ -1547,7 +1564,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner
-        for item in ("TBD", "file — typo", "file:0 — typo", ":1 — typo", "file:1", "file:1 —  "):
+        for item in ("TBD", "file:0 — typo", ":1 — typo", "file:1", "file:1 —  "):
             with self.subTest(item=item), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: NEEDS_WORK\n- [LOW] " + item)
         report = runner.review_report("Verdict: NEEDS_WORK\n- [LOW] docs/my file.md:3 — wrong link")
@@ -2256,6 +2273,52 @@ print(json.dumps(dict(type="turn.completed")))
                 current.agents.proxy.enabled = enabled
                 self.assertEqual(self.r.run(self.route, 'reviewer', self.root, 'prompt'), self.report)
 
+    def test_one_format_turn_reuses_the_candidate_and_only_delivers_the_repaired_answer(self):
+        """A verdict slip needs the answer and format rules, never another full assignment or receipt."""
+        for provider, original in (("claude", "All checks passed."), ("codex", "Verdict: PASS\nVerdict: PASS")):
+            turns = []
+            completed = unittest.mock.Mock()
+            route = dict(self.route, provider=provider)
+
+            def launch(command, **kwargs):
+                self.assertEqual(command[command.index("--model") + 1], route["model"])
+                reply = (original, self.text)[len(turns)]
+                if provider == "claude":
+                    kwargs["stdout"].buffer.write(json.dumps({"result": reply}).encode())
+                elif "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text(reply)
+                else:
+                    codex_reply(kwargs["stdout"], reply)
+                process = unittest.mock.Mock(returncode=0, pid=None)
+                turns.append(process)
+                return process
+
+            with self.subTest(provider=provider), patch.object(self.r.subprocess, "Popen", side_effect=launch):
+                result = self.r.run(route, "reviewer", self.root, "private assignment", on_completed=completed)
+            self.assertEqual(result, self.report)
+            completed.assert_called_once_with(self.report)
+            self.assertEqual(len(turns), 2)
+            prompt = turns[1].communicate.call_args.args[0]
+            for required in (original, "exactly one Verdict:", "- [SEVERITY] path:line — text"):
+                self.assertIn(required, prompt)
+            self.assertNotIn("private assignment", prompt)
+
+    def test_repair_cannot_replace_the_original_reviewers_required_reads(self):
+        """The format turn cannot manufacture a PASS for a reviewer that never read the evidence."""
+        from agent_box import role_tools
+        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        replies = iter([b'{"result":"All clear"}', self.envelope])
+
+        def launch(command, **kwargs):
+            kwargs["stdout"].buffer.write(next(replies))
+            return unittest.mock.Mock(returncode=0, pid=None)
+
+        with (patch.object(role_tools, "server", return_value=({}, self.root / "failed")),
+              patch.object(self.r.subprocess, "Popen", side_effect=launch) as start,
+              self.assertRaisesRegex(self.r.ProviderFailure, "did not read required pages")):
+            self.r.run(route, "reviewer", self.root, "review")
+        self.assertEqual(start.call_count, 2)
+
     def test_envelope_and_verdict_failures_remain_distinct(self):
         """A missing answer, an empty one and an ambiguous verdict each fail with their own stage."""
         cases = [(b"not json", "envelope", "Claude envelope has no result text"),
@@ -2328,7 +2391,8 @@ print(json.dumps(dict(type="turn.completed")))
         self.assertEqual(failure.diagnostic["stdout_bytes"], len(json.dumps({"result": "no verdict"})))
         with self.assertRaises(self.r.ProviderFailure):
             self.r.run({**self.route, "provider": "other"}, "reviewer", self.root, "prompt", streams=run_directory)
-        self.assertEqual([path.exists() for path in runs], [True, True, True, False])
+        # Even a second malformed answer gets no third turn. Both private captures survive.
+        self.assertEqual([path.exists() for path in runs], [True, True, True, True, False])
 
     def test_error_subtypes_or_errors_cannot_smuggle_valid_verdict(self):
         """Reproduce the observed parser defect with explicitly synthetic envelopes."""
@@ -2352,6 +2416,22 @@ print(json.dumps(dict(type="turn.completed")))
             with self.subTest(category=category):
                 failure = self.fail_response(json.dumps(envelope).encode(), code=code, stderr=stderr)
                 self.assertEqual(failure.category, category)
+
+    def test_read_only_review_identifies_outages_after_activity_without_claiming_a_prework_rejection(self):
+        """Late quota and outage signals must reach reviewer routing without enabling worker replay."""
+        events = [{"type": "thread.started"}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": {"type": "reasoning"}},
+                  {"type": "turn.failed", "error": {"message": "unexpected status 429 Too Many Requests"}}]
+        codex = b"\n".join(json.dumps(event).encode() for event in events)
+        claude = json.dumps({"is_error": True, "api_error_status": 503, "num_turns": 2}).encode()
+        for provider, response, category in (("codex", codex, "quota"), ("claude", claude, "unavailable")):
+            route = dict(self.route, provider=provider)
+            with self.subTest(provider=provider):
+                failure = self.fail_response(response, code=1, route=route)
+                self.assertEqual((failure.category, failure.before_work), (category, False))
+                worker = self.fail_response(response, code=1, route=route, role="worker")
+                self.assertEqual(worker.category, "provider-error")
+        self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM).category, "interrupted")
 
     def test_claude_quota_with_missing_or_contradictory_activity_cannot_restart_sync(self):
         """HTTP status alone also describes an API failure after a tool call."""

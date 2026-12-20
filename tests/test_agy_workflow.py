@@ -538,8 +538,8 @@ class AntigravityManagedTests(unittest.TestCase):
         with patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "quota")) as run:
             with self.assertRaises(workflow.ProviderFailures):
                 workflow.execute(config, selected, "reviewer", self.repo, "review")
-            self.assertEqual(run.call_count, 1)
-            self.assertTrue(run.call_args.args[0]["scope_required"])
+            self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["codex", "claude"])
+            self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))
         with patch.object(workflow, "run", side_effect=[
             provider_runner.ProviderFailure("initial rejection", "quota", stage="initial-rejection"), {"verdict": "PASS"}
         ]) as run:

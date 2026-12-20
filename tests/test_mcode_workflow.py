@@ -1769,23 +1769,23 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             self.assertEqual([p.name for p in (root / "docs/renamed").iterdir()], ["other"])
             self.assertEqual((root / "docs/renamed/other").read_text(), "concurrent")
 
-    def test_only_a_prelaunch_failure_allows_fallback(self):
-        """A clean tree after timeout cannot establish that the first attempt did nothing."""
+    def test_only_reviewers_can_switch_after_unavailability_during_scoped_execution(self):
+        """Read-only review can continue without relaxing retry rules for other roles."""
         selected = candidate("mcode", "minimax/MiniMax-M3", "default")
         selected["fallbacks"] = [candidate("claude", "other", "high")]
         for role in ("worker", "scout", "reviewer", "sync"):
             for stage in ("launch", "execution"):
                 failure = provider_runner.ProviderFailure("failed", "unavailable", stage=stage)
                 with self.subTest(role=role, stage=stage), patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
-                    if stage == "launch":
+                    if stage == "launch" or role == "reviewer":
                         self.assertEqual(workflow.execute(config.Config().workflow, selected, role, ".", "go")["report"], "ok")
                     else:
                         with self.assertRaises(workflow.ProviderFailures):
                             workflow.execute(config.Config().workflow, selected, role, ".", "go")
                         self.assertEqual(run.call_count, 1)
 
-    def test_mixed_routes_require_a_confirmed_rejection_even_before_the_minimax_candidate(self):
-        """A denied page read or an ambiguous failure cannot be replayed through another provider."""
+    def test_mixed_routes_keep_the_review_timeout_exception_specific_to_reviewers(self):
+        """A denied page read or an ambiguous worker failure cannot be replayed through another provider."""
         mini = candidate("mcode", "minimax/MiniMax-M3", "default")
         other = candidate("claude", "backup", "high")
         for role, category, assignment, backup in (
@@ -1802,7 +1802,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                         patch.object(workflow.gw, "_worktree_clean", return_value=True), \
                         patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
                     args = (config.Config().workflow, route, role, ".", "go", ["."])
-                    if stage == "execution":
+                    if stage == "execution" and role != "reviewer":
                         with self.assertRaises(workflow.ProviderFailures):
                             workflow.execute(*args, assignment=assignment)
                         run.assert_called_once()

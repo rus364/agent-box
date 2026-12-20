@@ -558,7 +558,7 @@ class NoCodeChildFinishTests(LandingCase):
                 self.assertEqual(current.get("scope"), attempted[0])
                 self.assertEqual(current["child_start"]["work_observed"], resume)
                 budget = workflow.read_review_state(self.root, BINDING, self.child)
-                self.assertEqual((budget["failures"], budget["pending"]), (1, "new-round"))
+                self.assertEqual((budget["failures"], budget["pending"]), (0, "new-round"))
 
     def test_claimed_child_recovers_creation_and_switch_failures_at_original_parent(self):
         """The recovered Ready start supersedes a former root even after the selected parent moves."""

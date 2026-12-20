@@ -164,8 +164,12 @@ while existing managed worktrees remain usable.
   therefore run natively although static inspection reported `managed`. The
   handoff names `profile`, `message` and `result_command`. MiniMax scouts require
   the complete foreground `task_call` to identify and verify the child result.
-  There is no automatic fallback, so a spawn failing before work starts is rerun
-  with `--managed`. Unknown sessions and `--managed` run managed.
+  A failed spawn before work uses `--managed`. If a native reviewer starts
+  and then becomes unavailable, the coordinator runs `fallback_command`
+  (`--managed --round=ROUND`) to skip that candidate. The command checks
+  the pending native scope and retains list order after filtering without
+  spending another balancing turn. A pinned final stage has no other candidate.
+  Unknown sessions and `--managed` run managed.
 - With workflow enabled, interactive `agent-box codex` and `--host codex`
   launches derive Codex's native capacity from the effective scout limit:
   V1 receives that many subagent slots and V2 one more for the coordinator (a
@@ -373,10 +377,21 @@ verify the affected tracker text and record recovery with `--reconcile`.
   provider, model or effort. Only
   the latest round can be answered, and a new round removes the input of an
   unanswered native one.
-- **Answer format.** Exactly one `Verdict:` line and findings as
-  `- [SEVERITY] path:line — text`; workflow reads only the verdict and
-  severities. A JSON schema was rejected: external APIs ignored it, and a valid
-  verdict wrapped in narration then cost a round.
+- **Answer format.** Read one `Verdict:` line and findings as
+  `- [SEVERITY] path:line — text`. A missing line yields a null location
+  while the Markdown retains the path. PASS keeps LOW observations as
+  notes outside actionable findings and rejects higher severities.
+  Missing or multiple verdict lines allow one format-only turn per reviewer.
+  Native review reserves it in the pending round for the same session.
+  Managed Codex and Claude disable session persistence. MiniMax and
+  Antigravity use disposable profiles. All four get a fresh request with
+  only the cleaned answer and format instructions, on the same candidate.
+  Original evidence requirements still govern the repaired verdict.
+  A valid response spends one attempt in total. A second malformed answer
+  permits fallback without another repair on that candidate.
+  `review --result FILE` defaults to the sole pending native round, even
+  in staged review. The launch command includes its explicit round ID
+  to reject late replies to a superseded round.
 - **Input package.** The local handoff records base and head, a Git shortstat
   and a hash-bound manifest of temporary read-only evidence. `full.diff` and
   `changed-paths.txt` preserve Git's output bytes with color disabled and
@@ -447,15 +462,15 @@ verify the affected tracker text and record recovery with `--reconcile`.
   is always of its whole diff; subtask rounds never shorten it. Stale,
   superseded or INCONCLUSIVE rounds, expired results, non-descending history
   and already-integrated parents use the whole diff.
-- **Budget and failures.** `max_rounds` counts received verdicts. Known
-  launch constraints are checked first and open no round. Failures (killed
-  process, provider failure or timeout, an unanswered native reviewer, no
-  verdict line) spend no attempt; every round start counts as a failure until
-  its verdict clears it, so an abandoned run still counts. Two in a row stop
-  review until the user decides. Budget state is keyed by Git family, tracker
-  provider, server, project and task, survives scope changes and restarts, and
-  never resets on its own; `review-budget --limit TOTAL` sets an absolute
-  ceiling and always clears the failure count.
+- **Budget and failures.** `max_rounds` counts received verdicts. Opening a
+  round retires prior acceptance without charging either counter. Only a
+  round that fails with an invalid review answer increments the streak.
+  A received verdict clears it. Launch errors, unavailability, quota, timeout,
+  interruptions and abandoned rounds leave it unchanged. Two invalid rounds
+  or exhaustion of the verdict budget require a user decision. Budget state
+  is keyed by Git family, tracker provider, server, project and task and
+  survives scope changes and restarts. `review-budget` clears the streak
+  and its optional `--limit TOTAL` sets an absolute ceiling.
 - **Locks.** Every new round retires earlier PASS and human acceptance under
   the budget lock, even if it later fails. Result ingestion accepts only the
   latest pending round, so late or replayed results cannot restore acceptance.
@@ -552,11 +567,13 @@ records the verdict without provider usage or reviewer wall time.
   pre-existing edits. After possible work, unavailability, model unavailability
   or quota failure allows a retry only with a clean tree. Other failures stop
   for reconciliation.
-- A managed reviewer advances to the next candidate only after observed
-  unavailability, authentication, quota or `timeout_seconds` in the same round.
-  Unknown errors, unsupported settings and answers without a verdict stop the
-  run. Speed, cost, preference, silence before timeout and verdicts never
-  justify switching. An unsupported model is an error, not a reason to guess.
+- A managed reviewer advances immediately within the round on unavailability,
+  quota, timeout or interruption, including after read-only work begins.
+  Each fallback starts with the original assignment and evidence grants.
+  An invalid answer also permits fallback after any eligible repair.
+  Authentication keeps the route's existing retry checks. Unknown errors,
+  permission denials, evidence violations and unsupported settings stop the run.
+  A valid verdict never triggers fallback.
 - `other_vendor_first` orders candidates by vendor: an external API name, else
   the CLI. Workflow does not track commit authorship, so the coordinator names
   authors with `--author`; without it inspect reports `authors-required` and a
@@ -707,16 +724,23 @@ records the verdict without provider usage or reviewer wall time.
   workflow step that uses the Claude Action.
 - **Claude's answer**: a `claude[bot]` comment ending in `Reviewed-Commit`,
   `Reviewed-Base` and one `Verdict:` line, findings in the reviewer form.
-  Progress checklist lines are not findings. An answer echoing no base, or
-  about this head without a single verdict, ends the round at once.
+  Progress checklist lines are not findings. Missing base evidence fails
+  the answer. Zero or multiple verdict lines trigger one follow-up referencing
+  the original answer and both commits. The reservation prevents duplicate
+  posts while the comment is absent from the listing. A repair must answer
+  the same scope after that follow-up.
 - **Codex's answer**: a COMMENTED review bound to the commit with priority
   badges (P0 → CRITICAL … P3 → LOW), otherwise a comment naming the reviewed
   commit; nothing attached means PASS. Only what it attached after the request
   counts; its prose and 👍 reaction are never parsed. Because Codex names only
   the commit, a head already asked about another base cannot be asked again.
 - Only answers published after the request and naming this commit count.
-  Silence is never acceptance; past `wait_seconds` the round fails without
-  spending an attempt.
+  After `wait_seconds` of silence, the poll closes the round without charging
+  an attempt or failure and returns an explicit local command. Only the
+  coordinator knows the effective transfer approvals. It reports the switch
+  and runs that command automatically within scope, obtaining consent first
+  for any uncovered transfer. A configured list uses `--managed` and an empty
+  list uses `--native`, both bypassing further PR polling.
 - Live verification on 2026-09-17 read both bots' answers on a throwaway pull
   request and recorded a verdict end to end. The `Reviewed-Base` line was added
   later and has not been observed live; publishing and the timeout are covered

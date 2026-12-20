@@ -324,11 +324,13 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   A worker whose failed attempt could have edited files checks that its working
   tree is clean before switching. Pre-existing edits allow a retry when the
   provider rejected the attempt before work.
-  Reviewers may also fall back after authentication, quota or timeout failures.
-  Stricter rules apply to candidate lists containing MiniMax or Antigravity
-  and to scouts summarizing supplied pages. Switching requires evidence of
-  unavailability or an initial rejection before work. [Plan sync](#plan-sync)
-  can also switch after a verified read-only failure.
+  Read-only reviewers immediately try the next candidate after quota,
+  timeout, interruption or unavailability, including on lists containing
+  MiniMax or Antigravity. An invalid review answer also permits fallback.
+  Permission and evidence checks still apply to every candidate.
+  Workers and scouts on these lists, and scouts summarizing supplied pages,
+  need evidence of unavailability or rejection before work to switch.
+  [Plan sync](#plan-sync) can also switch after a verified read-only failure.
   CLI, reserve and version filtering preserve these rules. Managed candidates
   on such a list share the assigned scope across fallbacks. Workers retain the
   same write paths and exclusive worker lock. Reviewers retain the evidence
@@ -420,7 +422,7 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   candidates configured, use `agent-box workflow review TASK --managed` to run
   independently of native role definitions.
   Submit the unchanged native answer with the round's `result_command`
-  from Claude Code or Codex. A refused submission leaves the round pending.
+  from Claude Code or Codex. A mismatched reviewer identity leaves the round pending.
   Once workflow has recorded the answer, any coordinator can recover an
   interrupted application with
   `agent-box workflow review-result TASK --round=ROUND --reconcile`.
@@ -665,9 +667,13 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   or its contents fail UTF-8 decoding, identify the path and return
   INCONCLUSIVE. Scope violations still stop the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.
-  PASS must have no findings. NEEDS_WORK requires at least one finding
-  in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
-  preserve severity. Numbering can resume immediately after the verdict.
+  PASS may include LOW notes. The result keeps these under `notes`, separate
+  from findings that require work. A higher severity conflicts with PASS.
+  NEEDS_WORK requires at least one finding in the form
+  `- [HIGH] path:line — problem`. If the line number is missing, the location
+  is unknown and the original Markdown keeps the path and explanation.
+  Numbered Markdown lists also preserve severity. Numbering can resume
+  immediately after the verdict.
   After ordinary prose, start at one or leave a blank line before the list.
   Use one finding per line with a plain bracketed
   severity. Its explanation may quote other labels. A second severity bullet
@@ -687,9 +693,20 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   The coordinator verifies each finding, fixes what is
   valid, pushes back with evidence on what is not, and journals the outcome in
   the task.
+- **Format repair.** Zero or multiple `Verdict:` lines get one short request
+  for a restatement. For native review, send the returned `repair` to the
+  same reviewer session and resubmit its reply unchanged using the original
+  `result_command`. Managed reviewers get the answer and format rules in a
+  fresh request to the same candidate. A still-invalid answer can fall back
+  to another candidate. The repair spends no attempt.
 - **Budget.** `workflow.review.max_rounds` (default 3) counts received
-  verdicts per task. A failed run (crash, timeout, no verdict) costs nothing,
-  but two failures in a row stop review. Only you can extend either:
+  verdicts per task. Only rounds ending with a bad answer count toward the
+  two-failure stop. A verdict clears the streak. Quota, timeouts, interruptions,
+  unavailability and abandoned rounds leave both counters unchanged.
+  When a native reviewer becomes unavailable after starting, run the launch's
+  `fallback_command` if present. It skips that candidate. A spawn failure
+  before work still uses `managed_retry`. Only you can authorize another round
+  after either stop, using
   `agent-box workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
 - **Incremental review.** `workflow.review.incremental` (`off` by default, or a
   severity) lets a small fix after a round with only minor findings be judged
@@ -715,9 +732,15 @@ the same budget. `workflow review PARENT --managed` runs configured local review
 candidates in that same budget and saves the local result. With [final review](#final-reviewer)
 enabled, the bot's PASS starts the local final stage. Subtasks keep their
 local rounds. Antigravity can coordinate either PR review path or act as a
-local managed reviewer. The cloud bot options are Codex and Claude. If the bot
-stays silent past `wait_seconds` (default 3600), the round fails without spending
-an attempt and you decide what to do. With `auto` or `local`, every round is local.
+local managed reviewer. The cloud bot options are Codex and Claude.
+Claude gets one follow-up comment for missing or repeated verdict lines.
+Codex uses its commit and priority badges.
+After `wait_seconds` (default 3600) without an answer, the poll returns
+`fallback: local` with a `local_command`. The coordinator reports the switch
+and runs it immediately if the [approval scope](#delegation-approvals) covers
+the local route and fallbacks. Uncovered transfers need consent first.
+A timeout spends no attempt and adds no failure. With `auto` or `local`,
+every round is local.
 
 ## Plan sync
 
@@ -1360,11 +1383,12 @@ which records nothing.
   same command again. `finish`, `pr`, `land merge` and `land cleanup` check
   the existing integration, publication, PR or Done state and continue with
   the remaining steps.
-- **Review stopped after two failures or used its budget:** decide whether to
-  continue; then `workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
-- **A native reviewer answered after another round opened:** use the round
-  from the original `result_command`. A staged response needs its own
-  `--round=ROUND` and cannot be applied to a replacement round.
+- **Review stopped after two invalid answers or used its budget:** decide whether to
+  continue, then run `workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
+- **A native reviewer answered after another round opened:** keep the original
+  `result_command` with its explicit `--round=ROUND` so a late answer is rejected.
+  Without that flag, `workflow review TASK --result FILE` uses the only pending
+  native round, including under staged review.
 - **A review answer could not be applied** (dirty tree, wrong branch, tracker
   error): restore a clean checkout of the task branch and run
   `workflow review-result TASK --round=ROUND --reconcile` to reuse the saved
