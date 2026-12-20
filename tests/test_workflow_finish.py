@@ -233,6 +233,7 @@ class ChildFinishTests(LandingCase):
     def test_revalidating_an_integrated_child_cannot_accept_its_empty_diff(self):
         """Validation of a diff that is already empty proves nothing about the original work."""
         self.interrupted_finish()
+        gw.git(self.root, "switch", "ab/8-child")
         self.dispatch(["validate", "8", "--", "true"])
         with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
             self.dispatch(["finish", "8"])
@@ -711,7 +712,8 @@ class NoCodeChildFinishTests(LandingCase):
         """Validation invoked from another branch must not invent changes to an untouched child."""
         gw.git(self.root, "switch", "ab/7-parent")
         self.commit("later-parent.py")
-        self.dispatch(["validate", "8", "--", "true"])
+        with self.assertRaisesRegex(AgentBoxError, "ab/8-child"):
+            self.dispatch(["validate", "8", "--", "true"])
         self.dispatch(["begin", "8", "--resume"])
         self.dispatch(["validate", "8", "--", "true"])
         self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")

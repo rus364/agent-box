@@ -636,12 +636,15 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     prompt += integration(root, adapter, task, config) + "\n"
     from .workflow_behavior import instructions
     prompt += instructions("sync")
-    guidance = workflow.repository_instructions(root, config.workflow, config=config)
-    # Uncommitted, deleted or ignored instructions would contradict the committed files the agent reads.
-    names = sorted({*workflow.INSTRUCTION_FILES,
-                    *(name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config))})
-    if workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names):
-        raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: " + ", ".join(names))
+    if head != checkout_head:
+        guidance = workflow.repository_instructions(root, config.workflow, config=config, head=head)
+    else:
+        guidance = workflow.repository_instructions(root, config.workflow, config=config)
+        # Uncommitted, deleted or ignored instructions would contradict the committed files the agent reads.
+        names = sorted({*workflow.INSTRUCTION_FILES,
+                        *(name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config))})
+        if workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names):
+            raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: " + ", ".join(names))
     if guidance:
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
     language = config.workflow.languages().tracker

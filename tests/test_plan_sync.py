@@ -930,6 +930,7 @@ class PlanSyncTests(WorkflowCase):
         linked = Path(self.directory.name) / "earlier"
         gw.git(self.root, "worktree", "add", "--detach", str(linked), gw.head_sha(self.root))
         gw.git(self.root, "commit", "--allow-empty", "-m", "Later source")
+        (linked / "CLAUDE.md").write_text("Unrelated checkout edits.\n")
         required_head = gw.head_sha(self.root)
         original_head = gw.head_sha(linked)
         for queued in (False, True):
@@ -946,6 +947,7 @@ class PlanSyncTests(WorkflowCase):
                     result = self.run_workflow("sync", "1", "--event", "plan", "--managed")
                 self.assertEqual((result["status"], result["head"]), ("UNCHANGED", required_head))
                 self.assertEqual(execute.call_args.kwargs["assignment"]["pinned_head"], required_head)
+                self.assertNotIn("Unrelated checkout edits.", execute.call_args.args[4])
                 self.assertEqual(gw.head_sha(linked), original_head)
                 self.assertIsNone(plan_sync.queued_request(linked, self.task, self.sync_scope))
 
@@ -1937,6 +1939,40 @@ sys.exit(fixture["exit_code"])
         self.assertEqual(plan_sync.last_result(linked, self.task, scope)["status"], "BLOCKED")
         with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
             run_linked("sync", "1", "--managed")
+
+    def test_pinned_instruction_imports_cannot_fall_back_to_checkout_files(self):
+        """A live regular file cannot satisfy a missing or symlinked import in the recorded tree."""
+        gw = workflow.gw
+        (self.root / "AGENTS.md").write_text("@rules.md\n")
+        gw.git(self.root, "add", "AGENTS.md")
+        gw.git(self.root, "commit", "-m", "Missing import")
+        missing = gw.head_sha(self.root)
+        rules = self.root / "rules.md"
+        rules.symlink_to("AGENTS.md")
+        gw.git(self.root, "add", "rules.md")
+        gw.git(self.root, "commit", "-m", "Symlinked import")
+        linked = gw.head_sha(self.root)
+        rules.unlink()
+        rules.write_text("Uncommitted rules.\n")
+        for head in (missing, linked):
+            with self.subTest(head=head), self.assertRaisesRegex(AgentBoxError, "rules.md.*missing.*symlinked"):
+                workflow.repository_instructions(self.root, self.config.workflow, config=self.config, head=head)
+
+    def test_pinned_imports_exclude_private_blobs_and_count_toward_the_text_limit(self):
+        """Reading committed rules must not bypass the role's history or delivery restrictions."""
+        gw = workflow.gw
+        (self.root / "AGENTS.md").write_text("@rules.md\n")
+        for name in ("account", "rules.md"):
+            (self.root / name).write_text("Synthetic private copy.\n")
+        gw.git(self.root, "add", "AGENTS.md", "account", "rules.md")
+        gw.git(self.root, "commit", "-m", "Imported copy")
+        head = gw.head_sha(self.root)
+        with patch.dict(os.environ, CODEX_AUTH_PATH=str(self.root / "account")), \
+                self.assertRaisesRegex(AgentBoxError, "private integration content"):
+            workflow.repository_instructions(self.root, self.config.workflow, config=self.config, head=head)
+        self.config.workflow.text_max_bytes = 30
+        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including imports"):
+            workflow.repository_instructions(self.root, self.config.workflow, config=self.config, head=head)
 
     def test_uncommitted_instructions_refuse_a_sync_that_reads_the_recorded_commit(self):
         """Instructions from a dirty checkout would contradict the committed files the agent reads."""

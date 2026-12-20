@@ -58,8 +58,11 @@ Run `validate`, `approve`, `review` (including `--result`), `review-result`,
 `review-budget`, `sync`, `delegate`, `finish`, `pr` and `land` from any checkout
 in the family.
 They use the requested task's managed checkout and report its path when they
-route there. Native handoffs name it as well. Use the path from `workflow
-inspect TASK` for direct edits and Git commands. Inspect reports the shared
+route there. Native handoffs name it as well. Without a managed checkout,
+`validate` and `review` also find a unique user checkout on the task branch.
+Check out that branch before validating or starting a review if no checkout
+holds it. Use the path from `workflow inspect TASK` for direct edits and Git
+commands. Inspect reports the shared
 review budget from any checkout. Run it in the task checkout to check
 acceptance against its current branch and working tree. Scoped file tools show
 only the assigned checkout and give a path hint for another worktree's files.
@@ -730,7 +733,8 @@ request, which the coordinator runs through `ab-sync`. Linked worktrees
 share the receipt and the task lock. If cleanup removes a task checkout,
 run its after-event from another checkout in the family. When that
 checkout's HEAD lacks the recorded source, sync reads the recorded commit
-if it is available locally. Sync can run alongside work on a different
+if it is available locally, including repository instructions and their
+imports. Sync can run alongside work on a different
 task, even in the same checkout. A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in

@@ -113,18 +113,17 @@ def review_input_entries(path, written, manifest_sha256, dir_fd):
     return names, digests, reading if manifest_sha256 is not None else None
 
 
-def repository_instructions(root, settings=None, *, config=None):
+def repository_instructions(root, settings=None, *, config=None, head=None):
     """Claude's --safe-mode disables CLAUDE.md discovery, so the handoff carries it.
 
     Safe mode is still the right context for a delegated agent - it excludes the
     user's hooks, skills, MCP servers and agents - but the repository's own rules
     are part of the task, not a customization, so they travel in the prompt.
     """
-    parts = [f"----- {name} -----\n{text}" for name, text in repository_instruction_evidence(root, settings, config=config)]
-    for name in INSTRUCTION_FILES:
-        path = Path(root) / name
-        if path.is_symlink():
-            parts.append(f"Repository instruction {name} is a symlink and was not loaded; report this limitation.")
+    evidence, links = _instruction_snapshot(root, settings, config=config, head=head)
+    parts = [f"----- {name} -----\n{text}" for name, text in evidence]
+    for name in links:
+        parts.append(f"Repository instruction {name} is a symlink and was not loaded; report this limitation.")
     return "\n\n".join(parts)
 
 
@@ -179,24 +178,77 @@ def private_input(path, private):
     return private_entry(path, set(map(folded_path, private)), MCODE_PROFILES_HOME)
 
 
+def _checkout_instruction(root, path, name, excluded, limit):
+    if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
+        raise AgentBoxError(f"Repository instruction import {name} is missing, non-regular or symlinked")
+    # Pin each component so a replaced parent or leaf cannot turn
+    # a checked import into a read outside the assignment.
+    with contextlib.ExitStack() as stack:
+        parent = None
+        for part in (root, *path.relative_to(root).parts[:-1]):
+            parent = stack.enter_context(open_directory(part, parent))
+            directory = os.fstat(parent)
+            if (directory.st_dev, directory.st_ino) in excluded:
+                raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stream = stack.enter_context(os.fdopen(fd, "rb"))
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise AgentBoxError(f"Repository instruction import {name} is not a regular file")
+        if opened.st_nlink != 1:
+            raise AgentBoxError("A repository instruction has another hard link. Use a standalone file before delegation.")
+        if (opened.st_dev, opened.st_ino) in excluded:
+            raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
+        return stream.read(limit)
+
+
+def _instruction_entries(root, head, *names):
+    from .paths import folded_path
+    from .role_tools import hidden_worktree_path, tree_entries
+    if any(hidden_worktree_path(name) or ".agent-box.json" in folded_path(name).parts for name in names):
+        raise AgentBoxError("Repository instruction import outside the recorded project scope")
+    raw = gw.git(root, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", head, "--", *names, raw=True)
+    return {name: (mode, oid) for name, mode, _, oid in tree_entries(raw)}
+
+
 def repository_instruction_evidence(root, settings=None, *, reading=False, config=None, private=None):
+    return _instruction_snapshot(root, settings, reading=reading, config=config, private=private)[0]
+
+
+def _instruction_snapshot(root, settings, *, reading=False, config=None, private=None, head=None):
     """Snapshot mandatory imports once, bounded before they reach any role's context.
 
     Inline roles share workflow.text_max_bytes; a reviewer pages them as required
     reading, so its instructions are bounded by that reading instead.
     """
     from .config import WorkflowConfig
-    from .paths import HOST_HOME, private_identities
+    from .paths import HOST_HOME, MCODE_PROFILES_HOME, private_identities
     from .text_delivery import check_size
     settings = settings or WorkflowConfig()
     bound = REVIEW_READING_MAX_BYTES if reading else settings.text_max_bytes
     root = Path(os.path.abspath(root))
-    pending = [(root / name, 0) for name in repository_instruction_paths(root)]
-    if pending and private is None:
+    if head is None:
+        names = repository_instruction_paths(root)
+        links = [name for name in INSTRUCTION_FILES if (root / name).is_symlink()]
+    else:
+        entries = _instruction_entries(root, head, *INSTRUCTION_FILES)
+        links = [name for name, (mode, _) in entries.items() if mode == b"120000"]
+        names = [name for name in INSTRUCTION_FILES if name in entries and name not in links]
+    if not names:
+        return [], links
+    pending = [(root / name, 0) for name in names]
+    if private is None:
         private = private_inputs(root, config)
-    # An imported file may have another name on the current mount.
-    # Check the opened inode and enclosing directories as well as spelling.
-    excluded = private_identities(private or ())
+    if head is None:
+        # An imported file may have another name on the current mount.
+        excluded = private_identities(private)
+    else:
+        # An imported blob can also appear under a private name in Git history.
+        def read(*args):
+            return gw.git(root, *args, raw=True)
+
+        specs = list(gw.private_specs(root, private, MCODE_PROFILES_HOME, read, head))
+        blobs = gw.private_blobs(read, head, specs)
     result, seen, size = [], set(), 0
     for path, depth in pending:
         path = Path(os.path.abspath(path))
@@ -209,34 +261,27 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
             raise AgentBoxError("Repository instruction import outside the checkout. Keep imported files in the project.")
         name = str(path.relative_to(root))
         try:
-            if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
-                raise AgentBoxError(f"Repository instruction import {name} is missing, non-regular or symlinked")
             if depth > 4:
                 raise AgentBoxError(f"Repository instruction import {name} exceeds four hops; shorten the import chain")
-            # Pin each component so a replaced parent or leaf cannot turn
-            # a checked import into a read outside the assignment.
-            with contextlib.ExitStack() as stack:
-                parent = None
-                for part in (root, *path.relative_to(root).parts[:-1]):
-                    parent = stack.enter_context(open_directory(part, parent))
-                    directory = os.fstat(parent)
-                    if (directory.st_dev, directory.st_ino) in excluded:
-                        raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
-                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-                stream = stack.enter_context(os.fdopen(fd, "rb"))
-                opened = os.fstat(stream.fileno())
-                if not stat.S_ISREG(opened.st_mode):
-                    raise AgentBoxError(f"Repository instruction import {name} is not a regular file")
-                if opened.st_nlink != 1:
-                    raise AgentBoxError("A repository instruction has another hard link. Use a standalone file before delegation.")
-                if (opened.st_dev, opened.st_ino) in excluded:
-                    raise AgentBoxError("A repository instruction refers to a private integration path. Remove the reference before delegation.")
-                raw = stream.read(bound - size + 1)
-            size += len(raw)
+            if head is None:
+                raw = _checkout_instruction(root, path, name, excluded, bound - size + 1)
+                size += len(raw)
+            else:
+                files = _instruction_entries(root, head, name) if depth else entries
+                mode, oid = files.get(name, (None, None))
+                if mode not in (b"100644", b"100755"):
+                    raise AgentBoxError(f"Repository instruction import {name} is missing, non-regular or symlinked")
+                if oid in blobs:
+                    raise AgentBoxError("A repository instruction reuses private integration content")
+                # Refuse oversized blobs before loading them into memory.
+                blob = oid.decode("ascii")
+                size += int(read("cat-file", "-s", blob))
             if not reading:
-                check_size(size, settings, "repository instructions including imports", lower_bound=True)
+                check_size(size, settings, "repository instructions including imports", lower_bound=head is None)
             elif size > bound:
                 raise reading_refusal(size, lower_bound=True)
+            if head is not None:
+                raw = read("cat-file", "blob", blob)
             text = raw.decode("utf-8")
         except (OSError, UnicodeError) as exc:
             raise AgentBoxError(f"Cannot read repository instruction {name}: {exc}") from exc
@@ -244,7 +289,7 @@ def repository_instruction_evidence(root, settings=None, *, reading=False, confi
         for imported in instruction_imports(text):
             source = HOST_HOME / imported[2:] if imported.startswith("~/") else Path(imported)
             pending.append((source if source.is_absolute() else path.parent / source, depth + 1))
-    return result
+    return result, links
 
 
 def reading_refusal(size, *, lower_bound=False):
@@ -1218,6 +1263,11 @@ def task_base_change(root, config, task, parent, info, current):
                           base_head, task.id, advisory=advisory)
 
 
+def require_task_branch(actual, expected):
+    if actual != expected:
+        raise AgentBoxError(f"Use a checkout on task branch {expected} for validation or review")
+
+
 def require_current_task_base(root, config, task, parent, info, current):
     if not task_base_blocks(config, task, parent):
         return
@@ -1449,7 +1499,7 @@ def managed_task_worktree(root, task, main, worktrees):
 
 
 def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
-    """Find the managed checkout, or a uniquely occupied task branch for landing."""
+    """Prefer a managed checkout, optionally following a uniquely occupied task branch elsewhere."""
     main, worktrees = gw.worktree_inventory(root)
     match = managed_task_worktree(root, task, main, worktrees)
     if match is None:
@@ -1458,7 +1508,7 @@ def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
         prefix = gw.branch_prefix(task.id)
         matches = [(path, branch) for path, branch in worktrees.items() if (branch or "").startswith(prefix)]
         if len(matches) > 1:
-            raise AgentBoxError(f"Several worktrees hold branches for task {task.id}; reconcile them before landing")
+            raise AgentBoxError(f"Several worktrees hold branches for task {task.id}; reconcile them before retrying")
         if not matches:
             return root
         path, branch = matches[0]
@@ -2621,12 +2671,12 @@ def parser():
             "inspect": "Read branch, managed worktrees, acceptance, review budget and next step",
             "delegate": "Run a worker or scout and print its Markdown answer, or return a native handoff when the session's profile runs the pick; "
                         "records nothing. A worker needs the task branch",
-            "review": "Apply review policy to the clean task scope and run a required review on the first available "
+            "review": "Apply review policy in the clean task branch checkout and run a required review on the first available "
                       "reviewer candidate. Before opening a round, follow ab-review. "
                       "New cloud requests post task descriptions and any brief to the GitHub PR. "
                       "--native writes the input for a native reviewer and --result records its answer.",
             "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
-            "validate": f"Run the project validation command on the clean task scope: {VALIDATE_FORM}",
+            "validate": f"Run the project validation command in the clean task branch checkout: {VALIDATE_FORM}",
             "finish": "Integrate a subtask into its parent branch and mark the subtask Done. "
                       "For a parent, move it to In review. Landing records Done after merge.",
             "approve": "Record the user's explicit acceptance of the current head instead of a required review",
@@ -3471,6 +3521,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                           "not acceptance; return INCONCLUSIVE if the scope cannot be established. ")
     if not required:
         with lock(root, "review-budget", task=task.id):
+            require_task_branch(gw.current_branch(root), identity["branch"])
             saved = evidence(root, task, fingerprint, base)
             saved["review"] = {"verdict": "SKIPPED", "reason": "Configured review policy"}
             save_evidence(root, task, saved)
@@ -3491,6 +3542,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         return prompt, handoff["manifest"]["sha256"]
 
     def round_evidence():
+        require_task_branch(gw.current_branch(root), identity["branch"])
         gw.require_clean(root)
         if task.id != parent.id or config.workflow.merge_mode == "local":
             _, latest, child, _ = resolve(root, adapter, task, config=config)
@@ -3849,13 +3901,14 @@ def dispatch(args):
     invocation = repository_root() if routes_checkout else None
     root = invocation
     read_review_result = args.command == "review-result" and not args.reconcile
+    route_user_checkout = args.command in ("validate", "review") or (
+        args.command == "land" and args.action != "cleanup")
     if args.command == "delegate-result" and args.mcode_scout is not None:
         from .mcode_scout import result_checkout
         root = result_checkout(args.mcode_scout, invocation)
     elif invocation is not None and args.task:
         allow_missing = (read_review_result or args.command == "finish"
                          or args.command == "land" and args.action in ("merge", "cleanup"))
-        route_user_checkout = args.command == "land" and args.action != "cleanup"
         root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing,
                              include_user_owned=route_user_checkout)
     routed = root != invocation
@@ -3888,7 +3941,7 @@ def dispatch(args):
     if args.command in ("review-result", "sync", "review", "review-budget", "validate"):
         # A read-only receipt lookup needs no tracker read just to discover its checkout.
         task = SimpleNamespace(id=args.task) if args.command == "review-result" else adapter.get(args.task)
-        checkout = task_checkout(root, task, allow_missing=read_review_result)
+        checkout = task_checkout(root, task, allow_missing=read_review_result, include_user_owned=route_user_checkout)
         with checkout_context(checkout):
             result = _task_command(args, checkout, binding, config, adapter, task)
         return report_checkout(result, checkout, invocation)
@@ -3954,11 +4007,13 @@ def _task_command(args, root, binding, config, adapter, task):
         state = gw.worktree_operation(root) or "detached HEAD"
         raise AgentBoxError(f"Managed worktree at {root} has {state}. Restore the task branch before retrying")
     parent, info, current, base = resolve(root, adapter, task, config=config)
+    branch = current.get("branch") or info["branch"]
+    identity = delegation_identity(root, binding)
+    require_task_branch(identity["branch"], branch)
     require_current_task_base(root, config, task, parent, info, current)
     tasks = tree(adapter, task)
     base = review_base(root, config, task, parent, info, base)
     fingerprint = scope(root, base)
-    identity = delegation_identity(root, binding)
     # Refuse an unsupported evidence record before running validation or opening a round.
     evidence(root, task, fingerprint, base)
     if args.command == "validate":
@@ -3966,14 +4021,16 @@ def _task_command(args, root, binding, config, adapter, task):
         if not command:
             raise AgentBoxError(f"Pass the project validation command after --: {VALIDATE_FORM}")
         with lock(root, "work", operation="validate", work_task=task.id):
+            require_task_branch(gw.current_branch(root), branch)
             result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
                                     timeout=config.workflow.timeout_seconds)
         with lock(root, "review-budget", task=task.id):
+            require_task_branch(gw.current_branch(root), branch)
             if result.returncode or scope(root, base) != fingerprint:
                 raise AgentBoxError("Validation failed or changed the committed code; no success recorded")
             require_current_task_base(root, config, task, parent, info, current)
-            if task.id != parent.id and identity["branch"] == current["branch"]:
-                observe_child_head(root, task, identity["head"])
+            if task.id != parent.id:
+                observe_child_head(root, task, gw.head_sha(root))
             saved = evidence(root, task, fingerprint, base)
             saved["validation"] = {"command": command, "exit": 0}
             save_evidence(root, task, saved)

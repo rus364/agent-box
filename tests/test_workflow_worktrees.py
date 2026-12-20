@@ -984,6 +984,45 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(reply.parent, storage / "delegate-responses")
         self.assertEqual(reply.read_text(), "Worker report")
 
+    def test_exploratory_checkout_cannot_replace_plain_task_acceptance(self):
+        """Validation and review must use the occupied task branch even without managed worktrees."""
+        self.dispatch("begin", "7")
+        head = self.commit(self.root, "task.txt", "accepted work\n")
+        marker = self.directory / "validation-cwd"
+        validate = ("validate", "7", "--", sys.executable, "-c",
+                    "import os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(os.getcwd())", str(marker))
+        self.dispatch(*validate)
+        marker.unlink()
+        self.dispatch("review", "7")
+        self.dispatch("approve", "7", "--reason", "User accepted this head")
+        accepted = workflow.read_evidence(self.root, self.parent)
+        other = self.directory / "exploration"
+        gw.git(self.root, "worktree", "add", "-b", "explore", other, "main")
+        self.assertNotEqual(gw.head_sha(other), head)
+
+        for command in (validate, ("review", "7")):
+            with self.subTest(command=command):
+                result = self.dispatch(*command, cwd=other)
+                self.assertEqual(workflow.read_evidence(other, self.parent), accepted)
+                self.assertEqual((result["checkout"], result["head"]), (str(self.root), head))
+        self.assertEqual(marker.read_text(), str(self.root))
+        self.assertEqual(gw.current_branch(other), "explore")
+
+    def test_unoccupied_task_branch_blocks_validation_and_review_before_execution(self):
+        """A clean unrelated checkout cannot supply evidence when the task branch is free."""
+        self.dispatch("begin", "7")
+        self.commit(self.root, "task.txt", "accepted work\n")
+        self.validate(self.parent, self.root)
+        accepted = workflow.read_evidence(self.root, self.parent)
+        gw.git(self.root, "switch", "main")
+        marker = self.directory / "validation-ran"
+        command = (sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(marker))
+        for args in (("validate", "7", "--", *command), ("review", "7")):
+            with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "ab/7-parent"):
+                self.dispatch(*args)
+        self.assertFalse(marker.exists())
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), accepted)
+
     def test_validation_review_and_budget_use_the_managed_checkout_from_main(self):
         """Validation cwd, reviewed head and budget follow the task even when new worktrees are disabled."""
         target = Path(self.begin()["worktree"]["path"])
@@ -1519,9 +1558,11 @@ class ManagedWorktreeTests(unittest.TestCase):
         """A finished child's source stays readable from main while its parent holds the integrated branch."""
         self.config.workflow.merge_mode = "local"
         self.config.workflow.cleanup_local_branches = True
+        self.commit(self.root, "AGENTS.md", "Main branch instructions.\n")
         child = self.child()
         target = Path(self.begin(child.id)["worktree"]["path"])
-        head = self.commit(target, "integrated", "accepted work")
+        self.commit(target, "rules.md", "Child import.\n")
+        head = self.commit(target, "AGENTS.md", "Child instructions.\n@rules.md\n")
         self.validate(child, target)
         self.config.workflow.sync.policy = "always"
         self.config.workflow.sync.models = [candidate("codex", "task-model", "high")]
@@ -1537,6 +1578,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertFalse(gw._is_ancestor(self.root, head, base_head))
         with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
             result = self.dispatch("sync", child.id, "--event", "after", "--native")
+            prompt = Path(result["input"]["path"]).with_name("source.txt").read_text(encoding="utf-8")
+            self.assertIn("----- AGENTS.md -----\nChild instructions.", prompt)
+            self.assertIn("----- rules.md -----\nChild import.", prompt)
+            self.assertNotIn("Main branch instructions.", prompt)
             answer_path = self.directory / "sync.md"
             answer_path.write_text("Sync: UNCHANGED\n")
             completed = self.dispatch("sync", child.id, "--result", str(answer_path))
