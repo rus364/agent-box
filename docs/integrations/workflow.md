@@ -99,12 +99,13 @@ their branch, path, status and work lock. When held, the lock reports the
 task when known, the operation, launcher PID, start time and managed child
 PID when available.
 If a checkout was moved by hand, verify its location and reconnect it with
-`git worktree repair PATH`. Run missing-worktree recovery from the host, where
-you can verify that the directory is gone. If its local task branch survives,
-begin or resume with `--worktree` recreates it when the retained Git index has
-no staged changes. If staged work remains and you want to discard it, run
-`git worktree remove --force -- OLD_PATH` before retrying. A Git worktree lock
-requires inspection before recovery.
+`git worktree repair PATH`. If the directory is gone and Git still registers
+the managed checkout, run `agent-box workflow resume TASK` on the host.
+It recreates the checkout from the verified task branch when the retained
+Git index has no staged changes. Explicit `resume --worktree` and
+`begin --resume --worktree` use the same recovery checks. If staged work
+remains and you want to discard it, run `git worktree remove --force -- OLD_PATH`
+before retrying. A Git worktree lock requires inspection before recovery.
 
 ### Pausing a task in a worktree
 
@@ -119,10 +120,10 @@ checkpoint or `--no-push` to preserve it locally.
 Cancellation and a crash leave the checkout and branch in place. A managed
 worker can retain the work lock after its launcher exits. If the error names a
 worker PID that is still running, wait for it or stop it. Once the lock clears,
-inspect the files and branches, then run `agent-box workflow resume
-TASK` to reuse the managed checkout or add `--worktree` to recreate a missing
-one from verified work. After a failed pause, check Git and the journal
-before retrying because publication or the comment may already have succeeded.
+inspect the files and branches, then run `agent-box workflow resume TASK`.
+Use `--worktree` to request a new managed checkout for a task without one.
+After a failed pause, check Git and the journal before retrying because
+publication or the comment may already have succeeded.
 
 ## How work flows
 
@@ -1003,13 +1004,17 @@ and its subtasks' branches after landing, and a subtask's own branch when it
 finishes. A branch is deleted only when its integration is proven — through
 the merged pull request or the local base — and only if it still points where
 expected. A cleanup failure never undoes the merge or Done.
+If a workspace box cannot reach a filesystem path used by origin, remote
+cleanup reports `skipped`. On the host, run `agent-box workflow land PARENT cleanup`
+for the landed task and its descendants, or `agent-box workflow finish TASK`
+for a subtask that just finished.
 
 ## Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
-| `workflow.worktrees` | off | Allow creating managed task checkouts via `begin --worktree` and `resume --worktree`, including parallel work on unblocked siblings |
+| `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
 | `workflow.pause_push` | off | Publish and verify unfinished task branches on an explicit pause |

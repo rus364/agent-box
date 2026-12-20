@@ -1187,7 +1187,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         with patch.object(self.adapter, "get", side_effect=AssertionError("receipt lookup reads the tracker")):
             saved = self.dispatch("review-result", "7", f"--round={opened['round']}")
         self.assertEqual((saved["result_path"], saved["verdict"]), (receipt["result_path"], "PASS"))
-        with self.assertRaisesRegex(AgentBoxError, r"missing.*resume 7 --worktree"):
+        with self.assertRaisesRegex(AgentBoxError, r"missing.*on the host.*resume 7$"):
             self.dispatch("review-result", "7", f"--round={opened['round']}", "--reconcile")
 
     def test_approve_from_main_checks_the_managed_checkout_and_reports_it(self):
@@ -1302,6 +1302,22 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.current_branch(parent), gw.branch_name(self.parent))
         self.assertEqual(gw.current_branch(target), gw.branch_name(child))
 
+    def test_plain_resume_recreates_a_missing_managed_checkout_only_when_enabled(self):
+        """The registration identifies where to restore committed work without switching the caller."""
+        target = Path(self.begin()["worktree"]["path"])
+        tip = self.commit(target, "checkpoint", "committed work")
+        shutil.rmtree(target)
+        self.config.workflow.worktrees = False
+        with self.assertRaisesRegex(AgentBoxError, "Enable.*Git worktrees"):
+            self.dispatch("resume", "7")
+        self.assertFalse(target.exists())
+
+        self.config.workflow.worktrees = True
+        resumed = self.dispatch("resume", "7")
+        self.assertEqual(resumed["checkout"], str(target))
+        self.assertEqual(gw.head_sha(target), tip)
+        self.assertEqual(gw.current_branch(self.root), "main")
+
     def test_missing_registration_recovery_leaves_unrelated_stale_worktrees_alone(self):
         """Recovery reopens the verified head without a repository-wide prune or new evidence store."""
         target = Path(self.begin()["worktree"]["path"])
@@ -1323,7 +1339,7 @@ class ManagedWorktreeTests(unittest.TestCase):
                     {"task": "7", "branch": gw.branch_name(self.parent), "path": str(target),
                      "status": "missing", "work_locked": False}
                 ])
-                self.assertIn("resume 7 --worktree", inspection["next_step"])
+                self.assertTrue(inspection["next_step"].endswith("agent-box workflow resume 7"))
                 self.assertEqual(self.dispatch(*command)["worktree"]["path"], str(target))
                 self.assertEqual(gw.head_sha(target), tip)
                 self.assertEqual(workflow.read_evidence(target, self.parent), evidence)
@@ -1372,9 +1388,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         staged = index.read_bytes()
         shutil.rmtree(target)
 
-        with self.assertRaisesRegex(AgentBoxError, r"had staged changes.*git worktree repair.*"
-                                                   r"git worktree remove --force"):
-            self.dispatch("resume", "7", "--worktree")
+        for flags in ((), ("--worktree",)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(
+                    AgentBoxError, r"had staged changes.*git worktree repair.*git worktree remove --force"):
+                self.dispatch("resume", "7", *flags)
 
         self.assertEqual(index.read_bytes(), staged)
         self.assertEqual(gw.worktree_inventory(self.root)[1][target], gw.branch_name(self.parent))

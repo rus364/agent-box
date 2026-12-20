@@ -7,6 +7,7 @@ import subprocess
 from contextlib import ExitStack
 from fnmatch import fnmatchcase
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from . import git_workflow as gw
 from .config import ScoutConfig
@@ -58,6 +59,19 @@ def _remote_refs(root, url, prefix):
     if not default or not base_head:
         raise AgentBoxError("Cannot establish origin's live default branch and published head")
     return refs, symbols, default, base_head
+
+
+def _inaccessible_file_origin(root, url):
+    try:
+        if url.startswith("file://"):
+            url = unquote(urlsplit(url).path)
+        elif ":" in url.partition("/")[0]:
+            # A colon before the first slash can name a transport or an SSH host.
+            return False
+        return not os.access(Path(root) / url, os.R_OK)
+    except ValueError:
+        # A malformed URL is still a Git error, even inside a box.
+        return False
 
 
 def _unoccupied(root, branch, base):
@@ -139,7 +153,7 @@ def _merged_parent(root, config, task, branch, base, expected_head):
                         prefix=gw.branch_prefix(task.id))
 
 
-def _cleanup_branch(root, config, task, *, branch=None, base=None, expected_head=None,
+def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expected_head=None,
                     merged=None, exact=True, preserve_reason=None):
     """Return independent outcomes, including failures, after a successful Done write.
 
@@ -162,7 +176,12 @@ def _cleanup_branch(root, config, task, *, branch=None, base=None, expected_head
                 remote, symbols, remote_base, published = _remote_refs(root, url, prefix)
                 names.update(remote)
             except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
-                result["remote"] = {"status": "error", "reason": str(exc)}
+                if url and getattr(config, "_session_container", False) and _inaccessible_file_origin(root, url):
+                    result["remote"] = {"status": "skipped",
+                                        "reason": "Origin path is inaccessible in this box. "
+                                                  f"Retry on the host with agent-box workflow {retry}"}
+                else:
+                    result["remote"] = {"status": "error", "reason": str(exc)}
         if preserve_reason is not None:
             for kind, refs in (("local", local), ("remote", remote)):
                 if result[kind]["status"] != "pending":
@@ -388,7 +407,7 @@ def cleanup_child(root, config, task, branch, base, *, expected_head=None, held_
     reason = "The parent branch is missing; try land cleanup on the Done parent" if base is None else None
     outcome = _cleanup_worktree(root, config, task, worktrees, retry=retry, held_checkout=held_checkout,
                                 preserve_reason=reason, **identity)
-    result = _cleanup_branch(root, config, task, **identity)
+    result = _cleanup_branch(root, config, task, retry=retry, **identity)
     if outcome is not None:
         result["worktree"] = outcome
     return result
@@ -435,7 +454,7 @@ def cleanup(root, config, task, adapter, *, worktrees=None, held_checkout=None, 
                     options["preserve_reason"] = str(exc)
             worktree = _cleanup_worktree(root, config, item, worktrees, retry=retry, held_checkout=held_checkout,
                                          merged=merged, **options)
-            outcome = _cleanup_branch(root, config, item, merged=merged, **options)
+            outcome = _cleanup_branch(root, config, item, retry=retry, merged=merged, **options)
             if worktree is not None:
                 outcome["worktree"] = worktree
             return outcome

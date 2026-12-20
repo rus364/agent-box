@@ -86,9 +86,11 @@ IDs, uses non-force explicit refs, and verifies live remote heads. A regular
 checkout returns to the base. A paused managed checkout keeps its branch,
 as it does after cancellation or a crash. Retries read Git and tracker state
 because a checkpoint or journal entry may already exist. Plain resume finds
-the registered task checkout. Resume fetches missing remote objects without
-applying ambient fetch mappings and invokes begin with existing-only branch
-switching. Every restored branch comes from a verified existing commit.
+the registered task checkout. If its directory is missing, resume checks
+the registration again under the task locks and uses `--worktree` recovery.
+Resume fetches missing remote objects without applying ambient fetch
+mappings and invokes begin with existing-only branch switching. Every
+restored branch comes from a verified existing commit.
 
 For `--worktree` recovery, begin or resume reserves the planned checkout's
 work lock. A container asks for a host retry because the missing path may be
@@ -623,14 +625,16 @@ records the verdict without provider usage or reviewer wall time.
   protect live checkouts. A workspace container cannot verify processes
   outside its namespace and reports a host retry. `land PARENT cleanup`
   retries managed worktree and branch cleanup over the live hierarchy.
+  If a box cannot access origin's filesystem path, the remote step reports
+  `skipped` with the host retry command. Local cleanup proceeds independently.
 - Candidates come from each task's namespace in Git (and live origin refs for
   remote cleanup), never guessed from titles. Ambiguous names, symbolic refs,
   the base, the current branch and branches used by any worktree — including
   the remote copy of a locally checked-out branch — are preserved with a
   diagnostic. Cleanup never switches branches.
-- Unfinished descendants get read-only discovery: `preserved`, `absent`, or
-  `error` with candidates. Hierarchy read failures appear in
-  `cleanup.descendants_error`.
+- Unfinished descendants get read-only discovery. It reports `preserved`,
+  `absent`, `skipped` or `error` with candidates when available. Hierarchy
+  read failures appear in `cleanup.descendants_error`.
 - **Proof.** GitHub mode needs one exact merged PR with merge timestamp and
   commit; the parent tip must equal the merged head and descendant heads must be
   its ancestors, so squashing the parent does not erase their proof. A missing
