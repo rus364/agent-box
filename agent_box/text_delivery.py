@@ -39,6 +39,13 @@ def text_store(key):
     return store
 
 
+def limit_hint(excess):
+    unit = "byte" if excess == 1 else "bytes"
+    return (f"For your own brief, cut at least {excess} UTF-8 {unit} and retry. "
+            "Keep required text and original reports intact. Never split a delivery to bypass the limit. "
+            "Ask the user only before raising workflow.text_max_bytes.")
+
+
 def check_size(size, settings, label="text", *, lower_bound=False):
     limit = settings.text_max_bytes
     if type(limit) is not int or limit < 1:
@@ -47,9 +54,7 @@ def check_size(size, settings, label="text", *, lower_bound=False):
         observed = f"at least {size}" if lower_bound else str(size)
         raise AgentBoxError(
             f"TEXT_LIMIT_EXCEEDED: {label}: {observed} UTF-8 bytes; "
-            f"workflow.text_max_bytes={limit}. Stop this delivery and tell the user. "
-            "Do not truncate, raise the limit or split the same text to bypass it; "
-            "the user must decide whether to raise the limit or reduce the assignment's scope.")
+            f"workflow.text_max_bytes={limit}. {limit_hint(size - limit)}")
 
 
 def require_store(config):
@@ -325,8 +330,8 @@ def message(artifact):
             "Page boundaries do not remove any requirements. "
             "Do not infer completeness from line counts, combine pages into one tool output, or reopen the original "
             "through an unbounded read. On missing, expired, changed or truncated content, stop and report the "
-            "incomplete delivery to the coordinator. The coordinator must inform the user of size-limit failures; "
-            "never raise the limit or split a refused text to bypass it without the user's decision.")
+            "incomplete delivery to the coordinator. Never split a delivery to bypass the limit. "
+            "Only the user can authorize a limit increase.")
 
 
 def parser():

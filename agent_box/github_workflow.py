@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from urllib.parse import quote
@@ -13,9 +14,10 @@ from . import git_workflow as gw
 from .branch_cleanup import _merged_head, after_done, merged_identity
 
 
-def gh(root, *args, json_output=False):
+def gh(root, *args, json_output=False, stdin=None):
     try:
-        result = subprocess.run(["gh", *map(str, args)], cwd=root, capture_output=True, text=True, timeout=90)
+        result = subprocess.run(["gh", *map(str, args)], cwd=root, capture_output=True,
+                                input=stdin, encoding="utf-8", timeout=90)
     except (OSError, subprocess.TimeoutExpired):
         raise AgentBoxError("GitHub CLI unavailable or timed out") from None
     if result.returncode:
@@ -265,19 +267,23 @@ def _current_head(root, pr):
 #: moves its card back to In progress. Automatic closure on merge can preempt
 #: workflow land verifying the merge and recording Done.
 CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s+"
-                     r"(?:[\w.-]+/[\w.-]+#\d+|#\d+|https?://\S+/issues/\d+)", re.IGNORECASE)
+                     r"(?P<issue>[\w.-]+/[\w.-]+#\d+|#\d+|https?://\S+/issues/\d+)", re.IGNORECASE)
 
 
-def closing_references(adapter, body):
-    """Closing keywords a PR body may not carry; only a GitHub Projects tracker owns those issues.
-
-    ``body`` is the text, or a callable reading it, so a tracker that does not
-    care never opens the file.
-    """
+def prepare_body(adapter, body):
+    """Only GitHub Projects needs to prevent a PR from closing tracker issues."""
     from .tracker.github import GitHubAdapter
     if not isinstance(adapter, GitHubAdapter):
-        return []
-    return [match.group(0) for match in CLOSING.finditer(body() if callable(body) else body or "")]
+        return None, []
+
+    changes = []
+
+    def reference(match):
+        replacement = "Refs " + match["issue"]
+        changes.append({"from": match[0], "to": replacement})
+        return replacement
+
+    return CLOSING.sub(reference, body() if callable(body) else body or ""), changes
 
 
 def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, before_cleanup=None):
@@ -296,10 +302,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
     if args.command == "pr":
         if task.state != "In review" or not saved.get("validation"):
             raise AgentBoxError("Finish parent acceptance and validation before opening a PR")
-        refused = closing_references(adapter, lambda: Path(args.body_file).read_text(encoding="utf-8"))
-        if refused:
-            raise AgentBoxError("The PR body would close issues on merge (" + ", ".join(refused) + "); with a GitHub "
-                                "Projects tracker workflow closes tasks itself. Refer to the task without a closing keyword")
+        body, changes = prepare_body(adapter, lambda: Path(args.body_file).read_bytes().decode("utf-8"))
         if any(child.state != "Done" for child in tasks if child.id != task.id):
             raise AgentBoxError("All subtasks must be integrated before opening the parent PR")
         accepted_head = None
@@ -315,20 +318,27 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
         if len(existing) > 1:
             raise AgentBoxError("Multiple matching PRs; select the intended PR explicitly")
         # A reused PR keeps its own body, so that is the body a merge would act on.
-        refused = closing_references(adapter, existing[0].get("body") if existing else "")
-        if refused:
-            raise AgentBoxError(f"PR {existing[0]['url']} would close issues on merge (" + ", ".join(refused) + "); "
-                                "remove the closing keywords from its body; agent-box does not rewrite a PR body")
+        if existing:
+            pr = existing[0]
+            _, refused = prepare_body(adapter, pr.get("body"))
+            if refused:
+                edit = shlex.join(["gh", "pr", "edit", str(pr["number"]), "--repo", repo, "--body-file", "-"])
+                fixes = ", ".join(f"{item['from']} → {item['to']}" for item in refused)
+                raise AgentBoxError(f"PR {pr['url']} would close issues on merge ({fixes}). "
+                                    f"Pipe the complete corrected body to {edit}")
         if accepted_head is not None and (gw.current_branch(root) != info["branch"]
                                           or gw.head_sha(root) != accepted_head):
             raise AgentBoxError("Parent checkout changed during PR lookup; inspect it again")
         if not existing:
             command = ["pr", "create", "--repo", repo, "--base", info["base"], "--head", info["branch"],
-                       "--title", args.title, "--body-file", str(Path(args.body_file).resolve())]
+                       "--title", args.title, "--body-file", "-" if body is not None else str(Path(args.body_file).resolve())]
             if args.draft:
                 command.append("--draft")
-            gh(root, *command)
-        return view(root, repo, info["branch"])
+            gh(root, *command, stdin=body)
+        result = view(root, repo, info["branch"])
+        if not existing and changes:
+            result["body_rewrites"] = changes
+        return result
     number = find_pr(root, repo, info["branch"], info["base"])
     if not number:
         raise AgentBoxError(f"GitHub has no pull request for {info['branch']} into {info['base']}; run ab-pr")

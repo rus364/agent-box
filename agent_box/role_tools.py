@@ -412,7 +412,7 @@ def tools(role):
     if role == "sync":
         result.append(tool("tracker", "Use get, comments, search (task = query), comment (text), or update (text and revision). "
                            "Use get with #number, title or URL. For ambiguity set retry_for to the original reference. "
-                           "Use IDs for writes and comments. After update get the ID with canonical_id=true, verify text, then comment.",
+                           "Write by ID. Unless unchanged=true, get the returned ID with canonical_id=true, verify text, then comment.",
                            ["action", "task"], action="string", task="string", text="string", revision="string",
                            include_done="boolean", comments="boolean", canonical_id="boolean", retry_for="string"))
     return result
@@ -786,13 +786,15 @@ def tracker(root, config, args, work_fds=()):
             revision = args.get("revision")
             if not isinstance(revision, str) or not revision.strip() or "\0" in revision:
                 raise TrackerCheck("missing_revision")
-        elif source:
-            if not journal.exists():
+        if source:
+            # Only the tracker can tell whether a different spelling names a pending update.
+            journals = {}
+            for path in failed.parent.glob("journal-*"):
+                receipt = _read_receipt(path)
+                journals[receipt["task"]] = receipt["digest"] if receipt["verified"] else None
+            if action == "comment" and not any(journals.values()):
                 raise TrackerCheck("unverified_update")
-            receipt = json.loads(journal.read_text())
-            if not receipt["verified"]:
-                raise TrackerCheck("unverified_update")
-            env["AGENT_BOX_SYNC_DIGEST"] = receipt["digest"]
+            env["AGENT_BOX_SYNC_JOURNALS"] = json.dumps(journals)
 
     def diagnostic(code):
         _record_diagnostic(failed, tool="tracker", action=action,
@@ -848,6 +850,7 @@ def tracker(root, config, args, work_fds=()):
                         and detail.get("write_dispatched") is False):
                     missing = detail.get("category") == "not-found"
                     if source and not (missing or bad_reference or detail.get("outside_sync_scope")):
+                        journal = obligation(detail.get("canonical_id", task))
                         failed.with_name("pending-read-refused-" + journal.name).touch()
                     # A refused first request has no effects. A later
                     # refusal cannot retract an earlier dispatched write.
@@ -862,7 +865,8 @@ def tracker(root, config, args, work_fds=()):
                         return "Not found"
                     diagnostic("tracker_write_refused")
                     if source:
-                        return (f"Tracker refused {action} before dispatch. Reread the task with canonical_id=true "
+                        target = f"task {detail['canonical_id']}" if "canonical_id" in detail else "the task"
+                        return (f"Tracker refused {action} before dispatch. Reread {target} with canonical_id=true "
                                 "before correcting the write or report Sync: ERROR.")
                     return DIAGNOSTIC_MESSAGES["tracker_write_refused"]
                 if action == "get" and isinstance(detail, dict) and (choices := detail.get("ambiguous_ids")):
@@ -931,6 +935,12 @@ def tracker(root, config, args, work_fds=()):
         if source and action == "update":
             saved = json.loads(result.stdout)
             canonical = str(saved["id"])
+            if saved.get("unchanged") is True:
+                # A no-op owns no journal and cannot erase an earlier write attempt.
+                if first_attempt:
+                    attempted.unlink()
+                failed.with_name("tracker-pending").unlink()
+                return result.stdout
             # Retain the target until the journal is confirmed, even if
             # the CLI stops before it can report the affected tasks.
             digest = hashlib.sha256(data.encode()).hexdigest()
@@ -938,7 +948,9 @@ def tracker(root, config, args, work_fds=()):
                                                       "reply_matched": saved.get("description") == data}, 0o600)
         elif action == "comment":
             try:
-                comment = str(confirmed_comment(json.loads(result.stdout))["id"])
+                saved = confirmed_comment(json.loads(result.stdout))
+                comment = str(saved["id"])
+                task = saved.get("canonical_id", task)
             except TrackerError:
                 raise ValueError from None
             # The provider can time out after any confirmed write. Preserve
@@ -948,7 +960,7 @@ def tracker(root, config, args, work_fds=()):
             # The marker's spaces keep it distinct from IDs eligible for display.
             receipt_id = comment if DISPLAY_COMMENT_ID.fullmatch(comment) else "(opaque comment ID)"
             atomic_write_json(failed.with_name("confirmed-" + key), {"task": task, "comment": receipt_id}, 0o600)
-            journal.unlink(missing_ok=True)
+            obligation(task).unlink(missing_ok=True)
         # The journal is retired after the comment lands. Keep both operation keys
         # until the launcher can compare the provider's failed calls.
         with open_private_file(attempted, append=True) as stream:

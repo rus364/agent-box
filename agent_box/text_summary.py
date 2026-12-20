@@ -31,6 +31,7 @@ def compact(text, config, root, *, label, budget=None, protected=()):
     protected = tuple(dict.fromkeys((*protected, *findings, *outcomes)))
     context = (f"{label}: {len(raw)} source UTF-8 bytes; delivery budget={limit}; "
                f"workflow.text_max_bytes={config.workflow.text_max_bytes}")
+    recovery = "Original retained. " + text_delivery.limit_hint(len(raw) - limit)
     _, models = config.workflow.models_for("scout", None)
     prefix = f"Scout summary of {label} ({len(raw)} source UTF-8 bytes; original retained):\n\n"
     available = limit - len(prefix.encode("utf-8"))
@@ -38,15 +39,13 @@ def compact(text, config, root, *, label, budget=None, protected=()):
         reason = ("no room for a summary" if available < 256 else
                   f"source exceeds the {RESPONSE_LIMIT}-byte scout input bound" if len(raw) > RESPONSE_LIMIT else
                   "workflow.scout.models is empty")
-        raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: {context}; {reason}. "
-                            "Original retained. Stop and tell the user; do not raise the limit automatically.")
+        raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: {context}; {reason}. {recovery}")
     if len("\n".join(protected).encode("utf-8")) > available:
-        raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: {context}; required outcome/finding lines exceed the summary budget; "
-                            "original retained. Stop and tell the user.")
+        raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: {context}; required outcome/finding lines exceed the summary budget. "
+                            f"{recovery}")
     text_delivery.require_store(config)
     store = scratch(workflow.WORKFLOW_STATE, managed_storage_key(root))
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
-    selected = workflow.candidates(config, "scout", None)
     # Temporary pages disappear after the synchronous run; original evidence has its existing retention.
     with tempfile.TemporaryDirectory(prefix="summary-", dir=store) as directory:
         path = Path(directory).resolve()
@@ -66,16 +65,17 @@ def compact(text, config, root, *, label, budget=None, protected=()):
                   + text_delivery.message({"id": path.name, "bytes": len(raw), "pages": len(pages),
                                            "path": str(path / pages[0][0])}))
         try:
+            selected = workflow.candidates(config, "scout", None)
             with scout_slot(root, config.workflow.scout.limit) as work_fds:
                 output = workflow.execute(config.workflow, selected, "scout", root, prompt, read_paths=(path,),
                                           work_fds=work_fds,
                                           assignment={"pages_only": True,
                                                       "required_reads": text_delivery.required_reads(pages)})
         except AgentBoxError as exc:
-            raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; {exc}. Original retained; stop and tell the user.") from exc
+            raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; {exc}. {recovery}") from exc
     answer = output["report"]
     if not isinstance(answer, str):
-        raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; scout returned no text. Original retained; tell the user.")
+        raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; scout returned no text. {recovery}")
     summary = prefix + answer
     if (not answer.strip() or len(summary.encode("utf-8")) > limit
             or any(line not in answer.splitlines() for line in protected)
@@ -83,7 +83,7 @@ def compact(text, config, root, *, label, budget=None, protected=()):
             or outcome_lines(answer) != outcomes):
         raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; scout output ({len(summary.encode('utf-8'))} bytes) "
                             "is empty, too large or loses a required "
-                            "outcome/finding. Original retained. Stop and tell the user; do not retry recursively.")
+                            f"outcome/finding. Do not retry recursively. {recovery}")
     provenance = {"source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
                   "bytes": len(summary.encode("utf-8")), "route": output["route"],
                   "usage": output["diagnostics"].get("usage")}

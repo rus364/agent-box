@@ -209,7 +209,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.client.writes, [])
 
     def test_description_sync_refuses_a_stale_revision_and_accepts_current_stdin(self):
-        """A sync agent's earlier read must not overwrite a description another writer changed."""
+        """Only new text at the current revision should cost a write or invalidate other readers."""
         import io
         self.client.tasks[5]["description"] = "Another writer's text"
         self.client.revisions["/tasks/5"] = "rev-new"
@@ -218,8 +218,9 @@ class MaintenanceTests(unittest.TestCase):
                 self.run_cli("update", "5", "--revision", "rev-old", "--description-file", "-")
         self.assertEqual(self.client.writes, [])
         with patch("sys.stdin", io.StringIO("Another writer's text")):
-            with self.assertRaisesRegex(TrackerError, "No changes"):
-                self.run_cli("update", "5", "--revision", "rev-new", "--description-file", "-")
+            result = self.run_cli("update", "5", "--revision", "rev-new", "--description-file", "-")
+            self.assertIs(result["unchanged"], True)
+            self.assertEqual(result["revision"], "rev-new")
         self.assertEqual(self.client.writes, [])
         with patch("sys.stdin", io.StringIO("Preserved text with corrected reference\n")):
             result = self.run_cli("update", "5", "--revision", "rev-new", "--description-file", "-")

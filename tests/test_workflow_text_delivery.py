@@ -49,7 +49,7 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                         ("review", "1"), ("sync", "1")):
             for native in ((), ("--native",)):
                 with self.subTest(command=command, native=native), patch.object(workflow, "run") as run:
-                    with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*tell the user"):
+                    with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*text_max_bytes=64.*cut at least"):
                         self.run_workflow(*command, *native)
                     run.assert_not_called()
                     self.assertFalse(text_delivery.WORKFLOW_TEXTS.exists())
@@ -123,6 +123,17 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             else:
                 self.assertEqual(result["response"], report)
                 self.assertNotIn("response_text", result)
+
+    def test_reference_pages_a_long_summary_and_retains_the_oversized_report(self):
+        """A summary can still overflow the reader even when it fits the delivery limit."""
+        report = "Original evidence. " * 4000
+        summary = "Verified finding. " * 300
+        with patch.object(workflow, "run", side_effect=[report, summary]):
+            result = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
+                                       "--managed", "--output", "reference")
+        self.assertGreater(result["response_text"]["pages"], 1)
+        self.assertTrue(delivered_bytes(result["response_text"]).endswith(summary.encode()))
+        self.assertEqual(Path(result["response_path"]).read_text(), report)
 
     def test_refused_managed_reports_are_saved_without_inline_prefix_or_readable_locator(self):
         """Refusing consumption must preserve diagnostics without rerunning the paid provider."""
@@ -563,6 +574,23 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "symlinked"):
             workflow.repository_instruction_evidence(self.root, self.config.workflow)
 
+    def test_brief_reduction_accounts_for_required_text_and_utf8_bytes(self):
+        """The stated cut must make the same assignment fit without changing its requirements or limit."""
+        self.config.workflow.scout.models = []
+        brief = "é" * 35000
+        self.review_brief.write_text(brief)
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
+        with patch.object(workflow, "run", return_value="Done") as run:
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*70000.*text_max_bytes=65536") as error:
+                self.run_workflow(*args)
+            run.assert_not_called()
+            cut = int(re.search(r"cut at least (\d+) UTF-8 bytes", str(error.exception))[1])
+            self.assertGreater(cut, 70000 - 65536)
+            self.assertNotIn("tell the user", str(error.exception))
+            self.review_brief.write_text("x" * (70000 - cut))
+            self.assertEqual(self.run_workflow(*args)["response"], "Done")
+            self.assertEqual(len(run.call_args.args[3].encode()), 65536)
+
     def test_scout_compacts_only_notes_and_preserves_native_managed_assignment_parity(self):
         """Large supplemental notes must not replace authoritative requirements or leak into the target prompt."""
         source = "Long supplemental notes. " * 4000
@@ -605,6 +633,14 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             package = workflow.review_evidence_path(self.root, self.task.id, opened["round"])
             self.assertEqual(delivered_bytes(artifact), (package / "handoff.txt").read_bytes())
             self.native_result()
+
+    def test_review_brief_above_the_scout_bound_reports_the_whole_excess(self):
+        """The bounded read sees only one excess byte while the author needs the full reduction."""
+        self.review_brief.write_text("é" * 1000)
+        with patch.object(provider_runner, "RESPONSE_LIMIT", 1500), patch.object(workflow, "run") as run:
+            with self.assertRaisesRegex(AgentBoxError, "review notes: 2000 UTF-8 bytes.*1500-byte.*cut at least 500"):
+                self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
+            run.assert_not_called()
 
     def test_changed_review_notes_are_refused_before_the_scout_receives_them(self):
         """A summary provider must receive only bytes that match the prepared review package."""

@@ -2514,12 +2514,14 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
         from .provider_runner import RESPONSE_LIMIT
         with path.open("rb") as stream:
             raw = stream.read((RESPONSE_LIMIT if supplemental else settings.text_max_bytes) + 1)
+            if supplemental and len(raw) > RESPONSE_LIMIT:
+                observed = max(len(raw), os.fstat(stream.fileno()).st_size)
+                raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: review notes: {observed} UTF-8 bytes. "
+                                    f"To fit the {RESPONSE_LIMIT}-byte scout input bound, "
+                                    f"cut at least {observed - RESPONSE_LIMIT} bytes from your brief and retry.")
         header = (f"\n----- Supplemental notes: {name} (original {len(raw)} UTF-8 bytes) -----\n" if supplemental else
                   f"\n----- Saved evidence: {name} ({len(raw)} UTF-8 bytes) -----\n")
-        if supplemental:
-            if len(raw) > RESPONSE_LIMIT:
-                raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: review notes exceed the {RESPONSE_LIMIT}-byte scout input bound")
-        else:
+        if not supplemental:
             check_size(size + len(header.encode("utf-8")) + len(raw), settings, "reviewer assignment including evidence",
                        lower_bound=len(raw) > settings.text_max_bytes)
         if hashlib.sha256(raw).hexdigest() != digest:
@@ -2837,10 +2839,13 @@ def parser():
     return p
 
 
-def _require_canonical_task_id(task, requested_id):
-    """An alias cannot authorize mutations under a different task lock."""
-    if task.id != requested_id:
-        raise AgentBoxError(f"Rerun with the canonical task ID {task.id!r}")
+class _TaskAlias(AgentBoxError):
+    """Release the requested ID's locks before routing a fresh read under the actual ID."""
+
+    def __init__(self, task, binding):
+        super().__init__(f"Task identity changed again. Check tracker get {shlex.quote(task.id)} before retrying")
+        self.task_id = task.id
+        self.binding = binding
 
 
 def _recover_integrated_head(root, config, task, result):
@@ -2890,7 +2895,7 @@ def _schedule_after(root, binding, adapter, config, task, result, *, retry=False
 
 def landing(args, root, config, adapter, *, binding=None):
     if args.command == "land" and args.action == "inspect":
-        return _landing(args, root, config, adapter)
+        return _landing(args, root, config, adapter, binding=binding)
     operation = "open PR" if args.command == "pr" else f"land {args.action}"
     with task_lock(root, args.task, operation):
         return _landing(args, root, config, adapter, binding=binding)
@@ -2914,18 +2919,12 @@ def _landing(args, root, config, adapter, *, binding=None):
                 raise
             held_checkout, busy = None, exc
         task = adapter.get(args.task)
+        if task.id != args.task:
+            if args.command == "pr":
+                raise AgentBoxError(f"Rerun with the canonical task ID {task.id!r}")
+            raise _TaskAlias(task, binding)
         if busy and task.state != "Done":
             raise busy
-        if not inspect_only:
-            _require_canonical_task_id(task, args.task)
-        elif task.id != args.task:
-            resolved = task_checkout(checkout, task, include_user_owned=True)
-            if resolved != checkout:
-                reserved.close()
-                canonical = argparse.Namespace(**{**vars(args), "task": task.id})
-                result = _landing(canonical, resolved, config, adapter, binding=binding)
-                return report_checkout(result, resolved, root)
-            reserved.enter_context(lock(checkout, "review-budget", task=task.id))
         result = _land_in_checkout(args, checkout, config, adapter, task, binding=binding, reserved=reserved,
                                    held_checkout=held_checkout)
     return report_checkout(result, checkout, root)
@@ -2981,7 +2980,8 @@ def _finish(root, config, adapter, task_id, *, binding=None):
                 raise
             held_checkout, busy = None, exc
         task = adapter.get(task_id)
-        _require_canonical_task_id(task, task_id)
+        if task.id != task_id:
+            raise _TaskAlias(task, binding)
         if task.parent and task.state == "Done":
             # Integration has already completed, so checkout contention only affects cleanup.
             _, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
@@ -3998,6 +3998,15 @@ TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "v
 
 
 def dispatch(args):
+    try:
+        return _dispatch(args)
+    except _TaskAlias as alias:
+        canonical = argparse.Namespace(**{**vars(args), "task": alias.task_id})
+        result = _dispatch(canonical, resolved_binding=alias.binding)
+        return {**result, "resolved_from": args.task, "canonical_id": alias.task_id}
+
+
+def _dispatch(args, *, resolved_binding=None):
     if args.command == "sync":
         require_sync_coordinator()
     if args.command == "behavior":
@@ -4027,6 +4036,8 @@ def dispatch(args):
         raise AgentBoxError("; ".join(errors))
     root = root if root is not None else repository_root()
     binding = Binding.session(root) or Binding.load(root)
+    if resolved_binding is not None and binding != resolved_binding:
+        raise AgentBoxError("The canonical task checkout has a different tracker binding. Check tracker status")
     if args.command == "delegate-result":
         if args.mcode_scout is not None:
             from . import mcode_scout, text_delivery
@@ -4048,6 +4059,8 @@ def dispatch(args):
     if args.command in ("review-result", "sync", "review", "review-budget", "validate"):
         # A read-only receipt lookup needs no tracker read just to discover its checkout.
         task = SimpleNamespace(id=args.task) if args.command == "review-result" else adapter.get(args.task)
+        if args.command == "sync" and task.id != args.task:
+            raise _TaskAlias(task, binding)
         checkout = task_checkout(root, task, allow_missing=read_review_result, include_user_owned=route_user_checkout)
         with checkout_context(checkout):
             result = _task_command(args, checkout, binding, config, adapter, task)

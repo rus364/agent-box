@@ -526,24 +526,27 @@ def set_checkboxes(body: str, indices, checked: bool) -> str:
     return body
 
 
+def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False):
+    """A batch must check every start before it assigns the first task."""
+    if any(assignee != user for assignee in task.assignees):
+        raise TrackerError(f"Task {task.id} is assigned to another user", "conflict")
+    if task.state in ("In progress", "In review"):
+        if not resume or task.assignees != [user]:
+            raise TrackerError("Task is already In progress; use --resume after checking existing work", "conflict")
+    elif task.state != "Ready":
+        raise TrackerError(f"Task must be Ready, currently {task.state}", "conflict")
+    blockers = blocking_reasons(task, get)
+    if blockers:
+        raise TrackerError("; ".join(blockers), "conflict")
+
+
 def claim(adapter: Adapter, task_id: str, resume=False) -> tuple[Task, bool]:
     """Return the confirmed task and whether this claim observed a new Ready start."""
     task = adapter.get(task_id)
     user = str(adapter.identity()["id"])
-    if any(assignee != user for assignee in task.assignees):
-        raise TrackerError(f"Task {task_id} is assigned to another user", "conflict")
-    if task.state in ("In progress", "In review"):
-        if not resume or task.assignees != [user]:
-            raise TrackerError("Task is already In progress; use --resume after checking existing work", "conflict")
-        blockers = blocking_reasons(task, adapter.get)
-        if blockers:
-            raise TrackerError("; ".join(blockers), "conflict")
-        return (adapter.set_state(task, "In progress") if task.state == "In review" else task), False
+    check_claim(task, user, adapter.get, resume)
     if task.state != "Ready":
-        raise TrackerError(f"Task must be Ready, currently {task.state}", "conflict")
-    blockers = blocking_reasons(task, adapter.get)
-    if blockers:
-        raise TrackerError("; ".join(blockers), "conflict")
+        return (adapter.set_state(task, "In progress") if task.state == "In review" else task), False
     task = adapter.update(task, {"assignees": [user]})
     task = adapter.set_state(task, "In progress")
     if task.assignees != [user] or task.state != "In progress":

@@ -1048,14 +1048,29 @@ class TransitionReadTests(LandingCase):
             for arguments in (["finish", alias], ["land", alias, "merge"]):
                 with self.subTest(arguments=arguments):
                     self.adapter.get.reset_mock()
-                    with self.assertRaisesRegex(AgentBoxError, "canonical task ID '7'"):
+                    with self.assertRaisesRegex(AgentBoxError, r"task 7 is held by task 7 \(plan sync\)"):
                         self.dispatch(arguments)
                     self.adapter.get.assert_called_once_with(alias)
             self.adapter.get.reset_mock()
-            self.assertEqual(self.dispatch(["land", alias, "inspect"])["task"], self.parent.id)
-            self.adapter.get.assert_called_once_with(alias)
+            result = self.dispatch(["land", alias, "inspect"])
+            self.assertEqual((result["resolved_from"], result["task"]), (alias, self.parent.id))
         self.assertEqual(gw.local_branch_head(self.root, "main"), base_head)
         self.adapter.set_state.assert_not_called()
+
+    def test_finish_and_land_resolve_aliases_before_mutating_the_managed_checkout(self):
+        """A qualified issue must use the accepted task's branch, evidence and locks."""
+        self.parent.state = "In progress"
+        user_checkout = self.move_parent_to_managed_worktree()
+        checkout, self.root = self.root, user_checkout
+        alias = "owner/repo#7"
+        self.adapter.get.side_effect = {alias: self.parent, self.parent.id: self.parent}.__getitem__
+        for args, state in ((["finish", alias], "In review"), (["land", alias, "merge"], "Done")):
+            with self.subTest(args=args):
+                result = self.dispatch(args)
+                self.assertEqual((result["resolved_from"], result["canonical_id"]), (alias, "7"))
+                self.assertEqual((result["checkout"], result["state"]), (str(checkout), state))
+                self.adapter.set_state.assert_called_with(self.parent, state)
+                self.parent.state = state
 
     def test_land_inspect_routes_a_read_alias_to_the_managed_checkout(self):
         """A qualified reference can inspect its task without moving the user's checkout."""

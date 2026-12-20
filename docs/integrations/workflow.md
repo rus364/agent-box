@@ -840,7 +840,8 @@ Diagnostics carry allowlisted tool names, actions and codes. They exclude operat
 including task references, and omit journal text, credentials and raw streams.
 Use the separate `confirmed_updates`, `outstanding_updates` and `unconfirmed_write`
 records to find the affected tracker tasks. Use the canonical task ID
-for writes. For each updated description the scoped tool requires a reread
+for writes. A matching description returns `unchanged: true` without a write
+or journal entry. For each updated description the scoped tool requires a reread
 and a confirmed journal comment on that task. If the update reply or a
 reread showed the submitted text, a subsequent edit can surface on another
 read or when posting the comment. Finish the journal once and follow the
@@ -940,15 +941,19 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 
 `workflow.merge_mode` chooses how the parent reaches the base branch. With
 managed worktrees, `finish`, `pr` and `land` find the task checkout from
-anywhere in the Git family. `land inspect` and `land merge` can also route to
+anywhere in the Git family. `finish`, `land`, `sync` and Plan sync writes
+resolve provider ID aliases and report `resolved_from` and `canonical_id`.
+`land inspect` and `land merge` can also route to
 a user-owned checkout holding the unique checked-out branch in the task's namespace.
 
 **GitHub** (default). `ab-pr` opens one pull request for the parent;
 `ab-land` handles CI, comments and unresolved threads, gets current-head
 acceptance and merges with `--match-head-commit`. Branch protection is never
-bypassed. The pull request is found by head and base each time, never stored,
-and agent-box writes no closing keywords into it. With `workflow.auto_push`
-on (default), the parent branch is pushed after each finished subtask.
+bypassed. GitHub identifies the pull request by head and base. With a GitHub
+Projects tracker, `workflow pr` replaces closing keywords with `Refs` in new
+bodies and lists the changes in `body_rewrites`. An existing body with closing
+keywords requires the owner's edit. With `workflow.auto_push` on (default),
+the parent branch is pushed after each finished subtask.
 Parent resume, return from a child and `workflow inspect PARENT` report
 known default-branch drift as advice. The pull request's mergeability,
 branch protection and reviewed scope still determine whether it can land.
@@ -1251,11 +1256,12 @@ a model. Streaming writes read at most limit+1 bytes, so the error may report a
 lower bound. Page references and provider fallback do not reset a delivery budget.
 GitHub review keeps its separate remote size refusal and never receives local paths.
 
-`TEXT_LIMIT_EXCEEDED` or `TEXT_SUMMARY_FAILED` stops the affected delivery. Tell the
-user what could not proceed; preserve originals and never truncate, silently raise
-the setting or split a refused delivery across IDs. An unresolved failure needs the
-user's deliberate limit/scope decision. Defaults and possible scout calls are
-part of the [experimental release policy](../compatibility.md#direct-upgrades).
+On `TEXT_LIMIT_EXCEEDED` or `TEXT_SUMMARY_FAILED` for your own brief, shorten it
+by at least the reported UTF-8 byte count and retry. The available budget accounts
+for required assignment text. Read delivered report pages through the end.
+Preserve originals and never truncate requirements or split a refused delivery
+across IDs. Ask the user only before raising the limit. Defaults and possible
+scout calls are part of the [experimental release policy](../compatibility.md#direct-upgrades).
 
 **Retention and limits of enforcement.** Expiry is fixed at publication; setting
 changes affect new records. Writes and coordinator preparation prune expired owned texts. New local coordinator launches
