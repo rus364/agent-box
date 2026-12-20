@@ -135,8 +135,8 @@ implement and test in one go. Small work stays one task with a checklist.
 3. **Work** claims the parent and creates its branch `ab/<id>-…` from origin's
    default branch, then takes subtasks one at a time by default, each on a branch
    from the parent. For each subtask the coordinator implements or delegates,
-   commits, validates, gets the required review and finishes it. Finish integrates
-   the subtask into the parent branch and marks it Done.
+   commits, starts validation and any required review together, then finishes
+   the subtask. Finish integrates it into the parent branch and marks it Done.
 4. **Parent review.** When all subtasks are Done, the complete parent diff is
    validated and reviewed, and `finish` moves the parent to In review.
 5. **Landing** merges the parent into the base, by a local fast-forward or a
@@ -149,6 +149,13 @@ optional warning. Integrations into the same branch share a target lock.
 A conflict stays in its task worktree, so tasks with other targets can continue
 through integration.
 
+Use focused tests while fixing. After committing, start `workflow validate`
+and any required local `workflow review` together on the same committed head,
+both in the background when the CLI supports it. `workflow validate` is the
+one full project run per head. Reuse it across review rounds on that scope.
+Finish, approval and landing still require successful validation of the exact
+head and base.
+
 With a [cloud reviewer](#cloud-review-in-the-pull-request) the parent's review
 happens in its pull request, so the order is validate → `finish` → `pr` →
 `review` → `land merge`.
@@ -160,16 +167,16 @@ agent-box workflow inspect TASK          # branch, acceptance, budget and the ne
 agent-box workflow begin TASK            # claim and create or resume the branch
 agent-box workflow delegate TASK --role worker --brief brief.md
 agent-box workflow validate TASK -- python3 tests/run_suite.py
-agent-box workflow review TASK           # apply review policy, run a reviewer
+agent-box workflow review TASK           # local review can run alongside validation
 agent-box workflow finish TASK           # subtask: integrate and mark Done; parent: In review
 agent-box workflow pr TASK --title T --body-file pr.md   # GitHub mode: open the parent's pull request
 agent-box workflow land TASK merge       # land the parent and mark it Done
 ```
 
 `workflow inspect` accepts the same references as `tracker get` and always
-names one next step, derived from what is recorded for the current head. It is
-read-only and works before `begin`, on another branch or with uncommitted
-files.
+derives `next_step` from the current head's evidence. When validation and a
+required local review are both outstanding, it names both commands. Inspect
+is read-only and works before `begin`, on another branch or with uncommitted files.
 
 `base` is the default branch. `integration_target` is the branch that will
 receive the work. Inspect previews a new branch in `branch_start` with its
@@ -286,7 +293,7 @@ Use one coordinator per checkout. Use separate worktrees for parallel
 coordinators ([#159](https://github.com/rus364/agent-box/issues/159)).
 The checkout's `work` lock serializes managed workers, validation,
 begin, pause, resume, finish, landing and approval. Native worker handoff
-checks lock availability at issuance. Native agents inherit the coordinator's
+checks lock availability at issuance. Native workers inherit the coordinator's
 workspace and credentials, so the coordinator must serialize their work
 through completion, including its own edits and Git commands. Locks apply
 to sessions sharing the resolved checkout and underlying `WORKFLOW_STATE`
@@ -298,8 +305,9 @@ assignment. Review evidence pages retain their hash checks. Native agents
 and non-scoped managed CLIs can read the live checkout. Use the hash-bound
 review evidence and the recorded commit for authoritative source. Scouts
 can read a moving checkout alongside workers. The coordinator verifies
-their advisory findings. Review uses separate round and result locks, and
-[Plan sync](#plan-sync) uses the repository family's task lock.
+their advisory findings. Review uses separate round and result locks.
+Validation and review serialize updates to the task's evidence so either can
+finish first. [Plan sync](#plan-sync) uses the repository family's task lock.
 
 ## Models and routing
 
@@ -1172,6 +1180,11 @@ round's hashed files and refuses changed or missing pages before a managed launc
 and when a result is recorded. Required reading has a fixed 262,144-byte bound
 that `text_max_bytes` does not change; above it the round refuses before it is
 reserved and the user decides how to reduce the scope.
+
+If the head has no recorded validation when the round opens,
+`recorded-validation.json` contains `null`. Reviewers list missing validation
+under limitations and do not return INCONCLUSIVE for that reason alone.
+
 Review refuses changes touching known private integration paths, including
 deletions and either side of a rename. This includes removed MiniMax profiles
 in a home-directory checkout. Repository instruction imports must stay inside
@@ -1408,8 +1421,8 @@ which records nothing.
   `ab-interview`. For managed runs, a scout may summarize the saved report
   or `REPORT` to fit the delivery budget.
 - **A new clone or another machine has no recorded acceptance:** on the task
-  branch run `workflow validate`, get the review the policy asks for, then
-  rerun the landing command.
+  branch follow `workflow inspect` to run validation and any required local
+  review together, then retry landing.
 - **The base already contains the work** (for example after a manual merge):
   only an independent review or your explicit acceptance of the complete
   implementation can complete the parent; its diff alone is empty.
