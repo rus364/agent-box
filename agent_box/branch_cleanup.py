@@ -66,9 +66,12 @@ def _unoccupied(root, branch, base):
         raise AgentBoxError("Preserving the base/default branch")
     main, worktrees = gw.worktree_inventory(root)
     if gw.current_branch(root) == branch:
-        if main is not None and Path(root).resolve() != main:
-            # Switching a linked checkout to the base fails while the main checkout holds it.
-            raise AgentBoxError("Preserving branch used by a worktree; release it before retrying cleanup")
+        holder = next((path for path, name in worktrees.items()
+                       if name == base and path.resolve() != Path(root).resolve()), None)
+        if holder is not None or main is not None and Path(root).resolve() != main:
+            # Switching to a base another checkout holds fails; only leaving the branch helps.
+            raise AgentBoxError("Preserving branch used by a worktree; switch that checkout to another branch "
+                                "before retrying cleanup")
         raise AgentBoxError(f"Preserving the current branch; switch to {base} and retry cleanup")
     occupant, operation = gw.branch_occupant(root, branch, main, worktrees)
     if operation:

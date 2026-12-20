@@ -1,6 +1,7 @@
 """Local fast-forward landing with Git and tracker state as the authorities."""
 from __future__ import annotations
 
+import shlex
 import subprocess
 
 from . import git_workflow as gw
@@ -32,6 +33,11 @@ def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=Non
             f"{progress}, but base publication failed: {exc}. "
             f"Task remains In review; preserve its branch and run workflow land {task.id} merge "
             "again after resolving the publication failure") from None
+
+
+def _catch_up_hint(occupant, head, task):
+    return (f"Once the checkout is clean, run git -C {shlex.quote(str(occupant))} merge --ff-only {head}, "
+            f"then agent-box workflow land {shlex.quote(str(task.id))} cleanup.")
 
 
 def operate(args, root, config, adapter, task, *, before_cleanup=None):
@@ -148,7 +154,8 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
         location = f" at {occupant}" if occupant is not None else ""
         relation = "has diverged from" if diverged else "is behind"
         warning = (f"Local base {base}{location} {relation} the published head {task_head[:12]}. "
-                   "Reconcile the local base with origin before using it.")
+                   + (_catch_up_hint(occupant, task_head, task) if occupant is not None and not diverged
+                      else "Reconcile the local base with origin before using it."))
     elif not integrated:
         if occupant is None:
             gw.advance_local_base(root, base, task_head, base_head)
@@ -158,7 +165,8 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
                 dirty = gw.fast_forward_worktree(root, occupant, base, task_head, base_head,
                                                  allow_dirty=url is not None)
             if dirty:
-                warning = f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty}"
+                warning = (f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty} "
+                           + _catch_up_hint(occupant, task_head, task))
     if published_head is None and not stay_on_task and current != base:
         gw.git(root, "switch", base)
     if (gw.local_branch_head(root, branch) != task_head

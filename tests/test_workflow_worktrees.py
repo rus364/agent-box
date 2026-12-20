@@ -594,7 +594,11 @@ class ManagedWorktreeTests(unittest.TestCase):
         second_head = self.commit(self.root, "second.txt", "second work")
         self.validate(second, self.root)
 
-        self.assertEqual(self.dispatch("finish", second.id)["integrated_head"], second_head)
+        self.config.workflow.cleanup_local_branches = True
+        finished = self.dispatch("finish", second.id)
+        self.assertEqual(finished["integrated_head"], second_head)
+        # The parent branch is held elsewhere, so a switch to it cannot release this branch.
+        self.assertIn("switch that checkout to another branch", finished["cleanup"]["local"]["reason"])
         self.assertEqual(gw.current_branch(self.root), gw.branch_name(second))
         self.assertEqual(gw.current_branch(parent_root), parent_branch)
         self.assertEqual(gw.head_sha(parent_root), second_head)
