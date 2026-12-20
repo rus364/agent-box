@@ -85,10 +85,10 @@ class TextStoreTests(unittest.TestCase):
             artifact = text_delivery.publish("a" * size, self.config, page_bytes=256)
             self.assertEqual(len(delivered_bytes(artifact)), size)
         before = set(self.store.iterdir())
-        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*1025.*1024.*tell the user"):
+        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*1025.*1024.*cut at least 1 UTF-8 byte"):
             text_delivery.publish("a" * 1025, self.config, page_bytes=256)
         self.assertEqual(set(self.store.iterdir()), before)
-        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
+        with self.assertRaisesRegex(AgentBoxError, "1028 UTF-8 bytes.*1024.*cut at least 4 UTF-8 bytes"):
             text_delivery.publish("🙂" * 257, self.config)
 
     def test_locator_reads_are_repeatable_and_need_no_write_permission_or_cleanup(self):

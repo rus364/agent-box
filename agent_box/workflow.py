@@ -739,21 +739,32 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
             value, path = review_results.read(WORKFLOW_STATE, root, record["receipt"])
         else:
             raise AgentBoxError("No saved review result for this round")
+        descriptor, output = value["descriptor"], value["output"]
+        if (descriptor["task"] != task.id or descriptor["delegation"] != record["round"]
+                or descriptor["repository"] != repository_family_key(root)):
+            raise AgentBoxError("Review result identity differs from its reserved round")
+        report_pages = None
         if value.get("backend") == "managed":
-            from .text_delivery import check_size
-            report = value["output"]["report"]["text"]
-            if len(report.encode("utf-8")) > config.workflow.text_max_bytes:
+            from . import text_delivery
+            report = output["report"]["text"]
+            raw = report.encode("utf-8")
+            if len(raw) > config.workflow.text_max_bytes:
                 cached = record.get("report_delivery", {}).get("text", report)
-                if len(cached.encode("utf-8")) > config.workflow.text_max_bytes and reconcile and state is not None:
+                needs_delivery = len(cached.encode("utf-8")) > config.workflow.text_max_bytes
+                can_reconcile = needs_delivery and reconcile and state is not None
+                if can_reconcile:
+                    binding.require_task_projects(adapter, [adapter.get(task.id)])
+                if needs_delivery:
+                    report_pages = text_delivery.full_report_pages(raw, config, protected=True)
+                if can_reconcile and not report_pages:
                     from .text_summary import compact
                     from .provider_runner import FINDING, VERDICT_LINE, coverage_lines
-                    binding.require_task_projects(adapter, [adapter.get(task.id)])
                     orig_coverage = coverage_lines(report)
                     protected = [line for line in report.splitlines() if VERDICT_LINE.match(line) or FINDING.match(line)]
                     protected.extend(orig_coverage)
                     text, summary = compact(report, config, root, label="reviewer report", protected=protected)
                     parsed = review_report(text)
-                    original = value["output"]["report"]
+                    original = output["report"]
                     if ((parsed["verdict"], parsed["findings"]) != (original["verdict"], original["findings"])
                             or parsed.get("notes") != original.get("notes")
                             or coverage_lines(text) != orig_coverage):
@@ -761,14 +772,16 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     record["report_delivery"] = {"text": text, "summary": summary}
                     save_review_state(root, binding, task, state)
                 report = record.get("report_delivery", {}).get("text", report)
-            check_size(len(report.encode("utf-8")), config.workflow, "reviewer report (original saved)")
+            if not report_pages:
+                text_delivery.check_size(len(report.encode("utf-8")), config.workflow, "reviewer report (original saved)")
+
+        def summary_result(current_final=None):
+            return review_result_summary(task, config, state, record, value, path, root,
+                                         current_final=current_final, report_pages=report_pages)
+
         if state is None:
             record.update(status="error", reason="Review budget read failed; restore access before reconciliation")
-            return review_result_summary(task, config, state, record, value, path, root)
-        descriptor, output = value["descriptor"], value["output"]
-        if (descriptor["task"] != task.id or descriptor["delegation"] != record["round"]
-                or descriptor["repository"] != repository_family_key(root)):
-            raise AgentBoxError("Review result identity differs from its reserved round")
+            return summary_result()
         current_final = None
         if reconcile and record["status"] not in ("stale", "superseded", "applied", "invalid_input"):
             stage = "input verification and cleanup"
@@ -784,7 +797,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                                 status="invalid_input", changes=["canonical_input"], cleanup_pending=True,
                                 reason="Canonical input changed after dispatch; result retained without acceptance")
                             save_review_state(root, binding, task, state)
-                            return review_result_summary(task, config, state, record, value, path, root)
+                            return summary_result()
                     else:
                         record["input_checked"] = True
                         save_review_state(root, binding, task, state)
@@ -810,13 +823,13 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                         record.update(status="blocked", changes=["branch"],
                                       reason=f"{gw.task_branch_hint(root, branch)} before reconciliation")
                         save_review_state(root, binding, task, state)
-                        return review_result_summary(task, config, state, record, value, path, root)
+                        return summary_result()
                     change = (task_base_change(root, config, current_task, parent, info, child)
                               if task_base_blocks(config, current_task, parent) else None)
                     if change and change["status"] == "missing":
                         record.update(status="blocked", changes=["base"], reason=change["message"])
                         save_review_state(root, binding, task, state)
-                        return review_result_summary(task, config, state, record, value, path, root)
+                        return summary_result()
                     base = review_base(root, config, current_task, parent, info, base)
                     head, current_scope = receipt_scope(root, base, config.workflow.review, descriptor)
                     if current_scope != descriptor["scope"] or change and change["status"] == "diverged":
@@ -875,7 +888,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     record["cleanup_pending"] = True
             if record["status"] == "applied":
                 current_final = applied_final_status(root, adapter, task, config, descriptor)
-        return review_result_summary(task, config, state, record, value, path, root, current_final=current_final)
+        return summary_result(current_final)
 
 
 def receipt_scope(root, base, settings, descriptor):
@@ -912,7 +925,7 @@ def applied_final_status(root, adapter, task, config, descriptor):
     return None
 
 
-def review_result_summary(task, config, state, record, value, path, root, *, current_final=None):
+def review_result_summary(task, config, state, record, value, path, root, *, current_final=None, report_pages=None):
     descriptor, output = value["descriptor"], value["output"]
     findings = output["report"]["findings"]
     streams = review_results.stream_path(WORKFLOW_STATE, root, task.id, record["round"])
@@ -950,7 +963,9 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
         result.setdefault("final_review", {}).update(current_final)
     if output.get("failures"):
         result["failures"] = output["failures"]
-    if value.get("backend") == "managed":
+    if report_pages:
+        result["report_text"] = report_pages
+    elif value.get("backend") == "managed":
         from . import text_delivery
         report = output["report"]["text"]
         if len(report.encode("utf-8")) > config.workflow.text_max_bytes and record.get("report_delivery"):
@@ -1901,10 +1916,11 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
     """Check every possible delivery before reserving a round or recording possible writes."""
     from .role_tools import role_prompt, uses_scope
     from .text_delivery import check_size
+    pages_only = (assignment or {}).get("pages_only")
     check_size(len(prompt.encode("utf-8")), config, f"{role} assignment")
     for candidate in [selected, *selected["fallbacks"]]:
         if uses_scope(candidate, role, assignment):
-            base = read_paths[0] if (assignment or {}).get("pages_only") else root
+            base = read_paths[0] if pages_only else root
             scoped = role_prompt(role, base, prompt, assignment)
             check_size(len(scoped.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
             return scoped
@@ -2573,12 +2589,14 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
         from .provider_runner import RESPONSE_LIMIT
         with path.open("rb") as stream:
             raw = stream.read((RESPONSE_LIMIT if supplemental else settings.text_max_bytes) + 1)
+            if supplemental and len(raw) > RESPONSE_LIMIT:
+                observed = max(len(raw), os.fstat(stream.fileno()).st_size)
+                raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: review notes: {observed} UTF-8 bytes. "
+                                    f"To fit the {RESPONSE_LIMIT}-byte scout input bound, "
+                                    f"cut at least {observed - RESPONSE_LIMIT} bytes from your brief and retry.")
         header = (f"\n----- Supplemental notes: {name} (original {len(raw)} UTF-8 bytes) -----\n" if supplemental else
                   f"\n----- Saved evidence: {name} ({len(raw)} UTF-8 bytes) -----\n")
-        if supplemental:
-            if len(raw) > RESPONSE_LIMIT:
-                raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: review notes exceed the {RESPONSE_LIMIT}-byte scout input bound")
-        else:
+        if not supplemental:
             check_size(size + len(header.encode("utf-8")) + len(raw), settings, "reviewer assignment including evidence",
                        lower_bound=len(raw) > settings.text_max_bytes)
         if hashlib.sha256(raw).hexdigest() != digest:
@@ -2586,7 +2604,7 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
         text = raw.decode("utf-8")
         if supplemental:
             from .text_summary import compact
-            text, _ = compact(text, config, root, label="review notes",
+            text, _ = compact(text, config, root, label="review notes", suggest_cut=True,
                               budget=settings.text_max_bytes - size - len(header.encode("utf-8")))
         part = header + text
         size += len(part.encode("utf-8"))
@@ -2683,7 +2701,8 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
         raise AgentBoxError(f"Base {base} does not resolve to a commit in this repository")
     claimed = fresh_claim(task, current.get("branch") if is_child else existing, saved)
     if parent.state == "Ready" or parent.id == task.id or parent.state == "In review" and resume:
-        parent, _ = claim(adapter, parent.id, resume, allow_claimed=claimed and not is_child)
+        parent, _ = claim(adapter, parent.id, resume, resume_command="workflow begin",
+                          allow_claimed=claimed and not is_child)
     else:
         user = str(adapter.identity()["id"])
         if parent.state != "In progress" or parent.assignees != [user]:
@@ -2703,7 +2722,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
         save_evidence(root, parent, parent_saved)
     start = parent_start
     if is_child:
-        task, starting = claim(adapter, task.id, resume=resume, allow_claimed=claimed)
+        task, starting = claim(adapter, task.id, resume, resume_command="workflow begin", allow_claimed=claimed)
         existing_child = gw.task_branch(root, task)
         child = existing_child or gw.branch_name(task)
         if child == branch:
@@ -2902,10 +2921,13 @@ def parser():
     return p
 
 
-def _require_canonical_task_id(task, requested_id):
-    """An alias cannot authorize mutations under a different task lock."""
-    if task.id != requested_id:
-        raise AgentBoxError(f"Rerun with the canonical task ID {task.id!r}")
+class _TaskAlias(AgentBoxError):
+    """Release the requested ID's locks before routing a fresh read under the actual ID."""
+
+    def __init__(self, task, binding):
+        super().__init__(f"Task identity changed again. Check tracker get {shlex.quote(task.id)} before retrying")
+        self.task_id = task.id
+        self.binding = binding
 
 
 def _recover_integrated_head(root, config, task, result):
@@ -2955,7 +2977,7 @@ def _schedule_after(root, binding, adapter, config, task, result, *, retry=False
 
 def landing(args, root, config, adapter, *, binding=None):
     if args.command == "land" and args.action == "inspect":
-        return _landing(args, root, config, adapter)
+        return _landing(args, root, config, adapter, binding=binding)
     operation = "open PR" if args.command == "pr" else f"land {args.action}"
     with task_lock(root, args.task, operation):
         return _landing(args, root, config, adapter, binding=binding)
@@ -2979,18 +3001,12 @@ def _landing(args, root, config, adapter, *, binding=None):
                 raise
             held_checkout, busy = None, exc
         task = adapter.get(args.task)
+        if task.id != args.task:
+            if args.command == "pr":
+                raise AgentBoxError(f"Rerun with the canonical task ID {task.id!r}")
+            raise _TaskAlias(task, binding)
         if busy and task.state != "Done":
             raise busy
-        if not inspect_only:
-            _require_canonical_task_id(task, args.task)
-        elif task.id != args.task:
-            resolved = task_checkout(checkout, task, include_user_owned=True)
-            if resolved != checkout:
-                reserved.close()
-                canonical = argparse.Namespace(**{**vars(args), "task": task.id})
-                result = _landing(canonical, resolved, config, adapter, binding=binding)
-                return report_checkout(result, resolved, root)
-            reserved.enter_context(lock(checkout, "review-budget", task=task.id))
         result = _land_in_checkout(args, checkout, config, adapter, task, binding=binding, reserved=reserved,
                                    held_checkout=held_checkout)
     return report_checkout(result, checkout, root)
@@ -3046,7 +3062,8 @@ def _finish(root, config, adapter, task_id, *, binding=None):
                 raise
             held_checkout, busy = None, exc
         task = adapter.get(task_id)
-        _require_canonical_task_id(task, task_id)
+        if task.id != task_id:
+            raise _TaskAlias(task, binding)
         if task.parent and task.state == "Done":
             # Integration has already completed, so checkout contention only affects cleanup.
             _, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
@@ -3564,11 +3581,11 @@ def _delegate(args, root, binding, adapter, config, task):
     if not route:
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
     from .text_summary import compact
-    brief, brief_summary = compact(brief, config, root, label="assignment notes",
+    brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
     prompt += assignment_scope
-    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment")
+    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment", suggest_cut=True)
     text_delivery.prepare(config)
     if args.role == "scout":
         slot = scout_slot(root, config.workflow.scout.limit)
@@ -3608,11 +3625,22 @@ def _delegate(args, root, binding, adapter, config, task):
         except ProviderFailures as exc:
             exc.failures = [diagnostic_path(item) for item in exc.failures]
             raise
-        response_path = archive_delegate_reply(root, output["report"].encode("utf-8"))
-        report, report_summary = compact(output["report"], config, root, label=f"{args.role} report")
-    size = len(report.encode("utf-8"))
-    text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
-    artifact = text_delivery.publish(report, config) if args.output == "reference" and size > text_delivery.reader_bytes() else None
+        report = output["report"]
+        raw = report.encode("utf-8")
+        response_path = archive_delegate_reply(root, raw)
+        try:
+            artifact = text_delivery.full_report_pages(raw, config)
+            if artifact:
+                report_summary = None
+            else:
+                report, report_summary = compact(report, config, root, label=f"{args.role} report")
+                size = len(report.encode("utf-8"))
+                text_delivery.check_size(size, config.workflow, f"{args.role} report (original saved)")
+                artifact = (text_delivery.publish(report, config)
+                            if args.output == "reference" and size > text_delivery.reader_bytes() else None)
+        except (AgentBoxError, OSError) as exc:
+            raise AgentBoxError(f"{exc}\nDo not rerun the {args.role}. Read the archived answer with "
+                                f"less -- {shlex.quote(response_path)}") from exc
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
@@ -4059,7 +4087,12 @@ TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "v
 
 
 def dispatch(args):
-    result = _dispatch(args)
+    try:
+        result = _dispatch(args)
+    except _TaskAlias as alias:
+        canonical = argparse.Namespace(**{**vars(args), "task": alias.task_id})
+        result = _dispatch(canonical, resolved_binding=alias.binding)
+        result = {**result, "resolved_from": args.task, "canonical_id": alias.task_id}
     if args.command == "delegate" and args.native and args.write_path:
         warning = "Using managed execution to enforce --write-path despite --native"
     elif (args.command in ("delegate", "review", "sync") and args.provider and not args.native
@@ -4070,7 +4103,7 @@ def dispatch(args):
     return {**result, "warnings": [*result.get("warnings", []), warning]}
 
 
-def _dispatch(args):
+def _dispatch(args, *, resolved_binding=None):
     if args.command == "sync":
         require_sync_coordinator()
     if args.command == "behavior":
@@ -4100,6 +4133,8 @@ def _dispatch(args):
         raise AgentBoxError("; ".join(errors))
     root = root if root is not None else repository_root()
     binding = Binding.session(root) or Binding.load(root)
+    if resolved_binding is not None and binding != resolved_binding:
+        raise AgentBoxError("The canonical task checkout has a different tracker binding. Check tracker status")
     if args.command == "delegate-result":
         if args.mcode_scout is not None:
             from . import mcode_scout, text_delivery
@@ -4107,7 +4142,7 @@ def _dispatch(args):
                 report = mcode_scout.result(config, args.mcode_scout, root)
                 path = archive_delegate_reply(root, report)
                 try:
-                    pages = text_delivery.native_answer(report, config)
+                    pages = text_delivery.archived_answer(report, config)
                 except (OSError, AgentBoxError) as exc:
                     raise AgentBoxError(f"Verified MiniMax answer archived at {path}. Cannot deliver pages: {exc}") from exc
             return report_checkout({"response_path": path, "response_text": pages}, root, invocation)
@@ -4121,6 +4156,8 @@ def _dispatch(args):
     if args.command in ("review-result", "sync", "review", "review-budget", "validate"):
         # A read-only receipt lookup needs no tracker read just to discover its checkout.
         task = SimpleNamespace(id=args.task) if args.command == "review-result" else adapter.get(args.task)
+        if args.command == "sync" and task.id != args.task:
+            raise _TaskAlias(task, binding)
         checkout = task_checkout(root, task, allow_missing=read_review_result, include_user_owned=route_user_checkout)
         with checkout_context(checkout):
             result = _task_command(args, checkout, binding, config, adapter, task)
@@ -4236,16 +4273,15 @@ def main(argv):
     try:
         args = parser().parse_args(argv)
         result = dispatch(args)
-        if args.command == "sync" and ("report" in result or "reconciliation" in result):
+        if args.command == "sync" and args.output == "reference" and ("report" in result or "reconciliation" in result):
             from . import text_delivery
-            from .plan_sync import checked_result, native_result
-            checkout = Path(result["checkout"]) if "checkout" in result else None
-            config = effective_config(project_root=checkout) if checkout is not None else effective_config()
-            result = checked_result(result, config)
-            if not native_result(result) and args.output == "reference":
+            from .plan_sync import native_result
+            if not native_result(result):
+                checkout = Path(result["checkout"]) if "checkout" in result else None
+                config = effective_config(project_root=checkout) if checkout is not None else effective_config()
                 for target in (result, result.get("reconciliation", {})):
                     report = target.get("report", "")
-                    if len(report.encode("utf-8")) > text_delivery.reader_bytes():
+                    if "report_text" not in target and len(report.encode("utf-8")) > text_delivery.reader_bytes():
                         with checkout_context(checkout):
                             artifact = text_delivery.publish(report, config)
                         target.update(report=text_delivery.message(artifact), report_text=artifact)

@@ -384,6 +384,16 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(execute.call_args.kwargs["assignment"]["scope"],
                          plan_sync.tracker_scope(self.root, self.binding, self.adapter))
 
+    def test_sync_alias_reports_the_id_that_owns_the_request(self):
+        """An alias must not create a second Plan sync history for the same task."""
+        with patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run:
+            result = self.run_workflow("sync", "01", "--managed")
+        run.assert_called_once()
+        self.assertEqual((result["resolved_from"], result["canonical_id"]), ("01", "1"))
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual((saved["task"], saved["status"]), ("1", "UNCHANGED"))
+        self.assertNotIn("resolved_from", saved)
+
     def test_recorded_before_request_obeys_current_automatic_policy(self):
         """Disabling an automatic event takes effect even when it has a saved request."""
         settings = self.config.workflow.sync

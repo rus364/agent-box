@@ -354,8 +354,10 @@ verify the affected tracker text and record recovery with `--reconcile`.
   with recovery evidence beside the original report, diagnostics, event and
   head. A managed run may send an oversized report to the effective scout.
   The summary records the scout route, usage and bounded tool diagnostics.
-  If a read-only failure cannot be summarized, inspection shows REQUIRED
-  and the delivery error while the original stays private.
+  Without a scout, the complete managed report is paged within the provider
+  response bound. Inspection verifies the saved pages against the private
+  report. If a read-only run fails and its report cannot be
+  delivered, inspection still shows REQUIRED and the delivery error.
   Recovery can send only the new file. It gets the full delivery budget,
   and the original stays private if both reports would exceed that budget.
   Both paths checkpoint the private report as RUNNING until the outcome and

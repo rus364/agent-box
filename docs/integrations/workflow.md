@@ -862,7 +862,8 @@ Diagnostics carry allowlisted tool names, actions and codes. They exclude operat
 including task references, and omit journal text, credentials and raw streams.
 Use the separate `confirmed_updates`, `outstanding_updates` and `unconfirmed_write`
 records to find the affected tracker tasks. Use the canonical task ID
-for writes. For each updated description the scoped tool requires a reread
+for writes. A matching description returns `unchanged: true` without a write
+or journal entry. For each updated description the scoped tool requires a reread
 and a confirmed journal comment on that task. If the update reply or a
 reread showed the submitted text, a subsequent edit can surface on another
 read or when posting the comment. Finish the journal once and follow the
@@ -877,7 +878,7 @@ a verified update awaiting its journal (`verified`), or an update whose
 reply and first reread both failed to show the submitted description
 (`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
-such as submitting an unchanged description, permits a corrected write
+such as submitting a stale revision, permits a corrected write
 after rereading that task. If the reread confirms the intended change is
 already present and no write was dispatched, report `Sync: UNCHANGED`.
 An uncertain write requires reconciliation.
@@ -962,15 +963,19 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 
 `workflow.merge_mode` chooses how the parent reaches the base branch. With
 managed worktrees, `finish`, `pr` and `land` find the task checkout from
-anywhere in the Git family. `land inspect` and `land merge` can also route to
+anywhere in the Git family. `finish`, `land`, `sync` and Plan sync writes
+resolve provider ID aliases and report `resolved_from` and `canonical_id`.
+`land inspect` and `land merge` can also route to
 a user-owned checkout holding the unique checked-out branch in the task's namespace.
 
 **GitHub** (default). `ab-pr` opens one pull request for the parent;
 `ab-land` handles CI, comments and unresolved threads, gets current-head
 acceptance and merges with `--match-head-commit`. Branch protection is never
-bypassed. The pull request is found by head and base each time, never stored,
-and agent-box writes no closing keywords into it. With `workflow.auto_push`
-on (default), the parent branch is pushed after each finished subtask.
+bypassed. GitHub identifies the pull request by head and base. With a GitHub
+Projects tracker, `workflow pr` replaces closing keywords with `Refs` in new
+bodies and lists the changes in `body_rewrites`. An existing body with closing
+keywords requires the owner's edit. With `workflow.auto_push` on (default),
+the parent branch is pushed after each finished subtask.
 Parent resume, return from a child and `workflow inspect PARENT` report
 known default-branch drift as advice. The pull request's mergeability,
 branch protection and reviewed scope still determine whether it can land.
@@ -1156,7 +1161,11 @@ that a model complied with these instructions.
 `--output reference` keeps reports up to the reader’s default page size inline. For larger reports
 within the total limit it replaces the `response` (delegate) or `report` (sync) text
 with a reading instruction and adds `response_text` or `report_text` locator metadata.
-When the original exceeded the total limit, these pages contain the labelled scout summary.
+A configured scout summarizes oversized managed reports. Without a scout,
+both output modes page full worker, scout and sync reports up to the 4 MiB
+response bound. Managed reviews use protected pages under the same bound.
+For a delegate delivery failure, use the printed command to read the archive.
+Do not rerun the delegate.
 Each checkout keeps up to 20 original worker and scout replies for seven days. For native Claude and Codex replies, run `result_command` from the launching checkout
 with the unchanged answer on stdin. For MiniMax, run it without stdin in the
 same session to verify the scout and retrieve the final text from its own turn. A fresh local
@@ -1173,8 +1182,9 @@ its original receipt meaning. Read the pages for the report instead of the raw r
 
 **Input size and summaries.** Workflow → Delegation has positive global-only
 settings `text_max_bytes` (65,536) and `text_retention_days` (7). The limit covers
-ordinary stored texts, complete role assignments and managed report deliveries. Required
-task text, role instructions and repository instructions remain exact. Root
+ordinary stored texts, complete role assignments and managed report deliveries
+except for the archived answers described above. Required task text, role
+instructions and repository instructions remain exact. Root
 AGENTS.md/CLAUDE.md imports are collected recursively, counted once and checked
 before launch; missing, symlinked or more than four-hop imports fail explicitly.
 Markdown code spans/blocks are examples, not imports.
@@ -1249,25 +1259,30 @@ guarantee applies to each emitted navigation page. Independent shell commands,
 unrestricted search, arbitrary combined tool calls, lower downstream limits
 and model comprehension are outside that guarantee.
 
-Oversized supplemental notes and captured managed reports get one managed summary
-from the effective scout route. A session `--scout` pin takes precedence over
+The configured scout summarizes oversized supplemental notes and captured
+managed reports once. A session `--scout` pin takes precedence over
 `workflow.scout.models` and its fallbacks. This step can run while preparing
 a native assignment or reconciling a managed result.
-Only the scout may read the oversized source, through temporary bounded pages.
+Only the scout reads the temporary source pages for summarization.
 Each attempt must fetch every complete page in order with `inspect_path`
 using only `entry`. The source is capped at the existing 4 MiB managed-response bound. Its own short
 assignment and final summary obey the normal delivery limit. No recursive summary
-or automatic limit increase is allowed. Empty scout configuration, provider failure,
-an oversized/invalid summary or oversized authoritative input stops delivery.
+or automatic limit increase is allowed. An empty scout list leaves oversized
+supplemental notes for the author to shorten. Provider failure, an oversized
+or invalid summary or oversized authoritative input stops delivery.
 
 A summary is explicitly labelled and carries source size/hash, route and usage
 metadata where returned. Captured originals keep their existing storage/receipt
 meaning. Review verdict and finding bullets and plan sync outcome lines are
 preserved; acceptance/status is derived from the original. Summary accuracy still
 needs judgment: use the original's relevant sections when verifying a claim.
-Inspect and result reads reuse saved summaries. Explicit review reconciliation
-may summarize the original managed report. A verified plan sync recovery
-gets the full delivery budget and may itself need a summary. If the previous
+Inspect and result reads reuse saved summaries. Without a scout, sync also
+saves the page ID so inspect can verify the pages against the original
+without writing files. Missing, expired or changed pages leave the status
+and private report intact and produce `report_delivery_error`.
+Explicit review reconciliation may summarize the original managed report.
+A verified plan sync recovery gets the full delivery budget and may itself
+need a summary or pages. If the previous
 report or its saved summary no longer fits alongside it, the response sets
 `original_report_omitted`. The original stays in the private record.
 Native final answers are exempt from this report guard. The verified MiniMax
@@ -1280,11 +1295,13 @@ a model. Streaming writes read at most limit+1 bytes, so the error may report a
 lower bound. Page references and provider fallback do not reset a delivery budget.
 GitHub review keeps its separate remote size refusal and never receives local paths.
 
-`TEXT_LIMIT_EXCEEDED` or `TEXT_SUMMARY_FAILED` stops the affected delivery. Tell the
-user what could not proceed; preserve originals and never truncate, silently raise
-the setting or split a refused delivery across IDs. An unresolved failure needs the
-user's deliberate limit/scope decision. Defaults and possible scout calls are
-part of the [experimental release policy](../compatibility.md#direct-upgrades).
+On `TEXT_LIMIT_EXCEEDED` or `TEXT_SUMMARY_FAILED` for your own brief, shorten it
+by at least the reported UTF-8 byte count and retry. The available budget accounts
+for required assignment text. If the required text alone exceeds the limit,
+shortening the brief cannot help. Read delivered report pages through the end.
+Preserve originals and never truncate requirements or split a refused delivery
+across IDs. Ask the user only before raising the limit. Defaults and possible
+scout calls are part of the [experimental release policy](../compatibility.md#direct-upgrades).
 
 **Retention and limits of enforcement.** Expiry is fixed at publication; setting
 changes affect new records. Writes and coordinator preparation prune expired owned texts. New local coordinator launches

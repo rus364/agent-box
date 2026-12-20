@@ -39,7 +39,16 @@ def text_store(key):
     return store
 
 
-def check_size(size, settings, label="text", *, lower_bound=False):
+def limit_hint(excess):
+    hint = ("Keep required text and original reports intact. Never split a delivery to bypass the limit. "
+            "Ask the user only before raising workflow.text_max_bytes.")
+    if excess is None:
+        return hint
+    unit = "byte" if excess == 1 else "bytes"
+    return f"For your own brief, cut at least {excess} UTF-8 {unit} and retry. " + hint
+
+
+def check_size(size, settings, label="text", *, lower_bound=False, suggest_cut=False):
     limit = settings.text_max_bytes
     if type(limit) is not int or limit < 1:
         raise AgentBoxError("workflow.text_max_bytes must be a positive integer")
@@ -47,9 +56,7 @@ def check_size(size, settings, label="text", *, lower_bound=False):
         observed = f"at least {size}" if lower_bound else str(size)
         raise AgentBoxError(
             f"TEXT_LIMIT_EXCEEDED: {label}: {observed} UTF-8 bytes; "
-            f"workflow.text_max_bytes={limit}. Stop this delivery and tell the user. "
-            "Do not truncate, raise the limit or split the same text to bypass it; "
-            "the user must decide whether to raise the limit or reduce the assignment's scope.")
+            f"workflow.text_max_bytes={limit}. {limit_hint(size - limit if suggest_cut else None)}")
 
 
 def require_store(config):
@@ -225,17 +232,27 @@ def prepare(config):
 
 def publish(text, config, *, page_bytes=None, protected=False, issuer=None):
     raw = text.encode("utf-8")
-    check_size(len(raw), config.workflow)
+    check_size(len(raw), config.workflow, suggest_cut=True)
     return _publish(raw, config, page_bytes, protected, issuer)
 
 
-def native_answer(raw, config):
-    """Page an already verified native reply. The transcript bound applies before extraction."""
+def full_report_pages(raw, config, *, protected=False):
+    """Without a summary route, completed reports still have the provider response bound."""
+    if len(raw) > config.workflow.text_max_bytes and not config.workflow.models_for("scout", None)[1]:
+        return archived_answer(raw, config, protected=protected)
+
+
+def archived_answer(raw, config, *, protected=False):
+    """Recover a completed delegate's answer without relaxing the assignment limit."""
+    check_answer(raw)
+    return _publish(raw, config, None, protected)
+
+
+def check_answer(raw):
     from .provider_runner import RESPONSE_LIMIT
     if len(raw) > RESPONSE_LIMIT:
-        raise AgentBoxError("Native answer exceeds the transcript bound")
+        raise AgentBoxError(f"Archived answer is {len(raw)} UTF-8 bytes and exceeds the {RESPONSE_LIMIT}-byte response bound")
     raw.decode("utf-8")
-    return _publish(raw, config, None, False)
 
 
 def _publish(raw, config, page_bytes, protected, issuer=None):
@@ -287,9 +304,9 @@ def locate(ident, config):
     return verified_pages(ident, config)[0]
 
 
-def verified_pages(ident, config):
+def verified_pages(ident, config, *, archived=None):
     """Readers comparing delivery receipts need the checked bytes without a second path lookup."""
-    match = IDENTIFIER.fullmatch(ident)
+    match = IDENTIFIER.fullmatch(ident) if isinstance(ident, str) else None
     if not match:
         raise AgentBoxError("Invalid text ID")
     require_store(config)
@@ -299,11 +316,16 @@ def verified_pages(ident, config):
             metadata = metadata_at(record, ident)
             if metadata["expires_at"] <= time.time():
                 raise AgentBoxError(f"Text {ident} has expired; request a new handoff")
-            check_size(metadata["bytes"], config.workflow, f"text {ident}")
-            raw = read_record_file(record, "source.txt", config.workflow.text_max_bytes + 1,
-                                   f"Text {ident} is missing or is not a regular file")
-            check_size(len(raw), config.workflow, f"text {ident}", lower_bound=True)
-            raw.decode("utf-8")
+            if archived is None:
+                check_size(metadata["bytes"], config.workflow, f"text {ident}")
+                raw = read_record_file(record, "source.txt", config.workflow.text_max_bytes + 1,
+                                       f"Text {ident} is missing or is not a regular file")
+                check_size(len(raw), config.workflow, f"text {ident}", lower_bound=True)
+                raw.decode("utf-8")
+            else:
+                # Read-only sync inspection verifies each page against its saved original.
+                check_answer(archived)
+                raw = archived
             if len(raw) != metadata["bytes"] or hashlib.sha256(raw).hexdigest() != metadata["sha256"]:
                 raise AgentBoxError(f"Text {ident} changed; request a new handoff")
             pages = list(page_files(directory, raw, metadata["page_bytes"]))
@@ -325,8 +347,8 @@ def message(artifact):
             "Page boundaries do not remove any requirements. "
             "Do not infer completeness from line counts, combine pages into one tool output, or reopen the original "
             "through an unbounded read. On missing, expired, changed or truncated content, stop and report the "
-            "incomplete delivery to the coordinator. The coordinator must inform the user of size-limit failures; "
-            "never raise the limit or split a refused text to bypass it without the user's decision.")
+            "incomplete delivery to the coordinator. Never split a delivery to bypass the limit. "
+            "Only the user can authorize a limit increase.")
 
 
 def parser():
@@ -347,7 +369,7 @@ def main(argv):
         if args.command == "write":
             check_size(0, config.workflow)
             raw = sys.stdin.buffer.read(config.workflow.text_max_bytes + 1)
-            check_size(len(raw), config.workflow, lower_bound=True)
+            check_size(len(raw), config.workflow, lower_bound=True, suggest_cut=True)
             result = publish(raw.decode("utf-8"), config, page_bytes=args.page_bytes)
         else:
             result = locate(args.id, config)

@@ -99,6 +99,16 @@ class JiraContractTests(unittest.TestCase):
             tracker.comment(task.id, "journal", expected=task)
         self.assertFalse(fixture.writes)
 
+    def test_explicit_zero_clears_an_unrecognized_jira_priority(self):
+        """An unknown priority reads as zero even while the Jira field still holds a value."""
+        tracker, fixture = adapter()
+        fixture.issues["TEST-1"]["fields"]["priority"] = {"name": "Custom"}
+        self.assertEqual(tracker.get("TEST-1").priority, 0)
+        args = cli.parser().parse_args(["update", "TEST-1", "--title", "A task", "--priority", "0"])
+        with patch.object(cli, "context", return_value=(tracker, tracker.binding, Path("/tmp"))):
+            cli.dispatch(args)
+        self.assertEqual(fixture.writes, [("PUT", "/issue/TEST-1", {"fields": {"priority": None}})])
+
     def test_claim_and_checklists_keep_the_portable_workflow_contract(self):
         """A successful claim confirms the actor and state; comments invalidate stale checklist reads."""
         for cloud, user in ((False, "alice"), (True, "cloud-alice")):

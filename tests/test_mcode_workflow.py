@@ -612,8 +612,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
 
         return launch
 
-    def test_bad_tracker_references_leave_no_obligation_under_an_unusable_spelling(self):
-        """A rejected alias, missing issue or malformed lookup must allow a verified canonical edit."""
+    def test_sync_resolves_write_aliases_and_tracks_the_canonical_journal(self):
+        """A qualified ID names one issue through update, verification and comment despite bad lookups."""
         from agent_box.tracker.core import Task
         from agent_box.tracker.github import GitHubAdapter
 
@@ -638,8 +638,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             update = dict(action="update", task="42", text="saved", revision="r")
             with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
                 replies = self.scoped_sync_calls(root, [
-                    ("tracker", get), ("tracker", dict(update, task="owner/repo#42")),
-                    ("tracker", dict(action="comments", task="#42")), ("tracker", dict(update, task="43"))], source="42")
+                    ("tracker", get), ("tracker", dict(action="comments", task="#42")),
+                    ("tracker", dict(update, task="43"))], source="42")
                 self.assertFalse(replies[-1].get("isError"))
                 self.assertEqual(replies[-1]["content"][0]["text"], "Not found")
                 for reply in replies[1:-1]:
@@ -650,15 +650,56 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 self.assertFalse((root / "tracker-attempted").exists())
                 self.assertFalse((root / "tracker-pending").exists())
                 replies = self.scoped_sync_calls(root, [
-                    ("tracker", get), ("tracker", dict(action="comments", task="42")), ("tracker", update),
-                    ("tracker", get), ("tracker", dict(action="comment", task="42", text="verified"))], source="42")
+                    ("tracker", get), ("tracker", dict(action="comments", task="42")),
+                    ("tracker", dict(update, task="owner/repo#42")), ("tracker", get),
+                    ("tracker", dict(action="comment", task="owner/repo#42", text="verified"))], source="42")
             self.assertFalse(any(reply.get("isError") for reply in replies))
+            for reply in (replies[2], replies[4]):
+                payload = json.loads(reply["content"][0]["text"])
+                self.assertEqual((payload["resolved_from"], payload["canonical_id"]), ("owner/repo#42", "42"))
             adapter.comments.assert_called_once_with("42")
+            adapter.comment.assert_called_once_with("42", "verified", expected=task)
             adapter.update.assert_called_once()
             self.assertEqual(role_tools.sync_evidence(root, str),
                              {"confirmed_updates": [{"task": "42", "comment": "73"}]})
             self.assertFalse((root / "tool-failed").exists())
             self.assertEqual(role_tools.read_diagnostics(root), [])
+
+    def test_sync_reread_resolves_a_write_refused_before_alias_resolution(self):
+        """A transient failure requires a matching reread without permanently blocking canonical writes."""
+        from agent_box.tracker.core import Task, TrackerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "42"},
+                            failed=str(root / "failed"))
+            task = Task("42", "p", "title", state="Ready", revision="r", description="saved")
+            adapter = Mock()
+            adapter.subtree.return_value = ["p"]
+            adapter.resolve.return_value = task
+            alias = "owner/repo#42"
+
+            def get(reference):
+                if reference == alias:
+                    raise TrackerError("HTTP 503", "provider", retryable=True)
+                return task
+
+            adapter.get.side_effect = get
+            read = dict(action="get", task="42", canonical_id=True)
+            update = dict(action="update", task="42", revision="r", text="saved")
+            with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
+                role_tools.tracker(root, settings, read)
+                refused = role_tools.tracker(root, settings, dict(update, task=alias))
+                self.assertIn("same reference", refused)
+                role_tools.tracker(root, settings, read)
+                with self.assertRaisesRegex(role_tools.TrackerCheck, "blocked"):
+                    role_tools.tracker(root, settings, update)
+                resolved = role_tools.tracker(root, settings, dict(action="get", task=alias))
+                self.assertEqual(json.loads(resolved)["id"], "42")
+                self.assertTrue(json.loads(role_tools.tracker(root, settings, update))["unchanged"])
+            self.assertFalse(list(root.glob("pending-read-*")))
+            self.assertFalse((root / "tracker-attempted").exists())
+            adapter.update.assert_not_called()
 
     def test_only_vikunja_missing_task_errors_allow_sync_without_a_reread(self):
         """A different 404 or a provider outage still requires a successful retry before writing."""
@@ -716,7 +757,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 adapter.update.assert_not_called()
 
     def test_sync_distinguishes_local_update_refusals_from_lost_adapter_replies(self):
-        """Only a possible write requires a readback, even when the error messages are identical."""
+        """Neither identical text nor a refused write may create a pending journal or mask a lost reply."""
         from agent_box.tracker.core import Task, TrackerError
         for text, revision, dispatched in (("same", "r", False), ("new", "old", False),
                                            ("- [x] extra", "r", False), ("new", "r", True)):
@@ -727,11 +768,14 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 adapter = Mock()
                 adapter.get.return_value = Task("1", "p", "title", state="Ready", revision="r", description="same")
                 adapter.subtree.return_value = ["p"]
-                adapter.update.side_effect = TrackerError("No changes requested")
+                adapter.update.side_effect = TrackerError("Reply lost")
                 with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
                     role_tools.tracker(root, settings, dict(action="get", task="1", canonical_id=True))
-                    args = dict(action="update", task="1", revision=revision, text=text)
-                    if dispatched:
+                    args = dict(action="update", task="01", revision=revision, text=text)
+                    if text == "same":
+                        self.assertIs(json.loads(role_tools.tracker(root, settings, args))["unchanged"], True)
+                        self.assertFalse((root / "tracker-attempted").exists())
+                    elif dispatched:
                         with self.assertRaises(ValueError):
                             role_tools.tracker(root, settings, args)
                     else:
@@ -742,7 +786,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                         self.assertIn("before dispatch", role_tools.tracker(root, settings, args))
                 diagnostics = role_tools.read_diagnostics(root)
                 self.assertEqual([row["code"] for row in diagnostics],
-                                 [] if dispatched else ["tracker_write_refused", "tracker_write_refused"])
+                                 [] if dispatched or text == "same" else ["tracker_write_refused", "tracker_write_refused"])
                 if diagnostics:
                     self.assertTrue(all(row["action"] == "update" for row in diagnostics))
                     self.assertNotIn('"task"', (root / "tool-diagnostics.jsonl").read_text())
@@ -880,8 +924,11 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         adapter.subtree.return_value = ["p"]
         adapter.get.side_effect = lambda ref: task if ref in ("1", "#1") else Task(ref, "p", "parent")
         with patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")):
-            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="42"), self.assertRaisesRegex(AgentBoxError, "canonical"):
-                cli.dispatch(cli.parser().parse_args(["comment", "#1", "--file", "-"]))
+            adapter.comment.return_value = {"id": 7}
+            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="42"), patch.object(cli.sys, "stdin", io.StringIO("note")):
+                result = cli.dispatch(cli.parser().parse_args(["comment", "#1", "--file", "-"]))
+                self.assertEqual((result["resolved_from"], result["canonical_id"]), ("#1", "1"))
+                adapter.comment.assert_called_once_with("1", "note", expected=task)
             for scope, state, allowed in (("42", "Ready", True), ("", "Ready", True), ("2", "Ready", False),
                                           ("42", "Done", False), ("", "Unknown", False)):
                 task.state = state

@@ -40,6 +40,53 @@ class TrackerWorkflowTests(unittest.TestCase):
                     self.assertEqual(cli.main(["claim", "1", "--resume"]), 0)
                 self.assertEqual(json.loads(output.getvalue()), replace(task, state="In progress").to_dict())
 
+    def test_in_progress_runs_claim_without_bypassing_readiness_or_ownership(self):
+        """State must assign eligible work and leave an ineligible batch untouched."""
+        from agent_box import workflow_state
+        from agent_box.tracker import cli
+
+        ready = self.core().Task("1", BINDING.project, "Work", state="Ready")
+        tasks = {"1": ready, "2": replace(ready, id="2", assignees=["8"])}
+        adapter = Mock()
+        adapter.get.side_effect = tasks.__getitem__
+        adapter.identity.return_value = {"id": 7}
+        adapter.subtree.return_value = [BINDING.project]
+        adapter.update.side_effect = lambda current, fields: replace(current, **fields)
+        adapter.set_state.side_effect = lambda current, state: replace(current, state=state)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(cli, "context", return_value=(adapter, BINDING, Path(tmp))), \
+                patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"):
+            with self.assertRaisesRegex(cli.TrackerError, "another user"):
+                cli.dispatch(cli.parser().parse_args(["state", "1", "2", "In progress"]))
+            ready.blockers = ["2"]
+            with self.assertRaisesRegex(cli.TrackerError, "Dependency 2"):
+                cli.dispatch(cli.parser().parse_args(["state", "1", "In progress"]))
+            for state in ("In progress", "In review"):
+                tasks["2"] = replace(ready, id="2", state=state, assignees=["7"], blockers=[])
+                with self.assertRaisesRegex(cli.TrackerError, f"already {state}.*agent-box tracker claim 2 --resume"):
+                    cli.dispatch(cli.parser().parse_args(["state", "2", "In progress"]))
+            adapter.update.assert_not_called()
+            adapter.set_state.assert_not_called()
+            ready.blockers = []
+            row, = cli.dispatch(cli.parser().parse_args(["state", "1", "In progress"]))
+            self.assertEqual((row["action"], row["state"], row["assignees"]), ("claim", "In progress", ["7"]))
+            adapter.update.assert_called_once_with(ready, {"assignees": ["7"]})
+
+    def test_active_work_without_sole_ownership_never_suggests_resume(self):
+        """Resuming cannot take over an unassigned task or another user's work."""
+        core = self.core()
+        adapter = Mock()
+        adapter.identity.return_value = {"id": 7}
+        for owners in ([], ["8"], ["7", "8"]):
+            adapter.get.return_value = core.Task("2", "p", "Work", state="In progress", assignees=owners)
+            for resume in (False, True):
+                with self.subTest(owners=owners, resume=resume), self.assertRaisesRegex(
+                        core.TrackerError, "Inspect ownership before taking over") as refused:
+                    core.claim(adapter, "2", resume=resume)
+                self.assertNotIn("--resume", str(refused.exception))
+        adapter.update.assert_not_called()
+        adapter.set_state.assert_not_called()
+
     def configure_tracker(self, *, workflow_enabled):
         from agent_box.config import Config
         from agent_box.repo_binding import Binding

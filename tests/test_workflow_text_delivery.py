@@ -42,31 +42,35 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.addCleanup(usage.stop)
 
     def test_all_assignment_routes_refuse_before_launch_pages_or_round_reservation(self):
-        """A limit on a final page alone would still expose oversized assignments and spend money."""
+        """An empty brief cannot shrink mandatory inputs or justify a paid launch."""
         self.config.workflow.text_max_bytes = 64
         for command in (("delegate", "1", "--role", "worker", "--brief", str(self.review_brief)),
                         ("delegate", "1", "--role", "scout", "--brief", str(self.review_brief)),
                         ("review", "1"), ("sync", "1")):
             for native in ((), ("--native",)):
                 with self.subTest(command=command, native=native), patch.object(workflow, "run") as run:
-                    with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*tell the user"):
+                    with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*UTF-8 bytes.*text_max_bytes=64") as error:
                         self.run_workflow(*command, *native)
+                    self.assertNotIn("cut at least", str(error.exception))
                     run.assert_not_called()
                     self.assertFalse(text_delivery.WORKFLOW_TEXTS.exists())
                     self.assertFalse(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
                     self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
-    def test_scoped_prompt_size_failure_never_reserves_review_or_sync(self):
-        """The opening reviewer and sync agent need scoped tools even without MiniMax as primary."""
+    def test_scoped_prompt_overflow_stops_before_launch_without_a_brief_cut(self):
+        """Required tool instructions can exceed the budget even when the caller supplies no notes."""
         selected = dict(candidate("codex", "fixture", "high"),
                         fallbacks=[candidate("mcode", "minimax/MiniMax-M3", "default")])
         with (patch.object(workflow, "candidates", return_value=selected),
               patch.object(workflow, "preflight"), patch.object(workflow, "run") as run,
               patch("agent_box.role_tools.role_prompt", return_value="ü" * 33000)):
             before = workflow.read_review_state(self.root, BINDING, self.task)
-            for command in ("review", "sync"):
-                with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*codex"):
-                    self.run_workflow(command, "1", "--managed")
+            commands = (("review", "1"), ("sync", "1"),
+                        ("delegate", "1", "--role", "worker", "--write-path", ".", "--brief", str(self.review_brief)))
+            for command in commands:
+                with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*codex") as error:
+                    self.run_workflow(*command, "--managed")
+                self.assertNotIn("cut at least", str(error.exception))
                 run.assert_not_called()
                 self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task), before)
                 self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
@@ -81,8 +85,9 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.task.description += "T"
         for flags in ((), ("--native",)):
             with self.subTest(flags=flags), patch.object(workflow, "run") as run:
-                with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including evidence"):
+                with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including evidence") as error:
                     self.run_workflow("review", "1", *flags)
+                self.assertNotIn("cut at least", str(error.exception))
                 run.assert_not_called()
                 self.assertFalse(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
 
@@ -124,22 +129,35 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 self.assertEqual(result["response"], report)
                 self.assertNotIn("response_text", result)
 
-    def test_refused_managed_reports_are_saved_without_inline_prefix_or_readable_locator(self):
-        """Refusing consumption must preserve diagnostics without rerunning the paid provider."""
-        report = "SENSITIVE_REPORT_PREFIX" + "x" * 65536
+    def test_reference_pages_a_long_summary_and_retains_the_oversized_report(self):
+        """A summary can still overflow the reader even when it fits the delivery limit."""
+        report = "Original evidence. " * 4000
+        summary = "Verified finding. " * 300
+        with patch.object(workflow, "run", side_effect=[report, summary]):
+            result = self.run_workflow("delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
+                                       "--managed", "--output", "reference")
+        self.assertGreater(result["response_text"]["pages"], 1)
+        self.assertTrue(delivered_bytes(result["response_text"]).endswith(summary.encode()))
+        self.assertEqual(Path(result["response_path"]).read_text(), report)
+
+    def test_oversized_worker_answer_without_a_scout_is_paged_once_in_both_output_modes(self):
+        """A completed worker's last byte must be recoverable without another paid run."""
+        report = "!" + "é" * 32768
         self.config.workflow.scout.models = []
         for mode in ("inline", "reference"):
-            with patch.object(workflow, "run", return_value=report) as run, \
-                    contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
+            with (self.subTest(mode=mode), patch.object(workflow, "run", return_value=report) as run,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout,
+                  contextlib.redirect_stderr(io.StringIO()) as stderr):
                 code = workflow.main(["delegate", "1", "--role", "worker", "--brief", str(self.review_brief),
-                                      "--output", mode])
-            self.assertEqual(code, 2)
-            self.assertIn("TEXT_LIMIT_EXCEEDED", stdout.getvalue())
-            self.assertNotIn("SENSITIVE_REPORT_PREFIX", stdout.getvalue())
-            self.assertNotIn("response_path", stdout.getvalue())
-            run.assert_called_once()
-        self.assertTrue(any(p.read_text() == report for p in workflow.WORKFLOW_STATE.rglob("*.md")))
-        self.assertFalse(list(text_delivery.WORKFLOW_TEXTS.glob("*/page-*.txt")))
+                                      "--managed", "--output", mode])
+                self.assertEqual(code, 0)
+                run.assert_called_once()
+                result = json.loads(stderr.getvalue())
+                pages = result["response_text"]
+                self.assertEqual(stdout.getvalue().strip(), text_delivery.message(pages))
+                self.assertEqual(delivered_bytes(pages), report.encode())
+                self.assertEqual(Path(result["response_path"]).read_bytes(), report.encode())
+                self.assertNotIn("summary", result)
 
     def test_fallback_reuses_exact_prepared_input_and_preparation_prunes_expired_records(self):
         """Changing provider cannot reset a delivery's budget or postpone cleanup forever."""
@@ -152,43 +170,63 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertEqual(run.call_args_list[0].args[3], run.call_args_list[1].args[3])
         self.assertFalse(Path(old["path"]).exists())
 
-    def test_managed_review_refusal_survives_result_lookup_without_destroying_the_receipt(self):
-        """A fresh result and a recovery lookup must enforce the same consumption boundary."""
-        report = "Verdict: PASS\n" + "x" * 65536
+    def test_oversized_review_without_a_scout_applies_the_full_answer_once(self):
+        """Findings and the verdict beyond the delivery limit still govern the original round."""
+        report = "x" * 65536 + "\n\nVerdict: NEEDS_WORK\n- [HIGH] change.py:1 — Preserve the boundary.\n"
         self.config.workflow.scout.models = []
-        with patch.object(workflow, "run", return_value=answer(report)):
-            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*reviewer report"):
-                self.run_workflow("review", "1", "--managed")
-        state = workflow.read_review_state(self.root, BINDING, self.task)
-        self.assertEqual(state["used"], 1)
-        self.assertEqual(state["results"][-1]["status"], "saved")
-        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
-            self.run_workflow("review-result", "1")
-        self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
-        self.config.workflow.text_max_bytes = 131072
-        result = self.run_workflow("review-result", "1", "--reconcile")
-        self.assertEqual(json.loads(Path(result["result_path"]).read_text())["output"]["report"]["text"], report)
+        with patch.object(workflow, "run", return_value=answer(report)) as run:
+            launched = self.run_workflow("review", "1", "--managed")
+            lookup = self.run_workflow("review-result", "1")
+            reconciled = self.run_workflow("review-result", "1", "--reconcile")
+        run.assert_called_once()
+        for result in (launched, lookup, reconciled):
+            self.assertEqual(result["reconciliation"]["status"], "applied")
+            self.assertEqual(result["verdict"], "NEEDS_WORK")
+            self.assertEqual(result["findings"], {"HIGH": 1})
+            self.assertNotIn("summary", result)
+            self.assertEqual(delivered_bytes(result["report_text"]), report.encode())
+        saved = json.loads(Path(launched["result_path"]).read_text())
+        self.assertEqual(saved["output"]["report"]["text"], report)
+        self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task)["used"], 1)
+        review = workflow.read_evidence(self.root, self.task)["review"]
+        self.assertEqual((review["round"], review["verdict"]), (launched["round"], "NEEDS_WORK"))
+
+    def test_oversized_review_cannot_accept_a_new_head(self):
+        """The original PASS remains readable after a scope change without accepting unrelated commits."""
+        report = "x" * 65536 + "\n\nVerdict: PASS\n"
+        self.config.workflow.scout.models = []
+
+        def review(*args, **kwargs):
+            workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "new head")
+            return answer(report)
+
+        with patch.object(workflow, "run", side_effect=review):
+            result = self.run_workflow("review", "1", "--managed")
+        self.assertEqual(result["reconciliation"]["status"], "stale")
         self.assertEqual(delivered_bytes(result["report_text"]), report.encode())
-        self.assertEqual(result["reconciliation"]["status"], "applied")
+        self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
 
     def test_long_managed_review_report_and_lookup_use_protected_pages(self):
         """A coordinator can write handoffs but cannot replace the review findings it is told to read."""
         store = workflow.WORKFLOW_STATE
         handoff = store / "workspaces" / workflow_state.repository_key(self.root)
         handoff.mkdir(parents=True)
-        report = "Verdict: PASS\n" + "checked\n" * 700
-        with patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(handoff)}), contextlib.chdir(self.root), \
-                patch.object(workflow, "run", return_value=answer(report)):
-            self.assertIsNotNone(workflow_state.checkout_key())
-            launched = self.run_workflow("review", "1", "--managed")
-            looked_up = self.run_workflow("review-result", "1")
-        for result in (launched, looked_up):
-            pages = result["report_text"]
-            self.assertTrue(Path(pages["path"]).is_relative_to(text_delivery.WORKFLOW_TEXTS))
-            self.assertEqual(delivered_bytes(pages), report.encode())
+        self.config.workflow.scout.models = []
+        for repetitions in (700, 8300):
+            report = "Verdict: PASS\n" + "checked\n" * repetitions
+            with (self.subTest(repetitions=repetitions), contextlib.chdir(self.root),
+                  patch.dict(os.environ, {workflow_state.HANDOFF_DIR_ENV: str(handoff)}),
+                  patch.object(workflow, "run", return_value=answer(report))):
+                self.assertIsNotNone(workflow_state.checkout_key())
+                launched = self.run_workflow("review", "1", "--managed")
+                looked_up = self.run_workflow("review-result", "1")
+                for result in (launched, looked_up):
+                    pages = result["report_text"]
+                    self.assertTrue(Path(pages["path"]).is_relative_to(text_delivery.WORKFLOW_TEXTS))
+                    self.assertEqual(delivered_bytes(pages), report.encode())
 
-    def test_sync_reference_and_overflow_keep_the_saved_report_and_partial_write_status(self):
-        """The sync agent may have written tasks before output refusal; never disguise it as safe retry."""
+    def test_sync_reference_pages_long_reports_without_changing_the_receipt(self):
+        """Reference output must retain the exact report for later recovery."""
         report = "日本語" * 700 + "\nSync: UNCHANGED\n"
         with patch.object(workflow, "run", return_value=report), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -196,28 +234,41 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         result = json.loads(stdout.getvalue())
         self.assertEqual(delivered_bytes(result["report_text"]), report.encode())
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], report)
-        oversized = "x" * 65536 + "\nSync: UPDATED\n"
-        self.config.workflow.scout.models = []
-        with patch.object(workflow, "run", return_value=oversized):
-            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED") as refusal:
-                self.run_workflow("sync", "1")
-        for detail in ("Tracker writes may have completed", "plan_sync.last_result",
-                       "agent-box workflow sync 1 --reconcile FILE"):
-            self.assertIn(detail, str(refusal.exception))
-        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
-        self.assertEqual(saved["status"], "ERROR")
-        self.assertEqual(saved["report"], oversized)
-        with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
-            self.run_workflow("inspect", "1")
 
-    def test_verified_sync_recovery_takes_priority_over_a_refused_managed_report(self):
-        """A refused original is private evidence, not a prerequisite for closing uncertain writes."""
-        original = "原" * 22000 + "\nSync: UPDATED\n"
+    def test_oversized_sync_without_a_scout_is_paged_and_inspectable_in_both_output_modes(self):
+        """A final outcome beyond the limit must not trigger another writer or a paid lookup."""
+        report = "原" * 22000 + "\nSync: UPDATED\n"
+        self.config.workflow.scout.models = []
+        for mode in ("inline", "reference"):
+            with self.subTest(mode=mode), patch.object(workflow, "run", return_value=report) as run, \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(workflow.main(["sync", "1", "--managed", "--output", mode]), 0)
+                result = json.loads(stdout.getvalue())
+                with patch.object(text_delivery, "_publish", side_effect=AssertionError("inspect wrote pages")):
+                    inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+                run.assert_called_once()
+                self.assertEqual(inspected, result)
+                self.assertEqual(result["status"], "UPDATED")
+                self.assertNotIn("summary", result)
+                self.assertEqual(result["report"], text_delivery.message(result["report_text"]))
+                self.assertEqual(delivered_bytes(result["report_text"]), report.encode())
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual((saved["status"], saved["report"]), ("UPDATED", report))
+
+    def test_verified_sync_recovery_takes_priority_over_a_malformed_paged_original(self):
+        """A second outcome beyond the limit must block replay until the coordinator checks writes."""
+        original = "Sync: UPDATED\n" + "原" * 22000 + "\nSync: UNCHANGED\n"
         recovery = "Verified the affected tasks.\nSync: UPDATED\n"
         self.config.workflow.scout.models = []
-        with patch.object(workflow, "run", return_value=original), self.assertRaisesRegex(
-                AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
-            self.run_workflow("sync", "1")
+        with patch.object(workflow, "run", return_value=original) as run:
+            with self.assertRaisesRegex(AgentBoxError, "multiple Sync lines"):
+                self.run_workflow("sync", "1")
+            failed = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+            self.assertEqual(failed["status"], "ERROR")
+            self.assertEqual(delivered_bytes(failed["report_text"]), original.encode())
+            with self.assertRaisesRegex(AgentBoxError, "--reconcile FILE"):
+                self.run_workflow("sync", "1")
+            run.assert_called_once()
         self.report.write_text(recovery)
         with patch.object(workflow, "run") as run:
             result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
@@ -231,6 +282,43 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual((saved["report"], saved["reconciliation"]["report"]), (original, recovery))
         self.assertNotIn("original_report_omitted", saved)
+
+    def test_sync_recovery_without_a_scout_still_obeys_the_response_bound(self):
+        """A local recovery file cannot use paging to publish an unbounded report or release the replay guard."""
+        self.config.workflow.scout.models = []
+        plan_sync.save(self.root, self.task, self.sync_scope, {"status": "ERROR", "backend": "managed"})
+        recovery = "x" * 65536 + "\nSync: UPDATED\n"
+        self.report.write_text(recovery)
+        with patch.object(provider_runner, "RESPONSE_LIMIT", 65536), patch.object(workflow, "run") as run:
+            with self.assertRaisesRegex(AgentBoxError, "65536-byte response bound"):
+                self.run_workflow("sync", "1", "--reconcile", str(self.report))
+            run.assert_not_called()
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual(saved["status"], "ERROR")
+        self.assertEqual(saved["reconciliation"]["report"], recovery)
+        self.assertFalse(text_delivery.WORKFLOW_TEXTS.exists())
+
+    def test_paged_sync_recovery_survives_missing_pages_without_replaying_writes(self):
+        """A damaged handoff cannot revoke a verified recovery or expose a partial report."""
+        self.config.workflow.scout.models = []
+        plan_sync.save(self.root, self.task, self.sync_scope,
+                       {"status": "ERROR", "backend": "managed", "report": "partial"})
+        recovery = "Checked affected tasks. " * 3000 + "\nSync: UPDATED\n"
+        self.report.write_text(recovery)
+        with patch.object(workflow, "run") as run:
+            result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
+            self.assertTrue(result["original_report_omitted"])
+            pages = result["reconciliation"]["report_text"]
+            self.assertEqual(delivered_bytes(pages), recovery.encode())
+            Path(pages["path"]).unlink()
+            inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+        run.assert_not_called()
+        self.assertEqual(inspected["status"], "UPDATED")
+        self.assertIn("report_delivery_error", inspected["reconciliation"])
+        self.assertNotIn("report_text", inspected["reconciliation"])
+        self.assertNotIn("report", inspected["reconciliation"])
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual(saved["reconciliation"]["report"], recovery)
 
     def test_interrupted_sync_delivery_cannot_release_the_replay_guard(self):
         """A scout may die after tracker writes or their verification, before returning a summary."""
@@ -458,8 +546,9 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                         ("sync", "1")):
             for flags in ((), ("--native",)):
                 with self.subTest(command=command, flags=flags), patch.object(workflow, "run") as run:
-                    with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including imports"):
+                    with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including imports") as error:
                         self.run_workflow(*command, *flags)
+                    self.assertNotIn("cut at least", str(error.exception))
                     run.assert_not_called()
         self.assertFalse(list(text_delivery.WORKFLOW_TEXTS.glob("*/page-*.txt")))
         opened = self.native_round()
@@ -563,6 +652,33 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "symlinked"):
             workflow.repository_instruction_evidence(self.root, self.config.workflow)
 
+    def test_brief_reduction_accounts_for_required_text_and_utf8_bytes(self):
+        """The stated cut must make the same assignment fit without changing its requirements or limit."""
+        self.config.workflow.scout.models = []
+        brief = "é" * 35000
+        self.review_brief.write_text(brief)
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
+        with patch.object(workflow, "run", return_value="Done") as run:
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*70000.*text_max_bytes=65536") as error:
+                self.run_workflow(*args)
+            run.assert_not_called()
+            cut = int(re.search(r"cut at least (\d+) UTF-8 bytes", str(error.exception))[1])
+            self.assertGreater(cut, 70000 - 65536)
+            self.assertNotIn("tell the user", str(error.exception))
+            self.review_brief.write_text("x" * (70000 - cut))
+            self.assertEqual(self.run_workflow(*args)["response"], "Done")
+            self.assertEqual(len(run.call_args.args[3].encode()), 65536)
+
+    def test_no_brief_cut_when_required_text_leaves_zero_bytes(self):
+        """A worker needs a nonempty brief, so deleting the whole brief cannot fix this limit."""
+        self.config.workflow.scout.models = []
+        with patch.object(workflow, "run") as run:
+            with self.assertRaisesRegex(AgentBoxError, "delivery budget=0") as error:
+                text_summary.compact("brief", self.config, self.root, label="assignment notes",
+                                     budget=0, suggest_cut=True)
+        run.assert_not_called()
+        self.assertNotIn("cut at least", str(error.exception))
+
     def test_scout_compacts_only_notes_and_preserves_native_managed_assignment_parity(self):
         """Large supplemental notes must not replace authoritative requirements or leak into the target prompt."""
         source = "Long supplemental notes. " * 4000
@@ -605,6 +721,14 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             package = workflow.review_evidence_path(self.root, self.task.id, opened["round"])
             self.assertEqual(delivered_bytes(artifact), (package / "handoff.txt").read_bytes())
             self.native_result()
+
+    def test_review_brief_above_the_scout_bound_reports_the_whole_excess(self):
+        """The bounded read sees only one excess byte while the author needs the full reduction."""
+        self.review_brief.write_text("é" * 1000)
+        with patch.object(provider_runner, "RESPONSE_LIMIT", 1500), patch.object(workflow, "run") as run:
+            with self.assertRaisesRegex(AgentBoxError, "review notes: 2000 UTF-8 bytes.*1500-byte.*cut at least 500"):
+                self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
+            run.assert_not_called()
 
     def test_changed_review_notes_are_refused_before_the_scout_receives_them(self):
         """A summary provider must receive only bytes that match the prepared review package."""
@@ -767,8 +891,10 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             for summary in (verdict, verdict + "\n" + finding.replace(":7", ":8"),
                             verdict + "\n" + finding + "\n- [LOW] extra.py:1 — Invented.", finding):
                 with self.subTest(role=role, summary=summary), patch.object(workflow, "run", side_effect=[report, summary]) as run:
-                    with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
+                    with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED") as refusal:
                         self.run_workflow(*args)
+                    self.assertNotIn("cut at least", str(refusal.exception))
+                    self.assertIn("less -- ", str(refusal.exception))
                 self.assertEqual(run.call_count, 2)
             with patch.object(workflow, "run", side_effect=[report, verdict + "\n" + finding + "\nEvidence retained."]) as run:
                 result = self.run_workflow(*args)
@@ -908,9 +1034,8 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
             launch.assert_called_once()
         self.assertEqual(inspected["status"], "REQUIRED")
-        self.assertTrue(inspected["original_report_omitted"])
-        self.assertIn("TEXT_LIMIT_EXCEEDED", inspected["report_delivery_error"])
-        self.assertNotIn("report", inspected)
+        self.assertEqual(delivered_bytes(inspected["report_text"]), original.encode())
+        self.assertNotIn("report_delivery_error", inspected)
         self.assertNotIn("summary", inspected)
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], original)
 

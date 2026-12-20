@@ -19,8 +19,8 @@ from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_setup
 from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
-                   InvalidTaskReference, Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
-                   root_task, set_checkboxes, sync_progress, task_context)
+                   InvalidTaskReference, Task, TrackerError, check_claim, checkboxes, claim, error_detail, evidence_fields,
+                   ready_tasks, root_task, set_checkboxes, sync_progress, task_context)
 from .registry import make_adapter
 
 
@@ -78,7 +78,7 @@ def parser():
                        "checklist": "Read the task revision and its checklist indices and text",
                        "claim": "Claim an eligible task and enter In progress",
                        "update": "Update selected task fields",
-                       "state": "Move one or more tasks to a lifecycle state",
+                       "state": "Move tasks to a lifecycle state (In progress runs claim outside staging)",
                        "check": "Check or uncheck checklist items in one write",
                        "comment": "Append a human journal comment from a file or stdin",
                        "tier": "Set the task's execution tier",
@@ -354,6 +354,29 @@ def sync_task(adapter, binding, args):
     return read(resolved.id)
 
 
+def claim_tasks(root, adapter, tasks, *, resume=False):
+    from ..workflow_state import lock, task_lock
+
+    by_id = {task.id: task for task in tasks}
+    with ExitStack() as reservation:
+        # A tracker-only box can outlive a host workflow change. Reserve the same
+        # family locks as workflow, including every target of a batch start.
+        locks = ([task_lock(root, task_id, "claim") for task_id in by_id] if _in_git_checkout(root)
+                 else [lock(root, "claim")])
+        for guard in locks:
+            try:
+                reservation.enter_context(guard)
+            except OSError as exc:
+                if not isinstance(exc, PermissionError) and exc.errno not in (errno.EROFS, errno.EACCES):
+                    raise
+                # Tracker-side claim checks still apply when the sandbox denies local storage.
+        if len(by_id) > 1:
+            user = str(adapter.identity()["id"])
+            for task in by_id.values():
+                check_claim(task, user, adapter.get, resume)
+        return [claim(adapter, task_id, resume)[0] for task_id in by_id]
+
+
 def dispatch(args):
     if "AGENT_BOX_SYNC_PARENT" in os.environ:
         if (args.adoption or args.provider or args.command not in {"get", "comments", "search", "comment", "update"}
@@ -563,14 +586,24 @@ def dispatch(args):
                                "Relations must stay inside the repository binding", "conflict")
     # Check the same resolved task the write will use. An earlier get could
     # resolve a different reference or miss a state or parent change.
-    if "AGENT_BOX_SYNC_PARENT" in os.environ and args.command in {"comment", "update"}:
+    resolution = {}
+    digest = None
+    if sync and args.command in {"comment", "update"}:
         parent = os.environ["AGENT_BOX_SYNC_PARENT"]
         is_open = task.state in STATES and task.state != "Done" or task.state == "Unknown" and task.open_confirmed
         if (not binding or not is_open
                 or parent and root_task(task, adapter.get).id != parent):
             raise SyncScopeError("Plan sync requires an open task in the assigned scope", "conflict")
         if task.id != args.task:
-            raise InvalidTaskReference(args.task, "Plan sync writes require the canonical task ID from get", "conflict")
+            resolution = {"resolved_from": args.task, "canonical_id": task.id}
+            args.resolution = resolution
+        if "AGENT_BOX_SYNC_JOURNALS" in os.environ:
+            journals = json.loads(os.environ["AGENT_BOX_SYNC_JOURNALS"])
+            digest = journals.get(task.id)
+            if args.command == "update" and task.id in journals:
+                raise TrackerError("Verify and journal the previous update first", "conflict")
+            if args.command == "comment" and not digest:
+                raise TrackerError("Verify the updated task before journaling", "conflict")
     if args.command == "get":
         if args.canonical_id and task.id != args.task:
             raise TrackerError("Use the exact canonical task ID", "conflict")
@@ -583,20 +616,7 @@ def dispatch(args):
                 "items": [{key: item[key] for key in ("index", "checked", "text")}
                           for item in checkboxes(task.description)]}
     if args.command == "claim":
-        from ..workflow_state import lock, task_lock
-
-        with ExitStack() as reservation:
-            # A box can keep a tracker-only snapshot after workflow is enabled on the host,
-            # so a Git claim always meets workflow on the family task lock.
-            try:
-                reservation.enter_context(task_lock(root, task.id, "claim") if _in_git_checkout(root)
-                                          else lock(root, "claim"))
-            except OSError as exc:
-                if not isinstance(exc, PermissionError) and exc.errno not in (errno.EROFS, errno.EACCES):
-                    raise
-                # Tracker-side claim checks still apply when the sandbox denies local storage.
-            task, _ = claim(adapter, task.id, args.resume)
-            return task
+        return claim_tasks(root, adapter, tasks, resume=args.resume)[0]
     if args.command in {"update", "check"}:
         from ..workflow_state import description_update_lock
 
@@ -625,18 +645,19 @@ def dispatch(args):
                     raise TrackerError("Refusing to replace the description with empty text; nothing was written")
                 if sync and sync_progress(fields["description"]) != sync_progress(task.description):
                     raise TrackerError("Plan sync must preserve checklist progress and completed requirements", "conflict")
-                if fields["description"] == task.description:
-                    del fields["description"]
             if not fields:
-                raise TrackerError("No changes requested")
+                raise TrackerError("Specify --title, --description-file or --priority to update a task")
+            # Jira reads unknown priorities as 0, but writing 0 clears the field.
+            changes = {key: value for key, value in fields.items() if key == "priority" or value != getattr(task, key)}
+            if not changes:
+                return {**task.to_dict(), "unchanged": True, **resolution}
             args.adapter_called = True
-            return adapter.update(task, fields)
+            updated = adapter.update(task, changes)
+            return {**updated.to_dict(), **resolution} if resolution else updated
     if args.command == "state":
         if args.reason is not None and (not args.reason.strip() or args.state != "Done"):
             raise TrackerError("A reason records closing a task without implementation; "
                                "it belongs to Done and must say something")
-        if args.state == "In progress" and not args.adoption:
-            raise TrackerError("Use agent-box tracker claim to assign and start a task")
         # Everything this command can see is judged before the first task moves:
         # a batch that stops halfway leaves the user reconstructing what it did.
         # Resolving each board here is what the move would do anyway, so a board
@@ -645,6 +666,9 @@ def dispatch(args):
         # answer as a misconfigured column and mislabel a retryable failure.
         for project in sorted({found.project for found in tasks}):
             adapter.board(project)
+        if args.state == "In progress" and not args.adoption:
+            return [{**started.to_dict(full=False), "action": "claim"}
+                    for started in claim_tasks(root, adapter, tasks)]
         for found in tasks if args.state == "Done" else []:
             if args.adoption:
                 if found.state != "Done":
@@ -678,7 +702,8 @@ def dispatch(args):
         if not sync:
             return adapter.comment(task.id, text)
         result = adapter.comment(task.id, text, expected=task)
-        digest = os.environ.get("AGENT_BOX_SYNC_DIGEST")
+        if resolution:
+            result = {**result, **resolution}
         if digest is not None and hashlib.sha256(task.description.encode()).hexdigest() != digest:
             return {**result, "hint": DESCRIPTION_CHANGED_HINT}
         return result
@@ -720,6 +745,7 @@ def main(argv):
         if (args and args.command in {"update", "comment"} and "AGENT_BOX_SYNC_PARENT" in os.environ
                 and (exc.write_refused or not getattr(args, "adapter_called", False))):
             detail["write_dispatched"] = False
+            detail.update(getattr(args, "resolution", {}))
             if isinstance(exc, SyncScopeError):
                 detail["outside_sync_scope"] = True
         if (isinstance(exc, InvalidTaskReference) and "AGENT_BOX_SYNC_PARENT" in os.environ
