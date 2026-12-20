@@ -2564,6 +2564,8 @@ print(json.dumps(dict(type="turn.completed")))
         # A partial answer file still leaves the reviewer's outage visible for fallback.
         self.assertEqual(self.fail_response(clean_trace, code=1, route=route, result=b"partial work").category,
                          "unavailable")
+        timeout = clean_trace.replace(b"503 Service Unavailable", b"408 Request Timeout")
+        self.assertEqual(self.fail_response(timeout, code=1, route=route, result=b"partial work").category, "timeout")
 
     def test_delegate_answers_are_the_final_markdown_message_without_a_schema(self):
         """A worker or scout answer is returned as written; only an empty or missing answer fails."""

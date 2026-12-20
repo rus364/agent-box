@@ -1131,7 +1131,7 @@ def codex_final_message(stream):
         invalid("response", "response is not valid UTF-8")
 
 
-def codex_failure_category(event):
+def codex_failure_category(event, table=HTTP_REJECTIONS):
     """A failed turn can identify the provider error even after a read-only tool call."""
     if event.get("type") != "turn.failed" or not isinstance(event.get("error"), dict):
         return None
@@ -1140,7 +1140,7 @@ def codex_failure_category(event):
         return None
     status = re.match(r"(?:unexpected status |exceeded retry limit, last status: )(\d{3})\b", message)
     if status:
-        return HTTP_REJECTIONS.get(int(status[1]))
+        return table.get(int(status[1]))
     # Codex replaces some HTTP errors with its own terminal message.
     if message.startswith(("You’ve hit your usage limit.", "You've hit your usage limit.")):
         return "quota"
@@ -1222,7 +1222,8 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     if not complete:
         totals.pop("total_tokens", None)
     counters = response_metadata({"usage": totals or None})
-    if category := codex_failure_category(event):
+    # Only reviewers act on a terminal failure, so it uses their mapping.
+    if category := codex_failure_category(event, REVIEWER_HTTP):
         counters["terminal_failure"] = category
     for name, read_only in active.values():
         note_tool_issue(issues, "operation_incomplete", name)

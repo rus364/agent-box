@@ -518,7 +518,7 @@ def require_review_budget(task, budget):
     if budget["failures"] >= REVIEW_FAILURE_LIMIT:
         raise AgentBoxError(
             f"Review stopped: {budget['failures']} rounds in a row returned invalid answers; the user must decide. "
-            f"Managed rounds keep their streams for workflow review-result {task.id}; after the user's decision run "
+            f"Inspect retained streams, if any, with workflow review-result {task.id}; after the user's decision run "
             f"workflow review-budget {task.id} --reason TEXT")
 
 

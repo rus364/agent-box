@@ -222,7 +222,8 @@ class MiniMaxTests(unittest.TestCase):
     def test_upstream_status_is_diagnostic_only_even_on_an_empty_turn(self):
         """Runtime strings may include upstream text. They never establish safe replay."""
         model = {"modelId": "fixture"}
-        for code, category in ((401, "authentication"), (429, "quota"), (404, "model-unavailable"), (500, "unavailable")):
+        for code, category in ((401, "authentication"), (429, "quota"), (404, "model-unavailable"), (500, "unavailable"),
+                               (408, "timeout")):
             rows = events(model, "")[:3]
             error = dict(category="runtime", message=f"BYOK provider custom_provider:lab upstream error: {code} secret")
             identity = {k: v for k, v in rows[0].items() if k not in ("type", "sequence")}

@@ -4,7 +4,7 @@ import re
 from .mcode_launch import DENIED_BUILTINS
 from .role_tools import read_only_call
 from .provider_runner import (
-    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
+    REVIEWER_HTTP, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
     tool_failure_reason, unverified_write,
 )
 
@@ -43,7 +43,8 @@ def failure_category(status, error, code):
     if isinstance(message, str):
         match = re.match(r"BYOK provider [^ ]+ upstream error: (\d{3})\b", message)
         if match:
-            return HTTP_REJECTIONS.get(int(match[1]), "provider-error")
+            # Text never proves a pre-work rejection, so 408 as timeout cannot enable a retry.
+            return REVIEWER_HTTP.get(int(match[1]), "provider-error")
         if message.startswith('Model "') and '" is not available for the "' in message:
             return "model-unavailable"
     return "provider-error"
