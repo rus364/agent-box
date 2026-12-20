@@ -192,7 +192,10 @@ class InspectTests(unittest.TestCase):
             self.config.workflow.review.github_provider = "codex"
             self.assertIn("Wait for the open review round", self.inspect_readonly()["next_step"])
             self.config.workflow.merge_mode = "local"
-            workflow.evidence_path(self.root, self.task).unlink()
+        with patch.object(workflow, "read_review_state", return_value=dict(pending, pending_backend="cloud")):
+            self.assertEqual(self.inspect_readonly()["next_step"],
+                             "Poll the open pull request review with agent-box workflow review 1")
+        workflow.evidence_path(self.root, self.task).unlink(missing_ok=True)
         # A round left by an earlier commit or a managed round that ended needs a new review.
         for state, status in ((dict(pending, pending_scope="earlier"), None),
                               (dict(pending, pending_backend="managed"), "ended_without_response")):

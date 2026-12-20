@@ -1422,13 +1422,14 @@ def completed_step(task, parent):
 
 
 def open_round_for_scope(review, state, fingerprint):
-    """Only a live round opened for this exact head makes another review launch redundant."""
+    """Return the backend of a live round opened for this exact head, which makes another launch redundant."""
     pending = review.get("pending_round")
-    return bool(pending and pending["status"] != "ended_without_response"
-                and state.get("pending_scope") == fingerprint)
+    if pending and pending["status"] != "ended_without_response" and state.get("pending_scope") == fingerprint:
+        return pending["backend"]
+    return None
 
 
-def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_recovery=False, pending_round=False):
+def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_recovery=False, pending_round=None):
     """The one step this head's own record calls for, rather than the whole cycle every time.
 
     A hint that always named validation and review survived the evidence it
@@ -1454,6 +1455,9 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
         # fallback, would replace the round already open for this head.
         if needs_validation:
             return f"Validate this head with {validate}; the open review round continues"
+        if pending_round == "cloud":
+            # A cloud round changes state only when polled.
+            return f"Poll the open pull request review with agent-box workflow review {task.id}"
         return "Wait for the open review round of this head and record its answer; see review.pending_round"
     if blockers and not cloud:
         review = f"agent-box workflow review {task.id} [--native]"
