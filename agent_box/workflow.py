@@ -586,7 +586,9 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         # this same lock so a late verdict cannot slip between these writes.
         try:
             retire_abandoned_review_inputs(root, binding, task, state)
-            state.update(pending=round_id, pending_backend=backend, failures=budget["failures"])
+            # The scope lets inspect tell an open round for this head from one left by an earlier commit.
+            state.update(pending=round_id, pending_backend=backend, pending_scope=fingerprint,
+                         failures=budget["failures"])
             state.pop("pending_repair", None)
             state.pop("pending_input", None)
             if pending_input is not None:
@@ -636,7 +638,7 @@ def end_unanswered_review(root, binding, task, round_id, *, invalid_answer, reje
             if rejected_cloud_answer is not None:
                 state.setdefault("rejected_cloud_answers", []).append(rejected_cloud_answer)
         if state["pending_backend"] != "managed":
-            for key in ("pending", "pending_backend", "pending_input", "pending_repair"):
+            for key in ("pending", "pending_backend", "pending_input", "pending_repair", "pending_scope"):
                 state.pop(key, None)
         save_review_state(root, binding, task, state)
         return state.get("failures", 0)
@@ -850,6 +852,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             state.pop("pending_backend", None)
                             state.pop("pending_input", None)
                             state.pop("pending_repair", None)
+                            state.pop("pending_scope", None)
             except (AgentBoxError, OSError, ValueError) as exc:
                 # Error text can include tracker/provider payloads; retain only its type publicly.
                 record.update(status="error", changes=[], reason=stage + " failed: " + type(exc).__name__,
@@ -1418,6 +1421,13 @@ def completed_step(task, parent):
     return (f"Task {task.id} is Done; do not restart it — select the next task with agent-box tracker ready")
 
 
+def open_round_for_scope(review, state, fingerprint):
+    """Only a live round opened for this exact head makes another review launch redundant."""
+    pending = review.get("pending_round")
+    return bool(pending and pending["status"] != "ended_without_response"
+                and state.get("pending_scope") == fingerprint)
+
+
 def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_recovery=False, pending_round=False):
     """The one step this head's own record calls for, rather than the whole cycle every time.
 
@@ -1757,7 +1767,7 @@ def _inspect(root, binding, adapter, task, config, authors):
                   next_step=recorded_step(
                       task, parent, config, saved, blockers,
                       merged_recovery=merged_recovery, no_work=no_work,
-                      pending_round="pending_round" in review))
+                      pending_round=open_round_for_scope(review, review_state, fingerprint)))
     if "next_step" in result["plan_sync"]:
         result["next_step"] = result["plan_sync"]["next_step"]
     if mismatch and "Done" not in (task.state, parent.state):

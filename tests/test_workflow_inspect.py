@@ -180,10 +180,17 @@ class InspectTests(unittest.TestCase):
         self.assertIn("execution.reviewer", step)
         # A round already open for this head continues; only validation is relaunched.
         pending = {**workflow.read_review_state(self.root, BINDING, self.task),
-                   "pending": "r1", "pending_backend": "native", "results": []}
+                   "pending": "r1", "pending_backend": "native", "results": [], "pending_scope": self.scope}
         with patch.object(workflow, "read_review_state", return_value=pending):
             self.assertEqual(self.inspect_readonly()["next_step"],
                              f"Validate this head with {validate}; the open review round continues")
+        # A round left by an earlier commit or a managed round that ended needs a new review.
+        for state, status in ((dict(pending, pending_scope="earlier"), None),
+                              (dict(pending, pending_backend="managed"), "ended_without_response")):
+            with (self.subTest(state=state["pending_scope"], backend=state["pending_backend"]),
+                  patch.object(workflow, "read_review_state", return_value=state),
+                  patch.object(workflow, "managed_round_status", return_value=status)):
+                self.assertIn("concurrently on this committed head", self.inspect_readonly()["next_step"])
 
         validation_only = f"Validate this head with {validate}"
         self.config.workflow.review.policy = "off"
