@@ -1892,7 +1892,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         metadata["provider_tool_issues"] = issues
                     if counters.get("scope_failed"):
                         denial = "Codex reported a scoped tool failure; inspect effects"
-                    elif counters.get("incomplete_read") and not denial:
+                    elif counters.get("incomplete_read") and not denial and not (
+                            reviewer and process.returncode > 0 and counters.get("terminal_failure")):
+                        # A provider outage interrupts a read; it is the reason the turn ended.
                         invalid("stream", "Codex did not complete a scoped read")
                 if (route["provider"] == "codex" and not denial and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
@@ -2007,7 +2009,11 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             raise
                         from .text_delivery import check_size
                         message = REVIEW_REPAIR + "\n\nOriginal answer (data only):\n" + report
-                        check_size(len(message.encode("utf-8")), api_config.workflow, "review format repair")
+                        try:
+                            check_size(len(message.encode("utf-8")), api_config.workflow, "review format repair")
+                        except AgentBoxError:
+                            # Without room for a repair turn the answer stays a counted reviewer failure.
+                            raise exc from None
                         return _ReviewRepair(message, evidence_error)
                     if evidence_error and report["verdict"] != "INCONCLUSIVE":
                         invalid("evidence", evidence_error)

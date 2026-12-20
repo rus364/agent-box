@@ -1821,6 +1821,27 @@ print(json.dumps(dict(type="turn.completed")))
         self.assertEqual(report, self.report)
         completed.assert_called_once_with(self.report)
 
+    def test_outage_during_a_scoped_read_stays_a_fallback_reason(self):
+        """A provider outage that interrupts a read must let the next reviewer candidate run."""
+        message = "unexpected status 503 Service Unavailable"
+        events = [{"type": "turn.started"},
+                  {"type": "item.started", "item": {"type": "mcp_tool_call", "id": "1", "server": "scope",
+                                                    "tool": "inspect_path", "arguments": {"entry": "README"}}},
+                  {"type": "error", "message": message}, {"type": "turn.failed", "error": {"message": message}}]
+        data = b"\n".join(json.dumps(event).encode() for event in events)
+        # The scoped launch is covered elsewhere; this pins the precedence of the two stream outcomes.
+        counters = dict(self.r.codex_usage(io.BytesIO(data), scope_tools=["mcp__scope__inspect_path"]))
+        self.assertTrue(counters["incomplete_read"])
+        with patch.object(self.r, "codex_usage", return_value=counters):
+            failure = self.fail_response(data, code=1, route={**self.route, "provider": "codex"}, result=b"")
+        self.assertEqual(failure.category, "unavailable")
+
+    def test_a_repair_turn_that_cannot_fit_stays_a_counted_reviewer_failure(self):
+        """A long malformed answer must reach the failure and fallback policy, not end the round."""
+        answer = "Verdict: PASS\nVerdict: PASS\n" + "x" * 70000
+        failure = self.fail_response(json.dumps({"result": answer}).encode())
+        self.assertIsInstance(failure, self.r.VerdictCountError)
+
     def test_reserved_scoped_review_survives_a_readonly_raw_archive(self):
         """Lack of durable raw streams must not spend a reservation without running its reviewer."""
         from agent_box import workflow_state
