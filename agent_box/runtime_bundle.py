@@ -168,15 +168,16 @@ VERSION_FILE = "_version.txt"
 
 
 def package_version(package: Path) -> str | None:
-    """Distribution metadata is absent in a bundle, so the bundle carries its release version."""
+    """A bundle carries its own release version; metadata of another installation must not name it."""
     from importlib import metadata
+    try:
+        return (package / VERSION_FILE).read_text().strip() or None
+    except OSError:
+        pass
     try:
         return metadata.version("agent-box-tool")
     except metadata.PackageNotFoundError:
-        try:
-            return (package / VERSION_FILE).read_text().strip() or None
-        except OSError:
-            return None
+        return None
 
 
 def prepare(package: Path, root: Path, *, managed: bool = False) -> Path:

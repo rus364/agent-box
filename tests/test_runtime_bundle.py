@@ -190,4 +190,8 @@ class BundleVersionTests(unittest.TestCase):
                 # Box reuse and Herdr admission compare these digests.
                 self.assertEqual(runtime_bundle.identity(PACKAGE_ROOT), runtime_bundle.identity(bundle))
                 self.assertEqual(bundle.parent.name, runtime_bundle.identity(bundle))
+            with mock.patch.object(metadata, "version", return_value="0.0.1"):
+                # Another installation in the box's Python cannot rename or re-identify the bundle.
+                self.assertEqual(runtime_bundle.package_version(bundle), "9.8.7")
+                self.assertEqual(bundle.parent.name, runtime_bundle.identity(bundle))
 
