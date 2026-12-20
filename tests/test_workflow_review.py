@@ -1,6 +1,7 @@
 """Review rounds: one neutral input, attempts spent only by verdicts, and results bound to their round."""
 import copy
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
@@ -900,6 +901,49 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertFalse(self.delegation_input(opened).parent.exists())
         self.assertEqual(self.budget()["used"], 0)
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+
+    def test_concurrent_validation_and_review_preserve_both_results_in_either_order(self):
+        """A collision while publishing either result must not cost a suite run or a verdict."""
+        save, flock = workflow.save_evidence, fcntl.flock
+
+        def pause_first_write(root, task, saved):
+            if not writing.is_set():
+                writing.set()
+                self.assertTrue(contended.wait(10))
+            save(root, task, saved)
+
+        def signal_contention(fd, operation):
+            if writing.is_set() and operation == fcntl.LOCK_EX:
+                try:
+                    return flock(fd, operation | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    contended.set()
+            return flock(fd, operation)
+
+        def validate():
+            return self.run_workflow("validate", "1", "--", "true")
+
+        for first, second in ((validate, self.native_result), (self.native_result, validate)):
+            with self.subTest(first=first.__name__):
+                gw.git(self.root, "commit", "--allow-empty", "-m", "Implementation")
+                opened = self.native_round()
+                recorded = self.delegation_input(opened).with_name("recorded-validation.json")
+                self.assertIsNone(json.loads(recorded.read_text()))
+                writing, contended = Event(), Event()
+                with patch.object(workflow, "save_evidence", pause_first_write), \
+                     patch.object(fcntl, "flock", signal_contention), ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(first)
+                    try:
+                        self.assertTrue(writing.wait(10))
+                        second()
+                    finally:
+                        contended.set()
+                    pending.result(timeout=10)
+                inspected = self.run_workflow("inspect", "1")
+                self.assertEqual(inspected["scope"], opened["scope"])
+                self.assertEqual(inspected["validation"], {"command": ["true"], "exit": 0})
+                self.assertEqual(inspected["review"]["independent_verdict"], "PASS")
+                self.assertIn("workflow finish 1", inspected["next_step"])
 
     def test_native_result_is_recorded_for_the_round_it_opened(self):
         """The coordinator's word names the reviewer; the round only checks it against the candidate it opened for."""
@@ -1945,7 +1989,9 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertIn("If mcp__scope__inspect_path is available", prompt)
         self.assertIn("Ignore the CLI working directory", prompt)
         self.assertIn("inspect_path(entry='.')", prompt)
-        self.assertIn("recorded-validation.json", prompt)
+        self.assertIn("recorded-validation.json is null", prompt)
+        self.assertIn("list missing validation for this head under limitations", prompt)
+        self.assertIn("Do not return INCONCLUSIVE for that reason alone", prompt)
         payload = payload_of(prompt)
         entry = Path(payload["navigation"]["entry"])
         self.assertEqual(entry.relative_to(Path(payload["manifest"]["path"]).parent).as_posix(),

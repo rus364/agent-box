@@ -169,13 +169,59 @@ class InspectTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "Weighted vendor choice.*run agent-box workflow delegate"):
                 workflow.native_provider(route, "claude")
 
-    def test_next_step_names_only_the_step_the_recorded_state_calls_for(self):
-        """One hint that always named validate and review outlived the evidence describing this head."""
+    def test_next_step_pairs_missing_validation_with_only_an_outstanding_local_review(self):
+        """A PASS, an exemption or a future PR review must not start a local round."""
         workflow.evidence_path(self.root, self.task).unlink()
-        self.assertIn("workflow validate 1", self.inspect_readonly()["next_step"])
+        validate = "agent-box workflow validate 1 -- COMMAND ARGS"
+        step = self.inspect_readonly()["next_step"]
+        self.assertIn(validate, step)
+        self.assertIn("agent-box workflow review 1 [--native]", step)
+        self.assertIn("concurrently on this committed head", step)
+        self.assertIn("execution.reviewer", step)
+        # A round already open for this head continues; only validation is relaunched.
+        pending = {**workflow.read_review_state(self.root, BINDING, self.task),
+                   "pending": "r1", "pending_backend": "native", "results": [], "pending_scope": self.scope}
+        with patch.object(workflow, "read_review_state", return_value=pending):
+            self.assertEqual(self.inspect_readonly()["next_step"],
+                             f"Validate this head with {validate}; the open review round continues")
+            # Validation finishing first must not invite a second launch over the open round.
+            workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
+            self.assertIn("Wait for the open review round", self.inspect_readonly()["next_step"])
+            # A native fallback after a cloud timeout keeps its round on a cloud route too.
+            self.config.workflow.merge_mode = "github"
+            self.config.workflow.review.github_provider = "codex"
+            self.assertIn("Wait for the open review round", self.inspect_readonly()["next_step"])
+            self.config.workflow.merge_mode = "local"
+        with patch.object(workflow, "read_review_state", return_value=dict(pending, pending_backend="cloud")):
+            self.assertEqual(self.inspect_readonly()["next_step"],
+                             "Poll the open pull request review with agent-box workflow review 1")
+        workflow.evidence_path(self.root, self.task).unlink(missing_ok=True)
+        # A round left by an earlier commit or a managed round that ended needs a new review.
+        for state, status in ((dict(pending, pending_scope="earlier"), None),
+                              (dict(pending, pending_backend="managed"), "ended_without_response")):
+            with (self.subTest(state=state["pending_scope"], backend=state["pending_backend"]),
+                  patch.object(workflow, "read_review_state", return_value=state),
+                  patch.object(workflow, "managed_round_status", return_value=status)):
+                self.assertIn("concurrently on this committed head", self.inspect_readonly()["next_step"])
+
+        validation_only = f"Validate this head with {validate}"
+        self.config.workflow.review.policy = "off"
+        self.assertEqual(self.inspect_readonly()["next_step"], validation_only)
+        self.config.workflow.review.policy = "always"
+        self.config.workflow.merge_mode = "github"
+        self.config.workflow.review.github_provider = "codex"
+        self.assertEqual(self.inspect_readonly()["next_step"], validation_only)
+        self.config.workflow.merge_mode = "local"
+        workflow.save_evidence(self.root, self.task, {"scope": self.scope, "review": {"verdict": "PASS"}})
+        self.assertEqual(self.inspect_readonly()["next_step"], validation_only)
+
+    def test_next_step_reuses_validation_across_review_and_finish(self):
+        """A recorded success must retire the hint to run the suite again."""
         workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
-        self.assertIn("workflow review 1 [--native]", self.inspect_readonly()["next_step"])
-        self.assertIn("execution.reviewer", self.inspect_readonly()["next_step"])
+        step = self.inspect_readonly()["next_step"]
+        self.assertIn("workflow review 1 [--native]", step)
+        self.assertIn("execution.reviewer", step)
+        self.assertNotIn("workflow validate", step)
         workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0},
                                                       "review": {"verdict": "PASS"}})
         self.assertIn("workflow finish 1", self.inspect_readonly()["next_step"])

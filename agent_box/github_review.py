@@ -448,8 +448,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     """Open or continue the one round this scope's published request belongs to."""
     from .github_workflow import fork_mismatch, pr_fork
     from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, end_unanswered_review, evidence,
-                           final_review_status, lock, read_review_budget, read_review_state, reserve_review_repair,
-                           review_descriptions, review_descriptor, review_evidence_path, review_result,
+                           final_review_status, read_review_budget, read_review_state, reserve_review_repair,
+                           review_descriptions, review_descriptor, review_evidence_path, review_result, review_update_lock,
                            start_review, store_review_result)
 
     comments = paginate(root, repo, f"issues/{number}/comments?per_page=100")
@@ -460,7 +460,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             f"{head[:12]} was already asked about another base, and Codex names only the commit it "
             f"read, so an answer for {base_head[:12]} cannot be told from an answer to that older "
             f"question. Commit this work again, or review this head with workflow review {task.id} --native")
-    with lock(root, "review-budget", task=task.id):
+    # Wait for a concurrent validation of this head to record its result instead of failing.
+    with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
         descriptor = pending_round(root, task, state, fingerprint, provider)
     # A request already in the thread is this round's only when its text is one of
