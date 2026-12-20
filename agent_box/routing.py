@@ -67,7 +67,12 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
             raise AgentBoxError(f"No other reviewer candidate configured in {path}")
     allowed = [spec for spec in models if spec["provider"] in available]
     if not allowed and models:
-        raise AgentBoxError(f"No configured candidate in {path} has its CLI installed here")
+        message = f"No configured candidate in {path} has its CLI installed here"
+        if any(spec["provider"] == "mcode" for spec in models):
+            from . import mcode
+            workspace = mcode.managed_binary("mcode") == mcode.BINARY
+            message += ". " + mcode.version_error("is missing", workspace=workspace)
+        raise AgentBoxError(message)
     if not pinned:
         # A pin names its model outright; lists preserve subscription headroom.
         usable = [spec for spec in allowed if not reserve_excluded(

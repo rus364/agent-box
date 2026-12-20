@@ -17,7 +17,7 @@ Opening a provider, its **Models** or one of its models asks the provider for
 the models it publishes: `GET {Codex URL}/models` (OpenAI shape, Bearer key)
 first, then `GET {Claude URL}/v1/models` (Anthropic shape, `x-api-key`).
 MiniMax is tried next using its configured format. For `anthropic-messages`,
-discovery uses the same prefix as MiniMax Code 0.8.8 inference. Both
+discovery uses the same prefix as MiniMax Code 0.8 inference. Both
 `/tenant/anthropic` and `/tenant/anthropic/v1` select
 `/tenant/anthropic/v1/models` for listing and
 `/tenant/anthropic/v1/messages` for inference.

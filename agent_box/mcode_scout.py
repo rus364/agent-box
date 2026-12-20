@@ -155,7 +155,7 @@ def verified_call(home, history, spec):
 def answer(rows, owner, child, turn, model, artifact, pages):
     first = next(rows, None)
     require(first and first["turn_id"] == turn and first["message"]["role"] == "user")
-    # 0.8.8 prepends a runtime reminder with the session IDs, clock and
+    # MiniMax Code 0.8 prepends a runtime reminder with the session IDs, clock and
     # optional persona notice. Only the first closing tag delimits its input.
     block, = first["message"]["content"]
     require(block["type"] == "text")
@@ -232,7 +232,7 @@ def result(config, ident, root):
             owner = parent(db, home, spec)
             require(artifact.get("issuer") == issuer(root, home, owner, spec))
             history, child, turn, model = child_turn(db, owner, task_call(artifact)["description"], spec)
-        # 0.8.8 advertises discovery even with no MCP servers. Reject actual use in answer().
+        # MiniMax Code 0.8 advertises discovery even without MCP servers. Reject use in answer().
         tools = verified_call(home, history, spec)
         require("read" in tools and tools <= TOOLS | {"tool_search", "mcp_invoke"})
         lines = session_file(home, history, "messages.jsonl").splitlines()

@@ -925,8 +925,8 @@ def start_observer(directory, settings):
         raise AgentBoxError(error or "invalid MiniMax observer acknowledgement")
 
 
-def scout_models(binary):
-    """Only publish a role for the pinned CLI and the saved, built-in route."""
+def scout_models(binary, notices=None):
+    """Only publish a role for a compatible CLI and the saved, built-in route."""
     from . import agent_profiles, runtime
     from .external_launch import BASELINE_ENV
     if os.environ.get(BASELINE_ENV) or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
@@ -939,11 +939,10 @@ def scout_models(binary):
         probe = {k: os.environ[k] for k in ("PATH", "HOME", "MISE_DATA_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
                                              "XDG_STATE_HOME", "XDG_CACHE_HOME") if k in os.environ}
         try:
-            result = subprocess.run([binary, "--version"], env=probe | {"MCODE_OFFLINE": "1"},
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-            if result.returncode or result.stdout.strip() != mcode.VERSION.encode():
-                return None
-        except (OSError, subprocess.SubprocessError):
+            mcode.probe_version(binary, env=probe | {"MCODE_OFFLINE": "1"})
+        except AgentBoxError as exc:
+            if notices is not None:
+                notices.append(f"Native scout unavailable. {exc}")
             return None
     return workflow.scout.models
 
@@ -964,12 +963,13 @@ def start(options, argv):
         skills = settings.get("skills")
         events = session_events(settings, os.getpid())
         os.environ.pop(mcode.SCOUT_PID, None)
-        scout = scout_models(argv[0]) if session and not settings.get("setup") else None
+        notices = []
+        scout = scout_models(argv[0], notices) if session and not settings.get("setup") else None
         # A successful exec leaves the claim on the provider. The observer
         # retires registrations after exit. A failed exec unwinds them here.
         with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings,
                            scout=scout, observer=start_observer) as report:
-            for notice in report:
+            for notice in (*notices, *report):
                 warn(notice)
             for key in notify.PRIVATE_KEYS:
                 os.environ.pop(key, None)

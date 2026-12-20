@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -42,6 +43,11 @@ class Model(BaseHTTPRequestHandler):
 
 
 def run(root, port):
+    # Use the checkout's admission policy even when invoked as python3 tools/mcode_memory_fixture.py.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from agent_box import mcode
+    from agent_box.errors import AgentBoxError
+
     home = root / "data"
     role = home / "agents/sample"
     role.mkdir(parents=True)
@@ -65,11 +71,9 @@ Reply OK.
     env = dict(PATH=os.environ["PATH"], HOME=str(root), MINIMAX_DATA_DIR=str(home), MCODE_OFFLINE="1",
                LC_ALL="C.UTF-8", EXAMPLE_KEY="local-example")
     try:
-        version = subprocess.check_output(["mcode", "--version"], cwd=root, env=env, text=True, timeout=15).strip()
-    except (OSError, subprocess.SubprocessError):
-        raise SystemExit("Put mcode 0.8.8 and Node on PATH without home-dependent shims.") from None
-    if version != "0.8.8":
-        raise SystemExit(f"Expected mcode 0.8.8, found {version}")
+        mcode.probe_version("mcode", cwd=root, env=env, workspace=mcode.managed_binary("mcode") == mcode.BINARY)
+    except AgentBoxError as exc:
+        raise SystemExit(f"{exc} Put mcode and Node on PATH without home-dependent shims.") from None
     subprocess.run(["mcode", "exec", "--no-ptc", "--advisor", "off", "--permission", "smart",
                     "--max-steps", "3", "--output-format", "stream-json", "Run the policy check."],
                    cwd=root, env=env, timeout=45, stdout=subprocess.DEVNULL, check=True)

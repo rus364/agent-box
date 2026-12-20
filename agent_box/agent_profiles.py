@@ -88,7 +88,7 @@ def body(provider, role, tier, spec, position=None):
         return "\n".join(f"{key} = {_codex_field(value)}" for key, value in fields.items()) + "\n" + suffix
     if provider == "mcode":
         # Native task resolves a source/model key. The exec-only #thinking
-        # spelling can silently launch the parent model on CLI 0.8.8.
+        # spelling can silently launch the parent model on MiniMax Code 0.8.
         model = spec["model"].partition("#")[0]
         return (f"---\nname: {name}\ndescription: {json.dumps(description)}\n"
                 f"model: {json.dumps(model)}\neffort: {spec['effort']}\n"

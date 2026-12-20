@@ -4093,31 +4093,31 @@ printf "%-20s %s\n" "user:" "$(id)"
 printf "%-20s %s\n" "workdir:" "$PWD"
 printf "%-20s %s\n" "claude:" "$(claude --version)"
 printf "%-20s %s\n" "codex:" "$(codex --version)"
-if mcode_mount_error=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' <<'PY'
+mcode_version=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' <<'PY'
 import sys
 
 sys.path.insert(0, sys.argv[1])
 try:
     from agent_box import mcode
     from agent_box.errors import AgentBoxError
+    from agent_box.mcode import probe_image
 except ImportError:
-    # An older running box predates MiniMax; fall through to the version check.
+    print("missing runtime support (save active sessions, run agent-box stop and relaunch)")
     sys.exit(0)
 
 try:
     mcode.check_local_image_mounts()
 except AgentBoxError as exc:
+    print(f"blocked ({exc})")
+    sys.exit(0)
+
+try:
+    version, _ = probe_image()
+    print(version)
+except AgentBoxError as exc:
     print(exc)
-    sys.exit(1)
 PY
-); then
-  mcode_version=$(''' + mcode.version_command() + r''' 2>/dev/null) || mcode_version=missing
-  if [[ "$mcode_version" != ''' + mcode.VERSION + r''' ]]; then
-    mcode_version="$mcode_version (expected ''' + mcode.VERSION + r''', run agent-box build and restart the box)"
-  fi
-else
-  mcode_version="blocked (${mcode_mount_error:-could not verify workspace mounts})"
-fi
+) || mcode_version="blocked (could not verify workspace mounts)"
 printf "%-20s %s\n" "mcode:" "$mcode_version"
 agy_report=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' "${AGENT_BOX_AGY_STATE:-0}" <<'PY'
 import sys

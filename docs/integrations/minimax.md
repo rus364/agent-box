@@ -2,7 +2,10 @@
 
 Start with [login, profiles and workspace storage](../usage.md#minimax-code).
 Use `agent-box mcode` in a workspace box or `agent-box --host mcode` on the host.
-The box pins `@minimax-ai/code` 0.8.8. The installer manages the host CLI.
+The [workspace image](../image.md#the-workspace-image) pins `@minimax-ai/code@0.8.9`.
+Your installer manages the host CLI. Workspace launches, managed roles and
+native scouts accept **0.8.x starting at 0.8.8**. The two installations
+can use different patches.
 Use the same mode, worktree and profile when returning to a session.
 
 ## Settings and cleanup
@@ -142,12 +145,16 @@ evidence says otherwise. Open checks still need evidence before claiming parity.
 
 ## Native scout
 
+Agent-box publishes the native scout only for a CLI that passes the
+[managed version check](#managed-workflow-roles). A compatible patch
+still needs evidence of the active model, effort and tools.
+
 Save a built-in scout with explicit effort in `workflow.scout.models`, for
 example `mcode:minimax/MiniMax-M4:low`. Run the coordinator on the same
 model and effort with native tool calls and the advisor off. For example,
 start a batch prompt with
 `agent-box mcode exec --model minimax/MiniMax-M4#thinking --effort low --advisor off --no-ptc`.
-In MiniMax Code 0.8.8 the session defaults can still say M3.1-Flash and
+In MiniMax Code 0.8 the session defaults can still say M3.1-Flash and
 default effort. Agent-box checks the active account's actual request in
 `llm-call.json`. Missing evidence or a different selection keeps the scout
 managed before dispatch. Run
@@ -180,10 +187,9 @@ effort, external connection or unsupported tool mode keeps the run managed.
 An overlapping session cannot replace a live profile. If only the scout
 needs an observer and startup fails, the session continues with managed
 scouting. Other requested integrations still require their observer.
-MiniMax resolves the directory key and a bare model ID. In 0.8.8 putting
-`#thinking` in the native
-profile could select the parent model. Agent-box checks the actual thinking
-variant and effort separately.
+MiniMax Code 0.8 resolves the directory key and a bare model ID. Adding
+`#thinking` to the native profile can select the parent model. Agent-box
+checks the actual thinking variant and effort separately.
 
 Pass the returned `task_call` unchanged to `task`. Run `result_command`
 without stdin in the same session and working directory. The assignment
@@ -206,8 +212,8 @@ Workers and Plan sync run managed to share grants and writer exclusion.
 
 ### Child memory check
 
-From the repository root with `@minimax-ai/code` 0.8.8 and Node on
-`PATH`, run the following on the host or in the workspace image.
+From the repository root with a [supported MiniMax CLI](#managed-workflow-roles)
+and Node on `PATH`, run the following on the host or in the workspace image.
 Use the actual binaries if your version manager needs the normal home.
 
 ```bash
@@ -227,9 +233,20 @@ Agent-box therefore uses a separate managed reviewer.
 ## Managed workflow roles
 
 Use `mcode` in worker, scout, reviewer and sync lists, including tiers and
-session pins. Host and box roles require MiniMax Code 0.8.8 and check the
-version before passing the assignment. Its provider
-list returns no built-in model IDs. Use `minimax/MiniMax-M4` or
+session pins. Managed preflight and dispatch check the executable before
+giving it the assignment or credentials. `mcode --version` must exit zero
+and print a plain `MAJOR.MINOR.PATCH` release on the **0.8.x line, patch 8
+or later**. This admits 0.8.8, 0.8.9, 0.8.10 and subsequent patches. A new
+minor or major line needs separate verification. Prereleases and extra
+output fail the check. The CLI version does not establish the stream schema,
+tool permissions or scout evidence. Agent-box verifies each independently.
+
+On the host, install a compatible `@minimax-ai/code` and check `mcode --version`
+on the launcher's `PATH`. For a missing or incompatible workspace CLI, run
+`agent-box build` on the host, save active sessions, run `agent-box stop`
+and relaunch. A compatible patch alone requires no rebuild.
+
+The provider list returns no built-in model IDs. Use `minimax/MiniMax-M4` or
 `minimax/MiniMax-M3.1-Flash` with default, low, medium, high, xhigh or max.
 `minimax/MiniMax-M3` accepts default effort only. The managed built-ins use
 thinking, also selectable as `#thinking`. Speed must be inherit. The advisor

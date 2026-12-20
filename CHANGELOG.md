@@ -112,11 +112,13 @@
 
 - Launch MiniMax Code with `agent-box mcode` or use your installed CLI with
   `agent-box --host mcode`. Workspaces keep separate profiles and sign-in data.
-  Run `agent-box build` for the bundled CLI. Save active work, run
-  `agent-box stop` in each existing workspace and relaunch to use the new image.
+  The image now pins 0.8.9. Workspace launches, managed roles and native
+  scouts accept 0.8.x starting at 0.8.8, including newer patch releases.
+  Compatible workspaces need no rebuild. To install the new image, run
+  `agent-box build`, save active work, run `agent-box stop` and relaunch.
   [Launch and account setup](docs/usage.md#starting-agents)
 
-- Use MiniMax Code 0.8.8 for [managed workflow roles](docs/integrations/minimax.md#managed-workflow-roles)
+- Use MiniMax Code for [managed workflow roles](docs/integrations/minimax.md#managed-workflow-roles)
   with a built-in account or a [named API connection](docs/integrations/external-providers.md#launch).
   For built-in MiniMax roles in a workspace, pass `--mcode-state` at first
   launch if another CLI or a named MiniMax connection coordinates the work.
@@ -125,7 +127,7 @@
   apply to every candidate. Managed Plan sync uses scoped tracker tools and
   records confirmed task and comment IDs across all three CLIs.
 
-- MiniMax Code 0.8.8 can run a [native read-only scout](docs/integrations/minimax.md#native-scout).
+- MiniMax Code can run a [native read-only scout](docs/integrations/minimax.md#native-scout).
   Save a built-in model with explicit effort in `workflow.scout.models`.
   Launch the coordinator with the same model and effort, `--advisor off`
   and `--no-ptc`. Other roles and unverified sessions use managed execution.

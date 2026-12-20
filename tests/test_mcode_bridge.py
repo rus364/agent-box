@@ -79,9 +79,17 @@ class MiniMaxBridgeTests(unittest.TestCase):
         snapshot = self.root / "snapshot"
         runtime.sync_tracker_runtime(config, directory=snapshot, container=False)
         profile = self.root / "agents/ab-scout/agent.md"
-        for version, setup, external in ((mcode.VERSION, False, False), ("unknown", False, False),
-                                         (mcode.VERSION, True, False), (mcode.VERSION, False, True)):
-            expected = version == mcode.VERSION and not (setup or external)
+        for version, code, setup, external, expected in (
+            ("0.8.8", 0, False, False, True),
+            ("0.8.9", 0, False, False, True),
+            ("0.8.10", 0, False, False, True),
+            ("0.8.5", 0, False, False, False),
+            ("0.9.0", 0, False, False, False),
+            ("unknown", 0, False, False, False),
+            ("0.8.9", 1, False, False, False),
+            ("0.8.9", 0, True, False, False),
+            ("0.8.9", 0, False, True, False),
+        ):
 
             def launched(*args):
                 self.assertEqual(profile.exists(), expected)
@@ -92,13 +100,19 @@ class MiniMaxBridgeTests(unittest.TestCase):
                    "AGENT_BOX_RUNTIME_CONFIG": str(snapshot / "config.json")}
             if external:
                 env[BASELINE_ENV] = "external"
-            with (self.subTest(version=version, setup=setup, external=external), mock.patch.dict(os.environ, env),
+            with (self.subTest(version=version, code=code, setup=setup, external=external),
+                  mock.patch.dict(os.environ, env), mock.patch.object(runtime, "warn") as warn,
                   mock.patch.object(bridge, "start_observer") as observer,
-                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, version.encode())),
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, version.encode())),
                   mock.patch.object(os, "execvp", side_effect=launched), self.assertRaises(SystemExit)):
                 options = json.dumps({"browsers": {}, "notifications": False, "setup": setup})
                 bridge.start(options, ["/local/mcode", "exec", "prompt"])
             self.assertEqual(observer.call_count, int(expected))
+            if not (expected or setup or external):
+                self.assertIn("Native scout unavailable", str(warn.call_args_list))
+                self.assertIn("@minimax-ai/code", str(warn.call_args_list))
+            else:
+                self.assertNotIn("Native scout unavailable", str(warn.call_args_list))
             self.assertFalse(profile.exists())
 
     def test_scout_observer_failure_keeps_admission_without_prolonging_a_sibling(self):
