@@ -1075,6 +1075,24 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), str(self.root))
         self.assertEqual(gw.current_branch(other), "explore")
 
+    def test_occupied_task_branch_names_the_checkout_holding_it(self):
+        """Git refuses to switch to a branch checked out elsewhere, so the hint must point there instead."""
+        self.dispatch("begin", "7")
+        gw.git(self.root, "switch", "main")
+        holder = self.directory / "user-checkout"
+        gw.git(self.root, "worktree", "add", str(holder), "ab/7-parent")
+        hint = self.dispatch("inspect", "7")["next_step"]
+        self.assertIn(str(holder), hint)
+        self.assertNotIn("git switch", hint)
+
+    def test_untracked_draft_does_not_hold_back_a_start(self):
+        """Begin carries unrelated untracked files, so inspect must not ask to move them first."""
+        (self.root / "draft").write_text("keep")
+        self.assertIn("workflow begin 7", self.dispatch("inspect", "7")["next_step"])
+        self.commit(self.root, "tracked", "original")
+        (self.root / "tracked").write_text("local change")
+        self.assertIn("Commit intended changes", self.dispatch("inspect", "7")["next_step"])
+
     def test_unoccupied_task_branch_names_the_switch_before_execution(self):
         """A clean unrelated checkout cannot supply evidence when the task branch is free."""
         self.dispatch("begin", "7")

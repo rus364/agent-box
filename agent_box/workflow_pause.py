@@ -96,7 +96,10 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
     # Pause owns this checkout's lock, but related branches can have independent writers.
     related = {tasks[0].id}
     if len(worktrees) > 1:
-        related.update(item.id for item in tree(adapter, task))
+        try:
+            related.update(item.id for item in tree(adapter, task))
+        except AgentBoxError as exc:
+            warnings.append(f"Cannot list subtasks to check their workers; inspect other checkouts before resuming. {exc}")
     prefixes = tuple(map(gw.branch_prefix, related))
     for path, branch in worktrees.items():
         if path == root or not (branch or "").startswith(prefixes):
@@ -126,7 +129,8 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
             raise AgentBoxError("Task hierarchy changed during pause; inspect before retrying")
         gw.require_clean(root)
         if not managed:
-            gw.git(root, "switch", base)
+            # An ignored user file absent from the task branch may be tracked on base.
+            gw.git(root, "switch", "--no-overwrite-ignore", base)
         verify_local(root, branches)
         gw.require_clean(root)
         if managed:

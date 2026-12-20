@@ -776,6 +776,10 @@ def task_branch_hint(root, branch):
         owner = worktree_location_task(main, root)
         if owner is None or not branch.startswith(branch_prefix(owner)):
             return f"Use an ordinary checkout on branch {shlex.quote(branch)}"
+    holders = [path for path, checked_out in worktrees.items() if checked_out == branch and path != root]
+    if holders:
+        # Git refuses to switch to a branch checked out elsewhere; point at that checkout instead.
+        return f"Run the command from {shlex.quote(str(holders[0]))}, which has branch {shlex.quote(branch)} checked out"
     return f"Run git switch --no-overwrite-ignore {shlex.quote(branch)}"
 
 

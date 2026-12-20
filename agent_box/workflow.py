@@ -1725,7 +1725,8 @@ def _inspect(root, binding, adapter, task, config, authors):
             next_step = completed_step(task, parent)
         elif branch_problem:
             next_step = branch_problem
-        elif changes:
+        elif changes if info["branch"] and expected else any(not line.startswith("?? ") for line in changes):
+            # Begin carries untracked files into a new branch; only tracked edits block a start.
             next_step = f"Commit intended changes or preserve unrelated work outside the working tree, then rerun agent-box workflow inspect {task.id}"
         elif not info["branch"] or not expected:
             if "Backlog" in (task.state, parent.state):
