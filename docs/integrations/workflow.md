@@ -48,11 +48,12 @@ off by default. A project can override it with `workflow.worktrees`.
 Use `agent-box workflow begin TASK --worktree` or
 `agent-box workflow resume TASK --worktree` from any checkout in the Git
 family or one of its subdirectories. Plain `begin` uses the current checkout.
+From another task's managed worktree with worktrees enabled, it defaults to
+`--worktree`. A detached or rebranched managed checkout stays reserved.
 If a child's parent branch is checked out elsewhere, plain `begin` starts the
 child from the parent ref and switches directly to the child branch.
-A registered checkout under the managed worktree directory is reserved even
-with a detached HEAD or a different branch. For another task, plain `begin`
-gives the main checkout path and suggests `--worktree`.
+In an ordinary checkout Git carries unrelated untracked files across the
+switch. Tracked changes and files Git would overwrite still block it.
 
 Run `validate`, `approve`, `review` (including `--result`), `review-result`,
 `review-budget`, `sync`, `delegate`, `finish`, `pr` and `land` from any checkout
@@ -117,13 +118,16 @@ switches the clean checkout to the base. Lifecycle, assignment and
 dependencies stay as they were. Pass `--push` to publish and verify the
 checkpoint or `--no-push` to preserve it locally.
 
-Cancellation and a crash leave the checkout and branch in place. A managed
-worker can retain the work lock after its launcher exits. If the error names a
-worker PID that is still running, wait for it or stop it. Once the lock clears,
-inspect the files and branches, then run `agent-box workflow resume TASK`.
-Use `--worktree` to request a new managed checkout for a task without one.
-After a failed pause, check Git and the journal before retrying because
-publication or the comment may already have succeeded.
+A work lock in the task checkout blocks pause.
+A worker in a related checkout can leave uncommitted edits outside the
+checkpoint. Check any warnings and wait for the worker to finish.
+A managed Codex worker normally exits within seconds after its launcher dies.
+Once the lock clears, inspect the files and branches, then run
+`agent-box workflow resume TASK`. It reuses the managed checkout or recreates a
+missing one from verified work; use `--worktree` to request a new managed
+checkout for a task without one. After a failed pause, check Git and the
+journal before retrying because publication or the comment may already have
+succeeded.
 
 ## How work flows
 
@@ -136,8 +140,8 @@ implement and test in one go. Small work stays one task with a checklist.
 3. **Work** claims the parent and creates its branch `ab/<id>-…` from origin's
    default branch, then takes subtasks one at a time by default, each on a branch
    from the parent. For each subtask the coordinator implements or delegates,
-   commits, validates, gets the required review and finishes it. Finish integrates
-   the subtask into the parent branch and marks it Done.
+   commits, starts validation and any required review together, then finishes
+   the subtask. Finish integrates it into the parent branch and marks it Done.
 4. **Parent review.** When all subtasks are Done, the complete parent diff is
    validated and reviewed, and `finish` moves the parent to In review.
 5. **Landing** merges the parent into the base, by a local fast-forward or a
@@ -150,6 +154,13 @@ optional warning. Integrations into the same branch share a target lock.
 A conflict stays in its task worktree, so tasks with other targets can continue
 through integration.
 
+Use focused tests while fixing. After committing, start `workflow validate`
+and any required local `workflow review` together on the same committed head,
+both in the background when the CLI supports it. `workflow validate` is the
+one full project run per head. Reuse it across review rounds on that scope.
+Finish, approval and landing still require successful validation of the exact
+head and base.
+
 With a [cloud reviewer](#cloud-review-in-the-pull-request) the parent's review
 happens in its pull request, so the order is validate → `finish` → `pr` →
 `review` → `land merge`.
@@ -161,16 +172,16 @@ agent-box workflow inspect TASK          # branch, acceptance, budget and the ne
 agent-box workflow begin TASK            # claim and create or resume the branch
 agent-box workflow delegate TASK --role worker --brief brief.md
 agent-box workflow validate TASK -- python3 tests/run_suite.py
-agent-box workflow review TASK           # apply review policy, run a reviewer
+agent-box workflow review TASK           # local review can run alongside validation
 agent-box workflow finish TASK           # subtask: integrate and mark Done; parent: In review
 agent-box workflow pr TASK --title T --body-file pr.md   # GitHub mode: open the parent's pull request
 agent-box workflow land TASK merge       # land the parent and mark it Done
 ```
 
 `workflow inspect` accepts the same references as `tracker get` and always
-names one next step, derived from what is recorded for the current head. It is
-read-only and works before `begin`, on another branch or with uncommitted
-files.
+derives `next_step` from the current head's evidence. When validation and a
+required local review are both outstanding, it names both commands. Inspect
+is read-only and works before `begin`, on another branch or with uncommitted files.
 
 `base` is the default branch. `integration_target` is the branch that will
 receive the work. Inspect previews a new branch in `branch_start` with its
@@ -179,6 +190,11 @@ begin will create the parent. Begin reports actual starts. For an existing
 branch, including one adopted from an origin tracking ref, `branch_start` is
 null and `task_branch_head` gives its commit. These observations use the
 checkout's local and tracking refs.
+
+After `tracker claim TASK`, use ordinary `workflow begin TASK` if the task
+is In progress, assigned only to you and has no branch or workflow evidence.
+For interrupted work, check ownership and existing work before using
+`workflow begin TASK --resume`.
 
 If a task's recorded root differs from its tracker root and its branch lacks
 the selected parent's tip, both resume commands stop before claiming or switching.
@@ -197,6 +213,11 @@ approval are recorded for the exact head and base commits. A new commit or a
 moved base retires them; editing the task description does not. Put every
 decision that matters into the task description, because that is what the
 reviewer reads — never comments or conversation.
+
+Start validation in a clean checkout. An exit code of zero records success
+if tracked files, the task head and the base fingerprint stay unchanged.
+Validation lists up to ten untracked outputs in a warning. Inspect and move
+or remove those outputs before the next clean-tree check.
 
 Workflow Git operations and validation commands ignore local `git replace`
 overrides and `info/grafts`. The review patch, source reads and ancestry checks use the
@@ -266,23 +287,28 @@ documentation edits when `docs` is a directory. End a new directory
 with `/`, for example `--write-path docs/`. Other new paths and existing
 files grant only the exact file, even after a move or deletion.
 Use `--write-path .` only for project-wide work.
-Explicit write paths require managed execution. Omit `--native` when
-supplying them. Every candidate uses the same file tools, including
+Explicit write paths select managed execution even with `--native`.
+Every candidate uses the same file tools, including
 fallbacks. Without a path grant, ordinary Codex and Claude Code worker
 launches retain their existing tools.
 
 For scoped source reads, pass a limit of 1 through 2000 lines to
 `inspect_path`. Use the returned start line and character offset to continue.
-A worker can correct an invalid range on an authorized read in the same run.
-Worker failures list bounded tool names and refusal codes under
-`tool_diagnostics` and provider-reported categories under `provider_tool_issues`
-when available. Check the working tree and reconcile any effects before retrying.
+Any role can correct a mistyped path, invalid page or malformed history
+request in the same run. The reader returns a hint without recording a tool
+issue or granting reading credit. Relative paths such as `docs/../README.md`
+are simplified before checking the assignment, private paths and write grants.
+A complete answer can include `provider_tool_issues` when the CLI refused a
+call before dispatch. Scope violations, failed integrity checks and uncertain
+writes still prevent acceptance. Worker failures include bounded tool names
+and refusal codes under `tool_diagnostics` when available. Check the working
+tree and reconcile any effects before retrying.
 
 Use one coordinator per checkout. Use separate worktrees for parallel
 coordinators ([#159](https://github.com/rus364/agent-box/issues/159)).
 The checkout's `work` lock serializes managed workers, validation,
 begin, pause, resume, finish, landing and approval. Native worker handoff
-checks lock availability at issuance. Native agents inherit the coordinator's
+checks lock availability at issuance. Native workers inherit the coordinator's
 workspace and credentials, so the coordinator must serialize their work
 through completion, including its own edits and Git commands. Locks apply
 to sessions sharing the resolved checkout and underlying `WORKFLOW_STATE`
@@ -294,8 +320,9 @@ assignment. Review evidence pages retain their hash checks. Native agents
 and non-scoped managed CLIs can read the live checkout. Use the hash-bound
 review evidence and the recorded commit for authoritative source. Scouts
 can read a moving checkout alongside workers. The coordinator verifies
-their advisory findings. Review uses separate round and result locks, and
-[Plan sync](#plan-sync) uses the repository family's task lock.
+their advisory findings. Review uses separate round and result locks.
+Validation and review serialize updates to the task's evidence so either can
+finish first. [Plan sync](#plan-sync) uses the repository family's task lock.
 
 ## Models and routing
 
@@ -320,15 +347,17 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   A worker whose failed attempt could have edited files checks that its working
   tree is clean before switching. Pre-existing edits allow a retry when the
   provider rejected the attempt before work.
-  Reviewers may also fall back after authentication, quota or timeout failures.
-  Stricter rules apply to candidate lists containing MiniMax or Antigravity, to Plan sync
-  and to scouts summarizing supplied pages. Every candidate in these lists
-  needs evidence of unavailability or an initial rejection before work.
+  Read-only reviewers immediately try the next candidate after quota,
+  timeout, interruption or unavailability, including on lists containing
+  MiniMax or Antigravity. An invalid review answer also permits fallback.
+  Permission and evidence checks still apply to every candidate.
+  Workers and scouts on these lists, and scouts summarizing supplied pages,
+  need evidence of unavailability or rejection before work to switch.
+  [Plan sync](#plan-sync) can also switch after a verified read-only failure.
   CLI, reserve and version filtering preserve these rules. Managed candidates
   on such a list share the assigned scope across fallbacks. Workers retain the
   same write paths and exclusive worker lock. Reviewers retain the evidence
-  directory and recorded head. A failed attempt after tool activity, an
-  ambiguous error or a timeout stops the chain. Inspect the attempt's
+  directory and recorded head. Ambiguous effects stop the chain. Inspect the attempt's
   diagnostics and reconcile any changes before launching again.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
@@ -407,7 +436,9 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   and effort unpinned. To restore a missing or stale profile, move any custom
   profile aside, run `agent-box config apply` and start a new session. You can
   also configure reviewer candidates. Outside a detected session, pass
-  `--provider codex|claude`. The sync agent needs a configured model list.
+  `--native --provider codex|claude`. For delegate, review and sync, a
+  standalone `--provider` is ignored with a warning. Keep it on
+  `review --result` to identify the reviewer. Sync needs a configured model list.
 
   Agent-box Codex reviewer profiles and managed review commands disable automatic
   memories. Native review trusts the role loaded by the active Codex session.
@@ -416,7 +447,7 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   candidates configured, use `agent-box workflow review TASK --managed` to run
   independently of native role definitions.
   Submit the unchanged native answer with the round's `result_command`
-  from Claude Code or Codex. A refused submission leaves the round pending.
+  from Claude Code or Codex. A mismatched reviewer identity leaves the round pending.
   Once workflow has recorded the answer, any coordinator can recover an
   interrupted application with
   `agent-box workflow review-result TASK --round=ROUND --reconcile`.
@@ -522,10 +553,11 @@ edits and child delegation are disabled. A reviewer runs in a fresh
 process and must read the round's required evidence before returning a
 verdict.
 
-The runner checks the CLI's events and terminal result, so a denied tool
-invalidates the answer even at exit zero. A CLI retry can finish within
-the same turn. A switch to another candidate requires a confirmed
-pre-work rejection or preflight unavailability. Correct unsupported
+The runner checks the CLI's events and terminal result. A permission refusal
+can accompany a complete answer. An unauthorized operation or unfinished
+write invalidates it even at exit zero. A CLI retry can finish within
+the same turn. The [routing rules](#models-and-routing) govern switches
+between candidates. Correct unsupported
 model/effort combinations before retrying. Failure diagnostics identify
 the attempt and point to private captures when available. Keep raw streams
 private. Reported usage counters describe the completed call and do not
@@ -660,9 +692,14 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   or its contents fail UTF-8 decoding, identify the path and return
   INCONCLUSIVE. Scope violations still stop the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.
-  PASS must have no findings. NEEDS_WORK requires at least one finding
-  in the form `- [HIGH] path:line — problem`. Numbered Markdown lists also
-  preserve severity. Numbering can resume immediately after the verdict.
+  PASS may include LOW notes. The result keeps these under `notes`, separate
+  from findings that require work. A higher severity conflicts with PASS,
+  including an uppercase or bracketed MEDIUM, HIGH or CRITICAL inside a note.
+  NEEDS_WORK requires at least one finding in the form
+  `- [HIGH] path:line — problem`. If the line number is missing, the location
+  is unknown and the original Markdown keeps the path and explanation.
+  Numbered Markdown lists also preserve severity. Numbering can resume
+  immediately after the verdict.
   After ordinary prose, start at one or leave a blank line before the list.
   Use one finding per line with a plain bracketed
   severity. Its explanation may quote other labels. A second severity bullet
@@ -682,9 +719,20 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   The coordinator verifies each finding, fixes what is
   valid, pushes back with evidence on what is not, and journals the outcome in
   the task.
+- **Format repair.** Zero or multiple `Verdict:` lines get one short request
+  for a restatement. For native review, send the returned `repair` to the
+  same reviewer session and resubmit its reply unchanged using the original
+  `result_command`. Managed reviewers get the answer and format rules in a
+  fresh request to the same candidate. A still-invalid answer can fall back
+  to another candidate. The repair spends no attempt.
 - **Budget.** `workflow.review.max_rounds` (default 3) counts received
-  verdicts per task. A failed run (crash, timeout, no verdict) costs nothing,
-  but two failures in a row stop review. Only you can extend either:
+  verdicts per task. Only rounds ending with a bad answer count toward the
+  two-failure stop. A verdict clears the streak. Quota, timeouts, interruptions,
+  unavailability and abandoned rounds leave both counters unchanged.
+  When a native reviewer becomes unavailable after starting, run the launch's
+  `fallback_command` if present. It skips that candidate. A spawn failure
+  before work still uses `managed_retry`. Only you can authorize another round
+  after either stop, using
   `agent-box workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
 - **Incremental review.** `workflow.review.incremental` (`off` by default, or a
   severity) lets a small fix after a round with only minor findings be judged
@@ -710,9 +758,15 @@ the same budget. `workflow review PARENT --managed` runs configured local review
 candidates in that same budget and saves the local result. With [final review](#final-reviewer)
 enabled, the bot's PASS starts the local final stage. Subtasks keep their
 local rounds. Antigravity can coordinate either PR review path or act as a
-local managed reviewer. The cloud bot options are Codex and Claude. If the bot
-stays silent past `wait_seconds` (default 3600), the round fails without spending
-an attempt and you decide what to do. With `auto` or `local`, every round is local.
+local managed reviewer. The cloud bot options are Codex and Claude.
+Claude gets one follow-up comment for missing or repeated verdict lines.
+Codex uses its commit and priority badges.
+After `wait_seconds` (default 3600) without an answer, the poll returns
+`fallback: local` with a `local_command`. The coordinator reports the switch
+and runs it immediately if the [approval scope](#delegation-approvals) covers
+the local route and fallbacks. Uncovered transfers need consent first.
+A timeout spends no attempt and adds no failure. With `auto` or `local`,
+every round is local.
 
 ## Plan sync
 
@@ -734,9 +788,10 @@ request, which the coordinator runs through `ab-sync`. Linked worktrees
 share the receipt and the task lock. If cleanup removes a task checkout,
 run its after-event from another checkout in the family. When that
 checkout's HEAD lacks the recorded source, sync reads the recorded commit
-if it is available locally, including repository instructions and their
-imports. Sync can run alongside work on a different
-task, even in the same checkout. A run reports
+if it is available locally. Every run takes repository instructions and
+their imports from its selected commit. Local changes, deletions and ignored
+files have no effect. A missing import in the commit still blocks dispatch.
+Sync can run alongside work on a different task, even in the same checkout. A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
@@ -769,10 +824,11 @@ its tool server from a frozen package copy when the installed package source
 is inside the assigned checkout. Managed workers and their follow-up scouts
 also keep the pre-edit package for lazy imports and subscription probes.
 The reader refuses files with multiple hard links because their other
-names may be outside the assignment. History takes full 40- or 64-character
-lowercase hexadecimal commit IDs. Omit all arguments to list commits, pass both
-`base` and `head` for a range, or pass `commit` for one patch. The tool denies
-symbolic names such as `HEAD` and abbreviated hashes. History accepts only commits reachable
+names may be outside the assignment. Omit all arguments to `history` to list
+commits, pass `base` or `head` or both for a range, or pass `commit` for one
+patch. Use full lowercase hexadecimal commit IDs or unique prefixes of at
+least four hex digits. `HEAD` and a missing range end mean the recorded
+commit. Other symbolic names are unsupported. History accepts only commits reachable
 from this checkout's HEAD, branches, remote-tracking branches or tags,
 including both ends of a range, plus the commit a review or plan sync
 assignment recorded and its ancestors, which may be the only route to that
@@ -795,8 +851,10 @@ server. Named Claude endpoints also use `--bare`. The tracker runs with
 the coordinator's transport settings. Endpoint proxy overrides stay with
 the model process.
 
-An unsuccessful tracker read needs a successful retry before further writes.
-A denied tool call blocks further tracker writes in that run. Inspect
+Correct a tracker protocol hint in the same run. For example, supply a missing
+revision or verify the saved text before journaling. A failed tracker read
+still requires a successful retry. A write with an unresolved outcome blocks
+all later tracker writes in that run. Inspect
 `tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
 provider-reported operations outside the assigned tool catalog, allowed
 operations that failed or were denied, and operations without a confirmed
@@ -807,19 +865,23 @@ Diagnostics carry allowlisted tool names, actions and codes. They exclude operat
 including task references, and omit journal text, credentials and raw streams.
 Use the separate `confirmed_updates`, `outstanding_updates` and `unconfirmed_write`
 records to find the affected tracker tasks. Use the canonical task ID
-for writes. For each updated description the scoped tool requires a
-matching reread followed by a journal comment on that task before accepting
-completion. The comment command checks the description again on its own
-task read. A conflicting edit stops the write and requires reconciliation.
+for writes. A matching description returns `unchanged: true` without a write
+or journal entry. For each updated description the scoped tool requires a reread
+and a confirmed journal comment on that task. If the update reply or a
+reread showed the submitted text, a subsequent edit can surface on another
+read or when posting the comment. Finish the journal once and follow the
+hint to confirm your edit is still present. The concurrent change alone
+does not affect the sync outcome.
 The runner stops remaining processes in the managed CLI's group before
 checking the result, including when the CLI exits during a tracker operation.
 An already dispatched request may still take effect. After an interruption,
 inspect `outstanding_updates` in the saved
-result. Each entry identifies an update awaiting readback (`updated`), a
-matching readback awaiting a journal comment (`verified`), or a mismatched
-description (`conflict`). A write with no confirmed result appears as
+result. Each entry identifies an update awaiting readback (`updated`),
+a verified update awaiting its journal (`verified`), or an update whose
+reply and first reread both failed to show the submitted description
+(`conflict`). A write with no confirmed result appears as
 `unconfirmed_write` in the failure diagnostics. A refusal before dispatch,
-such as submitting an unchanged description, permits a corrected write
+such as submitting a stale revision, permits a corrected write
 after rereading that task. If the reread confirms the intended change is
 already present and no write was dispatched, report `Sync: UNCHANGED`.
 An uncertain write requires reconciliation.
@@ -833,10 +895,10 @@ so `--reconcile` cannot attribute it to the current project. Stop or await
 the original agent, verify the affected tasks and comments on the original
 tracker, then archive the indicated file privately outside `plan-sync`.
 Leave it in place if the outcome is uncertain.
-The last task read before a journal entry must still match the authorized
-task. This cannot prevent concurrent edits after that read. Writes require
-an open task and description edits require a matching revision. Updates to
-one destination task serialize across linked worktrees. A sandboxed native sync that cannot open the lock for writing locks it read-only; where the lock file is missing or NFS refuses that lock, the update relies on the revision check alone. If the revision has
+On the last read before posting, a change to the description and its
+revision is allowed. Other changes to the authorized task still block the
+comment. Writes require an open task and description edits require a matching
+revision. Updates to one destination task serialize across linked worktrees. A sandboxed native sync that cannot open the lock for writing locks it read-only; where the lock file is missing or NFS refuses that lock, the update relies on the revision check alone. If the revision has
 changed, reread the destination before preparing the update again. Edits must preserve checklist
 length, checkbox states in order, completed item text, its enclosing
 Markdown headings and list labels (including pending parent checkboxes),
@@ -859,7 +921,11 @@ A rejected native or managed report is retained with its diagnostic.
 For managed runs this includes a redacted final answer that contradicts
 tracker activity, such as a claimed update without a confirmed comment.
 The stored status governs recovery even when the answer claims success.
-If all attempts ended before work, the sync stays `REQUIRED`. Restore an
+When a managed provider fails after reads alone, the runner can try the next
+configured candidate. If all candidates were unavailable or failed after
+reads alone, the sync stays `REQUIRED`. A scope violation or uncertain
+operation stops the run for inspection. A handled interruption stops
+automatic fallback. Restore an
 available provider or correct the reported configuration error and rerun the same event.
 This includes an unreadable workspace proxy handoff before the CLI starts.
 If the CLI failed after possible tracker writes, the sync records `ERROR`.
@@ -900,15 +966,19 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 
 `workflow.merge_mode` chooses how the parent reaches the base branch. With
 managed worktrees, `finish`, `pr` and `land` find the task checkout from
-anywhere in the Git family. `land inspect` and `land merge` can also route to
+anywhere in the Git family. `finish`, `land`, `sync` and Plan sync writes
+resolve provider ID aliases and report `resolved_from` and `canonical_id`.
+`land inspect` and `land merge` can also route to
 a user-owned checkout holding the unique checked-out branch in the task's namespace.
 
 **GitHub** (default). `ab-pr` opens one pull request for the parent;
 `ab-land` handles CI, comments and unresolved threads, gets current-head
 acceptance and merges with `--match-head-commit`. Branch protection is never
-bypassed. The pull request is found by head and base each time, never stored,
-and agent-box writes no closing keywords into it. With `workflow.auto_push`
-on (default), the parent branch is pushed after each finished subtask.
+bypassed. GitHub identifies the pull request by head and base. With a GitHub
+Projects tracker, `workflow pr` replaces closing keywords with `Refs` in new
+bodies and lists the changes in `body_rewrites`. An existing body with closing
+keywords requires the owner's edit. With `workflow.auto_push` on (default),
+the parent branch is pushed after each finished subtask.
 Parent resume, return from a child and `workflow inspect PARENT` report
 known default-branch drift as advice. The pull request's mergeability,
 branch protection and reviewed scope still determine whether it can land.
@@ -916,7 +986,8 @@ branch protection and reviewed scope still determine whether it can land.
 **Local.** `workflow land PARENT merge` fast-forwards the local base to the
 accepted head and, with `auto_push` on, pushes exactly that commit to origin
 before marking the parent Done. All review rounds are local, and publication
-updates only the origin base branch.
+updates only the origin base branch. An explicit `--method merge` also
+fast-forwards. Local mode cannot squash or rebase.
 
 From separate task checkouts, subtask finish and local land can advance the
 target branch without switching the task checkout. They fast-forward an
@@ -930,8 +1001,9 @@ an otherwise fast-forwardable base checkout, `auto_push` lets the command
 publish the accepted head and report that the local base is behind. If the
 local base diverged after acceptance while origin still points to the reviewed
 fork, `auto_push` publishes the accepted head too, leaves the local branch
-untouched and asks you to reconcile it. With publication off, landing stops in
-both cases.
+untouched and asks you to reconcile it. Run `git fetch origin` before
+reconciling the local base, including after an interrupted `land merge`.
+With publication off, landing stops in both cases.
 
 Inspect before reviewing the parent. Both local inspect commands use the
 default branch recorded directly in `refs/remotes/origin/HEAD`. Other online
@@ -1096,7 +1168,11 @@ that a model complied with these instructions.
 `--output reference` keeps reports up to the reader’s default page size inline. For larger reports
 within the total limit it replaces the `response` (delegate) or `report` (sync) text
 with a reading instruction and adds `response_text` or `report_text` locator metadata.
-When the original exceeded the total limit, these pages contain the labelled scout summary.
+A configured scout summarizes oversized managed reports. Without a scout,
+both output modes page full worker, scout and sync reports up to the 4 MiB
+response bound. Managed reviews use protected pages under the same bound.
+For a delegate delivery failure, use the printed command to read the archive.
+Do not rerun the delegate.
 Each checkout keeps up to 20 original worker and scout replies for seven days. For native Claude and Codex replies, run `result_command` from the launching checkout
 with the unchanged answer on stdin. For MiniMax, run it without stdin in the
 same session to verify the scout and retrieve the final text from its own turn. A fresh local
@@ -1113,8 +1189,9 @@ its original receipt meaning. Read the pages for the report instead of the raw r
 
 **Input size and summaries.** Workflow → Delegation has positive global-only
 settings `text_max_bytes` (65,536) and `text_retention_days` (7). The limit covers
-ordinary stored texts, complete role assignments and managed report deliveries. Required
-task text, role instructions and repository instructions remain exact. Root
+ordinary stored texts, complete role assignments and managed report deliveries
+except for the archived answers described above. Required task text, role
+instructions and repository instructions remain exact. Root
 AGENTS.md/CLAUDE.md imports are collected recursively, counted once and checked
 before launch; missing, symlinked or more than four-hop imports fail explicitly.
 Markdown code spans/blocks are examples, not imports.
@@ -1131,6 +1208,11 @@ round's hashed files and refuses changed or missing pages before a managed launc
 and when a result is recorded. Required reading has a fixed 262,144-byte bound
 that `text_max_bytes` does not change; above it the round refuses before it is
 reserved and the user decides how to reduce the scope.
+
+If the head has no recorded validation when the round opens,
+`recorded-validation.json` contains `null`. Reviewers list missing validation
+under limitations and do not return INCONCLUSIVE for that reason alone.
+
 Review refuses changes touching known private integration paths, including
 deletions and either side of a rename. This includes removed MiniMax profiles
 in a home-directory checkout. Repository instruction imports must stay inside
@@ -1184,25 +1266,30 @@ guarantee applies to each emitted navigation page. Independent shell commands,
 unrestricted search, arbitrary combined tool calls, lower downstream limits
 and model comprehension are outside that guarantee.
 
-Oversized supplemental notes and captured managed reports get one managed summary
-from the effective scout route. A session `--scout` pin takes precedence over
+The configured scout summarizes oversized supplemental notes and captured
+managed reports once. A session `--scout` pin takes precedence over
 `workflow.scout.models` and its fallbacks. This step can run while preparing
 a native assignment or reconciling a managed result.
-Only the scout may read the oversized source, through temporary bounded pages.
+Only the scout reads the temporary source pages for summarization.
 Each attempt must fetch every complete page in order with `inspect_path`
 using only `entry`. The source is capped at the existing 4 MiB managed-response bound. Its own short
 assignment and final summary obey the normal delivery limit. No recursive summary
-or automatic limit increase is allowed. Empty scout configuration, provider failure,
-an oversized/invalid summary or oversized authoritative input stops delivery.
+or automatic limit increase is allowed. An empty scout list leaves oversized
+supplemental notes for the author to shorten. Provider failure, an oversized
+or invalid summary or oversized authoritative input stops delivery.
 
 A summary is explicitly labelled and carries source size/hash, route and usage
 metadata where returned. Captured originals keep their existing storage/receipt
 meaning. Review verdict and finding bullets and plan sync outcome lines are
 preserved; acceptance/status is derived from the original. Summary accuracy still
 needs judgment: use the original's relevant sections when verifying a claim.
-Inspect and result reads reuse saved summaries. Explicit review reconciliation
-may summarize the original managed report. A verified plan sync recovery
-gets the full delivery budget and may itself need a summary. If the previous
+Inspect and result reads reuse saved summaries. Without a scout, sync also
+saves the page ID so inspect can verify the pages against the original
+without writing files. Missing, expired or changed pages leave the status
+and private report intact and produce `report_delivery_error`.
+Explicit review reconciliation may summarize the original managed report.
+A verified plan sync recovery gets the full delivery budget and may itself
+need a summary or pages. If the previous
 report or its saved summary no longer fits alongside it, the response sets
 `original_report_omitted`. The original stays in the private record.
 Native final answers are exempt from this report guard. The verified MiniMax
@@ -1215,11 +1302,13 @@ a model. Streaming writes read at most limit+1 bytes, so the error may report a
 lower bound. Page references and provider fallback do not reset a delivery budget.
 GitHub review keeps its separate remote size refusal and never receives local paths.
 
-`TEXT_LIMIT_EXCEEDED` or `TEXT_SUMMARY_FAILED` stops the affected delivery. Tell the
-user what could not proceed; preserve originals and never truncate, silently raise
-the setting or split a refused delivery across IDs. An unresolved failure needs the
-user's deliberate limit/scope decision. Defaults and possible scout calls are
-part of the [experimental release policy](../compatibility.md#direct-upgrades).
+On `TEXT_LIMIT_EXCEEDED` or `TEXT_SUMMARY_FAILED` for your own brief, shorten it
+by at least the reported UTF-8 byte count and retry. The available budget accounts
+for required assignment text. If the required text alone exceeds the limit,
+shortening the brief cannot help. Read delivered report pages through the end.
+Preserve originals and never truncate requirements or split a refused delivery
+across IDs. Ask the user only before raising the limit. Defaults and possible
+scout calls are part of the [experimental release policy](../compatibility.md#direct-upgrades).
 
 **Retention and limits of enforcement.** Expiry is fixed at publication; setting
 changes affect new records. Writes and coordinator preparation prune expired owned texts. New local coordinator launches
@@ -1325,10 +1414,12 @@ even an incorrect Done status cannot authorize deleting unmerged commits.
 Resume reads live origin and reuses existing local/remote branches, including
 in a fresh clone. It refuses missing work, stale-only tracking refs, diverged
 history and foreign ownership instead of recreating a branch from the base.
-It claims the task through the normal begin path; a task deliberately deferred
-to Backlog first needs your decision to return it to Ready. Read its journal
-and run `workflow inspect` afterwards: review and validation evidence remains
-valid only for its recorded scope. Handle any returned plan sync request.
+If untracked files block a plain resume, preserve them or use
+`workflow resume TASK --worktree` with worktrees enabled and the task branch free.
+Resume claims the task through the normal begin path. A task deliberately
+deferred to Backlog first needs your decision to return it to Ready. Read
+its journal and run `workflow inspect` afterwards. Review and validation evidence
+remains valid only for its recorded scope. Handle any returned plan sync request.
 
 ## When something goes wrong
 
@@ -1348,11 +1439,12 @@ which records nothing.
   same command again. `finish`, `pr`, `land merge` and `land cleanup` check
   the existing integration, publication, PR or Done state and continue with
   the remaining steps.
-- **Review stopped after two failures or used its budget:** decide whether to
-  continue; then `workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
-- **A native reviewer answered after another round opened:** use the round
-  from the original `result_command`. A staged response needs its own
-  `--round=ROUND` and cannot be applied to a replacement round.
+- **Review stopped after two invalid answers or used its budget:** decide whether to
+  continue, then run `workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
+- **A native reviewer answered after another round opened:** keep the original
+  `result_command` with its explicit `--round=ROUND` so a late answer is rejected.
+  Without that flag, `workflow review TASK --result FILE` uses the only pending
+  native round, including under staged review.
 - **A review answer could not be applied** (dirty tree, wrong branch, tracker
   error): restore a clean checkout of the task branch and run
   `workflow review-result TASK --round=ROUND --reconcile` to reuse the saved
@@ -1365,8 +1457,8 @@ which records nothing.
   `ab-interview`. For managed runs, a scout may summarize the saved report
   or `REPORT` to fit the delivery budget.
 - **A new clone or another machine has no recorded acceptance:** on the task
-  branch run `workflow validate`, get the review the policy asks for, then
-  rerun the landing command.
+  branch follow `workflow inspect` to run validation and any required local
+  review together, then retry landing.
 - **The base already contains the work** (for example after a manual merge):
   only an independent review or your explicit acceptance of the complete
   implementation can complete the parent; its diff alone is empty.

@@ -69,7 +69,8 @@ preserves the work and returns to the base without altering these fields.
 
 Output is JSON. `get` accepts what a user would type: a visible number such as
 `"#21"`, an exact title or a task URL. Other task commands take the canonical
-`id` that `get` returns.
+`id` that `get` returns. Plan sync writes also recognize provider ID aliases and
+report the submitted `resolved_from` and the `canonical_id` used for the write.
 
 ```bash
 agent-box tracker ready                            # Ready tasks you may claim
@@ -119,8 +120,12 @@ one hop.
 For unlinked decisions, search by a relevant term with `--include-done`.
 
 - **Claiming** checks state, dependencies and assignees, then assigns you and
-  moves the task to In progress. Assignment is a cooperative lock, not a
-  distributed one: coordinate when several machines share one account.
+  moves the task to In progress. Outside staging, `state 123 "In progress"`
+  runs the same checks and reports `action: claim`. Coordinate when several
+  machines share one account because assignment is a cooperative lock.
+- **Updates** that supply only matching titles or descriptions return
+  `unchanged: true` and preserve the revision. An explicit `--priority` always
+  goes to the provider. Stale revisions and empty description input still fail.
 - **Done** follows verified integration. `agent-box workflow finish CHILD` marks
   a subtask Done after integrating it into its parent. `agent-box workflow finish PARENT`
   moves the parent to In review. `agent-box workflow land PARENT merge` marks it
@@ -373,8 +378,9 @@ agent-box tracker provider github board init octo-org/5 --apply
 *Pull request linked to issue* and *Pull request merged*: they move cards when
 a pull request links or merges, before agent-box has proved anything.
 `tracker status` and `setup` warn while either is on. For the same reason
-agent-box writes no closing keywords such as `Closes #N` into pull requests and
-refuses a pull request body that contains one.
+`workflow pr` rewrites closing keywords such as `Closes #N` to `Refs #N` in a
+new body and reports each change. An existing body stays untouched. The error
+gives the owner a `gh pr edit` command for the complete corrected body.
 
 **Adopting an existing project** happens in place: run board init, then
 `ab-normalize` to process the tasks already there.

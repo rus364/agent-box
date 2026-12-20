@@ -51,11 +51,14 @@ class DelegateCommandTests(WorkflowCase):
         """Even an exact native match cannot enforce a per-launch filesystem grant."""
         with routing_session("claude"), patch.object(workflow, "run", return_value=ANSWER) as run:
             for options in ((), ("--model", "claude:worker-model:high")):
-                with self.assertRaisesRegex(AgentBoxError, "--write-path.*managed"):
-                    self.delegate("worker", "--write-path", "docs", "--native", *options)
-                self.delegate("worker", "--write-path", "docs", *options)
-                self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["docs"]})
-                run.reset_mock()
+                for native in ((), ("--native",)):
+                    with self.subTest(options=options, native=native):
+                        result = self.delegate("worker", "--write-path", "docs", *native, *options)
+                        self.assertEqual(result["response"], ANSWER)
+                        self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["docs"]})
+                        if native:
+                            self.assertIn("managed", result["warnings"][0])
+                        run.reset_mock()
 
     def test_foreign_task_never_reaches_a_delegate_or_its_summary_scout(self):
         """A readable canonical ID alone does not place that task inside the bound project."""
@@ -798,6 +801,35 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual(metadata["route"]["model"], "scout-model")
         self.assertTrue(Path(metadata["response_path"]).exists())
 
+    def test_managed_delegate_returns_safe_outside_read_diagnostics_beside_the_answer(self):
+        """After private captures disappear the coordinator still needs the refusal, without its arguments."""
+        from agent_box import config, role_tools
+
+        def launch(command, **kwargs):
+            server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]
+            scope = json.loads(Path(server["args"][-1]).read_bytes())
+            request = dict(id=1, method="tools/call", params=dict(
+                name="inspect_path", arguments={"entry": "../unassigned-name"}))
+            with patch.object(sys, "stdin", io.StringIO(json.dumps(request))), contextlib.redirect_stdout(io.StringIO()):
+                role_tools.serve(scope)
+            kwargs["stdout"].write(json.dumps({"result": ANSWER}))
+            return unittest.mock.Mock(pid=None, returncode=0)
+
+        selected = dict(candidate("claude", "fixture", "high"), scope_required=True, fallbacks=[])
+        for role, flags in (("worker", ["--write-path", "change.py"]), ("scout", [])):
+            with (self.subTest(role=role), patch.object(config, "effective_config", return_value=self.config),
+                  patch.object(workflow, "candidates", return_value=selected),
+                  patch.object(provider_runner, "subprocess", wraps=subprocess) as runner,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr):
+                runner.Popen.side_effect = launch
+                code = workflow.main(["delegate", "1", "--role", role, "--managed",
+                                      "--brief", str(self.review_brief), *flags])
+                self.assertEqual(code, 0)
+                self.assertEqual(stdout.getvalue(), ANSWER + "\n")
+                self.assertEqual(json.loads(stderr.getvalue())["tool_diagnostics"], [
+                    {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
+                self.assertNotIn("unassigned-name", stderr.getvalue())
+
     def test_prompt_carries_the_brief_rules_and_repository_instructions(self):
         """Claude's managed run is in safe mode, so the repository's own rules travel in the prompt."""
         (self.root / "AGENTS.md").write_text("Never add a compatibility shim.\n")
@@ -1008,7 +1040,8 @@ class DelegateCommandTests(WorkflowCase):
         model in a fresh context that rereads everything.
         """
         gw.git(self.root, "switch", "main")
-        with patch.object(workflow, "run") as run, self.assertRaisesRegex(AgentBoxError, "Switch to task branch ab/1-task"):
+        with (patch.object(workflow, "run") as run,
+              self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task")):
             self.delegate("worker")
         run.assert_not_called()
         gw.git(self.root, "switch", "ab/1-task")
@@ -1079,10 +1112,10 @@ class DelegateCommandTests(WorkflowCase):
         gw.git(self.root, "switch", "main")
         with self.assertRaisesRegex(AgentBoxError, r"workflow\.worker\.delegate is off"):
             self.delegate("worker")
-        with self.assertRaisesRegex(AgentBoxError, "Switch to task branch ab/1-task"):
+        with self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task"):
             self.delegate("worker", "--model", "codex:explicit:high")
         self.config.workflow.pins["worker"] = [candidate("codex", "pinned", "high")]
-        with self.assertRaisesRegex(AgentBoxError, "Switch to task branch ab/1-task"):
+        with self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task"):
             self.delegate("worker")
 
     def test_a_project_list_cannot_borrow_the_profile_rendered_from_the_saved_list(self):
@@ -1148,12 +1181,17 @@ class DelegateCommandTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, r"managed for this claude session.*"
                                                    r"run agent-box workflow delegate 1 --role scout"):
             self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), "--native")
-        with self.assertRaisesRegex(AgentBoxError, "pass it with --native"):
-            self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief),
-                              "--provider", "codex")
         self.run_as("codex")
         opened = self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), "--native")
         self.assertEqual(opened["route"]["native"], {"codex": "ab-scout"})
+
+    def test_provider_alone_keeps_the_configured_scout_route(self):
+        """A redundant CLI name cannot override selection or force a native handoff."""
+        with patch.object(workflow, "run", return_value=ANSWER) as run:
+            result = self.delegate("scout", "--provider", "claude")
+        self.assertEqual(run.call_args.args[0]["provider"], "codex")
+        self.assertEqual(result["response"], ANSWER)
+        self.assertIn("Ignoring --provider", result["warnings"][0])
 
     def test_inspect_exposes_the_root_native_wait_policy(self):
         """The coordinator can follow the global switch without passing it to delegates."""

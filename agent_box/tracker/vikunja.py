@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .core import (NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES,
+from .core import (NORMALIZED_LABEL, AmbiguousReference, InvalidTaskReference, Task, TrackerError, STATES,
                    check_journal_task, confirmed_comment, neighbor_lifecycle, root_task, write_preflight)
 from . import vikunja_api as api
 
@@ -267,14 +267,16 @@ class VikunjaAdapter:
         try:
             task_id = str(int(task_id))
         except ValueError:
-            raise TrackerError("Use a canonical numeric Vikunja task ID; run tracker resolve for user references") from None
+            raise InvalidTaskReference(task_id, "Use a canonical numeric Vikunja task ID; "
+                                                "run tracker resolve for user references") from None
         return self.normalize(self.client.get(f"/tasks/{task_id}?format=markdown&expand=buckets&expand=subtasks"))
 
     def context_neighbor(self, task_id):
         try:
             path = f"/tasks/{int(task_id)}?format=markdown"
         except ValueError:
-            raise TrackerError("Use a canonical numeric Vikunja task ID; run tracker resolve for user references") from None
+            raise InvalidTaskReference(task_id, "Use a canonical numeric Vikunja task ID; "
+                                                "run tracker resolve for user references") from None
         raw = self.client.get(path)
         task = self.evidence_task(raw)
         with neighbor_lifecycle(task):
@@ -303,7 +305,7 @@ class VikunjaAdapter:
         link, server = urlsplit(text), urlsplit(self.server)
         match = re.fullmatch(re.escape(server.path.rstrip("/")) + r"/tasks/([0-9]+)/?", link.path)
         if (link.scheme, link.netloc) != (server.scheme, server.netloc) or not match:
-            raise TrackerError("Use a task URL from the configured tracker")
+            raise InvalidTaskReference(text, "Use a task URL from the configured tracker")
         return match[1]
 
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
@@ -321,7 +323,7 @@ class VikunjaAdapter:
             try:
                 by_id = read(text)
             except api.APIError as exc:
-                if not (exc.status == 404 and exc.code == 4002):
+                if exc.category != "not-found":
                     raise
                 by_id = None
             # Plan sync authorizes each candidate separately, including
@@ -365,7 +367,7 @@ class VikunjaAdapter:
                         f"?format=markdown{expand}")
                 except api.APIError as exc:
                     # Only a missing task is absence; incomplete reads cannot prove uniqueness.
-                    if exc.status == 404 and exc.code == 4002:
+                    if exc.category == "not-found":
                         continue
                     raise
                 tasks.append(self.evidence_task(raw) if evidence else self.normalize(raw))
@@ -467,7 +469,7 @@ class VikunjaAdapter:
             try:
                 self.get(ident)
             except api.APIError as exc:
-                if not (exc.status == 404 and exc.code == 4002):
+                if exc.category != "not-found":
                     raise
                 del pending[ident]
                 checkpoint(pending)
@@ -559,10 +561,9 @@ class VikunjaAdapter:
         with write_preflight():
             if not text.strip():
                 raise TrackerError("Comment must not be empty")
-            if expected is not None:
-                check_journal_task(self.get(task_id), expected)
+            hints = check_journal_task(self.get(task_id), expected) if expected is not None else {}
         result = self.client.post(f"/tasks/{int(task_id)}/comments?format=markdown", {"comment": text})
-        return confirmed_comment(result)
+        return {**confirmed_comment(result), **hints}
 
     def relate(self, task_id, kind, other, remove=False):
         mapping = api.TASK_RELATION_KINDS

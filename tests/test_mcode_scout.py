@@ -335,7 +335,7 @@ class NativeScoutTests(WorkflowCase):
         launch = self.launch("--native")
         rows = self.child(launch)
         self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        with (patch.object(text_delivery, "native_answer", side_effect=OSError("full")),
+        with (patch.object(text_delivery, "archived_answer", side_effect=OSError("full")),
               self.assertRaisesRegex(AgentBoxError, "archived at .*Cannot deliver pages") as error):
             self.run_workflow("delegate-result", "--mcode-scout", launch["input"]["id"])
         saved = str(error.exception).partition("archived at ")[2].partition(". Cannot deliver")[0]

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import io
 import re
+import shlex
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Callable, Protocol
 
 from ..errors import AgentBoxError
@@ -37,8 +38,7 @@ def write_preflight():
         raise
 
 
-class DescriptionConflict(TrackerError):
-    """The comment was refused before dispatch because its verified text changed."""
+DESCRIPTION_CHANGED_HINT = "The description changed after your update. Confirm your edit is still present."
 
 
 def confirmed_comment(result):
@@ -51,11 +51,21 @@ def confirmed_comment(result):
 
 
 def check_journal_task(current, expected):
-    """Any later adapter read must still agree with the task authorized by Plan sync."""
-    if expected is not None and current != expected:
-        if current.description != expected.description:
-            raise DescriptionConflict("Task description changed before journaling", "conflict")
-        raise TrackerError("Task changed before journaling", "conflict")
+    """A journal appends a note. A new description and its revision cannot redirect the write."""
+    if expected is None or current == expected:
+        return {}
+    if (current.description != expected.description
+            and replace(current, description=expected.description, revision=expected.revision) == expected):
+        return {"hint": DESCRIPTION_CHANGED_HINT}
+    raise TrackerError("Task changed before journaling", "conflict")
+
+
+class InvalidTaskReference(TrackerError):
+    """Identify bad caller input without treating a malformed linked task as a hint."""
+
+    def __init__(self, reference, message, category="invalid"):
+        super().__init__(message, category)
+        self.reference = reference
 
 
 class AmbiguousReference(TrackerError):
@@ -517,24 +527,39 @@ def set_checkboxes(body: str, indices, checked: bool) -> str:
     return body
 
 
-def claim(adapter: Adapter, task_id: str, resume=False) -> tuple[Task, bool]:
-    """Return the confirmed task and whether this claim observed a new Ready start."""
-    task = adapter.get(task_id)
-    user = str(adapter.identity()["id"])
+def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False, *, resume_command="tracker claim",
+                allow_claimed=False):
+    """A batch must check every start before it assigns the first task."""
     if any(assignee != user for assignee in task.assignees):
-        raise TrackerError(f"Task {task_id} is assigned to another user", "conflict")
+        raise TrackerError(f"Task {task.id} is assigned to another user. Inspect ownership before taking over", "conflict")
     if task.state in ("In progress", "In review"):
-        if not resume or task.assignees != [user]:
-            raise TrackerError("Task is already In progress; use --resume after checking existing work", "conflict")
-        blockers = blocking_reasons(task, adapter.get)
-        if blockers:
-            raise TrackerError("; ".join(blockers), "conflict")
-        return (adapter.set_state(task, "In progress") if task.state == "In review" else task), False
-    if task.state != "Ready":
+        if task.assignees != [user]:
+            raise TrackerError(f"Task {task.id} is already {task.state} and is not assigned solely to you. "
+                               "Inspect ownership before taking over", "conflict")
+        if not (resume or fresh_start(task, resume, allow_claimed)):
+            raise TrackerError(f"Task {task.id} is already {task.state}. Check existing work and ownership before "
+                               f"running agent-box {resume_command} {shlex.quote(task.id)} --resume", "conflict")
+    elif task.state != "Ready":
         raise TrackerError(f"Task must be Ready, currently {task.state}", "conflict")
-    blockers = blocking_reasons(task, adapter.get)
+    blockers = blocking_reasons(task, get)
     if blockers:
         raise TrackerError("; ".join(blockers), "conflict")
+
+
+def fresh_start(task: Task, resume, allow_claimed):
+    """Only workflow begin can establish a fresh start after a separate tracker claim."""
+    return allow_claimed and not resume and task.state == "In progress"
+
+
+def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="tracker claim",
+          allow_claimed=False) -> tuple[Task, bool]:
+    """Return the confirmed task and whether this claim observed a new start."""
+    task = adapter.get(task_id)
+    user = str(adapter.identity()["id"])
+    check_claim(task, user, adapter.get, resume, resume_command=resume_command, allow_claimed=allow_claimed)
+    if task.state != "Ready":
+        return ((adapter.set_state(task, "In progress") if task.state == "In review" else task),
+                fresh_start(task, resume, allow_claimed))
     task = adapter.update(task, {"assignees": [user]})
     task = adapter.set_state(task, "In progress")
     if task.assignees != [user] or task.state != "In progress":

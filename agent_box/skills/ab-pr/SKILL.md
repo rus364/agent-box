@@ -13,7 +13,7 @@ Use this skill only when `workflow.merge_mode` is `github`. Local mode rejects P
 
 Write a concise title and body in the `configuration.engineering_language` that `workflow inspect` reports, else English, leading with the concrete problem and resulting behavior. Include the tracked parent link, acceptance evidence, validation and material limitations. Use an existing repository template when present. Put multiline content in a temporary file outside the working tree; PR preparation requires a clean task branch.
 
-With a GitHub Projects tracker write no closing keywords (`Closes`, `Fixes`, `Resolves #N`) in the body or commit messages: linking moves the task back to In progress and automatic closure on merge can preempt `workflow land` recording Done. `workflow pr` refuses such a body. Name the task by link or `#N` alone.
+With a GitHub Projects tracker use `Refs #N` in PRs and commits. Closing keywords can move a card back to In progress or close it before landing. `workflow pr` rewrites them in new bodies and reports `body_rewrites`. For an existing PR it refuses and prints the `gh pr edit` command. Leave the edit to the owner.
 
 Run `workflow pr PARENT --title TITLE --body-file FILE [--draft]`. The command finds the parent's managed checkout and resolves the parent branch from Git and the base from origin's default branch, then safely pushes only the parent. Existing matching PRs are reused; later commands find the PR on GitHub by head and base, so nothing records its number. Do not force-push, retarget, overwrite a user's PR body or bypass repository policy.
 

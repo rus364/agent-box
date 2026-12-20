@@ -63,12 +63,12 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(self.client.writes, [])
 
     def test_journal_rechecks_the_canonical_vikunja_task_before_posting(self):
-        """A conflicting edit on ID 21 must block its journal even when visible #21 is unchanged."""
+        """An edit to ID 21 should prompt a check and the journal must stay off visible #21."""
         previous = self.adapter.get("21")
         self.client.tasks[21]["description"] = "newer"
-        with self.assertRaisesRegex(TrackerError, "description changed"):
-            self.adapter.comment("21", "journal", expected=previous)
-        self.assertEqual(self.client.writes, [])
+        result = self.adapter.comment("21", "journal", expected=previous)
+        self.assertIn("Confirm your edit", result["hint"])
+        self.assertEqual(self.client.journal, {21: [{"id": 1, "comment": "journal"}]})
 
     def test_get_without_comments_preserves_reference_resolution_and_revision_without_fetching_history(self):
         """Reading a sync candidate must not load its whole journal just to obtain the description."""
@@ -299,8 +299,11 @@ class ResolutionTests(unittest.TestCase):
             self.assertEqual(set(ambiguity("Reviewer problem")["ambiguous_ids"]), {"319", "322"})
             with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="21", AGENT_BOX_SYNC_SOURCE="21"):
                 hidden = ambiguity("Reviewer problem")
+                self.assertTrue(hidden["outside_sync_scope"])
                 self.assertNotIn("319", str(hidden))
                 self.assertNotIn("322", str(hidden))
+                with patch.object(self.adapter, "get", side_effect=TrackerError("board unavailable")):
+                    self.assertNotIn("outside_sync_scope", ambiguity("Reviewer problem"))
         self.assertFalse(self.client.writes)
 
     def test_sync_filters_cross_project_id_collisions_after_considering_direct_links(self):
@@ -330,18 +333,47 @@ class ResolutionTests(unittest.TestCase):
                 self.assertEqual(alternatives(), {"319", "21"})
         self.assertFalse(self.client.writes)
 
+    def test_sync_only_excuses_confirmed_read_scope_refusals(self):
+        """Unknown tree membership or incomplete links still require a successful reread."""
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(cli, "context", return_value=(self.adapter, self.binding, None)),
+              patch.object(self.adapter, "comments") as comments,
+              patch.object(role_tools.subprocess, "run", side_effect=self.launch_tracker)):
+            root = Path(tmp)
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "319", "source": "319"},
+                            failed=str(root / "failed"))
+
+            def probe(action):
+                return role_tools.tracker(root, settings, dict(action=action, task="322", canonical_id=True))
+
+            for action in ("get", "comments"):
+                self.assertEqual(probe(action), "Tracker read is outside the assigned scope")
+            self.assertFalse(list(root.glob("pending-read-*")))
+            self.assertFalse((root / "tracker-read").exists())
+            self.assertEqual(role_tools.read_diagnostics(root), [
+                dict(tool="tracker", code="tracker_read_outside_scope", action=action,
+                     message="Tracker read is outside the assigned scope") for action in ("get", "comments")])
+            with patch.object(self.adapter, "get", side_effect=TrackerError("board unavailable")):
+                self.assertIn("Retry", probe("get"))
+            with patch.object(self.adapter, "context_relations", side_effect=TrackerError("links unavailable")):
+                self.assertIn("Retry", probe("comments"))
+            self.assertEqual(probe("get"), "Tracker read is outside the assigned scope")
+            self.assertEqual(len(list(root.glob("pending-read-*"))), 2)
+            comments.assert_not_called()
+
+    @staticmethod
+    def launch_tracker(cmd, **kwargs):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, kwargs["env"]), redirect_stdout(out), redirect_stderr(err):
+            status = cli.main(cmd[2:])
+        return subprocess.CompletedProcess(cmd, status, out.getvalue(), err.getvalue())
+
     def test_sync_retries_an_ambiguous_reference_only_with_matching_evidence(self):
         """A scoped URL or explicit ID must recover the read without dropping journal requirements."""
-        def launch(cmd, **kwargs):
-            out, err = io.StringIO(), io.StringIO()
-            with patch.dict(os.environ, kwargs["env"]), redirect_stdout(out), redirect_stderr(err):
-                status = cli.main(cmd[2:])
-            return subprocess.CompletedProcess(cmd, status, out.getvalue(), err.getvalue())
-
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(cli, "context", return_value=(self.adapter, self.binding, None)),
               patch.object(self.adapter, "comments", return_value=["note"]),
-              patch.object(role_tools.subprocess, "run", side_effect=launch)):
+              patch.object(role_tools.subprocess, "run", side_effect=self.launch_tracker)):
             root = Path(tmp)
             settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "21"},
                             failed=str(root / "failed"))
@@ -350,7 +382,8 @@ class ResolutionTests(unittest.TestCase):
                 return role_tools.tracker(root, settings, dict(action="get", task=task, **options))
 
             linked = self.client.url + "/tasks/400"
-            self.assertIn("Retry", read("  " + linked + "\t"))
+            self.assertEqual(read("  " + linked + "\t"), "Tracker read is outside the assigned scope")
+            self.assertFalse(list(root.glob("pending-read-*")))
             self.client.tasks[21]["related_tasks"] = {"related": [{"id": 400}]}
             self.assertEqual(json.loads(read(linked))["id"], "400")
             self.assertFalse(list(root.glob("pending-read-*")))
@@ -527,3 +560,22 @@ class ResolutionTests(unittest.TestCase):
         self.binding = None
         with self.assertRaisesRegex(TrackerError, 'binding'):
             self.resolve('21')
+
+
+class SyncMembershipTests(unittest.TestCase):
+    def test_unknown_project_after_a_failed_lookup_stays_unverified(self):
+        """Only a known other project proves exclusion; an empty project must keep the pending-read safeguard."""
+        from unittest.mock import Mock
+        from agent_box.tracker.core import Task
+        adapter = Mock()
+        adapter.get.side_effect = TrackerError("membership lookup failed", "provider")
+        adapter.subtree.return_value = ["owner/repo"]
+        adapter.context_relations.return_value = None
+        binding = Mock(project="owner/repo", recursive=False)
+        args = cli.parser().parse_args(["get", "5", "--no-comments"])
+        with patch.dict(os.environ, AGENT_BOX_SYNC_SOURCE="1", AGENT_BOX_SYNC_PARENT=""):
+            for project, expected in (("", cli.TrackerError), ("other/repo", cli.SyncReadScopeError)):
+                adapter.context_neighbor.return_value = Task("5", project, "Neighbor")
+                with self.subTest(project=project), self.assertRaises(expected) as caught:
+                    cli.sync_task(adapter, binding, args)
+                self.assertEqual(type(caught.exception) is cli.SyncReadScopeError, bool(project))

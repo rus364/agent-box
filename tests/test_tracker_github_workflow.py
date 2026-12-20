@@ -6,10 +6,10 @@ from types import SimpleNamespace
 
 from unittest.mock import patch
 
-from agent_box import provider_runner, workflow, workflow_state
+from agent_box import github_workflow, provider_runner, workflow, workflow_state
 from agent_box import git_workflow as gw
 from agent_box.config import Config
-from agent_box.github_workflow import closing_references
+from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding
 from agent_box.tracker.core import TrackerError
 from agent_box.tracker.github_extensions import run
@@ -25,32 +25,47 @@ class ClosingKeywordTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def test_closing_keywords_are_refused_only_for_a_github_tracker(self):
-        """A linked PR moves the card back to In progress and its merge closes the task before finish."""
-        tracker, _ = writable()
-        body = "Closes #12. Fixes: octo/app#3. resolved https://github.com/octo/app/issues/9. Refs #4."
-        self.assertEqual(closing_references(tracker, body),
-                         ["Closes #12", "Fixes: octo/app#3", "resolved https://github.com/octo/app/issues/9"])
-        self.assertEqual(closing_references(SimpleNamespace(), lambda: self.fail("read for another tracker")), [])
-        self.assertEqual(closing_references(tracker, "Implements task #12; closes the gap in setup."), [])
-
-
-    def test_a_reused_pull_request_is_checked_by_its_own_body(self):
-        """workflow pr keeps an existing PR's body, so that body is the one a merge acts on."""
-        from agent_box import github_workflow
+    def open_pr(self, path, existing):
         tracker, _ = writable([issue(1, status="In review")])
         task = tracker.get("1")
         config = Config()
         config.credentials.github.token = True
-        args = SimpleNamespace(command="pr", body_file=self.body("Implements #1."), title="T", draft=False)
+        args = SimpleNamespace(command="pr", body_file=path, title="T", draft=True)
+        with patch.object(github_workflow, "gh", side_effect=[existing, "created"]) as command, \
+                patch.object(github_workflow, "view", return_value={"number": 5}), \
+                patch.object(gw, "github_origin", return_value="octo/app"), \
+                patch.object(gw, "current_branch", return_value="ab/1-x"), \
+                patch.object(gw, "push_parent"):
+            self.command = command
+            return github_workflow._operate(args, Path("/repo"), config, tracker, task, task,
+                                            {"branch": "ab/1-x", "base": "main"}, {"validation": {"exit": 0}}, [task])
+
+    def test_new_pr_keeps_issue_targets_and_the_callers_file(self):
+        """Only the submitted copy should lose the actions that close tracker issues on merge."""
+        body = "Closes #12. Fixes: octo/app#3. resolved https://github.com/octo/app/issues/9. Refs #4.\n"
+        path = self.body(body)
+        result = self.open_pr(path, [])
+        created = self.command.call_args
+        self.assertEqual(created.args[1:3], ("pr", "create"))
+        self.assertEqual(created.args[-3:], ("--body-file", "-", "--draft"))
+        self.assertEqual(created.kwargs["stdin"],
+                         "Refs #12. Refs octo/app#3. Refs https://github.com/octo/app/issues/9. Refs #4.\n")
+        self.assertEqual(result["body_rewrites"][0], {"from": "Closes #12", "to": "Refs #12"})
+        self.assertEqual(len(result["body_rewrites"]), 3)
+        self.assertEqual(path.read_text(), body)
+        self.assertEqual(github_workflow.prepare_body(SimpleNamespace(), lambda: self.fail("read for another tracker")),
+                         (None, []))
+
+    def test_a_reused_pull_request_is_checked_by_its_own_body(self):
+        """Existing text belongs to the author, who needs the exact command to correct it."""
         existing = [{"number": 5, "url": "https://github.com/octo/app/pull/5", "body": "Closes #1"}]
-        with patch.object(github_workflow, "gh", return_value=existing), \
-                patch.object(github_workflow.gw, "github_origin", return_value="octo/app"), \
-                patch.object(github_workflow.gw, "current_branch", return_value="ab/1-x"), \
-                patch.object(github_workflow.gw, "push_parent"):
-            with self.assertRaisesRegex(Exception, "pull/5 would close issues"):
-                github_workflow._operate(args, Path("/repo"), config, tracker, task, task,
-                                         {"branch": "ab/1-x", "base": "main"}, {"validation": {"exit": 0}}, [task])
+        path = self.body("Fixes #2.")
+        with self.assertRaisesRegex(AgentBoxError, "pull/5 would close issues.*gh pr edit 5 --repo octo/app --body-file -"):
+            self.open_pr(path, existing)
+        self.command.assert_called_once()
+        existing[0]["body"] = "Implements task #1 and closes the gap."
+        self.assertEqual(self.open_pr(path, existing), {"number": 5})
+        self.command.assert_called_once()
 
 
 class DraftTests(unittest.TestCase):

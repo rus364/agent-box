@@ -7,7 +7,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError,
+from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, InvalidTaskReference, Task, TrackerError,
                    check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
 from . import github_api as api
 
@@ -314,8 +314,8 @@ class GitHubAdapter:
             return self.repository(), int(text)
         match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)", text)
         if not match:
-            raise TrackerError("Use a canonical GitHub task ID: an issue number of this repository or owner/name#number;"
-                               " run tracker resolve for user references")
+            raise InvalidTaskReference(task_id, "Use a canonical GitHub task ID: an issue number of this repository "
+                                                "or owner/name#number; run tracker resolve for user references")
         return match[1], int(match[2])
 
     def evidence_task(self, raw):
@@ -445,7 +445,7 @@ class GitHubAdapter:
         parts = urlsplit(text)
         match = re.fullmatch(r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([0-9]+)/?", parts.path)
         if (parts.hostname or "").casefold() != self.client.web_host.casefold() or not match:
-            raise TrackerError(f"Use an issue URL from {self.client.web_host}")
+            raise InvalidTaskReference(text, f"Use an issue URL from {self.client.web_host}")
         return self.task_id((match[1], int(match[2])))
 
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
@@ -711,13 +711,12 @@ class GitHubAdapter:
             if not text.strip():
                 raise TrackerError("Comment must not be empty")
             raw, _, bound = self.writable(task_id)
-            if expected is not None:
-                check_journal_task(self.normalize(raw, bound), expected)
+            hints = check_journal_task(self.normalize(raw, bound), expected) if expected is not None else {}
         node = api.mutate(self.client, "AddComment", subjectId=raw["id"], body=text)
         for key in ("addComment", "commentEdge", "node"):
             node = node.get(key) if isinstance(node, dict) else None
         confirmed_comment(node)
-        return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text)}
+        return {"id": node["id"], "url": node.get("url"), "comment": node.get("body", text), **hints}
 
     def related_to(self, task_id, kind, other):
         task = self.get(task_id)

@@ -44,7 +44,7 @@ def rules_text(*, tool: bool = False) -> str:
 Edit only in-scope open task descriptions/comments. For Unknown, verify open status from tracker evidence beyond search membership; otherwise report uncertainty without editing. Done is read-only history; superseded text never blocks. Never change files, Git, lifecycle, assignees, priorities, relations or progress marks; never delegate.
 Correct concrete stale assertions; apply decisions affecting task scope/acceptance. Omit recaps, Git or plan sync bookkeeping and restated instructions. Preserve intended requirements and unrelated text; unresolved contradictions need a decision, never weaker acceptance. No correction means no write.
 When enabled, repair missing/stale implementation references only in affected tasks. Keep its heading/location; add missing References under Context. Verify path#heading and purpose; avoid line numbers or invented decisions.
-Reread before editing. Send the full description {update}. Verify via {verify}. Journal via {journal}. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. Verification failed? report the unknown outcome with Sync: ERROR and stop.
+Reread before editing. Send the full description {update} (unchanged: no journal). Verify via {verify}. Journal via {journal}. Write in task language, or wholly in an assignment's Working language. Report conflicting repository language requirements before editing; preserve user-owned instructions. If a write may have landed, including after a confirmation read error, run {reread} with the verified task reference or URL. Before further writes, confirm what landed; retry only missing changes. If still unverified, report the unknown outcome with Sync: ERROR and stop.
 Report in English: IDs, saved/partial corrections, evidence, unresolved issues. Include exactly one standalone line: Sync: UPDATED|UNCHANGED|BLOCKED|ERROR (choose one). BLOCKED needs a decision; ERROR means reading/writing/verification failed.
 """
 
@@ -59,11 +59,14 @@ SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
 
 def tool_prompt(prompt):
     """The managed tracker tool supplies stdin and never exposes a shell."""
+    from .role_tools import HISTORY_HELP
+
     prompt = prompt.replace(RULES, rules_text(tool=True), 1)
     prompt = re.sub(r"^Read: agent-box tracker get (\S+) --no-comments$",
                     r"Read: tracker get with task=\1 and comments=false", prompt, count=1, flags=re.M)
-    return (prompt.rstrip("\n") + "\nWhen using the history tool, pass full 40- or 64-character lowercase "
-            "hex commit IDs only (never HEAD, ref names, or abbreviated hashes).\n")
+    return (prompt.rstrip("\n") + "\nHistory tool. " + HISTORY_HELP
+            + "\nCorrect request hints and pre-dispatch refusals. If a dispatched write remains unconfirmed, "
+              "stop writing and report Sync: ERROR.\n")
 
 
 def outcome_lines(report):
@@ -234,13 +237,13 @@ def native_result(result):
 
 
 def checked_result(result, config):
-    """Status and recovery commands must not redisclose a previously refused report."""
+    """Inspection can verify saved deliveries without writing pages or launching a scout."""
     internal = ("displaced", "reconciled_attempt", "checkout_head")
     if result and any(key in result for key in internal):
         result = {key: value for key, value in result.items() if key not in internal}
     if not result or native_result(result):
         return result
-    from .text_delivery import check_size
+    from . import text_delivery
 
     def delivered(record):
         copy = dict(record)
@@ -249,20 +252,41 @@ def checked_result(result, config):
         return copy
 
     result = delivered(result)
+    page_id = result.pop("report_page_id", None)
     size = len(result.get("report", "").encode("utf-8"))
+    recovered = 0
     if result.get("reconciliation"):
         recovery = result["reconciliation"] = delivered(result["reconciliation"])
+        page_id = recovery.pop("report_page_id", None)
         recovered = len(recovery["report"].encode("utf-8"))
-        # The verified recovery owns the outcome. Never require another paid
-        # attempt to deliver an older report just to close a pending write.
-        if size and size + recovered > config.workflow.text_max_bytes:
-            result.pop("report")
-            result.pop("summary", None)
-            result["original_report_omitted"] = True
-            size = 0
-        size += recovered
-    check_size(size, config.workflow, "plan sync report (original saved)")
+    # Neither a verified recovery nor a safe retry needs another paid
+    # attempt to deliver an oversized original.
+    if (size and size + recovered > config.workflow.text_max_bytes
+            and (result.get("reconciliation") or result.get("status") == "REQUIRED" and not page_id)):
+        result.pop("report")
+        result.pop("summary", None)
+        result["original_report_omitted"] = True
+        size = 0
+    if page_id and size + recovered > config.workflow.text_max_bytes:
+        target = result.get("reconciliation") or result
+        raw = target.pop("report").encode("utf-8")
+        try:
+            pages, _ = text_delivery.verified_pages(page_id, config, archived=raw)
+        except AgentBoxError as exc:
+            target["report_delivery_error"] = f"{exc}. Original retained in the plan sync record."
+        else:
+            target.update(report=text_delivery.message(pages), report_text=pages)
+    else:
+        text_delivery.check_size(size + recovered, config.workflow, "plan sync report (original saved)")
     return result
+
+
+def prepare_report_pages(target, config):
+    from .text_delivery import full_report_pages
+    if pages := full_report_pages(target.get("report", "").encode("utf-8"), config):
+        target["report_page_id"] = pages["id"]
+        return True
+    return False
 
 
 def prepare_report(root, config, result, *, reconciliation=False):
@@ -276,6 +300,9 @@ def prepare_report(root, config, result, *, reconciliation=False):
     delivery = target.get("report_delivery")
     if (delivery and delivery["summary"]["source_sha256"] == hashlib.sha256(report.encode("utf-8")).hexdigest()
             and len(delivery["text"].encode("utf-8")) <= budget):
+        return
+    if prepare_report_pages(target, config):
+        target.pop("report_delivery", None)
         return
     protected = outcome_lines(report)
     text, summary = compact(report, config, root, label="plan sync report", budget=budget, protected=protected)
@@ -457,19 +484,31 @@ def _save_required(root, task, scope, result):
             _save_queued_request(root, task, scope, restore_queued)
             queued = restore_queued
         if prior and prior != queued:
-            # Preserve the recovery evidence without changing the original request's event or head.
             if "reconciliation" in delivered:
-                prior = {**prior, "reconciled_attempt": delivered}
-            delivered = prior
+                delivered = {**prior, "reconciled_attempt": delivered}
+            elif any(key in delivered for key in ("report", "failures", *SYNC_EVIDENCE)):
+                # Restore the request identity, never the previous attempt's report or diagnostics.
+                for key in ("event", "head", "command", "execution", "reconciled_attempt"):
+                    if key in prior:
+                        delivered[key] = prior[key]
+                if "reconciliation" in prior:
+                    delivered["reconciled_attempt"] = prior
+            else:
+                delivered = prior
         save(root, task, scope, delivered)
 
 
 def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
-    if not native_result(result):
+    if not native_result(result) and (reconciliation or "report" in result):
         # A killed summary scout must leave the original recoverable. Even
         # REQUIRED allows a new writer, so publish it only with the delivery.
         save(root, task, scope, {**result, "status": "RUNNING"})
-        prepare_report(root, config, result, reconciliation=reconciliation)
+        try:
+            prepare_report(root, config, result, reconciliation=reconciliation)
+        except (AgentBoxError, OSError) as exc:
+            if result["status"] != "REQUIRED" or reconciliation:
+                raise
+            result["report_delivery_error"] = str(exc)
     # A failed delivery must retain the directory identities for the next reconciliation.
     succeeded = result["status"] in ("UPDATED", "UNCHANGED")
     omit = {"recovery"} if reconciliation else set()
@@ -549,8 +588,6 @@ def tracker_scope(root, binding, adapter):
 
 def run(root, binding, adapter, config, task, event="manual", *, native=False, managed=False, result_file=None,
         reconcile_file=None, provider=None):
-    if provider and not native:
-        raise AgentBoxError("--provider names the session of a native run; pass it with --native")
     operation = ("plan sync reconcile" if reconcile_file is not None else
                  "plan sync result" if result_file is not None else "plan sync")
     with task_lock(root, task.id, operation) as sync_fds:
@@ -636,15 +673,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     prompt += integration(root, adapter, task, config) + "\n"
     from .workflow_behavior import instructions
     prompt += instructions("sync")
-    if head != checkout_head:
-        guidance = workflow.repository_instructions(root, config.workflow, config=config, head=head)
-    else:
-        guidance = workflow.repository_instructions(root, config.workflow, config=config)
-        # Uncommitted, deleted or ignored instructions would contradict the committed files the agent reads.
-        names = sorted({*workflow.INSTRUCTION_FILES,
-                        *(name for name, _ in workflow.repository_instruction_evidence(root, config.workflow, config=config))})
-        if workflow.gw.git(root, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", *names):
-            raise AgentBoxError("Commit or discard changes to repository instructions before plan sync: " + ", ".join(names))
+    guidance = workflow.repository_instructions(root, config.workflow, config=config, head=head)
     if guidance:
         prompt += f"\nRepository instructions (including imports; already supplied):\n{guidance}\n"
     language = config.workflow.languages().tracker
@@ -716,6 +745,11 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     def checkpoint(evidence):
         # Save write IDs before parsing, then the redacted answer before
         # checking its claims. Neither can release the replay guard.
+        if "recovery" in evidence:
+            # A fallback gets a fresh scope server. Its receipt must never
+            # inherit a previous attempt's answer or unresolved read.
+            for key in ("report", *SYNC_EVIDENCE):
+                result.pop(key, None)
         result.update(evidence)
         save(root, task, scope, result)
 
@@ -731,18 +765,25 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if output.get("failures"):
             result["failures"] = output["failures"]
         complete(root, task, scope, config, result, report)
-    except workflow.NoSyncProvider as exc:
-        result.pop("recovery", None)
-        result.update(status="REQUIRED", reason=str(exc))
-        _save_required(root, task, scope, result)
-        raise
     except (AgentBoxError, OSError) as exc:
         if isinstance(exc, workflow.ProviderFailures) and exc.failures:
             for key in SYNC_EVIDENCE:
                 if evidence := exc.failures[-1].get(key):
                     result[key] = evidence
         result.pop("recovery", None)
+        if isinstance(exc, workflow.NoSyncProvider):
+            result.update(status="REQUIRED", reason=exc.message)
+            if exc.failures:
+                result["failures"] = exc.failures
+            finish_delivery(root, task, scope, config, result)
+            raise
         result.update(status="ERROR", reason=str(exc))
+        # Even a rejected outcome can contain evidence of writes to reconcile.
+        if "report" in result and "report_page_id" not in result:
+            try:
+                prepare_report_pages(result, config)
+            except (AgentBoxError, OSError) as error:
+                result["report_delivery_error"] = str(error)
         save(root, task, scope, result)
         raise AgentBoxError(
             f"Plan sync failed: {exc}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "

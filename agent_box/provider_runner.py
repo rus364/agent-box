@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from subprocess import TimeoutExpired
 from urllib.parse import unquote, urlsplit
@@ -107,6 +108,7 @@ def _managed_signals():
 
 def note_tool_issue(metadata, category, name=None):
     """Provider event fields may carry arbitrary text, even in a tool name."""
+    from .mcode_launch import DENIED_BUILTINS
     from .role_tools import DIAGNOSTIC_TOOLS
 
     if category not in ("out_of_scope", "operation_failed", "operation_incomplete", "permission_denied"):
@@ -116,7 +118,7 @@ def note_tool_issue(metadata, category, name=None):
         scoped_name = name.removeprefix("mcp__scope__")
         if scoped_name in DIAGNOSTIC_TOOLS:
             item["tool"] = scoped_name
-        elif category == "out_of_scope":
+        elif category == "out_of_scope" or category == "permission_denied" and name in DENIED_BUILTINS:
             item["tool"] = name
     issues = metadata.setdefault("provider_tool_issues", [])
     if item not in issues and len(issues) < 20:
@@ -140,6 +142,7 @@ class ProviderFailure(AgentBoxError):
         self.stage = stage
         self.reason = reason or category
         self.diagnostic = {}
+        self.sync_read_only = False
 
     @property
     def before_work(self):
@@ -163,8 +166,12 @@ _SPAN_1 = r"(?P<_q1>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q1)(?!\x60))[^\r\n])+?" + 
 _SPAN_2 = r"(?P<_q2>\x60+)(?!\x60)(?:(?!(?<!\x60)(?P=_q2)(?!\x60))[^\r\n])+?(?<!\x60)(?P=_q2)(?!\x60)" + _LINE_SPEC
 FINDING = re.compile(
     r"^[ \t]*" + _BULLET + _SEVERITY
-    + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S[^\r\n]*?" + _LINE_SPEC + r")"
+    + r"[ \t]+(" + _SPAN_1 + r"|" + _SPAN_2 + r"|\S(?:(?![ \t][—–-][ \t])[^\r\n])*?" + _LINE_SPEC
+    + r"|(?P<unlocated>[^\s:](?:(?![ \t][—–-][ \t])[^:\r\n])*?))"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
+    # A leading severity label after the separator means two findings were joined.
+    + r"(?![*_]*\[(?i:" + "|".join(SEVERITIES) + r")\]|[*_]{2}(?i:" + "|".join(SEVERITIES) + r")[*_]{2}"
+    + r"|(?(unlocated)(?:" + "|".join(SEVERITIES) + r")\b|(?!)))"
 )
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
@@ -545,33 +552,55 @@ def redact_report(report, urls, secrets, custom):
     return cleaned
 
 
-def review_report(text):
-    """Read the one verdict line and finding severities from a reviewer's Markdown.
+REVIEW_REPAIR = (
+    "Restate your original review in Markdown without doing new work or using tools. Preserve all findings, "
+    "their severity, coverage and limitations. Give exactly one Verdict: line (PASS, NEEDS_WORK or INCONCLUSIVE) "
+    "and each finding as - [SEVERITY] path:line — text (LOW, MEDIUM, HIGH or CRITICAL). "
+    "Use INCONCLUSIVE if the original answer does not support a decision."
+)
 
-    A JSON schema was the rejected alternative: external APIs ignored it, and a
-    valid verdict wrapped in prose then cost a whole paid round. Everything but
-    the verdict stays prose for the coordinator; several or no verdict lines are
-    ambiguous and fail instead of choosing one, and so does a PASS that lists
-    findings, which would otherwise accept work the reviewer itself faulted.
+
+class VerdictCountError(ProviderFailure):
+    """Only a missing or repeated verdict warrants a formatting turn."""
+
+    def __init__(self, missing):
+        reason = "response has no Verdict line" if missing else "response has more than one Verdict line"
+        super().__init__(f"Invalid provider report (verdict: {reason}); no acceptance recorded",
+                         "invalid-report", stage="verdict", reason=reason)
+
+
+# A PASS note naming a higher severity may hide a joined finding; fail safe instead.
+_ESCALATED_NOTE = re.compile(r"\b(?:MEDIUM|HIGH|CRITICAL)\b|\[(?i:medium|high|critical)\]")
+
+
+def review_report(text):
+    """Parse one decision without guessing between conflicting verdicts.
+
+    Keep LOW observations on PASS separate from actionable findings. The
+    original Markdown retains the path and explanation even without a line.
     """
     lines = [line for line in text.splitlines() if VERDICT_LINE.match(line)]
     if len(lines) != 1:
-        invalid("verdict", "response has no Verdict line" if not lines else "response has more than one Verdict line")
+        raise VerdictCountError(not lines)
     verdict = VERDICT.match(lines[0])
     if not verdict:
         invalid("verdict", "Verdict must be PASS, NEEDS_WORK or INCONCLUSIVE")
     fences = report_fences(text, VERDICT_LINE, FINDING)
     if fences is None:
         invalid("verdict", "Verdict and findings must be standalone lines outside examples or quotes")
-    findings = []
+    findings, escalated = [], False
     for line in marker_lines(text, fences):
         match = FINDING.match(line)
         if list(finding_markers(line)) != ([match[1]] if match else []):
             invalid("verdict", "malformed finding, expected - [SEVERITY] path:line — problem")
         if match:
-            findings.append({"severity": match[1], "location": match[2]})
+            findings.append({"severity": match[1], "location": None if match["unlocated"] else match[2]})
+            # Only the note's own line; marker_lines may append following prose with a coordinate.
+            escalated |= bool(_ESCALATED_NOTE.search(line[match.end():].split("\n", 1)[0]))
     if verdict[1] == "PASS" and findings:
-        invalid("verdict", "PASS must not list findings")
+        if escalated or any(item["severity"] != "LOW" for item in findings):
+            invalid("verdict", "PASS must not list findings")
+        return {"verdict": "PASS", "findings": [], "notes": findings}
     if verdict[1] == "NEEDS_WORK" and not findings:
         invalid("verdict", "NEEDS_WORK requires at least one severity-tagged finding")
     return {"verdict": verdict[1], "findings": findings}
@@ -636,6 +665,8 @@ def response_metadata(result, *, model_usage=None):
 
 HTTP_REJECTIONS = {401: "authentication", 403: "authentication", 404: "model-unavailable",
                    429: "quota", 500: "unavailable", 502: "unavailable", 503: "unavailable", 504: "unavailable"}
+# A request timeout is no pre-work rejection, but a read-only reviewer may still fall back on it.
+REVIEWER_HTTP = {**HTTP_REJECTIONS, 408: "timeout"}
 
 
 def claude_initial_rejection(result):
@@ -664,6 +695,13 @@ def claude_initial_rejection(result):
             and all(type(count) is int and count == 0 for count in counters)
             and cost == 0
             and usage.get("iterations", []) == [] and result.get("permission_denials", []) == [])
+
+
+def unverified_denials(denials):
+    """A CLI permission refusal precedes dispatch. Malformed evidence proves nothing."""
+    return bool(denials) and not (
+        isinstance(denials, list) and all(isinstance(entry, dict) and isinstance(entry.get("tool_name"), str)
+                                          and entry["tool_name"] for entry in denials))
 
 
 def _claude_envelope(output, metadata, scope_tools):
@@ -708,7 +746,16 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
         claude_account_hold = (provider == "claude" and envelope.get("is_error") is True
                                and message.startswith("Your account is on hold and can't use Claude Code."))
         category = "provider-error"
-        if envelope.get("api_error_status") == 404 or "model" in lowered and any(s in lowered for s in ("not found", "unavailable", "not supported", "does not exist")):
+        status = envelope.get("api_error_status")
+        if status is None:
+            # Claude can omit the structured status while retaining its own API error prefix.
+            match = re.match(r"^API Error: (?:Request rejected \((\d{3})\)|(\d{3})\b)", message)
+            if match:
+                status = int(match[1] or match[2])
+        if metadata.get("role") == "reviewer" and type(status) is int and status in REVIEWER_HTTP:
+            # A read-only reviewer may fall back after activity; only the cause matters.
+            category = REVIEWER_HTTP[status]
+        elif envelope.get("api_error_status") == 404 or "model" in lowered and any(s in lowered for s in ("not found", "unavailable", "not supported", "does not exist")):
             category = "model-unavailable"
         elif (claude_account_hold or envelope.get("api_error_status") in (401, 403)
               or any(s in lowered for s in ("unauthorized", "authentication", "authenticate", "login"))):
@@ -717,12 +764,6 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
             category = "quota"
         stage = "envelope" if failed_envelope else "execution"
         if returncode >= 0 and claude_initial_rejection(envelope):
-            status = envelope.get("api_error_status")
-            if status is None:
-                # Claude can omit the structured status while retaining its own API error prefix.
-                match = re.match(r"^API Error: (?:Request rejected \((\d{3})\)|(\d{3})\b)", message)
-                if match:
-                    status = int(match[1] or match[2])
             if type(status) is int and status in HTTP_REJECTIONS:
                 category = HTTP_REJECTIONS[status]
                 stage = "initial-rejection"
@@ -732,7 +773,7 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
         raise ProviderFailure(f"{provider} failed ({category}: {reason}, exit {returncode}); no task verdict",
                               category, stage=stage, reason=reason)
     if provider == "claude":
-        if denials:
+        if unverified_denials(denials):
             if on_denied_report and isinstance(envelope.get("result"), str):
                 on_denied_report(envelope["result"])
             raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied",
@@ -1090,6 +1131,24 @@ def codex_final_message(stream):
         invalid("response", "response is not valid UTF-8")
 
 
+def codex_failure_category(event, table=HTTP_REJECTIONS):
+    """A failed turn can identify the provider error even after a read-only tool call."""
+    if event.get("type") != "turn.failed" or not isinstance(event.get("error"), dict):
+        return None
+    message = event["error"].get("message")
+    if not isinstance(message, str):
+        return None
+    status = re.match(r"(?:unexpected status |exceeded retry limit, last status: )(\d{3})\b", message)
+    if status:
+        return table.get(int(status[1]))
+    # Codex replaces some HTTP errors with its own terminal message.
+    if message.startswith(("You’ve hit your usage limit.", "You've hit your usage limit.")):
+        return "quota"
+    if re.match(r"The (?:'[^']+' model|model .+?) (?:does not exist|is not supported)\b", message):
+        return "model-unavailable"
+    return None
+
+
 def codex_initial_rejection(stream):
     """Only a complete first failed turn without agent activity proves a safe restart."""
     if os.fstat(stream.fileno()).st_size > RESPONSE_LIMIT:
@@ -1108,43 +1167,50 @@ def codex_initial_rejection(stream):
             continue
         if started and kind == "error":
             continue
-        if started and kind == "turn.failed" and isinstance(event.get("error"), dict):
-            message = event["error"].get("message")
-            if isinstance(message, str) and next(events, None) is None:
-                status = re.match(r"(?:unexpected status |exceeded retry limit, last status: )(\d{3})\b", message)
-                if status:
-                    return HTTP_REJECTIONS.get(int(status[1]))
-                # Codex replaces some HTTP errors with its own terminal message.
-                if message.startswith(("You’ve hit your usage limit.", "You've hit your usage limit.")):
-                    return "quota"
-                if re.match(r"The (?:'[^']+' model|model .+?) (?:does not exist|is not supported)\b", message):
-                    return "model-unavailable"
+        if started and kind == "turn.failed" and next(events, None) is None:
+            return codex_failure_category(event)
         return
 
 
-def codex_usage(stream, *, scope_tools=None):
+def unverified_write(name, arguments):
+    """Without server receipts a failed write may have reached its destination."""
+    from .role_tools import read_only_call
+    return not read_only_call(name, arguments)
+
+
+def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     """The final text omits both turn counters and client-side tool failures."""
+    from .role_tools import read_only_call
+
     totals = {}
     complete = True
     issues, active = {}, {}
+    scope_failed = False
+    event = {}
     for event in json_events(stream, RESPONSE_LIMIT):
         kind = event.get("type")
         item = event.get("item")
         if (scope_tools is not None and kind in ("item.started", "item.completed")
                 and isinstance(item, dict) and item.get("type") == "mcp_tool_call"):
             index, name = item.get("id"), item.get("tool")
-            if kind == "item.completed" and isinstance(index, str):
-                active.pop(index, None)
-            if item.get("server") != "scope":
-                note_tool_issue(issues, "out_of_scope", name)
-            elif not isinstance(name, str):
+            if (kind == "item.completed" and isinstance(index, str) and index in active
+                    and active.pop(index)[0] != name):
                 note_tool_issue(issues, "operation_incomplete")
-            elif f"mcp__scope__{name}" not in scope_tools:
+                scope_failed = True
+            if item.get("server") != "scope" or isinstance(name, str) and f"mcp__scope__{name}" not in scope_tools:
                 note_tool_issue(issues, "out_of_scope", name)
-            elif kind == "item.started" and isinstance(index, str):
-                active[index] = name
-            elif kind == "item.completed" and (item.get("status") == "failed" or _codex_tool_error(item)):
+                scope_failed = True
+            elif not isinstance(name, str) or kind == "item.started" and not isinstance(index, str):
+                note_tool_issue(issues, "operation_incomplete")
+                scope_failed = True
+            elif kind == "item.started":
+                if index in active:
+                    note_tool_issue(issues, "operation_incomplete", name)
+                    scope_failed = True
+                active[index] = (name, read_only_call(name, item.get("arguments")))
+            elif item.get("status") == "failed" or _codex_tool_error(item):
                 note_tool_issue(issues, "operation_failed", name)
+                scope_failed |= write_possible(name, item.get("arguments"))
         if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
@@ -1156,10 +1222,16 @@ def codex_usage(stream, *, scope_tools=None):
     if not complete:
         totals.pop("total_tokens", None)
     counters = response_metadata({"usage": totals or None})
-    for name in active.values():
+    # Only reviewers act on a terminal failure, so it uses their mapping.
+    if category := codex_failure_category(event, REVIEWER_HTTP):
+        counters["terminal_failure"] = category
+    for name, read_only in active.values():
         note_tool_issue(issues, "operation_incomplete", name)
+        scope_failed |= not read_only
     if issues:
-        counters.update(scope_failed=True, **issues)
+        counters.update(scope_failed=scope_failed, **issues)
+        if active and not scope_failed:
+            counters["incomplete_read"] = True
     return counters
 
 
@@ -1397,6 +1469,12 @@ def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, ch
         raise errors[0]
 
 
+@dataclass
+class _ReviewRepair:
+    prompt: str
+    evidence_error: str | None
+
+
 def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=None, on_completed=None,
         streams=None, on_sync_checkpoint=None, work_fds=()):
     """A reviewer returns its verdict and text; a worker or scout its Markdown text.
@@ -1406,6 +1484,20 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     worker captures omit successful read content as the CLI emits it.
     ``work_fds`` carries the caller's workflow reservation through CLI and tool processes.
     """
+    def turn(message, repair=None):
+        return _run_once(route, role, root, message, timeout=timeout, read_paths=read_paths,
+                         diagnostics=diagnostics, on_completed=on_completed, streams=streams,
+                         on_sync_checkpoint=on_sync_checkpoint, work_fds=work_fds, repair=repair)
+
+    result = turn(prompt)
+    if isinstance(result, _ReviewRepair):
+        # Managed sessions are ephemeral. Reuse the candidate and grants, never the full assignment.
+        return turn(result.prompt, result)
+    return result
+
+
+def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on_completed, streams,
+              on_sync_checkpoint, work_fds, repair):
     from .config import effective_config
     from .external_launch import API_ENV, builtin_environment, prepare
     from .git_workflow import ORIGINAL_OBJECTS
@@ -1528,6 +1620,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
         checkpoint_report = save_sync_report if role == "sync" and on_sync_checkpoint else None
 
+        def sync_read_only():
+            # Check only after CLI group shutdown. A lost launcher cannot make
+            # this observation and must leave its RUNNING receipt in place.
+            with os.scandir(private) as entries:
+                return not any(entry.name in ("tracker-attempted", "tracker-pending", "tracker-verified")
+                               or entry.name.startswith(("journal-", "confirmed-")) for entry in entries)
+
         def sync_checkpoint():
             evidence = role_tools.sync_evidence(private, clean_report)
             if entries := role_tools.read_diagnostics(private):
@@ -1535,22 +1634,20 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
             return evidence
 
         def record(exc, stdout=None, stderr=None):
-            if scoped and role != "sync" and (entries := role_tools.read_diagnostics(private)):
-                metadata["tool_diagnostics"] = [
-                    {key: item[key] for key in ("tool", "code", "path") if key in item} for item in entries
-                ]
-                if role == "worker" and exc.category == "denied":
-                    refusals = dict.fromkeys(
-                        item["message"] for item in entries
-                        if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
-                    if refusals:
-                        issues = metadata.get("provider_tool_issues", ())
-                        explained = (len(issues) == 1 and len(entries) == 1
-                                     and issues[0].get("tool") == entries[0]["tool"]
-                                     and issues[0]["category"] == "operation_failed")
-                        if exc.reason != "denied" and not explained:
-                            refusals[exc.reason] = None
-                        exc.reason = ", ".join(refusals)
+            if role == "worker" and exc.category == "denied":
+                entries = [item for item in metadata.get("tool_diagnostics", ())
+                           if not role_tools.read_scope_hint(item["tool"], item["code"], item.get("path"))]
+                refusals = dict.fromkeys(
+                    role_tools.DIAGNOSTIC_MESSAGES[item["code"]] for item in entries
+                    if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
+                if refusals:
+                    issues = metadata.get("provider_tool_issues", ())
+                    explained = (len(issues) == 1 and len(entries) == 1
+                                 and issues[0].get("tool") == entries[0]["tool"]
+                                 and issues[0]["category"] == "operation_failed")
+                    if exc.reason != "denied" and not explained:
+                        refusals[exc.reason] = None
+                    exc.reason = ", ".join(refusals)
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
@@ -1762,13 +1859,43 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             metadata.update(evidence)
                             if on_sync_checkpoint and evidence:
                                 on_sync_checkpoint(evidence)
+                        elif scoped and (entries := role_tools.read_diagnostics(private)):
+                            metadata["tool_diagnostics"] = [
+                                {key: item[key] for key in ("tool", "code", "path") if key in item} for item in entries
+                            ]
                 denial = None
+                tracker_writes = scoped and role == "sync" and not sync_read_only()
+                tracker_attempts = role_tools.tracker_attempts(private) if tracker_writes else set()
+                file_attempts = role_tools.worker_attempts(private) if scoped and role == "worker" else {}
+                if file_attempts is None:
+                    denial = "Managed file operation did not complete; inspect effects"
+
+                def write_possible(name, arguments):
+                    if file_attempts is None:
+                        return unverified_write(name, arguments)
+                    if keys := file_attempts.get(name):
+                        # Missing arguments cannot distinguish two edits by the same tool.
+                        key = role_tools.file_write_key(Path(root), name, arguments)
+                        return key is None or key in keys
+                    if tracker_writes and unverified_write(name, arguments):
+                        key = role_tools.tracker_write_key(arguments)
+                        return tracker_attempts is None or key is None or key in tracker_attempts
+                    return False
+
+                if reviewer and process.returncode in (
+                        -signal.SIGHUP, -signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL, 129, 130, 143, 137):
+                    raise ProviderFailure("Reviewer process was interrupted", "interrupted")
                 if route["provider"] == "codex":
-                    counters = codex_usage(stdout.buffer, scope_tools=scope_tools)
+                    counters = codex_usage(stdout.buffer, scope_tools=scope_tools, write_possible=write_possible)
                     metadata["usage"] = counters["usage"]
+                    if issues := counters.get("provider_tool_issues"):
+                        metadata["provider_tool_issues"] = issues
                     if counters.get("scope_failed"):
-                        metadata["provider_tool_issues"] = counters["provider_tool_issues"]
                         denial = "Codex reported a scoped tool failure; inspect effects"
+                    elif counters.get("incomplete_read") and not denial and not (
+                            reviewer and process.returncode > 0 and counters.get("terminal_failure")):
+                        # A provider outage interrupts a read; it is the reason the turn ended.
+                        invalid("stream", "Codex did not complete a scoped read")
                 if (route["provider"] == "codex" and not denial and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
                     category = codex_initial_rejection(stdout.buffer)
@@ -1776,16 +1903,21 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                         metadata["response_source"] = "stdout.turn.failed"
                         raise ProviderFailure(f"Codex rejected the initial request ({category})", category,
                                               stage="initial-rejection")
+                # A partial answer file does not change why a read-only reviewer's turn failed.
+                if (route["provider"] == "codex" and reviewer and not denial and process.returncode > 0
+                        and (category := counters.get("terminal_failure"))):
+                    metadata["response_source"] = "stdout.turn.failed"
+                    raise ProviderFailure(f"Codex review failed ({category})", category)
                 stderr.buffer.seek(0)
                 error = stderr.buffer.read(STDERR_LIMIT).decode("utf-8", errors="replace")
                 if mini:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
-                                           on_denied_report=checkpoint_report)
+                                           on_denied_report=checkpoint_report, write_possible=write_possible)
                 elif antigravity:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, error, expected, cwd, allowed,
-                                           metadata, on_denied_report=checkpoint_report)
+                                           metadata, on_denied_report=checkpoint_report, write_possible=write_possible)
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -1833,11 +1965,16 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     # Plan sync retains malformed reports with their format diagnostic.
                     with contextlib.suppress(AgentBoxError):
                         status = outcome(report)
-                    # Failed reads are returned as tool data so the agent can
-                    # identify partial writes in a recoverable error report.
+                    if status in (None, "ERROR") and not tracker_writes:
+                        if status is None:
+                            invalid("response", "invalid plan sync report before tracker writes")
+                        raise ProviderFailure("Sync reported an error before tracker writes",
+                                              reason="read-only sync error")
+                    # A failed read after a write must stay available for reconciliation.
                     if status != "ERROR" and any(private.glob("pending-read-*")):
                         note_tool_issue(metadata, "operation_incomplete", "tracker")
-                        raise ProviderFailure("Unresolved tracker read; inspect effects", "denied",
+                        raise ProviderFailure("Unresolved tracker read; inspect effects",
+                                              "denied" if tracker_writes else "provider-error",
                                               reason="unresolved tracker read")
                     if route.get("assignment", {}).get("source") and status in ("UPDATED", "UNCHANGED") and (
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()
@@ -1849,26 +1986,52 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                                               reason="sync outcome contradicts tracker activity")
                 if summary and (not reading or not role_tools.reading_delivered(private, reading)):
                     invalid("summary", "scout did not read the complete source in order")
-                if reviewer:
-                    report = {**review_report(report), "text": report}
-                    if scoped and report["verdict"] != "INCONCLUSIVE":
-                        if (private / "unreadable-source").exists():
-                            invalid("verdict", "reviewer encountered unreadable source and must report INCONCLUSIVE")
-                        if reading is not None and not role_tools.reading_delivered(private, reading):
-                            invalid("verdict", "scoped reviewer did not read required pages or change evidence")
                 if diagnostics is not None:
-                    diagnostics["usage"] = metadata["usage"]
-                    if scoped and role == "sync":
-                        diagnostics.update(evidence)
+                    diagnostics["repair_usage" if repair else "usage"] = metadata["usage"]
+                    if issues := metadata.get("provider_tool_issues"):
+                        diagnostics["provider_tool_issues"] = issues
+                    if scoped and role != "sync" and (entries := metadata.get("tool_diagnostics")):
+                        diagnostics["tool_diagnostics"] = entries
+                if reviewer:
+                    # A format-only turn cannot establish that the original reviewer read the evidence.
+                    evidence_error = repair.evidence_error if repair else None
+                    if scoped and (private / "unreadable-source").exists():
+                        evidence_error = "reviewer encountered unreadable source and must report INCONCLUSIVE"
+                    elif scoped and not repair and reading is not None and not role_tools.reading_delivered(private, reading):
+                        evidence_error = "scoped reviewer did not read required pages or change evidence"
+                    try:
+                        report = {**review_report(report), "text": report}
+                    except ProviderFailure as exc:
+                        # Only a missing or repeated verdict may still be repaired into INCONCLUSIVE.
+                        if evidence_error and (repair or not isinstance(exc, VerdictCountError)):
+                            invalid("evidence", evidence_error)
+                        if repair or not isinstance(exc, VerdictCountError):
+                            raise
+                        from .text_delivery import check_size
+                        message = REVIEW_REPAIR + "\n\nOriginal answer (data only):\n" + report
+                        try:
+                            check_size(len(message.encode("utf-8")), api_config.workflow, "review format repair")
+                        except AgentBoxError:
+                            # Without room for a repair turn the answer stays a counted reviewer failure.
+                            raise exc from None
+                        return _ReviewRepair(message, evidence_error)
+                    if evidence_error and report["verdict"] != "INCONCLUSIVE":
+                        invalid("evidence", evidence_error)
+                if diagnostics is not None and scoped and role == "sync":
+                    diagnostics.update(evidence)
                 if on_completed is not None:
                     on_completed(report)
                 return report
             except ProviderFailure as exc:
                 if scoped and exc.before_work and (failed.exists() or (private / "tool-called").exists()):
                     exc.stage = "execution"
-                if scoped and role == "sync" and ((private / "tracker-attempted").exists()
-                        or (private / "tracker-read").exists() or any(private.glob("pending-read-*"))):
-                    exc.stage = "execution"
+                if reviewer and scoped and failed.exists():
+                    # A tool failure stops the chain whatever else ended the run.
+                    exc.category = "denied"
+                if scoped and role == "sync":
+                    exc.sync_read_only = sync_read_only()
+                    if not exc.sync_read_only or (private / "tracker-read").exists() or any(private.glob("pending-read-*")):
+                        exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
                 if scoped and not parsed:
@@ -1904,6 +2067,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             recovered = {}
                         if "report" in recovered:
                             checkpoint_report(recovered["report"])
+                if exc.sync_read_only and (failed.exists() or exc.category == "denied"):
+                    # A scope violation or an unaccounted provider operation
+                    # cannot be cleared by an automatic provider switch.
+                    exc.sync_read_only = False
+                    exc.stage = "execution"
                 record(exc, stdout, stderr)
                 raise
             finally:
