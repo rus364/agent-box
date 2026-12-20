@@ -1336,8 +1336,9 @@ class ManagedWorktreeTests(unittest.TestCase):
         shutil.rmtree(target)
         step = self.dispatch("inspect", "7")["next_step"]
         self.assertNotIn("resume", step)
-        self.assertIn(f"git worktree remove -- {shlex.quote(str(target))}", step)
-        self.assertIn("agent-box workflow land 7 cleanup", step)
+        # Removal advice belongs to cleanup, which checks host visibility and a retained index first.
+        self.assertNotIn("git worktree remove", step)
+        self.assertIn("From the host, run agent-box workflow land 7 cleanup", step)
 
     def test_container_retries_missing_worktree_recovery_on_the_host(self):
         """A missing mount in a container cannot authorize deleting the checkout registration."""

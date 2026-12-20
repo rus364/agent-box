@@ -1464,9 +1464,10 @@ def missing_worktree_hint(task_id, *, path=None, done=False, parent=True):
     ident = shlex.quote(str(task_id))
     if done and path is not None:
         # A Done task cannot resume; only its leftover registration needs cleanup.
+        # Cleanup itself checks host visibility and a retained index before naming any removal.
         retry = f"agent-box workflow land {ident} cleanup" if parent else f"agent-box workflow finish {ident}"
-        return (f"Task {task_id} is Done. From an accessible checkout, verify its branch is integrated, run "
-                f"git worktree remove -- {shlex.quote(str(path))}, then retry {retry}")
+        return (f"Task {task_id} is Done and its checkout {shlex.quote(str(path))} is not visible here. "
+                f"From the host, run {retry}; it reports how to release the registration safely")
     return f"From an accessible checkout, run agent-box workflow resume {ident} --worktree"
 
 
