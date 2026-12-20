@@ -2457,6 +2457,13 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
             if is_child and task_branch == branch:
                 raise AgentBoxError("Subtask branch cannot be the parent branch")
             paths = gw.plan_task_worktrees(root, {branch, task_branch}, parent_branch=branch if is_child else None)
+            parent_path = paths.get(branch)
+            if (is_child and existing and parent_path is not None and not gw.worktree_missing(parent_path)
+                    and gw.local_branch_head(root, branch, required=False)):
+                # Fork from the ref alone. Excluding the verified parent from the write plan
+                # prevents unlocked recovery or creation if it disappears before _begin.
+                gw.verify_task_worktree(root, parent_path, branch)
+                del paths[branch]
             # _start holds the family task and budget locks. Reserve each
             # destination before Git creates or changes its checkout.
             common = git_dir(root, common=True)

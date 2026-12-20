@@ -538,18 +538,44 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(workflow.evidence_path(self.root, task), workflow.evidence_path(checkout, task))
         self.assertEqual(gw.current_branch(self.root), "main")
 
-    def test_child_forks_from_the_managed_parent_tip(self):
-        """The child's checkout includes parent work that the main checkout does not contain."""
-        parent = Path(self.begin()["worktree"]["path"])
-        gw.git(parent, "commit", "--allow-empty", "-m", "parent work")
-        tip = gw.head_sha(parent)
+    def test_child_begin_locks_a_missing_parent_before_creation_or_recovery(self):
+        """A child must not create a parent branch or remove a registration under another writer."""
         child = self.child()
-        result = self.begin(child.id, cwd=parent)
+        parent = self.root / ".agent-box/worktrees/7-parent"
+        key = workflow_state.managed_checkout_key(parent, git_dir(self.root, common=True))
+        with workflow_state.lock(parent, "work", managed_key=key), self.assertRaises(workflow_state.BusyWorkflowLock):
+            self.begin(child.id)
+        self.assertEqual(self.parent.state, "Ready")
+        self.assertIsNone(gw.task_branch(self.root, self.parent))
+
+        self.begin()
+        with workflow_state.lock(parent, "work"):
+            shutil.rmtree(parent)
+            with self.assertRaises(workflow_state.BusyWorkflowLock):
+                self.begin(child.id)
+        self.assertFalse(parent.exists())
+        self.assertIn(parent, gw.worktree_inventory(self.root)[1])
+        self.assertEqual(child.state, "Ready")
+
+    def test_child_forks_from_the_managed_parent_tip_while_a_worker_edits_it(self):
+        """A parent's worker can keep editing while the child starts from committed files alone."""
+        parent = Path(self.begin()["worktree"]["path"])
+        tip = self.commit(parent, "shared.txt", "committed")
+        child = self.child()
+        with workflow_state.lock(parent, "work", handoff=True, operation="delegate worker", work_task=self.parent.id):
+            (parent / "shared.txt").write_text("staged")
+            gw.git(parent, "add", "shared.txt")
+            (parent / "shared.txt").write_text("unstaged")
+            result = self.begin(child.id, cwd=parent)
+
         child_root = Path(result["worktree"]["path"])
         self.assertEqual(gw.head_sha(child_root), tip)
         self.assertNotEqual(gw.head_sha(self.root), tip)
         self.assertEqual(workflow.read_evidence(child_root, child)["child_start"]["head"], tip)
+        self.assertEqual((child_root / "shared.txt").read_text(), "committed")
         self.assertEqual(gw.current_branch(parent), "ab/7-parent")
+        self.assertEqual(gw.git(parent, "show", ":shared.txt"), "staged")
+        self.assertEqual((parent / "shared.txt").read_text(), "unstaged")
 
     def test_parallel_siblings_integrate_disjoint_edits_to_one_file_after_fresh_acceptance(self):
         """Eligible siblings can share a file, and the second finish needs acceptance over the advanced parent."""

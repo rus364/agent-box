@@ -179,8 +179,12 @@ when their sessions use the same workflow state directory. Separate clones and
 distinct `AGENT_BOX_WORKFLOW_STATE` stores have independent records and locks.
 Tracker revisions still guard competing writes across clones, and lifecycle
 comes from the tracker. Workflow takes task locks first, in ID order when
-starting a subtask also claims its parent. A finish or merge resolves the
-task's checkout, locks it and reserves its integration target. An in-place update
+starting a subtask also claims its parent. `begin CHILD --worktree` locks
+the child's checkout. It takes the parent checkout's work lock only to
+create or recover the checkout or branch. A child can fork from the
+committed tip of a verified local parent branch while a worker edits the
+parent checkout. A finish or merge resolves the task's checkout, locks it
+and reserves its integration target. An in-place update
 also reserves the target checkout's work lock. A detached rebase or bisect
 still occupies its recorded branch. Finish the Git operation before updating
 that branch. Task, target, checkout work and review execution locks fail
