@@ -4,7 +4,6 @@ from contextlib import contextmanager
 import importlib
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -83,17 +82,28 @@ def hide_own_task_worktree():
 
 
 def run_child(arguments):
+    import json
     import unittest
 
     sys.path.insert(0, str(ROOT))
     isolate_fixed_paths()
     hide_own_task_worktree()
-    unittest.main(module=None, argv=[sys.argv[0], *arguments])
+    report = None
+    if arguments[:1] == ["--result"]:
+        report, arguments = Path(arguments[1]), arguments[2:]
+    program = unittest.main(module=None, argv=[sys.argv[0], *arguments], exit=report is None)
+    # Counts travel outside stdout, where a test's own output could imitate a summary.
+    result = program.result
+    report.write_text(json.dumps({"run": result.testsRun, "errors": len(result.errors),
+                                  "failures": len(result.failures) + len(result.unexpectedSuccesses)}))
+    sys.exit(not result.wasSuccessful())
 
 
 @contextmanager
-def child_process(arguments):
+def child_process(arguments, *, report=False):
     with tempfile.TemporaryDirectory(prefix="agent-box-tests-") as tmp:
+        if report:
+            arguments = ["--result", str(Path(tmp) / "result.json"), *arguments]
         # A test that reaches the real podman passes only where Podman happens
         # to work, as launch tests did until CI ran on a host without it.
         podman = Path(tmp) / "guard-bin" / "podman"
@@ -107,7 +117,7 @@ def child_process(arguments):
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as process:
             try:
-                yield process
+                yield process, Path(tmp) / "result.json"
             except KeyboardInterrupt:
                 process.kill()
                 raise
@@ -116,31 +126,35 @@ def child_process(arguments):
 def run_module(name, stopped):
     if stopped.is_set():
         return
-    with child_process(["discover", "-s", "tests", "-p", name]) as process:
+    with child_process(["discover", "-s", "tests", "-p", name], report=True) as (process, report):
         # Only the main thread receives Ctrl-C. Bound the wait so workers can
         # stop their children before the executor joins them.
         while not stopped.is_set():
             try:
                 output, _ = process.communicate(timeout=0.5)
-                return process.returncode, output.decode("utf-8", errors="replace")
+                return process.returncode, output.decode("utf-8", errors="replace"), read_report(report)
             except subprocess.TimeoutExpired:
                 continue
         process.kill()
 
 
-def module_counts(returncode, output):
-    # Buffered test output may follow unittest's report on the combined pipe.
-    results = re.findall(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s\n\n(OK|FAILED)(?: \((.*)\))?$",
-                         output, re.MULTILINE)
-    if not results:
+def read_report(path):
+    import json
+
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def module_counts(returncode, report):
+    """A child without its result file crashed or exited early, so it counts as an error."""
+    if not isinstance(report, dict):
         return 0, 0, 1
-    count, status, details = results[-1]
-    counts = {key: int(value) for key, value in re.findall(r"([a-z][a-z ]*)=(\d+)", details)}
-    failures = counts.get("failures", 0) + counts.get("unexpected successes", 0)
-    errors = counts.get("errors", 0)
-    if (returncode or status == "FAILED") and not (failures or errors):
+    count, failures, errors = (report.get(key, 0) for key in ("run", "failures", "errors"))
+    if returncode and not (failures or errors):
         errors = 1
-    return int(count), failures, errors
+    return count, failures, errors
 
 
 def run_modules(jobs):
@@ -154,8 +168,12 @@ def run_modules(jobs):
             pending = {pool.submit(run_module, path.name, stopped): path.name for path in modules}
             for future in as_completed(pending):
                 name = pending.pop(future)
-                returncode, output = future.result()
-                count, module_failures, module_errors = module_counts(returncode, output)
+                try:
+                    returncode, output, report = future.result()
+                except OSError as exc:
+                    # A child that cannot start is one module's error, not the end of the summary.
+                    returncode, output, report = None, f"cannot start the module's child: {exc}\n", None
+                count, module_failures, module_errors = module_counts(returncode, report)
                 total += count
                 failures += module_failures
                 errors += module_errors
@@ -179,7 +197,7 @@ def run_modules(jobs):
 
 def main(arguments):
     if arguments:
-        with child_process(arguments) as process:
+        with child_process(arguments) as (process, _):
             for line in process.stdout:
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()

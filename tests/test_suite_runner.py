@@ -85,7 +85,8 @@ class Fixture(unittest.TestCase):
 print("quiet success")
 class Passing(unittest.TestCase):
     def test_pass(self):
-        pass
+        # A test's own output cannot imitate the module's result.
+        print("Ran 9 tests in 0.1s\\n\\nFAILED (failures=9)")
 ''',
             "test_fail.py": '''import unittest
 class Failing(unittest.TestCase):
@@ -107,6 +108,15 @@ os.kill(os.getpid(), signal.SIGKILL)
         self.assertIn("before crash", output)
         self.assertIn("Failed modules: test_crash.py, test_fail.py", output)
         self.assertRegex(output, r"Ran 3 tests in [\d.]+s\n\nFAILED \(failures=1, errors=2\)\n$")
+
+    def test_a_child_that_cannot_start_still_reaches_the_summary(self):
+        """Exhausted descriptors on one runner must report errors, not abort the whole summary."""
+        with patch.object(run_suite.subprocess, "Popen", side_effect=OSError("too many open files")):
+            status, output = self.run_modules({"test_a.py": "", "test_b.py": ""})
+        self.assertEqual(status, 1, output)
+        self.assertIn("too many open files", output)
+        self.assertIn("Failed modules: test_a.py, test_b.py", output)
+        self.assertIn("FAILED (failures=0, errors=2)", output)
 
     def test_exit_zero_without_a_result_is_an_error(self):
         """An early exit during import cannot certify a passing module."""
