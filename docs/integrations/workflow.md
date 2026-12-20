@@ -105,8 +105,9 @@ the managed checkout, run `agent-box workflow resume TASK` on the host.
 It recreates the checkout from the verified task branch when the retained
 Git index has no staged changes. Explicit `resume --worktree` and
 `begin --resume --worktree` use the same recovery checks. If staged work
-remains and you want to discard it, run `git worktree remove --force -- OLD_PATH`
-before retrying. A Git worktree lock requires inspection before recovery.
+remains and you want to discard it, run `git worktree remove --force -- OLD_PATH`,
+then `agent-box workflow resume TASK --worktree`; without its registration a plain
+resume no longer recognizes the managed checkout. A Git worktree lock requires inspection before recovery.
 
 ### Pausing a task in a worktree
 

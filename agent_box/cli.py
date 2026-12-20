@@ -1073,12 +1073,8 @@ def _agy_read_only_launch(args):
 @herdr.host_publisher
 def main() -> None:
     if sys.argv[1:] == ["--version"]:
-        from importlib import metadata
-        try:
-            print(metadata.version("agent-box-tool"))
-        except metadata.PackageNotFoundError:
-            # Workspace bundles contain the package without its distribution metadata.
-            print("unknown")
+        from .runtime_bundle import package_version
+        print(package_version(Path(__file__).parent) or "unknown")
         return
     if sys.argv[1:2] in (["_agy-start"], ["_agy-watch"]):
         from . import agy_bridge

@@ -156,9 +156,26 @@ def identity(package: Path) -> str:
     return _digest(_files(package))
 
 
+VERSION_FILE = "_version.txt"
+
+
+def package_version(package: Path) -> str | None:
+    """Distribution metadata is absent in a bundle, so the bundle carries its release version."""
+    from importlib import metadata
+    try:
+        return metadata.version("agent-box-tool")
+    except metadata.PackageNotFoundError:
+        try:
+            return (package / VERSION_FILE).read_text().strip() or None
+        except OSError:
+            return None
+
+
 def prepare(package: Path, root: Path, *, managed: bool = False) -> Path:
     """Publish a complete copy atomically; never replace a live directory inode."""
-    files = list(_files(package))
+    files = [item for item in _files(package) if item[0] != Path(VERSION_FILE)]
+    if version := package_version(package):
+        files.append((Path(VERSION_FILE), version.encode() + b"\n"))
     destination = root / _digest(files)
     root.mkdir(parents=True, exist_ok=True)
     fd = os.open(root.parent / ".bundles.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)

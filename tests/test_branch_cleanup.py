@@ -1,4 +1,5 @@
 """Deletion is conditional on live integration proof, never on tracker Done alone."""
+import os
 import copy
 import tempfile
 import unittest
@@ -898,6 +899,15 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(self.run_cleanup()['remote']['status'], 'error')
         gw.git(self.root, 'config', '--unset', 'remote.origin.pushurl')
         self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
+
+    def test_box_treats_an_unsearchable_origin_directory_as_unreachable(self):
+        """A box without the host's groups can read but not enter an origin; that still belongs on the host."""
+        self.config._session_container = True
+        origin = self.directory / 'readable-only.git'
+        origin.mkdir()
+        self.assertFalse(cleanup._inaccessible_file_origin(self.root, str(origin)))
+        with patch.object(cleanup.os, 'access', side_effect=lambda path, mode: not mode & os.X_OK):
+            self.assertTrue(cleanup._inaccessible_file_origin(self.root, str(origin)))
 
     def test_transport_failure_preserves_remote_and_retry_uses_fresh_proof(self):
         """A failed query for a visible origin remains an error even inside a box."""

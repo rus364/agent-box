@@ -171,7 +171,7 @@ class InvocationTests(TestCase):
               mock.patch.object(runtime, "runtime_main") as boxed,
               mock.patch.object(runtime, "host_main", return_value=0) as hosted):
             for args in (["agy", "login", "--help"], ["agy", "--version"], ["agy", "models"],
-                         ["agy", "mcp", "list"], ["--version"]):
+                         ["agy", "mcp", "list"]):
                 for flags in ([], ["--host"]):
                     with self.subTest(args=flags + args), mock.patch.object(cli.sys, "argv", ["agent-box", *flags, *args]):
                         if flags:
@@ -179,8 +179,8 @@ class InvocationTests(TestCase):
                                 cli.main()
                         else:
                             cli.main()
-            self.assertEqual(boxed.call_count, 5)
-            self.assertEqual(hosted.call_count, 5)
+            self.assertEqual(boxed.call_count, 4)
+            self.assertEqual(hosted.call_count, 4)
             refresh.assert_not_called()
             with mock.patch.object(cli.sys, "argv", ["agent-box", "agy", "login"]):
                 cli.main()

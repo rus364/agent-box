@@ -68,7 +68,9 @@ def _inaccessible_file_origin(root, url):
         elif ":" in url.partition("/")[0]:
             # A colon before the first slash can name a transport or an SSH host.
             return False
-        return not os.access(Path(root) / url, os.R_OK)
+        # Git must also search an origin directory; a box can lack the host's groups.
+        path = Path(root) / url
+        return not os.access(path, os.R_OK | (os.X_OK if path.is_dir() else 0))
     except ValueError:
         # A malformed URL is still a Git error, even inside a box.
         return False

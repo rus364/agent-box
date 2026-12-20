@@ -174,3 +174,16 @@ class RuntimeBundleTests(unittest.TestCase):
                                             cwd=tmp, text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn('self-tests passed', result.stdout)
+
+
+class BundleVersionTests(unittest.TestCase):
+    def test_bundled_launcher_reports_the_release_version_without_distribution_metadata(self):
+        """A workspace runs a package copy; its version query must still name the installed release."""
+        from importlib import metadata
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch.object(metadata, "version", return_value="9.8.7"):
+                bundle = runtime_bundle.prepare(PACKAGE_ROOT, Path(temp) / "bundles")
+            with mock.patch.object(metadata, "version", side_effect=metadata.PackageNotFoundError):
+                self.assertEqual(runtime_bundle.package_version(bundle), "9.8.7")
+                self.assertIsNone(runtime_bundle.package_version(Path(temp)))
+
