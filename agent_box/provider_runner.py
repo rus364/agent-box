@@ -170,7 +170,7 @@ FINDING = re.compile(
     + r"|(?P<unlocated>[^\s:][^:\r\n]*?))"
     + r"[ \t]+[—–-][ \t]+(?=\S)"
     # Without a location, a leading severity label means two findings were joined.
-    + r"(?(unlocated)(?![*_]*(?i:" + "|".join(SEVERITIES) + r")\b))"
+    + r"(?(unlocated)(?![*_]*\[(?i:" + "|".join(SEVERITIES) + r")\]|[*_]{2}(?i:" + "|".join(SEVERITIES) + r")[*_]{2}))"
 )
 _BREAK = re.compile(r"<(?:br|" + BLOCK_TAG_NAME + ")" + OPEN_TAG_END
                     + r"|</(?:br|" + BLOCK_TAG_NAME + r")\s*>", re.I | re.ASCII)
@@ -743,8 +743,9 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
             match = re.match(r"^API Error: (?:Request rejected \((\d{3})\)|(\d{3})\b)", message)
             if match:
                 status = int(match[1] or match[2])
-        if metadata.get("role") == "reviewer" and type(status) is int and HTTP_REJECTIONS.get(status) == "unavailable":
-            category = "unavailable"
+        if metadata.get("role") == "reviewer" and type(status) is int and status in HTTP_REJECTIONS:
+            # A read-only reviewer may fall back after activity; only the cause matters.
+            category = HTTP_REJECTIONS[status]
         elif envelope.get("api_error_status") == 404 or "model" in lowered and any(s in lowered for s in ("not found", "unavailable", "not supported", "does not exist")):
             category = "model-unavailable"
         elif (claude_account_hold or envelope.get("api_error_status") in (401, 403)
@@ -1983,7 +1984,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     try:
                         report = {**review_report(report), "text": report}
                     except ProviderFailure as exc:
-                        if repair and evidence_error:
+                        # Only a missing or repeated verdict may still be repaired into INCONCLUSIVE.
+                        if evidence_error and (repair or not isinstance(exc, VerdictCountError)):
                             invalid("evidence", evidence_error)
                         if repair or not isinstance(exc, VerdictCountError):
                             raise

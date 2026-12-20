@@ -691,6 +691,12 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             "notes": [{"severity": "LOW", "location": "README.md:5"}, {"severity": "LOW", "location": None}]})
         with self.assertRaises(runner.ProviderFailure):
             runner.review_report(text + "\n- [MEDIUM] app.py — missing guard")
+        for joined in ("- [LOW] ui.py - [HIGH] auth.py — missing authorization",
+                       "- [LOW] ui.py - **HIGH** auth.py — missing authorization"):
+            with self.subTest(joined=joined), self.assertRaises(runner.ProviderFailure):
+                runner.review_report("Verdict: PASS\n" + joined)
+        self.assertEqual(runner.review_report("Verdict: PASS\n- [LOW] ui.py — High-level overview is stale")["notes"],
+                         [{"severity": "LOW", "location": None}])
 
     def test_missing_line_keeps_severity_without_inventing_a_coordinate(self):
         """A reviewer can identify a file-level issue without a precise line."""
@@ -2336,6 +2342,11 @@ print(json.dumps(dict(type="turn.completed")))
         self.assertEqual(server.call_count, 2)
         self.assertEqual(failure.stage, "evidence")
         self.assertIn("did not read required pages", failure.reason)
+        # An unrepairable first answer must not hide the same evidence failure.
+        with patch.object(role_tools, "server", return_value=({}, self.root / "failed")) as server:
+            failure = self.fail_response(b'{"result":"Verdict: UNKNOWN"}', route=route)
+        self.assertEqual(server.call_count, 1)
+        self.assertEqual(failure.stage, "evidence")
 
     def test_envelope_and_verdict_failures_remain_distinct(self):
         """A missing answer, an empty one and an ambiguous verdict each fail with their own stage."""
@@ -2453,11 +2464,13 @@ print(json.dumps(dict(type="turn.completed")))
 
     def test_claude_text_only_outage_after_activity_allows_only_reviewer_fallback(self):
         """An API error prefix identifies an outage without proving the agent did no work."""
-        for message in ("API Error: 503 Service Unavailable", "API Error: Request rejected (503)"):
+        for message, category in (("API Error: 503 Service Unavailable", "unavailable"),
+                                  ("API Error: Request rejected (503)", "unavailable"),
+                                  ("API Error: 429 Too Many Requests", "quota")):
             with self.subTest(message=message):
                 response = json.dumps({"is_error": True, "num_turns": 2, "result": message}).encode()
                 reviewer = self.fail_response(response, code=1)
-                self.assertEqual((reviewer.category, reviewer.before_work), ("unavailable", False))
+                self.assertEqual((reviewer.category, reviewer.before_work), (category, False))
                 worker = self.fail_response(response, code=1, role="worker")
                 self.assertEqual((worker.category, worker.before_work), ("provider-error", False))
 
