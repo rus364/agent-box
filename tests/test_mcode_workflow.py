@@ -472,7 +472,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         with patch.object(role_tools.subprocess, "run") as run:
             run.return_value.returncode = 0
             role_tools.tracker(".", settings, args)
-            self.assertEqual(run.call_args.args[0], ["agent-box", "tracker", "update", "1", "--revision", "r",
+            self.assertEqual(run.call_args.args[0], ["agent-box", "tracker", "update", "1", "--revision=r",
                                                     "--description-file", "-"])
             self.assertEqual(run.call_args.kwargs["input"], args["text"])
             self.assertEqual(run.call_args.kwargs["env"]["AGENT_BOX_SYNC_PARENT"], "42")

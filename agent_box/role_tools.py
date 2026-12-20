@@ -812,7 +812,8 @@ def tracker(root, config, args, work_fds=()):
         if action == "comment":
             cmd.extend(["--file", "-"])
         elif action == "update":
-            cmd.extend(["--revision", args["revision"], "--description-file", "-"])
+            # One token, so an option-like revision cannot be parsed as another flag.
+            cmd.extend([f"--revision={args['revision']}", "--description-file", "-"])
     if action in ("comment", "update"):
         # A lost reply cannot prove a mutation did not reach the tracker.
         # Preserve the original target across a lost reply or a second

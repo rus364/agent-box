@@ -1453,7 +1453,7 @@ class PlanSyncTests(WorkflowCase):
                 "out=Path(__file__).with_suffix('.out')\n"
                 "if sys.argv[2] == 'comment': assert sys.stdin.read() == 'verified'\n"
                 "if sys.argv[2] == 'update':\n"
-                "    assert sys.argv[1:] == ['tracker','update','1','--revision','rev','--description-file','-']\n"
+                "    assert sys.argv[1:] == ['tracker','update','1','--revision=rev','--description-file','-']\n"
                 "    assert os.environ['AGENT_BOX_SYNC_PARENT'] == '42'\n"
                 "    with out.open('xb') as f: f.write(sys.stdin.read().encode())\n"
                 "print(json.dumps({'id':'1','description':out.read_bytes().decode() if out.exists() else ''}))\n")
@@ -1500,7 +1500,7 @@ revision = "r2" if description.exists() else "r1"
 with (base / "operations").open("a") as operations:
     operations.write(action + "\\n")
 if action == "update":
-    assert sys.argv[1:] == ["tracker", "update", "1", "--revision", revision, "--description-file", "-"]
+    assert sys.argv[1:] == ["tracker", "update", "1", "--revision=" + revision, "--description-file", "-"]
     with description.open("xb") as target:
         target.write(sys.stdin.buffer.read())
 elif action == "comment":
