@@ -1452,9 +1452,11 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
     if blockers and not cloud:
         review = f"agent-box workflow review {task.id} [--native]"
         route = "choose the backend from execution.reviewer, for_this_session when present"
-        if needs_validation and pending_round:
+        if pending_round:
             # Relaunching review would replace the round already open for this head.
-            return f"Validate this head with {validate}; the open review round continues"
+            if needs_validation:
+                return f"Validate this head with {validate}; the open review round continues"
+            return "Wait for the open review round of this head and record its answer; see review.pending_round"
         if needs_validation and config.workflow.review.policy != "off":
             return (f"Run {validate} and {review} concurrently on this committed head. "
                     f"Use ab-review to {route}")

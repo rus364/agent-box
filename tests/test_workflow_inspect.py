@@ -184,6 +184,10 @@ class InspectTests(unittest.TestCase):
         with patch.object(workflow, "read_review_state", return_value=pending):
             self.assertEqual(self.inspect_readonly()["next_step"],
                              f"Validate this head with {validate}; the open review round continues")
+            # Validation finishing first must not invite a second launch over the open round.
+            workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
+            self.assertIn("Wait for the open review round", self.inspect_readonly()["next_step"])
+            workflow.evidence_path(self.root, self.task).unlink()
         # A round left by an earlier commit or a managed round that ended needs a new review.
         for state, status in ((dict(pending, pending_scope="earlier"), None),
                               (dict(pending, pending_backend="managed"), "ended_without_response")):
