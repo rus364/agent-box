@@ -420,8 +420,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     self.assertIsNone(monitor.call_args.kwargs["checkpoint"])
                     checkpoint.assert_not_called()
 
-    def test_scoped_worker_can_correct_a_read_range_but_cannot_erase_a_denial(self):
-        """An authorized read can be retried. A scope refusal still fails the run and names a safe path."""
+    def test_scoped_worker_keeps_a_finished_report_after_a_refused_read(self):
+        """An outside read is diagnostic only. Protected reads, ungranted tools and writes still deny the run."""
         import tomllib
         from agent_box import config, provider_runner as runner, role_tools, workflow
 
@@ -429,9 +429,10 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             setting = next(arg for arg in command if arg.startswith("mcp_servers.scope.args="))
             scope_path = tomllib.loads(setting)["mcp_servers"]["scope"]["args"][-1]
             scope = json.loads(Path(scope_path).read_bytes())
-            calls = [dict(method="tools/list")]
+            calls = [dict(method="tools/list"),
+                     dict(method="tools/call", params=dict(name="inspect_path", arguments={"entry": outside}))]
             if rejection:
-                tool, args, _, _ = rejection
+                tool, args, _ = rejection
                 calls.append(dict(method="tools/call", params=dict(name=tool, arguments=args)))
             for tool, args in (
                     ("save_file", {"entry": "private-write.txt", "text": "private argument", "executable": 17}),
@@ -442,7 +443,9 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             requests = "\n".join(json.dumps(dict(call, id=i)) for i, call in enumerate(calls))
             with patch.object(sys, "stdin", io.StringIO(requests)), patch.object(sys, "stdout", io.StringIO()) as replies:
                 role_tools.serve(scope)
-            catalog, *results = [json.loads(line)["result"] for line in replies.getvalue().splitlines()]
+            catalog, hint, *results = [json.loads(line)["result"] for line in replies.getvalue().splitlines()]
+            self.assertFalse(hint.get("isError"))
+            self.assertEqual(hint["content"][0]["text"], "File operation is outside the assigned scope")
             read_tool = next(tool for tool in catalog["tools"] if tool["name"] == "inspect_path")
             self.assertEqual(read_tool["inputSchema"]["properties"]["limit"],
                              {"type": "integer", "minimum": 1, "maximum": 2000})
@@ -475,11 +478,14 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                          fallbacks=[dict(provider="codex", model="fallback", effort="high")])
             assignment = {"writes": ["change.txt", "private-write.txt"]}
             outside = str(root.parent / "private-read.txt")
+            hint = {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}
             for rejection in (
                     None,
-                    ("inspect_path", {"entry": outside}, "path_outside_scope", "outside the checkout"),
+                    ("inspect_path", {"entry": ".git/config"}, "protected path"),
+                    ("history", {}, None),
+                    ("save_file", {"entry": outside, "text": "private argument"}, "outside the checkout"),
                     ("save_file", {"entry": str(root / "docs/denied.txt"), "text": "private argument"},
-                     "path_outside_scope", "docs/denied.txt")):
+                     "docs/denied.txt")):
                 with self.subTest(rejection=rejection):
                     popen.reset_mock()
                     (root / "change.txt").unlink(missing_ok=True)
@@ -488,11 +494,13 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                             workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
                         diagnostic = workflow.diagnostic_path(failed.exception.failures[0])
                         self.assertEqual(diagnostic["category"], "denied")
-                        expected = {"tool": rejection[0], "code": rejection[2]}
-                        if rejection[3]:
-                            expected["path"] = rejection[3]
-                            self.assertIn(json.dumps(rejection[3]), str(failed.exception))
-                        self.assertEqual(diagnostic["tool_diagnostics"], [expected])
+                        expected = {"tool": rejection[0], "code": "tool_outside_scope"}
+                        if rejection[2]:
+                            expected.update(code="path_outside_scope", path=rejection[2])
+                            self.assertIn(json.dumps(rejection[2]), str(failed.exception))
+                        else:
+                            self.assertEqual(diagnostic["reason"], "Operation is outside the role")
+                        self.assertEqual(diagnostic["tool_diagnostics"], [hint, expected])
                         for private in (outside, str(root / "docs/denied.txt"), "private-write.txt",
                                         "private argument", "worker report"):
                             self.assertNotIn(private, json.dumps(diagnostic))
@@ -501,7 +509,9 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     else:
                         result = workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
                         self.assertEqual(result["report"], "worker report")
+                        self.assertEqual(result["diagnostics"]["tool_diagnostics"], [hint])
                     self.assertEqual((root / "change.txt").read_text(), "worker edit")
+                    self.assertFalse(Path(outside).exists())
                     popen.assert_called_once()
 
     def test_summary_exposes_only_the_supplied_pages(self):

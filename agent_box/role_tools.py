@@ -456,10 +456,27 @@ class TrackerCheck(RequestHint):
         super().__init__(DIAGNOSTIC_MESSAGES[code])
 
 
+OUTSIDE_CHECKOUT = "outside the checkout"
+
+
+def read_scope_hint(tool, code, path, arguments=None):
+    return code == "path_outside_scope" and path == OUTSIDE_CHECKOUT and read_only_call(tool, arguments)
+
+
 class ScopeRejection(ValueError):
     def __init__(self, code: str, *, path: str | None = None):
         self.code, self.message, self.path = code, DIAGNOSTIC_MESSAGES[code], path
         super().__init__(self.message)
+
+    @classmethod
+    def outside_path(cls, target, protected, home):
+        from agent_box.paths import folded_path, private_entry
+
+        # A rejected absolute history selector can still name a private checkout entry.
+        if (".agent-box.json" in folded_path(target).parts
+                or private_entry(target, set(map(folded_path, protected)), home)):
+            return cls("path_outside_scope", path="protected path")
+        return cls("path_outside_scope", path=OUTSIDE_CHECKOUT)
 
 
 def _safe_task(task):
@@ -503,9 +520,10 @@ def diagnostic_fields(data):
     record = dict(tool=tool if tool in DIAGNOSTIC_TOOLS else "unknown", code=code, message=message)
     if record["tool"] == "tracker" and action in TRACKER_ACTIONS:
         record["action"] = action
-    if code == "path_outside_scope" and record["tool"] in FILE_DIAGNOSTIC_TOOLS:
+    if code == "path_outside_scope":
         path = data.get("path")
-        if _safe_diagnostic_path(path):
+        if (record["tool"] in FILE_DIAGNOSTIC_TOOLS and _safe_diagnostic_path(path)
+                or record["tool"] == "history" and path in (OUTSIDE_CHECKOUT, "protected path")):
             record["path"] = path
     return record
 
@@ -652,7 +670,7 @@ def history(root, args, git=None, *, review_head=None, sync_head=None, protected
         if not target.is_relative_to(root) and sibling_worktree_path(root, target):
             return OTHER_WORKTREE_HINT
         if Path(args["entry"]).is_absolute() or not target.is_relative_to(root):
-            raise ScopeRejection("path_outside_scope", path="outside the checkout")
+            raise ScopeRejection.outside_path(target, protected, home)
         if args.keys() - {"entry", "start", "limit", "offset"}:
             raise RequestHint("Use entry with optional start, limit and offset only.")
         return recorded_path(root, target.relative_to(root), args, read, review_head, protected, home,
@@ -1175,8 +1193,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             or (base == root and hidden_worktree_path(target.relative_to(root)))):
         return (OTHER_WORKTREE_HINT, False) if with_source else OTHER_WORKTREE_HINT
     if base is None:
-        label = "protected path" if ".." in Path(args["path"]).parts else "outside the checkout"
-        raise ScopeRejection("path_outside_scope", path=label)
+        if ".." in Path(args["path"]).parts:
+            raise ScopeRejection("path_outside_scope", path="protected path")
+        raise ScopeRejection.outside_path(target, protected, home)
     relative = target.relative_to(base)
     if pinned_head is not None and not write and base == root:
         return recorded_path(root, relative, args, git_reader(root, git), pinned_head, protected, home,
@@ -1193,7 +1212,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         raise RequestHint("Invalid navigation page selector. Use exact filenames linked from nav/index-000001.txt.")
     if write and (base != root or not any(
             root / p in target.parents if p == "." or p.endswith("/") else target == root / p for p in writes)):
-        refused = "outside the checkout" if base != root else relative.as_posix()
+        refused = OUTSIDE_CHECKOUT if base != root else relative.as_posix()
         raise ScopeRejection("path_outside_scope", path=refused if _safe_diagnostic_path(refused) else "invalid path")
     if name == "save_file" and (not isinstance(args.get("text"), str) or type(args.get("executable", False)) is not bool):
         raise RequestHint("Use text and an optional boolean executable.")
@@ -1581,10 +1600,12 @@ def worker_attempts(private):
 
 
 def serve(config, work_fds=()):
-    """Only explicit request mistakes and pre-dispatch protocol checks are hints.
-    They deliver no evidence and cannot clear an earlier failure. Scope violations,
-    untrusted evidence, uncertain writes and unexpected Git or I/O failures fail
-    closed. Unreadable review evidence permits only an INCONCLUSIVE verdict.
+    """Request mistakes, unmet prerequisites and refused reads outside the
+    assignment are hints. An outside read delivers no data, so record the
+    refusal without ending the turn, granting evidence or clearing a failure.
+    Protected entries, unauthorized tools or commits, out-of-scope or uncertain
+    writes, untrusted evidence and unexpected Git or I/O errors fail closed.
+    Unreadable review evidence permits only an INCONCLUSIVE verdict.
     """
     from agent_box.review_navigation import NAV_DIR
     role = config["role"]
@@ -1619,12 +1640,15 @@ def serve(config, work_fds=()):
             name, args = None, {}
 
             def refuse(code, *, path=None):
-                failed.touch()
                 message = DIAGNOSTIC_MESSAGES[code]
+                result = {"content": [{"type": "text", "text": message}]}
+                if not read_scope_hint(name, code, path, args):
+                    failed.touch()
+                    result["isError"] = True
                 fields = args if isinstance(args, dict) else {}
                 _record_diagnostic(failed, tool=name, code=code, message=message,
                                    action=fields.get("action"), path=path)
-                return {"isError": True, "content": [{"type": "text", "text": message}]}
+                return result
 
             try:
                 # A later API rejection cannot erase evidence of an earlier tool call.

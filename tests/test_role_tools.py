@@ -52,6 +52,38 @@ class RecordedSourceTests(unittest.TestCase):
                     self.assertFalse(failed.exists())
                     self.assertEqual(role_tools.read_diagnostics(failed.parent), [])
 
+    def test_outside_reads_return_only_a_diagnostic_hint_for_every_role(self):
+        """A refused read delivers no source and must leave the role free to finish."""
+        for role, tool in (("worker", "inspect_path"), ("scout", "inspect_path"), ("sync", "inspect_path"),
+                           ("reviewer", "inspect_path"), ("reviewer", "history")):
+            with self.subTest(role=role, tool=tool), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / "repo"
+                root.mkdir()
+                outside = root.parent / "private-name"
+                outside.write_text("private contents")
+                failed = root.parent / "failed"
+                reply, = self.calls(root, failed, role, [(tool, {"entry": str(outside)})], review_head="a" * 40)
+                message = "File operation is outside the assigned scope"
+                self.assertEqual(reply, {"content": [{"type": "text", "text": message}]})
+                self.assertFalse(failed.exists())
+                self.assertEqual(role_tools.read_diagnostics(failed.parent), [
+                    dict(tool=tool, code="path_outside_scope", path="outside the checkout", message=message)])
+
+    def test_outside_hint_cannot_clear_a_protected_history_denial(self):
+        """An absolute history selector must not disguise a private entry as a harmless mistake."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            failed = root.parent / "failed"
+            denied, hint = self.calls(root, failed, "reviewer", [
+                ("history", {"entry": str(root / ".git/config")}),
+                ("history", {"entry": str(root.parent / "other")})], review_head="a" * 40)
+            self.assertTrue(denied.get("isError"))
+            self.assertFalse(hint.get("isError"))
+            self.assertTrue(failed.exists())
+            self.assertEqual([row["path"] for row in role_tools.read_diagnostics(failed.parent)],
+                             ["protected path", "outside the checkout"])
+
     def test_normalized_paths_obey_both_move_grants_and_private_exclusions(self):
         """A lexical shortcut can select an assigned file, never an unassigned destination."""
         with tempfile.TemporaryDirectory() as temp:

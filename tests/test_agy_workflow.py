@@ -280,13 +280,17 @@ def step(kind, state, index=2, **fields):
 started_model = "actor" if action == "wrong-alias" else model
 emit("init", dict(model=started_model, cwd=os.getcwd(), agent="scope", tools=["run_command"]), conversation_id="test")
 step("user_input", "DONE", index=0)
-if action in ("allowed", "outside"):
+if action in ("allowed", "outside", "outside-read"):
     scope = json.loads((profile/"config/mcp_config.json").read_text())["mcpServers"]["scope"]
     assert "excludeDefaultComponents: true" in (profile/"config/agents/scope.md").read_text()
-    args = dict(entry="allowed.txt" if action == "allowed" else "../outside.txt", text="written")
-    info = dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName="save_file", Arguments=args))
+    if action == "outside-read":
+        name, args = "inspect_path", dict(entry=str(home / "unassigned.txt"))
+    else:
+        name = "save_file"
+        args = dict(entry="allowed.txt" if action == "allowed" else "../outside.txt", text="written")
+    info = dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName=name, Arguments=args))
     step("tool", "ACTIVE", tool_name="call_mcp_tool", tool_info=info)
-    query = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="save_file", arguments=args))
+    query = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=args))
     completed = subprocess.run([scope["command"], *scope["args"]], input=json.dumps(query) + "\n",
                                text=True, capture_output=True, check=True)
     refused = json.loads(completed.stdout)["result"].get("isError", False)
@@ -380,8 +384,16 @@ class AntigravityManagedTests(unittest.TestCase):
             self.assertEqual((failure.exception.category, failure.exception.stage), ("unsupported", "preflight"))
             self.assertIsNone(failure.exception.diagnostic["exit_code"])
 
+    def test_scout_keeps_its_report_after_a_refused_outside_read(self):
+        """The scoped agent can finish without disclosing the unassigned path in its diagnostics."""
+        diagnostics = {}
+        report = provider_runner.run(ROUTE, "scout", self.repo, "outside-read", diagnostics=diagnostics, timeout=10)
+        self.assertEqual(report, "final <redacted credential>")
+        self.assertEqual(diagnostics["tool_diagnostics"], [
+            {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
+
     def test_scope_server_shares_exclusive_worker_lock_and_enforces_paths(self):
-        """The private CLI may write its grant through MCP while an escape invalidates the answer."""
+        """The private CLI may write its grant through MCP while an out-of-scope write invalidates the answer."""
         with (self.base / "writer-lock").open("w") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             options = dict(timeout=10, work_fds=(lock.fileno(),))

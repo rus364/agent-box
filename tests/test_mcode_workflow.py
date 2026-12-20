@@ -1189,8 +1189,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         self.assertIn("malformed URL", error)
         self.assertEqual(provider["mcode"]["url"], "https://[")
 
-    def test_missing_optional_instructions_are_data_but_outside_reads_fail(self):
-        """MiniMax must be able to probe an optional file before reading the actual inputs."""
+    def test_missing_optional_instructions_are_data_but_parent_traversal_still_fails(self):
+        """MiniMax can probe an optional file while a protected parent traversal must still deny the run."""
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -2176,7 +2176,9 @@ open('consumed', 'w').close()
                                            dict(entry="local-state/private"), dict(entry="local-state/absent")])
                 if role == "reviewer":
                     self.assertEqual([bool(reply.get("isError")) for reply in rejected],
-                                     [False, False, True, True, False, True, True])
+                                     [False, False, False, False, False, True, True])
+                    for reply in rejected[2:4]:
+                        self.assertEqual(reply["content"][0]["text"], "File operation is outside the assigned scope")
                 else:
                     self.assertTrue(all(reply.get("isError") for reply in rejected))
                 self.assertEqual(rejected[-2], rejected[-1])
@@ -3728,7 +3730,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
             start.assert_not_called()
 
     def test_mixed_worker_and_independent_review_reconcile_the_selected_model(self):
-        """A real task branch and receipt must reflect the process that answered each role."""
+        """A refused outside read must preserve the selected reviewer's verdict once it reads all evidence."""
         self.config.agents.external_apis = connection()
         mini = parse_spec("--reviewer", "mcode@fixture:org/model:high")[0]
         self.config.workflow.worker.models = [candidate("claude", "worker", "high")]
@@ -3797,12 +3799,17 @@ for entry in extra:
             (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + incomplete + answer)
             with self.assertRaisesRegex(workflow.ProviderFailures, "unreadable source"):
                 self.run_workflow("review", "1", "--managed", "--author", "claude")
-            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + "extra = []\n" + reader + answer)
+            outside = str(self.root.parent / "unassigned-source")
+            complete = f"extra = {[outside]!r}\n" + reader
+            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + complete + answer)
             with patch.object(role_tools, "server", wraps=role_tools.server) as server:
                 result = self.run_workflow("review", "1", "--managed", "--author", "claude")
                 self.assertEqual(server.call_args.args[0]["assignment"]["review_head"], workflow.gw.head_sha(self.root))
             self.assertEqual(result["reconciliation"]["status"], "applied")
             self.assertEqual(result["usage"]["total_tokens"], 16)
+            receipt = json.loads(Path(result["result_path"]).read_text())
+            self.assertEqual(receipt["output"]["diagnostics"]["tool_diagnostics"], [
+                {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
             saved = workflow.read_evidence(self.root, self.task)["review"]
             self.assertEqual(saved["verdict"], "PASS")
             self.assertEqual(saved["route"]["provider"], "mcode")

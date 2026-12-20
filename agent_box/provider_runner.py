@@ -1634,22 +1634,20 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             return evidence
 
         def record(exc, stdout=None, stderr=None):
-            if scoped and role != "sync" and (entries := role_tools.read_diagnostics(private)):
-                metadata["tool_diagnostics"] = [
-                    {key: item[key] for key in ("tool", "code", "path") if key in item} for item in entries
-                ]
-                if role == "worker" and exc.category == "denied":
-                    refusals = dict.fromkeys(
-                        item["message"] for item in entries
-                        if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
-                    if refusals:
-                        issues = metadata.get("provider_tool_issues", ())
-                        explained = (len(issues) == 1 and len(entries) == 1
-                                     and issues[0].get("tool") == entries[0]["tool"]
-                                     and issues[0]["category"] == "operation_failed")
-                        if exc.reason != "denied" and not explained:
-                            refusals[exc.reason] = None
-                        exc.reason = ", ".join(refusals)
+            if role == "worker" and exc.category == "denied":
+                entries = [item for item in metadata.get("tool_diagnostics", ())
+                           if not role_tools.read_scope_hint(item["tool"], item["code"], item.get("path"))]
+                refusals = dict.fromkeys(
+                    role_tools.DIAGNOSTIC_MESSAGES[item["code"]] for item in entries
+                    if item["code"] in ("path_outside_scope", "tool_outside_scope", "source_permission"))
+                if refusals:
+                    issues = metadata.get("provider_tool_issues", ())
+                    explained = (len(issues) == 1 and len(entries) == 1
+                                 and issues[0].get("tool") == entries[0]["tool"]
+                                 and issues[0]["category"] == "operation_failed")
+                    if exc.reason != "denied" and not explained:
+                        refusals[exc.reason] = None
+                    exc.reason = ", ".join(refusals)
             metadata.update(category=exc.category, stage=exc.stage, reason=exc.reason,
                             duration_seconds=round(time.monotonic() - started, 3),
                             exit_code=process.returncode if process is not None else None)
@@ -1861,6 +1859,10 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             metadata.update(evidence)
                             if on_sync_checkpoint and evidence:
                                 on_sync_checkpoint(evidence)
+                        elif scoped and (entries := role_tools.read_diagnostics(private)):
+                            metadata["tool_diagnostics"] = [
+                                {key: item[key] for key in ("tool", "code", "path") if key in item} for item in entries
+                            ]
                 denial = None
                 tracker_writes = scoped and role == "sync" and not sync_read_only()
                 tracker_attempts = role_tools.tracker_attempts(private) if tracker_writes else set()
@@ -1986,6 +1988,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     diagnostics["repair_usage" if repair else "usage"] = metadata["usage"]
                     if issues := metadata.get("provider_tool_issues"):
                         diagnostics["provider_tool_issues"] = issues
+                    if scoped and role != "sync" and (entries := metadata.get("tool_diagnostics")):
+                        diagnostics["tool_diagnostics"] = entries
                 if reviewer:
                     # A format-only turn cannot establish that the original reviewer read the evidence.
                     evidence_error = repair.evidence_error if repair else None
@@ -2016,7 +2020,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 if scoped and exc.before_work and (failed.exists() or (private / "tool-called").exists()):
                     exc.stage = "execution"
                 if reviewer and scoped and failed.exists():
-                    # A recorded scope refusal stops the chain whatever else ended the run.
+                    # A tool failure stops the chain whatever else ended the run.
                     exc.category = "denied"
                 if scoped and role == "sync":
                     exc.sync_read_only = sync_read_only()

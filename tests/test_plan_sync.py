@@ -1780,11 +1780,28 @@ sys.exit(fixture["exit_code"])
                                              [{"category": "operation_incomplete", "tool": tool}])
                             self.assertNotEqual(failure["category"], "denied")
 
+    def test_finished_sync_keeps_an_outside_read_diagnostic_without_reconciliation(self):
+        """A refused file probe cannot invalidate a completed audit with no tracker writes."""
+        base = Path(self.directory.name) / "outside-read"
+        calls = [("tracker", dict(action="get", task="1")),
+                 ("inspect_path", {"entry": str(base / "private-location")})]
+        report = "Checked the current task.\nSync: UNCHANGED"
+        with self.claude_sync_fixture(base, calls, report) as launches:
+            result = self.run_workflow("sync", "1", "--managed")
+        self.assertEqual(len(launches), 1)
+        self.assertEqual((base / "operations").read_text().splitlines(), ["get"])
+        self.assertEqual((result["status"], result["report"]), ("UNCHANGED", report))
+        self.assertEqual(result["tool_diagnostics"], [
+            {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout",
+             "message": "File operation is outside the assigned scope"}])
+        self.assertNotIn("recovery", result)
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
+
     def test_inspect_names_sync_refusals_without_saving_provider_streams(self):
-        """A failed sync remains diagnosable after its private provider captures are gone."""
+        """A protected read still denies sync and remains diagnosable after capture cleanup."""
         base = Path(self.directory.name) / "scope-refusal"
-        outside = str(base / "private-location")
-        calls = [("inspect_path", {"entry": outside})]
+        protected = str(self.root / ".git/private-location")
+        calls = [("inspect_path", {"entry": protected})]
         denials = [
             {"tool_name": "unknown.tool", "tool_input": {"text": "private tracker contents"}},
             {"tool_name": "secret\nargument"},
@@ -1796,19 +1813,19 @@ sys.exit(fixture["exit_code"])
             inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
         self.assertEqual(inspected["status"], "ERROR")
         paths = [{"tool": "inspect_path", "code": "path_outside_scope",
-                  "message": "File operation is outside the assigned scope", "path": "outside the checkout"}]
+                  "message": "File operation is outside the assigned scope", "path": "protected path"}]
         issues = [{"category": "out_of_scope", "tool": "unknown.tool"}, {"category": "out_of_scope"}]
         self.assertEqual(inspected["tool_diagnostics"], paths)
         self.assertEqual(inspected["provider_tool_issues"], issues)
         message = str(caught.exception)
-        self.assertIn('"path": "outside the checkout"', message)
+        self.assertIn('"path": "protected path"', message)
         self.assertIn('"tool": "unknown.tool"', message)
         artifact, = (provider_runner.WORKFLOW_STATE / "provider-failures").glob("*.json")
         archive = json.loads(artifact.read_text())
         self.assertEqual(archive["streams"], {})
         self.assertEqual(archive["metadata"]["tool_diagnostics"], paths)
         self.assertEqual(archive["metadata"]["provider_tool_issues"], issues)
-        for hidden in (outside, "private-location", "private tracker contents", "secret"):
+        for hidden in (protected, "private-location", "private tracker contents", "secret"):
             self.assertNotIn(hidden, message)
             self.assertNotIn(hidden, json.dumps(inspected))
             self.assertNotIn(hidden, json.dumps(archive))

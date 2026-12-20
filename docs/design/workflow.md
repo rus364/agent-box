@@ -109,12 +109,15 @@ while existing managed worktrees remain usable.
   credentials. The worker and scout contract also applies to managed
   delegation. Managed MiniMax and Antigravity lists use private scope tools
   across provider fallbacks. Workers and scouts are only launched, never tracked.
-- The scoped server distinguishes request hints from failures. A bad selector,
-  missing file or unmet tracker prerequisite returns guidance without granting
-  reading credit. A CLI permission refusal can appear in the diagnostics of a
-  complete answer. Scope violations, damaged evidence, Git and I/O errors and
-  unconfirmed writes still prevent acceptance. Reviewers can report
-  INCONCLUSIVE when they cannot read required evidence.
+- The scoped server returns guidance for a bad selector, missing file or
+  unmet tracker prerequisite. When a read targets a path outside the
+  assignment, the server records the refusal and returns its text as a hint.
+  The read delivers no data or evidence credit, so a completed report,
+  verdict or sync outcome stands. A CLI permission refusal can also appear
+  in the diagnostics of a complete answer. Protected or private entries,
+  unauthorized tools or commits, damaged evidence, unexpected Git or I/O
+  errors and out-of-scope or unconfirmed writes still prevent acceptance.
+  Reviewers can report INCONCLUSIVE when they cannot read required evidence.
 - A scoped worker records a pending file operation before entering the file
   tool. Each completed edit leaves a private marker keyed by tool and a
   digest of the normalized paths. A pending operation or a failed call that
