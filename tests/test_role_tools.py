@@ -178,3 +178,7 @@ class RecordedSourceTests(unittest.TestCase):
                     self.assertEqual(failure.exists(), not hidden)
                     if hidden:
                         self.assertEqual(result["content"][0]["text"], role_tools.OTHER_WORKTREE_HINT)
+                    if hidden:
+                        # A history entry with the same spelling must not fail a managed review either.
+                        self.assertEqual(role_tools.history(checkout, {"entry": entry}, review_head="0" * 40),
+                                         role_tools.OTHER_WORKTREE_HINT)

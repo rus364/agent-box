@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_box import (
-    git_workflow as gw, migrations, project_config, provider_runner, review_results, text_delivery, workflow, workflow_state,
+    git_workflow as gw, migrations, project_config, provider_runner, review_results, role_tools, text_delivery,
+    workflow, workflow_state,
 )
 from agent_box.config import Config, ScoutConfig, effective_config
 from agent_box.errors import AgentBoxError
@@ -1022,6 +1023,51 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.dispatch(*args)
         self.assertFalse(marker.exists())
         self.assertEqual(workflow.read_evidence(self.root, self.parent), accepted)
+
+    def test_managed_worktree_excludes_family_credentials_from_reads_history_and_review(self):
+        """A separate checkout must not expose a configured login or its deleted contents."""
+        self.commit(self.root, "integration", "synthetic kube login\n")
+        before = self.commit(self.root, "account", "synthetic provider login\n")
+        sibling = self.directory / "other checkout"
+        gw.git(self.root, "worktree", "add", "--detach", sibling, before)
+        target = Path(self.begin()["worktree"]["path"])
+        self.config.box.env.set = {"KUBECONFIG": str(self.root / "integration"),
+                                   "AWS_SHARED_CREDENTIALS_FILE": str(sibling / "account")}
+
+        role_tools.server({}, "reviewer", self.directory, target, [], config=self.config)
+        scope = json.loads((self.directory / "scope.json").read_bytes())
+        protected = scope["protected"]
+        for name in ("integration", "account"):
+            with self.subTest(entry=name, source="live"), self.assertRaises(role_tools.ScopeRejection):
+                role_tools.file_tool(target, [], "inspect_path", {"path": name}, protected=protected)
+            with self.subTest(entry=name, source="recorded"), self.assertRaises(role_tools.ScopeRejection):
+                role_tools.history(target, {"entry": name}, scope["git"], review_head=before, protected=protected)
+
+        gw.git(target, "rm", "integration", "account")
+        head = self.commit(target, "ordinary", "public change\n")
+        diff = role_tools.history(target, {"commit": head}, scope["git"], protected=protected)
+        self.assertIn("+public change", diff)
+        self.assertNotIn("synthetic", diff)
+        reviewer = Mock(return_value=answer())
+        self.use_managed_reviewer(reviewer)
+        with self.assertRaisesRegex(AgentBoxError, "private integration path"):
+            self.dispatch("review", "7", "--managed")
+        reviewer.assert_not_called()
+
+    def test_removed_login_in_a_nested_task_checkout_stays_private_in_main(self):
+        """The managed directory prefix is not part of the login's name in Git history."""
+        head = self.commit(self.root, "login", "synthetic login\n")
+        target = Path(self.begin()["worktree"]["path"])
+        (target / "login").unlink()
+        self.config.workflow.worktrees = False
+        self.config.box.env.set = {"KUBECONFIG": str(target / "login"),
+                                   "CODEX_AUTH_PATH": str(self.directory / "ordinary")}
+        (self.root / "ordinary").write_text("public\n")
+        private = workflow.private_inputs(self.root, self.config)
+        with self.assertRaises(role_tools.ScopeRejection):
+            role_tools.history(self.root, {"entry": "login"}, review_head=head, protected=private)
+        visible = role_tools.file_tool(self.root, [], "inspect_path", {"path": "ordinary"}, protected=private)
+        self.assertIn("public", visible)
 
     def test_validation_review_and_budget_use_the_managed_checkout_from_main(self):
         """Validation cwd, reviewed head and budget follow the task even when new worktrees are disabled."""

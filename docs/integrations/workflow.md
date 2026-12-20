@@ -773,7 +773,9 @@ lowercase hexadecimal commit IDs. Omit all arguments to list commits, pass both
 `base` and `head` for a range, or pass `commit` for one patch. The tool denies
 symbolic names such as `HEAD` and abbreviated hashes. History accepts only commits reachable
 from this checkout's HEAD, branches, remote-tracking branches or tags,
-including both ends of a range. Replacement refs and other administrative
+including both ends of a range, plus the commit a review or plan sync
+assignment recorded and its ancestors, which may be the only route to that
+history after a squash landing and branch cleanup. Replacement refs and other administrative
 refs do not grant access. Scoped patches and recorded files exclude Git
 blobs stored at known private paths anywhere in that history, including
 unchanged copies from other branches. A review refuses a diff containing these blobs. This check

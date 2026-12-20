@@ -218,12 +218,23 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
     protected = []
     project = Path(root).resolve()
     folded = folded_path(project)
+    checkouts = set()
 
     def project_name(location):
         # Keep the actual base spelling for grant checks and Git pathspecs.
         if not location.is_relative_to(project) and folded_path(location).is_relative_to(folded):
             return project.joinpath(*location.parts[len(project.parts):])
         return location
+
+    def family_names(locations):
+        for location in locations:
+            yield location
+            if checkouts:
+                # Managed checkouts are nested in the main one. The nearest
+                # registered root gives the Git name, even after deletion.
+                base = next((p for p in folded_path(location).parents if p in checkouts), None)
+                if base is not None and base != folded:
+                    yield project.joinpath(*location.parts[len(base.parts):])
 
     selected = {k: os.environ[k] for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR") if os.environ.get(k)}
     stores = {k: os.environ[k] for k in ("GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES") if os.environ.get(k)}
@@ -241,6 +252,10 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
             else:
                 local = git_dir(root, environ=probe).resolve()
                 common = git_dir(root, common=True, environ=probe).resolve()
+            if os.path.lexists(common / "worktrees"):
+                from .git_workflow import worktree_inventory
+                _, worktrees = worktree_inventory(root, environ=probe)
+                checkouts = {folded_path(path) for path in worktrees if path != common}
             protected = [str(local)]
             if common != local:
                 protected.append(str(common))
@@ -263,17 +278,20 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
     if project in workflow_roots and not pages_only:
         from .errors import AgentBoxError
         raise AgentBoxError("Workflow storage cannot be the checkout root. Select a separate workflow directory.")
-    workflow_paths = sorted({str(path) for path in map(project_name, workflow_roots)
+    workflow_paths = sorted({str(path) for path in map(project_name, family_names(workflow_roots))
                              if roots is None or path.is_relative_to(project)})
     # Protect the resolved paths even when the project refers to the
     # launcher directory through a different spelling. Never hide a whole
     # checkout just because it doubles as the configuration directory.
-    for location in sorted(map(project_name, private_locations(original, config, root))):
+    locations = private_locations(original, config, root)
+    if checkouts:
+        locations.update(map(Path, protected))
+    for location in sorted(map(project_name, family_names(locations))):
         if (roots is None or any(base in location.parents for base in roots)) and str(location) not in protected:
             protected.append(str(location))
     if not pages_only:
         excluded = set(protected + workflow_paths)
-        for path in nested_git_paths(project, probe["PATH"], excluded):
+        for path in family_names(nested_git_paths(project, probe["PATH"], excluded)):
             if (roots is None or path.is_relative_to(project)) and str(path) not in excluded:
                 protected.append(str(path))
                 excluded.add(str(path))
@@ -591,6 +609,12 @@ def history(root, args, git=None, *, review_head=None, sync_head=None, protected
     if "entry" in args:
         # Only the coordinator's recorded head remains authorized after a ref moves.
         path = Path(args["entry"])
+        if ".." in path.parts and not path.is_absolute():
+            # Same classification as inspect_path: a sibling spelling gets the hint, not a failed call.
+            target = Path(os.path.normpath(Path(root) / path))
+            if ((not target.is_relative_to(root) and sibling_worktree_path(Path(root), target))
+                    or target.is_relative_to(root) and hidden_worktree_path(target.relative_to(root))):
+                return OTHER_WORKTREE_HINT
         if (not review_head or args.keys() - {"entry", "start", "limit", "offset"}
                 or path.is_absolute() or not path.parts or ".." in path.parts):
             raise ValueError
