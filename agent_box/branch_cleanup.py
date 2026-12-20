@@ -342,6 +342,11 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
                     reservations.enter_context(lock(path, f"scout-{index}", managed_key=key))
             except BusyWorkflowLock as exc:
                 raise AgentBoxError(f"{exc}. Wait for the scout to finish before retrying") from None
+            # A managed reviewer also runs from a private cwd and reads this checkout until it answers.
+            try:
+                reservations.enter_context(lock(path, "review", task=task.id))
+            except BusyWorkflowLock as exc:
+                raise AgentBoxError(f"{exc}. Wait for the review to finish before retrying") from None
             _require_disposable_ignored_paths(path, main)
             _require_idle_worktree(path, config)
             gw.git(root, "worktree", "remove", "--", path)

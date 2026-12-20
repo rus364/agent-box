@@ -854,7 +854,7 @@ def recover_missing_worktree(root, path, branch, *, session_container=False):
             old = shlex.quote(str(path))
             raise AgentBoxError(f"Missing worktree at {path} had staged changes. If moved, run "
                                 "git worktree repair NEW_PATH. To discard the staged work, run "
-                                f"git worktree remove --force -- {old} or git worktree prune, then retry.")
+                                f"git worktree remove --force -- {old}, then retry.")
         if staged.returncode:
             raise AgentBoxError(f"Cannot verify the retained Git index for {path}; inspect Git before retrying")
     if not worktree_missing(path) or local_branch_head(root, branch) != head:

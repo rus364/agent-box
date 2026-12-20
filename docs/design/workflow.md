@@ -587,11 +587,13 @@ records the verdict without provider usage or reviewer wall time.
 - Finish and landing attempt managed worktree removal before optional ref
   deletion. They reuse the integration proof below and require an owned
   registration, an unchanged branch tip, a clean checkout, and its work
-  reservation. Cleanup also reserves every scout slot for that checkout
-  through removal because a managed scout can run from a private directory.
+  reservation. Cleanup also reserves every scout slot for that checkout and
+  the task's review lock through removal because managed scouts and reviewers
+  can run from a private directory.
   An unfinished Git operation and index flags that can hide local changes
   preserve the checkout. Ignored paths can be removed if they match the
-  built-in list of cache and build outputs or are regular files byte-identical
+  built-in list of tool caches and installed dependencies (general output
+  directories such as `build/` are not on it) or are regular files byte-identical
   to the corresponding files in the main checkout. Other ignored paths
   preserve the checkout. The result names up to ten paths and gives the manual
   removal command to use after saving local files. Non-force Git removal

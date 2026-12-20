@@ -1134,7 +1134,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         shutil.rmtree(target)
 
         with self.assertRaisesRegex(AgentBoxError, r"had staged changes.*git worktree repair.*"
-                                                   r"git worktree remove --force.*git worktree prune"):
+                                                   r"git worktree remove --force"):
             self.dispatch("resume", "7", "--worktree")
 
         self.assertEqual(index.read_bytes(), staged)
@@ -1280,6 +1280,23 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(cleanup["status"], "preserved")
             self.assertIn(slot, cleanup["reason"])
             self.assertIn("Wait for the scout", cleanup["reason"])
+            self.assertTrue(target.is_dir())
+
+        self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(target.exists())
+
+    def test_finish_preserves_worktree_while_a_managed_review_holds_its_lock(self):
+        """A managed reviewer runs from a private directory and reads the checkout until it answers."""
+        self.config.workflow.merge_mode = "local"
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, "integrated", "accepted work")
+        self.validate(child, target)
+
+        with workflow_state.lock(target, "review", task=child.id):
+            cleanup = self.dispatch("finish", child.id)["cleanup"]["worktree"]
+            self.assertEqual(cleanup["status"], "preserved")
+            self.assertIn("Wait for the review", cleanup["reason"])
             self.assertTrue(target.is_dir())
 
         self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
