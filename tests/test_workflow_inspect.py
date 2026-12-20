@@ -187,6 +187,11 @@ class InspectTests(unittest.TestCase):
             # Validation finishing first must not invite a second launch over the open round.
             workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
             self.assertIn("Wait for the open review round", self.inspect_readonly()["next_step"])
+            # A native fallback after a cloud timeout keeps its round on a cloud route too.
+            self.config.workflow.merge_mode = "github"
+            self.config.workflow.review.github_provider = "codex"
+            self.assertIn("Wait for the open review round", self.inspect_readonly()["next_step"])
+            self.config.workflow.merge_mode = "local"
             workflow.evidence_path(self.root, self.task).unlink()
         # A round left by an earlier commit or a managed round that ended needs a new review.
         for state, status in ((dict(pending, pending_scope="earlier"), None),
