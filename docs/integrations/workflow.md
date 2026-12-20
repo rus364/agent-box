@@ -48,6 +48,8 @@ off by default. A project can override it with `workflow.worktrees`.
 Use `agent-box workflow begin TASK --worktree` or
 `agent-box workflow resume TASK --worktree` from any checkout in the Git
 family or one of its subdirectories. Plain `begin` uses the current checkout.
+If a child's parent branch is checked out elsewhere, plain `begin` starts the
+child from the parent ref and switches directly to the child branch.
 A registered checkout under the managed worktree directory is reserved even
 with a detached HEAD or a different branch. For another task, plain `begin`
 gives the main checkout path and suggests `--worktree`.
@@ -85,7 +87,7 @@ Routed commands read the tracker binding and project settings from the task
 checkout, with the session's launch options. Subtask finish and local land
 need access to the integration target's checkout to fast-forward it in place.
 
-Turning off **Git worktrees** blocks checkout creation. Existing managed
+Turning off **Git worktrees** stops creating or recreating task worktrees. Existing managed
 checkouts still support pause, resume, finish and landing. The `worktrees`
 field in `workflow inspect TASK` lists the family's managed checkouts with
 their branch, path, status and work lock. When held, the lock reports the
@@ -887,7 +889,8 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 
 `workflow.merge_mode` chooses how the parent reaches the base branch. With
 managed worktrees, `finish`, `pr` and `land` find the task checkout from
-anywhere in the Git family.
+anywhere in the Git family. `land inspect` and `land merge` can also route to
+a user-owned checkout holding the unique checked-out branch in the task's namespace.
 
 **GitHub** (default). `ab-pr` opens one pull request for the parent;
 `ab-land` handles CI, comments and unresolved threads, gets current-head
@@ -904,12 +907,15 @@ accepted head and, with `auto_push` on, pushes exactly that commit to origin
 before marking the parent Done. All review rounds are local, and publication
 updates only the origin base branch.
 
-From managed worktrees, subtask finish and local land update an unoccupied
-parent or base ref directly. If either target is checked out in a clean managed
-or user checkout, it is fast-forwarded in place on its existing branch.
-Dirty or diverged target checkouts are left untouched. Finish requires the
-parent branch to contain the accepted subtask head. For local landing with a dirty
-checkout of an otherwise fast-forwardable base, `auto_push` lets the command
+From separate task checkouts, subtask finish and local land can advance the
+target branch without switching the task checkout. They fast-forward an
+occupied target in place. Staged or tracked changes and divergent history
+protect the target. Git preserves unrelated untracked files and reports
+any paths that would be overwritten. Finish a rebase, bisect or other
+active Git operation in the target checkout before retrying.
+Finish requires the parent branch to contain the accepted subtask head.
+For local landing with tracked changes or an obstructing untracked file in
+an otherwise fast-forwardable base checkout, `auto_push` lets the command
 publish the accepted head and report that the local base is behind. If the
 local base diverged after acceptance while origin still points to the reviewed
 fork, `auto_push` publishes the accepted head too, leaves the local branch
@@ -965,7 +971,9 @@ agent-box workflow land PARENT cleanup    # retry worktree and branch cleanup
 **Managed checkout cleanup.** After subtask finish or parent landing, the
 workflow removes an agent-box-owned worktree when it proves the branch was
 integrated and the checkout is clean and idle. Git worktree locks, active
-work locks, scout slots and sessions in the checkout protect it. Cleanup can
+work locks, scout slots and sessions in the checkout protect it. A running
+Plan sync for a Done descendant keeps that checkout until the task lock is
+available. Cleanup can
 remove ignored tool caches and installed dependencies from a built-in list
 (such as `__pycache__`, `.pytest_cache`, `node_modules` and `.venv`), plus ignored
 regular files that match the bytes of the same file in the main checkout.

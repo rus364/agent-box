@@ -837,6 +837,14 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                               workflow_state.sync_record_lock(root, "2", state=mounted)):
                             pass
 
+                # Inspection of a managed checkout must probe the same NFS inode as its writer.
+                task = add_task_worktree(root, root / MANAGED_WORKTREES / "164-task")
+                _, _, common = box_checkout(task)
+                with workflow_state.lock(task, "work", state=state, operation="validate"):
+                    # The simulated NFS rejects the note's directory lock; the live probe still reports a holder.
+                    self.assertIsNotNone(workflow_state.work_lock_holder(task, common, state=mounted))
+                self.assertIsNone(workflow_state.work_lock_holder(task, common, state=mounted))
+
     def test_only_a_bound_git_worktree_can_reuse_handoffs_at_the_same_path(self):
         """A copied binding alone must never reopen the checkout's handoffs or plan sync records."""
         with tempfile.TemporaryDirectory() as temp:

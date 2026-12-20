@@ -1448,12 +1448,24 @@ def managed_task_worktree(root, task, main, worktrees):
     return match
 
 
-def task_checkout(root, task, *, allow_missing=False):
-    """Resolve only managed checkouts. Unrelated refs need not resolve for read-only commands."""
+def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
+    """Find the managed checkout, or a uniquely occupied task branch for landing."""
     main, worktrees = gw.worktree_inventory(root)
     match = managed_task_worktree(root, task, main, worktrees)
     if match is None:
-        return root
+        if not include_user_owned:
+            return root
+        prefix = gw.branch_prefix(task.id)
+        matches = [(path, branch) for path, branch in worktrees.items() if (branch or "").startswith(prefix)]
+        if len(matches) > 1:
+            raise AgentBoxError(f"Several worktrees hold branches for task {task.id}; reconcile them before landing")
+        if not matches:
+            return root
+        path, branch = matches[0]
+        if path != root:
+            gw.require_worktree_access(path)
+            gw.verify_task_worktree(root, path, branch, managed=False)
+        return path
     path, branch = match
     if gw.worktree_missing(path):
         if allow_missing and branch is not None:
@@ -2486,8 +2498,10 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
     # A parent branch already exists once its first subtask started; that is not
     # the interrupted-work case --resume is for.
-    # A user-owned parent checkout already holds the branch the child needs.
     keep_parent = preserve_checkout or (bool(paths) and parent_worktree is None)
+    if is_child and existing and parent_worktree is None and not keep_parent:
+        occupant, _ = gw.branch_occupant(root, branch, *gw.worktree_inventory(root))
+        keep_parent = occupant is not None and occupant != root
     parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
                                     existing_only=existing_only, worktree=parent_worktree,
                                     preserve_checkout=keep_parent)
@@ -2757,7 +2771,9 @@ def landing(args, root, config, adapter, *, binding=None):
 def _landing(args, root, config, adapter, *, binding=None):
     inspect_only = args.command == "land" and args.action == "inspect"
     may_cleanup = args.command == "land" and not inspect_only
-    checkout = task_checkout(root, SimpleNamespace(id=args.task), allow_missing=may_cleanup)
+    route_user_checkout = args.command == "land" and args.action != "cleanup"
+    checkout = task_checkout(root, SimpleNamespace(id=args.task), allow_missing=may_cleanup,
+                             include_user_owned=route_user_checkout)
     # Read lifecycle and acceptance from one snapshot inside the action locks.
     with checkout_context(checkout), contextlib.ExitStack() as reserved:
         reserved.enter_context(lock(checkout, "review-budget", task=args.task))
@@ -2775,7 +2791,7 @@ def _landing(args, root, config, adapter, *, binding=None):
         if not inspect_only:
             _require_canonical_task_id(task, args.task)
         elif task.id != args.task:
-            resolved = task_checkout(checkout, task)
+            resolved = task_checkout(checkout, task, include_user_owned=True)
             if resolved != checkout:
                 reserved.close()
                 canonical = argparse.Namespace(**{**vars(args), "task": task.id})
@@ -2942,15 +2958,17 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
         save_evidence(root, task, saved)
     if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != base_head:
         raise AgentBoxError("Child or parent head changed after acceptance; inspect before retrying")
-    if managed:
+    occupant, operation = gw.branch_occupant(root, base, *gw.worktree_inventory(root))
+    if not integrated and operation:
+        raise gw.busy_worktree(occupant, operation)
+    if occupant is not None and occupant != root:
         if not integrated:
-            occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root))
-            if occupant is None:
-                gw.advance_local_base(root, base, head, base_head)
-            else:
-                gw.require_worktree_access(occupant)
-                with lock(occupant, "work", operation="finish"):
-                    gw.fast_forward_worktree(root, occupant, base, head, base_head)
+            gw.require_worktree_access(occupant)
+            with lock(occupant, "work", operation="finish"):
+                gw.fast_forward_worktree(root, occupant, base, head, base_head)
+    elif managed:
+        if not integrated:
+            gw.advance_local_base(root, base, head, base_head)
     else:
         if staged and not integrated:
             gw.advance_local_base(root, base, head, base_head)
@@ -3828,7 +3846,9 @@ def dispatch(args):
     elif invocation is not None and args.task:
         allow_missing = (read_review_result or args.command == "finish"
                          or args.command == "land" and args.action in ("merge", "cleanup"))
-        root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing)
+        route_user_checkout = args.command == "land" and args.action != "cleanup"
+        root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing,
+                             include_user_owned=route_user_checkout)
     routed = root != invocation
     config = effective_config(project_root=root) if routed else effective_config()
     if not config.workflow.enabled:

@@ -57,16 +57,19 @@ class LocalLandTests(LandingCase):
         self.assertEqual(gw.head_sha(self.root), head)
         self.assertEqual(gw.worktree_changes(self.root), [])
 
-    def test_staged_merge_leaves_a_base_checked_out_elsewhere_untouched(self):
-        """A guarded Git ref update must preserve the existing worktree protection."""
+    def test_direct_ref_update_preserves_an_occupied_base(self):
+        """The guarded ref update remains unsafe for an occupied base, which must advance in place."""
         checkout = Path(self.temporary.name) / "other-checkout"
         gw.git(self.root, "worktree", "add", checkout, "main")
         saved = self.staged_pass()
         with self.assertRaisesRegex(AgentBoxError, "worktree"):
-            self.operate("merge", saved=saved)
+            gw.advance_local_base(self.root, "main", saved["head"], saved["base_head"])
         self.assertEqual(gw.head_sha(checkout), saved["base_head"])
+
+        self.assertEqual(self.operate("merge", saved=saved)["state"], "Done")
+        self.assertEqual(gw.head_sha(checkout), saved["head"])
         self.assertEqual(gw.worktree_changes(checkout), [])
-        self.adapter.set_state.assert_not_called()
+        self.assertEqual(gw.current_branch(self.root), self.info["branch"])
 
     def test_staged_retry_reuses_a_guarded_merge_but_rejects_a_new_external_integration(self):
         """A recorded fast-forward proves the original fork only while its integration remains in place."""
@@ -1248,9 +1251,11 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.head_sha(user_checkout), local)
         self.adapter.set_state.assert_not_called()
 
-    def test_managed_land_fast_forwards_and_publishes_a_clean_user_base_in_place(self):
-        """The user checkout receives the accepted tree on its existing branch."""
+    def test_managed_land_fast_forwards_and_publishes_with_unrelated_untracked_files(self):
+        """The base receives the accepted tree and retains private notes outside the changed paths."""
         user_checkout = self.move_parent_to_managed_worktree()
+        note = user_checkout / "user-notes.txt"
+        note.write_text("private notes\n")
         self.config.workflow.auto_push = True
         self.config.workflow.cleanup_local_branches = True
 
@@ -1263,7 +1268,9 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.current_branch(user_checkout), "main")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["head"])
         self.assertEqual((user_checkout / "change.py").read_text(), "value = 1\n")
-        self.assertEqual(gw.worktree_changes(user_checkout), [])
+        self.assertEqual(note.read_text(), "private notes\n")
+        self.assertEqual(gw.worktree_changes(user_checkout), ["?? user-notes.txt"])
+        self.assertNotIn("warnings", result)
         self.assertEqual(gw.remote_branch_head(user_checkout, "main"), self.saved["head"])
         self.assertIsNone(gw.local_branch_head(user_checkout, self.info["branch"], required=False))
         self.assertFalse(self.root.exists())
@@ -1313,6 +1320,7 @@ class LocalPushTests(LandingCase):
         obstructing = user_checkout / "change.py"
         obstructing.write_text("user edit\n")
         self.config.workflow.auto_push = True
+        self.config.workflow.cleanup_local_branches = True
         self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
         with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
             self.dispatch(["land", "7", "merge"])
@@ -1327,6 +1335,7 @@ class LocalPushTests(LandingCase):
         self.assertFalse(result["publication"]["pushed"])
         self.assertIn("is behind the published head", result["warnings"][0])
         self.assertIn(str(user_checkout), result["warnings"][0])
+        self.assertIn("Reconcile the local base", result["cleanup"]["worktree"]["reason"])
         self.assertEqual(self.remote_head(), self.saved["head"])
         self.assertEqual(gw.current_branch(user_checkout), "main")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
@@ -1374,14 +1383,15 @@ class LocalPushTests(LandingCase):
         self.assertEqual(gw.current_branch(self.root), self.info["branch"])
         self.assertEqual(dirty_file.read_text(), "user edit\n")
 
-    def test_managed_land_with_a_dirty_user_base_stops_before_done_without_publication(self):
-        """Without publication, an untouched base and an unmodified tracker leave landing retryable."""
+    def test_managed_land_with_colliding_untracked_file_names_it_and_preserves_it(self):
+        """Git reports the obstructing path and leaves the base and task retryable."""
         user_checkout = self.move_parent_to_managed_worktree()
-        note = user_checkout / "note.txt"
+        note = user_checkout / "change.py"
         note.write_text("user edit\n")
-        with self.assertRaisesRegex(AgentBoxError, "Cannot fast-forward main.*clean working tree") as blocked:
+        with self.assertRaisesRegex(AgentBoxError, "Cannot fast-forward main.*untracked") as blocked:
             self.dispatch(["land", "7", "merge"])
         self.assertIn(str(user_checkout), str(blocked.exception))
+        self.assertIn("change.py", str(blocked.exception))
         self.assertEqual(gw.current_branch(user_checkout), "main")
         self.assertEqual(gw.head_sha(user_checkout), self.saved["base_head"])
         self.assertEqual(gw.current_branch(self.root), self.info["branch"])

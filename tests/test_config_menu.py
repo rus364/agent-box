@@ -450,7 +450,7 @@ class ConfigMenuTests(unittest.TestCase):
             self.assertFalse(baseline.workflow.worktrees)
 
             result, screen = self.edit(baseline, [*keys, "?", "\x1b", " ", *save])
-            self.assertIn("active worktrees", " ".join("\n".join(screen.drawn).split()))
+            self.assertIn("Existing task worktrees keep working", " ".join("\n".join(screen.drawn).split()))
             save_config(result.config, config_path)
             self.assertTrue(load_config(config_path).workflow.worktrees)
             self.assertTrue(json.loads(config_path.read_text())["workflow"]["worktrees"])

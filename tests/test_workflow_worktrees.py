@@ -569,6 +569,38 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertEqual(gw.current_branch(checkout), branch)
             self.assertFalse(gw.worktree_changes(checkout))
 
+    def test_plain_sibling_begins_and_finishes_with_the_parent_checked_out_elsewhere(self):
+        """Plain begin can use the parent ref without taking its checkout or creating a worktree."""
+        first = self.child()
+        second = self.child("9", "Second child")
+        first_root = Path(self.begin(first.id)["worktree"]["path"])
+        parent_branch = gw.branch_name(self.parent)
+        parent_root, _ = gw.task_worktree(parent_branch, *gw.worktree_inventory(self.root))
+        initial = gw.head_sha(parent_root)
+
+        first_head = self.commit(first_root, "first.txt", "first work")
+        self.validate(first, first_root)
+        self.assertEqual(self.dispatch("finish", first.id)["integrated_head"], first_head)
+        self.assertEqual(gw.head_sha(parent_root), first_head)
+        self.assertNotEqual(initial, first_head)
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.config.workflow.worktrees = False
+
+        begun = self.dispatch("begin", second.id)
+        self.assertEqual(begun["branch"], gw.branch_name(second))
+        self.assertEqual(begun["branch_start"]["commit"], first_head)
+        self.assertIsNone(begun["parent_branch_start"])
+        self.assertEqual(gw.current_branch(parent_root), parent_branch)
+        second_head = self.commit(self.root, "second.txt", "second work")
+        self.validate(second, self.root)
+
+        self.assertEqual(self.dispatch("finish", second.id)["integrated_head"], second_head)
+        self.assertEqual(gw.current_branch(self.root), gw.branch_name(second))
+        self.assertEqual(gw.current_branch(parent_root), parent_branch)
+        self.assertEqual(gw.head_sha(parent_root), second_head)
+        self.assertEqual((parent_root / "first.txt").read_text(), "first work")
+        self.assertEqual((parent_root / "second.txt").read_text(), "second work")
+
     def test_moved_parent_makes_an_in_flight_sibling_review_stale(self):
         """A PASS delivered after its parent advances cannot accept the old sibling scope."""
         self.config.workflow.merge_mode = "local"
@@ -657,12 +689,15 @@ class ManagedWorktreeTests(unittest.TestCase):
 
         head = self.commit(child_root, "accepted.txt", "accepted\n")
         self.validate(child, child_root)
+        note = self.root / "user-notes.txt"
+        note.write_text("private notes\n")
 
         self.assertEqual(self.dispatch("finish", child.id, cwd=child_root)["state"], "Done")
         self.assertEqual(gw.current_branch(self.root), parent_branch)
         self.assertEqual(gw.head_sha(self.root), head)
         self.assertEqual((self.root / "accepted.txt").read_text(), "accepted\n")
-        self.assertFalse(gw.worktree_changes(self.root))
+        self.assertEqual(note.read_text(), "private notes\n")
+        self.assertEqual(gw.worktree_changes(self.root), ["?? user-notes.txt"])
         self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
 
     def test_finish_preserves_a_dirty_user_checkout_and_names_it_for_retry(self):
@@ -676,9 +711,14 @@ class ManagedWorktreeTests(unittest.TestCase):
         child_head = self.commit(child_root, "accepted.txt", "accepted\n")
         self.validate(child, child_root)
 
-        with self.assertRaisesRegex(AgentBoxError, "Cannot fast-forward.*clean working tree.*retry") as blocked:
-            self.dispatch("finish", child.id, cwd=child_root)
-        self.assertIn(str(self.root), str(blocked.exception))
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                if staged:
+                    gw.git(self.root, "add", "kept.txt")
+                with self.assertRaisesRegex(AgentBoxError, "Cannot fast-forward.*clean working tree.*retry") as blocked:
+                    self.dispatch("finish", child.id, cwd=child_root)
+                self.assertIn(str(self.root), str(blocked.exception))
+        self.assertEqual(gw.worktree_changes(self.root), ["M  kept.txt"])
         self.assertEqual(gw.current_branch(self.root), parent_branch)
         self.assertEqual(gw.head_sha(self.root), initial)
         self.assertEqual((self.root / "kept.txt").read_text(), "user edit\n")
@@ -686,6 +726,31 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(child.state, "In progress")
         self.assertEqual(gw.current_branch(child_root), gw.branch_name(child))
         self.assertEqual(gw.head_sha(child_root), child_head)
+
+    def test_finish_preserves_the_parent_ref_during_a_detached_rebase(self):
+        """The parent still owns its branch while its checkout resolves rebase conflicts."""
+        parent_root = Path(self.begin()["worktree"]["path"])
+        parent_branch = gw.branch_name(self.parent)
+        parent_head = self.commit(parent_root, "conflict.txt", "parent work\n")
+        onto = self.commit(self.root, "conflict.txt", "different base work\n")
+        child = self.child()
+        child_root = Path(self.begin(child.id)["worktree"]["path"])
+        child_head = self.commit(child_root, "child.txt", "accepted child work\n")
+        self.validate(child, child_root)
+
+        with self.assertRaises(AgentBoxError):
+            gw.git(parent_root, "rebase", "--apply", onto)
+        self.assertIsNone(gw.current_branch(parent_root))
+        self.assertTrue((git_dir(parent_root) / "rebase-apply" / "head-name").is_file())
+        with self.assertRaisesRegex(AgentBoxError, "rebase in progress.*Finish the Git operation"):
+            self.dispatch("finish", child.id)
+        self.assertEqual(gw.local_branch_head(self.root, parent_branch), parent_head)
+        self.assertEqual(gw.head_sha(child_root), child_head)
+        self.assertEqual(child.state, "In progress")
+
+        gw.git(parent_root, "rebase", "--abort")
+        self.assertEqual(self.dispatch("finish", child.id)["integrated_head"], child_head)
+        self.assertEqual(gw.head_sha(parent_root), child_head)
 
     def test_finish_names_an_unreachable_parent_checkout_for_retry(self):
         """A registered parent whose files are unavailable must keep its original ref until the checkout is reachable."""
@@ -1424,6 +1489,91 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(gw.head_sha(self.root), head)
         self.assertEqual(gw.current_branch(user_tree), gw.branch_name(user_task))
+
+    def test_local_land_routes_to_a_user_owned_task_checkout(self):
+        """A user worktree can land from main and keep its own branch and directory."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.auto_push = False
+        self.config.workflow.cleanup_local_branches = True
+        branch = gw.branch_name(self.parent)
+        task_root = self.directory / "user task checkout"
+        gw.git(self.root, "worktree", "add", "-b", branch, task_root, "main")
+        self.dispatch("begin", self.parent.id, cwd=task_root)
+        accepted = self.commit(task_root, "accepted.txt", "accepted work\n")
+        self.validate(self.parent, task_root)
+        self.dispatch("finish", self.parent.id, cwd=task_root)
+        self.assertEqual(self.dispatch("land", self.parent.id, "inspect", cwd=task_root)["blockers"], [])
+
+        landed = self.dispatch("land", self.parent.id, "merge")
+        self.assertEqual(landed["checkout"], str(task_root))
+        self.assertEqual(landed["state"], "Done")
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.assertEqual(gw.head_sha(self.root), accepted)
+        self.assertEqual((self.root / "accepted.txt").read_text(), "accepted work\n")
+        self.assertEqual(gw.current_branch(task_root), branch)
+        self.assertEqual(gw.head_sha(task_root), accepted)
+        self.assertIn("used by a worktree", landed["cleanup"]["local"]["reason"])
+
+    def test_local_land_preserves_the_base_ref_during_a_detached_rebase(self):
+        """Landing cannot advance an apparently free base that a rebase is still using."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.auto_push = False
+        original = gw.head_sha(self.root)
+        old = self.commit(self.root, "conflict.txt", "base work\n")
+        alternate = self.directory / "alternate checkout"
+        gw.git(self.root, "worktree", "add", "--detach", alternate, original)
+        onto = self.commit(alternate, "conflict.txt", "different base work\n")
+        target = Path(self.begin()["worktree"]["path"])
+        accepted = self.commit(target, "accepted.txt", "accepted work\n")
+        self.validate(self.parent, target)
+        self.dispatch("finish", self.parent.id)
+
+        with self.assertRaises(AgentBoxError):
+            gw.git(self.root, "rebase", "--merge", onto)
+        self.assertIsNone(gw.current_branch(self.root))
+        self.assertTrue((git_dir(self.root) / "rebase-merge" / "head-name").is_file())
+        with self.assertRaisesRegex(AgentBoxError, "rebase in progress.*Finish the Git operation"):
+            gw.advance_local_base(target, "main", accepted, old)
+        with self.assertRaisesRegex(AgentBoxError, "rebase in progress.*Finish the Git operation"):
+            self.dispatch("land", self.parent.id, "merge")
+        self.assertEqual(gw.local_branch_head(target, "main"), old)
+        self.assertEqual(self.parent.state, "In review")
+
+        gw.git(self.root, "rebase", "--abort")
+        self.assertEqual(self.dispatch("land", self.parent.id, "merge")["integrated_head"], accepted)
+        self.assertEqual(gw.head_sha(self.root), accepted)
+
+    def test_parent_cleanup_preserves_a_done_child_during_plan_sync(self):
+        """A running task operation retains the child checkout even without its work lock."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.auto_push = False
+        self.config.workflow.cleanup_local_branches = True
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        accepted = self.commit(target, "integrated.txt", "accepted work\n")
+        self.validate(child, target)
+        self.dispatch("finish", child.id, cwd=target)
+        self.validate(self.parent, self.root)
+        self.dispatch("finish", self.parent.id)
+
+        with workflow_state.task_lock(target, child.id, "plan sync"):
+            landed = self.dispatch("land", self.parent.id, "merge")
+            kept, = landed["cleanup"]["descendants"]
+            self.assertEqual(landed["state"], "Done")
+            self.assertEqual(kept["worktree"]["status"], "preserved")
+            self.assertIn("task 8 (plan sync)", kept["worktree"]["reason"])
+            self.assertIn("workflow land 7 cleanup", kept["worktree"]["retry"])
+            self.assertEqual(gw.head_sha(target), accepted)
+
+            retried = self.dispatch("land", self.parent.id, "cleanup")
+            self.assertEqual(retried["cleanup"]["descendants"][0]["worktree"]["status"], "preserved")
+
+        retried = self.dispatch("land", self.parent.id, "cleanup")
+        released, = retried["cleanup"]["descendants"]
+        self.assertEqual(released["worktree"]["status"], "removed")
+        self.assertEqual(released["local"]["status"], "deleted")
+        self.assertFalse(target.exists())
+        self.assertEqual(gw.head_sha(self.root), accepted)
 
     def test_land_cleanup_retries_failed_git_removal_without_a_new_merge(self):
         """A Git worktree lock preserves the integrated checkout until explicitly released."""

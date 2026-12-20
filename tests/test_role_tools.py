@@ -84,6 +84,23 @@ class RecordedSourceTests(unittest.TestCase):
                              "1\tchanged.txt\n2\tdeleted.txt\n")
 
 
+    def test_history_reads_committed_symlink_as_target_text(self):
+        """Requesting a symlink entry reads the recorded link without opening the target."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = repository(temp, remote=False)
+            target = Path(temp) / "outside.txt"
+            target.write_text("outside checkout content\n")
+            link = root / "link"
+            link.symlink_to(target)
+            gw.git(root, "add", "link")
+            gw.git(root, "commit", "-m", "Record a symlink")
+            head = gw.head_sha(root)
+            link.unlink()
+            link.write_text("replacement checkout content\n")
+
+            entry = role_tools.history(root, {"entry": "link"}, review_head=head)
+            self.assertEqual(entry, f"1\t{target}")
+
     def test_sibling_worktrees_are_hidden_without_recording_a_denied_call(self):
         """A direct read or edit receives a path hint and never touches the other task's files."""
         with tempfile.TemporaryDirectory() as temp:

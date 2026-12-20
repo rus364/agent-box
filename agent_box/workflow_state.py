@@ -317,7 +317,14 @@ def work_lock_holder(scope, common_dir, *, state=None):
     key = managed_checkout_key(scope, common_dir)
     path = scratch(state, key) / f".{_lock_path(state, scope, 'work').name}"
     try:
-        with _open_lock(path, read_only=True, create=False) as fd:
+        with ExitStack() as locks:
+            try:
+                # NFS needs a writable descriptor for an exclusive probe.
+                fd = locks.enter_context(_open_lock(path, create=False))
+            except OSError as exc:
+                if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+                    raise
+                fd = locks.enter_context(_open_lock(path, read_only=True, create=False))
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except FileNotFoundError:
         return None

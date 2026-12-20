@@ -560,13 +560,14 @@ def recorded_path(root, path, args, read, head, protected, home, *, allow_direct
         entries = read("--literal-pathspecs", "ls-tree", "-z", "--full-tree", head, "--", str(path))
         if not entries:
             return "Not found"
-        _, mode, kind, object_id = next(tree_entries(entries))
+        _, _, kind, object_id = next(tree_entries(entries))
         tree = object_id.decode("ascii")
     else:
-        mode, kind, object_id = None, b"tree", None
+        kind, object_id = b"tree", None
     specs = list(gw.private_specs(root, protected, home, read, head))
     private = gw.private_blobs(read, head, specs)
-    if kind == b"blob" and not (allow_directory and mode == b"120000"):
+    if kind == b"blob":
+        # A committed symlink's blob is its target text. Reading it never follows the link.
         if object_id in private:
             raise ScopeRejection("path_outside_scope", path="protected path")
         return read("cat-file", "blob", tree, selection=selection)

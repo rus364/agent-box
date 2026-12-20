@@ -51,10 +51,14 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   root blocks resume only when the selected parent branch exists and Git shows
   its tip is absent from the child. Once the child includes that tip, begin
   updates the recorded root so later parent progress can proceed normally.
-- From a managed subtask worktree, finish rereads the parent under the family
-  target-ref lock. It advances an unoccupied parent ref with compare-and-swap
-  and fast-forwards a clean managed or user checkout on its existing branch.
-  A dirty or diverged parent checkout is preserved and blocks an update.
+- Plain begin can fork a child directly from a parent ref checked out elsewhere,
+  even after worktree creation is disabled. It switches only the invoking
+  checkout to the child branch.
+- Finish rereads the parent under the family target-ref lock. From a managed
+  subtask checkout it advances an unoccupied parent ref with compare-and-swap.
+  Any subtask checkout can fast-forward a parent checked out elsewhere in place.
+  Tracked or staged changes and divergent history block that update. Git checks
+  whether untracked files would be overwritten and reports the paths it preserves.
   If a moved parent blocks finish, merge or rebase it in the subtask worktree
   and resolve conflicts there. The changed scope requires
   fresh validation and review. A conflict there holds no integration lock
@@ -176,8 +180,11 @@ distinct `AGENT_BOX_WORKFLOW_STATE` stores have independent records and locks.
 Tracker revisions still guard competing writes across clones, and lifecycle
 comes from the tracker. Workflow takes task locks first, in ID order when
 starting a subtask also claims its parent. A finish or merge resolves the
-task's checkout, locks it and reserves its integration target. Task, target,
-checkout work and review execution locks fail immediately on contention.
+task's checkout, locks it and reserves its integration target. An in-place update
+also reserves the target checkout's work lock. A detached rebase or bisect
+still occupies its recorded branch. Finish the Git operation before updating
+that branch. Task, target, checkout work and review execution locks fail
+immediately on contention.
 
 Begin, finish, approval, PR creation, landing and Plan sync reserve the task.
 A child finish reserves the parent branch, and a local or GitHub merge
@@ -529,10 +536,11 @@ records the verdict without provider usage or reviewer wall time.
 - `land merge` runs in the parent's checkout, which it finds from any checkout
   of the repository. Under the base's family target
   lock it verifies that the local base can fast-forward to the exact accepted
-  head. From a managed worktree it advances an unoccupied ref directly, or
-  fast-forwards a clean managed or user base checkout on its existing branch.
-  The parent worktree stays on the parent branch. The single-checkout route
-  returns to the base branch after a local fast-forward.
+  head. From a separate task checkout it advances an unoccupied base ref
+  directly or fast-forwards its occupant in place. Local landing can find a
+  user-owned task checkout by a unique checked-out branch in the task namespace.
+  With a separate checkout the task stays on its branch. The single-checkout
+  route returns to the base branch after a local fast-forward.
 - A dirty or diverged base checkout is preserved. With publication enabled,
   an otherwise fast-forwardable base held by a dirty checkout may land by
   publishing the accepted head and reporting the local copy behind. A local
@@ -587,7 +595,10 @@ records the verdict without provider usage or reviewer wall time.
 - Finish and landing attempt managed worktree removal before optional ref
   deletion. They reuse the integration proof below and require an owned
   registration, an unchanged branch tip, a clean checkout, and its work
-  reservation. Cleanup also reserves every scout slot for that checkout and
+  reservation. Parent cleanup takes a non-blocking family task lock for each
+  Done descendant before touching its checkout or refs. A running Plan sync
+  keeps that descendant intact and the result gives a cleanup retry. Cleanup
+  also reserves every scout slot for that checkout and
   the task's review lock through removal because managed scouts and reviewers
   can run from a private directory.
   An unfinished Git operation and index flags that can hide local changes

@@ -422,7 +422,7 @@ def _worktree_read(root, config, *args, input=None):
     return result.stdout
 
 
-def _offline_worktree_changes(root, prefix=Path()):
+def _offline_worktree_changes(root, prefix=Path(), *, untracked="all"):
     # Keep status from entering submodules on its own. Each initialized worktree
     # needs overrides derived from the filter configuration it actually uses.
     config = ["-c", "core.fsmonitor=false"]
@@ -454,7 +454,7 @@ def _offline_worktree_changes(root, prefix=Path()):
                     raise AgentBoxError(f"Working tree cleanliness is unavailable offline for {filename[:200]!r}. "
                                         "A configured Git clean or process filter is needed to compare the file.")
 
-    output = _worktree_read(root, config, "status", "--porcelain=v1", "--untracked-files=all",
+    output = _worktree_read(root, config, "status", "--porcelain=v1", f"--untracked-files={untracked}",
                             "--ignore-submodules=dirty")
     changes = output.decode("utf-8", "backslashreplace").removesuffix("\n").split("\n") if output else []
     # The parent status still checks for changed gitlink commits. Inspect the
@@ -471,19 +471,20 @@ def _offline_worktree_changes(root, prefix=Path()):
             raise AgentBoxError("Cannot inspect working tree: invalid indexed submodule path")
         child = root / relative
         if child.is_dir() and child.resolve() == child and (child / ".git").exists():
-            if _offline_worktree_changes(child, prefix / relative):
+            if _offline_worktree_changes(child, prefix / relative, untracked=untracked):
                 # A v1 status reports dirt anywhere inside a submodule at its gitlink.
                 reported = str(relative) if relative.as_posix().isprintable() else repr(str(relative))
                 changes.append(f" M {reported}")
     return changes
 
 
-def worktree_changes(root):
-    """Report tracked and untracked changes without an index refresh on disk."""
+def worktree_changes(root, *, include_untracked=True):
+    """Report changes without an index refresh on disk."""
+    untracked = "all" if include_untracked else "no"
     try:
         if _OFFLINE_READS.get():
-            return _offline_worktree_changes(Path(root).resolve())
-        output = _worktree_read(root, [], "status", "--porcelain=v1", "--untracked-files=all",
+            return _offline_worktree_changes(Path(root).resolve(), untracked=untracked)
+        output = _worktree_read(root, [], "status", "--porcelain=v1", f"--untracked-files={untracked}",
                                 "--ignore-submodules=none")
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot inspect working tree: {type(exc).__name__}") from None
@@ -492,11 +493,12 @@ def worktree_changes(root):
     return output.removesuffix("\n").split("\n") if output else []
 
 
-def dirty_tree_reason(changes):
+def dirty_tree_reason(changes, *, include_untracked=True):
     sample = "; ".join(line[:197] + "..." if len(line) > 200 else line for line in changes[:10])
     if len(changes) > 10:
         sample += f"; ... {len(changes) - 10} more"
-    return ("This workflow operation requires a clean working tree (tracked and untracked files). "
+    files = "tracked and untracked files" if include_untracked else "tracked files"
+    return (f"This workflow operation requires a clean working tree ({files}). "
             f"Commit intended changes or preserve unrelated work outside the working tree. Changes: {sample}")
 
 
@@ -776,6 +778,51 @@ def task_worktree(branch, main, worktrees):
     return None, None
 
 
+def _linked_worktree_gitdirs(common):
+    """Match Git's administrative entries to checkout paths, also when unmounted."""
+    try:
+        entries = list((common / "worktrees").iterdir())
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            marker = Path(os.fsdecode((entry / "gitdir").read_bytes()).removesuffix("\n"))
+        except FileNotFoundError:
+            continue
+        marker = (entry / marker).resolve()
+        if marker.name == ".git":
+            yield marker.parent, entry
+
+
+def branch_occupant(root, branch, main, worktrees):
+    """Find an attached checkout or a detached operation that still owns the branch."""
+    attached, _ = task_worktree(branch, main, worktrees)
+    detached = {path.resolve() for path, name in worktrees.items() if name is None}
+    if detached:
+        common = git_dir(root, common=True)
+        for path, metadata in [(main, common), *_linked_worktree_gitdirs(common)]:
+            if path not in detached:
+                continue
+            for marker, names, operation in (
+                ("rebase-merge/head-name", {f"refs/heads/{branch}"}, "rebase"),
+                ("rebase-apply/head-name", {f"refs/heads/{branch}"}, "rebase"),
+                ("BISECT_START", {branch, f"refs/heads/{branch}"}, "bisect"),
+            ):
+                try:
+                    value = os.fsdecode((metadata / marker).read_bytes()).removesuffix("\n")
+                except FileNotFoundError:
+                    continue
+                if value in names:
+                    return path, operation + " in progress"
+    return attached, None
+
+
+def busy_worktree(path, operation):
+    return AgentBoxError(f"Worktree at {path} has {operation}. Finish the Git operation there before retrying")
+
+
 def plan_task_worktrees(root, branches, *, parent_branch=None):
     """Plan managed checkouts and keep a subtask's parent in its user checkout."""
     main, worktrees = worktree_inventory(root)
@@ -831,16 +878,8 @@ def recover_missing_worktree(root, path, branch, *, session_container=False):
     if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=root).returncode != 1:
         raise AgentBoxError(f"Cannot verify the surviving branch {branch} at {path}")
     # Git may suffix the administrative name. Match its back-pointer to the missing checkout.
-    metadata = []
-    for entry in (git_dir(root, common=True) / "worktrees").iterdir():
-        if entry.is_symlink() or not entry.is_dir():
-            continue
-        try:
-            marker = Path(os.fsdecode((entry / "gitdir").read_bytes()).removesuffix("\n"))
-        except FileNotFoundError:
-            continue
-        if (entry / marker).resolve() == path / ".git":
-            metadata.append(entry)
+    metadata = [entry for registered, entry in _linked_worktree_gitdirs(git_dir(root, common=True))
+                if registered == path]
     if len(metadata) != 1:
         raise AgentBoxError(f"Cannot verify the retained Git index for {path}; inspect Git before retrying")
     admin, = metadata
@@ -877,12 +916,14 @@ def worktree_operation(root):
     return None
 
 
-def verify_task_worktree(root, path, branch):
+def verify_task_worktree(root, path, branch, *, managed=True):
     marker = path / ".git"
-    if (path.resolve() != path or marker.is_symlink() or not marker.is_file()
-            or repository_root(path) != path or git_dir(path, common=True) != git_dir(root, common=True)
+    valid_marker = marker.is_file() or (not managed and marker.is_dir())
+    if (path.resolve() != path or marker.is_symlink() or not valid_marker
+            or repository_root(path, require_inside=True) != path or git_dir(path, common=True) != git_dir(root, common=True)
             or current_branch(path) != branch):
-        raise AgentBoxError(f"Cannot verify managed worktree at {path} for {branch}; inspect Git worktree state")
+        ownership = "managed " if managed else ""
+        raise AgentBoxError(f"Cannot verify {ownership}worktree at {path} for {branch}; inspect Git worktree state")
 
 
 def _add_task_worktree(root, path, branch, source, *, tracking=False):
@@ -1065,9 +1106,13 @@ def _update_direct_ref(root, target, head, old, *, reflog=None):
                 output += chunk
             if _run(["git", "symbolic-ref", "-q", target], cwd=root).returncode != 1:
                 raise AgentBoxError("Git ref is symbolic or unreadable")
-            if target.startswith("refs/heads/") and (
-                    f"branch {target}" in git(root, "worktree", "list", "--porcelain").splitlines()):
-                raise AgentBoxError("Local base is checked out in another worktree")
+            if target.startswith("refs/heads/"):
+                branch = target.removeprefix("refs/heads/")
+                occupant, operation = branch_occupant(root, branch, *worktree_inventory(root))
+                if operation:
+                    raise busy_worktree(occupant, operation)
+                if occupant is not None:
+                    raise AgentBoxError(f"Local base is checked out in another worktree at {occupant}")
             process.communicate(b"commit\n", timeout=10)
             if process.returncode:
                 raise AgentBoxError("Git ref transaction failed")
@@ -1111,19 +1156,28 @@ def fast_forward_worktree(root, path, branch, head, old, *, allow_dirty=False):
     try:
         if repository_root(path, require_inside=True) != path or git_dir(path, common=True) != git_dir(root, common=True):
             raise AgentBoxError("The registered checkout no longer belongs to this repository")
+        if operation := worktree_operation(path):
+            raise busy_worktree(path, operation)
         if current_branch(path) != branch or head_sha(path) != old or not _is_ancestor(root, old, head):
             raise AgentBoxError("The checked-out branch changed or cannot fast-forward from the accepted base")
         if _run(["git", "symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=path).returncode != 1:
             raise AgentBoxError("The checked-out branch ref is symbolic or unreadable")
-        if changes := worktree_changes(path):
-            reason = dirty_tree_reason(changes)
+        if changes := worktree_changes(path, include_untracked=False):
+            reason = dirty_tree_reason(changes, include_untracked=False)
             if allow_dirty:
                 return reason
             raise AgentBoxError(reason)
         # Name the same reviewed fork as the direct-ref path so a Done retry can recover it.
-        env = {**os.environ, "GIT_REFLOG_ACTION": _INTEGRATION_REFLOG + old}
-        git(path, "-c", "core.logAllRefUpdates=true", "-c", "submodule.recurse=false",
-            "merge", "--ff-only", "--no-autostash", "--no-squash", "--no-overwrite-ignore", "--", head, environ=env)
+        env = {**os.environ, "GIT_REFLOG_ACTION": _INTEGRATION_REFLOG + old, "LC_ALL": "C"}
+        try:
+            git(path, "-c", "core.logAllRefUpdates=true", "-c", "submodule.recurse=false",
+                "merge", "--ff-only", "--no-autostash", "--no-squash", "--no-overwrite-ignore", "--", head, environ=env)
+        except AgentBoxError as exc:
+            # Git handles directory/file collisions and reports the paths it would overwrite.
+            if allow_dirty and ("untracked working tree files would be" in str(exc)
+                                or "would lose untracked files" in str(exc)):
+                return str(exc)
+            raise
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot fast-forward {branch} in worktree {path}. {exc} "
                             "Preserve any changes there, reconcile the checkout and retry from the task worktree") from None

@@ -129,19 +129,27 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     if config.workflow.auto_push:
         url, published_head = gw.preflight_local_publication(
             root, base, task_head, reviewed_fork=reviewed_fork, integrated=integrated)
-    stay_on_task = managed or publish_diverged
+    main, worktrees = gw.worktree_inventory(root)
+    occupant, operation = (None, None)
+    if not integrated:
+        if publish_diverged or published_head is not None:
+            occupant, _ = gw.task_worktree(base, main, worktrees)
+        else:
+            occupant, operation = gw.branch_occupant(root, base, main, worktrees)
+            if operation:
+                raise gw.busy_worktree(occupant, operation)
+    separate_checkout = current == branch and (root != main or occupant is not None and occupant != root)
+    stay_on_task = managed or separate_checkout or publish_diverged
     if (gw.local_branch_head(root, branch) != task_head
             or stay_on_task and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved after acceptance was checked; inspect it again")
     warning = None
     if not integrated and (publish_diverged or published_head is not None):
-        occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root))
         location = f" at {occupant}" if occupant is not None else ""
         relation = "has diverged from" if diverged else "is behind"
         warning = (f"Local base {base}{location} {relation} the published head {task_head[:12]}. "
                    "Reconcile the local base with origin before using it.")
     elif not integrated:
-        occupant, _ = gw.task_worktree(base, *gw.worktree_inventory(root)) if managed else (None, None)
         if occupant is None:
             gw.advance_local_base(root, base, task_head, base_head)
         else:

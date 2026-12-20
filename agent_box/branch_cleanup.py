@@ -12,7 +12,7 @@ from . import git_workflow as gw
 from .config import ScoutConfig
 from .errors import AgentBoxError
 from .repo_binding import git_dir
-from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key
+from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key, task_lock
 
 
 # Common generated paths can be recreated by the tools that produced them.
@@ -64,12 +64,20 @@ def _unoccupied(root, branch, base):
     ref = f"refs/heads/{branch}"
     if branch == base:
         raise AgentBoxError("Preserving the base/default branch")
-    if gw.current_branch(root) == branch:
-        raise AgentBoxError(f"Preserving the current branch; switch to {base} and retry cleanup")
     main, worktrees = gw.worktree_inventory(root)
-    for path, attached in worktrees.items():
+    if gw.current_branch(root) == branch:
+        if main is not None and Path(root).resolve() != main:
+            # Switching a linked checkout to the base fails while the main checkout holds it.
+            raise AgentBoxError("Preserving branch used by a worktree; release it before retrying cleanup")
+        raise AgentBoxError(f"Preserving the current branch; switch to {base} and retry cleanup")
+    occupant, operation = gw.branch_occupant(root, branch, main, worktrees)
+    if operation:
+        raise gw.busy_worktree(occupant, operation)
+    if occupant is not None:
+        raise AgentBoxError("Preserving branch used by a worktree; release it before retrying cleanup")
+    for path in worktrees:
         ident = gw.worktree_location_task(main, path)
-        if attached == branch or ident is not None and branch.startswith(gw.branch_prefix(ident)):
+        if ident is not None and branch.startswith(gw.branch_prefix(ident)):
             raise AgentBoxError("Preserving branch used by a worktree; release it before retrying cleanup")
     result = gw._run(["git", "symbolic-ref", "-q", ref], cwd=root)
     if result.returncode != 1:
@@ -110,7 +118,8 @@ def _integrated_head(root, head, base, merged_head=None, *, exact=True):
     """
     if merged_head is None:
         if not gw._is_ancestor(root, head, gw.local_branch_head(root, base)):
-            raise AgentBoxError("Task head is not integrated into the local base; fetch missing objects if needed")
+            raise AgentBoxError(f"Task head is not integrated into the local base {base}. "
+                                "Reconcile the local base before retrying cleanup")
     elif head != merged_head and (exact or not gw._is_ancestor(root, head, merged_head)):
         raise AgentBoxError("Branch head is not part of the exact merged PR head")
 
@@ -414,12 +423,18 @@ def cleanup(root, config, task, adapter, *, worktrees=None, held_checkout=None, 
     retry = f"land {shlex.quote(str(task.id))} cleanup"
 
     def release(item, **options):
-        worktree = _cleanup_worktree(root, config, item, worktrees, retry=retry, held_checkout=held_checkout,
-                                     merged=merged, **options)
-        outcome = _cleanup_branch(root, config, item, merged=merged, **options)
-        if worktree is not None:
-            outcome["worktree"] = worktree
-        return outcome
+        with ExitStack() as reservations:
+            if item.id != task.id and item.state == "Done":
+                try:
+                    reservations.enter_context(task_lock(root, item.id, "land cleanup", holder_task=task.id))
+                except (AgentBoxError, OSError) as exc:
+                    options["preserve_reason"] = str(exc)
+            worktree = _cleanup_worktree(root, config, item, worktrees, retry=retry, held_checkout=held_checkout,
+                                         merged=merged, **options)
+            outcome = _cleanup_branch(root, config, item, merged=merged, **options)
+            if worktree is not None:
+                outcome["worktree"] = worktree
+            return outcome
 
     # Each task must still prove its own head, even when a sibling succeeded.
     outcomes = []
