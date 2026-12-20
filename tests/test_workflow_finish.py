@@ -412,7 +412,8 @@ class ChildFinishTests(LandingCase):
         """The next command must use the child's accepted checkout and leave both refs alone."""
         for branch in ("main", "ab/7-parent"):
             gw.git(self.root, "switch", branch)
-            with self.subTest(branch=branch), self.assertRaisesRegex(AgentBoxError, "git switch ab/8-child"):
+            with (self.subTest(branch=branch),
+                  self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/8-child")):
                 self.dispatch(["finish", "8"])
             self.assertEqual(gw.current_branch(self.root), branch)
             self.assertEqual(gw.local_branch_head(self.root, "ab/8-child"), self.head)
@@ -1152,6 +1153,32 @@ class TransitionReadTests(LandingCase):
         self.assertEqual(saved["scope"], self.saved["scope"])
         self.assertEqual(saved["validation"], {"command": command, "exit": 0})
         self.assertNotIn("warnings", saved)
+
+    def test_validation_warns_only_for_untracked_submodule_output(self):
+        """Git reports a dirty submodule for test output, source edits and a different commit alike."""
+        source = self.root.parent / "module.git"
+        gw.git(self.root, "clone", "--bare", self.root, source)
+        gw.git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", source, "module")
+        gw.git(self.root, "commit", "-am", "Record submodule")
+        module = self.root / "module"
+        validate = ["validate", "7", "--"]
+        command = [sys.executable, "-c", "from pathlib import Path; Path('module/report').touch()"]
+        result = self.dispatch([*validate, *command])
+        warning, = result["warnings"]
+        self.assertIn("untracked", warning)
+        self.assertIn("module", warning)
+        saved = workflow.read_evidence(self.root, self.parent)
+        self.assertEqual(saved["validation"], {"command": command, "exit": 0})
+
+        (module / "report").unlink()
+        with self.assertRaisesRegex(AgentBoxError, "changed tracked files.*module"):
+            self.dispatch([*validate, sys.executable, "-c",
+                           "from pathlib import Path; Path('module/change.py').write_text('edit')"])
+        gw.git(module, "restore", "change.py")
+        with self.assertRaisesRegex(AgentBoxError, "changed tracked files.*module"):
+            self.dispatch([*validate, "git", "-C", "module", "-c", "user.name=Test", "-c",
+                           "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Advance module"])
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), saved)
 
     def test_validation_reports_nonzero_exit_separately_from_tracked_changes(self):
         """A failed test and a successful command that edits the source need different repairs."""

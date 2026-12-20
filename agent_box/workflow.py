@@ -796,7 +796,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     branch = info["branch"] if current_task.id == parent.id else child["branch"]
                     if gw.current_branch(root) != branch:
                         record.update(status="blocked", changes=["branch"],
-                                      reason=f"Run git switch {shlex.quote(branch)} before reconciliation")
+                                      reason=f"{gw.task_branch_hint(root, branch)} before reconciliation")
                         save_review_state(root, binding, task, state)
                         return review_result_summary(task, config, state, record, value, path, root)
                     change = (task_base_change(root, config, current_task, parent, info, child)
@@ -1313,9 +1313,9 @@ def task_base_change(root, config, task, parent, info, current):
                           base_head, task.id, advisory=advisory)
 
 
-def require_task_branch(actual, expected):
+def require_task_branch(root, actual, expected):
     if actual != expected:
-        raise AgentBoxError(f"Run git switch {shlex.quote(expected)} in a clean checkout before validation or review")
+        raise AgentBoxError(f"Validation and review need a clean task checkout. {gw.task_branch_hint(root, expected)}")
 
 
 def require_current_task_base(root, config, task, parent, info, current):
@@ -1698,7 +1698,7 @@ def _inspect(root, binding, adapter, task, config, authors):
             else:
                 next_step = f"Run agent-box workflow begin {task.id}; readiness and ownership checks still apply"
         else:
-            next_step = f"Run git switch {shlex.quote(expected)}, then rerun agent-box workflow inspect {task.id}"
+            next_step = f"{gw.task_branch_hint(root, expected)}, then rerun agent-box workflow inspect {task.id}"
         result["next_step"] = next_step if branch_problem else result["plan_sync"].get("next_step", next_step)
         return result
     try:
@@ -2545,8 +2545,7 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
 
 def require_plain_start_ownership(root, task):
     main, worktrees = gw.worktree_inventory(root)
-    # A registered checkout in the managed layout stays reserved even after leaving its task branch.
-    managed = main is not None and root in worktrees and main / MANAGED_WORKTREES in root.parents
+    managed = gw.is_reserved_worktree(root, main, worktrees)
     if managed:
         branch = worktrees[root]
         ident = gw.worktree_location_task(main, root)
@@ -3032,7 +3031,7 @@ def _finish(root, config, adapter, task_id, *, binding=None):
                                                expected_head=result["integrated_head"], held_checkout=root)
             return result
         if gw.current_branch(root) != info["branch"]:
-            raise AgentBoxError(f"Run git switch {shlex.quote(info['branch'])} before finishing parent work")
+            raise AgentBoxError(f"{gw.task_branch_hint(root, info['branch'])} before finishing parent work")
         require_current_task_base(root, config, task, parent, info, current)
         base = review_base(root, config, task, parent, info, base)
         saved = evidence(root, task, scope(root, base), base)
@@ -3061,7 +3060,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     current = gw.current_branch(root)
     managed = managed_storage_key(root) is not None
     if current not in (branch, base):
-        raise AgentBoxError(f"Current branch is not this task or its parent. Run git switch {shlex.quote(branch)}")
+        raise AgentBoxError(f"Current branch is not this task or its parent. {gw.task_branch_hint(root, branch)}")
     head = gw.local_branch_head(root, branch)
     base_head = gw.local_branch_head(root, base)
     integrated = gw._is_ancestor(root, head, base_head)
@@ -3091,7 +3090,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
             raise AgentBoxError("Cannot finish integrated child: " + "; ".join(reasons))
     else:
         if current != branch:
-            raise AgentBoxError(f"Run git switch {shlex.quote(branch)} before validating and finishing the child")
+            raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before validating and finishing the child")
         saved = (evidence(root, task, scope_fingerprint(head, base_head)) if staged
                  else evidence(root, task, scope(root, base), base))
         reasons = acceptance_reasons(root, review, tasks,
@@ -3471,7 +3470,7 @@ def _delegate(args, root, binding, adapter, config, task):
         _, info, current, _ = resolve(root, adapter, task, config=config)
         branch = current.get("branch") or info["branch"]
         if gw.current_branch(root) != branch:
-            raise AgentBoxError(f"Run git switch {shlex.quote(branch)} before delegating a worker")
+            raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before delegating a worker")
     if args.model is not None:
         # Keep this pin out of subsequent launches and the configured text-summary scout route.
         launch_config = copy.deepcopy(config)
@@ -3603,7 +3602,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                           "not acceptance; return INCONCLUSIVE if the scope cannot be established. ")
     if not required:
         with lock(root, "review-budget", task=task.id):
-            require_task_branch(gw.current_branch(root), identity["branch"])
+            require_task_branch(root, gw.current_branch(root), identity["branch"])
             saved = evidence(root, task, fingerprint, base)
             saved["review"] = {"verdict": "SKIPPED", "reason": "Configured review policy"}
             save_evidence(root, task, saved)
@@ -3624,7 +3623,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         return prompt, handoff["manifest"]["sha256"]
 
     def round_evidence():
-        require_task_branch(gw.current_branch(root), identity["branch"])
+        require_task_branch(root, gw.current_branch(root), identity["branch"])
         gw.require_clean(root)
         if task.id != parent.id or config.workflow.merge_mode == "local":
             _, latest, child, _ = resolve(root, adapter, task, config=config)
@@ -3989,7 +3988,7 @@ def _approve(root, config, adapter, task_id, reason):
         parent, info, current, base = resolve(root, adapter, task, config=config)
         branch = current.get("branch") or info["branch"]
         if gw.current_branch(root) != branch:
-            raise AgentBoxError(f"Run git switch {shlex.quote(branch)} before recording human acceptance")
+            raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before recording human acceptance")
         # The user accepts what is committed now; a later commit or base move retires it.
         require_current_task_base(root, config, task, parent, info, current)
         base = review_base(root, config, task, parent, info, base)
@@ -4143,7 +4142,7 @@ def _task_command(args, root, binding, config, adapter, task):
     parent, info, current, base = resolve(root, adapter, task, config=config)
     branch = current.get("branch") or info["branch"]
     identity = delegation_identity(root, binding)
-    require_task_branch(identity["branch"], branch)
+    require_task_branch(root, identity["branch"], branch)
     require_current_task_base(root, config, task, parent, info, current)
     tasks = tree(adapter, task)
     base = review_base(root, config, task, parent, info, base)
@@ -4155,16 +4154,16 @@ def _task_command(args, root, binding, config, adapter, task):
         if not command:
             raise AgentBoxError(f"Pass the project validation command after --: {VALIDATE_FORM}")
         with lock(root, "work", operation="validate", work_task=task.id):
-            require_task_branch(gw.current_branch(root), branch)
+            require_task_branch(root, gw.current_branch(root), branch)
             result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
                                     timeout=config.workflow.timeout_seconds)
         if result.returncode:
             raise AgentBoxError(f"Validation failed with exit code {result.returncode}. Fix the failure and rerun validation")
         with lock(root, "review-budget", task=task.id):
-            require_task_branch(gw.current_branch(root), branch)
+            require_task_branch(root, gw.current_branch(root), branch)
             changes = gw.worktree_changes(root)
-            tracked = [line for line in changes if not line.startswith("?? ")]
-            if tracked:
+            # Porcelain v1 also reports untracked submodule output as a modified gitlink.
+            if changes and (tracked := gw.worktree_changes(root, include_untracked=False)):
                 raise AgentBoxError("Validation changed tracked files. Reconcile the changes and rerun validation. "
                                     f"Changes: {gw.change_sample(tracked)}")
             if committed_scope(root, base) != fingerprint:

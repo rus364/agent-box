@@ -1084,15 +1084,58 @@ class ManagedWorktreeTests(unittest.TestCase):
         gw.git(self.root, "switch", "main")
         marker = self.directory / "validation-ran"
         command = (sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).touch()", str(marker))
-        self.assertIn("git switch ab/7-parent", self.dispatch("inspect", "7")["next_step"])
+        self.assertIn("git switch --no-overwrite-ignore ab/7-parent", self.dispatch("inspect", "7")["next_step"])
         for args in (("validate", "7", "--", *command), ("review", "7"), ("approve", "7", "--reason", "Accepted"),
                      ("finish", "7"), ("land", "7", "inspect"), ("pr", "7", "--title", "Work", "--body-file", "body")):
             self.config.workflow.merge_mode = "github" if args[0] == "pr" else "local"
             self.config.credentials.github.token = args[0] == "pr"
-            with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "git switch ab/7-parent"):
+            with (self.subTest(args=args),
+                  self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/7-parent")):
                 self.dispatch(*args)
         self.assertFalse(marker.exists())
         self.assertEqual(workflow.read_evidence(self.root, self.parent), accepted)
+
+    def test_inspect_switch_preserves_an_ignored_file_tracked_on_the_task_branch(self):
+        """Following the suggested command must not replace a user's ignored local configuration."""
+        self.dispatch("begin", "7")
+        self.commit(self.root, "local.cfg", "task defaults")
+        gw.git(self.root, "switch", "main")
+        (self.root / ".git/info/exclude").write_text("local.cfg\n")
+        local = self.root / "local.cfg"
+        local.write_text("user settings")
+
+        hint = self.dispatch("inspect", "7")["next_step"]
+        command = shlex.split(hint.removeprefix("Run ").partition(",")[0])
+        self.assertEqual(command[:2], ["git", "switch"])
+        with self.assertRaisesRegex(AgentBoxError, "local.cfg"):
+            gw.git(self.root, *command[1:])
+        self.assertEqual(local.read_text(), "user settings")
+        self.assertEqual(gw.current_branch(self.root), "main")
+
+    def test_free_child_branch_hints_preserve_the_managed_parent_checkout(self):
+        """Switching the parent worktree to the child would break routing for both tasks."""
+        child = self.child()
+        parent = Path(self.begin()["worktree"]["path"])
+        branch = self.dispatch("begin", child.id)["branch"]
+        self.commit(self.root, "child.txt", "work")
+        gw.git(self.root, "switch", "main")
+
+        hints = [self.dispatch("inspect", child.id, cwd=parent)["next_step"]]
+        for command in (("validate", child.id, "--", "true"), ("finish", child.id),
+                        ("pause", child.id, "--reason", "Interrupted", "--resume-when", "Ready")):
+            with self.assertRaises(AgentBoxError) as blocked:
+                self.dispatch(*command, cwd=parent)
+            hints.append(str(blocked.exception))
+        for hint in hints:
+            with self.subTest(hint=hint):
+                self.assertIn("ordinary checkout", hint)
+                self.assertIn(branch, hint)
+                self.assertNotIn("git switch", hint)
+        self.assertEqual(gw.current_branch(parent), gw.branch_name(self.parent))
+
+        gw.git(parent, "switch", "--detach")
+        hint = self.dispatch("inspect", self.parent.id, cwd=parent)["next_step"]
+        self.assertIn("git switch --no-overwrite-ignore ab/7-parent", hint)
 
     def test_managed_worktree_excludes_family_credentials_from_reads_history_and_review(self):
         """A separate checkout must not expose a configured login or its deleted contents."""
@@ -1363,6 +1406,17 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIn("uncommitted edits", warning)
         self.assertEqual(gw.current_branch(other), branch)
         self.assertFalse(self.dispatch(*command)["warnings"])
+
+    def test_pausing_parent_warns_about_a_worker_in_a_grandchild_checkout(self):
+        """The parent checkpoint excludes uncommitted edits at every depth of the task tree."""
+        grandchild = self.child("9", "Grandchild", parent=self.child())
+        target = Path(self.begin(grandchild.id)["worktree"]["path"])
+        with workflow_state.lock(target, "work", operation="delegate worker", work_task=grandchild.id):
+            paused = self.dispatch("pause", "7", "--reason", "Interrupted", "--resume-when", "Ready")
+        warning, = paused["warnings"]
+        self.assertIn(str(target), warning)
+        self.assertIn("uncommitted edits", warning)
+        self.assertEqual([item["task"] for item in paused["branches"]], ["7"])
 
     def test_pause_warns_about_parent_worker_and_preserves_own_checkout_lock(self):
         """Only committed work is checkpointed while a related checkout has an independent writer."""

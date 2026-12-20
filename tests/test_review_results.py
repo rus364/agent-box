@@ -447,7 +447,7 @@ class ReviewResultTests(unittest.TestCase):
                 result = self.native()
                 self.assertEqual(result["reconciliation"]["status"], "blocked")
                 self.assertEqual(result["reconciliation"]["changes"], ["branch"])
-                self.assertIn("git switch ab/1-task", result["reconciliation"]["reason"])
+                self.assertIn("git switch --no-overwrite-ignore ab/1-task", result["reconciliation"]["reason"])
                 gw.git(self.root, "switch", "ab/1-task")
                 with patch.object(workflow, "run") as run, patch.object(workflow, "start_review") as reserve:
                     self.assertEqual(self.retry(result)["reconciliation"]["status"], "applied")

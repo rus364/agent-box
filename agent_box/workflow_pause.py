@@ -76,6 +76,8 @@ def verify_remote(root, url, base, branches):
 
 
 def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
+    from .workflow import tree
+
     if not reason.strip() or not resume_when.strip():
         raise AgentBoxError("Pause requires a non-empty reason and resumption condition")
     gw.require_clean(root)
@@ -86,15 +88,18 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
     current = gw.current_branch(root)
     managed = managed_storage_key(root) is not None
     if current not in {base, *(item["branch"] for item in branches)} or (managed and current != branches[-1]["branch"]):
-        raise AgentBoxError("Switch to this task's branch or the base before pausing; unrelated work is preserved")
+        raise AgentBoxError(f"{gw.task_branch_hint(root, branches[-1]['branch'])} or pause from the base checkout")
     base_head = None if managed else gw.local_branch_head(root, base)
     main, worktrees = gw.worktree_inventory(root)
     if not managed and current != base and gw.task_worktree(base, main, worktrees)[0] is not None:
         raise AgentBoxError(f"Base {base} is occupied by another worktree; release it before pausing")
     # Pause owns this checkout's lock, but related branches can have independent writers.
-    related = tuple(gw.branch_prefix(ident) for ident in {tasks[0].id, task.id, *task.children})
+    related = {tasks[0].id}
+    if len(worktrees) > 1:
+        related.update(item.id for item in tree(adapter, task))
+    prefixes = tuple(map(gw.branch_prefix, related))
     for path, branch in worktrees.items():
-        if path == root or not (branch or "").startswith(related):
+        if path == root or not (branch or "").startswith(prefixes):
             continue
         common = git_dir(root, common=True) if gw.is_managed_worktree(main, path, branch) else None
         try:

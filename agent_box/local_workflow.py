@@ -81,9 +81,9 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     # skips it and the run continues with publication, Done and cleanup.
     integrated = gw._is_ancestor(root, task_head, base_head)
     if not integrated and current != branch:
-        raise AgentBoxError(f"Run git switch {shlex.quote(branch)} before local landing")
+        raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before local landing")
     if integrated and current not in (branch, base):
-        raise AgentBoxError(f"Run git switch {shlex.quote(branch)} before completing the merged parent")
+        raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before completing the merged parent")
     # The local tip decides whether the ref can advance. Publication without
     # that update stays bound to the fork that was actually reviewed.
     change = gw.base_change(root, branch, base, task_head, base_head, task.id)

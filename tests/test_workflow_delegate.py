@@ -1011,7 +1011,8 @@ class DelegateCommandTests(WorkflowCase):
         model in a fresh context that rereads everything.
         """
         gw.git(self.root, "switch", "main")
-        with patch.object(workflow, "run") as run, self.assertRaisesRegex(AgentBoxError, "git switch ab/1-task"):
+        with (patch.object(workflow, "run") as run,
+              self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task")):
             self.delegate("worker")
         run.assert_not_called()
         gw.git(self.root, "switch", "ab/1-task")
@@ -1082,10 +1083,10 @@ class DelegateCommandTests(WorkflowCase):
         gw.git(self.root, "switch", "main")
         with self.assertRaisesRegex(AgentBoxError, r"workflow\.worker\.delegate is off"):
             self.delegate("worker")
-        with self.assertRaisesRegex(AgentBoxError, "git switch ab/1-task"):
+        with self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task"):
             self.delegate("worker", "--model", "codex:explicit:high")
         self.config.workflow.pins["worker"] = [candidate("codex", "pinned", "high")]
-        with self.assertRaisesRegex(AgentBoxError, "git switch ab/1-task"):
+        with self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task"):
             self.delegate("worker")
 
     def test_a_project_list_cannot_borrow_the_profile_rendered_from_the_saved_list(self):

@@ -484,8 +484,9 @@ def worktree_changes(root, *, include_untracked=True):
     try:
         if _OFFLINE_READS.get():
             return _offline_worktree_changes(Path(root).resolve(), untracked=untracked)
+        submodules = "none" if include_untracked else "untracked"
         output = _worktree_read(root, [], "status", "--porcelain=v1", f"--untracked-files={untracked}",
-                                "--ignore-submodules=none")
+                                f"--ignore-submodules={submodules}")
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Cannot inspect working tree: {type(exc).__name__}") from None
     # Preserve readable UTF-8 and XY columns even beside opaque path bytes.
@@ -762,6 +763,20 @@ def worktree_location_task(main, path):
         return None
     match = re.match(r"(\d+|[a-zA-Z][a-zA-Z0-9_]*-\d+)-", path.name)
     return match[1] if match else None
+
+
+def is_reserved_worktree(root, main, worktrees):
+    """A registered managed path stays reserved even after leaving its task branch."""
+    return main is not None and root in worktrees and main / MANAGED_WORKTREES in root.parents
+
+
+def task_branch_hint(root, branch):
+    main, worktrees = worktree_inventory(root)
+    if is_reserved_worktree(root, main, worktrees):
+        owner = worktree_location_task(main, root)
+        if owner is None or not branch.startswith(branch_prefix(owner)):
+            return f"Use an ordinary checkout on branch {shlex.quote(branch)}"
+    return f"Run git switch --no-overwrite-ignore {shlex.quote(branch)}"
 
 
 def is_managed_worktree(main, path, branch):
