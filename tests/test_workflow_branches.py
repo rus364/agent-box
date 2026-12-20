@@ -86,6 +86,24 @@ class DerivedIdentityTests(unittest.TestCase):
 class ParentSubtaskBranchTests(unittest.TestCase):
     """Each task keeps its own branch, and a subtask still forks from its parent."""
 
+    def test_begin_recommends_workflow_recovery_for_owned_work(self):
+        """A tracker claim alone would leave the interrupted task's branch unresolved."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = repository(directory)
+            parent = Task("7", "1", "Parent", state="In progress", assignees=["1"])
+            child = Task("8", "1", "Child", parent="7", state="In progress", assignees=["1"])
+            adapter = Mock()
+            adapter.identity.return_value = {"id": 1}
+            adapter.get.side_effect = {"7": parent, "8": child}.__getitem__
+            gw.git(root, "switch", "-c", "ab/7-parent")
+            with patch.object(workflow, "WORKFLOW_STATE", Path(directory) / "state"):
+                for task in (parent, child):
+                    with self.subTest(task=task.id), self.assertRaisesRegex(
+                            workflow.TrackerError, f"agent-box workflow begin {task.id} --resume"):
+                        workflow.begin(root, adapter, task, resume=False)
+            adapter.update.assert_not_called()
+            adapter.set_state.assert_not_called()
+
     def test_begin_forks_the_subtask_from_the_parent_branch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = repository(directory)
@@ -95,7 +113,7 @@ class ParentSubtaskBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.side_effect = lambda ident: {"7": parent, "8": child}[ident]
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, resume_command):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]
@@ -141,7 +159,7 @@ class FreshCloneBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.return_value = parent
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, resume_command):
                 starting = parent.state == "Ready"
                 parent.state, parent.assignees = "In progress", ["1"]
                 return parent, starting
@@ -172,7 +190,7 @@ class FreshCloneBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.side_effect = lambda ident: {"7": parent, "8": child}[ident]
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, resume_command):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]
@@ -242,7 +260,7 @@ class SubtaskIntegrationTests(unittest.TestCase):
             config.workflow.merge_mode = "local"
             config.workflow.auto_push = True
 
-            def claimed(_adapter, task_id, resume=False):
+            def claimed(_adapter, task_id, resume=False, *, resume_command):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]

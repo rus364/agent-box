@@ -237,13 +237,13 @@ def native_result(result):
 
 
 def checked_result(result, config):
-    """Status and recovery commands must not redisclose a previously refused report."""
+    """Inspection can verify saved deliveries without writing pages or launching a scout."""
     internal = ("displaced", "reconciled_attempt", "checkout_head")
     if result and any(key in result for key in internal):
         result = {key: value for key, value in result.items() if key not in internal}
     if not result or native_result(result):
         return result
-    from .text_delivery import check_size
+    from . import text_delivery
 
     def delivered(record):
         copy = dict(record)
@@ -252,21 +252,41 @@ def checked_result(result, config):
         return copy
 
     result = delivered(result)
+    page_id = result.pop("report_page_id", None)
     size = len(result.get("report", "").encode("utf-8"))
     recovered = 0
     if result.get("reconciliation"):
         recovery = result["reconciliation"] = delivered(result["reconciliation"])
+        page_id = recovery.pop("report_page_id", None)
         recovered = len(recovery["report"].encode("utf-8"))
     # Neither a verified recovery nor a safe retry needs another paid
     # attempt to deliver an oversized original.
     if (size and size + recovered > config.workflow.text_max_bytes
-            and (result.get("reconciliation") or result.get("status") == "REQUIRED")):
+            and (result.get("reconciliation") or result.get("status") == "REQUIRED" and not page_id)):
         result.pop("report")
         result.pop("summary", None)
         result["original_report_omitted"] = True
         size = 0
-    check_size(size + recovered, config.workflow, "plan sync report (original saved)")
+    if page_id and size + recovered > config.workflow.text_max_bytes:
+        target = result.get("reconciliation") or result
+        raw = target.pop("report").encode("utf-8")
+        try:
+            pages, _ = text_delivery.verified_pages(page_id, config, archived=raw)
+        except AgentBoxError as exc:
+            target["report_delivery_error"] = f"{exc}. Original retained in the plan sync record."
+        else:
+            target.update(report=text_delivery.message(pages), report_text=pages)
+    else:
+        text_delivery.check_size(size + recovered, config.workflow, "plan sync report (original saved)")
     return result
+
+
+def prepare_report_pages(target, config):
+    from .text_delivery import full_report_pages
+    if pages := full_report_pages(target.get("report", "").encode("utf-8"), config):
+        target["report_page_id"] = pages["id"]
+        return True
+    return False
 
 
 def prepare_report(root, config, result, *, reconciliation=False):
@@ -280,6 +300,9 @@ def prepare_report(root, config, result, *, reconciliation=False):
     delivery = target.get("report_delivery")
     if (delivery and delivery["summary"]["source_sha256"] == hashlib.sha256(report.encode("utf-8")).hexdigest()
             and len(delivery["text"].encode("utf-8")) <= budget):
+        return
+    if prepare_report_pages(target, config):
+        target.pop("report_delivery", None)
         return
     protected = outcome_lines(report)
     text, summary = compact(report, config, root, label="plan sync report", budget=budget, protected=protected)
@@ -659,7 +682,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     if language:
         prompt += f"Working language: {language}\n"
     from . import text_delivery
-    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment", suggest_cut=True)
+    text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
     # Only task lock holders write pending records, so this check stays valid.
     prior = last_result(root, task, scope)
@@ -757,6 +780,12 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             finish_delivery(root, task, scope, config, result)
             raise
         result.update(status="ERROR", reason=str(exc))
+        # Even a rejected outcome can contain evidence of writes to reconcile.
+        if "report" in result and "report_page_id" not in result:
+            try:
+                prepare_report_pages(result, config)
+            except (AgentBoxError, OSError) as error:
+                result["report_delivery_error"] = str(error)
         save(root, task, scope, result)
         raise AgentBoxError(
             f"Plan sync failed: {exc}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "

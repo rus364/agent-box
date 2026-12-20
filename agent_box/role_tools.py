@@ -850,7 +850,7 @@ def tracker(root, config, args, work_fds=()):
                         and detail.get("write_dispatched") is False):
                     missing = detail.get("category") == "not-found"
                     if source and not (missing or bad_reference or detail.get("outside_sync_scope")):
-                        journal = obligation(detail.get("canonical_id", task))
+                        journal = obligation(detail.get("canonical_id", task.strip()))
                         failed.with_name("pending-read-refused-" + journal.name).touch()
                     # A refused first request has no effects. A later
                     # refusal cannot retract an earlier dispatched write.
@@ -865,8 +865,9 @@ def tracker(root, config, args, work_fds=()):
                         return "Not found"
                     diagnostic("tracker_write_refused")
                     if source:
-                        target = f"task {detail['canonical_id']}" if "canonical_id" in detail else "the task"
-                        return (f"Tracker refused {action} before dispatch. Reread {target} with canonical_id=true "
+                        target = (f"task {detail['canonical_id']} with canonical_id=true" if "canonical_id" in detail
+                                  else "the same reference with get (omit canonical_id)")
+                        return (f"Tracker refused {action} before dispatch. Reread {target} "
                                 "before correcting the write or report Sync: ERROR.")
                     return DIAGNOSTIC_MESSAGES["tracker_write_refused"]
                 if action == "get" and isinstance(detail, dict) and (choices := detail.get("ambiguous_ids")):
@@ -908,8 +909,10 @@ def tracker(root, config, args, work_fds=()):
                             if (reference == retry_for.strip() and canonical in choices
                                     and (not comments or args.get("comments"))):
                                 retry.unlink()
+                # A refusal before resolution is keyed by the spelling used for the write.
+                for reference in {task, canonical}:
+                    clear_transient(failed.with_name("pending-read-refused-" + obligation(reference).name))
                 journal = obligation(canonical)
-                clear_transient(failed.with_name("pending-read-refused-" + journal.name))
                 if journal.exists():
                     update = json.loads(journal.read_text())
                     # A later edit can race even the first get. Keep a conflict only

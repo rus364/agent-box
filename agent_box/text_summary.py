@@ -31,7 +31,7 @@ def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut
     protected = tuple(dict.fromkeys((*protected, *findings, *outcomes)))
     context = (f"{label}: {len(raw)} source UTF-8 bytes; delivery budget={limit}; "
                f"workflow.text_max_bytes={config.workflow.text_max_bytes}")
-    recovery = "Original retained. " + text_delivery.limit_hint(len(raw) - limit if suggest_cut else None)
+    recovery = "Original retained. " + text_delivery.limit_hint(len(raw) - limit if suggest_cut and limit > 0 else None)
     _, models = config.workflow.models_for("scout", None)
     prefix = f"Scout summary of {label} ({len(raw)} source UTF-8 bytes; original retained):\n\n"
     available = limit - len(prefix.encode("utf-8"))

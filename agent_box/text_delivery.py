@@ -236,13 +236,23 @@ def publish(text, config, *, page_bytes=None, protected=False, issuer=None):
     return _publish(raw, config, page_bytes, protected, issuer)
 
 
-def archived_answer(raw, config):
+def full_report_pages(raw, config, *, protected=False):
+    """Without a summary route, completed reports still have the provider response bound."""
+    if len(raw) > config.workflow.text_max_bytes and not config.workflow.models_for("scout", None)[1]:
+        return archived_answer(raw, config, protected=protected)
+
+
+def archived_answer(raw, config, *, protected=False):
     """Recover a completed delegate's answer without relaxing the assignment limit."""
+    check_answer(raw)
+    return _publish(raw, config, None, protected)
+
+
+def check_answer(raw):
     from .provider_runner import RESPONSE_LIMIT
     if len(raw) > RESPONSE_LIMIT:
-        raise AgentBoxError("Archived answer exceeds the response bound")
+        raise AgentBoxError(f"Archived answer is {len(raw)} UTF-8 bytes and exceeds the {RESPONSE_LIMIT}-byte response bound")
     raw.decode("utf-8")
-    return _publish(raw, config, None, False)
 
 
 def _publish(raw, config, page_bytes, protected, issuer=None):
@@ -294,9 +304,9 @@ def locate(ident, config):
     return verified_pages(ident, config)[0]
 
 
-def verified_pages(ident, config):
+def verified_pages(ident, config, *, archived=None):
     """Readers comparing delivery receipts need the checked bytes without a second path lookup."""
-    match = IDENTIFIER.fullmatch(ident)
+    match = IDENTIFIER.fullmatch(ident) if isinstance(ident, str) else None
     if not match:
         raise AgentBoxError("Invalid text ID")
     require_store(config)
@@ -306,11 +316,16 @@ def verified_pages(ident, config):
             metadata = metadata_at(record, ident)
             if metadata["expires_at"] <= time.time():
                 raise AgentBoxError(f"Text {ident} has expired; request a new handoff")
-            check_size(metadata["bytes"], config.workflow, f"text {ident}")
-            raw = read_record_file(record, "source.txt", config.workflow.text_max_bytes + 1,
-                                   f"Text {ident} is missing or is not a regular file")
-            check_size(len(raw), config.workflow, f"text {ident}", lower_bound=True)
-            raw.decode("utf-8")
+            if archived is None:
+                check_size(metadata["bytes"], config.workflow, f"text {ident}")
+                raw = read_record_file(record, "source.txt", config.workflow.text_max_bytes + 1,
+                                       f"Text {ident} is missing or is not a regular file")
+                check_size(len(raw), config.workflow, f"text {ident}", lower_bound=True)
+                raw.decode("utf-8")
+            else:
+                # Read-only sync inspection verifies each page against its saved original.
+                check_answer(archived)
+                raw = archived
             if len(raw) != metadata["bytes"] or hashlib.sha256(raw).hexdigest() != metadata["sha256"]:
                 raise AgentBoxError(f"Text {ident} changed; request a new handoff")
             pages = list(page_files(directory, raw, metadata["page_bytes"]))

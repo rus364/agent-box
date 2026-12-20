@@ -665,6 +665,42 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             self.assertFalse((root / "tool-failed").exists())
             self.assertEqual(role_tools.read_diagnostics(root), [])
 
+    def test_sync_reread_resolves_a_write_refused_before_alias_resolution(self):
+        """A transient failure requires a matching reread without permanently blocking canonical writes."""
+        from agent_box.tracker.core import Task, TrackerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = dict(launcher=["agent-box"], environment={}, assignment={"parent": "", "source": "42"},
+                            failed=str(root / "failed"))
+            task = Task("42", "p", "title", state="Ready", revision="r", description="saved")
+            adapter = Mock()
+            adapter.subtree.return_value = ["p"]
+            adapter.resolve.return_value = task
+            alias = "owner/repo#42"
+
+            def get(reference):
+                if reference == alias:
+                    raise TrackerError("HTTP 503", "provider", retryable=True)
+                return task
+
+            adapter.get.side_effect = get
+            read = dict(action="get", task="42", canonical_id=True)
+            update = dict(action="update", task="42", revision="r", text="saved")
+            with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
+                role_tools.tracker(root, settings, read)
+                refused = role_tools.tracker(root, settings, dict(update, task=alias))
+                self.assertIn("same reference", refused)
+                role_tools.tracker(root, settings, read)
+                with self.assertRaisesRegex(role_tools.TrackerCheck, "blocked"):
+                    role_tools.tracker(root, settings, update)
+                resolved = role_tools.tracker(root, settings, dict(action="get", task=alias))
+                self.assertEqual(json.loads(resolved)["id"], "42")
+                self.assertTrue(json.loads(role_tools.tracker(root, settings, update))["unchanged"])
+            self.assertFalse(list(root.glob("pending-read-*")))
+            self.assertFalse((root / "tracker-attempted").exists())
+            adapter.update.assert_not_called()
+
     def test_only_vikunja_missing_task_errors_allow_sync_without_a_reread(self):
         """A different 404 or a provider outage still requires a successful retry before writing."""
         from agent_box.tracker import vikunja_api

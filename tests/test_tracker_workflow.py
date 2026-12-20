@@ -72,6 +72,21 @@ class TrackerWorkflowTests(unittest.TestCase):
             self.assertEqual((row["action"], row["state"], row["assignees"]), ("claim", "In progress", ["7"]))
             adapter.update.assert_called_once_with(ready, {"assignees": ["7"]})
 
+    def test_active_work_without_sole_ownership_never_suggests_resume(self):
+        """Resuming cannot take over an unassigned task or another user's work."""
+        core = self.core()
+        adapter = Mock()
+        adapter.identity.return_value = {"id": 7}
+        for owners in ([], ["8"], ["7", "8"]):
+            adapter.get.return_value = core.Task("2", "p", "Work", state="In progress", assignees=owners)
+            for resume in (False, True):
+                with self.subTest(owners=owners, resume=resume), self.assertRaisesRegex(
+                        core.TrackerError, "Inspect ownership before taking over") as refused:
+                    core.claim(adapter, "2", resume=resume)
+                self.assertNotIn("--resume", str(refused.exception))
+        adapter.update.assert_not_called()
+        adapter.set_state.assert_not_called()
+
     def configure_tracker(self, *, workflow_enabled):
         from agent_box.config import Config
         from agent_box.repo_binding import Binding

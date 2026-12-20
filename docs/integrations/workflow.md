@@ -1145,10 +1145,11 @@ that a model complied with these instructions.
 `--output reference` keeps reports up to the reader’s default page size inline. For larger reports
 within the total limit it replaces the `response` (delegate) or `report` (sync) text
 with a reading instruction and adds `response_text` or `report_text` locator metadata.
-For oversized reports these pages contain the labelled scout summary. With no
-scout configured, both output modes page the full archived delegate answer
-up to the 4 MiB response bound. If delivery fails, use the printed command
-to read the archive. Do not rerun the delegate.
+A configured scout summarizes oversized managed reports. Without a scout,
+both output modes page full worker, scout and sync reports up to the 4 MiB
+response bound. Managed reviews use protected pages under the same bound.
+For a delegate delivery failure, use the printed command to read the archive.
+Do not rerun the delegate.
 Each checkout keeps up to 20 original worker and scout replies for seven days. For native Claude and Codex replies, run `result_command` from the launching checkout
 with the unchanged answer on stdin. For MiniMax, run it without stdin in the
 same session to verify the scout and retrieve the final text from its own turn. A fresh local
@@ -1250,18 +1251,22 @@ Only the scout reads the temporary source pages for summarization.
 Each attempt must fetch every complete page in order with `inspect_path`
 using only `entry`. The source is capped at the existing 4 MiB managed-response bound. Its own short
 assignment and final summary obey the normal delivery limit. No recursive summary
-or automatic limit increase is allowed. An empty scout list stops delivery
-except for the archived delegate answers described above. Provider failure,
-an oversized/invalid summary or oversized authoritative input stops delivery.
+or automatic limit increase is allowed. An empty scout list leaves oversized
+supplemental notes for the author to shorten. Provider failure, an oversized
+or invalid summary or oversized authoritative input stops delivery.
 
 A summary is explicitly labelled and carries source size/hash, route and usage
 metadata where returned. Captured originals keep their existing storage/receipt
 meaning. Review verdict and finding bullets and plan sync outcome lines are
 preserved; acceptance/status is derived from the original. Summary accuracy still
 needs judgment: use the original's relevant sections when verifying a claim.
-Inspect and result reads reuse saved summaries. Explicit review reconciliation
-may summarize the original managed report. A verified plan sync recovery
-gets the full delivery budget and may itself need a summary. If the previous
+Inspect and result reads reuse saved summaries. Without a scout, sync also
+saves the page ID so inspect can verify the pages against the original
+without writing files. Missing, expired or changed pages leave the status
+and private report intact and produce `report_delivery_error`.
+Explicit review reconciliation may summarize the original managed report.
+A verified plan sync recovery gets the full delivery budget and may itself
+need a summary or pages. If the previous
 report or its saved summary no longer fits alongside it, the response sets
 `original_report_omitted`. The original stays in the private record.
 Native final answers are exempt from this report guard. The verified MiniMax
@@ -1276,7 +1281,8 @@ GitHub review keeps its separate remote size refusal and never receives local pa
 
 On `TEXT_LIMIT_EXCEEDED` or `TEXT_SUMMARY_FAILED` for your own brief, shorten it
 by at least the reported UTF-8 byte count and retry. The available budget accounts
-for required assignment text. Read delivered report pages through the end.
+for required assignment text. If the required text alone exceeds the limit,
+shortening the brief cannot help. Read delivered report pages through the end.
 Preserve originals and never truncate requirements or split a refused delivery
 across IDs. Ask the user only before raising the limit. Defaults and possible
 scout calls are part of the [experimental release policy](../compatibility.md#direct-upgrades).
