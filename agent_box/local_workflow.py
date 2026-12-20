@@ -45,10 +45,14 @@ def operate(args, root, config, adapter, task, *, before_cleanup=None):
     """Consume the fresh task while workflow.landing owns the acceptance locks."""
     if args.command == "pr":
         raise AgentBoxError("Pull requests are unavailable in local merge mode")
-    if getattr(args, "method", None) is not None:
-        raise AgentBoxError("--method is incompatible with local merge mode; local merge is fast-forward-only")
+    method = getattr(args, "method", None)
+    if method not in (None, "merge"):
+        raise AgentBoxError("Local landing only fast-forwards. Omit --method or pass --method merge")
     with gw.offline_reads(args.action == "inspect"):
-        return _operate(args, root, config, adapter, task, before_cleanup=before_cleanup)
+        result = _operate(args, root, config, adapter, task, before_cleanup=before_cleanup)
+    if method == "merge":
+        result.setdefault("warnings", []).append("Local mode always fast-forwards, including with --method merge")
+    return result
 
 
 def _operate(args, root, config, adapter, task, *, before_cleanup=None):
@@ -77,9 +81,9 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     # skips it and the run continues with publication, Done and cleanup.
     integrated = gw._is_ancestor(root, task_head, base_head)
     if not integrated and current != branch:
-        raise AgentBoxError(f"Switch to the parent branch {branch} before local landing")
+        raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before local landing")
     if integrated and current not in (branch, base):
-        raise AgentBoxError(f"Switch to {base} or {branch} before completing the merged parent")
+        raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before completing the merged parent")
     # The local tip decides whether the ref can advance. Publication without
     # that update stays bound to the fork that was actually reviewed.
     change = gw.base_change(root, branch, base, task_head, base_head, task.id)
@@ -103,7 +107,8 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     reasons, tasks = _constraints(adapter, task)
     try:
         delta = delta_review(root, config, task, tasks, head=task_head, fork=fork or saved.get("base_head"))
-        reasons += acceptance_reasons(root, review, tasks, {**saved, "delta_review": delta}, task_head, fork)
+        reasons += acceptance_reasons(root, review, tasks, {**saved, "delta_review": delta}, task_head, fork,
+                                      task_id=task.id)
         if args.action == "inspect":
             diff_base = fork if publish_diverged else base_head
             files, lines = (diff_stats(root, None, review, span=f"{diff_base}...{task_head}")
@@ -154,7 +159,7 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
         relation = "has diverged from" if diverged else "is behind"
         warning = (f"Local base {base}{location} {relation} the published head {task_head[:12]}. "
                    + (_catch_up_hint(occupant, base, task_head, task) if occupant is not None and not diverged
-                      else "Reconcile the local base with origin before using it."))
+                      else "Run git fetch origin first. Reconcile the local base with origin before using it."))
     elif not integrated:
         if occupant is None:
             gw.advance_local_base(root, base, task_head, base_head)
@@ -167,7 +172,8 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
                 warning = (f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty} "
                            + _catch_up_hint(occupant, base, task_head, task))
     if published_head is None and not stay_on_task and current != base:
-        gw.git(root, "switch", base)
+        # The base may track a path the task branch ignores; keep the user's copy.
+        gw.git(root, "switch", "--no-overwrite-ignore", base)
     if (gw.local_branch_head(root, branch) != task_head
             or stay_on_task and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")

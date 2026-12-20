@@ -582,10 +582,9 @@ class PlanSyncTests(WorkflowCase):
                                                    r"run agent-box workflow sync 1 --output reference"):
             self.run_workflow("sync", "1", "--native")
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
-        with self.assertRaisesRegex(AgentBoxError, "pass it with --native"):
-            self.run_workflow("sync", "1", "--provider", "claude")
         with patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run:
-            result = self.run_workflow("sync", "1")
+            result = self.run_workflow("sync", "1", "--provider", "codex")
+        self.assertIn("Ignoring --provider", result["warnings"][0])
         self.assertEqual((result["status"], result["backend"]), ("UNCHANGED", "managed"))
         prompt = run.call_args.args[3]
         self.assertIn(plan_sync.TOOL_DELIVERY, prompt)

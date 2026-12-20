@@ -70,6 +70,16 @@ class ManagedSkillInstallTests(unittest.TestCase):
             self.assertNotIn("workflow behavior`", installed)
             self.assertIn("Assigned delegates use the behavior in their assignment", installed)
 
+    def test_landing_guidance_preserves_local_fast_forward_and_managed_checkout_routing(self):
+        """The coordinator needs the accepted local flag and a safe checkout for revalidation."""
+        source = Path(runtime.__file__).parent / "skills/ab-land/SKILL.md"
+        _skill(self.shipped, "ab-land", body=source.read_text())
+        runtime.install_managed_skill("ab-land")
+        skill = (self.installed / "ab-land/SKILL.md").read_text()
+        self.assertRegex(skill, r"`--method merge`[^.]*warning[^.]*fast-forward")
+        self.assertIn("managed checkout from `workflow inspect PARENT`", skill)
+        self.assertNotIn("switch to the task branch", skill)
+
     def test_an_installed_skill_is_marked_as_agent_box_owned(self):
         _skill(self.shipped, "ab-tracker")
         runtime.install_managed_skill("ab-tracker")

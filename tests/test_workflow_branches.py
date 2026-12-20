@@ -96,6 +96,8 @@ class ParentSubtaskBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.side_effect = {"7": parent, "8": child}.__getitem__
             gw.git(root, "switch", "-c", "ab/7-parent")
+            # An existing branch marks interrupted work; a bare claim would be a fresh start.
+            gw.git(root, "branch", "ab/8-child")
             with patch.object(workflow, "WORKFLOW_STATE", Path(directory) / "state"):
                 for task in (parent, child):
                     with self.subTest(task=task.id), self.assertRaisesRegex(
@@ -113,7 +115,7 @@ class ParentSubtaskBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.side_effect = lambda ident: {"7": parent, "8": child}[ident]
 
-            def claimed(_adapter, task_id, resume=False, *, resume_command):
+            def claimed(_adapter, task_id, resume=False, *, resume_command=None, allow_claimed=False):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]
@@ -159,7 +161,7 @@ class FreshCloneBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.return_value = parent
 
-            def claimed(_adapter, task_id, resume=False, *, resume_command):
+            def claimed(_adapter, task_id, resume=False, *, resume_command=None, allow_claimed=False):
                 starting = parent.state == "Ready"
                 parent.state, parent.assignees = "In progress", ["1"]
                 return parent, starting
@@ -190,7 +192,7 @@ class FreshCloneBranchTests(unittest.TestCase):
             adapter.identity.return_value = {"id": 1}
             adapter.get.side_effect = lambda ident: {"7": parent, "8": child}[ident]
 
-            def claimed(_adapter, task_id, resume=False, *, resume_command):
+            def claimed(_adapter, task_id, resume=False, *, resume_command=None, allow_claimed=False):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]
@@ -260,7 +262,7 @@ class SubtaskIntegrationTests(unittest.TestCase):
             config.workflow.merge_mode = "local"
             config.workflow.auto_push = True
 
-            def claimed(_adapter, task_id, resume=False, *, resume_command):
+            def claimed(_adapter, task_id, resume=False, *, resume_command=None, allow_claimed=False):
                 task = {"7": parent, "8": child}[task_id]
                 starting = task.state == "Ready"
                 task.state, task.assignees = "In progress", ["1"]

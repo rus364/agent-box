@@ -51,9 +51,10 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   root blocks resume only when the selected parent branch exists and Git shows
   its tip is absent from the child. Once the child includes that tip, begin
   updates the recorded root so later parent progress can proceed normally.
-- Plain begin can fork a child directly from a parent ref checked out elsewhere,
-  even after worktree creation is disabled. It switches only the invoking
-  checkout to the child branch.
+- With worktrees enabled, plain begin from a different task's managed worktree
+  uses a separate checkout. In an ordinary checkout it can fork a child from
+  a parent ref checked out elsewhere. Git switch protects colliding files
+  and carries unrelated untracked files across.
 - Finish rereads the parent under the family target-ref lock. From a managed
   subtask checkout it advances an unoccupied parent ref with compare-and-swap.
   Any subtask checkout can fast-forward a parent checked out elsewhere in place.
@@ -63,10 +64,12 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   and resolve conflicts there. The changed scope requires
   fresh validation and review. A conflict there holds no integration lock
   and leaves other targets available.
-- `workflow begin CHILD` records the initial head only for a new branch claimed
-  from Ready. A child still at that head can finish without commits after
-  validation and the configured review. Resuming In progress or In review work,
-  or adopting a remote branch, neither creates nor resets this evidence. Lost
+- `workflow begin CHILD` records the initial head for a new branch claimed
+  from Ready. A separate `tracker claim` counts as a first start when the
+  child is In progress, assigned only to the caller and has no branch or
+  saved evidence. A child still at that head can finish without commits after
+  validation and the configured review. Explicitly resuming In progress or
+  In review work or adopting a remote branch leaves this evidence unchanged. Lost
   acceptance of an integrated change cannot be replaced by validating its
   now-empty diff: preserve the branches and restore the original acceptance or
   reconstruct the change. Missing creation evidence also prevents claiming that
@@ -123,9 +126,9 @@ while existing managed worktrees remain usable.
   asks for `## Done`, `## Evidence` and `## Limitations`; nothing parses the
   answer. Workflow records nothing about the run, so editing the task or
   committing while a delegate works affects no later command.
-- A managed worker needs the task branch checked out. The writer keeps the
-  checkout locks even if the launcher dies. Managed CLIs inherit their
-  reservations on launch. Scoped tool servers acquire the same open file descriptions over
+- A managed worker needs the task branch checked out. Managed CLIs inherit
+  checkout locks until they exit. A managed Codex worker normally exits
+  within seconds after its launcher dies. Scoped tool servers acquire the same open file descriptions over
   a private Unix socket before serving requests. This also covers clients
   that restart tool servers or close inherited descriptors. A new server
   cannot acquire the grant after the launcher exits. Tracker updates and

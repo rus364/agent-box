@@ -51,11 +51,14 @@ class DelegateCommandTests(WorkflowCase):
         """Even an exact native match cannot enforce a per-launch filesystem grant."""
         with routing_session("claude"), patch.object(workflow, "run", return_value=ANSWER) as run:
             for options in ((), ("--model", "claude:worker-model:high")):
-                with self.assertRaisesRegex(AgentBoxError, "--write-path.*managed"):
-                    self.delegate("worker", "--write-path", "docs", "--native", *options)
-                self.delegate("worker", "--write-path", "docs", *options)
-                self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["docs"]})
-                run.reset_mock()
+                for native in ((), ("--native",)):
+                    with self.subTest(options=options, native=native):
+                        result = self.delegate("worker", "--write-path", "docs", *native, *options)
+                        self.assertEqual(result["response"], ANSWER)
+                        self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["docs"]})
+                        if native:
+                            self.assertIn("managed", result["warnings"][0])
+                        run.reset_mock()
 
     def test_foreign_task_never_reaches_a_delegate_or_its_summary_scout(self):
         """A readable canonical ID alone does not place that task inside the bound project."""
@@ -1008,7 +1011,8 @@ class DelegateCommandTests(WorkflowCase):
         model in a fresh context that rereads everything.
         """
         gw.git(self.root, "switch", "main")
-        with patch.object(workflow, "run") as run, self.assertRaisesRegex(AgentBoxError, "Switch to task branch ab/1-task"):
+        with (patch.object(workflow, "run") as run,
+              self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task")):
             self.delegate("worker")
         run.assert_not_called()
         gw.git(self.root, "switch", "ab/1-task")
@@ -1079,10 +1083,10 @@ class DelegateCommandTests(WorkflowCase):
         gw.git(self.root, "switch", "main")
         with self.assertRaisesRegex(AgentBoxError, r"workflow\.worker\.delegate is off"):
             self.delegate("worker")
-        with self.assertRaisesRegex(AgentBoxError, "Switch to task branch ab/1-task"):
+        with self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task"):
             self.delegate("worker", "--model", "codex:explicit:high")
         self.config.workflow.pins["worker"] = [candidate("codex", "pinned", "high")]
-        with self.assertRaisesRegex(AgentBoxError, "Switch to task branch ab/1-task"):
+        with self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task"):
             self.delegate("worker")
 
     def test_a_project_list_cannot_borrow_the_profile_rendered_from_the_saved_list(self):
@@ -1148,12 +1152,17 @@ class DelegateCommandTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, r"managed for this claude session.*"
                                                    r"run agent-box workflow delegate 1 --role scout"):
             self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), "--native")
-        with self.assertRaisesRegex(AgentBoxError, "pass it with --native"):
-            self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief),
-                              "--provider", "codex")
         self.run_as("codex")
         opened = self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), "--native")
         self.assertEqual(opened["route"]["native"], {"codex": "ab-scout"})
+
+    def test_provider_alone_keeps_the_configured_scout_route(self):
+        """A redundant CLI name cannot override selection or force a native handoff."""
+        with patch.object(workflow, "run", return_value=ANSWER) as run:
+            result = self.delegate("scout", "--provider", "claude")
+        self.assertEqual(run.call_args.args[0]["provider"], "codex")
+        self.assertEqual(result["response"], ANSWER)
+        self.assertIn("Ignoring --provider", result["warnings"][0])
 
     def test_inspect_exposes_the_root_native_wait_policy(self):
         """The coordinator can follow the global switch without passing it to delegates."""

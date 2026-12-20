@@ -297,7 +297,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
     review = config.workflow.review
     staged = review.final_review and review.policy != "off"
     if gw.current_branch(root) != info["branch"]:
-        raise AgentBoxError(f"Switch to the parent branch {info['branch']} for PR operations")
+        raise AgentBoxError(f"{gw.task_branch_hint(root, info['branch'])} before PR operations")
     repo = gw.github_origin(root)
     if args.command == "pr":
         if task.state != "In review" or not saved.get("validation"):

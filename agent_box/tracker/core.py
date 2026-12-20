@@ -527,7 +527,8 @@ def set_checkboxes(body: str, indices, checked: bool) -> str:
     return body
 
 
-def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False, *, resume_command="tracker claim"):
+def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False, *, resume_command="tracker claim",
+                allow_claimed=False):
     """A batch must check every start before it assigns the first task."""
     if any(assignee != user for assignee in task.assignees):
         raise TrackerError(f"Task {task.id} is assigned to another user. Inspect ownership before taking over", "conflict")
@@ -535,7 +536,7 @@ def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False,
         if task.assignees != [user]:
             raise TrackerError(f"Task {task.id} is already {task.state} and is not assigned solely to you. "
                                "Inspect ownership before taking over", "conflict")
-        if not resume:
+        if not (resume or fresh_start(task, resume, allow_claimed)):
             raise TrackerError(f"Task {task.id} is already {task.state}. Check existing work and ownership before "
                                f"running agent-box {resume_command} {shlex.quote(task.id)} --resume", "conflict")
     elif task.state != "Ready":
@@ -545,13 +546,20 @@ def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False,
         raise TrackerError("; ".join(blockers), "conflict")
 
 
-def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="tracker claim") -> tuple[Task, bool]:
-    """Return the confirmed task and whether this claim observed a new Ready start."""
+def fresh_start(task: Task, resume, allow_claimed):
+    """Only workflow begin can establish a fresh start after a separate tracker claim."""
+    return allow_claimed and not resume and task.state == "In progress"
+
+
+def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="tracker claim",
+          allow_claimed=False) -> tuple[Task, bool]:
+    """Return the confirmed task and whether this claim observed a new start."""
     task = adapter.get(task_id)
     user = str(adapter.identity()["id"])
-    check_claim(task, user, adapter.get, resume, resume_command=resume_command)
+    check_claim(task, user, adapter.get, resume, resume_command=resume_command, allow_claimed=allow_claimed)
     if task.state != "Ready":
-        return (adapter.set_state(task, "In progress") if task.state == "In review" else task), False
+        return ((adapter.set_state(task, "In progress") if task.state == "In review" else task),
+                fresh_start(task, resume, allow_claimed))
     task = adapter.update(task, {"assignees": [user]})
     task = adapter.set_state(task, "In progress")
     if task.assignees != [user] or task.state != "In progress":

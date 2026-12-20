@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+import sys
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
@@ -407,6 +408,17 @@ class ChildFinishTests(LandingCase):
         self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), base_head)
         self.adapter.set_state.assert_not_called()
 
+    def test_unmerged_child_finish_names_the_switch_from_parent_or_base(self):
+        """The next command must use the child's accepted checkout and leave both refs alone."""
+        for branch in ("main", "ab/7-parent"):
+            gw.git(self.root, "switch", branch)
+            with (self.subTest(branch=branch),
+                  self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/8-child")):
+                self.dispatch(["finish", "8"])
+            self.assertEqual(gw.current_branch(self.root), branch)
+            self.assertEqual(gw.local_branch_head(self.root, "ab/8-child"), self.head)
+        self.adapter.set_state.assert_not_called()
+
     def test_acceptance_names_the_child_head_before_git_integration(self):
         """A failure immediately after Git still leaves the accepted head recoverable."""
         saved = workflow.read_evidence(self.root, self.child)
@@ -572,7 +584,7 @@ class NoCodeChildFinishTests(LandingCase):
                 original_git = gw.git
 
                 def fail(root, *args, **kwargs):
-                    if args[:2] == (failure, f"ab/{ident}-child"):
+                    if args[0] == failure and f"ab/{ident}-child" in args[1:]:
                         self.assertEqual(self.child.state, "In progress")
                         raise AgentBoxError("injected child Git failure")
                     return original_git(root, *args, **kwargs)
@@ -642,14 +654,16 @@ class NoCodeChildFinishTests(LandingCase):
                 self.assertEqual(self.dispatch(["finish", ident])["state"], "Done")
                 self.adapter.set_state.assert_called_once_with(self.child, "Done")
 
-    def test_stale_ready_snapshot_requires_resume_and_cannot_invent_origin(self):
-        """In progress and In review claims need deliberate resume and never establish a new start."""
+    def test_stale_ready_snapshot_with_prior_work_requires_resume_and_cannot_invent_origin(self):
+        """Prior evidence or In review must still require deliberate recovery after a stale Ready read."""
         for state, ident in (("In progress", "9"), ("In review", "10")):
             with self.subTest(state=state):
                 self.child = replace(self.child, id=ident, state=state)
                 self.parent.children = [ident]
                 self.adapter.get.side_effect = lambda key: self.parent if key == "7" else self.child
                 current = self.child
+                if state == "In progress":
+                    workflow.save_evidence(self.root, self.child, {"branch_root": ident})
                 with self.assertRaisesRegex(AgentBoxError, f"already {state}"):
                     self.begin_ready_child(snapshot_state="Ready")
                 self.begin_ready_child(snapshot_state="Ready", resume=True)
@@ -1140,10 +1154,57 @@ class TransitionReadTests(LandingCase):
             self.assertEqual(tree.call_count, 2 if merging else 1)
             self.assertEqual(scope.call_count, 2 if merging else 1)
 
+    def test_validation_records_success_and_bounds_untracked_output_warning(self):
+        """Test artifacts stay visible to the coordinator without becoming acceptance evidence."""
+        command = [sys.executable, "-c", "from pathlib import Path; [Path(f'out-{i:02}').touch() for i in range(12)]"]
+        result = self.dispatch(["validate", "7", "--", *command])
+        warning, = result["warnings"]
+        self.assertIn("untracked", warning)
+        self.assertIn("out-00", warning)
+        self.assertIn("2 more", warning)
+        self.assertNotIn("out-11", warning)
+        self.assertTrue((self.root / "out-11").exists())
+        saved = workflow.read_evidence(self.root, self.parent)
+        self.assertEqual(saved["scope"], self.saved["scope"])
+        self.assertEqual(saved["validation"], {"command": command, "exit": 0})
+        self.assertNotIn("warnings", saved)
+
+    def test_validation_warns_only_for_untracked_submodule_output(self):
+        """Git reports a dirty submodule for test output, source edits and a different commit alike."""
+        source = self.root.parent / "module.git"
+        gw.git(self.root, "clone", "--bare", self.root, source)
+        gw.git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", source, "module")
+        gw.git(self.root, "commit", "-am", "Record submodule")
+        module = self.root / "module"
+        validate = ["validate", "7", "--"]
+        command = [sys.executable, "-c", "from pathlib import Path; Path('module/report').touch()"]
+        result = self.dispatch([*validate, *command])
+        warning, = result["warnings"]
+        self.assertIn("untracked", warning)
+        self.assertIn("module", warning)
+        saved = workflow.read_evidence(self.root, self.parent)
+        self.assertEqual(saved["validation"], {"command": command, "exit": 0})
+
+        (module / "report").unlink()
+        with self.assertRaisesRegex(AgentBoxError, "changed tracked files.*module"):
+            self.dispatch([*validate, sys.executable, "-c",
+                           "from pathlib import Path; Path('module/change.py').write_text('edit')"])
+        gw.git(module, "restore", "change.py")
+        with self.assertRaisesRegex(AgentBoxError, "changed tracked files.*module"):
+            self.dispatch([*validate, "git", "-C", "module", "-c", "user.name=Test", "-c",
+                           "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Advance module"])
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), saved)
+
+    def test_validation_reports_nonzero_exit_separately_from_tracked_changes(self):
+        """A failed test and a successful command that edits the source need different repairs."""
+        with self.assertRaisesRegex(AgentBoxError, "exit code 17"):
+            self.dispatch(["validate", "7", "--", sys.executable, "-c", "raise SystemExit(17)"])
+        with self.assertRaisesRegex(AgentBoxError, "changed tracked files.*change.py"):
+            self.dispatch(["validate", "7", "--", "git", "rm", "change.py"])
+        self.assertNotIn("validation", workflow.read_evidence(self.root, self.parent))
+
     def test_validation_compares_committed_code_before_and_after_the_command(self):
         """A command that commits or moves the base cannot record success for the code it did not test."""
-        with patch.object(workflow, "scope", wraps=workflow.scope) as scope:
-            self.dispatch(["validate", "7", "--", "true"])
-        self.assertEqual(scope.call_count, 2)
         with self.assertRaisesRegex(AgentBoxError, "changed the committed code"):
             self.dispatch(["validate", "7", "--", "git", "commit", "--allow-empty", "-m", "during validation"])
+        self.assertNotIn("validation", workflow.read_evidence(self.root, self.parent))
