@@ -7,7 +7,8 @@ from . import git_workflow as gw
 from .branch_cleanup import _remote_refs
 from .errors import AgentBoxError
 from .tracker.core import blocking_reasons, root_task
-from .workflow_state import managed_storage_key
+from .repo_binding import git_dir
+from .workflow_state import managed_storage_key, work_lock_holder
 
 
 def owned_tasks(adapter, task):
@@ -75,6 +76,8 @@ def verify_remote(root, url, base, branches):
 
 
 def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
+    from .workflow import tree
+
     if not reason.strip() or not resume_when.strip():
         raise AgentBoxError("Pause requires a non-empty reason and resumption condition")
     gw.require_clean(root)
@@ -85,10 +88,31 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
     current = gw.current_branch(root)
     managed = managed_storage_key(root) is not None
     if current not in {base, *(item["branch"] for item in branches)} or (managed and current != branches[-1]["branch"]):
-        raise AgentBoxError("Switch to this task's branch or the base before pausing; unrelated work is preserved")
+        raise AgentBoxError(f"{gw.task_branch_hint(root, branches[-1]['branch'])} or pause from the base checkout")
     base_head = None if managed else gw.local_branch_head(root, base)
-    if not managed and current != base and gw.task_worktree(base, *gw.worktree_inventory(root))[0] is not None:
+    main, worktrees = gw.worktree_inventory(root)
+    if not managed and current != base and gw.task_worktree(base, main, worktrees)[0] is not None:
         raise AgentBoxError(f"Base {base} is occupied by another worktree; release it before pausing")
+    # Pause owns this checkout's lock, but related branches can have independent writers.
+    related = {tasks[0].id}
+    if len(worktrees) > 1:
+        try:
+            related.update(item.id for item in tree(adapter, task))
+        except AgentBoxError as exc:
+            warnings.append(f"Cannot list subtasks to check their workers; inspect other checkouts before resuming. {exc}")
+    prefixes = tuple(map(gw.branch_prefix, related))
+    for path, branch in worktrees.items():
+        if path == root or not (branch or "").startswith(prefixes):
+            continue
+        common = git_dir(root, common=True) if gw.is_managed_worktree(main, path, branch) else None
+        try:
+            holder = work_lock_holder(path, common)
+        except (AgentBoxError, OSError) as exc:
+            warnings.append(f"Cannot check the work lock at {path}. Inspect that checkout before resuming. {exc}")
+            continue
+        if holder == "unknown" or (holder and holder["operation"] == "delegate worker"):
+            warnings.append(f"A worker at {path} may leave uncommitted edits outside this checkpoint. "
+                            "Wait for the work lock to clear, then inspect and preserve any changes there.")
     published = False
     try:
         if push:
@@ -105,7 +129,8 @@ def pause(root, adapter, task, *, push, reason, resume_when, local_mode=False):
             raise AgentBoxError("Task hierarchy changed during pause; inspect before retrying")
         gw.require_clean(root)
         if not managed:
-            gw.git(root, "switch", base)
+            # An ignored user file absent from the task branch may be tracked on base.
+            gw.git(root, "switch", "--no-overwrite-ignore", base)
         verify_local(root, branches)
         gw.require_clean(root)
         if managed:
@@ -134,7 +159,7 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=F
     from .workflow import begin, require_plain_start_checkout
 
     if not worktree:
-        require_plain_start_checkout(root, task)
+        require_plain_start_checkout(root, task, resume=True)
     tasks = owned_tasks(adapter, task)
     if reserved_parent is not None and tasks[0].id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")

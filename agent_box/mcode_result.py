@@ -1,9 +1,11 @@
 """Validate a single mcode exec turn before exposing its Markdown to the workflow."""
 import re
 
+from .mcode_launch import DENIED_BUILTINS
+from .role_tools import read_only_call
 from .provider_runner import (
-    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
-    tool_failure_reason,
+    REVIEWER_HTTP, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
+    tool_failure_reason, unverified_write,
 )
 
 
@@ -41,18 +43,19 @@ def failure_category(status, error, code):
     if isinstance(message, str):
         match = re.match(r"BYOK provider [^ ]+ upstream error: (\d{3})\b", message)
         if match:
-            return HTTP_REJECTIONS.get(int(match[1]), "provider-error")
+            # Text never proves a pre-work rejection, so 408 as timeout cannot enable a retry.
+            return REVIEWER_HTTP.get(int(match[1]), "provider-error")
         if message.startswith('Model "') and '" is not available for the "' in message:
             return "model-unavailable"
     return "provider-error"
 
 
 def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_denied_report=None,
-                  diagnostics_only=False):
+                  diagnostics_only=False, write_possible=unverified_write):
     """A denied tool can still produce exit zero and a successful final message."""
     prefix = ("exec.started", "session.started", "turn.started")
     ids = turn = result = message = None
-    denial = None
+    denial = stream_error = None
     active = {}
     try:
         for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
@@ -78,34 +81,58 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                 item = event.get("item")
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
                     invalid("stream", "invalid MiniMax item")
-                name = None
+                name = arguments = None
                 if item.get("type") == "tool_call":
                     call = item.get("toolCall")
-                    name = call.get("name") if isinstance(call, dict) else None
-                    if not isinstance(name, str) or name not in allowed_tools:
+                    if isinstance(call, dict):
+                        name, arguments = call.get("name"), call.get("arguments")
+                    if name in DENIED_BUILTINS:
+                        # Only a completed failure under the unconditional deny rule
+                        # establishes refusal. A successful or unknown status is unsafe.
+                        status = call.get("status")
+                        if kind == "item.completed" and type(status) is int and status == 3:
+                            note_tool_issue(metadata, "permission_denied", name)
+                        elif kind == "item.completed" or status == 2:
+                            note_tool_issue(metadata, "out_of_scope", name)
+                            denial = "MiniMax used a tool outside the role"
+                    elif not isinstance(name, str) or name not in allowed_tools:
                         note_tool_issue(metadata, "out_of_scope", name)
                         denial = "MiniMax attempted a tool outside the role"
                     elif kind == "item.completed" and call.get("status") != 2:
                         note_tool_issue(metadata, "operation_failed", name)
-                        denial = denial or "MiniMax role operation did not succeed"
+                        if call.get("status") != 3 or write_possible(name.removeprefix("mcp__scope__"), arguments):
+                            denial = denial or "MiniMax role operation did not succeed"
                 elif item.get("type") not in ("agent_message", "reasoning"):
                     invalid("stream", "unknown MiniMax item")
                 key = item["id"]
                 signature = (item["type"], name)
                 if kind == "item.started" and key not in active:
-                    active[key] = signature
-                elif kind == "item.started" or active.get(key) != signature:
+                    read_only = isinstance(name, str) and read_only_call(
+                        name.removeprefix("mcp__scope__"), arguments)
+                    active[key] = (signature, read_only)
+                elif kind == "item.started" or key not in active or active[key][0] != signature:
                     invalid("stream", "inconsistent MiniMax item")
                 if kind == "item.completed":
                     del active[key]
                     message = item.get("content") if item["type"] == "agent_message" else None
             else:
                 invalid("stream", "unknown MiniMax event")
+    except ProviderFailure as exc:
+        # A truncated final line can fail validation while a write is still active.
+        stream_error = exc
     finally:
-        for item_type, name in active.values():
-            if item_type == "tool_call" and isinstance(name, str) and name in allowed_tools:
+        for (item_type, name), read_only in active.values():
+            if item_type == "tool_call" and name in DENIED_BUILTINS:
+                note_tool_issue(metadata, "out_of_scope", name)
+                denial = denial or "MiniMax did not confirm a built-in refusal"
+            elif item_type == "tool_call" and isinstance(name, str) and name in allowed_tools:
                 note_tool_issue(metadata, "operation_incomplete", name)
-                denial = denial or "MiniMax did not complete a role operation"
+                if not read_only:
+                    denial = denial or "MiniMax did not complete a role operation"
+    if not diagnostics_only and denial and (stream_error or result is None):
+        raise ProviderFailure(denial, "denied", reason=tool_failure_reason(metadata))
+    if stream_error:
+        raise stream_error
     if diagnostics_only:
         return
     if result is None and exit_code and ids is None:

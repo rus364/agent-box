@@ -5,6 +5,14 @@ from .errors import AgentBoxError
 from .external_config import API_EFFORTS
 
 
+# The verified agent definition applies to task children. For managed exec,
+# keep the event classifier aligned with the private profile's unconditional denials.
+DENIED_BUILTINS = tuple((
+    "advisor read write edit bash grep glob todowrite skill web_fetch web_search task task_append task_query "
+    "task_output task_stop website_deploy update_goal get_goal tool_search mcp_invoke"
+).split())
+
+
 def arguments(args):
     """Remove selectors so the CLI only sees the fully qualified connection model."""
     rest = []
@@ -222,10 +230,8 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
     # Project MCP servers load even with a fresh HOME. Keep cwd outside the checkout.
     cwd = private / "work"
     cwd.mkdir(mode=0o700)
-    denied = ("advisor read write edit bash grep glob todowrite skill web_fetch web_search task task_append task_query "
-              "task_output task_stop website_deploy update_goal get_goal tool_search mcp_invoke").split()
     atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
-        dict(tool_name=name, matcher=dict(kind="tool")) for name in denied]), 0o600)
+        dict(tool_name=name, matcher=dict(kind="tool")) for name in DENIED_BUILTINS]), 0o600)
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config)
     server["enabled"] = True
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)

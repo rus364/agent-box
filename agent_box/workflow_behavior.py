@@ -17,6 +17,7 @@ COORDINATOR_DISCOVERY = """During engineering discussion as well as planning and
 """
 
 COORDINATOR_VERIFICATION = """Before implementation, state the user-visible behavior the change must preserve or deliver. Trace affected callers, modes, state transitions and failure paths. Select a few plausible regressions or side effects, including relevant paths beyond the edited code. Before requesting independent review, check the important cases against source or a targeted exercise at the real entry point and record the evidence or the concrete limit. Own these choices and verify the result when a worker implements the change.
+Use focused tests while fixing. After committing, start `workflow validate ID -- COMMAND ARGS` (the one full project run per head) and any required local review together on that head, both in the background when the CLI supports it.
 For each substantive review finding, verify the reproduction and cause. Identify where the same assumption or transition occurs, assess what the fix could break, and check the original case and a representative neighboring path. Compare what each path returns or leaves behind with the intended outcome. If findings recur in the same user-visible contract, use prior rounds and validation to reassess the affected flow from entry through cleanup before opening another round. Check the modes and failure transitions that share the contract, or explain concretely which check cannot run. Reuse evidence that still applies to the current head. For a narrow change, a source trace and one focused check can suffice. Record concise evidence in the existing validation or review brief and send scope expansions to triage with their evidence.
 """
 
@@ -35,6 +36,16 @@ DELEGATION_APPROVAL = (
     "If host approval is required, cite matching task or standing grants with that scope. "
     "Obtain consent for uncovered transfers. Report host refusals; retry only with the missing authorization, "
     "never through a fallback. Stop if the authorized retry is refused.\n"
+)
+
+COORDINATOR_REVIEW = (
+    "Keep LOW notes on PASS as optional observations. Treat an omitted line number as an unknown location. "
+    "Zero or multiple verdict lines get one free format repair. Send a native repair to the same reviewer and "
+    "submit its reply unchanged. With --result the sole pending native round is the default, including staged review. "
+    "On quota, timeout, interruption or unavailability use the next configured reviewer immediately. "
+    "Only invalid answers count toward the two-failure stop. Ask the user at that stop or on verdict budget exhaustion. "
+    "On PR bot timeout report the switch and run local_command automatically within the approved scope. "
+    "Obtain consent first for uncovered transfers.\n"
 )
 
 ROLE_RULES = {
@@ -58,7 +69,12 @@ ROLE_RULES = {
         "coordinator, never claim to have run them.\n"
     ),
     "scout": "Answer only the assigned research question with source locations and uncertainty. Identify the smallest check that resolves an assumption; do not implement or change requirements.\n",
-    "sync": "Apply this reasoning only to evidenced stale task assertions. Do not invent requirements, backfill policy text into tasks or broaden synchronization scope. Preserve the sync role's existing write limits.\n",
+    "sync": (
+        "Apply this reasoning only to evidenced stale task assertions. Do not invent requirements, backfill policy "
+        "text into tasks or broaden synchronization scope. Preserve the sync role's existing write limits. "
+        "If the description changes after your update, finish the journal and confirm your edit is still present. "
+        "Never repeat a saved comment.\n"
+    ),
 }
 
 
@@ -68,7 +84,7 @@ def instructions(role):
         raise AgentBoxError("Unknown workflow behavior role")
     text = f"Workflow behavior ({role}).\n" + COMMON + ("" if role == "reviewer" else CHOICES) + ROLE_RULES[role]
     if role == "coordinator":
-        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL
+        text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL + COORDINATOR_REVIEW
     return text
 
 

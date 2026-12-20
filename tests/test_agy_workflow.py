@@ -79,6 +79,19 @@ class AntigravityResultTests(unittest.TestCase):
             read([early_error, active, done], dict(terminal, status="ERROR"), exit_code=1)
         self.assertFalse(failure.exception.before_work)
 
+    def test_refused_scoped_read_keeps_a_complete_response(self):
+        """A completed read refusal has no effects, and the CLI can still finish its turn."""
+        params = dict(ServerName="scope", ToolName="inspect_path", Arguments={"entry": "private"})
+        info = dict(name="call_mcp_tool", parameters=params)
+        start = dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="call_mcp_tool", tool_info=info)
+        answer = dict(step_type="agent_response", state="DONE", step_index=2)
+        terminal = dict(status="SUCCESS", response="Report", num_turns=1, usage=USAGE)
+        metadata = {}
+        data = events(steps=[start, dict(start, state="ERROR"), answer], result=terminal)
+        self.assertEqual(agy_result.final_message(data, 0, "", ROUTE["model"], "/private/work",
+                                                  {"inspect_path"}, metadata), b"Report")
+        self.assertEqual(metadata["provider_tool_issues"], [{"category": "operation_failed", "tool": "inspect_path"}])
+
     def test_tracker_failure_and_unfinished_tracker_step_keep_safe_evidence(self):
         """Terminal success can coexist with a failed allowed MCP operation."""
         params = dict(ServerName="scope", ToolName="tracker", Arguments={"task": "private-test-id"})
@@ -129,10 +142,9 @@ class AntigravityResultTests(unittest.TestCase):
                         permission_denials=denials)
         answer = dict(step_type="agent_response", state="DONE", step_index=1)
         metadata = {}
-        with self.assertRaises(provider_runner.ProviderFailure) as caught:
-            agy_result.final_message(events(steps=[answer], result=terminal), 0, "", ROUTE["model"],
-                                     "/private/work", {"inspect_path", "tracker"}, metadata)
-        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(agy_result.final_message(events(steps=[answer], result=terminal), 0, "", ROUTE["model"],
+                                                  "/private/work", {"inspect_path", "tracker"}, metadata),
+                         b"Sync: UNCHANGED")
         self.assertEqual(metadata["provider_tool_issues"], [
             {"category": "permission_denied", "tool": "tracker"},
             {"category": "permission_denied", "tool": "inspect_path"},
@@ -151,8 +163,8 @@ class AntigravityResultTests(unittest.TestCase):
             provider_runner.parse_result("agy", 0, json.dumps(dict(report, status="ERROR")), "")
         denied = dict(report, permission_denials=[{"tool_name": "mcp__scope__inspect_path"}])
         metadata = {}
-        with self.assertRaises(provider_runner.ProviderFailure):
-            provider_runner.parse_result("agy", 0, json.dumps(denied), "", metadata=metadata)
+        self.assertEqual(json.loads(provider_runner.parse_result("agy", 0, json.dumps(denied), "", metadata=metadata)),
+                         {"result": "value"})
         self.assertEqual(metadata["provider_tool_issues"], [{"category": "permission_denied", "tool": "inspect_path"}])
 
     def test_only_matching_first_request_rejections_can_retry(self):
@@ -181,6 +193,16 @@ class AntigravityResultTests(unittest.TestCase):
                 self.assertEqual(failure.exception.before_work, expected)
                 if label == "matched":
                     self.assertEqual(failure.exception.category, category)
+
+    def test_reviewer_outage_after_activity_keeps_its_category_without_a_restart(self):
+        """A read-only reviewer can fall back on a late outage; only a proven first rejection restarts."""
+        detail = "agent executor error: generating and executing: Error 504, Message: Test, Status: DEADLINE_EXCEEDED, Details: []"
+        result = dict(status="ERROR", response="", error=detail, num_turns=3, usage=USAGE, finished_reason="error")
+        for role, category in (("reviewer", "unavailable"), ("worker", "provider-error")):
+            with self.subTest(role=role), self.assertRaises(provider_runner.ProviderFailure) as failure:
+                agy_result.final_message(events(result=result), 1, "", ROUTE["model"], "/private/work", set(),
+                                         {"role": role})
+            self.assertEqual((failure.exception.category, failure.exception.before_work), (category, False))
 
     def test_local_model_and_effort_rejections_require_zero_usage(self):
         """CLI selection failures carry no conversation, tool call or model request."""
@@ -258,13 +280,17 @@ def step(kind, state, index=2, **fields):
 started_model = "actor" if action == "wrong-alias" else model
 emit("init", dict(model=started_model, cwd=os.getcwd(), agent="scope", tools=["run_command"]), conversation_id="test")
 step("user_input", "DONE", index=0)
-if action in ("allowed", "outside"):
+if action in ("allowed", "outside", "outside-read"):
     scope = json.loads((profile/"config/mcp_config.json").read_text())["mcpServers"]["scope"]
     assert "excludeDefaultComponents: true" in (profile/"config/agents/scope.md").read_text()
-    args = dict(entry="allowed.txt" if action == "allowed" else "../outside.txt", text="written")
-    info = dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName="save_file", Arguments=args))
+    if action == "outside-read":
+        name, args = "inspect_path", dict(entry="/agent-box-unassigned.txt")
+    else:
+        name = "save_file"
+        args = dict(entry="allowed.txt" if action == "allowed" else "../outside.txt", text="written")
+    info = dict(name="call_mcp_tool", parameters=dict(ServerName="scope", ToolName=name, Arguments=args))
     step("tool", "ACTIVE", tool_name="call_mcp_tool", tool_info=info)
-    query = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="save_file", arguments=args))
+    query = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=args))
     completed = subprocess.run([scope["command"], *scope["args"]], input=json.dumps(query) + "\n",
                                text=True, capture_output=True, check=True)
     refused = json.loads(completed.stdout)["result"].get("isError", False)
@@ -358,8 +384,16 @@ class AntigravityManagedTests(unittest.TestCase):
             self.assertEqual((failure.exception.category, failure.exception.stage), ("unsupported", "preflight"))
             self.assertIsNone(failure.exception.diagnostic["exit_code"])
 
+    def test_scout_keeps_its_report_after_a_refused_outside_read(self):
+        """The scoped agent can finish without disclosing the unassigned path in its diagnostics."""
+        diagnostics = {}
+        report = provider_runner.run(ROUTE, "scout", self.repo, "outside-read", diagnostics=diagnostics, timeout=10)
+        self.assertEqual(report, "final <redacted credential>")
+        self.assertEqual(diagnostics["tool_diagnostics"], [
+            {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
+
     def test_scope_server_shares_exclusive_worker_lock_and_enforces_paths(self):
-        """The private CLI may write its grant through MCP while an escape invalidates the answer."""
+        """The private CLI may write its grant through MCP while an out-of-scope write invalidates the answer."""
         with (self.base / "writer-lock").open("w") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             options = dict(timeout=10, work_fds=(lock.fileno(),))
@@ -526,8 +560,8 @@ class AntigravityManagedTests(unittest.TestCase):
         with patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "quota")) as run:
             with self.assertRaises(workflow.ProviderFailures):
                 workflow.execute(config, selected, "reviewer", self.repo, "review")
-            self.assertEqual(run.call_count, 1)
-            self.assertTrue(run.call_args.args[0]["scope_required"])
+            self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["codex", "claude"])
+            self.assertTrue(all(call.args[0]["scope_required"] for call in run.call_args_list))
         with patch.object(workflow, "run", side_effect=[
             provider_runner.ProviderFailure("initial rejection", "quota", stage="initial-rejection"), {"verdict": "PASS"}
         ]) as run:

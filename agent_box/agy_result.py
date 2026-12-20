@@ -3,9 +3,10 @@ import json
 import re
 
 from .provider_runner import (
-    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
+    HTTP_REJECTIONS, RESPONSE_LIMIT, REVIEWER_HTTP, ProviderFailure, invalid, json_events, note_tool_issue,
+    response_metadata, unverified_denials, unverified_write,
 )
-from .role_tools import DIAGNOSTIC_TOOLS
+from .role_tools import DIAGNOSTIC_TOOLS, read_only_call
 
 
 COUNTERS = {
@@ -86,12 +87,16 @@ def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, 
         normalized: usage.get(native) for native, normalized in COUNTERS.items()
     } if isinstance(usage, dict) else None}))
     response = result.get("response")
-    if denial or result.get("permission_denials"):
+    if denial or unverified_denials(result.get("permission_denials")):
         if on_denied_report and not exit_code and status == "SUCCESS" and isinstance(response, str):
             on_denied_report(response)
         raise ProviderFailure("Antigravity reported a scoped tool failure; inspect effects", "denied")
     if exit_code or status != "SUCCESS":
         category, recognized = _failure(result, stderr, result.get("num_turns"))
+        if (category == "provider-error" and metadata.get("role") == "reviewer"
+                and isinstance(result.get("error"), str) and (match := HTTP_ERROR.match(result["error"]))):
+            # A read-only reviewer may fall back after activity; the code alone names the cause.
+            category = REVIEWER_HTTP.get(int(match[1]), category)
         initial = (exit_code > 0 and status == "ERROR" and recognized and initial_turns is not None
                    and type(result.get("num_turns")) is int and result["num_turns"] == initial_turns
                    and response == "" and "structured_output" not in result and _zero_usage(usage))
@@ -147,7 +152,7 @@ def _scoped_tool(step, allowed):
 
 
 def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None,
-                  diagnostics_only=False):
+                  diagnostics_only=False, write_possible=unverified_write):
     """Bind one terminal result to the assigned agent, model and private directory."""
     conversation = result = None
     activity = user_done = initial_error = failed_step = response_done = denial = False
@@ -204,14 +209,16 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                     index = step.get("step_index")
                     name, scoped = (_scoped_tool(step, allowed) if step_type == "tool"
                                     else (step.get("tool_name"), False))
+                    arguments = step["tool_info"]["parameters"]["Arguments"] if scoped else None
+                    signature = (name, read_only_call(name, arguments))
                     if not scoped:
                         note_tool_issue(metadata, "out_of_scope", name)
                         denial = True
                     elif state == "ERROR":
                         note_tool_issue(metadata, "operation_failed", name)
+                        denial |= write_possible(name, arguments) or type(index) is not int
                         if type(index) is int:
-                            active_tools.pop(index, None)
-                        denial = True
+                            denial |= active_tools.pop(index, signature) != signature
                     elif type(index) is not int or state not in ("ACTIVE", "DONE"):
                         note_tool_issue(metadata, "operation_incomplete", name)
                         denial = True
@@ -221,11 +228,11 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                         if info.get("error") is not None or (isinstance(output, dict)
                                 and (output.get("isError") or output.get("error"))):
                             note_tool_issue(metadata, "operation_failed", name)
-                            denial = True
+                            denial |= write_possible(name, arguments)
                         if state == "ACTIVE":
-                            matched = active_tools.setdefault(index, name) == name
+                            matched = active_tools.setdefault(index, signature) == signature
                         else:
-                            matched = active_tools.pop(index, None) == name
+                            matched = active_tools.pop(index, None) == signature
                         if not matched:
                             note_tool_issue(metadata, "operation_incomplete", name)
                             denial = True
@@ -234,9 +241,9 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
             else:
                 invalid("stream", "unrecognized Antigravity event")
     finally:
-        for name in active_tools.values():
+        for name, read_only in active_tools.values():
             note_tool_issue(metadata, "operation_incomplete", name)
-            denial = True
+            denial |= not read_only
     if diagnostics_only:
         return
     if result is None:

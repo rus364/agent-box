@@ -51,9 +51,10 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   root blocks resume only when the selected parent branch exists and Git shows
   its tip is absent from the child. Once the child includes that tip, begin
   updates the recorded root so later parent progress can proceed normally.
-- Plain begin can fork a child directly from a parent ref checked out elsewhere,
-  even after worktree creation is disabled. It switches only the invoking
-  checkout to the child branch.
+- With worktrees enabled, plain begin from a different task's managed worktree
+  uses a separate checkout. In an ordinary checkout it can fork a child from
+  a parent ref checked out elsewhere. Git switch protects colliding files
+  and carries unrelated untracked files across.
 - Finish rereads the parent under the family target-ref lock. From a managed
   subtask checkout it advances an unoccupied parent ref with compare-and-swap.
   Any subtask checkout can fast-forward a parent checked out elsewhere in place.
@@ -63,10 +64,12 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   and resolve conflicts there. The changed scope requires
   fresh validation and review. A conflict there holds no integration lock
   and leaves other targets available.
-- `workflow begin CHILD` records the initial head only for a new branch claimed
-  from Ready. A child still at that head can finish without commits after
-  validation and the configured review. Resuming In progress or In review work,
-  or adopting a remote branch, neither creates nor resets this evidence. Lost
+- `workflow begin CHILD` records the initial head for a new branch claimed
+  from Ready. A separate `tracker claim` counts as a first start when the
+  child is In progress, assigned only to the caller and has no branch or
+  saved evidence. A child still at that head can finish without commits after
+  validation and the configured review. Explicitly resuming In progress or
+  In review work or adopting a remote branch leaves this evidence unchanged. Lost
   acceptance of an integrated change cannot be replaced by validating its
   now-empty diff: preserve the branches and restore the original acceptance or
   reconstruct the change. Missing creation evidence also prevents claiming that
@@ -106,15 +109,30 @@ while existing managed worktrees remain usable.
   credentials. The worker and scout contract also applies to managed
   delegation. Managed MiniMax and Antigravity lists use private scope tools
   across provider fallbacks. Workers and scouts are only launched, never tracked.
+- The scoped server returns guidance for a bad selector, missing file or
+  unmet tracker prerequisite. When the server confirms that a path or
+  tracker task lies outside the read assignment, it records the refusal
+  and returns its text as a hint. The read delivers no data or evidence
+  credit, so a completed report, verdict or sync outcome stands. A CLI
+  permission refusal can also appear in the diagnostics of a complete
+  answer. Protected or private entries, unauthorized tools or commits,
+  damaged evidence, unresolved tracker reads, unexpected Git or I/O errors
+  and out-of-scope or unconfirmed writes still prevent acceptance.
+  Reviewers can report INCONCLUSIVE when they cannot read required evidence.
+- A scoped worker records a pending file operation before entering the file
+  tool. Each completed edit leaves a private marker keyed by tool and a
+  digest of the normalized paths. A pending operation or a failed call that
+  could match a completed edit prevents acceptance. A cancellation of a
+  different operation remains diagnostic only.
 - `delegate` runs the role's selected usable candidate once as a fresh process
-  and prints its Markdown answer on stdout; the route, token usage and the path
-  of a private copy of the answer follow on stderr as one JSON line. The prompt
-  asks for `## Done`, `## Evidence` and `## Limitations`; nothing parses the
-  answer. Workflow records nothing about the run, so editing the task or
+  and prints its Markdown answer on stdout. The route, token usage, tool
+  diagnostics and path of a private copy follow on stderr as one JSON line.
+  The prompt asks for `## Done`, `## Evidence` and `## Limitations`. Workflow
+  leaves the answer unparsed and records no run, so editing the task or
   committing while a delegate works affects no later command.
-- A managed worker needs the task branch checked out. The writer keeps the
-  checkout locks even if the launcher dies. Managed CLIs inherit their
-  reservations on launch. Scoped tool servers acquire the same open file descriptions over
+- A managed worker needs the task branch checked out. Managed CLIs inherit
+  checkout locks until they exit. A managed Codex worker normally exits
+  within seconds after its launcher dies. Scoped tool servers acquire the same open file descriptions over
   a private Unix socket before serving requests. This also covers clients
   that restart tool servers or close inherited descriptors. A new server
   cannot acquire the grant after the launcher exits. Tracker updates and
@@ -153,8 +171,12 @@ while existing managed worktrees remain usable.
   therefore run natively although static inspection reported `managed`. The
   handoff names `profile`, `message` and `result_command`. MiniMax scouts require
   the complete foreground `task_call` to identify and verify the child result.
-  There is no automatic fallback, so a spawn failing before work starts is rerun
-  with `--managed`. Unknown sessions and `--managed` run managed.
+  A failed spawn before work uses `--managed`. If a native reviewer starts
+  and then becomes unavailable, the coordinator runs `fallback_command`
+  (`--managed --round=ROUND`) to skip that candidate. The command checks
+  the pending native scope and retains list order after filtering without
+  spending another balancing turn. A pinned final stage has no other candidate.
+  Unknown sessions and `--managed` run managed.
 - With workflow enabled, interactive `agent-box codex` and `--host codex`
   launches derive Codex's native capacity from the effective scout limit:
   V1 receives that many subagent slots and V2 one more for the coordinator (a
@@ -210,6 +232,14 @@ the revision check and write. A sandboxed native sync locks a prepared lock file
 read-only; where that is impossible, it relies on the revision check alone.
 Syncs updating different destinations can proceed independently.
 
+A journal comment appends a human note without replacing the description.
+Managed sync still requires a reread. If the update reply or a reread showed
+the submitted text, a later description change does not block the journal.
+The agent gets a hint to confirm its edit is still present. The tracker checks
+the authorized task again before posting, and only a confirmed comment ID
+clears the journal obligation. If neither the reply nor the first reread
+showed the submitted text, the write remains unresolved.
+
 A scoped Codex launch grants its checkout handoff directory and its Git
 family directory inside the existing workflow-state mount. Workflow takes
 exclusive family locks on writable descriptors, including on NFS. Ordinary
@@ -258,7 +288,16 @@ can retain the lock after the launcher exits. Wait for them to finish and
 leave the lock file in place. If a reported worker PID is still running after
 its launcher exits, wait for the worker or stop it. The operating system
 releases the reservation when the last holder exits. Inspect Git and the tracker before retrying an
-interrupted operation. A pending Plan sync receipt still guards replay once
+interrupted operation. After normal provider shutdown the runner can check
+the private tracker receipts. It records `tracker-pending` and
+`tracker-attempted` before dispatch. Only a confirmed pre-dispatch refusal
+can retract the first attempt. Each completed write adds a digest of the action
+and destination to `tracker-attempted`. A failed call matching a completed
+write, or one that cannot be distinguished from it, prevents acceptance.
+A pending write blocks another dispatch, and a confirmed write still prevents
+automatic replay after a later failure.
+If the launcher dies before checking, missing receipts prove nothing.
+A pending Plan sync receipt still guards replay once
 the lock is free. Submit the original native answer with `--result` from a
 checkout still at its dispatch head or at the recorded commit. Otherwise,
 verify the affected tracker text and record recovery with `--reconcile`.
@@ -281,6 +320,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
   lacks it and the commit is available locally. This covers cleaned-up task
   worktrees whose source is outside the current branch history after a squash.
   When the current HEAD contains the request commit, the run reads HEAD.
+  In both cases the assignment loads repository instructions and their imports
+  from the same recorded commit as project files. Local instruction edits
+  cannot change the assignment or prevent dispatch.
 - Auto after-events ignore changes confined to an intact, checksum-verified
   managed `workflow` block in the root `AGENTS.md`, comparing both committed
   versions; missing files or damaged blocks cannot qualify. Missing source
@@ -288,7 +330,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
 - Managed Codex, Claude Code, MiniMax and Antigravity use a private stdio MCP server
   for project reads, Git history and bound tracker operations. The server
   enforces the assignment. Its history tool accepts commits reachable from
-  ordinary project refs or from the recorded commit. Codex runs read-only
+  ordinary project refs or from the recorded commit. It resolves unique
+  prefixes within that history. `HEAD` and omitted range ends name the
+  recorded commit even after the checkout moves. Codex runs read-only
   with its shell disabled. Native agents inherit session permissions and
   follow the no-edit rule by contract. Description updates require a revision
   and a verification read.
@@ -297,16 +341,24 @@ verify the affected tracker text and record recovery with `--reconcile`.
   callers before configuration, tracker access or locks. Managed Antigravity
   exposes only its assigned scope tools. The coordinator passes a task
   reference and scope, never assembled texts.
-- Managed sync advances past an unavailable candidate before launch or on a
-  verified initial provider rejection. Exhausting those candidates leaves the
-  event REQUIRED. A configuration refusal before work stops selection and also
-  leaves the event REQUIRED. Possible tracker writes require reconciliation.
+- Managed sync advances past an unavailable candidate before launch, a
+  verified initial provider rejection or a failed read-only attempt. The
+  runner rejects an unfinished response and checks for possible writes before
+  switching. An unfinished scoped read alone allows fallback. Exhaustion
+  leaves the original event and commit REQUIRED with the latest failure
+  evidence. Configuration errors and handled interruptions stop selection.
+  Possible tracker writes require reconciliation.
   Receipts and queued requests live under `families/<key>/plan-sync` in the
   workflow state. They are keyed by Git common directory, tracker binding
   (including recursive scope and GitHub repository) and task ID. Rebinding
   preserves the previous project's receipt. `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
   head. A managed run may send an oversized report to the effective scout.
+  The summary records the scout route, usage and bounded tool diagnostics.
+  Without a scout, the complete managed report is paged within the provider
+  response bound. Inspection verifies the saved pages against the private
+  report. If a read-only run fails and its report cannot be
+  delivered, inspection still shows REQUIRED and the delivery error.
   Recovery can send only the new file. It gets the full delivery budget,
   and the original stays private if both reports would exceed that budget.
   Both paths checkpoint the private report as RUNNING until the outcome and
@@ -334,10 +386,21 @@ verify the affected tracker text and record recovery with `--reconcile`.
   provider, model or effort. Only
   the latest round can be answered, and a new round removes the input of an
   unanswered native one.
-- **Answer format.** Exactly one `Verdict:` line and findings as
-  `- [SEVERITY] path:line — text`; workflow reads only the verdict and
-  severities. A JSON schema was rejected: external APIs ignored it, and a valid
-  verdict wrapped in narration then cost a round.
+- **Answer format.** Read one `Verdict:` line and findings as
+  `- [SEVERITY] path:line — text`. A missing line yields a null location
+  while the Markdown retains the path. PASS keeps LOW observations as
+  notes outside actionable findings and rejects higher severities.
+  Missing or multiple verdict lines allow one format-only turn per reviewer.
+  Native review reserves it in the pending round for the same session.
+  Managed Codex and Claude disable session persistence. MiniMax and
+  Antigravity use disposable profiles. All four get a fresh request with
+  only the cleaned answer and format instructions, on the same candidate.
+  Original evidence requirements still govern the repaired verdict.
+  A valid response spends one attempt in total. A second malformed answer
+  permits fallback without another repair on that candidate.
+  `review --result FILE` defaults to the sole pending native round, even
+  in staged review. The launch command includes its explicit round ID
+  to reject late replies to a superseded round.
 - **Input package.** The local handoff records base and head, a Git shortstat
   and a hash-bound manifest of temporary read-only evidence. `full.diff` and
   `changed-paths.txt` preserve Git's output bytes with color disabled and
@@ -408,15 +471,15 @@ verify the affected tracker text and record recovery with `--reconcile`.
   is always of its whole diff; subtask rounds never shorten it. Stale,
   superseded or INCONCLUSIVE rounds, expired results, non-descending history
   and already-integrated parents use the whole diff.
-- **Budget and failures.** `max_rounds` counts received verdicts. Known
-  launch constraints are checked first and open no round. Failures (killed
-  process, provider failure or timeout, an unanswered native reviewer, no
-  verdict line) spend no attempt; every round start counts as a failure until
-  its verdict clears it, so an abandoned run still counts. Two in a row stop
-  review until the user decides. Budget state is keyed by Git family, tracker
-  provider, server, project and task, survives scope changes and restarts, and
-  never resets on its own; `review-budget --limit TOTAL` sets an absolute
-  ceiling and always clears the failure count.
+- **Budget and failures.** `max_rounds` counts received verdicts. Opening a
+  round retires prior acceptance without charging either counter. Only a
+  round that fails with an invalid review answer increments the streak.
+  A received verdict clears it. Launch errors, unavailability, quota, timeout,
+  interruptions and abandoned rounds leave it unchanged. Two invalid rounds
+  or exhaustion of the verdict budget require a user decision. Budget state
+  is keyed by Git family, tracker provider, server, project and task and
+  survives scope changes and restarts. `review-budget` clears the streak
+  and its optional `--limit TOTAL` sets an absolute ceiling.
 - **Locks.** Every new round retires earlier PASS and human acceptance under
   the budget lock, even if it later fails. Result ingestion accepts only the
   latest pending round, so late or replayed results cannot restore acceptance.
@@ -507,16 +570,19 @@ records the verdict without provider usage or reviewer wall time.
 - Every managed role can advance on a recognized initial API rejection. Claude
   must report an unsuccessful first API turn with zero usage and no model activity.
   Codex must end its first turn with a recognized provider error and no agent
-  items or final answer. Incomplete evidence leaves sync writes uncertain.
+  items or final answer. [Plan sync](#plan-sync) also uses the tracker receipts
+  to determine whether a failed attempt was read-only.
 - A managed worker can advance past a verified initial rejection even with
   pre-existing edits. After possible work, unavailability, model unavailability
   or quota failure allows a retry only with a clean tree. Other failures stop
   for reconciliation.
-- A managed reviewer advances to the next candidate only after observed
-  unavailability, authentication, quota or `timeout_seconds` in the same round.
-  Unknown errors, unsupported settings and answers without a verdict stop the
-  run. Speed, cost, preference, silence before timeout and verdicts never
-  justify switching. An unsupported model is an error, not a reason to guess.
+- A managed reviewer advances immediately within the round on unavailability,
+  quota, timeout or interruption, including after read-only work begins.
+  Each fallback starts with the original assignment and evidence grants.
+  An invalid answer also permits fallback after any eligible repair.
+  Authentication keeps the route's existing retry checks. Unknown errors,
+  permission denials, evidence violations and unsupported settings stop the run.
+  A valid verdict never triggers fallback.
 - `other_vendor_first` orders candidates by vendor: an external API name, else
   the CLI. Workflow does not track commit authorship, so the coordinator names
   authors with `--author`; without it inspect reports `authors-required` and a
@@ -667,16 +733,23 @@ records the verdict without provider usage or reviewer wall time.
   workflow step that uses the Claude Action.
 - **Claude's answer**: a `claude[bot]` comment ending in `Reviewed-Commit`,
   `Reviewed-Base` and one `Verdict:` line, findings in the reviewer form.
-  Progress checklist lines are not findings. An answer echoing no base, or
-  about this head without a single verdict, ends the round at once.
+  Progress checklist lines are not findings. Missing base evidence fails
+  the answer. Zero or multiple verdict lines trigger one follow-up referencing
+  the original answer and both commits. The reservation prevents duplicate
+  posts while the comment is absent from the listing. A repair must answer
+  the same scope after that follow-up.
 - **Codex's answer**: a COMMENTED review bound to the commit with priority
   badges (P0 → CRITICAL … P3 → LOW), otherwise a comment naming the reviewed
   commit; nothing attached means PASS. Only what it attached after the request
   counts; its prose and 👍 reaction are never parsed. Because Codex names only
   the commit, a head already asked about another base cannot be asked again.
 - Only answers published after the request and naming this commit count.
-  Silence is never acceptance; past `wait_seconds` the round fails without
-  spending an attempt.
+  After `wait_seconds` of silence, the poll closes the round without charging
+  an attempt or failure and returns an explicit local command. Only the
+  coordinator knows the effective transfer approvals. It reports the switch
+  and runs that command automatically within scope, obtaining consent first
+  for any uncovered transfer. A configured list uses `--managed` and an empty
+  list uses `--native`, both bypassing further PR polling.
 - Live verification on 2026-09-17 read both bots' answers on a throwaway pull
   request and recorded a verdict end to end. The `Reviewed-Base` line was added
   later and has not been observed live; publishing and the timeout are covered

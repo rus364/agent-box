@@ -322,9 +322,13 @@ edits, child tasks and other tools are unavailable to these roles.
 
 The runner checks the process exit, stream identity, tool calls, selected
 model, terminal turn and answer before accepting Markdown. Reviewers must
-also supply a valid verdict. A timeout, tool denial or ambiguous error stops
-automatic retry. A missing CLI or missing account before launch can select
-a fallback. An invalid profile selection stops routing so the coordinator
+also supply a valid verdict. MiniMax can offer built-ins such as `grep` even
+when the private `permission.json` denies them. A completed refusal under
+that policy appears in `provider_tool_issues` and leaves the answer usable.
+An executed, unknown or unfinished built-in still fails the run.
+A missing CLI or missing account before launch can select a fallback.
+[Plan sync](workflow.md#plan-sync) can also retry a read-only failure.
+An invalid profile selection stops routing so the coordinator
 can correct it. Usage counters describe the CLI report and do not establish cost.
 The workflow preserves the reported `totalTokens` as `total_tokens` when
 both terminal events agree on a valid numeric counter. A boolean cannot
@@ -348,8 +352,7 @@ still used fixtures. Earlier trials stopped before sync on denied tools.
 One used Bash, Glob and absolute paths under the private CLI directory.
 For scoped review use only the two scope tools. List the project with
 `inspect_path(entry='.')`, read source relative to it and use the supplied
-absolute evidence paths. A refused operation invalidates a run even on
-exit zero.
+absolute evidence paths.
 
 On one Global Token Plan, a short host arithmetic check exercised
 M3.1-Flash thinking alone and with an M4 advisor tool call. In a separate

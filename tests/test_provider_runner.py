@@ -35,7 +35,7 @@ def request(entry, index):
 
 requests = [request("source.txt", 1)]
 if mode == "denied":
-    requests.append(request("../private-path", 2))
+    requests.append(request("../.git/private-path", 2))
 reply = subprocess.run([server["command"], *server["args"]], check=True, capture_output=True,
                        input="".join(json.dumps(row) + "\n" for row in requests), text=True)
 results = [json.loads(row)["result"] for row in reply.stdout.splitlines()]
@@ -60,7 +60,7 @@ while size <= target:
     index += 1
 if mode == "denied":
     assert results[1]["isError"]
-    tool(index, results[1], "../private-path")
+    tool(index, results[1], "../.git/private-path")
 if mode == "rejection":
     emit(dict(type="turn.failed", error=dict(message="unexpected status 429")))
     sys.exit(1)
@@ -183,9 +183,39 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertNotIn("private-answer", json.dumps(failure.diagnostic))
             completed.assert_not_called()
 
-    def test_scoped_worker_rejects_client_side_cancellation_even_with_a_success_message(self):
-        """Codex exec can cancel a write before the scope server sees it and still exit zero."""
-        from agent_box import config, provider_runner as runner, workflow
+    def test_complete_worker_report_survives_refused_reads_and_cli_permission_checks(self):
+        """A refused operation remains diagnosable without dropping a finished worker report."""
+        from agent_box import config, provider_runner as runner
+
+        def launch(command, **kwargs):
+            if provider == "codex":
+                item = dict(type="mcp_tool_call", server="scope", tool="inspect_path", status="failed")
+                kwargs["stdout"].write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text("Report")
+                codex_reply(kwargs["stdout"], "Report")
+            else:
+                denial = dict(tool_name="mcp__scope__save_file", tool_input={"entry": "private"})
+                kwargs["stdout"].write(json.dumps(dict(result="Report", permission_denials=[denial])))
+            return unittest.mock.Mock(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for provider, tool, category in (("codex", "inspect_path", "operation_failed"),
+                                             ("claude", "save_file", "permission_denied")):
+                route = dict(provider=provider, model="fixture", effort="high", assignment={"writes": ["change.txt"]})
+                diagnostics = {}
+                self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Report")
+                self.assertEqual(diagnostics["provider_tool_issues"], [{"category": category, "tool": tool}])
+
+    def test_worker_cancellation_requires_proof_the_write_never_reached_the_server(self):
+        """Only a completed refusal with no dispatch can keep the answer after a failed save."""
+        import tomllib
+        from agent_box import config, provider_runner as runner, role_tools, workflow
 
         def launch(command, **kwargs):
             self.assertNotIn("workspace-write", command)
@@ -193,11 +223,25 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual({arg for arg in command if "approval_mode" in arg},
                              {f'mcp_servers.scope.tools.{tool}.approval_mode="approve"'
                               for tool in ("save_file", "move_file", "remove_file")})
-            item = dict(type="mcp_tool_call", server="scope", tool="save_file", status="failed")
-            kwargs["stdout"].write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+            setting = next(arg for arg in command if arg.startswith("mcp_servers.scope.args="))
+            path = tomllib.loads(setting)["mcp_servers"]["scope"]["args"][-1]
+            scope = json.loads(Path(path).read_bytes())
+            if mode == "dispatched":
+                args = {"entry": "docs", "text": "saved"}
+                request = dict(id=1, method="tools/call", params=dict(name="save_file", arguments=args))
+                with patch.object(sys, "stdin", io.StringIO(json.dumps(request))), patch.object(sys, "stdout", io.StringIO()):
+                    role_tools.serve(scope)
+            elif mode == "lost":
+                Path(scope["failed"]).with_name("file-pending-test").touch()
+            elif mode == "damaged":
+                Path(scope["failed"]).with_name("file-attempted-save_file-broken").touch()
+            item = dict(type="mcp_tool_call", id="write", server="scope", tool="save_file", status="failed")
+            event = "item.started" if mode == "unfinished" else "item.completed"
+            if mode != "lost":
+                kwargs["stdout"].write(json.dumps(dict(type=event, item=item)) + "\n")
             if "-o" in command:
-                Path(command[command.index("-o") + 1]).write_text("saved")
-            codex_reply(kwargs["stdout"], "saved")
+                Path(command[command.index("-o") + 1]).write_text("Worker report")
+            codex_reply(kwargs["stdout"], "Worker report")
             return unittest.mock.Mock(returncode=0)
 
         with (tempfile.TemporaryDirectory() as tmp,
@@ -207,13 +251,90 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             root = Path(tmp) / "repo"
             root.mkdir()
             route = dict(provider="codex", model="fixture", effort="high", assignment={"writes": ["docs"]})
-            with self.assertRaises(runner.ProviderFailure) as caught:
-                runner.run(route, "worker", root, "brief")
-            self.assertEqual(caught.exception.category, "denied")
-            self.assertEqual(caught.exception.reason, "scoped tool operation failed")
-            self.assertFalse(caught.exception.before_work)
+            mode = "refused"
+            diagnostics = {}
+            self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Worker report")
+            self.assertEqual(diagnostics["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
+            self.assertFalse((root / "docs").exists())
+            for mode in ("unfinished", "lost", "damaged", "dispatched"):
+                with self.subTest(mode=mode), self.assertRaises(runner.ProviderFailure) as caught:
+                    runner.run(route, "worker", root, "brief")
+                self.assertEqual(caught.exception.category, "denied")
+                self.assertFalse(caught.exception.before_work)
+            self.assertEqual((root / "docs").read_text(), "saved")
             diagnostic = workflow.diagnostic_path(caught.exception.diagnostic)
             self.assertEqual(diagnostic["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
+
+    def test_worker_refusal_is_checked_against_the_edit_that_reached_the_server(self):
+        """Saving one file must not make a cancelled removal or a different save look dispatched."""
+        from agent_box import agy_launch, config, mcode_launch, provider_runner as runner, role_tools
+        from test_agy_workflow import ROUTE, USAGE, events as agy_events
+        from test_mcode_workflow import events, stream
+
+        saved = dict(entry="edited", text="private edit")
+        expected = {"modelId": "fixture"}
+
+        def managed(route, role, api_config, private, env, root, read_paths, **kwargs):
+            server, failed = role_tools.server(route, role, private, root, read_paths, config=api_config)
+            scope.update(json.loads(Path(server["args"][-1]).read_text()))
+            if provider == "mcode":
+                return [provider], env, private, expected, role_tools.names(role), failed
+            return [provider], env, Path("/private/work"), model, {"save_file", "remove_file"}, failed
+
+        def launch(command, **kwargs):
+            if provider == "codex":
+                scope.update(json.loads((Path(kwargs["cwd"]).parent / "scope.json").read_text()))
+            request = dict(id=1, method="tools/call", params=dict(name="save_file", arguments=saved))
+            with patch.multiple(sys, stdin=io.StringIO(json.dumps(request)), stdout=io.StringIO()):
+                role_tools.serve(scope)
+            self.assertEqual((root / "edited").read_text(), saved["text"])
+            output = kwargs["stdout"]
+            if provider == "codex":
+                item = dict(type="mcp_tool_call", server="scope", tool=tool, id="cancel", status="failed",
+                            arguments=arguments)
+                output.write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text("Report")
+                codex_reply(output, "Report")
+            elif provider == "mcode":
+                rows = events(expected, "Report")
+                rows[3:3] = [dict(row, item=dict(id="cancel", type="tool_call", toolCall=dict(
+                    name=f"mcp__scope__{tool}", status=status, arguments=arguments)))
+                    for row, status in zip(rows[3:5], (1, 3))]
+                output.buffer.write(stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)]))
+            else:
+                params = dict(ServerName="scope", ToolName=tool, Arguments=arguments)
+                call = dict(step_type="tool", step_index=1, state="ACTIVE", tool_name="call_mcp_tool",
+                            tool_info=dict(name="call_mcp_tool", parameters=params))
+                answer = dict(step_type="agent_response", step_index=2, state="DONE")
+                result = dict(status="SUCCESS", response="Report", num_turns=1, usage=USAGE)
+                output.buffer.write(agy_events(steps=[call, dict(call, state="ERROR"), answer], result=result).read())
+            return unittest.mock.Mock(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(agy_launch, "managed", side_effect=managed),
+              patch.object(mcode_launch, "managed", side_effect=managed),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for provider, model in (("codex", "fixture"), ("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
+                route = dict(provider=provider, model=model, effort="default", assignment={"writes": ["edited", "other"]})
+                for tool, arguments, uncertain in (("remove_file", {"entry": "edited"}, False),
+                                                   ("save_file", dict(saved, entry="other"), False),
+                                                   ("save_file", dict(saved, entry="dir/../edited"), True)):
+                    with self.subTest(provider=provider, tool=tool, entry=arguments["entry"]):
+                        scope, diagnostics = {}, {}
+                        if uncertain:
+                            with self.assertRaises(runner.ProviderFailure) as caught:
+                                runner.run(route, "worker", root, "brief")
+                            self.assertEqual(caught.exception.category, "denied")
+                        else:
+                            self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Report")
+                            self.assertEqual(diagnostics["provider_tool_issues"],
+                                             [{"category": "operation_failed", "tool": tool}])
+                        self.assertFalse((root / "other").exists())
 
     def test_scoped_worker_timeout_preserves_safe_provider_tool_issues(self):
         """An interrupted exchange can contain tool evidence without a usable worker report."""
@@ -299,8 +420,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     self.assertIsNone(monitor.call_args.kwargs["checkpoint"])
                     checkpoint.assert_not_called()
 
-    def test_scoped_worker_can_correct_a_read_range_but_cannot_erase_a_denial(self):
-        """An authorized read can be retried. A scope refusal still fails the run and names a safe path."""
+    def test_scoped_worker_keeps_a_finished_report_after_a_refused_read(self):
+        """An outside read is diagnostic only. Protected reads, ungranted tools and writes still deny the run."""
         import tomllib
         from agent_box import config, provider_runner as runner, role_tools, workflow
 
@@ -308,11 +429,13 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             setting = next(arg for arg in command if arg.startswith("mcp_servers.scope.args="))
             scope_path = tomllib.loads(setting)["mcp_servers"]["scope"]["args"][-1]
             scope = json.loads(Path(scope_path).read_bytes())
-            calls = [dict(method="tools/list")]
+            calls = [dict(method="tools/list"),
+                     dict(method="tools/call", params=dict(name="inspect_path", arguments={"entry": outside}))]
             if rejection:
-                tool, args, _, _ = rejection
+                tool, args, _ = rejection
                 calls.append(dict(method="tools/call", params=dict(name=tool, arguments=args)))
             for tool, args in (
+                    ("save_file", {"entry": "private-write.txt", "text": "private argument", "executable": 17}),
                     ("inspect_path", {"entry": "source.txt", "limit": 9000}),
                     ("inspect_path", {"entry": "source.txt", "start": 2, "limit": 2000}),
                     ("save_file", {"entry": "change.txt", "text": "worker edit"})):
@@ -320,14 +443,19 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             requests = "\n".join(json.dumps(dict(call, id=i)) for i, call in enumerate(calls))
             with patch.object(sys, "stdin", io.StringIO(requests)), patch.object(sys, "stdout", io.StringIO()) as replies:
                 role_tools.serve(scope)
-            catalog, *results = [json.loads(line)["result"] for line in replies.getvalue().splitlines()]
+            catalog, hint, *results = [json.loads(line)["result"] for line in replies.getvalue().splitlines()]
+            self.assertFalse(hint.get("isError"))
+            self.assertEqual(hint["content"][0]["text"], "File operation is outside the assigned scope")
             read_tool = next(tool for tool in catalog["tools"] if tool["name"] == "inspect_path")
             self.assertEqual(read_tool["inputSchema"]["properties"]["limit"],
                              {"type": "integer", "minimum": 1, "maximum": 2000})
             self.assertIn("limit 1..2000", read_tool["description"])
             if rejection:
                 self.assertTrue(results.pop(0)["isError"])
-            retry, read, save = results
+            malformed, retry, read, save = results
+            self.assertFalse(malformed.get("isError"))
+            self.assertIn("boolean", malformed["content"][0]["text"])
+            self.assertFalse((root / "private-write.txt").exists())
             self.assertFalse(retry.get("isError"))
             self.assertIn("limit 1..2000", retry["content"][0]["text"])
             self.assertEqual(read["content"][0]["text"].splitlines(), ["2\tsource line"])
@@ -350,13 +478,14 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                          fallbacks=[dict(provider="codex", model="fallback", effort="high")])
             assignment = {"writes": ["change.txt", "private-write.txt"]}
             outside = str(root.parent / "private-read.txt")
+            hint = {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}
             for rejection in (
                     None,
-                    ("inspect_path", {"entry": outside}, "path_outside_scope", "outside the checkout"),
+                    ("inspect_path", {"entry": ".git/config"}, "protected path"),
+                    ("history", {}, None),
+                    ("save_file", {"entry": outside, "text": "private argument"}, "outside the checkout"),
                     ("save_file", {"entry": str(root / "docs/denied.txt"), "text": "private argument"},
-                     "path_outside_scope", "docs/denied.txt"),
-                    ("save_file", {"entry": "private-write.txt", "text": "private argument", "executable": 17},
-                     "tool_error", None)):
+                     "docs/denied.txt")):
                 with self.subTest(rejection=rejection):
                     popen.reset_mock()
                     (root / "change.txt").unlink(missing_ok=True)
@@ -365,11 +494,13 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                             workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
                         diagnostic = workflow.diagnostic_path(failed.exception.failures[0])
                         self.assertEqual(diagnostic["category"], "denied")
-                        expected = {"tool": rejection[0], "code": rejection[2]}
-                        if rejection[3]:
-                            expected["path"] = rejection[3]
-                            self.assertIn(json.dumps(rejection[3]), str(failed.exception))
-                        self.assertEqual(diagnostic["tool_diagnostics"], [expected])
+                        expected = {"tool": rejection[0], "code": "tool_outside_scope"}
+                        if rejection[2]:
+                            expected.update(code="path_outside_scope", path=rejection[2])
+                            self.assertIn(json.dumps(rejection[2]), str(failed.exception))
+                        else:
+                            self.assertEqual(diagnostic["reason"], "Operation is outside the role")
+                        self.assertEqual(diagnostic["tool_diagnostics"], [hint, expected])
                         for private in (outside, str(root / "docs/denied.txt"), "private-write.txt",
                                         "private argument", "worker report"):
                             self.assertNotIn(private, json.dumps(diagnostic))
@@ -378,7 +509,9 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     else:
                         result = workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
                         self.assertEqual(result["report"], "worker report")
+                        self.assertEqual(result["diagnostics"]["tool_diagnostics"], [hint])
                     self.assertEqual((root / "change.txt").read_text(), "worker edit")
+                    self.assertFalse(Path(outside).exists())
                     popen.assert_called_once()
 
     def test_summary_exposes_only_the_supplied_pages(self):
@@ -558,6 +691,44 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 r.review_report(text)
             self.assertEqual((caught.exception.category, caught.exception.stage, caught.exception.reason),
                              ("invalid-report", "verdict", reason))
+
+    def test_pass_keeps_only_low_notes_outside_actionable_findings(self):
+        """An advisory note survives a PASS without masking a higher-severity objection."""
+        from agent_box import provider_runner as runner
+        text = "Verdict: PASS\n- [LOW] README.md:5 — typo\n- [LOW] `docs/my file.md` — clarify"
+        self.assertEqual(runner.review_report(text), {
+            "verdict": "PASS", "findings": [],
+            "notes": [{"severity": "LOW", "location": "README.md:5"}, {"severity": "LOW", "location": None}]})
+        with self.assertRaises(runner.ProviderFailure):
+            runner.review_report(text + "\n- [MEDIUM] app.py — missing guard")
+        for joined in ("- [LOW] ui.py - [HIGH] auth.py — missing authorization",
+                       "- [LOW] ui.py:12 - [HIGH] auth.py — missing authorization",
+                       "- [LOW] ui.py - HIGH: auth.py:31 — missing authorization",
+                       "- [LOW] ui.py:12 - HIGH: auth.py:31 — missing authorization",
+                       "- [LOW] ui.py — **HIGH** auth.py — missing authorization",
+                       "- [LOW] ui.py - **HIGH** auth.py — missing authorization"):
+            with self.subTest(joined=joined), self.assertRaises(runner.ProviderFailure):
+                runner.review_report("Verdict: PASS\n" + joined)
+        self.assertEqual(runner.review_report("Verdict: PASS\n- [LOW] ui.py — High-level overview is stale")["notes"],
+                         [{"severity": "LOW", "location": None}])
+        # Following prose with a coordinate is not part of the note's own severity.
+        prose = "Verdict: PASS\n- [LOW] a.py:3 — spelling\nCoverage: checked HIGH priority handling at alerts.py:42"
+        self.assertEqual(runner.review_report(prose)["notes"], [{"severity": "LOW", "location": "a.py:3"}])
+
+    def test_missing_line_keeps_severity_without_inventing_a_coordinate(self):
+        """A reviewer can identify a file-level issue without a precise line."""
+        from agent_box import provider_runner as runner
+        text = "Verdict: NEEDS_WORK\n- [HIGH] src/app.py — missing check\n- [LOW] doc:5 — typo"
+        self.assertEqual(runner.review_report(text)["findings"], [
+            {"severity": "HIGH", "location": None}, {"severity": "LOW", "location": "doc:5"}])
+
+    def test_a_coordinate_in_the_explanation_cannot_locate_a_file_level_finding(self):
+        """A reference to another file after the separator belongs to the explanation."""
+        from agent_box import provider_runner as runner
+        for separator in ("—", "–", "-"):
+            with self.subTest(separator=separator):
+                text = f"Verdict: NEEDS_WORK\n- [HIGH] app.py {separator} inconsistent with helper.py:31 — wrong result"
+                self.assertEqual(runner.review_report(text)["findings"], [{"severity": "HIGH", "location": None}])
 
     def test_review_report_accepts_backticked_and_ranged_locations_across_many_findings(self):
         """A large review must keep each cited location and severity so the coordinator can verify every defect."""
@@ -1424,7 +1595,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
     def test_incomplete_findings_never_supply_incremental_review_evidence(self):
         """A low severity alone proves nothing about the issue a follow-up is meant to fix."""
         from agent_box import provider_runner as runner
-        for item in ("TBD", "file — typo", "file:0 — typo", ":1 — typo", "file:1", "file:1 —  "):
+        for item in ("TBD", "file:0 — typo", ":1 — typo", "file:1", "file:1 —  "):
             with self.subTest(item=item), self.assertRaises(runner.ProviderFailure):
                 runner.review_report("Verdict: NEEDS_WORK\n- [LOW] " + item)
         report = runner.review_report("Verdict: NEEDS_WORK\n- [LOW] docs/my file.md:3 — wrong link")
@@ -1649,6 +1820,27 @@ print(json.dumps(dict(type="turn.completed")))
             report = self.r.run(route, "reviewer", self.root, "private prompt", timeout=20, on_completed=completed)
         self.assertEqual(report, self.report)
         completed.assert_called_once_with(self.report)
+
+    def test_outage_during_a_scoped_read_stays_a_fallback_reason(self):
+        """A provider outage that interrupts a read must let the next reviewer candidate run."""
+        message = "unexpected status 503 Service Unavailable"
+        events = [{"type": "turn.started"},
+                  {"type": "item.started", "item": {"type": "mcp_tool_call", "id": "1", "server": "scope",
+                                                    "tool": "inspect_path", "arguments": {"entry": "README"}}},
+                  {"type": "error", "message": message}, {"type": "turn.failed", "error": {"message": message}}]
+        data = b"\n".join(json.dumps(event).encode() for event in events)
+        # The scoped launch is covered elsewhere; this pins the precedence of the two stream outcomes.
+        counters = dict(self.r.codex_usage(io.BytesIO(data), scope_tools=["mcp__scope__inspect_path"]))
+        self.assertTrue(counters["incomplete_read"])
+        with patch.object(self.r, "codex_usage", return_value=counters):
+            failure = self.fail_response(data, code=1, route={**self.route, "provider": "codex"}, result=b"")
+        self.assertEqual(failure.category, "unavailable")
+
+    def test_a_repair_turn_that_cannot_fit_stays_a_counted_reviewer_failure(self):
+        """A long malformed answer must reach the failure and fallback policy, not end the round."""
+        answer = "Verdict: PASS\nVerdict: PASS\n" + "x" * 70000
+        failure = self.fail_response(json.dumps({"result": answer}).encode())
+        self.assertIsInstance(failure, self.r.VerdictCountError)
 
     def test_reserved_scoped_review_survives_a_readonly_raw_archive(self):
         """Lack of durable raw streams must not spend a reservation without running its reviewer."""
@@ -2133,6 +2325,67 @@ print(json.dumps(dict(type="turn.completed")))
                 current.agents.proxy.enabled = enabled
                 self.assertEqual(self.r.run(self.route, 'reviewer', self.root, 'prompt'), self.report)
 
+    def test_one_format_turn_reuses_the_candidate_and_only_delivers_the_repaired_answer(self):
+        """A verdict slip needs the answer and format rules, never another full assignment or receipt."""
+        for provider, original in (("claude", "All checks passed."), ("codex", "Verdict: PASS\nVerdict: PASS")):
+            turns = []
+            completed = unittest.mock.Mock()
+            route = dict(self.route, provider=provider)
+
+            def launch(command, **kwargs):
+                self.assertEqual(command[command.index("--model") + 1], route["model"])
+                reply = (original, self.text)[len(turns)]
+                if provider == "claude":
+                    kwargs["stdout"].buffer.write(json.dumps({"result": reply}).encode())
+                elif "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text(reply)
+                else:
+                    codex_reply(kwargs["stdout"], reply)
+                process = unittest.mock.Mock(returncode=0, pid=None)
+                turns.append(process)
+                return process
+
+            with self.subTest(provider=provider), patch.object(self.r.subprocess, "Popen", side_effect=launch):
+                result = self.r.run(route, "reviewer", self.root, "private assignment", on_completed=completed)
+            self.assertEqual(result, self.report)
+            completed.assert_called_once_with(self.report)
+            self.assertEqual(len(turns), 2)
+            prompt = turns[1].communicate.call_args.args[0]
+            for required in (original, "exactly one Verdict:", "- [SEVERITY] path:line — text"):
+                self.assertIn(required, prompt)
+            self.assertNotIn("private assignment", prompt)
+
+    def test_repair_cannot_replace_the_original_reviewers_required_reads(self):
+        """The format turn cannot manufacture a PASS for a reviewer that never read the evidence."""
+        from agent_box import role_tools
+        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        replies = iter([b'{"result":"All clear"}', self.envelope])
+
+        def launch(command, **kwargs):
+            kwargs["stdout"].buffer.write(next(replies))
+            return unittest.mock.Mock(returncode=0, pid=None)
+
+        with (patch.object(role_tools, "server", return_value=({}, self.root / "failed")),
+              patch.object(self.r.subprocess, "Popen", side_effect=launch) as start,
+              self.assertRaisesRegex(self.r.ProviderFailure, "did not read required pages")):
+            self.r.run(route, "reviewer", self.root, "review")
+        self.assertEqual(start.call_count, 2)
+
+    def test_a_malformed_repair_cannot_turn_missing_evidence_into_a_retryable_verdict_error(self):
+        """Unread pages must stop fallback even if the reviewer never supplies a verdict."""
+        from agent_box import role_tools
+        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        with patch.object(role_tools, "server", return_value=({}, self.root / "failed")) as server:
+            failure = self.fail_response(b'{"result":"All clear"}', route=route)
+        self.assertEqual(server.call_count, 2)
+        self.assertEqual(failure.stage, "evidence")
+        self.assertIn("did not read required pages", failure.reason)
+        # An unrepairable first answer must not hide the same evidence failure.
+        with patch.object(role_tools, "server", return_value=({}, self.root / "failed")) as server:
+            failure = self.fail_response(b'{"result":"Verdict: UNKNOWN"}', route=route)
+        self.assertEqual(server.call_count, 1)
+        self.assertEqual(failure.stage, "evidence")
+
     def test_envelope_and_verdict_failures_remain_distinct(self):
         """A missing answer, an empty one and an ambiguous verdict each fail with their own stage."""
         cases = [(b"not json", "envelope", "Claude envelope has no result text"),
@@ -2205,7 +2458,8 @@ print(json.dumps(dict(type="turn.completed")))
         self.assertEqual(failure.diagnostic["stdout_bytes"], len(json.dumps({"result": "no verdict"})))
         with self.assertRaises(self.r.ProviderFailure):
             self.r.run({**self.route, "provider": "other"}, "reviewer", self.root, "prompt", streams=run_directory)
-        self.assertEqual([path.exists() for path in runs], [True, True, True, False])
+        # Even a second malformed answer gets no third turn. Both private captures survive.
+        self.assertEqual([path.exists() for path in runs], [True, True, True, True, False])
 
     def test_error_subtypes_or_errors_cannot_smuggle_valid_verdict(self):
         """Reproduce the observed parser defect with explicitly synthetic envelopes."""
@@ -2229,6 +2483,43 @@ print(json.dumps(dict(type="turn.completed")))
             with self.subTest(category=category):
                 failure = self.fail_response(json.dumps(envelope).encode(), code=code, stderr=stderr)
                 self.assertEqual(failure.category, category)
+
+    def test_read_only_review_identifies_outages_after_activity_without_claiming_a_prework_rejection(self):
+        """Late quota and outage signals must reach reviewer routing without enabling worker replay."""
+        events = [{"type": "thread.started"}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": {"type": "reasoning"}},
+                  {"type": "turn.failed", "error": {"message": "unexpected status 429 Too Many Requests"}}]
+        codex = b"\n".join(json.dumps(event).encode() for event in events)
+        claude = json.dumps({"is_error": True, "api_error_status": 503, "num_turns": 2}).encode()
+        for provider, response, category in (("codex", codex, "quota"), ("claude", claude, "unavailable")):
+            route = dict(self.route, provider=provider)
+            with self.subTest(provider=provider):
+                failure = self.fail_response(response, code=1, route=route)
+                self.assertEqual((failure.category, failure.before_work), (category, False))
+                worker = self.fail_response(response, code=1, route=route, role="worker")
+                self.assertEqual(worker.category, "provider-error")
+        self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM).category, "interrupted")
+        # An earlier scope refusal outranks the interruption, so the chain stops instead of falling back.
+        from agent_box import role_tools
+        (self.root / "failed").write_text("")
+        route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
+        late_quota = json.dumps({"is_error": True, "num_turns": 2, "result": "API Error: 429 Too Many Requests"}).encode()
+        for output, code in ((b"", -signal.SIGTERM), (late_quota, 1)):
+            with self.subTest(code=code), patch.object(role_tools, "server", return_value=({}, self.root / "failed")):
+                self.assertEqual(self.fail_response(output, code=code, route=route).category, "denied")
+
+    def test_claude_text_only_outage_after_activity_allows_only_reviewer_fallback(self):
+        """An API error prefix identifies an outage without proving the agent did no work."""
+        for message, category in (("API Error: 503 Service Unavailable", "unavailable"),
+                                  ("API Error: Request rejected (503)", "unavailable"),
+                                  ("API Error: 429 Too Many Requests", "quota"),
+                                  ("API Error: 408 Request Timeout", "timeout")):
+            with self.subTest(message=message):
+                response = json.dumps({"is_error": True, "num_turns": 2, "result": message}).encode()
+                reviewer = self.fail_response(response, code=1)
+                self.assertEqual((reviewer.category, reviewer.before_work), (category, False))
+                worker = self.fail_response(response, code=1, role="worker")
+                self.assertEqual((worker.category, worker.before_work), ("provider-error", False))
 
     def test_claude_quota_with_missing_or_contradictory_activity_cannot_restart_sync(self):
         """HTTP status alone also describes an API failure after a tool call."""
@@ -2259,6 +2550,14 @@ print(json.dumps(dict(type="turn.completed")))
                               ("Task output mentions 429 and quota", "envelope")):
             failure = self.fail_response(json.dumps({**refusal, "result": result}).encode(), code=1)
             self.assertEqual((failure.category, failure.stage), ("quota", stage))
+
+    def test_an_initial_request_timeout_keeps_the_shared_pre_work_classification(self):
+        """Only the read-only reviewer treats 408 as a timeout; sync keeps its verified read-only fallback path."""
+        refusal = json.loads((Path(__file__).parent / "fixtures/claude-initial-quota.json").read_text())
+        refusal.update(api_error_status=408, result="API Error: 408 Request Timeout")
+        self.assertEqual(self.fail_response(json.dumps(refusal).encode(), code=1).category, "timeout")
+        sync = self.fail_response(json.dumps(refusal).encode(), code=1, role="sync")
+        self.assertEqual(sync.category, "provider-error")
 
     def test_claude_initial_internal_error_counts_as_provider_unavailability(self):
         """The shared HTTP category applies when the CLI confirms an unused API turn."""
@@ -2293,6 +2592,11 @@ print(json.dumps(dict(type="turn.completed")))
         for data, result in ((clean_trace.splitlines()[-1], None), (b"not json\n" + clean_trace, None),
                              (clean_trace + b"\nbroken", None), (clean_trace, b"partial work")):
             self.assertFalse(self.fail_response(data, code=1, route=route, result=result).before_work)
+        # A partial answer file still leaves the reviewer's outage visible for fallback.
+        self.assertEqual(self.fail_response(clean_trace, code=1, route=route, result=b"partial work").category,
+                         "unavailable")
+        timeout = clean_trace.replace(b"503 Service Unavailable", b"408 Request Timeout")
+        self.assertEqual(self.fail_response(timeout, code=1, route=route, result=b"partial work").category, "timeout")
 
     def test_delegate_answers_are_the_final_markdown_message_without_a_schema(self):
         """A worker or scout answer is returned as written; only an empty or missing answer fails."""

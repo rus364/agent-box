@@ -1,6 +1,7 @@
 """Review rounds: one neutral input, attempts spent only by verdicts, and results bound to their round."""
 import copy
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
@@ -593,7 +594,7 @@ class ReviewWorkflowTests(WorkflowCase):
         with routing_session("codex"), patch.object(workflow, "run", side_effect=managed_runner(reviewed)) as run:
             opened = self.run_workflow("review", "1")
             self.assertEqual(opened["launch"], "native")
-            self.assertEqual(opened["review_budget"]["failures"], 1)
+            self.assertEqual(opened["review_budget"]["failures"], 0)
             run.assert_not_called()
             result = self.run_workflow("review", "1", "--managed")
         self.assertEqual((result["route"]["model"], result["verdict"]), ("selected", "PASS"))
@@ -602,6 +603,23 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(json.loads(Path(result["result_path"]).read_text())["backend"], "managed")
         self.assertFalse(self.delegation_input(opened).parent.exists())
         self.assertEqual(run.call_count, 1)
+
+    def test_unavailable_native_reviewer_moves_directly_to_the_remaining_managed_list(self):
+        """The failed native pick already consumed a balance turn and cannot run again as its own fallback."""
+        self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
+        self.config.workflow.review.models.append(candidate("codex", "selected", "high"))
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(workflow, "run", return_value=answer()) as run:
+            opened = self.run_workflow("review", "1")
+            self.assertEqual(opened["route"]["provider"], "codex")
+            command = shlex.split(opened["fallback_command"])
+            self.assertIn(f"--round={opened['round']}", command)
+            result = self.run_workflow(*command[2:])
+            self.assertEqual(result["route"]["provider"], "claude")
+            self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
+            with self.assertRaisesRegex(AgentBoxError, "No native review round is pending"):
+                self.run_workflow(*command[2:])
+            run.assert_called_once()
 
     def test_unbalanced_reserve_fallback_of_the_session_cli_opens_a_round_on_its_native_profile(self):
         """A reserve-skipped Codex opener must hand the Claude fallback to the profile that runs exactly that model.
@@ -784,7 +802,7 @@ class ReviewWorkflowTests(WorkflowCase):
         self.set_project_review_models([candidate("codex", "gpt-6-luna", "max")])
         with routing_session("codex"), patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())) as run:
             self.native_round(*LUNA_SPAWN_FLAGS)
-            self.report.write_text("No verdict.\n")
+            self.report.write_text("Verdict: MAYBE\n")
             with self.assertRaisesRegex(AgentBoxError, "round ended as failure 1"):
                 self.run_workflow("review", "1", "--result", str(self.report), "--provider", "codex",
                                   "--model", "gpt-6-luna", "--effort", "max")
@@ -876,13 +894,56 @@ class ReviewWorkflowTests(WorkflowCase):
         install_profiles(self.config)
         with routing_session("codex"):
             opened = self.run_workflow("review", "1")
-            self.report.write_text("No verdict line.\n")
+            self.report.write_text("Verdict: UNKNOWN\n")
             with self.assertRaisesRegex(AgentBoxError, "failure 1 of 2.*workflow inspect 1$"):
                 self.run_workflow("review", "1", "--result", str(self.report),
                                   "--provider", "codex", "--model", "selected")
         self.assertFalse(self.delegation_input(opened).parent.exists())
         self.assertEqual(self.budget()["used"], 0)
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+
+    def test_concurrent_validation_and_review_preserve_both_results_in_either_order(self):
+        """A collision while publishing either result must not cost a suite run or a verdict."""
+        save, flock = workflow.save_evidence, fcntl.flock
+
+        def pause_first_write(root, task, saved):
+            if not writing.is_set():
+                writing.set()
+                self.assertTrue(contended.wait(10))
+            save(root, task, saved)
+
+        def signal_contention(fd, operation):
+            if writing.is_set() and operation == fcntl.LOCK_EX:
+                try:
+                    return flock(fd, operation | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    contended.set()
+            return flock(fd, operation)
+
+        def validate():
+            return self.run_workflow("validate", "1", "--", "true")
+
+        for first, second in ((validate, self.native_result), (self.native_result, validate)):
+            with self.subTest(first=first.__name__):
+                gw.git(self.root, "commit", "--allow-empty", "-m", "Implementation")
+                opened = self.native_round()
+                recorded = self.delegation_input(opened).with_name("recorded-validation.json")
+                self.assertIsNone(json.loads(recorded.read_text()))
+                writing, contended = Event(), Event()
+                with patch.object(workflow, "save_evidence", pause_first_write), \
+                     patch.object(fcntl, "flock", signal_contention), ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(first)
+                    try:
+                        self.assertTrue(writing.wait(10))
+                        second()
+                    finally:
+                        contended.set()
+                    pending.result(timeout=10)
+                inspected = self.run_workflow("inspect", "1")
+                self.assertEqual(inspected["scope"], opened["scope"])
+                self.assertEqual(inspected["validation"], {"command": ["true"], "exit": 0})
+                self.assertEqual(inspected["review"]["independent_verdict"], "PASS")
+                self.assertIn("workflow finish 1", inspected["next_step"])
 
     def test_native_result_is_recorded_for_the_round_it_opened(self):
         """The coordinator's word names the reviewer; the round only checks it against the candidate it opened for."""
@@ -908,6 +969,13 @@ class ReviewWorkflowTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "pass them with --result"):
             self.run_workflow("review", "1", "--native", "--model", "m")
 
+    def test_provider_without_native_does_not_redirect_a_managed_review(self):
+        """Only a native request or answer needs the supplied reviewer CLI."""
+        with patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())):
+            result = self.run_workflow("review", "1", "--provider", "codex", "--managed")
+        self.assertEqual((result["route"]["provider"], result["verdict"]), ("claude", "PASS"))
+        self.assertIn("Ignoring --provider", result["warnings"][0])
+
     def test_a_native_round_is_refused_where_the_sessions_route_is_managed(self):
         """A same-named profile of a later candidate is a fallback; spawning it skipped the preferred reviewer.
 
@@ -922,8 +990,6 @@ class ReviewWorkflowTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "--provider codex differs from this claude session"):
             self.native_round("--provider", "codex")
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
-        with self.assertRaisesRegex(AgentBoxError, "pass it with --native or --result"):
-            self.run_workflow("review", "1", "--provider", "claude")
         self.run_as(None)
         with self.assertRaisesRegex(AgentBoxError, "Cannot tell this session's CLI; name it with --provider"):
             self.native_round()
@@ -1054,10 +1120,32 @@ class ReviewWorkflowTests(WorkflowCase):
         gw.git(self.root, "commit", "-m", "Configure local role")
         self.assertEqual(self.native_round()["profile"], "ab-reviewer-project")
 
-    def test_a_native_answer_without_exactly_one_verdict_line_is_a_failure_like_a_managed_one(self):
-        """A native round is counted from its start, so neither a bad answer nor an abandoned reviewer retries forever."""
+    def test_native_format_repair_uses_the_pending_round_and_preserves_low_notes(self):
+        """A successful restatement spends exactly one verdict and leaves no work on a PASS."""
+        opened = self.native_round()
+        repair = self.native_result("Looks fine, except for a spelling issue.")
+        self.assertEqual(repair["round"], opened["round"])
+        self.assertIn("exactly one Verdict:", repair["repair"])
+        self.assertIn("same native reviewer", repair["next"])
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 0))
+        self.assertTrue(self.delegation_input(opened).exists())
+        text = "Verdict: PASS\n- [LOW] docs.md — spelling issue"
+        result = self.native_result(text)
+        self.assertEqual((result["round"], result["verdict"]), (opened["round"], "PASS"))
+        self.assertEqual((result["findings"], result["notes"]), ({}, {"LOW": 1}))
+        receipt = json.loads(Path(result["result_path"]).read_text())
+        self.assertEqual(receipt["output"]["report"]["text"], text)
+        self.assertEqual(receipt["output"]["report"]["notes"], [{"severity": "LOW", "location": None}])
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (1, 0))
+        self.assertNotIn("pending_repair", workflow.read_review_state(self.root, BINDING, self.task))
+
+    def test_native_answer_fails_only_after_one_repair_per_round(self):
+        """Repeated ambiguous answers stop review even across separate result submissions."""
         for count, text in ((1, "Looks fine to me.\n"), (2, "Verdict: PASS\nVerdict: NEEDS_WORK\n")):
             opened = self.native_round()
+            repair = self.native_result(text)
+            self.assertIn("repair", repair)
+            self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, count - 1))
             with self.assertRaisesRegex(AgentBoxError, f"ended as failure {count} of 2.*workflow inspect 1"):
                 self.native_result(text)
             self.assertFalse(self.delegation_input(opened).exists())
@@ -1901,7 +1989,9 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertIn("If mcp__scope__inspect_path is available", prompt)
         self.assertIn("Ignore the CLI working directory", prompt)
         self.assertIn("inspect_path(entry='.')", prompt)
-        self.assertIn("recorded-validation.json", prompt)
+        self.assertIn("recorded-validation.json is null", prompt)
+        self.assertIn("list missing validation for this head under limitations", prompt)
+        self.assertIn("Do not return INCONCLUSIVE for that reason alone", prompt)
         payload = payload_of(prompt)
         entry = Path(payload["navigation"]["entry"])
         self.assertEqual(entry.relative_to(Path(payload["manifest"]["path"]).parent).as_posix(),
@@ -2020,9 +2110,27 @@ class ReviewWorkflowTests(WorkflowCase):
                 provider.assert_not_called()
         self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
 
-    def test_failures_spend_nothing_and_two_in_a_row_stop_review_until_the_user_decides(self):
-        """A kill, a timeout or a missing verdict line is retried free, but never forever."""
-        with patch.object(workflow, "run", side_effect=timeout) as provider:
+    def test_infrastructure_and_abandoned_native_rounds_preserve_the_answer_streak(self):
+        """Only a bad answer can move the stop closer, even after a prior reviewer mistake."""
+        with patch.object(workflow, "run", side_effect=provider_runner.VerdictCountError(True)), \
+                self.assertRaises(workflow.ProviderFailures):
+            self.run_workflow("review", "1", "--managed")
+        for category in ("quota", "timeout", "interrupted", "unavailable", "model-unavailable",
+                         "authentication", "provider-error", "configuration", "denied", "invalid-report"):
+            failure = provider_runner.ProviderFailure("No valid response", category, stage="envelope")
+            with self.subTest(category=category), patch.object(workflow, "run", side_effect=failure), \
+                    self.assertRaisesRegex(workflow.ProviderFailures, "streak unchanged at 1"):
+                self.run_workflow("review", "1", "--managed")
+            self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 1))
+        self.native_round()
+        self.native_round()
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 1))
+        self.native_result()
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (1, 0))
+
+    def test_two_invalid_answers_stop_review_until_the_user_decides(self):
+        """A round without a usable answer spends no attempt, but two bad answers require a decision."""
+        with patch.object(workflow, "run", side_effect=provider_runner.VerdictCountError(False)) as provider:
             for count in (1, 2):
                 with self.assertRaisesRegex(AgentBoxError, f"no attempt spent, failure {count} of 2"):
                     self.run_workflow("review", "1", "--managed")
@@ -2040,8 +2148,8 @@ class ReviewWorkflowTests(WorkflowCase):
             result = self.run_workflow("review", "1", "--managed")
         self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
 
-    def test_a_managed_answer_without_a_verdict_line_is_a_failure_with_readable_streams(self):
-        """The runner's parse refuses the answer; the round costs nothing and its raw streams stay private."""
+    def test_failed_managed_restatement_leaves_private_streams_for_diagnosis(self):
+        """A final parse error costs no attempt and the coordinator can still inspect the capture."""
         def provider(route, role, root, prompt, *, streams, **kwargs):
             run = streams()
             (run / "stdout").write_text('{"type": "turn.completed"}\n')
@@ -2056,15 +2164,15 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual(stat.S_IMODE((streams / "1").stat().st_mode), 0o700)
         self.assertEqual(self.budget()["used"], 0)
 
-    def test_a_killed_managed_review_reads_back_as_an_ended_failure(self):
-        """No code runs after a kill, so the round was already counted as a failure when it started."""
+    def test_a_killed_managed_review_reads_back_without_charging_a_failure(self):
+        """Launcher loss leaves no evidence of a reviewer error and cannot spend the budget."""
         with patch.object(workflow, "run", return_value=answer()):
             self.run_workflow("review", "1", "--managed")
         with patch.object(workflow, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.run_workflow("review", "1", "--managed")
         state = workflow.read_review_state(self.root, BINDING, self.task)
-        self.assertEqual((state["used"], state["failures"]), (1, 1))
-        with self.assertRaisesRegex(AgentBoxError, "ended without a verdict.*spent no attempt.*failure 1 of 2"):
+        self.assertEqual((state["used"], state["failures"]), (1, 0))
+        with self.assertRaisesRegex(AgentBoxError, "ended without a verdict.*spent no attempt.*streak: 0 of 2"):
             self.run_workflow("review-result", "1")
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["pending_round"],
                          {"round": state["pending"], "backend": "managed", "status": "ended_without_response"})
@@ -2084,6 +2192,18 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
         self.assertEqual(result["route"]["provider"], "codex")
         self.assertEqual(result["failures"][0]["category"], "timeout")
+
+    def test_exhausted_candidates_count_only_one_invalid_round_even_with_a_timeout(self):
+        """One round may see multiple bad answers and an outage without spending multiple failures."""
+        selected = selected_route(None, "reviewer", 1)
+        selected["fallbacks"] = [candidate("codex", "other", "high"), candidate("claude", "last", "high")]
+        errors = [provider_runner.VerdictCountError(True), provider_runner.VerdictCountError(False),
+                  provider_runner.ProviderFailure("timeout", "timeout")]
+        with patch.object(workflow, "candidates", return_value=selected), \
+                patch.object(workflow, "run", side_effect=errors) as run, self.assertRaises(workflow.ProviderFailures):
+            self.run_workflow("review", "1", "--managed")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 1))
 
     def test_raw_streams_stay_until_the_task_is_done(self):
         """A verdict's streams explain an INCONCLUSIVE later; Done is when nobody needs them."""
@@ -2124,7 +2244,7 @@ class ReviewWorkflowTests(WorkflowCase):
              self.assertRaisesRegex(AgentBoxError, "Another local review-budget"):
             workflow.start_review(self.root, BINDING, self.task, 1, "round", "scope", "managed")
         workflow.start_review(self.root, BINDING, self.task, 1, "round", "scope", "managed")
-        self.assertEqual(self.budget()["failures"], 1)
+        self.assertEqual(self.budget()["failures"], 0)
         other = Binding("vikunja", "https://tasks.example", "other")
         self.assertEqual(workflow.read_review_budget(self.root, other, self.task, 1)["failures"], 0)
         path = workflow.review_budget_path(self.root, BINDING, self.task)
@@ -2578,8 +2698,8 @@ class FinalReviewTests(WorkflowCase):
             self.assertEqual(result["final_review"]["stage"], "complete")
             self.assertEqual(run.call_count, 1)
 
-    def test_late_native_final_pass_cannot_be_submitted_to_a_new_round(self):
-        """Two final rounds on the same model still review different committed scopes."""
+    def test_staged_result_defaults_to_the_only_pending_round_and_rejects_an_explicit_stale_id(self):
+        """An omitted ID selects the sole reservation while a late launch command stays bound to its own."""
         install_profiles(self.config)
         submit = ("review", "1", "--result", str(self.report), "--provider", "codex",
                   "--model", self.final["model"], "--effort", "high")
@@ -2592,13 +2712,12 @@ class FinalReviewTests(WorkflowCase):
             self.assertIn(f"--round={first['round']}", first["result_command"])
             with self.assertRaisesRegex(AgentBoxError, "no longer pending"):
                 self.run_workflow(*submit, f"--round={first['round']}")
-            with self.assertRaisesRegex(AgentBoxError, "require --round=ROUND"):
-                self.run_workflow(*submit)
             inspected = self.run_workflow("inspect", "1")["review"]
             self.assertEqual(inspected["budget"]["used"], 1)
             self.assertEqual(inspected["pending_round"]["round"], current["round"])
             self.assertEqual(inspected["final_review"]["stage"], "final")
-            result = self.run_workflow(*submit, f"--round={current['round']}")
+            result = self.run_workflow(*submit)
+            self.assertEqual(result["round"], current["round"])
             self.assertEqual(result["final_review"]["stage"], "complete")
 
     def test_native_and_managed_final_handoffs_keep_their_captured_commits(self):

@@ -204,6 +204,42 @@ class PauseTests(WorkflowCase):
         self.assertEqual(result['local']['status'], 'error')
         self.assertEqual(gw.local_branch_head(self.root, self.branch), self.head)
 
+    def test_return_to_base_keeps_an_ignored_user_file_the_base_tracks(self):
+        """A resumed branch may ignore a path the base tracks; returning must not overwrite the user's copy."""
+        gw.git(self.root, 'switch', 'main')
+        (self.root / 'local.cfg').write_text('base default')
+        gw.git(self.root, 'add', 'local.cfg')
+        gw.git(self.root, 'commit', '-m', 'base config')
+        gw.git(self.root, 'switch', self.branch)
+        (self.root / '.gitignore').write_text('local.cfg\n')
+        gw.git(self.root, 'add', '.gitignore')
+        gw.git(self.root, 'commit', '-m', 'ignore local config')
+        (self.root / 'local.cfg').write_text('mine')
+        with self.assertRaisesRegex(AgentBoxError, 'local.cfg'):
+            self.stop('--no-push')
+        self.assertEqual((self.root / 'local.cfg').read_text(), 'mine')
+
+    def test_unreadable_subtasks_only_warn_about_other_workers(self):
+        """The worker scan is advisory; a tracker read failure must not block an otherwise safe checkpoint."""
+        gw.git(self.root, 'worktree', 'add', str(Path(self.directory.name) / 'other'), '-b', 'explore', 'main')
+        with patch.object(workflow, 'tree', side_effect=AgentBoxError('tracker unavailable')):
+            result = self.stop('--no-push')
+        self.assertEqual(result['preservation'], 'local-only')
+        self.assertTrue(any('tracker unavailable' in warning for warning in result['warnings']))
+
+    def test_resume_with_untracked_work_offers_a_separate_checkout(self):
+        """A draft in the base checkout must survive recovery without blocking the isolated retry."""
+        self.stop('--no-push')
+        draft = self.root / 'draft'
+        draft.write_text('keep')
+        self.config.workflow.worktrees = True
+        with self.assertRaisesRegex(AgentBoxError, 'draft.*workflow resume 1 --worktree'):
+            self.run_workflow('resume', '1')
+        result = self.run_workflow('resume', '1', '--worktree')
+        self.assertEqual(result['branch'], self.branch)
+        self.assertEqual(gw.current_branch(self.root), 'main')
+        self.assertEqual(draft.read_text(), 'keep')
+
     def test_resume_keeps_the_same_branch_and_existing_acceptance(self):
         """An unchanged checkpoint retains its evidence; resume itself must not bless a changed scope."""
         saved = accepted_evidence(self.root, self.task, review={'verdict': 'PASS'})

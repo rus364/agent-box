@@ -6,7 +6,7 @@ import json
 import re
 from urllib.parse import quote, urlsplit
 
-from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, Task, TrackerError,
+from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, InvalidTaskReference, Task, TrackerError,
                    check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
 from .jira_api import JiraClient
 
@@ -81,7 +81,8 @@ class JiraAdapter:
 
     def task_key(self, task_id):
         if not KEY.fullmatch(str(task_id)):
-            raise TrackerError("Use a canonical Jira issue key such as PROJ-123; run tracker resolve for user references")
+            raise InvalidTaskReference(task_id, "Use a canonical Jira issue key such as PROJ-123; "
+                                                "run tracker resolve for user references")
         return str(task_id)
 
     def raw(self, task_id, *, fields="*all"):
@@ -176,7 +177,7 @@ class JiraAdapter:
         link, server = urlsplit(text), urlsplit(self.server)
         path = re.fullmatch(re.escape(server.path.rstrip("/")) + r"/browse/([A-Z][A-Z0-9_]*-[1-9][0-9]*)/?", link.path)
         if (link.scheme, link.netloc) != (server.scheme, server.netloc) or not path or link.query or link.fragment:
-            raise TrackerError("Use an issue URL from the configured Jira site")
+            raise InvalidTaskReference(text, "Use an issue URL from the configured Jira site")
         return path[1]
 
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
@@ -333,11 +334,11 @@ class JiraAdapter:
 
     def comment(self, task_id, text, *, expected=None):
         with write_preflight():
-            check_journal_task(self.writable(task_id), expected)
+            hints = check_journal_task(self.writable(task_id), expected)
             if not text.strip():
                 raise TrackerError("Comment must not be empty")
         result = self.client.request("POST", f"/issue/{task_id}/comment", {"body": text})
-        return confirmed_comment(result)
+        return {**confirmed_comment(result), **hints}
 
     def labels(self, task_id, transform):
         task = self.writable(task_id)
