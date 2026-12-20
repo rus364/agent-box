@@ -172,7 +172,8 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
                 warning = (f"Local base {base} at {occupant} is behind the published head {task_head[:12]}. {dirty} "
                            + _catch_up_hint(occupant, base, task_head, task))
     if published_head is None and not stay_on_task and current != base:
-        gw.git(root, "switch", base)
+        # The base may track a path the task branch ignores; keep the user's copy.
+        gw.git(root, "switch", "--no-overwrite-ignore", base)
     if (gw.local_branch_head(root, branch) != task_head
             or stay_on_task and gw.current_branch(root) != branch):
         raise AgentBoxError("Task branch moved during local merge; inspect it before completion")

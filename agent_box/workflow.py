@@ -1347,6 +1347,15 @@ INTERRUPTED_CHILD = ("Interrupted child creation has an existing branch or chang
                      "reconcile its origin before resuming")
 
 
+def isolates_start(root, task, config):
+    """Begin from another task's managed checkout starts in a new worktree and leaves that checkout alone."""
+    if not config.workflow.worktrees:
+        return False
+    main, worktrees = gw.worktree_inventory(root)
+    branch = worktrees.get(root)
+    return gw.is_managed_worktree(main, root, branch) and not branch.startswith(gw.branch_prefix(task.id))
+
+
 def fresh_claim(task, branch, saved):
     """The tracker has no separate lifecycle state for a claim that precedes branch creation."""
     return task.state == "In progress" and not branch and not saved
@@ -1725,8 +1734,10 @@ def _inspect(root, binding, adapter, task, config, authors):
             next_step = completed_step(task, parent)
         elif branch_problem:
             next_step = branch_problem
-        elif changes if info["branch"] and expected else any(not line.startswith("?? ") for line in changes):
-            # Begin carries untracked files into a new branch; only tracked edits block a start.
+        elif (changes if info["branch"] and expected
+              else not isolates_start(root, task, config) and any(not line.startswith("?? ") for line in changes)):
+            # Begin carries untracked files into a new branch and leaves a sibling's managed
+            # checkout untouched; only tracked edits in a checkout it would switch block a start.
             next_step = f"Commit intended changes or preserve unrelated work outside the working tree, then rerun agent-box workflow inspect {task.id}"
         elif not info["branch"] or not expected:
             if "Backlog" in (task.state, parent.state):
@@ -3156,7 +3167,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
         if staged and not integrated:
             gw.advance_local_base(root, base, head, base_head)
         if current != base:
-            gw.git(root, "switch", base)
+            gw.git(root, "switch", "--no-overwrite-ignore", base)
         if not integrated and not staged:
             gw.git(root, "merge", "--ff-only", head)
     if (gw.local_branch_head(root, branch) != head
@@ -3983,11 +3994,7 @@ def _start(args, root, binding, config, adapter, task):
         task_ids = sorted({task.id, parent.id})
         for ident in task_ids:
             locks.enter_context(task_lock(root, ident, operation, holder_task=task.id))
-        worktree = args.worktree
-        if args.command == "begin" and not worktree and config.workflow.worktrees:
-            main, worktrees = gw.worktree_inventory(root)
-            branch = worktrees.get(root)
-            worktree = gw.is_managed_worktree(main, root, branch) and not branch.startswith(gw.branch_prefix(task.id))
+        worktree = args.worktree or args.command == "begin" and isolates_start(root, task, config)
         if args.command == "resume" and not worktree:
             root = task_checkout(root, task)
         if worktree and not config.workflow.worktrees:

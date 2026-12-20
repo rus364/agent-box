@@ -1093,6 +1093,16 @@ class ManagedWorktreeTests(unittest.TestCase):
         (self.root / "tracked").write_text("local change")
         self.assertIn("Commit intended changes", self.dispatch("inspect", "7")["next_step"])
 
+    def test_inspect_from_a_busy_sibling_checkout_still_offers_begin(self):
+        """Begin isolates a start made from another task's managed checkout, so its worker's edits need not move."""
+        target = Path(self.begin(self.child().id)["worktree"]["path"])
+        self.commit(target, "sibling.txt", "committed")
+        (target / "sibling.txt").write_text("worker edit")
+        other = self.child("9", "Other")
+        self.assertIn("workflow begin 9", self.dispatch("inspect", other.id, cwd=target)["next_step"])
+        self.config.workflow.worktrees = False
+        self.assertIn("Commit intended changes", self.dispatch("inspect", other.id, cwd=target)["next_step"])
+
     def test_unoccupied_task_branch_names_the_switch_before_execution(self):
         """A clean unrelated checkout cannot supply evidence when the task branch is free."""
         self.dispatch("begin", "7")
