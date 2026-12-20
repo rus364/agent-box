@@ -1110,6 +1110,33 @@ class PlanSyncTests(WorkflowCase):
                 inspected = self.run_workflow("inspect", "1")["plan_sync"]
                 self.assertEqual(inspected["last_result"], request)
 
+    def test_required_sync_preserves_the_scheduled_commit_and_only_the_latest_failure(self):
+        """Manual retries may read a newer checkout, but must leave the original event actionable."""
+        self.config.workflow.sync.policy = "always"
+        request = plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after",
+                                     head=workflow.gw.head_sha(self.root))
+        self.assertEqual(request["status"], "REQUIRED")
+        workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Newer checkout")
+        for index, tool in enumerate(("history", "inspect_path", None)):
+            with self.subTest(tool=tool):
+                report = f"Read attempt {index} failed.\nSync: ERROR" if tool else ""
+                fields = {"permission_denials": [{"tool_name": f"mcp__scope__{tool}"}]} if tool else {}
+                base = Path(self.directory.name) / f"required-retry-{index}"
+                with self.claude_sync_fixture(base, [("tracker", dict(action="get", task="1"))],
+                                              report, result_fields=fields, exit_code=int(not tool)):
+                    with self.assertRaises(workflow.NoSyncProvider):
+                        self.run_workflow("sync", "1", "--managed")
+                    saved = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+                for field in ("event", "head", "command", "status"):
+                    self.assertEqual(saved[field], request[field])
+                self.assertEqual(saved["failures"][-1]["stage"], "execution")
+                if tool:
+                    self.assertEqual(saved["report"], report)
+                    self.assertEqual(saved["provider_tool_issues"], [{"category": "permission_denied", "tool": tool}])
+                else:
+                    self.assertNotIn("report", saved)
+                    self.assertNotIn("provider_tool_issues", saved)
+
     def test_required_reconciliation_restores_a_cleared_queue_unless_superseded(self):
         """A blocked run leaves its original queued request recoverable alongside later scheduling."""
         settings = self.config.workflow.sync
@@ -1224,6 +1251,31 @@ class PlanSyncTests(WorkflowCase):
             result = workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
         self.assertEqual(run.call_count, 2)
         self.assertEqual(result["route"]["model"], "two")
+
+    def test_launched_minimax_configuration_error_stops_sync_without_a_replay_guard(self):
+        """A CLI settings error before any events needs correction even when a backup is available."""
+        from agent_box import config, mcode_launch
+
+        selected = dict(candidate("mcode", "minimax/MiniMax-M3", "default"),
+                        fallbacks=[candidate("codex", "backup", "high")])
+
+        def managed(route, role, api_config, private, env, *args, **kwargs):
+            return ["mcode"], env, private, {}, set(), private / "tool-failed"
+
+        with (patch.object(config, "effective_config", return_value=self.config),
+              patch.object(workflow, "candidates", return_value=selected),
+              patch.object(mcode_launch, "managed", side_effect=managed),
+              patch.object(provider_runner, "subprocess", wraps=subprocess) as runner):
+            for code, category in ((3, "configuration"), (2, "unsupported")):
+                with self.subTest(code=code):
+                    runner.Popen.reset_mock()
+                    runner.Popen.return_value = Mock(returncode=code)
+                    with self.assertRaisesRegex(workflow.NoSyncProvider, "Correct the candidate settings") as caught:
+                        self.run_workflow("sync", "1", "--managed")
+                    runner.Popen.assert_called_once()
+                    failure, = caught.exception.failures
+                    self.assertEqual((failure["category"], failure["stage"]), (category, "execution"))
+                    self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
 
     def test_rejected_opener_then_invalid_backup_can_retry_after_configuration_repair(self):
         """A preflight refusal stops routing without inventing tracker writes to reconcile."""
@@ -1577,6 +1629,70 @@ sys.exit(fixture["exit_code"])
             {"category": "operation_incomplete", "tool": "history"},
         ])
         self.assertNotIn("private-test-id", repr(diagnostic))
+
+    def test_unfinished_scoped_reads_reject_the_response_but_allow_sync_fallback(self):
+        """An unfinished read cannot attest to success, while an unfinished update also blocks replay."""
+        from agent_box import agy_launch, config, mcode_launch, role_tools
+        from test_agy_workflow import ROUTE, USAGE, events as agy_events
+        from test_mcode_workflow import events, stream
+
+        model = {"modelId": "fixture"}
+        report = "Sync: UNCHANGED"
+
+        def managed(route, role, api_config, private, env, *args, **kwargs):
+            if provider == "mcode":
+                return [provider], env, private, model, role_tools.names(role), private / "tool-failed"
+            return [provider], env, Path("/private/work"), ROUTE["model"], {"tracker", "history"}, private / "tool-failed"
+
+        def launch(command, **kwargs):
+            output = kwargs["stdout"]
+            if provider == "codex":
+                item = dict(type="mcp_tool_call", server="scope", tool=tool, id="pending", arguments=arguments)
+                output.write(json.dumps(dict(type="item.started", item=item)) + "\n")
+                return Mock(returncode=1)
+            if provider == "mcode":
+                rows = events(model, report)
+                call = dict(id="pending", type="tool_call", toolCall=dict(
+                    name=f"mcp__scope__{tool}", status=1, arguments=arguments))
+                rows.insert(3, dict(rows[3], item=call))
+                output.buffer.write(stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)]))
+            else:
+                params = dict(ServerName="scope", ToolName=tool, Arguments=arguments)
+                call = dict(step_type="tool", step_index=1, state="ACTIVE", tool_name="call_mcp_tool",
+                            tool_info=dict(name="call_mcp_tool", parameters=params))
+                answer = dict(step_type="agent_response", step_index=2, state="DONE")
+                result = dict(status="SUCCESS", response=report, num_turns=1, usage=USAGE)
+                output.buffer.write(agy_events(steps=[call, answer], result=result).read())
+            return Mock(returncode=0)
+
+        def run(route, *args, **kwargs):
+            if route["model"] == "backup":
+                return report
+            return provider_runner.run(route, *args, **kwargs)
+
+        with (patch.object(config, "effective_config", return_value=self.config),
+              patch.object(agy_launch, "managed", side_effect=managed),
+              patch.object(mcode_launch, "managed", side_effect=managed),
+              patch.object(provider_runner, "subprocess", wraps=subprocess) as runner,
+              patch.object(workflow, "run", side_effect=run) as dispatch):
+            runner.Popen.side_effect = launch
+            for provider, name in (("codex", "fixture"), ("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
+                selected = dict(candidate(provider, name, "default"), fallbacks=[candidate("codex", "backup", "high")])
+                for tool, arguments in (("history", {}), ("tracker", {"action": "get"}), ("tracker", {"action": "update"})):
+                    with self.subTest(provider=provider, tool=tool, arguments=arguments):
+                        dispatch.reset_mock()
+                        if arguments.get("action") == "update":
+                            with self.assertRaises(workflow.ProviderFailures) as caught:
+                                workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
+                            dispatch.assert_called_once()
+                            self.assertEqual(caught.exception.failures[0]["category"], "denied")
+                        else:
+                            result = workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
+                            self.assertEqual(result["route"]["model"], "backup")
+                            failure, = result["failures"]
+                            self.assertEqual(failure["provider_tool_issues"],
+                                             [{"category": "operation_incomplete", "tool": tool}])
+                            self.assertNotEqual(failure["category"], "denied")
 
     def test_inspect_names_sync_refusals_without_saving_provider_streams(self):
         """A failed sync remains diagnosable after its private provider captures are gone."""

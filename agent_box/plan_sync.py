@@ -253,18 +253,19 @@ def checked_result(result, config):
 
     result = delivered(result)
     size = len(result.get("report", "").encode("utf-8"))
+    recovered = 0
     if result.get("reconciliation"):
         recovery = result["reconciliation"] = delivered(result["reconciliation"])
         recovered = len(recovery["report"].encode("utf-8"))
-        # The verified recovery owns the outcome. Never require another paid
-        # attempt to deliver an older report just to close a pending write.
-        if size and size + recovered > config.workflow.text_max_bytes:
-            result.pop("report")
-            result.pop("summary", None)
-            result["original_report_omitted"] = True
-            size = 0
-        size += recovered
-    check_size(size, config.workflow, "plan sync report (original saved)")
+    # Neither a verified recovery nor a safe retry needs another paid
+    # attempt to deliver an oversized original.
+    if (size and size + recovered > config.workflow.text_max_bytes
+            and (result.get("reconciliation") or result.get("status") == "REQUIRED")):
+        result.pop("report")
+        result.pop("summary", None)
+        result["original_report_omitted"] = True
+        size = 0
+    check_size(size + recovered, config.workflow, "plan sync report (original saved)")
     return result
 
 
@@ -460,19 +461,31 @@ def _save_required(root, task, scope, result):
             _save_queued_request(root, task, scope, restore_queued)
             queued = restore_queued
         if prior and prior != queued:
-            # Preserve the recovery evidence without changing the original request's event or head.
             if "reconciliation" in delivered:
-                prior = {**prior, "reconciled_attempt": delivered}
-            delivered = prior
+                delivered = {**prior, "reconciled_attempt": delivered}
+            elif any(key in delivered for key in ("report", "failures", *SYNC_EVIDENCE)):
+                # Restore the request identity, never the previous attempt's report or diagnostics.
+                for key in ("event", "head", "command", "execution", "reconciled_attempt"):
+                    if key in prior:
+                        delivered[key] = prior[key]
+                if "reconciliation" in prior:
+                    delivered["reconciled_attempt"] = prior
+            else:
+                delivered = prior
         save(root, task, scope, delivered)
 
 
 def finish_delivery(root, task, scope, config, result, *, reconciliation=False):
-    if not native_result(result):
+    if not native_result(result) and (reconciliation or "report" in result):
         # A killed summary scout must leave the original recoverable. Even
         # REQUIRED allows a new writer, so publish it only with the delivery.
         save(root, task, scope, {**result, "status": "RUNNING"})
-        prepare_report(root, config, result, reconciliation=reconciliation)
+        try:
+            prepare_report(root, config, result, reconciliation=reconciliation)
+        except (AgentBoxError, OSError) as exc:
+            if result["status"] != "REQUIRED" or reconciliation:
+                raise
+            result["report_delivery_error"] = str(exc)
     # A failed delivery must retain the directory identities for the next reconciliation.
     succeeded = result["status"] in ("UPDATED", "UNCHANGED")
     omit = {"recovery"} if reconciliation else set()
@@ -739,17 +752,18 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if output.get("failures"):
             result["failures"] = output["failures"]
         complete(root, task, scope, config, result, report)
-    except workflow.NoSyncProvider as exc:
-        result.pop("recovery", None)
-        result.update(status="REQUIRED", reason=str(exc))
-        _save_required(root, task, scope, result)
-        raise
     except (AgentBoxError, OSError) as exc:
         if isinstance(exc, workflow.ProviderFailures) and exc.failures:
             for key in SYNC_EVIDENCE:
                 if evidence := exc.failures[-1].get(key):
                     result[key] = evidence
         result.pop("recovery", None)
+        if isinstance(exc, workflow.NoSyncProvider):
+            result.update(status="REQUIRED", reason=exc.message)
+            if exc.failures:
+                result["failures"] = exc.failures
+            finish_delivery(root, task, scope, config, result)
+            raise
         result.update(status="ERROR", reason=str(exc))
         save(root, task, scope, result)
         raise AgentBoxError(

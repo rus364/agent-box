@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from .core import (NORMALIZED_LABEL, AmbiguousReference, Task, TrackerError, STATES,
+from .core import (NORMALIZED_LABEL, AmbiguousReference, InvalidTaskReference, Task, TrackerError, STATES,
                    check_journal_task, confirmed_comment, neighbor_lifecycle, root_task, write_preflight)
 from . import vikunja_api as api
 
@@ -267,14 +267,16 @@ class VikunjaAdapter:
         try:
             task_id = str(int(task_id))
         except ValueError:
-            raise TrackerError("Use a canonical numeric Vikunja task ID; run tracker resolve for user references") from None
+            raise InvalidTaskReference(task_id, "Use a canonical numeric Vikunja task ID; "
+                                                "run tracker resolve for user references") from None
         return self.normalize(self.client.get(f"/tasks/{task_id}?format=markdown&expand=buckets&expand=subtasks"))
 
     def context_neighbor(self, task_id):
         try:
             path = f"/tasks/{int(task_id)}?format=markdown"
         except ValueError:
-            raise TrackerError("Use a canonical numeric Vikunja task ID; run tracker resolve for user references") from None
+            raise InvalidTaskReference(task_id, "Use a canonical numeric Vikunja task ID; "
+                                                "run tracker resolve for user references") from None
         raw = self.client.get(path)
         task = self.evidence_task(raw)
         with neighbor_lifecycle(task):
@@ -303,7 +305,7 @@ class VikunjaAdapter:
         link, server = urlsplit(text), urlsplit(self.server)
         match = re.fullmatch(re.escape(server.path.rstrip("/")) + r"/tasks/([0-9]+)/?", link.path)
         if (link.scheme, link.netloc) != (server.scheme, server.netloc) or not match:
-            raise TrackerError("Use a task URL from the configured tracker")
+            raise InvalidTaskReference(text, "Use a task URL from the configured tracker")
         return match[1]
 
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,

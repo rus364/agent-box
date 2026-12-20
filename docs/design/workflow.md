@@ -113,10 +113,10 @@ while existing managed worktrees remain usable.
   unconfirmed writes still prevent acceptance. Reviewers can report
   INCONCLUSIVE when they cannot read required evidence.
 - A scoped worker records a pending file operation before entering the file
-  tool. A completed edit leaves an attempt marker. After shutdown, a pending
-  operation or a failed write event alongside a possible edit prevents
-  acceptance. A client-side cancellation with no file dispatch is diagnostic
-  only. These markers stay in the private run directory.
+  tool. Each completed edit leaves a private marker keyed by tool and a
+  digest of the normalized paths. A pending operation or a failed call that
+  could match a completed edit prevents acceptance. A cancellation of a
+  different operation remains diagnostic only.
 - `delegate` runs the role's selected usable candidate once as a fresh process
   and prints its Markdown answer on stdout; the route, token usage and the path
   of a private copy of the answer follow on stderr as one JSON line. The prompt
@@ -318,8 +318,10 @@ verify the affected tracker text and record recovery with `--reconcile`.
   reference and scope, never assembled texts.
 - Managed sync advances past an unavailable candidate before launch, a
   verified initial provider rejection or a failed read-only attempt. The
-  runner checks for possible writes before switching. Exhaustion leaves the
-  event REQUIRED. Configuration errors and handled interruptions stop selection.
+  runner rejects an unfinished response and checks for possible writes before
+  switching. An unfinished scoped read alone allows fallback. Exhaustion
+  leaves the original event and commit REQUIRED with the latest failure
+  evidence. Configuration errors and handled interruptions stop selection.
   Possible tracker writes require reconciliation.
   Receipts and queued requests live under `families/<key>/plan-sync` in the
   workflow state. They are keyed by Git common directory, tracker binding
@@ -327,6 +329,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
   preserves the previous project's receipt. `--reconcile FILE` updates only the local plan sync record
   with recovery evidence beside the original report, diagnostics, event and
   head. A managed run may send an oversized report to the effective scout.
+  The summary records the scout route, usage and bounded tool diagnostics.
+  If a read-only failure cannot be summarized, inspection shows REQUIRED
+  and the delivery error while the original stays private.
   Recovery can send only the new file. It gets the full delivery budget,
   and the original stays private if both reports would exceed that budget.
   Both paths checkpoint the private report as RUNNING until the outcome and

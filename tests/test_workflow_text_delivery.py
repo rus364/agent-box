@@ -868,6 +868,52 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
                     plan_sync.prepare_report(self.root, self.config, {"report": original})
 
+    def test_oversized_read_only_sync_failure_keeps_the_original_and_a_bounded_retry(self):
+        """Inspection can reuse the scout's answer and safe diagnostics without repeating either run."""
+        original = "private source " * 5000 + "\nSync: ERROR"
+        issues = [{"category": "permission_denied", "tool": "grep", "arguments": "private argument"}]
+        issues += [{"category": "out_of_scope", "tool": f"extra-{i}"} for i in range(25)]
+
+        def run(route, role, *args, **kwargs):
+            if role == "sync":
+                kwargs["on_sync_checkpoint"]({"report": original})
+                error = provider_runner.ProviderFailure("read failed")
+                error.sync_read_only = True
+                raise error
+            self.assertEqual(role, "scout")
+            kwargs["diagnostics"].update(usage={"total_tokens": 7}, provider_tool_issues=issues)
+            return "Unable to finish reading.\nSync: ERROR"
+
+        with patch.object(workflow, "run", side_effect=run) as launch:
+            with self.assertRaises(workflow.NoSyncProvider):
+                self.run_workflow("sync", "1", "--managed")
+            saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+            self.assertEqual(saved["report"], original)
+            inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+            self.assertEqual(launch.call_count, 2)
+        self.assertEqual(inspected["status"], "REQUIRED")
+        self.assertEqual(plan_sync.outcome(inspected["report"]), "ERROR")
+        self.assertNotIn("private", repr(inspected))
+        self.assertLessEqual(len(inspected["report"].encode()), self.config.workflow.text_max_bytes)
+        summary = inspected["summary"]
+        self.assertEqual(summary["route"]["provider"], "codex")
+        self.assertEqual(summary["usage"], {"total_tokens": 7})
+        self.assertEqual(len(summary["provider_tool_issues"]), 20)
+        self.assertEqual(summary["provider_tool_issues"][0], {"category": "permission_denied", "tool": "grep"})
+
+        self.config.workflow.scout.models = []
+        with patch.object(workflow, "run", side_effect=run) as launch:
+            with self.assertRaises(workflow.NoSyncProvider):
+                self.run_workflow("sync", "1", "--managed")
+            inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+            launch.assert_called_once()
+        self.assertEqual(inspected["status"], "REQUIRED")
+        self.assertTrue(inspected["original_report_omitted"])
+        self.assertIn("TEXT_LIMIT_EXCEEDED", inspected["report_delivery_error"])
+        self.assertNotIn("report", inspected)
+        self.assertNotIn("summary", inspected)
+        self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["report"], original)
+
     def test_failed_sync_summary_keeps_reconciliation_retryable_and_preserves_malformed_original(self):
         """Recovery must survive a failed delivery without losing evidence or repeating tracker writes."""
         original = "x" * 70000

@@ -18,7 +18,7 @@ from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_setup
 from .audit import audit_project
-from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, DescriptionConflict,
+from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks, DescriptionConflict, InvalidTaskReference,
                    Task, TrackerError, checkboxes, claim, error_detail, evidence_fields, ready_tasks,
                    root_task, set_checkboxes, sync_progress, task_context)
 from .registry import make_adapter
@@ -321,15 +321,15 @@ def sync_task(adapter, binding, args):
             # Linked requirements remain evidence without a working board.
             task = adapter.context_neighbor(reference)
             readable = False
-        # URLs may use a different repository casing from the canonical ID.
-        if not url and task.id != reference:
-            raise TrackerError("Use the exact canonical task ID", "conflict")
         if not readable:
             links = linked()
             if not any(task.id in ids for ids in links.by_kind.values()):
                 if links.errors:
                     raise TrackerError("Cannot verify Plan sync read scope from incomplete links", "provider")
                 raise TrackerError("Task is outside the assigned Plan sync read scope", "conflict")
+        # URLs may use a different repository casing from the canonical ID.
+        if not url and task.id != reference:
+            raise InvalidTaskReference(reference, "Use the exact canonical task ID", "conflict")
         return task
 
     if args.command == "comments" or args.canonical_id:
@@ -565,12 +565,12 @@ def dispatch(args):
     # resolve a different reference or miss a state or parent change.
     if "AGENT_BOX_SYNC_PARENT" in os.environ and args.command in {"comment", "update"}:
         parent = os.environ["AGENT_BOX_SYNC_PARENT"]
-        if task.id != args.task:
-            raise TrackerError("Plan sync writes require the canonical task ID from get", "conflict")
         is_open = task.state in STATES and task.state != "Done" or task.state == "Unknown" and task.open_confirmed
         if (not binding or not is_open
                 or parent and root_task(task, adapter.get).id != parent):
             raise SyncScopeError("Plan sync requires an open task in the assigned scope", "conflict")
+        if task.id != args.task:
+            raise InvalidTaskReference(args.task, "Plan sync writes require the canonical task ID from get", "conflict")
         if args.command == "comment" and "AGENT_BOX_SYNC_DIGEST" in os.environ:
             if hashlib.sha256(task.description.encode()).hexdigest() != os.environ["AGENT_BOX_SYNC_DIGEST"]:
                 raise DescriptionConflict("Task description changed before journaling", "conflict")
@@ -719,6 +719,9 @@ def main(argv):
             detail["write_dispatched"] = False
             if isinstance(exc, SyncScopeError):
                 detail["outside_sync_scope"] = True
+        if (isinstance(exc, InvalidTaskReference) and "AGENT_BOX_SYNC_PARENT" in os.environ
+                and args and exc.reference == getattr(args, "task", None)):
+            detail["invalid_reference"] = True
         if isinstance(exc, DescriptionConflict):
             detail["description_conflict"] = True
         if isinstance(exc, AmbiguousReference) and "AGENT_BOX_SYNC_PARENT" in os.environ:

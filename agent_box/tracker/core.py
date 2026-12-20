@@ -58,6 +58,14 @@ def check_journal_task(current, expected):
         raise TrackerError("Task changed before journaling", "conflict")
 
 
+class InvalidTaskReference(TrackerError):
+    """Identify bad caller input without treating a malformed linked task as a hint."""
+
+    def __init__(self, reference, message, category="invalid"):
+        super().__init__(message, category)
+        self.reference = reference
+
+
 class AmbiguousReference(TrackerError):
     """A scoped reader may retry with either explicit identity without exposing task text."""
 

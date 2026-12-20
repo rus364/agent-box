@@ -17,7 +17,7 @@ def compact(text, config, root, *, label, budget=None, protected=()):
     final consumer's text obey the normal limit; no recursive summary is attempted.
     """
     from . import workflow
-    from .provider_runner import FINDING, RESPONSE_LIMIT, VERDICT_LINE
+    from .provider_runner import FINDING, RESPONSE_LIMIT, VERDICT_LINE, tool_issue_fields
     from .plan_sync import SYNC_LINE
     limit = config.workflow.text_max_bytes if budget is None else min(budget, config.workflow.text_max_bytes)
     raw = text.encode("utf-8")
@@ -84,6 +84,9 @@ def compact(text, config, root, *, label, budget=None, protected=()):
         raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; scout output ({len(summary.encode('utf-8'))} bytes) "
                             "is empty, too large or loses a required "
                             "outcome/finding. Original retained. Stop and tell the user; do not retry recursively.")
-    return summary, {"source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
-                     "bytes": len(summary.encode("utf-8")), "route": output["route"],
-                     "usage": output["diagnostics"].get("usage")}
+    provenance = {"source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
+                  "bytes": len(summary.encode("utf-8")), "route": output["route"],
+                  "usage": output["diagnostics"].get("usage")}
+    if issues := tool_issue_fields(output["diagnostics"].get("provider_tool_issues")):
+        provenance["provider_tool_issues"] = issues
+    return summary, provenance

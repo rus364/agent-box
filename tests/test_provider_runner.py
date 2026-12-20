@@ -233,6 +233,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     role_tools.serve(scope)
             elif mode == "lost":
                 Path(scope["failed"]).with_name("file-pending-test").touch()
+            elif mode == "damaged":
+                Path(scope["failed"]).with_name("file-attempted-save_file-broken").touch()
             item = dict(type="mcp_tool_call", id="write", server="scope", tool="save_file", status="failed")
             event = "item.started" if mode == "unfinished" else "item.completed"
             if mode != "lost":
@@ -254,7 +256,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Worker report")
             self.assertEqual(diagnostics["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
             self.assertFalse((root / "docs").exists())
-            for mode in ("unfinished", "lost", "dispatched"):
+            for mode in ("unfinished", "lost", "damaged", "dispatched"):
                 with self.subTest(mode=mode), self.assertRaises(runner.ProviderFailure) as caught:
                     runner.run(route, "worker", root, "brief")
                 self.assertEqual(caught.exception.category, "denied")
@@ -262,6 +264,77 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual((root / "docs").read_text(), "saved")
             diagnostic = workflow.diagnostic_path(caught.exception.diagnostic)
             self.assertEqual(diagnostic["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
+
+    def test_worker_refusal_is_checked_against_the_edit_that_reached_the_server(self):
+        """Saving one file must not make a cancelled removal or a different save look dispatched."""
+        from agent_box import agy_launch, config, mcode_launch, provider_runner as runner, role_tools
+        from test_agy_workflow import ROUTE, USAGE, events as agy_events
+        from test_mcode_workflow import events, stream
+
+        saved = dict(entry="edited", text="private edit")
+        expected = {"modelId": "fixture"}
+
+        def managed(route, role, api_config, private, env, root, read_paths, **kwargs):
+            server, failed = role_tools.server(route, role, private, root, read_paths, config=api_config)
+            scope.update(json.loads(Path(server["args"][-1]).read_text()))
+            if provider == "mcode":
+                return [provider], env, private, expected, role_tools.names(role), failed
+            return [provider], env, Path("/private/work"), model, {"save_file", "remove_file"}, failed
+
+        def launch(command, **kwargs):
+            if provider == "codex":
+                scope.update(json.loads((Path(kwargs["cwd"]).parent / "scope.json").read_text()))
+            request = dict(id=1, method="tools/call", params=dict(name="save_file", arguments=saved))
+            with patch.multiple(sys, stdin=io.StringIO(json.dumps(request)), stdout=io.StringIO()):
+                role_tools.serve(scope)
+            self.assertEqual((root / "edited").read_text(), saved["text"])
+            output = kwargs["stdout"]
+            if provider == "codex":
+                item = dict(type="mcp_tool_call", server="scope", tool=tool, id="cancel", status="failed",
+                            arguments=arguments)
+                output.write(json.dumps(dict(type="item.completed", item=item)) + "\n")
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text("Report")
+                codex_reply(output, "Report")
+            elif provider == "mcode":
+                rows = events(expected, "Report")
+                rows[3:3] = [dict(row, item=dict(id="cancel", type="tool_call", toolCall=dict(
+                    name=f"mcp__scope__{tool}", status=status, arguments=arguments)))
+                    for row, status in zip(rows[3:5], (1, 3))]
+                output.buffer.write(stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)]))
+            else:
+                params = dict(ServerName="scope", ToolName=tool, Arguments=arguments)
+                call = dict(step_type="tool", step_index=1, state="ACTIVE", tool_name="call_mcp_tool",
+                            tool_info=dict(name="call_mcp_tool", parameters=params))
+                answer = dict(step_type="agent_response", step_index=2, state="DONE")
+                result = dict(status="SUCCESS", response="Report", num_turns=1, usage=USAGE)
+                output.buffer.write(agy_events(steps=[call, dict(call, state="ERROR"), answer], result=result).read())
+            return unittest.mock.Mock(returncode=0)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(agy_launch, "managed", side_effect=managed),
+              patch.object(mcode_launch, "managed", side_effect=managed),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for provider, model in (("codex", "fixture"), ("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
+                route = dict(provider=provider, model=model, effort="default", assignment={"writes": ["edited", "other"]})
+                for tool, arguments, uncertain in (("remove_file", {"entry": "edited"}, False),
+                                                   ("save_file", dict(saved, entry="other"), False),
+                                                   ("save_file", dict(saved, entry="dir/../edited"), True)):
+                    with self.subTest(provider=provider, tool=tool, entry=arguments["entry"]):
+                        scope, diagnostics = {}, {}
+                        if uncertain:
+                            with self.assertRaises(runner.ProviderFailure) as caught:
+                                runner.run(route, "worker", root, "brief")
+                            self.assertEqual(caught.exception.category, "denied")
+                        else:
+                            self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Report")
+                            self.assertEqual(diagnostics["provider_tool_issues"],
+                                             [{"category": "operation_failed", "tool": tool}])
+                        self.assertFalse((root / "other").exists())
 
     def test_scoped_worker_timeout_preserves_safe_provider_tool_issues(self):
         """An interrupted exchange can contain tool evidence without a usable worker report."""

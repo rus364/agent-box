@@ -3,7 +3,8 @@ import json
 import re
 
 from .provider_runner import (
-    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata, unverified_denials,
+    HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue,
+    response_metadata, unverified_denials, unverified_write,
 )
 from .role_tools import DIAGNOSTIC_TOOLS, read_only_call
 
@@ -147,7 +148,7 @@ def _scoped_tool(step, allowed):
 
 
 def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None,
-                  diagnostics_only=False, writes_possible=True):
+                  diagnostics_only=False, write_possible=unverified_write):
     """Bind one terminal result to the assigned agent, model and private directory."""
     conversation = result = None
     activity = user_done = initial_error = failed_step = response_done = denial = False
@@ -204,16 +205,16 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                     index = step.get("step_index")
                     name, scoped = (_scoped_tool(step, allowed) if step_type == "tool"
                                     else (step.get("tool_name"), False))
-                    may_have_written = scoped and writes_possible and not read_only_call(
-                        name, step["tool_info"]["parameters"]["Arguments"])
+                    arguments = step["tool_info"]["parameters"]["Arguments"] if scoped else None
+                    signature = (name, read_only_call(name, arguments))
                     if not scoped:
                         note_tool_issue(metadata, "out_of_scope", name)
                         denial = True
                     elif state == "ERROR":
                         note_tool_issue(metadata, "operation_failed", name)
-                        denial |= may_have_written or type(index) is not int
+                        denial |= write_possible(name, arguments) or type(index) is not int
                         if type(index) is int:
-                            denial |= active_tools.pop(index, name) != name
+                            denial |= active_tools.pop(index, signature) != signature
                     elif type(index) is not int or state not in ("ACTIVE", "DONE"):
                         note_tool_issue(metadata, "operation_incomplete", name)
                         denial = True
@@ -223,11 +224,11 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                         if info.get("error") is not None or (isinstance(output, dict)
                                 and (output.get("isError") or output.get("error"))):
                             note_tool_issue(metadata, "operation_failed", name)
-                            denial |= may_have_written
+                            denial |= write_possible(name, arguments)
                         if state == "ACTIVE":
-                            matched = active_tools.setdefault(index, name) == name
+                            matched = active_tools.setdefault(index, signature) == signature
                         else:
-                            matched = active_tools.pop(index, None) == name
+                            matched = active_tools.pop(index, None) == signature
                         if not matched:
                             note_tool_issue(metadata, "operation_incomplete", name)
                             denial = True
@@ -236,9 +237,9 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
             else:
                 invalid("stream", "unrecognized Antigravity event")
     finally:
-        for name in active_tools.values():
+        for name, read_only in active_tools.values():
             note_tool_issue(metadata, "operation_incomplete", name)
-            denial = True
+            denial |= not read_only
     if diagnostics_only:
         return
     if result is None:

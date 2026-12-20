@@ -611,23 +611,79 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
 
         return launch
 
-    def test_tracker_outside_the_binding_remains_a_scope_violation(self):
-        """The CLI knows it did not dispatch, but another project's task is never writable."""
+    def test_bad_tracker_references_leave_no_obligation_under_an_unusable_spelling(self):
+        """A rejected alias or malformed comments lookup must allow a verified canonical edit."""
         from agent_box.tracker.core import Task
+        from agent_box.tracker.github import GitHubAdapter
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "tracker-read").touch()
+            task = Task("42", "p", "title", state="Ready", revision="r", description="before")
+            github = GitHubAdapter("", "", client=Mock(), repository="owner/repo")
             adapter = Mock()
-            adapter.get.return_value = Task("2", "other", "title", state="Ready", revision="r")
             adapter.subtree.return_value = ["p"]
+            adapter.get.side_effect = lambda ref: task if github.issue_ref(ref) == ("owner/repo", 42) else None
+            adapter.context_neighbor.side_effect = github.context_neighbor
+            adapter.comments.return_value = []
+            adapter.comment.return_value = {"id": "73"}
+
+            def update_task(found, fields):
+                found.description = fields["description"]
+                return found
+
+            adapter.update.side_effect = update_task
+            get = dict(action="get", task="42", canonical_id=True)
+            update = dict(action="update", task="42", text="saved", revision="r")
             with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
-                reply, = self.scoped_sync_calls(root, [
-                    ("tracker", dict(action="update", task="2", text="private", revision="r"))])
-            self.assertTrue(reply["isError"])
-            self.assertEqual(role_tools.read_diagnostics(root)[0]["code"], "tracker_outside_scope")
-            self.assertTrue((root / "tool-failed").exists())
-            self.assertFalse((root / "tracker-attempted").exists())
-            adapter.update.assert_not_called()
+                replies = self.scoped_sync_calls(root, [
+                    ("tracker", get), ("tracker", dict(update, task="owner/repo#42")),
+                    ("tracker", dict(action="comments", task="#42"))], source="42")
+                for reply in replies[1:]:
+                    self.assertFalse(reply.get("isError"))
+                    self.assertIn("exact", reply["content"][0]["text"])
+                    self.assertNotIn("42", str(reply))
+                self.assertFalse(list(root.glob("pending-read-*")))
+                self.assertFalse((root / "tracker-attempted").exists())
+                self.assertFalse((root / "tracker-pending").exists())
+                replies = self.scoped_sync_calls(root, [
+                    ("tracker", get), ("tracker", dict(action="comments", task="42")), ("tracker", update),
+                    ("tracker", get), ("tracker", dict(action="comment", task="42", text="verified"))], source="42")
+            self.assertFalse(any(reply.get("isError") for reply in replies))
+            adapter.comments.assert_called_once_with("42")
+            adapter.update.assert_called_once()
+            self.assertEqual(role_tools.sync_evidence(root, str),
+                             {"confirmed_updates": [{"task": "42", "comment": "73"}]})
+            self.assertFalse((root / "tool-failed").exists())
+            self.assertEqual(role_tools.read_diagnostics(root), [])
+
+    def test_tracker_input_category_alone_does_not_prove_a_bad_reference(self):
+        """The CLI also reports I/O errors as input, so a generic error still requires a retry."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            root = Path(tmp)
+            run.return_value = Mock(returncode=2, stderr='{"category":"input","error":"private"}')
+            reply, = self.scoped_sync_calls(root, [("tracker", dict(action="comments", task="42"))])
+            self.assertIn("Retry", reply["content"][0]["text"])
+            self.assertTrue(list(root.glob("pending-read-*")))
+            self.assertEqual(role_tools.read_diagnostics(root)[0]["code"], "tracker_read_failed")
+
+    def test_tracker_outside_the_binding_remains_a_scope_violation(self):
+        """An unassigned or closed task stays protected even when its spelling is also wrong."""
+        from agent_box.tracker.core import Task
+        for project, state, reference in (("other", "Ready", "2"), ("p", "Done", "owner/repo#2")):
+            with self.subTest(reference=reference), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "tracker-read").touch()
+                adapter = Mock()
+                adapter.get.return_value = Task("2", project, "title", state=state, revision="r")
+                adapter.subtree.return_value = ["p"]
+                with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
+                    reply, = self.scoped_sync_calls(root, [
+                        ("tracker", dict(action="update", task=reference, text="private", revision="r"))])
+                self.assertTrue(reply["isError"])
+                self.assertEqual(role_tools.read_diagnostics(root)[0]["code"], "tracker_outside_scope")
+                self.assertTrue((root / "tool-failed").exists())
+                self.assertFalse((root / "tracker-attempted").exists())
+                adapter.update.assert_not_called()
 
     def test_sync_distinguishes_local_update_refusals_from_lost_adapter_replies(self):
         """Only a possible write requires a readback, even when the error messages are identical."""
@@ -784,10 +840,9 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         task = Task("1", "p", "child", parent="42", revision="r")
         adapter = Mock()
         adapter.subtree.return_value = ["p"]
-        adapter.get.side_effect = lambda ref: task if ref == "1" else Task(ref, "p", "parent")
+        adapter.get.side_effect = lambda ref: task if ref in ("1", "#1") else Task(ref, "p", "parent")
         with patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")):
-            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="42"), \
-                    patch.object(adapter, "get", return_value=task), self.assertRaisesRegex(AgentBoxError, "canonical"):
+            with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="42"), self.assertRaisesRegex(AgentBoxError, "canonical"):
                 cli.dispatch(cli.parser().parse_args(["comment", "#1", "--file", "-"]))
             for scope, state, allowed in (("42", "Ready", True), ("", "Ready", True), ("2", "Ready", False),
                                           ("42", "Done", False), ("", "Unknown", False)):

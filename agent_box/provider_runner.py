@@ -1131,7 +1131,13 @@ def codex_initial_rejection(stream):
         return
 
 
-def codex_usage(stream, *, scope_tools=None, writes_possible=True):
+def unverified_write(name, arguments):
+    """Without server receipts a failed write may have reached its destination."""
+    from .role_tools import read_only_call
+    return not read_only_call(name, arguments)
+
+
+def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     """The final text omits both turn counters and client-side tool failures."""
     from .role_tools import read_only_call
 
@@ -1145,7 +1151,8 @@ def codex_usage(stream, *, scope_tools=None, writes_possible=True):
         if (scope_tools is not None and kind in ("item.started", "item.completed")
                 and isinstance(item, dict) and item.get("type") == "mcp_tool_call"):
             index, name = item.get("id"), item.get("tool")
-            if kind == "item.completed" and isinstance(index, str) and active.pop(index, name) != name:
+            if (kind == "item.completed" and isinstance(index, str) and index in active
+                    and active.pop(index)[0] != name):
                 note_tool_issue(issues, "operation_incomplete")
                 scope_failed = True
             if item.get("server") != "scope" or isinstance(name, str) and f"mcp__scope__{name}" not in scope_tools:
@@ -1155,10 +1162,13 @@ def codex_usage(stream, *, scope_tools=None, writes_possible=True):
                 note_tool_issue(issues, "operation_incomplete")
                 scope_failed = True
             elif kind == "item.started":
-                active[index] = name
+                if index in active:
+                    note_tool_issue(issues, "operation_incomplete", name)
+                    scope_failed = True
+                active[index] = (name, read_only_call(name, item.get("arguments")))
             elif item.get("status") == "failed" or _codex_tool_error(item):
                 note_tool_issue(issues, "operation_failed", name)
-                scope_failed |= writes_possible and not read_only_call(name, item.get("arguments"))
+                scope_failed |= write_possible(name, item.get("arguments"))
         if event.get("type") != "turn.completed":
             continue
         usage = response_metadata(event)["usage"] or {}
@@ -1170,10 +1180,13 @@ def codex_usage(stream, *, scope_tools=None, writes_possible=True):
     if not complete:
         totals.pop("total_tokens", None)
     counters = response_metadata({"usage": totals or None})
-    for name in active.values():
+    for name, read_only in active.values():
         note_tool_issue(issues, "operation_incomplete", name)
+        scope_failed |= not read_only
     if issues:
-        counters.update(scope_failed=scope_failed or bool(active), **issues)
+        counters.update(scope_failed=scope_failed, **issues)
+        if active and not scope_failed:
+            counters["incomplete_read"] = True
     return counters
 
 
@@ -1784,24 +1797,29 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                             if on_sync_checkpoint and evidence:
                                 on_sync_checkpoint(evidence)
                 denial = None
-                writes_possible = False
-                if scoped and role == "worker":
-                    with os.scandir(private) as entries:
-                        for entry in entries:
-                            if entry.name == "file-attempted":
-                                writes_possible = True
-                            elif entry.name.startswith("file-pending-"):
-                                writes_possible = True
-                                denial = "Managed file operation did not complete; inspect effects"
-                elif scoped and role == "sync":
-                    writes_possible = not sync_read_only()
+                tracker_writes = scoped and role == "sync" and not sync_read_only()
+                file_attempts = role_tools.worker_attempts(private) if scoped and role == "worker" else {}
+                if file_attempts is None:
+                    denial = "Managed file operation did not complete; inspect effects"
+
+                def write_possible(name, arguments):
+                    if file_attempts is None:
+                        return unverified_write(name, arguments)
+                    if keys := file_attempts.get(name):
+                        # Missing arguments cannot distinguish two edits by the same tool.
+                        key = role_tools.file_write_key(Path(root), name, arguments)
+                        return key is None or key in keys
+                    return tracker_writes and unverified_write(name, arguments)
+
                 if route["provider"] == "codex":
-                    counters = codex_usage(stdout.buffer, scope_tools=scope_tools, writes_possible=writes_possible)
+                    counters = codex_usage(stdout.buffer, scope_tools=scope_tools, write_possible=write_possible)
                     metadata["usage"] = counters["usage"]
                     if issues := counters.get("provider_tool_issues"):
                         metadata["provider_tool_issues"] = issues
                     if counters.get("scope_failed"):
                         denial = "Codex reported a scoped tool failure; inspect effects"
+                    elif counters.get("incomplete_read") and not denial:
+                        invalid("stream", "Codex did not complete a scoped read")
                 if (route["provider"] == "codex" and not denial and process.returncode > 0
                         and (json_reply or not result.exists() or not result.stat().st_size)):
                     category = codex_initial_rejection(stdout.buffer)
@@ -1814,11 +1832,11 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                 if mini:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
-                                           on_denied_report=checkpoint_report, writes_possible=writes_possible)
+                                           on_denied_report=checkpoint_report, write_possible=write_possible)
                 elif antigravity:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, error, expected, cwd, allowed,
-                                           metadata, on_denied_report=checkpoint_report, writes_possible=writes_possible)
+                                           metadata, on_denied_report=checkpoint_report, write_possible=write_possible)
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -1866,7 +1884,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     # Plan sync retains malformed reports with their format diagnostic.
                     with contextlib.suppress(AgentBoxError):
                         status = outcome(report)
-                    if status in (None, "ERROR") and not writes_possible:
+                    if status in (None, "ERROR") and not tracker_writes:
                         if status is None:
                             invalid("response", "invalid plan sync report before tracker writes")
                         raise ProviderFailure("Sync reported an error before tracker writes",
@@ -1875,7 +1893,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
                     if status != "ERROR" and any(private.glob("pending-read-*")):
                         note_tool_issue(metadata, "operation_incomplete", "tracker")
                         raise ProviderFailure("Unresolved tracker read; inspect effects",
-                                              "denied" if writes_possible else "provider-error",
+                                              "denied" if tracker_writes else "provider-error",
                                               reason="unresolved tracker read")
                     if route.get("assignment", {}).get("source") and status in ("UPDATED", "UNCHANGED") and (
                             any(private.glob("journal-*")) or not (private / "tracker-read").exists()

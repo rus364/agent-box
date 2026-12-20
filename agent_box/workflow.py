@@ -1846,6 +1846,9 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                               "Correct the candidate settings before rerunning." if before_work else None)
             if role == "sync":
                 if exc.sync_read_only and not before_work:
+                    if exc.category in ("configuration", "unsupported"):
+                        raise NoSyncProvider(f"Managed sync failed ({exc.category}). "
+                                             "Correct the candidate settings before rerunning.", failures) from None
                     continue
                 if not before_work:
                     raise ProviderFailures("The sync agent may have written tasks; inspect before retrying", failures) from None

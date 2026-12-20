@@ -813,9 +813,12 @@ def tracker(root, config, args, work_fds=()):
                     detail = json.loads(result.stderr)
                 except ValueError:
                     detail = None
-                if (action in ("get", "comments") and isinstance(detail, dict)
-                        and detail.get("category") == "not-found"):
-                    return "Not found"
+                bad_reference = isinstance(detail, dict) and detail.get("invalid_reference") is True
+                if action in ("get", "comments") and isinstance(detail, dict):
+                    if bad_reference:
+                        return "Use get with a task reference, then retry with its exact ID."
+                    if detail.get("category") == "not-found":
+                        return "Not found"
                 if (action == "comment" and source and isinstance(detail, dict)
                         and detail.get("description_conflict") is True):
                     failed.with_name("pending-read-conflict-" + journal.name).touch()
@@ -827,7 +830,7 @@ def tracker(root, config, args, work_fds=()):
                 # a fresh canonical read before allowing another write.
                 if (action in ("comment", "update") and isinstance(detail, dict)
                         and detail.get("write_dispatched") is False):
-                    if source and not detail.get("outside_sync_scope"):
+                    if source and not bad_reference and not detail.get("outside_sync_scope"):
                         failed.with_name("pending-read-refused-" + journal.name).touch()
                     # A refused first request has no effects. A later
                     # refusal cannot retract an earlier dispatched write.
@@ -836,6 +839,8 @@ def tracker(root, config, args, work_fds=()):
                     failed.with_name("tracker-pending").unlink()
                     if detail.get("outside_sync_scope"):
                         raise ScopeRejection("tracker_outside_scope")
+                    if bad_reference:
+                        return "Use the exact task ID returned by get."
                     diagnostic("tracker_write_refused")
                     if source:
                         return (f"Tracker refused {action} before dispatch. Reread the task with canonical_id=true "
@@ -1506,8 +1511,20 @@ def reading_delivered(private, reading):
     return not reading["changes"] or all((private / name).exists() for name in ("read-inventory", "read-patch"))
 
 
+def file_write_key(root, name, arguments):
+    """Keep destinations comparable across provider events without recording paths or file contents."""
+    fields = ("entry", "destination") if name == "move_file" else ("entry",)
+    if not isinstance(arguments, dict):
+        return None
+    try:
+        paths = [str(request_target(root, arguments.get(key))) for key in fields]
+    except (RequestHint, ScopeRejection):
+        return None
+    return hashlib.sha256(json.dumps(paths).encode()).hexdigest()
+
+
 @contextlib.contextmanager
-def worker_write(failed):
+def worker_write(failed, root, name, arguments):
     """Distinguish a client refusal from a lost reply, even across server restarts."""
     pending = failed.with_name("file-pending-" + secrets.token_hex(16))
     pending.touch(exist_ok=False)
@@ -1517,7 +1534,24 @@ def worker_write(failed):
         pending.unlink()
         raise
     else:
-        pending.replace(failed.with_name("file-attempted"))
+        key = file_write_key(root, name, arguments)
+        pending.replace(failed.with_name(f"file-attempted-{name}-{key}"))
+
+
+def worker_attempts(private):
+    """After shutdown, pending or damaged receipts leave the worker's effects uncertain."""
+    attempts = {}
+    with os.scandir(private) as entries:
+        for entry in entries:
+            if entry.name.startswith("file-pending-"):
+                return None
+            if entry.name.startswith("file-attempted"):
+                tool, _, key = entry.name.removeprefix("file-attempted-").partition("-")
+                if (tool not in FILE_DIAGNOSTIC_TOOLS or read_only_call(tool)
+                        or not re.fullmatch("[a-f0-9]{64}", key) or not entry.is_file(follow_symlinks=False)):
+                    return None
+                attempts.setdefault(tool, set()).add(key)
+    return attempts
 
 
 def serve(config, work_fds=()):
@@ -1592,7 +1626,7 @@ def serve(config, work_fds=()):
                         role == "reviewer" and evidence and target.parent in (paths[0], paths[0] / NAV_DIR)
                         or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
                     private = Path(config["failed"]).parent
-                    with worker_write(failed) if name != "inspect_path" else contextlib.nullcontext():
+                    with worker_write(failed, root, name, args) if name != "inspect_path" else contextlib.nullcontext():
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
                                            with_source=track, patch_receipt=private / "read-patch",
