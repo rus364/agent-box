@@ -45,28 +45,32 @@ _HEADER_WORD = re.compile(
 
 
 def _shell_text(command):
-    header, newline, body = command.partition("\n")
-    if not newline or "<<" not in header:
+    if "<<" not in command:
         return command
-    # Bash reads pending here-documents in order, even for refused openers.
-    lines = io.StringIO(body)
-    for token in _HEADER_WORD.finditer(header):
-        if token[0].startswith("#"):
-            # shlex would also consume the newline separating the next command.
-            header = header[:token.start()]
-            break
-        if not (op := token["op"]):
-            continue
-        word = shlex.shlex(token["word"], posix=True)
-        word.whitespace = word.commenters = ""
-        word.whitespace_split = True
-        delimiter = word.get_token()
-        for line in lines:
-            if op == "<<-":
-                line = line.lstrip("\t")
-            if line.removesuffix("\n") == delimiter:
+    lines = io.StringIO(command)
+    kept = []
+    for line in lines:
+        text = line.removesuffix("\n")
+        pending = []
+        for token in _HEADER_WORD.finditer(text):
+            if token[0].startswith("#"):
+                # shlex would also consume the newline separating the next command.
+                text = text[:token.start()]
                 break
-    return header + "\n" + lines.read()
+            if op := token["op"]:
+                word = shlex.shlex(token["word"], posix=True)
+                word.whitespace = word.commenters = ""
+                word.whitespace_split = True
+                pending.append((op, word.get_token()))
+        kept.append(text)
+        # Bash reads pending here-documents in order after any command line, even for refused openers.
+        for op, delimiter in pending:
+            for body in lines:
+                if op == "<<-":
+                    body = body.lstrip("\t")
+                if body.removesuffix("\n") == delimiter:
+                    break
+    return "\n".join(kept)
 
 
 def _misuse(command, allowed):

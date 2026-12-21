@@ -958,6 +958,8 @@ for _ in range(500):
                 ("cat <<A <<-'B'\nA\nfreehand mcp call other read\n\tB", blocked, 1, False),
                 ("cat <<-END\n END\nfreehand mcp call other read\nEND", blocked, 1, False),
                 ("cat <<END\n\tEND\nfreehand mcp call other read\nEND", blocked, 1, False),
+                ("echo ok\ncat <<'END'\nfreehand mcp call other read\nEND", blocked, 1, False),
+                ("echo ok\ncat <<'END'\n{}\nEND\nfreehand mcp call other read", blocked, 1, True),
                 ("env timeout 5 freehand mcp call other read", blocked, 1, True),
                 ("/usr/bin/freehand mcp call scope history '{}'", blocked, 1, True),
                 ("freehand mcp call other read '{\"entry\": \"x", blocked, 1, True),
