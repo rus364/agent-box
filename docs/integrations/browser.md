@@ -136,8 +136,10 @@ the whole MCP path. A registration listing alone is not that functional test.
   the workspace's existing explicit network configuration.
 - **Upload not found:** move it into the project/shared mount. A workspace-only
   `/tmp` path is not a host bind source.
-- **Broker unavailable:** restart the agent session; its private broker log is
-  beside its output directory. An agent cannot reconnect to another session's
+- **Broker unavailable:** restart the agent session. Its private broker log is
+  beside its output directory, except for host Freehand sessions, which keep
+  `broker.log` under `runtime/host-sessions/<workspace>/browser/<session>/` in
+  the agent-box state directory. An agent cannot reconnect to another session's
   browser by requesting an arbitrary host command.
 - **Package changed while a workspace is running:** finish/stop and relaunch to
   adopt the new immutable runtime. Existing sessions are not rewritten.
