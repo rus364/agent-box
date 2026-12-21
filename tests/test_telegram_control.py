@@ -772,6 +772,18 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"replacement")
         self.assertEqual(self.two.queued.value, "other")
 
+    def test_antigravity_stays_blocked_until_its_own_resume_event(self):
+        """Antigravity reports resumption itself; a pane that hides its dialog from the parser must not reopen the queue."""
+        self.bot.selected = self.one
+        self.one.origin = replace(self.one.origin, agent="agy")
+        self.advance("started")
+        self.advance("terminal-input")
+        with mock.patch.object(control, "capture", return_value=(self.screen(), b">")):
+            self.handle("while blocked")
+        self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
+        self.assertEqual(self.requests("sendMessage")[-1]["text"], control.DIALOG)
+        self.assertIsNone(self.one.queued)
+
     def test_local_claude_and_minimax_answers_reopen_the_queue_until_stop(self):
         """A local answer has no resume hook. Only the same dialog's disappearance can reopen the queue."""
         self.bot.selected = self.one
@@ -960,7 +972,9 @@ class TelegramControlTests(unittest.TestCase):
         for raw, reason in (
             ("────\n❯ Explain this output\n  ❯\n────", control.DRAFT),
             ("────\n❯\n  continuation\n  ❯\n────", control.DRAFT),
-            ("❯ Explain this output\n  ❯\n────", control.UNSURE),
+            ("❯ Explain this output\n  ❯\n────", control.DRAFT),
+            # A prompt frame typed into the draft is indented; only Claude's own frame is flush.
+            ("────\n❯ Explain this output\n  ────\n  ❯\n  ────\n────", control.DRAFT),
             ("❯\n────", control.UNSURE),
             ("────\n❯", control.UNSURE),
             ("────\n\n❯\n────", control.UNSURE),

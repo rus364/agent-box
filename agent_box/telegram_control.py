@@ -157,16 +157,21 @@ def input_refusal(agent, screen, raw, value):
     lines = "\n".join("".join(" " if _placeholder(style) else char for char, style in cells).rstrip()
                       for cells in styled_lines(raw)).rstrip().split("\n")
     markers = tuple(_PROMPTS.get(agent, ""))
+    # Claude draws its prompt and rules from the first column and indents draft
+    # lines, so a prompt frame typed into a draft cannot pose as the editor.
+    flush = agent == "claude"
     row = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 7), -1)
-                if lines[i].lstrip().startswith(markers)), None)
+                if (lines[i] if flush else lines[i].lstrip()).startswith(markers)), None)
 
     # A dialog can replace the composer. Otherwise ignore menu words in the transcript.
     start = None
     if row is not None:
         top = 0 if agent == "claude" else max(0, row - 6)
-        upper = next((i for i in reversed(range(top, row)) if _RULE.fullmatch(visible[i])), None)
+        upper = next((i for i in reversed(range(top, row))
+                      if _RULE.fullmatch(visible[i]) and not (flush and visible[i][:1].isspace())), None)
         if agent == "claude":
-            lower = next((i for i in range(row + 1, len(visible)) if _RULE.fullmatch(visible[i])), None)
+            lower = next((i for i in range(row + 1, len(visible))
+                          if _RULE.fullmatch(visible[i]) and not visible[i][:1].isspace()), None)
             if upper is not None and lower is not None:
                 start = upper + 1
         elif int(screen.fields["cursor_y"]) == row:
@@ -779,9 +784,11 @@ class Bot:
             if entry.generation != generation:
                 reason = reason or "The turn changed. Please resend."
             # Claude and MiniMax have no resume hook. Only these results reached the pane's menu check.
-            if not reason and entry.turn is Turn.DIALOG and refusal in ("", DRAFT, UNSURE):
+            # Antigravity reports its own resumption, so its blocked state stands.
+            if (not reason and entry.turn is Turn.DIALOG and entry.origin.agent != "agy"
+                    and refusal in ("", DRAFT, UNSURE)):
                 self.service.advance_locked(entry, "resumed")
-            reason = reason or refusal
+            reason = reason or (DIALOG if entry.turn is Turn.DIALOG else refusal)
             if not reason:
                 busy = entry.turn is Turn.BUSY
                 self.drop_locked(entry, "Replaced by newer text.")
