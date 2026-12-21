@@ -481,6 +481,7 @@ class Bot:
                     updates = self._get_updates(offset, limit=20, timeout=0)
                 else:
                     updates = self._get_updates(offset, limit=8, timeout=4)
+                received = time.time()
 
                 # A failed final confirmation must not hold the bot token indefinitely.
                 if updates is not None or closing:
@@ -518,7 +519,7 @@ class Bot:
                         discarded = discarded or (self.authorized_callback(query) if isinstance(query, dict)
                                                   else self.authorized_message(update.get("message")))
                     else:
-                        self.handle(update, started=started)
+                        self.handle(update, started=started, received=received)
         finally:
             with self.service.lock:
                 self.connected = False
@@ -538,7 +539,7 @@ class Bot:
         return (isinstance(message, dict) and self.authorized(message.get("chat"), message.get("from"))
                 and not message.get("sender_chat") and not message.get("forward_origin"))
 
-    def handle(self, update, *, started):
+    def handle(self, update, *, started, received=None):
         with self.service.lock:
             # A last pane may have closed during getUpdates. Conflicting grants
             # still suspend all responses until there is a single identity.
@@ -553,7 +554,8 @@ class Bot:
         if not self.authorized_message(message):
             return
         date, value = message.get("date"), message.get("text")
-        now = time.time()
+        # Age counts to the fetch: slow uploads earlier in a batch must not expire later commands.
+        now = time.time() if received is None else received
         if type(date) is not int or not max(started, now - UPDATE_AGE) <= date <= now + 5:
             return
         message_id = message.get("message_id")

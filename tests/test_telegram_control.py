@@ -1125,6 +1125,12 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertIn("Input is unavailable", body["caption"])
                 self.assertIs(self.bot.receipts[71].entry, self.one)
 
+    def test_command_age_counts_to_its_fetch_not_to_a_slow_batch(self):
+        """Screen uploads earlier in a batch can take minutes; a fresh command must still get its answer."""
+        fetched = time.time() - 200
+        self.bot.handle(self.update("/help", date=int(fetched) - 10), started=0, received=fetched)
+        self.assertEqual(self.api.call_args.args[2]["text"], control.HELP)
+
     def test_screen_offers_text_only_when_the_pane_accepts_it(self):
         """Copy mode or disabled input refuses a later reply, so the caption must not invite one."""
         self.bot.selected = self.one

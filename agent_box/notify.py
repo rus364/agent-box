@@ -703,6 +703,10 @@ def notify_claude() -> None:
         tasks = obj.get("background_tasks")
         if not isinstance(tasks, list) or not tasks:
             emit("claude", project, "finished", obj.get("last_assistant_message"))
+        else:
+            # Background work keeps the notice for the final Stop, but the prompt
+            # is idle now and queued Telegram text may go in.
+            _turn_boundary("claude", "stopped")
     elif event == "StopFailure":
         detail = str(obj.get("message") or obj.get("error") or "Claude stopped because of an API error.")
         emit("claude", project, "failed", detail)
