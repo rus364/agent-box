@@ -1014,6 +1014,23 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertEqual(json.loads(hook.recv(1024)), expected)
                 self.assertEqual(hook.recv(1), b"")
 
+    def test_reserved_prefixes_never_answer_a_native_question(self):
+        """`!` and padded `/` replies stay commands; submitting them would consume Claude's request."""
+        hook, peer = socket.socketpair()
+        with hook, peer:
+            peer.settimeout(0.5)
+            prompt = notify_service.Prompt(peer, "native-input", time.monotonic() + 20)
+            self.one.prompt = prompt
+            self.receipt(self.one, 61, prompt=prompt)
+            with mock.patch.object(control, "pane_fields", return_value={"live": "1"}):
+                for value in ("!help", "  /deny"):
+                    self.handle(value, reply=61)
+                    self.assertIn("text answer", self.api.call_args.args[2]["text"])
+            self.assertIs(self.one.prompt, prompt)
+            hook.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                hook.recv(1)
+
     def test_provider_remote_sessions_keep_screens_and_native_decisions_without_text(self):
         """A phone turn may have no terminal activity for the completion guard to detect."""
         self.one.origin = replace(self.one.origin, provider_remote=True)

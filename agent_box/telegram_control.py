@@ -339,7 +339,8 @@ class Bot:
                     continue
                 elif initializing:
                     started = int(time.time())
-                    updates = self._get_updates(offset, limit=100, timeout=0)
+                    # Twenty maximal messages stay well under bot_request's 1 MiB response cap.
+                    updates = self._get_updates(offset, limit=20, timeout=0)
                 else:
                     updates = self._get_updates(offset, limit=8, timeout=4)
 
@@ -731,7 +732,7 @@ class Bot:
                 self.say("Tap an option on the question to answer Claude.")
                 return
             value = prompt.choices[value]
-        elif value.startswith("/") or len(value) > 1000:
+        elif value.lstrip().startswith(("/", "!")) or len(value) > 1000:
             self.say("Reply with a text answer to this question.")
             return
         entry = receipt.entry
