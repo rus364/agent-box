@@ -36,6 +36,7 @@ TELEGRAM_HOST = "api.telegram.org"
 # Bot API limits: sendMessage text is 1-4096 characters after entity parsing;
 # sendRichMessage accepts up to 32768 UTF-8 characters in the rich text.
 TELEGRAM_TEXT_LIMIT = 4096
+NOTICE_DETAIL_LIMIT = 1000
 TELEGRAM_RICH_TEXT_LIMIT = 32768
 # A notification should remain a concise signal, not a burst of rich-message
 # requests that can hit Telegram rate limits or duplicate a later fallback.
@@ -165,7 +166,8 @@ def telegram_install_menu(credentials, *, proxy):
             raise AgentBoxError("Could not read Telegram commands. The menu was left unchanged.")
         if commands:
             break
-    merged = {item["command"]: item["description"] for item in commands}
+    merged = {item["command"]: item["description"] for item in commands
+              if item["command"] not in {"send", "allow", "deny"}}
     for command, description in (
         ("sessions", "List live agent-box sessions"),
         ("status", "Check the selected session"),
@@ -614,7 +616,9 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
 
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
-    "native-permission": ("🔐", "Reply /allow or /deny to decide this Claude request, or tap Deny"),
+    "native-permission": ("🔐", "Tap Allow or Deny for this Claude request. Reply /allow or /deny to decide by text."),
+    "native-question": ("💬", "Choose an answer for Claude"),
+    "terminal-question": ("💬", "Claude is asking a question in the terminal"),
     "native-input": ("💬", "Reply with an answer to this Claude question"),
     "terminal-permission": ("🔐", "Permission required in the terminal"),
     "input": ("💬", "Waiting for input"),
@@ -637,14 +641,16 @@ def _render_event(agent, project, kind, detail):
         _telegram_report_notice(agent, project, "Turn finished", "Full report was too large for bounded Telegram delivery.")
     else:
         icon, title = NOTICE_KINDS[kind]
-        telegram_send(telegram_notice(icon, agent, project, title, detail[:1000]))
+        telegram_send(telegram_notice(icon, agent, project, title, detail[:NOTICE_DETAIL_LIMIT]))
 
 
-def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None):
+def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None, choices=None):
     marker = _delivery.set((credentials, proxy))
     buttons = [("Screen", "screen")]
     if kind == "native-permission":
-        buttons.append(("Deny", "deny"))
+        buttons.extend((("Allow", "allow"), ("Deny", "deny")))
+    elif kind == "native-question" and choices:
+        buttons.extend((label, data) for data, label in choices.items())
     controls = _message_controls.set((receipt, inline_keyboard(*buttons) if receipt else None))
     try:
         _render_event(agent, display_project or origin.project, kind, detail)
@@ -671,7 +677,7 @@ def notify_claude() -> None:
     event = obj.get("hook_event_name")
     kind = obj.get("notification_type")
     project = notify_project(str(obj.get("cwd") or ""))
-    if event in {"PermissionRequest", "Elicitation"}:
+    if event in {"PermissionRequest", "Elicitation", "PreToolUse"}:
         _claude_prompt(event, obj)
     elif event == "Notification":
         # These notifications correspond to visible prompts. PermissionRequest
@@ -689,9 +695,57 @@ def notify_claude() -> None:
         emit("claude", project, "failed", detail)
 
 
+def question_notice(question):
+    """Only offer choices that one tap can answer completely and unambiguously."""
+    if not isinstance(question, dict) or question.get("multiSelect") is not False:
+        return "", ()
+    title, options = question.get("question"), question.get("options")
+    # Leave one of Telegram's 100 keyboard buttons for Screen.
+    if (not isinstance(title, str) or not title.strip() or not isinstance(options, list)
+            or not 1 <= len(options) <= 99):
+        return "", ()
+    labels = []
+    lines = [title]
+    for option in options:
+        if not isinstance(option, dict):
+            return "", ()
+        label, description = option.get("label"), option.get("description", "")
+        if (not isinstance(label, str) or not label.strip() or not label.isprintable()
+                or label in labels or not isinstance(description, str)):
+            return "", ()
+        labels.append(label)
+        lines.append(f"{label} — {description}" if description else label)
+    detail = "\n".join(lines)
+    if len(detail) > NOTICE_DETAIL_LIMIT:
+        return "", ()
+    return detail, tuple(labels)
+
+
+def _claude_question(route, tool_input):
+    if not isinstance(tool_input, dict) or tool_input.get("answers"):
+        return
+    questions = tool_input.get("questions")
+    if not isinstance(questions, list) or not questions:
+        return
+    question = questions[0] if len(questions) == 1 else None
+    _, options = question_notice(question)
+    # A terminal-only notice also needs a control grant. The host declines
+    # the wait when no complete answer can be offered.
+    result = notify_service.submit_prompt(route, "native-question", question if options else {})
+    if result in options:
+        updated = {**tool_input, "answers": {question["question"]: result}}
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": updated,
+        }}))
+
+
 def _claude_prompt(event, obj):
     route = notify_service.route_environment(os.environ)
     if not route or route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX):
+        return
+    if event == "PreToolUse":
+        if obj.get("tool_name") == "AskUserQuestion":
+            _claude_question(route, obj.get("tool_input"))
         return
     if event == "PermissionRequest":
         tool = obj.get("tool_name")
@@ -960,8 +1014,8 @@ def reconcile_claude_notify_hooks(settings, enabled, path, report, *, control=Fa
     ):
         changed = reconcile_exact_hook(settings, event, hook_entry(matcher), install,
                                        path, report, "Claude") or changed
-    for event in ("PermissionRequest", "Elicitation"):
-        entry = hook_entry()
+    for event, matcher in (("PermissionRequest", None), ("Elicitation", None), ("PreToolUse", "AskUserQuestion")):
+        entry = hook_entry(matcher)
         entry["hooks"][0]["timeout"] = notify_service.PROMPT_TIMEOUT + 2
         changed = reconcile_exact_hook(settings, event, entry, enabled and control,
                                        path, report, "Claude") or changed

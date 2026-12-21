@@ -33,7 +33,11 @@ EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
 TARGET_PROBE_GRACE = 60
 PROMPT_TIMEOUT = 35
-TERMINAL_PROMPTS = {"native-permission": "terminal-permission", "native-input": "terminal-input"}
+TERMINAL_PROMPTS = {
+    "native-permission": "terminal-permission",
+    "native-input": "terminal-input",
+    "native-question": "terminal-question",
+}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
@@ -75,6 +79,7 @@ class Prompt:
     kind: str
     deadline: float
     queued: bool = True
+    choices: dict[str, str] = field(default_factory=dict, repr=False)
 
     def pending(self):
         if time.monotonic() >= self.deadline:
@@ -340,7 +345,7 @@ class Service:
         self.bots = {}
 
     def receive_events(self, listener):
-        from .notify import NOTICE_KINDS
+        from .notify import NOTICE_KINDS, question_notice
 
         while not self.stopped.is_set():
             try:
@@ -350,10 +355,17 @@ class Service:
             with peer, suppress(OSError, ValueError, RecursionError, Full):
                 event = _read_event(peer)
                 if not (isinstance(event, list) and len(event) in (4, 5)
-                        and all(isinstance(item, str) for item in event)):
+                        and all(isinstance(item, str) for item in event[:3] + event[4:])):
                     continue
                 token, agent, kind, detail, *project = event
                 if agent not in AGENTS or kind not in NOTICE_KINDS:
+                    continue
+                options = ()
+                if kind == "native-question":
+                    if not isinstance(detail, dict):
+                        continue
+                    detail, options = question_notice(detail)
+                elif not isinstance(detail, str):
                     continue
                 registered_token = token.removesuffix(INHERITED_ROUTE_SUFFIX)
                 with self.lock:
@@ -396,9 +408,14 @@ class Service:
                                 entry.generation = generation
                                 entry.prompt_overlap = True
                                 continue
-                        if native:
+                        if kind == "native-question" and not options:
+                            # Queue a Screen notice, but close the hook socket without
+                            # acknowledging a wait so Claude can open its menu now.
+                            kind = "terminal-question"
+                        elif native:
                             peer.sendall(b"1")
-                            prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT)
+                            choices = {f"choice:{i}": label for i, label in enumerate(options)}
+                            prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT, choices=choices)
                         try:
                             self.deliveries.put_nowait((entry, agent, kind, detail, display_project, generation, prompt, received))
                         except Full:
@@ -437,7 +454,8 @@ class Service:
                             receipt = self.notice_receipt(entry, kind, generation, None, received)
                     self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials,
                                  proxy=entry.proxy, display_project=display_project,
-                                 **({"receipt": receipt} if receipt else {}))
+                                 **({"receipt": receipt} if receipt else {}),
+                                 **({"choices": prompt.choices} if kind == "native-question" else {}))
             finally:
                 if prompt is not None:
                     with self.lock:

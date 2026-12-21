@@ -2,7 +2,9 @@
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 import html
+import io
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -202,6 +204,67 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(offsets, [-1, 0, -1])
         handle.assert_not_called()
 
+    def test_commands_explain_the_missing_step_without_injecting_text(self):
+        """Unquoted text and reply commands cannot infer a target from the selected pane."""
+        with mock.patch.object(control, "capture") as capture, mock.patch.object(control, "send_text") as send:
+            for selected in (None, self.one):
+                self.bot.selected = selected
+                for value, hint in (
+                    ("/send", "reply to the text preview"),
+                    ("/allow", "reply to the Claude permission notice"),
+                    ("/deny", "reply to the Claude permission notice"),
+                    ("/select", "/select ID"), ("/select bad", "unavailable"),
+                    ("/status extra", "without arguments"), ("/screen extra", "without arguments"),
+                    ("/help extra", "without arguments"), ("/unknown", "Unknown command"),
+                    ("unquoted text", "Reply to a notice"), ("/start", "/sessions"),
+                ):
+                    with self.subTest(selected=bool(selected), value=value):
+                        self.api.reset_mock()
+                        self.handle(value)
+                        self.api.assert_called_once()
+                        text = self.api.call_args.args[2]["text"]
+                        self.assertIn(hint, text)
+                        self.assertLess(len(text), 120)
+            self.handle("/help")
+            self.assertEqual(self.api.call_args.args[2]["text"], control.HELP)
+            capture.assert_not_called()
+            send.assert_not_called()
+
+    def test_selection_and_live_session_errors_do_not_silently_retarget(self):
+        """A stale selection differs from a missing one, even during the last poll."""
+        with mock.patch.object(control, "capture") as capture, mock.patch.object(control, "pane_fields") as probe:
+            for command in ("/status", "/screen"):
+                self.handle(command)
+                self.assertIn("No session selected", self.api.call_args.args[2]["text"])
+            self.bot.selected = self.one
+            self.receipt(self.one, 40)
+            self.service._drop_registration("one")
+            for command in ("/status", "/screen"):
+                self.handle(command)
+                self.assertIn("unavailable", self.api.call_args.args[2]["text"])
+            for data in ("screen", "send", "allow", "deny", "choice:0"):
+                self.press(data, 40)
+                self.assertIn("expired", self.api.call_args.args[2]["text"])
+            self.press("obsolete", 40)
+            self.assertIn("Unknown button", self.api.call_args.args[2]["text"])
+            self.press("screen", 40, date=0)
+            self.assertIn("unavailable", self.api.call_args.args[2]["text"])
+
+            self.service._drop_registration("two")
+            for command in ("/sessions", "/select abc", "/status", "/screen", "some text"):
+                self.api.reset_mock()
+                self.handle(command)
+                self.api.assert_called_once()
+                self.assertIn("No live sessions", self.api.call_args.args[2]["text"])
+            for data in ("select:abc", "screen", "send", "allow", "deny", "choice:0"):
+                self.api.reset_mock()
+                self.press(data, 40)
+                self.assertEqual([call.args[1] for call in self.api.call_args_list],
+                                 ["answerCallbackQuery", "sendMessage"])
+                self.assertIn("No live sessions", self.api.call_args.args[2]["text"])
+            capture.assert_not_called()
+            probe.assert_not_called()
+
     def test_sessions_pages_are_bounded_and_list_targets_that_can_be_selected(self):
         """Paging exposes sessions beyond the first twenty without probing every pane."""
         entries = [self.one, self.two, *(self.registration(str(i)) for i in range(3, 22))]
@@ -267,9 +330,27 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertIs(self.bot.selected, self.one)
 
             self.registration("two")
+            probe.reset_mock()
             self.press(select, 71)
+            probe.assert_not_called()
             self.assertIs(self.bot.selected, self.one)
             self.assertIn("unavailable", self.api.call_args.args[2]["text"])
+
+    def test_last_in_flight_command_gets_an_answer_before_the_poller_exits(self):
+        """Closing the final session during the long poll must not swallow a fresh command."""
+        def request(token, method, body, **kwargs):
+            if method != "getUpdates":
+                return self.api(token, method, body, **kwargs)
+            if body["offset"] == -1:
+                return {"result": []}
+            self.service.registrations.clear()
+            return {"result": [self.update("/status", date=int(time.time()) + 1)]}
+
+        self.bot.request = request
+        self.bot.poll()
+        self.api.assert_called_once()
+        self.assertIn("No live sessions", self.api.call_args.args[2]["text"])
+        self.assertNotIn("fake", self.service.bots)
 
     def test_poll_discards_backlog_and_duplicate_updates(self):
         """Each negative offset discards the whole backlog, including the last queued update."""
@@ -327,9 +408,30 @@ class TelegramControlTests(unittest.TestCase):
             -1, deleted_command["update_id"] + 1, fresh_callback["update_id"] + 1,
         ])
         self.assertEqual(handled, [fresh_message, fresh_callback])
-        self.assertEqual(say.call_args_list[0], mock.call(control.HELP))
+        self.assertEqual(say.call_args_list, [mock.call(control.OFFLINE), mock.call(control.HELP),
+                                              mock.call(control.OFFLINE)])
+        self.assertIn("offline", control.OFFLINE)
+        self.assertIn("resend", control.OFFLINE)
         self.assert_photo(b"fresh pane")
         capture.assert_called_once_with(self.one)
+
+    def test_poll_announces_only_new_discards_for_the_authorized_chat(self):
+        """A retry before Telegram confirms the offset must not repeat an offline warning."""
+        queued = self.update("/screen")
+        results = iter([[], None, [self.update("/help", chat=-102)], None, [queued], None, [queued], []])
+
+        def request(_token, method, body, **_kwargs):
+            self.assertEqual(method, "getUpdates")
+            result = next(results)
+            if result == [] and body["offset"] > 0:
+                self.service.stopped.set()
+            return {"result": result} if result is not None else None
+
+        self.bot.request = request
+        with (mock.patch.object(self.bot, "say") as say,
+              mock.patch.object(self.service.stopped, "wait", return_value=False)):
+            self.bot.poll()
+        say.assert_called_once_with(control.OFFLINE)
 
     def test_retired_and_expired_notice_cannot_select_a_different_pane(self):
         """Expired and retired receipts cannot fall through to the selected or replacement pane."""
@@ -515,14 +617,16 @@ class TelegramControlTests(unittest.TestCase):
         """The first upload can outlive the grant authorizing the fallback."""
         self.bot.selected = self.one
 
-        def retire(*_args, **_kwargs):
-            del self.service.registrations["one"]
+        def retire(_token, method, *_args, **_kwargs):
+            if method == "sendPhoto":
+                del self.service.registrations["one"]
 
         self.api.side_effect = retire
         with mock.patch.object(control, "capture", return_value=(self.screen(), b"private")):
             self.handle("/screen")
-        self.api.assert_called_once()
-        self.assertEqual(self.api.call_args.args[1], "sendPhoto")
+        self.assertEqual([call.args[1] for call in self.api.call_args_list], ["sendPhoto", "sendMessage"])
+        self.assertIn("unavailable", self.api.call_args.args[2]["text"])
+        self.assertNotIn("private", self.api.call_args.args[2]["text"])
         self.assertFalse(self.bot.receipts)
 
     def test_a_frame_outdated_during_a_failed_upload_asks_for_a_new_screen(self):
@@ -820,8 +924,9 @@ class TelegramControlTests(unittest.TestCase):
             self.assertIs(self.bot.selected, self.one)
             self.handle("/screen", reply=11)
             self.assertEqual(self.assert_photo(b"visible"), html.escape(control.PROVIDER_REMOTE))
-            self.handle("text", reply=11)
-            self.handle("text", reply=71)
+            for target in (11, 71):
+                self.handle("text", reply=target)
+                self.assertEqual(self.api.call_args.args[2]["text"], control.PROVIDER_REMOTE)
             send.assert_not_called()
 
             hook, peer = socket.socketpair()
@@ -839,6 +944,7 @@ class TelegramControlTests(unittest.TestCase):
         permission_reply = "Reply /allow or /deny"
         for case, kind, expected in (
             ("expired", "native-permission", "Permission required in the terminal"),
+            ("expired", "native-question", "question in the terminal"),
             ("canceled", "native-input", "Waiting for input in the terminal"),
             ("turnover", "native-permission", "Permission required in the terminal"),
             ("unavailable pane", "native-input", "Waiting for input in the terminal"),
@@ -887,6 +993,8 @@ class TelegramControlTests(unittest.TestCase):
                         self.service.send_events()
                         api.assert_called_once()
                         self.assertIn(expected, api.call_args.args[2]["text"])
+                        if case == "expired":
+                            self.assertEqual(api.call_args.args[2]["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
                         receipt = self.bot.receipts.get(88)
                         if case == "pending":
                             self.assertIs(receipt.prompt, prompt)
@@ -907,36 +1015,46 @@ class TelegramControlTests(unittest.TestCase):
                     if replacement is not None:
                         replacement.finish.assert_not_called()
 
-    def test_permission_button_denies_once_and_never_targets_a_different_prompt(self):
-        """Only the authorized sender can reject the permission bound to the notice."""
+    def test_permission_buttons_decide_only_their_own_request_once(self):
+        """A stale button, another user or a forged action cannot decide a live permission."""
         self.bot.connected = True
-        hook, peer = socket.socketpair()
-        with hook, peer:
-            hook.settimeout(1)
-            now = time.monotonic()
-            prompt = notify_service.Prompt(peer, "native-permission", now + 20)
-            self.one.prompt = prompt
-            self.receipt(self.two, 87)
-            self.service.deliveries.put((self.one, "claude", prompt.kind, "detail", "", 0, prompt, (now, 11)))
-            self.service.deliveries.put(None)
-            with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields) as probe,
-                  mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api):
-                self.service.send_events()
-                keyboard = api.call_args.args[2]["reply_markup"]["inline_keyboard"]
-                self.assertEqual([row[0]["text"] for row in keyboard], ["Screen", "Deny"])
-                deny = keyboard[1][0]["callback_data"]
-                probe.reset_mock()
-                self.press(deny, 87)
-                self.press(deny, 88, user=203)
-                self.press(deny, 88, chat=-102)
-                self.press("allow", 88)
-                probe.assert_not_called()
-                self.assertIs(self.one.prompt, prompt)
-                self.press(deny, 88)
-                self.press(deny, 88)
-                probe.assert_called_once_with(self.one)
-                self.assertEqual(json.loads(hook.recv(1024)), "deny")
-                self.assertEqual(self.one.generation, 1)
+        self.receipt(self.two, 87)
+        for message_id, decision in enumerate(("allow", "deny"), 88):
+            hook, peer = socket.socketpair()
+            with self.subTest(decision=decision), hook, peer:
+                hook.settimeout(1)
+                now = time.monotonic()
+                prompt = notify_service.Prompt(peer, "native-permission", now + 20)
+                self.one.prompt = prompt
+                generation = self.one.generation
+                self.service.deliveries.put((self.one, "claude", prompt.kind, "detail", "",
+                                             generation, prompt, (now, 11)))
+                self.service.deliveries.put(None)
+                with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields) as probe,
+                      mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": message_id}}) as api):
+                    self.service.send_events()
+                    keyboard = api.call_args.args[2]["reply_markup"]["inline_keyboard"]
+                    buttons = {row[0]["text"]: row[0]["callback_data"] for row in keyboard}
+                    self.assertEqual(set(buttons), {"Screen", "Allow", "Deny"})
+                    action = buttons[decision.title()]
+                    probe.reset_mock()
+                    self.api.reset_mock()
+                    self.press(action, message_id, user=203)
+                    self.press(action, message_id, chat=-102)
+                    self.api.assert_not_called()
+                    self.press(action, message_id - 1)
+                    self.assertIn("expired", self.api.call_args.args[2]["text"])
+                    self.press("choice:0", message_id)
+                    probe.assert_not_called()
+                    self.assertIs(self.one.prompt, prompt)
+                    self.press(action, message_id)
+                    self.assertIn("sent to Claude", self.api.call_args.args[2]["text"])
+                    self.press(action, message_id)
+                    self.assertIn("expired", self.api.call_args.args[2]["text"])
+                    probe.assert_called_once_with(self.one)
+                    self.assertEqual(json.loads(hook.recv(1024)), decision)
+                    self.assertEqual(hook.recv(1), b"")
+                    self.assertEqual(self.one.generation, generation + 1)
 
     def test_native_notice_outlives_its_decision_window_for_screen_only(self):
         """The decision expires with the hook while the notification still identifies the pane."""
@@ -954,8 +1072,9 @@ class TelegramControlTests(unittest.TestCase):
                   mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")) as capture,
                   mock.patch.object(control, "pane_fields") as fields):
                 self.handle("/allow", reply=11)
-                self.press("deny", 11)
-                self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
+                for action in ("allow", "deny"):
+                    self.press(action, 11)
+                    self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
                 fields.assert_not_called()
                 self.handle("/screen", reply=11)
                 self.assertIn("Input is unavailable", self.assert_photo(b"origin pane"))
@@ -978,6 +1097,107 @@ class TelegramControlTests(unittest.TestCase):
             self.assertFalse(control.send_text(self.one, screen, "text", commit=commit))
         self.assertEqual([call.args[1][0] for call in tmux.call_args_list], ["load-buffer", "delete-buffer"])
         commit.assert_not_called()
+
+    def test_question_button_returns_only_the_offered_label_to_the_waiting_hook(self):
+        """A choice reaches Claude through the original receipt even when another pane is selected."""
+        token = "a" * 64
+        self.service.registrations[token] = self.one
+        self.bot.connected = True
+        self.bot.selected = self.two
+        label = "Detailed <answer> & " + "é" * 60
+        question = {
+            "question": "Which <format>?", "header": "Format", "multiSelect": False,
+            "options": [{"label": "Brief", "description": "Summary"},
+                        {"label": label, "description": "Include examples"}],
+        }
+        tool_input = {"questions": [question], "metadata": {"source": "test"}}
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_input": tool_input}
+        with TemporaryDirectory() as tmp, notify_service._listener(
+            Path(tmp) / "events", socket.SOCK_STREAM,
+        ) as listener:
+            route = {notify_service.ROUTE_ENV: token, notify_service.SOCKET_ENV: listener.getsockname()}
+            worker = Thread(target=self.service.receive_events, args=(listener,), daemon=True)
+            worker.start()
+            with (mock.patch.dict(os.environ, route, clear=True),
+                  mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
+                  mock.patch.object(sys, "stdout", io.StringIO()) as output,
+                  mock.patch.object(control, "pane_fields", return_value=self.screen().fields) as probe,
+                  mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api):
+                hook = Thread(target=notify.notify_claude, daemon=True)
+                hook.start()
+                try:
+                    job = self.service.deliveries.get(timeout=2)
+                    self.service.deliveries.task_done()
+                    self.service.deliveries.put(job)
+                    self.service.deliveries.put(None)
+                    self.service.send_events()
+                    notice = api.call_args.args[2]
+                    self.assertIn("Which &lt;format&gt;?", notice["text"])
+                    self.assertIn("Include examples", notice["text"])
+                    buttons = {row[0]["text"]: row[0]["callback_data"]
+                               for row in notice["reply_markup"]["inline_keyboard"]}
+                    self.assertEqual(set(buttons), {"Screen", "Brief", label})
+                    choice = buttons[label]
+                    self.assertLessEqual(len(choice.encode()), 64)
+                    probe.reset_mock()
+                    self.press(choice, 88, user=203)
+                    self.press(choice, 88, chat=-102)
+                    self.api.assert_not_called()
+                    self.handle(label, reply=88)
+                    self.assertIn("Tap an option", self.api.call_args.args[2]["text"])
+                    for action in ("allow", "deny", "choice:999"):
+                        self.press(action, 88)
+                        self.assertIn("expired", self.api.call_args.args[2]["text"])
+                    self.press(choice, 87)
+                    probe.assert_not_called()
+                    self.press(choice, 88)
+                    self.assertIn("sent to Claude", self.api.call_args.args[2]["text"])
+                    self.press(buttons["Brief"], 88)
+                    self.assertIn("expired", self.api.call_args.args[2]["text"])
+                    probe.assert_called_once_with(self.one)
+                    self.assertIs(self.bot.selected, self.two)
+                finally:
+                    self.service.stopped.set()
+                    worker.join(2)
+                    if self.one.prompt:
+                        self.one.prompt.finish()
+                    hook.join(2)
+                self.assertFalse(hook.is_alive())
+                self.assertEqual(json.loads(output.getvalue()), {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "allow",
+                    "updatedInput": {**tool_input, "answers": {question["question"]: label}},
+                }})
+
+    def test_terminal_question_never_waits_or_grants_a_choice(self):
+        """A partial answer could skip a whole dialog, so the fallback offers only Screen."""
+        token = "a" * 64
+        self.service.registrations[token] = self.one
+        with TemporaryDirectory() as tmp, notify_service._listener(
+            Path(tmp) / "events", socket.SOCK_STREAM,
+        ) as listener:
+            route = {notify_service.ROUTE_ENV: token, notify_service.SOCKET_ENV: listener.getsockname()}
+            worker = Thread(target=self.service.receive_events, args=(listener,), daemon=True)
+            worker.start()
+            try:
+                self.assertIsNone(notify_service.submit_prompt(route, "native-question", {}))
+                self.assertTrue(self.service.deliveries.empty())
+                self.bot.connected = True
+                self.assertIsNone(notify_service.submit_prompt(route, "native-question", {}))
+                self.assertIsNone(self.one.prompt)
+                self.service.deliveries.put(None)
+                with mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api:
+                    self.service.send_events()
+                notice = api.call_args.args[2]
+                self.assertIn("question in the terminal", notice["text"])
+                self.assertEqual(notice["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
+                self.press("choice:0", 88)
+                self.assertIn("expired", self.api.call_args.args[2]["text"])
+                with mock.patch.object(control, "capture", return_value=(self.screen(), b"question")):
+                    self.press("screen", 88)
+                    self.assert_photo(b"question")
+            finally:
+                self.service.stopped.set()
+                worker.join(2)
 
     def test_claude_companion_notice_keeps_one_native_permission(self):
         """Claude's visible-dialog event leaves the pending decision and its notice intact."""

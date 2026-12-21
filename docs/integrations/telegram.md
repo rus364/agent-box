@@ -134,9 +134,10 @@ Optionally run `agent-box notify menu` on the host. It requires session control
 and a positive private chat ID equal to your user ID. Telegram stores the menu
 for that chat across restarts. It adds any missing entries for `/sessions`,
 `/status`, `/screen` and `/help` to the first nonempty unlocalized menu found
-for the chat, private chats or the bot default, in that order. It preserves
-every existing command and description, including `/send`, `/allow` and
-`/deny` if present.
+for the chat, private chats or the bot default, in that order. It removes
+the reply-only commands `/send`, `/allow` and `/deny` from the chat menu.
+Other commands and their descriptions stay intact. Run the command again
+to refresh an existing menu.
 
 Send `/help` or `/sessions`. The list shows up to 20 sessions per page and
 includes commands for adjacent pages, such as `/sessions 2`. Tap a session or
@@ -174,7 +175,8 @@ activity, or an unsupported prompt.
 If tmux reports bracketed paste enabled, the bot accepts multiple lines. If
 tmux leaves the paste state unreported, as tmux 3.6 does, use one line. If it
 reports bracketed paste disabled, enter text in the terminal. Text starting
-with `/` or `!` is reserved for commands. Unquoted Telegram text shows help.
+with `/` or `!` is reserved for commands. Send `/help` for the command list.
+Unquoted text and commands sent without a required reply get a short hint.
 
 Claude and Antigravity launches that request [provider Remote Control](remote-control.md),
 including native `--remote-control` and Claude's `--rc`, allow selection, screen
@@ -184,22 +186,33 @@ reports any activity. Use the provider app or terminal for follow-up text, even
 if provider setup falls back to a local session. For Telegram text, relaunch
 with `--no-remote-control` and omit native remote-control flags.
 
-When an eligible Claude hook reports a native permission request, reply
-`/allow` to approve. Tap **Deny** or reply `/deny` to reject the request.
-Claude waits up to 35 seconds for that specific hook. A native Claude MCP form
-requesting one unconstrained string
-can receive a text reply in the same way. Complex forms, sign-in, choice
-menus and prompts with no supported native response need the terminal. The
-usual terminal dialog can continue when the hook times out. If a queued notice
-reaches the sender after its hook has timed out or been canceled, respond in the
-terminal. Use `agent-box attach`, `agent-box --host attach` or Herdr Desktop to
-return.
+When a Claude permission notice offers **Allow** and **Deny**, tap a button
+or reply `/allow` or `/deny` to that notice. A native Claude MCP form requesting
+one unconstrained string can receive a text reply.
+
+For one single-choice Claude question, tap the option you want on its notice.
+Use **Screen** and answer in the terminal for multiple questions, multiple
+selections or choices too large to show in full. Complex forms and sign-in
+also need the terminal.
+
+Claude waits up to 35 seconds for each supported request, including delivery
+time. A button can answer only the pending request on its original pane.
+After a timeout or cancellation, check **Screen** and respond in the terminal
+if needed. Use `agent-box attach`, `agent-box --host attach` or Herdr Desktop
+to return.
+
+The Claude Code 2.1.353 probe confirmed that a `PreToolUse` hook matching
+`AskUserQuestion` can skip the terminal menu by returning
+`permissionDecision: "allow"` with the original tool input in `updatedInput`
+and an `answers` mapping from question text to option label. Without a valid
+selection the hook prints nothing, leaving the terminal menu in charge.
 
 Direct launches, independently launched hooks, nested `--host` and
 reports from a different CLI can deliver notices without a controllable
 reply target. Desktop panes support screen capture and native decisions while
 attached. Text entry needs a detached completion and a confirmed preview.
-Polling discards every queued command, reply and button press at startup and
-when reconnecting after a connection failure. This includes updates for
-messages deleted while the bot was offline. Send a fresh command or tap again
-after it reconnects. Old buttons remain subject to their original expiry.
+Polling stops when the last control-enabled session closes. At startup and
+after a connection failure the bot discards queued commands, replies and
+button presses, including updates for deleted messages. When it finds a
+queued update from the authorized user, it sends one offline notice for that
+batch. Resend the commands or tap again. Old buttons keep their original expiry.

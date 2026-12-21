@@ -32,8 +32,12 @@ HELP = (
     "Tap a session or use /select ID. /status checks it. "
     "Tap Screen or use /screen to see the pane. Reply to a turn notice or eligible screen to preview text. "
     "Tap Send or reply /send to that preview only if the editor is empty and idle. "
-    "Tap Deny or reply /deny to reject a Claude request. Reply /allow to approve. Use the terminal for other dialogs."
+    "Tap Allow or Deny on a Claude permission request, or reply /allow or /deny. "
+    "Tap an option to answer a Claude question. Use the terminal for other dialogs."
 )
+NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
+UNAVAILABLE = "That session is unavailable. Use /sessions."
+OFFLINE = "The bot was offline. Please resend your commands and replies or tap the buttons again."
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
 CONFIRM = ("Verify the text to send and check that the editor in the current pane is empty and idle. "
            "Tap Send or reply /send to this preview to submit the text shown here. "
@@ -233,11 +237,12 @@ class Bot:
     def identity(entry):
         return int(entry.credentials[1]), entry.control_user
 
+    def identity_matches(self, entries):
+        return all(self.identity(entry) == (self.chat, self.user) for entry in entries)
+
     def entries_locked(self):
         entries = self.registrations_locked()
-        if any(self.identity(entry) != (self.chat, self.user) for entry in entries):
-            return []
-        return entries
+        return entries if self.identity_matches(entries) else []
 
     def has_entry_locked(self, entry):
         return any(entry is item for item in self.entries_locked())
@@ -289,6 +294,7 @@ class Bot:
 
     def poll(self):
         offset = None
+        last_offset = None
         started = 0
         try:
             while not self.service.stopped.is_set():
@@ -310,6 +316,7 @@ class Bot:
                             self.receipts.clear()
                             self.selected = None
                             self.last_message_id = 0
+                            last_offset = None
                             self.connected = False
                     if not self.connected:
                         offset = None
@@ -329,7 +336,8 @@ class Bot:
                 with self.service.lock:
                     if not isinstance(updates, list):
                         self.connected = False
-                    elif not self.entries_locked() or (not initializing and not self.connected):
+                    elif (not self.identity_matches(self.registrations_locked())
+                          or not initializing and not self.connected):
                         continue
                     else:
                         self.connected = True
@@ -339,15 +347,25 @@ class Bot:
                 if initializing:
                     # Advance past the last queued update without handling it.
                     offset = 0
+                discarded = False
                 for update in updates:
-                    if self.service.stopped.is_set() or not self.connected or not self.entries():
+                    if self.service.stopped.is_set() or not self.connected:
                         break
                     update_id = update.get("update_id") if isinstance(update, dict) else None
                     if type(update_id) is not int or update_id < offset:
                         continue
                     offset = update_id + 1
-                    if not initializing:
+                    if initializing:
+                        query = update.get("callback_query")
+                        discarded = discarded or (self.authorized_callback(query) if isinstance(query, dict)
+                                                  else self.authorized_message(update.get("message")))
+                    else:
                         self.handle(update, started=started)
+                # A failed getUpdates can leave the last offset unconfirmed.
+                # Don't request a resend for an update already handled or announced.
+                if discarded and offset != last_offset:
+                    self.say(OFFLINE)
+                last_offset = offset
         finally:
             with self.service.lock:
                 self.connected = False
@@ -359,16 +377,27 @@ class Bot:
                 and isinstance(sender, dict) and type(sender.get("id")) is int and sender["id"] == self.user
                 and sender.get("is_bot") is False)
 
+    def authorized_callback(self, query):
+        message = query.get("message")
+        return isinstance(message, dict) and self.authorized(message.get("chat"), query.get("from"))
+
+    def authorized_message(self, message):
+        return (isinstance(message, dict) and self.authorized(message.get("chat"), message.get("from"))
+                and not message.get("sender_chat") and not message.get("forward_origin"))
+
     def handle(self, update, *, started):
-        if not self.entries():
-            return
+        with self.service.lock:
+            # A last pane may have closed during getUpdates. Conflicting grants
+            # still suspend all responses until there is a single identity.
+            entries = self.registrations_locked()
+            if not self.identity_matches(entries):
+                return
         query = update.get("callback_query")
         if isinstance(query, dict):
             self.handle_callback(query)
             return
         message = update.get("message")
-        if (not isinstance(message, dict) or not self.authorized(message.get("chat"), message.get("from"))
-                or message.get("sender_chat") or message.get("forward_origin")):
+        if not self.authorized_message(message):
             return
         date, value = message.get("date"), message.get("text")
         now = time.time()
@@ -379,6 +408,10 @@ class Bot:
                 or not isinstance(value, str) or not value.strip()):
             return
         self.last_message_id = message_id
+        command, _, arg = value.strip().partition(" ")
+        if command == "/help" and not arg:
+            self.say(HELP)
+            return
         # Telegram can include a reply to another chat or forum. It can
         # never turn into a message for the selected local session.
         if "reply_to_message" in message or "external_reply" in message:
@@ -392,35 +425,54 @@ class Bot:
             self.reply(target_id, value, source_id=message_id)
             return
 
-        command, _, arg = value.strip().partition(" ")
-        entries = self.entries()
-        if command == "/sessions":
+        if command in {"/allow", "/deny"}:
+            self.say(f"Use {command} as a reply to the Claude permission notice.")
+        elif command == "/send":
+            self.say("Use /send as a reply to the text preview.")
+        elif command in {"/screen", "/status", "/help"} and arg:
+            self.say(f"Use {command} without arguments.")
+        elif command == "/sessions":
             self.show_sessions(entries, arg.strip())
         elif command == "/select":
-            entry = next((item for item in entries if item.control_marker[:12] == arg), None)
-            self.select(entry)
-        elif command in {"/status", "/screen"} and not arg:
+            if not entries:
+                self.say(NO_SESSIONS)
+            elif not arg:
+                self.say("Use /select ID with a session ID from /sessions.")
+            else:
+                self.select(next((item for item in entries if item.control_marker[:12] == arg.strip()), None))
+        elif command in {"/status", "/screen"}:
             entry = self.selected
-            if not any(entry is item for item in entries):
-                self.say("Use /sessions to select a live session.")
+            if not entries:
+                self.say(NO_SESSIONS)
+            elif entry is None:
+                self.say("No session selected. Choose one with /sessions.")
+            elif not any(entry is item for item in entries):
+                self.say(UNAVAILABLE)
             elif command == "/status":
                 self.say(self.describe(entry, pane_fields(entry)))
             else:
                 self.show(entry)
+        elif command == "/start":
+            self.say("Use /sessions to select a session or /help for commands." if entries else NO_SESSIONS)
+        elif command.startswith(("/", "!")):
+            self.say("Unknown command. Use /help for commands.")
         else:
-            self.say(HELP)
+            self.say("Reply to a notice to send text, or use /sessions." if entries else NO_SESSIONS)
 
     def handle_callback(self, query):
         message, query_id = query.get("message"), query.get("id")
-        if (not isinstance(message, dict) or not self.authorized(message.get("chat"), query.get("from"))
-                or not isinstance(query_id, str) or not query_id):
+        if not self.authorized_callback(query) or not isinstance(query_id, str) or not query_id:
             return
         self.request(self.token, "answerCallbackQuery", {"callback_query_id": query_id}, proxy=self.proxy, timeout=5)
+        if not self.entries():
+            self.say(NO_SESSIONS)
+            return
         date, message_id, data = message.get("date"), message.get("message_id"), query.get("data")
         # InaccessibleMessage has date 0. An accessible button's date is the
         # bot message's date, so the poll offset determines when it was pressed.
         if (type(date) is not int or date <= 0 or type(message_id) is not int or message_id <= 0
                 or not isinstance(data, str)):
+            self.say("This button is unavailable. Use /sessions.")
             return
         action, sep, arg = data.partition(":")
         if action == "select" and sep:
@@ -428,10 +480,15 @@ class Bot:
                 page = self.receipts.get(message_id)
                 entry = None
                 if isinstance(page, SessionPage) and time.monotonic() < page.expires:
-                    entry = next((item for item in page.entries if item.control_marker[:12] == arg), None)
+                    entry = next((item for item in page.entries
+                                  if item.control_marker[:12] == arg and self.has_entry_locked(item)), None)
             self.select(entry)
-        elif command := {"screen": "/screen", "send": "/send", "deny": "/deny"}.get(data):
-            self.reply(message_id, command, source_id=None, callback=True)
+        elif data in {"screen", "send", "allow", "deny"}:
+            self.reply(message_id, "/" + data, source_id=None, callback=True)
+        elif action == "choice" and sep:
+            self.reply(message_id, data, source_id=None, callback=True)
+        else:
+            self.say("Unknown button. Use /sessions.")
 
     def select(self, entry):
         fields = pane_fields(entry) if entry is not None else None
@@ -442,7 +499,7 @@ class Bot:
                 self.selected = entry
                 generation = entry.generation
         if entry is None:
-            self.say("That session is unavailable. Use /sessions.")
+            self.say(UNAVAILABLE)
             return
         message_id = self.say(self.describe(entry, fields), reply_markup=inline_keyboard(("Screen", "screen")))
         if message_id:
@@ -450,6 +507,7 @@ class Bot:
 
     def show_sessions(self, entries, arg):
         if not entries:
+            self.say(NO_SESSIONS)
             return
         pages = (len(entries) + SESSION_PAGE_SIZE - 1) // SESSION_PAGE_SIZE
         if arg and (len(arg) > len(str(pages)) or not arg.isascii() or not arg.isdecimal()
@@ -494,10 +552,12 @@ class Bot:
 
     def show(self, entry, *, generation=None):
         with self.service.lock:
-            if not self.has_entry_locked(entry):
-                return
+            registered = self.has_entry_locked(entry)
             capture_generation = entry.generation
             generation = capture_generation if generation is None else generation
+        if not registered:
+            self.say(UNAVAILABLE)
+            return
         screen, raw = capture(entry)
         media = _screen_media(screen, raw) if screen else None
         with self.service.lock:
@@ -528,9 +588,8 @@ class Bot:
                 current = self.current_locked(entry, capture_generation)
                 registered = current or self.has_entry_locked(entry)
             if not current:
-                # A stale frame is never sent, but a still-registered pane deserves an answer.
-                if registered:
-                    self.say("The pane changed while the screen was uploading. Try /screen again.")
+                self.say("The pane changed while the screen was uploading. Try /screen again."
+                         if registered else UNAVAILABLE)
                 return
             body = visible_text(raw)
             if len(body) > 3600:
@@ -548,8 +607,10 @@ class Bot:
                 isinstance(receipt, Receipt) and receipt.expires > now
                 and (not callback or is_screen
                      or (value == "/send" and receipt.confirmation)
-                     or (value == "/deny" and receipt.prompt and receipt.prompt.kind == "native-permission"))
-                and (is_screen or receipt.prompt is None or receipt.prompt.deadline > now)
+                     or (receipt.prompt and receipt.prompt.kind == "native-permission" and value in {"/allow", "/deny"})
+                     or (receipt.prompt and receipt.prompt.kind == "native-question" and value in receipt.prompt.choices))
+                and (is_screen or receipt.prompt is None
+                     or (receipt.entry.prompt is receipt.prompt and receipt.prompt.deadline > now))
                 and (self.has_entry_locked(receipt.entry) if is_screen
                      else self.current_locked(receipt.entry, receipt.generation))
             )
@@ -560,7 +621,9 @@ class Bot:
         if is_screen:
             self.show(entry, generation=receipt.generation)
         elif receipt.prompt:
-            self.answer_prompt(receipt, value)
+            self.answer_prompt(receipt, value, callback=callback)
+        elif value in {"/allow", "/deny"}:
+            self.say("Reply to a pending Claude permission notice to use this command.")
         elif entry.origin.provider_remote:
             self.say(PROVIDER_REMOTE)
         elif value == "/send":
@@ -642,13 +705,18 @@ class Bot:
                     turn.confirmation = None
             self.say("The preview expired or the pane changed. " + TERMINAL)
 
-    def answer_prompt(self, receipt, value):
+    def answer_prompt(self, receipt, value, *, callback=False):
         prompt = receipt.prompt
         if prompt.kind == "native-permission":
             if value not in {"/allow", "/deny"}:
-                self.say("Reply /allow to approve. Tap Deny or reply /deny to reject.")
+                self.say("Tap Allow or Deny, or reply /allow or /deny to this request.")
                 return
             value = value[1:]
+        elif prompt.kind == "native-question":
+            if not callback:
+                self.say("Tap an option on the question to answer Claude.")
+                return
+            value = prompt.choices[value]
         elif value.startswith("/") or len(value) > 1000:
             self.say("Reply with a text answer to this question.")
             return

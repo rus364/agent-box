@@ -17,6 +17,35 @@ from agent_box.errors import AgentBoxError
 
 
 class MixedEntryRemovalTests(unittest.TestCase):
+    def test_question_hook_follows_control_and_preserves_user_handlers(self):
+        """Only an opted-in session needs the wait, and uninstall must keep adjacent hooks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            other = notify.hook_entry("Bash")
+            path.write_text(json.dumps({"hooks": {"PreToolUse": [other]}}))
+
+            def apply(control):
+                claude_settings.reconcile_claude_settings(
+                    path, notifications=True, statusline=None, telegram_control=control,
+                )
+                return json.loads(path.read_bytes())["hooks"]
+
+            self.assertEqual(apply(False)["PreToolUse"], [other])
+            for _ in range(2):
+                hooks = apply(True)
+                permission, = hooks["PermissionRequest"]
+                self.assertEqual(hooks["PreToolUse"], [other, {**permission, "matcher": "AskUserQuestion"}])
+            self.assertEqual(apply(False)["PreToolUse"], [other])
+
+            hooks = apply(True)
+            user = {"type": "command", "command": "my-question-hook"}
+            hooks["PreToolUse"][1]["hooks"].append(user)
+            path.write_text(json.dumps({"hooks": hooks}))
+            notify.remove_claude_notify_hooks(path)
+            self.assertEqual(json.loads(path.read_bytes())["hooks"], {
+                "PreToolUse": [other, {"matcher": "AskUserQuestion", "hooks": [user]}],
+            })
+
     def test_shared_reconcile_never_writes_through_a_link(self):
         """The no-op check may read a regular target, while the shared writer still owns neither name."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -323,7 +323,7 @@ class TelegramCommandTests(unittest.TestCase):
             self.assertIn("test notification sent", output.getvalue())
 
     def test_notify_menu_preserves_the_first_effective_private_menu(self):
-        """Add missing standalone commands for one chat while preserving its effective menu."""
+        """A chat inherits custom entries and descriptions, but reply-only commands would be dead ends."""
         from agent_box import cli, runtime
         from agent_box.config import Config, NotificationsConfig
 
@@ -367,8 +367,8 @@ class TelegramCommandTests(unittest.TestCase):
                     self.assertEqual([call.kwargs for call in api.call_args_list],
                                      [{"proxy": "http://fixture-proxy"}] * (inherited_from + 2))
                     commands = api.call_args.args[2]["commands"]
-                    self.assertEqual(commands[:len(existing)], existing)
-                    self.assertEqual([item["command"] for item in commands[len(existing):]],
+                    self.assertEqual(commands[:len(base_commands)], base_commands)
+                    self.assertEqual([item["command"] for item in commands[len(base_commands):]],
                                      ["sessions", "status", "help"])
 
     def test_notify_menu_guards_settings_and_fails_safely_on_fetch_error(self):

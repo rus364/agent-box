@@ -9,7 +9,7 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
-from agent_box import cli, notify, runtime
+from agent_box import cli, notify, notify_service, runtime
 from agent_box.config import Config
 
 
@@ -124,6 +124,44 @@ class NotifyLogicTests(unittest.TestCase):
             settings = json.loads(path.read_text())
             self.assertEqual(settings["model"], "opus")
             self.assertIn("PreToolUse", settings["hooks"])
+
+    def test_question_hook_leaves_unsupported_or_unanswered_dialogs_to_claude(self):
+        """An absent grant, timeout or incomplete choice must never synthesize permission."""
+        route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events"}
+        question = {"question": "Which?", "multiSelect": False,
+                    "options": [{"label": "One"}, {"label": "Two"}]}
+        event = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+                 "tool_input": {"questions": [question]}}
+
+        def invoke(payload, env):
+            with (mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(notify.sys, "stdin", io.StringIO(json.dumps(payload))),
+                  mock.patch.object(notify.sys, "stdout", io.StringIO()) as output):
+                notify.notify_claude()
+            self.assertEqual(output.getvalue(), "")
+
+        with mock.patch.object(notify_service, "submit_prompt", return_value="One") as submit:
+            invoke(event, {})
+            invoke(event, notify_service.route_environment(route, inherited=True))
+            invoke(event, {**route, notify.NOTIFY_OFF_ENV: "1"})
+            invoke({**event, "agent_id": "child"}, route)
+            invoke({**event, "tool_name": "Bash"}, route)
+            invoke({**event, "tool_input": {**event["tool_input"], "answers": {"Which?": "Two"}}}, route)
+            submit.assert_not_called()
+            for questions in (
+                [question, question], [{**question, "multiSelect": True}],
+                [{**question, "options": [{"label": "One"}, {"label": "One"}]}],
+                [{**question, "question": "x" * 2000}], [{**question, "options": [None]}],
+            ):
+                with self.subTest(questions=questions):
+                    submit.reset_mock()
+                    invoke({**event, "tool_input": {"questions": questions}}, route)
+                    submit.assert_called_once_with(route, "native-question", {})
+            for answer in (None, "Unknown"):
+                submit.reset_mock()
+                submit.return_value = answer
+                invoke(event, route)
+                submit.assert_called_once_with(route, "native-question", question)
 
     def test_claude_sends_only_foreground_actionable_notifications(self):
         """Print-mode permission checks, idle redraws and child prompts must stay quiet."""
