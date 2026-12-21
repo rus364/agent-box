@@ -36,10 +36,16 @@ PAIRING_HELP = ("run agent-box --remote-control codex (or agent-box --host --rem
                 "to wait for a pairing code")
 HANDOFF_HELP = "For workflow handoff writes with checkout --add-dir grants, launch with --no-remote-control."
 MAX_REPLY = 8 * 1024 * 1024
+TURN_TIMEOUT = 3
+TURN_UNCONFIRMED = 3  # Internal command exit status when turn/start may have run.
 
 
 class Unavailable(Exception):
     """A public, static reason to keep the original local launch."""
+
+
+class RpcRejected(Unavailable):
+    """A server rejection is distinguishable from a lost turn/start reply."""
 
 
 class Interrupted(BaseException):
@@ -300,8 +306,10 @@ class Rpc:
                 if reply.get("id") != self.sequence:
                     reply_time_left(deadline)
                     continue
-                if "error" in reply or not isinstance(reply.get("result"), dict):
-                    raise Unavailable("installed Codex does not support the required app-server request")
+                if "error" in reply:
+                    raise RpcRejected("installed Codex does not support the required app-server request")
+                if not isinstance(reply.get("result"), dict):
+                    raise Unavailable("Codex app-server returned an invalid result")
                 return reply["result"]
         except TimeoutError:
             raise Unavailable(RPC_TIMEOUT_MESSAGE) from None
@@ -407,6 +415,49 @@ def connect_unix_rpc(connection: socket.socket, endpoint: Path, deadline: float)
     rpc = UnixRpc(connection, deadline=deadline)
     rpc.initialize(timeout=reply_time_left(deadline))
     return rpc
+
+
+def codex_turn(endpoint: Path, text: str) -> str | None:
+    """The private server can load other threads and turn/start supersedes an active turn."""
+    deadline = time.monotonic() + TURN_TIMEOUT
+    starting = False
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            rpc = connect_unix_rpc(connection, endpoint, deadline)
+            loaded = rpc.call("thread/loaded/list", {}, timeout=reply_time_left(deadline))
+            threads = loaded.get("data")
+            if (not isinstance(threads, list) or not 0 < len(threads) <= 8 or loaded.get("nextCursor") is not None
+                    or not all(isinstance(item, str) and item for item in threads)):
+                return "unavailable"
+            # After its first turn Codex keeps an ephemeral title thread loaded beside the conversation.
+            conversations = []
+            for item in threads:
+                thread = rpc.call("thread/read", {"threadId": item}, timeout=reply_time_left(deadline)).get("thread")
+                if not isinstance(thread, dict) or thread.get("id", item) != item:
+                    return "unavailable"
+                if thread.get("ephemeral") is not True and thread.get("threadSource") in (None, "user"):
+                    conversations.append((item, thread))
+            if len(conversations) != 1:
+                return "unavailable"
+            (identifier, thread), = conversations
+            target = {"threadId": identifier}
+            status = thread.get("status")
+            if not isinstance(status, dict) or not isinstance(flags := status.get("activeFlags", []), list):
+                return "unavailable"
+            if "waitingOnApproval" in flags or "waitingOnUserInput" in flags:
+                return "dialog"
+            if status.get("type") == "active" or flags:
+                return "busy"
+            if status.get("type") != "idle":
+                return "unavailable"
+            timeout = reply_time_left(deadline)
+            starting = True
+            rpc.call("turn/start", {**target, "input": [{"type": "text", "text": text}]}, timeout=timeout)
+            return "sent"
+    except RpcRejected:
+        return "unavailable"
+    except (Unavailable, OSError, ValueError, RecursionError):
+        return None if starting else "unavailable"
 
 
 def preflight(server: list[str], cwd: Path) -> None:
@@ -627,6 +678,11 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
     def mark_client_started() -> None:
         nonlocal client_started
         client_started = True
+        # Only a live private client identifies the endpoint. Startup may still fall back before this.
+        from . import notify_service
+
+        if route := notify_service.route_environment(os.environ):
+            notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, str(endpoint))
 
     try:
         server, client, cwd = codex_commands(command)

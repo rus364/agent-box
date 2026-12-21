@@ -247,6 +247,15 @@ def notify_command(args: list[str]) -> None:
         if rest:
             die("agent-box notify claude takes no arguments")
         notify_module.notify_claude()
+    elif action == "codex-turn":
+        from . import remote_control
+
+        if len(rest) != 1:
+            die("agent-box notify codex-turn expects a socket path")
+        outcome = remote_control.codex_turn(Path(rest[0]), sys.stdin.buffer.read().decode("utf-8"))
+        if outcome is None:
+            raise SystemExit(remote_control.TURN_UNCONFIRMED)
+        print(outcome)
     elif action == "codex":
         if len(rest) > 1:
             die("agent-box notify codex expects a single hook payload")
@@ -1169,7 +1178,7 @@ def main() -> None:
         from . import completion
         completion.main(sys.argv[2:])
         return
-    if sys.argv[1:2] == ["notify"] and sys.argv[2:3] in (["agy"], ["claude"], ["codex"]):
+    if sys.argv[1:2] == ["notify"] and sys.argv[2:3] in (["agy"], ["claude"], ["codex"], ["codex-turn"]):
         # Native hooks use their payload and rendered credentials even in a project with broken configuration.
         notify_command(sys.argv[2:])
         return

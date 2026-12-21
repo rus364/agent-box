@@ -72,6 +72,15 @@ same server. You can send your first message while agent-box checks the
 transport for up to 30 seconds. An already paired device can open that
 conversation once the transport connects.
 
+With [Telegram session control](telegram.md#session-control) enabled, a
+tmux session can receive follow-up text through this private app-server
+while attached or detached. The host service connects over the session's
+Unix socket, running the client inside the box for workspace sessions.
+It starts a turn only when exactly one thread is loaded and idle with no
+active flags. Starting a turn on a busy thread would interrupt it, so the
+bot holds one message until the turn ends. Tap **Cancel** to withdraw it.
+Answer approvals in the terminal or the ChatGPT app.
+
 For first-time pairing on a slow connection, run
 `agent-box --remote-control codex` in a workspace or
 `agent-box --host --remote-control codex` on the host. An explicit request

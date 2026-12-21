@@ -46,6 +46,8 @@ DRAFT = "The input contains a local draft. Clear it first."
 PANE_CHANGED = "The pane changed. Check /screen."
 UNSURE = "Cannot verify an empty input field. Check /screen."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
+TURN_CHANGED = "The turn changed. Please resend."
+UNCONFIRMED = "Input unconfirmed. Check /screen before retrying."
 
 
 # Numeric formats can be reused in tmux's final guard without parsing TUI content.
@@ -67,6 +69,37 @@ _FIELDS = re.compile(
 )
 
 
+def _box_exec(origin, command, *, stdin):
+    return [origin.executable, "--remote=false", "exec", *(["-i"] if stdin else []), origin.container, *command]
+
+
+def _codex_turn(origin, endpoint, value):
+    from .remote_control import TURN_TIMEOUT, TURN_UNCONFIRMED
+    from .runtime import helper
+
+    command = [*helper(bool(origin.container)), "notify", "codex-turn", endpoint]
+    env = None
+    if origin.container:
+        if not origin.executable:
+            return "unavailable"
+        command = _box_exec(origin, command, stdin=True)
+        env = host_podman.local_environment()
+    try:
+        result = subprocess.run(command, input=value.encode("utf-8"), capture_output=True,
+                                timeout=TURN_TIMEOUT + 2, env=env)
+    except subprocess.TimeoutExpired:
+        return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unavailable"
+    if result.returncode == TURN_UNCONFIRMED or result.returncode < 0 or result.returncode >= 128:
+        return None
+    if result.returncode:
+        return "unavailable"
+    # An incomplete reply cannot rule out delivery.
+    word = result.stdout.strip()
+    return word.decode("ascii") if word in (b"sent", b"busy", b"dialog", b"unavailable") else None
+
+
 def _tmux(origin, args, *, data=None):
     root = Path(origin.host_root) if origin.host_root else None
     if not origin.executable or not (root or origin.container):
@@ -74,8 +107,7 @@ def _tmux(origin, args, *, data=None):
     try:
         command = sessions.tmux_argv(*args, host_root=root, desktop=origin.desktop)
         if origin.container:
-            command = [origin.executable, "--remote=false", "exec",
-                       *(["-i"] if data is not None else []), origin.container, *command]
+            command = _box_exec(origin, command, stdin=data is not None)
             env = host_podman.local_environment()
         else:
             command[0] = origin.executable
@@ -126,7 +158,7 @@ class PendingText:
     source_id: int
     chat: int
     value: str = field(repr=False)
-    pane: tuple = field(repr=False)
+    pane: tuple | None = field(repr=False)
     message_id: int | None = None
     reason: str = ""
 
@@ -670,10 +702,11 @@ class Bot:
             self.say("The pane is unavailable or changed during capture. Try /screen again.")
             return
         note = "Input is unavailable for this screen. " + TERMINAL
-        if entry.origin.provider_remote:
+        if entry.origin.provider_remote and not entry.codex_endpoint:
             note = PROVIDER_REMOTE
         elif generation == capture_generation and entry.turn in (Turn.BUSY, Turn.WAITING):
-            note = "Reply with text for this session" + (" (one line only)." if screen.single_line_only else ".")
+            single_line = not entry.codex_endpoint and screen.single_line_only
+            note = "Reply with text for this session" + (" (one line only)." if single_line else ".")
         message_id = None
         if media:
             method, attachment = media
@@ -731,7 +764,7 @@ class Bot:
         self.say(reason, reply_to=source_id)
 
     def outcome(self, pending, reason):
-        # The last grant can retire and the poller change chats during tmux I/O.
+        # The last grant can retire and the poller change chats during delivery.
         self.react(pending.chat, pending.source_id, "👎" if reason else "👍")
         body = {"chat_id": pending.chat, "message_id": pending.message_id,
                 "text": reason or "Delivered.", "reply_markup": {"inline_keyboard": []}}
@@ -749,12 +782,12 @@ class Bot:
                 self.service.text_jobs.put(partial(self.outcome, pending, pending.reason))
 
     def schedule_locked(self, entry):
-        self.service.text_jobs.put(partial(self.deliver_text, entry, entry.queued))
+        self.service.text_jobs.put(partial(self.deliver_text, entry, entry.queued, after_stop=True))
 
     def blocked_locked(self, entry, *, probe_dialog=False):
         if not self.has_entry_locked(entry):
             return UNAVAILABLE
-        if entry.origin.provider_remote:
+        if entry.origin.provider_remote and not entry.codex_endpoint:
             return PROVIDER_REMOTE
         if entry.prompt or entry.prompt_overlap or (entry.turn is Turn.DIALOG and not probe_dialog):
             return DIALOG
@@ -774,32 +807,42 @@ class Bot:
             if generation is None:
                 generation = entry.generation
             for_queue = entry.turn in (Turn.BUSY, Turn.DIALOG)
+            endpoint = entry.codex_endpoint
         if reason:
             self.refuse(source_id, reason)
             return
-        screen, raw = capture(entry, for_queue=for_queue)
-        refusal = input_refusal(entry.origin.agent, screen, raw, value)
+        screen, refusal = None, ""
+        if not endpoint:
+            screen, raw = capture(entry, for_queue=for_queue)
+            refusal = input_refusal(entry.origin.agent, screen, raw, value)
         with self.service.lock:
             reason = self.blocked_locked(entry, probe_dialog=True)
             if entry.generation != generation:
-                reason = reason or "The turn changed. Please resend."
+                reason = reason or TURN_CHANGED
             # Claude and MiniMax have no resume hook. Only these results reached the pane's menu check.
             # Antigravity reports its own resumption, so its blocked state stands.
-            if (not reason and entry.turn is Turn.DIALOG and entry.origin.agent != "agy"
+            if (not reason and not endpoint and entry.turn is Turn.DIALOG and entry.origin.agent != "agy"
                     and refusal in ("", DRAFT, UNSURE)):
                 self.service.advance_locked(entry, "resumed")
             reason = reason or (DIALOG if entry.turn is Turn.DIALOG else refusal)
             if not reason:
                 busy = entry.turn is Turn.BUSY
                 self.drop_locked(entry, "Replaced by newer text.")
-                pending = PendingText(source_id, self.chat, value, screen.identity)
+                pending = PendingText(source_id, self.chat, value, screen.identity if screen else None)
                 entry.queued = pending
         if reason:
             self.refuse(source_id, reason)
             return
         self.react(self.chat, source_id, "👀")
-        ack = self.say(("Queued for " if busy else "Sending to ") + self.label(entry) + ".",
-                       reply_to=source_id, reply_markup=inline_keyboard(("Cancel", "cancel")) if busy else None)
+        self.acknowledge_text(entry, pending, busy, screen)
+
+    def acknowledge_text(self, entry, pending, busy, screen=None, *, edit_id=None):
+        text = ("Queued for " if busy else "Sending to ") + self.label(entry) + "."
+        markup = inline_keyboard(("Cancel", "cancel")) if busy else None
+        if edit_id:
+            ack = self._send("editMessageText", {"message_id": edit_id, "text": text, "reply_markup": markup})
+        else:
+            ack = self.say(text, reply_to=pending.source_id, reply_markup=markup)
         with self.service.lock:
             # Stop, a new turn or retirement can arrive before Telegram returns the button ID.
             if not ack:
@@ -813,16 +856,61 @@ class Bot:
                         self.schedule_locked(entry)
                     return
         if not ack:
-            self.refuse(source_id, "Could not acknowledge the message. Text was not sent.")
+            self.refuse(pending.source_id, "Could not acknowledge the message. Text was not sent.")
         elif reason:
             self.outcome(pending, reason)
         else:
             self.deliver_text(entry, pending, screen)
 
-    def deliver_text(self, entry, pending, screen=None):
-        if screen is None:
-            # Stop runs inside the CLI. Give it a chance to restore the editor after the hook exits.
+    def deliver_codex(self, entry, pending, *, after_stop):
+        with self.service.lock:
+            if entry.queued is not pending:
+                return
+            reason = self.blocked_locked(entry)
+            if reason or not entry.codex_endpoint or self.service.stopped.is_set():
+                self.drop_locked(entry, reason or UNAVAILABLE)
+                return
+            if entry.turn is Turn.BUSY:
+                return
+            # Claim the send without holding the service lock across turn/start.
+            # Its own UserPromptSubmit or Stop hook can arrive before the reply.
+            entry.queued = None
+            generation = entry.generation
+            endpoint = entry.codex_endpoint
+            entry.turn = Turn.UNKNOWN
+
+        result = _codex_turn(entry.origin, endpoint, pending.value)
+        with self.service.lock:
+            if entry.generation == generation:
+                if result in ("sent", None):
+                    self.service.advance_locked(entry, "started")
+                else:
+                    entry.turn = Turn.WAITING
+            if (result == "busy" and entry.turn is Turn.BUSY and not entry.queued
+                    and not self.blocked_locked(entry) and not self.service.stopped.is_set()):
+                entry.queued = pending
+                if after_stop:
+                    return
+                # A local turn won the race with immediate delivery. Offer Cancel on the same message.
+                edit_id, pending.message_id = pending.message_id, None
+            else:
+                edit_id = None
+        if edit_id:
+            self.acknowledge_text(entry, pending, True, edit_id=edit_id)
+        elif result in ("sent", None):
+            self.outcome(pending, "" if result else UNCONFIRMED)
+        else:
+            reason = {"busy": TURN_CHANGED, "dialog": DIALOG}.get(result, UNAVAILABLE)
+            self.outcome(pending, "Not delivered. " + reason)
+
+    def deliver_text(self, entry, pending, screen=None, *, after_stop=False):
+        if after_stop:
+            # Stop runs inside the CLI. Let it finish before checking the thread or editor.
             self.service.stopped.wait(0.2)
+        if pending.pane is None:
+            self.deliver_codex(entry, pending, after_stop=after_stop)
+            return
+        if screen is None:
             with self.service.lock:
                 if entry.queued is not pending:
                     return
@@ -857,7 +945,7 @@ class Bot:
 
         sent = send_text(entry, screen, pending.value, commit=commit)
         if attempted:
-            self.outcome(pending, "" if sent else "Input unconfirmed. Check /screen before retrying.")
+            self.outcome(pending, "" if sent else UNCONFIRMED)
         else:
             with self.service.lock:
                 if entry.queued is pending:

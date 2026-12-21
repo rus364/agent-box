@@ -39,7 +39,8 @@ TERMINAL_PROMPTS = {
     "native-question": "terminal-question",
 }
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
-SILENT_EVENTS = {"started", "stopped", "resumed"}
+CODEX_ENDPOINT = "codex-endpoint"
+SILENT_EVENTS = {"started", "stopped", "resumed", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
@@ -82,6 +83,7 @@ class Registration:
     queued: PendingText | None = field(default=None, repr=False)
     prompt: Prompt | None = field(default=None, repr=False)
     prompt_overlap: bool = False
+    codex_endpoint: str = ""
 
 
 @dataclass
@@ -422,6 +424,17 @@ class Service:
                     entry = self.registrations.get(registered_token)
                     if entry:
                         inherited = token != registered_token
+                        if kind == CODEX_ENDPOINT:
+                            # A nested client must never redirect its parent's input.
+                            if (inherited or agent != "codex" or entry.origin.agent != agent
+                                    or not entry.origin.provider_remote or entry.codex_endpoint
+                                    or not os.path.isabs(detail) or not detail.isprintable()
+                                    or len(os.fsencode(detail)) >= 108):
+                                continue
+                            entry.codex_endpoint = detail
+                            self.activate_control_locked(token, entry)
+                            peer.sendall(b"1")
+                            continue
                         if inherited or agent != entry.origin.agent:
                             entry = replace(entry, origin=replace(entry.origin, target=""))
                         # MiniMax exec can select a different cwd within the registered session.
@@ -573,12 +586,15 @@ class Service:
 
     def _drop_registration(self, token):
         entry = self.registrations.pop(token, None)
-        if entry and (bot := self.bots.get(entry.credentials[0])):
+        if not entry:
+            return
+        entry.codex_endpoint = ""
+        if bot := self.bots.get(entry.credentials[0]):
             bot.drop_locked(entry, "The session closed.")
-        if entry and entry.prompt:
+        if entry.prompt:
             entry.prompt.finish()
             entry.prompt = None
-        if entry and entry.event_socket and not any(
+        if entry.event_socket and not any(
                 other.event_socket == entry.event_socket for other in self.registrations.values()):
             with suppress(OSError):
                 entry.event_socket.unlink(missing_ok=True)
@@ -615,7 +631,6 @@ class Service:
                     if (type(user) is int and telegram_id(str(user))
                             and telegram_id(entry.credentials[1], chat=True)):
                         entry.control_user = user
-                        entry.control_marker = pane_marker(token)
                 if origin.container:
                     directory = Path(workspace_events)
                     if (directory.name != origin.workspace or not paths.is_workspace_private_root(
@@ -634,8 +649,7 @@ class Service:
                 elif workspace_events:
                     return
                 self.registrations[token] = entry
-                if entry.control_marker:
-                    self.start_bot(entry)
+                self.activate_control_locked(token, entry)
             elif action == "release" and not args:
                 entry = self.registrations.get(token)
                 if entry and entry.origin.target:
@@ -645,6 +659,15 @@ class Service:
             else:
                 return
         peer.sendall(b"1")
+
+    def activate_control_locked(self, token, entry):
+        if entry.control_user is None:
+            return
+        # Before the private client starts, Codex can still fall back to the shared daemon.
+        if entry.origin.agent == "codex" and entry.origin.provider_remote and not entry.codex_endpoint:
+            return
+        entry.control_marker = pane_marker(token)
+        self.start_bot(entry)
 
     def start_bot(self, entry):
         from .telegram_control import Bot

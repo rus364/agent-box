@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from agent_box import notify, notify_service, paths, screen_image, sessions, telegram_control as control
+from agent_box import notify, notify_service, paths, runtime, screen_image, sessions, telegram_control as control
 from agent_box.config import Config
 from agent_box.herdr_pane import OPEN
 
@@ -1375,6 +1375,179 @@ class TelegramControlTests(unittest.TestCase):
             hook.setblocking(False)
             with self.assertRaises(BlockingIOError):
                 hook.recv(1)
+
+    def test_codex_endpoint_activates_only_its_own_remote_grant_until_retirement(self):
+        """A fallback, another CLI or a nested launch must not redirect Telegram to a different socket."""
+        other = self.event_route()
+        token = "b" * 64
+        route = other | {notify_service.ROUTE_ENV: token}
+        origin = notify_service.Origin("codex", "project", "work", target="pane", provider_remote=True)
+        peer = mock.Mock()
+        peer.recv.return_value = json.dumps(["register", token, asdict(origin), ["fake", "-101", 202],
+                                             None, "", ""]).encode()
+        self.service.handle_control(peer, None)
+        entry = self.service.registrations[token]
+        endpoint = "/tmp/ab-rc-test/server.sock"
+        for grant, agent, path in (
+            (other, "codex", endpoint),
+            (route, "claude", endpoint),
+            (notify_service.route_environment(route, inherited=True), "codex", endpoint),
+            (route | {notify_service.ROUTE_ENV: "c" * 64}, "codex", endpoint),
+            (route, "codex", "relative.sock"),
+            (route, "codex", "/" + "x" * 108),
+            (route, "codex", "/invalid\0socket"),
+        ):
+            notify_service.submit(grant, agent, notify_service.CODEX_ENDPOINT, path)
+        self.assertFalse(self.one.codex_endpoint)
+        self.assertFalse(entry.codex_endpoint)
+        self.assertNotIn(entry, self.bot.entries())
+        notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, endpoint)
+        notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, "/tmp/replacement")
+        self.assertIn(entry, self.bot.entries())
+        self.assertEqual(entry.codex_endpoint, endpoint)
+        self.assertEqual(entry.generation, 0)
+        self.assertTrue(self.service.deliveries.empty())
+        with self.service.lock:
+            self.service._drop_registration(token)
+        self.assertFalse(entry.codex_endpoint)
+        self.assertNotIn(entry, self.bot.entries())
+
+    def test_codex_endpoint_cannot_redirect_local_input_or_enable_outbound_only_control(self):
+        """Only a remote launch with the host's control opt-in can expose a private turn target."""
+        route = self.event_route()
+        self.one.origin = replace(self.one.origin, agent="codex")
+        notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, "/tmp/local.sock")
+        self.assertFalse(self.one.codex_endpoint)
+        self.assertIn(self.one, self.bot.entries())
+        self.one.origin = replace(self.one.origin, provider_remote=True)
+        self.one.control_marker = ""
+        self.one.control_user = None
+        notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, "/tmp/private.sock")
+        self.assertNotIn(self.one, self.bot.entries())
+
+    def codex_session(self, *, container=""):
+        self.one.origin = replace(self.one.origin, agent="codex", provider_remote=True, container=container,
+                                  executable="/podman" if container else "/tmux")
+        self.one.codex_endpoint = "/tmp/ab-rc-test/server.sock"
+        self.bot.selected = self.one
+
+    def test_codex_screen_reply_uses_host_or_box_launcher_with_stdin_only(self):
+        """A private turn bypasses the composer and paste limits even when the visible pane is attached."""
+        value = '  $(literal) & π\nsecond line  '
+        for container, attached in (("", "0"), ("box-id", "1")):
+            with self.subTest(container=container):
+                self.api.reset_mock()
+                self.codex_session(container=container)
+                self.completion()
+                screen = self.screen(session_attached=attached, bracket_paste_flag="")
+                with mock.patch.object(control, "capture", return_value=(screen, b"draft")) as capture:
+                    self.handle("/screen")
+                    self.assertEqual(self.assert_photo(b"draft", screen), "Reply with text for this session.")
+                    with mock.patch.object(control.subprocess, "run",
+                                           return_value=mock.Mock(returncode=0, stdout=b"sent\n")) as run:
+                        self.handle(value, reply=71)
+                    capture.assert_called_once_with(self.one)
+                prefix = ["/podman", "--remote=false", "exec", "-i", container] if container else []
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], [*prefix, *runtime.helper(bool(container)),
+                                                         "notify", "codex-turn", self.one.codex_endpoint])
+                self.assertEqual(run.call_args.kwargs["input"], value.encode())
+                self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
+                self.assertIs(self.one.turn, notify_service.Turn.BUSY)
+                self.assertIsNone(self.one.queued)
+
+    def test_codex_hooks_queue_cancel_and_flush_once_at_stop(self):
+        """Only the surviving message may start a turn, even with duplicate Stop events."""
+        self.codex_session()
+        route = self.event_route()
+
+        def hook(event):
+            notify.notify_codex(json.dumps({"hook_event_name": event,
+                                            "transcript_path": route[notify_service.SOCKET_ENV] + ".jsonl"}))
+
+        with (mock.patch.dict(os.environ, route, clear=True),
+              mock.patch.object(control, "capture") as capture,
+              mock.patch.object(control, "_codex_turn", return_value="sent") as send):
+            hook("UserPromptSubmit")
+            self.handle("cancel me")
+            self.assertEqual(self.requests("sendMessage")[-1]["reply_markup"],
+                             notify.inline_keyboard(("Cancel", "cancel")))
+            self.press("cancel", 71)
+            hook("Stop")
+            self.drain()
+            send.assert_not_called()
+            self.assertIn("Cancelled", self.requests("editMessageText")[-1]["text"])
+            hook("UserPromptSubmit")
+            self.handle("follow-up")
+            send.assert_not_called()
+            hook("Stop")
+            hook("Stop")
+            self.drain()
+            send.assert_called_once_with(self.one.origin, self.one.codex_endpoint, "follow-up")
+            capture.assert_not_called()
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎"), (103, "👀"), (103, "👍")])
+        self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
+
+    def test_codex_refusals_never_fall_through_to_the_pane(self):
+        """A busy server without a matching start hook cannot establish a safe queue boundary."""
+        self.codex_session()
+        self.completion()
+        for code, output, reason in ((0, b"busy", control.TURN_CHANGED), (0, b"dialog", control.DIALOG),
+                                     (0, b"unavailable", control.UNAVAILABLE), (1, b"", control.UNAVAILABLE)):
+            with (self.subTest(output=output),
+                  mock.patch.object(control.subprocess, "run", return_value=mock.Mock(
+                      returncode=code, stdout=output)) as run,
+                  mock.patch.object(control, "_tmux") as tmux):
+                self.handle("refuse this")
+                self.drain()
+                run.assert_called_once()
+                tmux.assert_not_called()
+                self.assertIn(reason, self.requests("editMessageText")[-1]["text"])
+                self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
+                self.assertIs(self.one.turn, notify_service.Turn.WAITING)
+                self.assertIsNone(self.one.queued)
+
+    def test_codex_busy_race_preserves_cancel_and_fast_stop(self):
+        """Hooks can arrive while the command is running and its reply must not rewind them."""
+        self.codex_session()
+        self.completion()
+
+        outcomes = iter(("busy", "sent"))
+
+        def deliver(*_args):
+            result = next(outcomes)
+            self.advance("started")
+            if result == "sent":
+                self.advance("finished")
+            return result
+
+        with mock.patch.object(control, "_codex_turn", side_effect=deliver) as send:
+            self.handle("next")
+            edit, = self.requests("editMessageText")
+            self.assertEqual(edit["reply_markup"], notify.inline_keyboard(("Cancel", "cancel")))
+            self.assertIsNotNone(self.one.queued)
+            self.advance("finished")
+            self.drain()
+        self.assertEqual(send.call_count, 2)
+        self.assertIs(self.one.turn, notify_service.Turn.WAITING)
+        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
+
+    def test_codex_command_timeout_does_not_retry_or_claim_non_delivery(self):
+        """The box command may already have submitted the text when Podman stops answering."""
+        self.codex_session(container="box-id")
+        self.advance("started")
+        with mock.patch.object(control.subprocess, "run", side_effect=subprocess.TimeoutExpired("podman", 5)) as run:
+            self.handle("once")
+            self.advance("finished")
+            self.drain()
+            self.assertIs(self.one.turn, notify_service.Turn.BUSY)
+            self.advance("finished")
+            self.drain()
+            run.assert_called_once()
+        edit, = self.requests("editMessageText")
+        self.assertIn("unconfirmed", edit["text"])
+        self.assertNotIn("Not delivered", edit["text"])
 
     def test_provider_remote_sessions_keep_screens_and_native_decisions_without_text(self):
         """A phone turn may have no terminal activity for the completion guard to detect."""

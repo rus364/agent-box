@@ -4,6 +4,7 @@ import io
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import agent_profiles, codex_settings, config_menu, launch_options, paths, remote_control as rc, runtime
+from agent_box import notify_service, telegram_control
 from agent_box.config import Config
 from agent_box.paths import HOST_LAUNCHER
 
@@ -587,6 +589,10 @@ def event(kind, **values):
     with (home / 'events').open('a') as stream:
         stream.write(json.dumps(dict(kind=kind, pid=os.getpid(), args=args, **values)) + '\n')
 
+def thread_fixture():
+    path = home / 'thread.json'
+    return json.loads(path.read_text()) if path.exists() else {}
+
 def response(message, connection_id=None):
     global state
     method = message.get('method')
@@ -614,9 +620,24 @@ def response(message, connection_id=None):
         if current_state != 'connected': return {'id':message['id'], 'error':{'message':'not connected'}}
         if os.environ.get('RC_TEST_PAIR_FAIL'): return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
         result = {'manualPairingCode':'TEST-CODE'}
+    elif method == 'thread/loaded/list':
+        assert message['params'] == {}
+        result = thread_fixture().get('loaded', {'data': ['tui']})
+    elif method == 'thread/read':
+        event('thread_read', params=message['params'])
+        thread_id = message['params']['threadId']
+        extra = {'ephemeral': True, 'threadSource': 'thread_title'} if thread_id == 'title' else {}
+        result = {'thread': {'id': thread_id, 'status': thread_fixture().get('status', {'type': 'idle'}), **extra}}
     elif method == 'turn/start':
-        event('turn_accepted', text=message['params']['text'], connection_id=connection_id)
-        result = {'ok': True}
+        params = message['params']
+        event('turn_request', params=params)
+        mode = thread_fixture().get('start')
+        if mode == 'reject':
+            return {'id': message['id'], 'error': {'message': 'refused'}}
+        event('turn_accepted', text=params['input'][0]['text'], connection_id=connection_id)
+        if mode == 'disconnect':
+            raise ConnectionResetError
+        result = {'turn': {'id': 'turn-1', 'status': 'inProgress'}}
     else: return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
     return {'id':message['id'], 'result':result}
 
@@ -692,7 +713,8 @@ else:
         with socket.socket(socket.AF_UNIX) as connection:
             rpc = connect_unix_rpc(connection, endpoint, time.monotonic() + 8)
             event('prompt_ready')
-            if rpc.call('turn/start', {'text': turn_input}, timeout=8) != {'ok': True}:
+            params = {'threadId': 'tui', 'input': [{'type': 'text', 'text': turn_input}]}
+            if rpc.call('turn/start', params, timeout=8)['turn']['id'] != 'turn-1':
                 raise RuntimeError('Fake app-server did not accept the turn')
             event('turn_done')
     if os.environ.get('RC_TEST_WAIT') == '1':
@@ -819,6 +841,79 @@ class CodexLifecycleTests(unittest.TestCase):
     def assert_gone(self, pid):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
+
+    def test_private_codex_endpoint_delivers_one_queued_telegram_turn(self):
+        """After Stop the host must use the live TUI's own server and preserve the entire message."""
+        token = 'a' * 64
+        with notify_service._listener(self.home / 'notify.sock', socket.SOCK_STREAM) as listener:
+            listener.settimeout(8)
+            self.launch(RC_TEST_WAIT='1', AGENT_BOX_NOTIFY_ROUTE=token,
+                        AGENT_BOX_NOTIFY_SOCKET=listener.getsockname())
+            peer, _ = listener.accept()
+            with peer:
+                event = notify_service._read_event(peer)
+                peer.sendall(b'1')
+        self.assertTrue(self.wait_event('client')['remote'])
+        endpoint = self.wait_event('server')['path']
+        self.assertEqual(event, [token, 'codex', notify_service.CODEX_ENDPOINT, endpoint])
+        service = notify_service.Service()
+        origin = notify_service.Origin('codex', 'project', 'work', target='pane', provider_remote=True)
+        entry = notify_service.Registration(origin, ('bot', '101'), None, control_user=202,
+                                            control_marker=notify_service.pane_marker(token), codex_endpoint=endpoint)
+        service.registrations[token] = entry
+        api = mock.Mock(return_value={'result': {'message_id': 7}})
+        bot = telegram_control.Bot(service, 'bot', 101, 202, '', request=api)
+        service.bots['bot'] = bot
+        value = '  literal "$(echo hello)" & π\nline two  '
+        with service.lock:
+            service.advance_locked(entry, 'started')
+        bot.accept_text(entry, value, 6)
+        self.assertFalse(any(e['kind'] == 'thread_read' for e in self.events()))
+        with service.lock:
+            service.advance_locked(entry, 'finished')
+            service.advance_locked(entry, 'finished')
+        service.text_jobs.put(None)
+        service.send_texts()
+        self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'thread_read'], [{'threadId': 'tui'}])
+        self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'turn_request'],
+                         [{'threadId': 'tui', 'input': [{'type': 'text', 'text': value}]}])
+        self.assertIs(entry.turn, notify_service.Turn.BUSY)
+        self.assertEqual(api.call_args.args[2]['text'], 'Delivered.')
+
+    def test_codex_turn_refuses_ambiguous_active_or_blocked_threads(self):
+        """An incomplete thread list or active thread must never let Telegram supersede a turn."""
+        self.launch(RC_TEST_WAIT='1')
+        self.wait_event('client')
+        endpoint = self.wait_event('server')['path']
+        command = [*runtime.helper(False), 'notify', 'codex-turn', endpoint]
+        for fixture, expected in (
+            ({'loaded': {'data': []}}, 'unavailable'),
+            ({'loaded': {'data': ['tui', 'phone']}}, 'unavailable'),
+            # Codex keeps an ephemeral title thread loaded after the first turn; it must not hide the conversation.
+            ({'loaded': {'data': ['title', 'tui']}, 'status': {'type': 'active', 'activeFlags': []}}, 'busy'),
+            ({'loaded': {'data': ['tui'], 'nextCursor': 'next'}}, 'unavailable'),
+            ({'status': {'type': 'active', 'activeFlags': []}}, 'busy'),
+            ({'status': {'type': 'idle', 'activeFlags': ['other']}}, 'busy'),
+            ({'status': {'type': 'active', 'activeFlags': ['waitingOnApproval']}}, 'dialog'),
+            ({'status': {'type': 'unknown'}}, 'unavailable'),
+        ):
+            with self.subTest(fixture=fixture):
+                (self.home / 'thread.json').write_text(json.dumps(fixture))
+                result = subprocess.run(command, input=b'never start', capture_output=True, timeout=8)
+                self.assertEqual((result.returncode, result.stdout), (0, expected.encode() + b'\n'), result.stderr)
+        self.assertFalse(any(e['kind'] == 'turn_request' for e in self.events()))
+
+    def test_codex_turn_reports_rejection_separately_from_lost_reply(self):
+        """A dropped WebSocket after acceptance cannot justify retrying or claiming non-delivery."""
+        self.launch(RC_TEST_WAIT='1')
+        self.wait_event('client')
+        endpoint = self.wait_event('server')['path']
+        origin = notify_service.Origin('codex', 'test', 'work', provider_remote=True)
+        for mode, expected in (('reject', 'unavailable'), ('disconnect', None)):
+            with self.subTest(mode=mode):
+                (self.home / 'thread.json').write_text(json.dumps({'start': mode}))
+                self.assertEqual(telegram_control._codex_turn(origin, endpoint, mode), expected)
+        self.assertEqual([e['text'] for e in self.events() if e['kind'] == 'turn_accepted'], ['disconnect'])
 
     def test_exit_cleans_private_server_socket_and_releases_slot(self):
         """A normal terminal exit must not keep the workspace box alive."""

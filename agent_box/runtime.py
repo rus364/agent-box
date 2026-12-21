@@ -4561,7 +4561,7 @@ def _runtime_main(
             herdr_terminal or codex_notification_session(config, rest, os.environ, granted=bool(credentials))
         )
         probe_local_codex = codex_no_daemon and not (codex_remote or api_provider)
-        if agent == "codex" and not probe_local_codex:
+        if agent == "codex" and not (probe_local_codex or codex_remote):
             credentials = codex_control_credentials(credentials)
         if agent == "shell":
             command = ["bash", "--login", *rest]
@@ -6216,8 +6216,8 @@ def _host_main(
         codex_no_daemon = agent == "codex" and (
             herdr_terminal or codex_notification_session(config, rest, env, granted=bool(notifications))
         )
-        if agent == "codex":
-            if codex_no_daemon and not (api_provider or remote):
+        if agent == "codex" and not remote:
+            if codex_no_daemon and not api_provider:
                 command = herdr.codex_args(command, env=env, cwd=str(workspace.cwd))
                 credentials = codex_control_credentials(credentials, command)
             else:

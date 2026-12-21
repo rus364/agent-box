@@ -40,10 +40,10 @@ For interactive Codex launches with configured notifications or an opt-out,
 agent-box uses `--no-daemon` when the installed CLI supports it. The shared
 Codex server can otherwise reuse the first client's environment for later
 turn hooks. This also applies when a Remote Control launch falls back to the
-local terminal. Telegram control requires a local Codex launch using
-`--no-daemon`. Local launches without confirmed isolation, API/external
-provider launches, and Codex phone-control launches can still send outbound
-notices. See [Codex phone access](remote-control.md#codex) for launch options.
+local terminal. Telegram control supports local Codex launches using
+`--no-daemon` and [Codex Remote Control](remote-control.md#codex) sessions
+with a private app-server. Local launches without confirmed isolation,
+Remote Control fallbacks and external API launches can send outbound notices only.
 
 When you pass Codex's `--remote` to connect to an existing server, that server
 runs the turn hooks with its own environment. Agent-box rejects the connection
@@ -157,17 +157,18 @@ reply to any part of the latest turn report or its screen to target that
 session. An unknown or stale reply never falls through to the selection.
 Older reports can still show the original pane while the bot remembers them.
 
-After a turn finishes or fails, the bot sends text directly to an empty
-editor, including an attached terminal or Herdr Desktop pane. There is no
-preview, confirmation or five-minute deadline. The bot needs a turn event
-from the current session before it can accept text. Claude, Codex and MiniMax
-report a new turn through `UserPromptSubmit`. Antigravity uses `PreInvocation`.
-These events send no Telegram notice or prompt text.
+After a turn finishes or fails, the bot sends text immediately, whether the
+session is attached or detached. There is no preview, confirmation or
+five-minute deadline. The bot needs a turn event from the current session
+before it can accept text. Claude, Codex and MiniMax report a new turn through
+`UserPromptSubmit`. Antigravity uses `PreInvocation`. These events send no
+Telegram notice or prompt text. Text starting with `/` or `!` is reserved
+for commands. Send `/help` for the command list.
 
 During a turn the bot queues one message for that session. Tap **Cancel** on
 the acknowledgement to withdraw it. A new accepted message for the same
-session replaces it. The bot checks the pane again when the turn ends and
-attempts delivery once. A newer local turn, a dialog or session exit discards
+session replaces it. When the turn ends, the bot checks the target and tries
+delivery once. A newer local turn, a reported dialog or session exit discards
 the queued text. Queues live in the host service's memory.
 
 The bot reacts to your message with 👀 when accepted or queued, 👍 when
@@ -176,22 +177,27 @@ acknowledgement to show the outcome and remove **Cancel**. A reaction can
 be unavailable in your chat without affecting delivery. If input is
 unconfirmed, check `/screen` before retrying.
 
-Clear a local draft, close a dialog or leave tmux copy mode before sending.
-The bot refuses input if it cannot recognize an empty editor in the visible
-pane or if the pane changes during delivery. Return to the terminal if needed.
+**Codex Remote Control.** The bot starts a turn through the session's private
+app-server only when exactly one thread is loaded and it is idle with no
+active flags. The turn appears in the terminal and leaves any draft intact.
+Multiline text works independently of tmux paste support. Use `/screen` to
+see the pane. Answer Codex approvals in the terminal or the ChatGPT app.
 
-If tmux reports bracketed paste enabled, the bot accepts multiple lines. If
-tmux leaves the paste state unreported, as tmux 3.6 does, use one line. If it
-reports bracketed paste disabled, enter text in the terminal. Text starting
-with `/` or `!` is reserved for commands. Send `/help` for the command list.
+**Terminal input.** For local Codex and other eligible sessions, the bot
+pastes into an empty editor. Clear a draft, close a dialog or leave tmux
+copy mode before sending. The bot refuses input if it cannot recognize an
+empty editor or the pane changes during delivery. If tmux reports bracketed
+paste enabled, the bot accepts multiple lines. If tmux leaves the paste
+state unreported, as tmux 3.6 does, use one line. If it reports bracketed
+paste disabled, enter text in the terminal.
 
 Claude and Antigravity launches that request [provider Remote Control](remote-control.md),
 including native `--remote-control` and Claude's `--rc`, allow selection, screen
-capture and eligible Claude hook responses. Codex phone-control launches send
-outbound notices only. A phone can start a turn before tmux or the Stop hook
-reports any activity. Use the provider app or terminal for follow-up text, even
-if provider setup falls back to a local session. For Telegram text, relaunch
-with `--no-remote-control` and omit native remote-control flags.
+capture and eligible Claude hook responses. A phone can start a turn before
+the terminal reports any activity. Use the provider app or terminal for
+follow-up text, even if setup falls back to a local session. For Telegram
+text in these sessions, relaunch with `--no-remote-control` and omit native
+remote-control flags.
 
 When a Claude permission notice offers **Allow** and **Deny**, tap a button
 or reply `/allow` or `/deny` to that notice. A native Claude MCP form requesting
