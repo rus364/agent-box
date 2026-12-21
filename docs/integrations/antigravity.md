@@ -282,6 +282,71 @@ The dedicated workflow bind holds workflow state and review receipts. The
 shell removes the fixture files after the container exits. The container has
 only loopback networking.
 
+### Freehand matched-model comparison
+
+These runs compare managed workers on the same task, model and effort. They
+used a disposable clone of agent-box on the Linux host, with agent-box at
+`e0d804c`, `freehand-ai` 0.1.6 and Codex CLI 0.179.0. Both CLIs used the same
+ChatGPT plan account. Each run checked out the parent of a historical fix and
+ran `workflow delegate --role worker --model CLI:MODEL:medium` with `--write-path`
+grants for the fixed source and its test module. The brief described the bug
+without the fix. Afterwards, the worker's own test module ran. Then the
+historical regression test from the fix commit replaced it and ran again.
+
+| Task | Fix commit | Bug |
+| --- | --- | --- |
+| Bundle | `32ac865` | A runtime bundle reported another installation's version |
+| Gateway | `3a777b3` | Workflow validation accepted a Gateway model ID for a Gemini-URL connection |
+| Glyphs | `abbbf6c` | Screen images dropped combining accents |
+
+Results list the historical test outcome. Each "solved" count gives passing
+historical tests out of runs. Time is wall time for `workflow delegate`.
+Tokens are the runner's input/cached/output counters per run, averaged over
+the runs.
+
+| Model | CLI | Bundle | Gateway | Glyphs | Solved | Time per run | Tokens per run |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `gpt-6-luna` | Codex | 2/2 | 0/2 | 0/2 | 2/6 | 17–46 s | 164k/139k/0.7k |
+| `gpt-6-luna` | Freehand | 2/2 | 2/2 | 0/2 | 4/6 | 38–87 s | 180k/163k/1.5k |
+| `gpt-6.2-sol` | Codex | 1/1 | 1/1 | 1/1 | 3/3 | 53–87 s | 377k/336k/2.5k |
+| `gpt-6.2-sol` | Freehand | 1/1 | 1/1 | 1/1 | 3/3 | 80–97 s | 436k/367k/2.9k |
+
+Both CLIs consume the same ChatGPT plan, and agent-box has no plan quota
+counter for either. The token counts above are the usage measure. Freehand's
+own list-price estimate was $0.002–0.008 per `gpt-6-luna` run and
+$0.18–0.24 per `gpt-6.2-sol` run. That estimate is not a charge on a plan.
+
+Observations:
+
+- With `--write-path` grants, both workers use the same scoped file tools and
+  cannot run tests. Freehand reaches them through Bash and the `pre_bash`
+  gate, and Codex as structured tool calls. Every run returned a report.
+- Codex on `gpt-6-luna` wrote tests that failed in both bundle runs. In the
+  gateway runs it either changed nothing or inverted the check. Freehand on
+  `gpt-6-luna` fixed both and wrote passing tests. Neither CLI on that model
+  passed the historical glyph test.
+- On `gpt-6.2-sol`, Freehand matched Codex's results. It took 10–50% longer
+  and used 1.05–1.45 times the input tokens, mostly cached.
+- Before #209, a `gpt-6-luna` Freehand worker could only replace whole files
+  and saved an empty `runtime_bundle.py` in three runs. After the
+  here-document form and `edit_file` were added, every run edited by fragment.
+
+A mixed-provider task ran end to end in the same disposable clone. A managed
+`freehand:gpt-6-luna` worker fixed the bundle bug in 40 s. The coordinator
+committed the change. `workflow validate` ran the module's tests and they
+passed. The configured Codex `gpt-6.2-sol` reviewer then returned an applied
+verdict for the round in 170 s. Its findings accepted the fix and asked for
+this comparison, which the clone lacked.
+
+Recommendation: keep the default routes. Freehand is a usable managed
+worker or scout on the ChatGPT plan. Codex on the same frontier model gave
+the same results faster and with fewer tokens. A `freehand:gpt-6-luna`
+candidate is the useful addition for cheap worker and scout lists. It solved
+twice as many tasks as Codex on that model. Add it only by explicit
+configuration. These are a few small bug fixes with one or two runs per
+cell on one account and the host only. Treat them as a routing hint, not as
+a general benchmark.
+
 ### Repeat focused checks
 
 ```bash
