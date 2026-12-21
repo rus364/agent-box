@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from base64 import b64encode
+from contextlib import ExitStack
 from contextvars import ContextVar
 import html
 import http.client
@@ -719,10 +720,56 @@ def notify_mcode(event: str, project: str, detail: str = "") -> None:
         emit("mcode", project, "finished", detail)
 
 
+def _codex_background_rollout(transcript: str) -> bool:
+    """An unreadable or unfamiliar rollout is no reason to lose a user completion."""
+    path = Path(transcript)
+    limit = 1024 * 1024
+    try:
+        with ExitStack() as stack:
+            # O_NOFOLLOW protects only the last component of each open.
+            parent = None
+            for part in path.parent.parts:
+                parent = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, parent)
+
+            def opener(name, flags):
+                return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+
+            with open(path.name, "rb", opener=opener) as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return False
+                first = stream.readline(limit + 1)
+        if len(first) > limit:
+            return False
+        record = json.loads(first)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+    if not isinstance(record, dict) or record.get("type") != "session_meta":
+        return False
+    meta = record.get("payload")
+    if not isinstance(meta, dict):
+        return False
+    for key in ("thread_source", "source"):
+        source = meta.get(key)
+        if isinstance(source, dict):
+            if len(source) == 1 and (isinstance(source.get("feature"), str)
+                                     or isinstance(source.get("subagent"), (str, dict))):
+                return True
+            source = source.get("type")
+        if source in ("feature", "background", "subagent", "ambient_suggestions"):
+            return True
+    return False
+
+
 def notify_codex(payload: str | None = None) -> None:
     obj = parse_payload(sys.stdin.read() if payload is None else payload)
     if (os.environ.get(NOTIFY_OFF_ENV) or obj.get("hook_event_name") != "Stop"
             or obj.get("agent_id")):
+        return
+    # Ambient suggestions run Stop without a local rollout. A user's reply can contain the same JSON.
+    transcript = obj.get("transcript_path")
+    if transcript is None or (isinstance(transcript, str) and _codex_background_rollout(transcript)):
         return
     project = notify_project(str(obj.get("cwd") or os.getcwd()))
     emit("codex", project, "finished", obj.get("last_assistant_message"))

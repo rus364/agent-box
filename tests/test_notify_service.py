@@ -204,7 +204,10 @@ class NotificationServiceTests(unittest.TestCase):
                 self.assertEqual(observed, expected_probes)
 
                 snapshot = {"AGENT_BOX_RUNTIME_CONFIG": "/fixture/config.json"}
+                transcript = root / "rollout.jsonl"
+                transcript.write_text('{"type":"session_meta","payload":{"source":"exec"}}\n')
                 payload = {"hook_event_name": "Stop", "cwd": "/untrusted/forged",
+                           "transcript_path": str(transcript),
                            "last_assistant_message": "**Complete**\n\n" + "x" * 4096}
                 with mock.patch.dict(os.environ, snapshot | host_route, clear=True):
                     notify.notify_codex(json.dumps({**payload, "last_assistant_message": "Nested turn."}))

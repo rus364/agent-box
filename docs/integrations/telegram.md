@@ -21,13 +21,14 @@ running boxes before setting up a separate host poller.
 | Agent | You are notified when |
 | --- | --- |
 | Claude | A foreground permission or input dialog opens, or a top-level turn finishes or fails |
-| Codex | A top-level turn finishes after the native hook has been trusted |
+| Codex | A top-level turn with a transcript path finishes after you trust the native hook |
 | MiniMax | The terminal needs permission or a top-level turn finishes |
 | Antigravity | A turn finishes or fails, or the interactive session requests permission, input or sign-in |
 
 Completion notices include sanitized, size-limited assistant text when available.
 An oversized report can be replaced by a short notice. Managed workflow roles,
-native subagents and Claude's generic idle notifications are silent.
+native subagents, Codex background turns (including ambient suggestions) and
+Claude's generic idle notifications are silent.
 
 `--notify` enables configured notifications for one launch from the host,
 even when the shell or saved environment sets `AGENT_BOX_NOTIFY_OFF=1`.

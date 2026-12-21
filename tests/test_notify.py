@@ -13,9 +13,15 @@ from agent_box.config import Config
 
 
 class NotifyLogicTests(unittest.TestCase):
+    def _codex_rollout(self, **metadata) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "rollout.jsonl"
+        path.write_text(json.dumps({"type": "session_meta", "payload": metadata}) + "\n")
+        return path
+
     def _codex_requests(
         self, detail: str, *, responses: list[object] | None = None,
-        project: str = "example",
+        project: str = "example", transcript: Path | None = None,
     ) -> list[tuple[str, dict]]:
         """Run the real Codex notifier and capture serialized Telegram requests."""
         sent: list[tuple[str, dict]] = []
@@ -42,6 +48,7 @@ class NotifyLogicTests(unittest.TestCase):
             notify.notify_codex(json.dumps({
                 "hook_event_name": "Stop",
                 "cwd": f"/work/{project}",
+                "transcript_path": str(transcript or self._codex_rollout(source="cli")),
                 "last_assistant_message": detail,
             }))
         return sent
@@ -175,8 +182,67 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertNotIn("<b>", markdown)
         self.assertNotIn("tg://", markdown)
 
+    def test_codex_stops_without_a_rollout_are_silent(self):
+        """A null or omitted transcript path silences background turns regardless of their output."""
+        for detail in ('{"suggestions":[]}', "Finished"):
+            payload = {"hook_event_name": "Stop", "last_assistant_message": detail}
+            with self.subTest(detail=detail), mock.patch.object(notify, "emit") as emit:
+                notify.notify_codex(json.dumps(payload))
+                notify.notify_codex(json.dumps(payload | {"transcript_path": None}))
+                emit.assert_not_called()
+
+    def test_codex_background_sources_are_silent_even_with_a_rollout(self):
+        """Feature turns stay silent even when they run under an interactive client."""
+        for metadata in (
+            {"source": "vscode", "thread_source": {"feature": "ambient_suggestions"}},
+            {"thread_source": {"feature": "another_feature"}},
+            {"thread_source": {"type": "feature", "name": "ambient_suggestions"}},
+            {"source": "background"},
+            {"source": {"subagent": "review"}},
+        ):
+            with self.subTest(metadata=metadata):
+                path = self._codex_rollout(**metadata)
+                with path.open("a") as stream:
+                    stream.write('{"type":"response_item"}\n')
+                self.assertEqual(self._codex_requests("Finished", transcript=path), [])
+
+    def test_codex_user_replies_can_contain_suggestion_json(self):
+        """Only the rollout header identifies the turn, even when a reply resembles internal output."""
+        detail = '{"suggestions":[]}'
+        for metadata in (
+            {"source": "cli", "thread_source": "user"},
+            {"source": "vscode"},
+            {"source": "exec"},
+            {"source": "unrecognized", "thread_source": {"unknown": "ambient_suggestions"}},
+        ):
+            with self.subTest(metadata=metadata):
+                path = self._codex_rollout(**metadata)
+                with path.open("a") as stream:
+                    stream.write('{"type":"session_meta","payload":{"source":"background"}}\n')
+                (method, body), = self._codex_requests(detail, transcript=path)
+                self.assertEqual(method, "sendRichMessage")
+                self.assertEqual(body["rich_message"]["markdown"], "✅ **Codex · example**\nTurn finished\n\n" + detail)
+
+    def test_codex_inaccessible_or_invalid_rollouts_keep_the_notice(self):
+        """A missing file, a link or an incomplete header cannot establish a background turn."""
+        path = self._codex_rollout(thread_source={"feature": "ambient_suggestions"})
+        link = path.with_name("link.jsonl")
+        link.symlink_to(path)
+        directory = path.with_name("linked")
+        directory.symlink_to(path.parent, target_is_directory=True)
+        for candidate in (path.with_name("missing"), link, directory / path.name):
+            with self.subTest(candidate=candidate):
+                self.assertEqual(len(self._codex_requests("Finished", transcript=candidate)), 1)
+        header = path.read_text().rstrip()
+        for first in ("{", header + " " * (1024 * 1024),
+                      '{"type":"event_msg","payload":{"source":"background"}}'):
+            with self.subTest(size=len(first)):
+                path.write_text(first + "\n")
+                self.assertEqual(len(self._codex_requests("Finished", transcript=path)), 1)
+
     def test_codex_ignores_subagents_and_the_old_turn_callback(self):
         """A child or automatic title callback must never race the root Stop hook."""
+        base = {"transcript_path": str(self._codex_rollout(source="cli")), "last_assistant_message": "unused"}
         with (mock.patch.object(notify, "telegram_send_rich_report") as report,
               mock.patch.object(notify, "telegram_send") as send):
             for payload in (
@@ -184,15 +250,16 @@ class NotifyLogicTests(unittest.TestCase):
                 {"hook_event_name": "Stop", "agent_id": "child"},
                 {"type": "agent-turn-complete", "client": "codex-tui"},
             ):
-                notify.notify_codex(json.dumps(payload | {"last_assistant_message": "unused"}))
+                notify.notify_codex(json.dumps(base | payload))
             with mock.patch.dict(os.environ, {notify.NOTIFY_OFF_ENV: "1"}):
-                notify.notify_codex(json.dumps({"hook_event_name": "Stop", "last_assistant_message": "unused"}))
+                notify.notify_codex(json.dumps(base | {"hook_event_name": "Stop"}))
         report.assert_not_called()
         send.assert_not_called()
 
     def test_codex_hook_reads_stdin_independently_of_project_configuration(self):
         """The native Stop contract needs neither the old callback argv nor a valid project binding."""
-        payload = {"hook_event_name": "Stop", "cwd": "/fixture/project", "last_assistant_message": "Finished"}
+        payload = {"hook_event_name": "Stop", "cwd": "/fixture/project", "last_assistant_message": "Finished",
+                   "transcript_path": str(self._codex_rollout(source="cli"))}
         with (mock.patch.object(cli.sys, "argv", ["agent-box", "notify", "codex"]),
               mock.patch.object(cli.sys, "stdin", io.StringIO(json.dumps(payload))),
               mock.patch.dict(os.environ, {}, clear=True),
