@@ -19,6 +19,13 @@ ENABLE_HINT = ("Enable box.tools.freehand in agent-box config, run agent-box bui
 HOST_NOTICE = "Freehand has no sandbox. Its commands run with the caller's permissions."
 BOX_NOTICE = "Freehand commands run inside the workspace box."
 
+# freehand-ai 0.1.6 KEY_SERVICES: each one makes Freehand bill that provider's key.
+API_KEY_ENV = (
+    "AIMLAPI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "AWS_BEARER_TOKEN_BEDROCK",
+    "AZURE_OPENAI_API_KEY", "DASHSCOPE_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY",
+    "MINIMAX_API_KEY", "MISTRAL_API_KEY", "MOONSHOT_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY",
+    "XAI_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY",
+)
 _VALUE_OPTIONS = {"--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--resume"}
 
 

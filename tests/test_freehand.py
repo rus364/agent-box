@@ -270,6 +270,23 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
             self.assertIn("inside the workspace box", notices.getvalue())
             self.assertNotIn("caller's permissions", notices.getvalue())
 
+    def test_nested_launch_keeps_only_forwarded_provider_keys(self):
+        """A key a shell box inherited would silently pick Freehand's billing source."""
+        self.config._freehand_state_mounted = True
+        self.config.box.env.forward = ["OPENAI_API_KEY"]
+        mounted = f"5 1 1:2 / {self.home} rw - ext4 /dev/fixture rw\n".encode()
+        with (mock.patch.dict(os.environ, ANTHROPIC_API_KEY="inherited", OPENAI_API_KEY="granted"),
+              mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
+              mock.patch.object(image_build, "probe_cli", return_value=(b"0.1.6", 0, {})),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as native,
+              mock.patch.object(Path, "read_bytes", return_value=mounted),
+              contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(runtime.host_main("freehand", ["-c"]), 0)
+        env = native.call_args.kwargs["env"]
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertEqual(env["OPENAI_API_KEY"], "granted")
+
     def test_disabled_tool_and_self_updates_fail_before_the_provider_runs(self):
         """Neither launch mode may delegate package management to the CLI."""
         self.config.box.tools.groups["freehand"] = False

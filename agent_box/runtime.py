@@ -2053,10 +2053,10 @@ def provider_transport_environment(config, inherited):
     return paths.anchor_ca_paths(environment)
 
 
-def strip_unforwarded_agy_credentials(config, environment):
-    """Bundled Antigravity needs an explicit grant for inherited API keys."""
+def strip_unforwarded_agy_credentials(config, environment, keys=(*PROVIDER_API_KEY_ENV, AGY_API_KEY_ENV)):
+    """Bundled Antigravity and Freehand need an explicit grant for inherited API keys."""
     forwarded = set(config.box.env.forward) | set(getattr(config, "_env_forward", ()))
-    for key in (*PROVIDER_API_KEY_ENV, AGY_API_KEY_ENV):
+    for key in keys:
         if key not in forwarded:
             environment.pop(key, None)
 
@@ -6170,6 +6170,9 @@ def _host_main(
         notifications = bool(credentials or inherited_route)
         if bundled_agy:
             strip_unforwarded_agy_credentials(config, env)
+        elif managed and agent == "freehand":
+            # A key inherited from a shell box would silently choose Freehand's billing source.
+            strip_unforwarded_agy_credentials(config, env, freehand.API_KEY_ENV)
         env.update(config.box.env.set)
         if agent == "freehand":
             env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
