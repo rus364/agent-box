@@ -1229,6 +1229,10 @@ class WorkflowConfig:
             elif provider == "agy":
                 if reason := agy.managed_model_error(spec["model"], external=bool(spec.get("api_provider"))):
                     errors.append(f"{path}: {reason}")
+                # A known Gemini-URL connection takes only plain IDs; unresolved pins keep the Gateway grammar.
+                elif ((known := (external_apis or {}).get(spec.get("api_provider")))
+                      and known.agy.url and not agy.valid_external_model(spec["model"])):
+                    errors.append(f"{path}: Antigravity Gemini connections require a plain model ID")
             if spec.get("api_provider", "") != "" and not valid_name(spec.get("api_provider")):
                 errors.append(f"{path}: invalid API provider name")
             efforts = API_EFFORTS if spec.get('api_provider') else AGENT_EFFORTS

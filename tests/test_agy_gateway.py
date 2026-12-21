@@ -79,6 +79,13 @@ class GatewayTests(unittest.TestCase):
             ext.selected_model(config, "lab", "agy", ["--model", ROUTER])
         with self.assertRaisesRegex(AgentBoxError, "plain model ID"):
             ext.check_model_effort(config, dict(provider="agy", api_provider="lab", model=ROUTER))
+        # The project editor saves only what workflow validation accepts.
+        pin = dict(provider="agy", api_provider="lab", model=ROUTER, effort="default")
+        draft = config.to_dict()
+        draft["workflow"] = {"scout": {"models": [pin]}}
+        errors = Config.from_dict(draft).workflow.validate(config.agents.external_apis)
+        self.assertTrue(any("plain model ID" in error for error in errors), errors)
+        self.assertFalse(Config.from_dict(draft).workflow.validate(connection().agents.external_apis))
         with tempfile.TemporaryDirectory() as directory:
             command, env = ext.prepare(["agy"], "lab", "agy", config, directory, {"AGY_LLM_GATEWAY_API_KEY": "stale"})
             self.assertEqual(command[-1], agy.EXTERNAL_MODEL)
