@@ -622,7 +622,10 @@ def response(message, connection_id=None):
         result = {'manualPairingCode':'TEST-CODE'}
     elif method == 'thread/loaded/list':
         assert message['params'] == {}
-        result = thread_fixture().get('loaded', {'data': ['tui']})
+        fixture = thread_fixture()
+        if fixture.get('disconnect'):
+            raise ConnectionResetError
+        result = fixture.get('loaded', {'data': ['tui']})
     elif method == 'thread/read':
         event('thread_read', params=message['params'], connection_id=connection_id)
         thread_id = message['params']['threadId']
@@ -864,8 +867,7 @@ class CodexLifecycleTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
-    def test_private_codex_endpoint_delivers_one_queued_telegram_turn(self):
-        """After Stop the host must use the live TUI's own server and preserve the entire message."""
+    def queued_telegram_turn(self, value):
         token = 'a' * 64
         with notify_service._listener(self.home / 'notify.sock', socket.SOCK_STREAM) as listener:
             listener.settimeout(8)
@@ -886,7 +888,6 @@ class CodexLifecycleTests(unittest.TestCase):
         api = mock.Mock(return_value={'result': {'message_id': 7}})
         bot = telegram_control.Bot(service, 'bot', 101, 202, '', request=api)
         service.bots['bot'] = bot
-        value = '  literal "$(echo hello)" & π\nline two  '
         self.set_threads(status={'type': 'active'})
         with service.lock:
             service.advance_locked(entry, 'started')
@@ -894,18 +895,46 @@ class CodexLifecycleTests(unittest.TestCase):
         subscriber = self.wait_event('subscribed')['connection_id']
         self.assertIsNotNone(entry.queued)
         self.assertFalse(any(e['kind'] == 'turn_request' for e in self.events()))
-        self.set_threads(status={'type': 'idle'})
+        return service, entry, api, subscriber
+
+    def finish_telegram_turn(self, service, entry):
         with service.lock:
             service.advance_locked(entry, 'finished')
             service.advance_locked(entry, 'finished')
-        service.text_jobs.put(None)
-        service.send_texts()
-        self.assertEqual([e['params'] for e in self.events()
-                          if e['kind'] == 'thread_read' and e['connection_id'] != subscriber], [{'threadId': 'tui'}] * 2)
+        while not service.text_jobs.empty():
+            service.text_jobs.put(None)
+            service.send_texts()
+
+    def test_codex_busy_past_stop_delivers_the_queued_telegram_turn_once_when_idle(self):
+        """A lagging active status after Stop must neither strand the message nor interrupt the TUI's turn."""
+        value = '  literal "$(echo hello)" & π\nline two  '
+        service, entry, api, subscriber = self.queued_telegram_turn(value)
+
+        def delivery_reads():
+            return [e['params'] for e in self.events()
+                    if e['kind'] == 'thread_read' and e['connection_id'] != subscriber]
+
+        def settle(_delay):
+            if len(delivery_reads()) == 3:
+                self.set_threads(status={'type': 'idle'})
+            return False
+
+        with mock.patch.object(service.stopped, 'wait', side_effect=settle):
+            self.finish_telegram_turn(service, entry)
+        self.assertEqual(delivery_reads(), [{'threadId': 'tui'}] * 4)
         self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'turn_request'],
                          [{'threadId': 'tui', 'input': [{'type': 'text', 'text': value}]}])
         self.assertIs(entry.turn, notify_service.Turn.BUSY)
         self.assertEqual(api.call_args.args[2]['text'], 'Delivered.')
+
+    def test_codex_resume_refuses_queued_telegram_text_for_the_old_conversation(self):
+        """After /resume an idle replacement thread must never receive text meant for the previous one."""
+        service, entry, api, _ = self.queued_telegram_turn('only for the original conversation')
+        self.set_threads(loaded={'data': ['next']})
+        self.finish_telegram_turn(service, entry)
+        self.assertFalse(any(e['kind'] == 'turn_request' for e in self.events()))
+        self.assertIsNone(entry.queued)
+        self.assertIn(telegram_control.UNAVAILABLE, api.call_args.args[2]['text'])
 
     def set_threads(self, **fixture):
         # The live subscriber may be reading the fixture while the TUI switches threads.
@@ -1039,6 +1068,18 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertIn('only this request', self.decide(7, 'allow', 'accept'))
         self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
 
+    def test_codex_disconnect_retires_the_old_prompt_and_reconnects_for_later_approvals(self):
+        """A broken subscription must close stale buttons and let the same session answer a later request."""
+        self.approval_session([self.approval(12)])
+        old, _ = self.notification('native-permission')
+        self.set_threads(disconnect=True)
+        self.assertEqual(old.recv(1), b'')
+        resumed, _ = self.notification('resumed')
+        resumed.close()
+        self.set_threads(requests=[self.approval(13, command='after reconnect')])
+        self.assertIn('after reconnect', self.decide(13, 'deny', 'decline'))
+        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [13])
+
     def test_codex_switch_retires_old_prompt_and_waits_for_a_single_conversation(self):
         """An ambiguous /resume must withdraw old buttons and allow decisions only on the new thread."""
         self.approval_session([self.approval(8)])
@@ -1095,10 +1136,10 @@ class CodexLifecycleTests(unittest.TestCase):
             ({'loaded': {'data': []}}, 'unavailable'),
             ({'loaded': {'data': ['tui', 'phone']}}, 'unavailable'),
             # Codex keeps an ephemeral title thread loaded after the first turn; it must not hide the conversation.
-            ({'loaded': {'data': ['title', 'tui']}, 'status': {'type': 'active', 'activeFlags': []}}, 'busy'),
+            ({'loaded': {'data': ['title', 'tui']}, 'status': {'type': 'active', 'activeFlags': []}}, 'busy tui'),
             ({'loaded': {'data': ['tui'], 'nextCursor': 'next'}}, 'unavailable'),
-            ({'status': {'type': 'active', 'activeFlags': []}}, 'busy'),
-            ({'status': {'type': 'idle', 'activeFlags': ['other']}}, 'busy'),
+            ({'status': {'type': 'active', 'activeFlags': []}}, 'busy tui'),
+            ({'status': {'type': 'idle', 'activeFlags': ['other']}}, 'busy tui'),
             ({'status': {'type': 'active', 'activeFlags': ['waitingOnApproval']}}, 'dialog'),
             ({'status': {'type': 'unknown'}}, 'unavailable'),
         ):
@@ -1117,7 +1158,8 @@ class CodexLifecycleTests(unittest.TestCase):
         for mode, expected in (('reject', 'unavailable'), ('disconnect', None)):
             with self.subTest(mode=mode):
                 (self.home / 'thread.json').write_text(json.dumps({'start': mode}))
-                self.assertEqual(telegram_control._codex_turn(origin, endpoint, mode), expected)
+                pending = telegram_control.PendingText(1, 101, mode, None)
+                self.assertEqual(telegram_control._codex_turn(origin, endpoint, pending), expected)
         self.assertEqual([e['text'] for e in self.events() if e['kind'] == 'turn_accepted'], ['disconnect'])
 
     def test_exit_cleans_private_server_socket_and_releases_slot(self):

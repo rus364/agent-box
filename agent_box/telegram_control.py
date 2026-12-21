@@ -73,11 +73,13 @@ def _box_exec(origin, command, *, stdin):
     return [origin.executable, "--remote=false", "exec", *(["-i"] if stdin else []), origin.container, *command]
 
 
-def _codex_turn(origin, endpoint, value):
+def _codex_turn(origin, endpoint, pending):
     from .remote_control import TURN_TIMEOUT
     from .runtime import helper
 
     command = [*helper(bool(origin.container)), "notify", "codex-turn", endpoint]
+    if pending.thread_id is not None:
+        command.extend(["--thread", pending.thread_id])
     env = None
     if origin.container:
         if not origin.executable:
@@ -85,7 +87,7 @@ def _codex_turn(origin, endpoint, value):
         command = _box_exec(origin, command, stdin=True)
         env = host_podman.local_environment()
     try:
-        result = subprocess.run(command, input=value.encode("utf-8"), capture_output=True,
+        result = subprocess.run(command, input=pending.value.encode("utf-8"), capture_output=True,
                                 timeout=TURN_TIMEOUT + 2, env=env)
     except (FileNotFoundError, PermissionError, ValueError):
         return "unavailable"
@@ -96,6 +98,12 @@ def _codex_turn(origin, endpoint, value):
     if result.returncode:
         return None
     word = result.stdout.strip()
+    if match := re.fullmatch(rb"busy ([!-~]+)", word):
+        thread_id = match[1].decode("ascii")
+        if pending.thread_id is not None and pending.thread_id != thread_id:
+            return "unavailable"
+        pending.thread_id = thread_id
+        return "busy"
     return word.decode("ascii") if word in (b"sent", b"busy", b"dialog", b"unavailable") else None
 
 
@@ -160,6 +168,7 @@ class PendingText:
     pane: tuple | None = field(repr=False)
     message_id: int | None = None
     reason: str = ""
+    thread_id: str | None = None
 
 
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
@@ -872,9 +881,14 @@ class Bot:
         else:
             self.deliver_text(entry, pending, screen)
 
-    def deliver_codex(self, entry, pending, *, after_stop):
+    def deliver_codex(self, entry, pending, *, deadline=None, generation=None):
+        after_stop = deadline is not None
+        if generation is not None and self.service.stopped.wait(0.5):
+            return
         with self.service.lock:
             if entry.queued is not pending:
+                return
+            if generation is not None and (entry.generation != generation or time.monotonic() >= deadline):
                 return
             reason = self.blocked_locked(entry, probe_dialog=True)
             if reason or not entry.codex_endpoint or self.service.stopped.is_set():
@@ -887,7 +901,7 @@ class Bot:
             endpoint = entry.codex_endpoint
             previous, entry.turn = entry.turn, Turn.UNKNOWN
 
-        result = _codex_turn(entry.origin, endpoint, pending.value)
+        result = _codex_turn(entry.origin, endpoint, pending)
         with self.service.lock:
             changed = entry.generation != generation
             if not changed:
@@ -901,6 +915,9 @@ class Bot:
                     and not entry.queued and not self.blocked_locked(entry) and not self.service.stopped.is_set()):
                 entry.queued = pending
                 if after_stop:
+                    # Codex can stay active past Stop. Yield to other text jobs between checks.
+                    self.service.text_jobs.put(partial(self.deliver_codex, entry, pending,
+                                                       deadline=deadline, generation=generation))
                     return
                 # Offer Cancel on the original acknowledgement.
                 edit_id, pending.message_id = pending.message_id, None
@@ -921,7 +938,7 @@ class Bot:
             # Stop runs inside the CLI. Let it finish before checking the thread or editor.
             self.service.stopped.wait(0.2)
         if pending.pane is None:
-            self.deliver_codex(entry, pending, after_stop=after_stop)
+            self.deliver_codex(entry, pending, deadline=time.monotonic() + 10 if after_stop else None)
             return
         if screen is None:
             with self.service.lock:

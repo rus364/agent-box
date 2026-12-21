@@ -448,7 +448,7 @@ def _conversation(rpc: UnixRpc, deadline: float, *, on_message=None) -> tuple[st
     return conversations[0] if len(conversations) == 1 else None
 
 
-def codex_turn(endpoint: Path, text: str) -> str | None:
+def codex_turn(endpoint: Path, text: str, *, thread_id: str | None = None) -> str | None:
     """The private server can load other threads and turn/start supersedes an active turn."""
     deadline = time.monotonic() + TURN_TIMEOUT
     starting = False
@@ -459,6 +459,8 @@ def codex_turn(endpoint: Path, text: str) -> str | None:
             if conversation is None:
                 return "unavailable"
             identifier, thread = conversation
+            if thread_id is not None and thread_id != identifier:
+                return "unavailable"
             target = {"threadId": identifier}
             status = thread.get("status")
             if not isinstance(status, dict) or not isinstance(flags := status.get("activeFlags", []), list):
@@ -466,7 +468,10 @@ def codex_turn(endpoint: Path, text: str) -> str | None:
             if "waitingOnApproval" in flags or "waitingOnUserInput" in flags:
                 return "dialog"
             if status.get("type") == "active" or flags:
-                return "busy"
+                # Keep the helper reply on one line with an unambiguous thread ID.
+                if not identifier.isascii() or not identifier.isprintable() or " " in identifier:
+                    return "unavailable"
+                return f"busy {identifier}"
             if status.get("type") != "idle":
                 return "unavailable"
             timeout = reply_time_left(deadline)
@@ -542,7 +547,7 @@ def _approval_detail(method, params, files):
     return detail if len(detail) <= 900 else detail[:899] + "…"
 
 
-def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
+def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float, stopped: Event):
     from . import notify_service
 
     pending: dict[int | str, _Approval] = {}
@@ -612,7 +617,7 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
                     request.client = socket.socket(socket.AF_UNIX)
                     Thread(target=request.ask, args=(route, detail, actions), daemon=True).start()
                     return
-            notify_service.submit(route, "codex", kind, "Respond in the terminal or the ChatGPT app.")
+            notify_service.submit(route, "codex", kind, notify_service.CODEX_TERMINAL)
             return
         retire(resolved)
 
@@ -623,7 +628,7 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
         rpc.call("thread/resume", {"threadId": thread_id, "excludeTurns": True},
                  timeout=reply_time_left(deadline), on_message=messages.append)
         recheck = time.monotonic() + CONVERSATION_POLL_INTERVAL
-        while True:
+        while not stopped.is_set():
             answers = [(key, request) for key, request in pending.items() if request.decision]
             timeout = max(0, recheck - time.monotonic())
             if pending:
@@ -637,7 +642,6 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
                     or any("id" in msg or msg.get("method") == "thread/started" for msg in messages)):
                 current = _conversation(rpc, time.monotonic() + START_TIMEOUT, on_message=messages.append)
                 if not current or current[0] != thread_id:
-                    retire(list(pending))
                     return
                 recheck = time.monotonic() + CONVERSATION_POLL_INTERVAL
             # Process a local resolution already on the wire before sending a Telegram answer.
@@ -651,24 +655,29 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
                 rpc.send_text(json.dumps(reply).encode(), time.monotonic() + TURN_TIMEOUT)
                 del pending[key]
     finally:
-        for request in pending.values():
-            request.cancel()
+        retire(list(pending))
 
 
-def _subscribe_approvals(route, endpoint: Path):
-    with contextlib.suppress(Unavailable, OSError, ValueError, RecursionError, RuntimeError):
-        startup = time.monotonic() + CONNECT_TIMEOUT
-        while True:
+def _subscribe_approvals(route, endpoint: Path, process: subprocess.Popen, stopped: Event):
+    startup = time.monotonic() + CONNECT_TIMEOUT
+    backoff = 1
+    while not stopped.is_set() and process.poll() is None:
+        try:
             # Disconnect on a switch so our subscription cannot keep the old thread loaded.
             with socket.socket(socket.AF_UNIX) as connection:
                 rpc = connect_unix_rpc(connection, endpoint, time.monotonic() + START_TIMEOUT)
                 while not (conversation := _conversation(rpc, time.monotonic() + START_TIMEOUT)):
-                    time.sleep(INITIAL_POLL_INTERVAL if time.monotonic() < startup else CONVERSATION_POLL_INTERVAL)
-                try:
-                    _watch_approvals(rpc, route, conversation[0], time.monotonic() + START_TIMEOUT)
-                except RpcRejected:
-                    # A switch can also race thread/resume after a successful read.
-                    time.sleep(CONVERSATION_POLL_INTERVAL)
+                    interval = INITIAL_POLL_INTERVAL if time.monotonic() < startup else CONVERSATION_POLL_INTERVAL
+                    if stopped.wait(interval) or process.poll() is not None:
+                        return
+                _watch_approvals(rpc, route, conversation[0], time.monotonic() + START_TIMEOUT, stopped)
+                backoff = 1
+        except (Unavailable, OSError):
+            if process.poll() is not None or stopped.wait(backoff):
+                return
+            backoff = min(backoff * 2, 30)
+        except (ValueError, RecursionError, RuntimeError):
+            return
 
 
 def preflight(server: list[str], cwd: Path) -> None:
@@ -885,9 +894,11 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
 
 def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False, wait_for_connection: bool = False) -> int:
     client_started = False
+    stopped = Event()
+    subscriber = None
 
     def mark_client_started() -> None:
-        nonlocal client_started
+        nonlocal client_started, subscriber
         client_started = True
         # Only a live private client identifies the endpoint. Startup may still fall back before this.
         from . import notify_service
@@ -896,7 +907,8 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
         if (route and not route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX)
                 and notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, str(endpoint))):
             with contextlib.suppress(RuntimeError):
-                Thread(target=_subscribe_approvals, args=(route, endpoint), daemon=True).start()
+                subscriber = Thread(target=_subscribe_approvals, args=(route, endpoint, process, stopped), daemon=True)
+                subscriber.start()
 
     try:
         server, client, cwd = codex_commands(command)
@@ -936,7 +948,10 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
                 print("agent-box: send the first message in the TUI, then open the same conversation in the app", file=sys.stderr)
                 return wait_for_client(client, process, on_client_start=mark_client_started)
             finally:
+                stopped.set()
                 stop(process, group=True)
+                if subscriber is not None and subscriber.ident is not None:
+                    subscriber.join(timeout=2)
     except (Unavailable, OSError, ValueError, KeyError) as exc:
         if client_started:
             raise

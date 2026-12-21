@@ -250,9 +250,10 @@ def notify_command(args: list[str]) -> None:
     elif action == "codex-turn":
         from . import remote_control
 
-        if len(rest) != 1:
-            die("agent-box notify codex-turn expects a socket path")
-        outcome = remote_control.codex_turn(Path(rest[0]), sys.stdin.buffer.read().decode("utf-8"))
+        if len(rest) != 1 and not (len(rest) == 3 and rest[1] == "--thread" and rest[2]):
+            die("agent-box notify codex-turn expects SOCKET [--thread THREAD_ID]")
+        outcome = remote_control.codex_turn(Path(rest[0]), sys.stdin.buffer.read().decode("utf-8"),
+                                            thread_id=rest[2] if len(rest) == 3 else None)
         if outcome is None:
             raise SystemExit(remote_control.TURN_UNCONFIRMED)
         print(outcome)

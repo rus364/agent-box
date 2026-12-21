@@ -1489,6 +1489,25 @@ class TelegramControlTests(unittest.TestCase):
         self.drain()
         self.assertIn(control.DIALOG, self.requests("editMessageText")[-1]["text"])
 
+    def test_offline_codex_permission_still_notifies_without_decision_buttons(self):
+        """While polling reconnects, the user must know to answer in the terminal or app without a live grant."""
+        self.codex_session()
+        route = self.event_route()
+        self.bot.connected = False
+        detail = {"detail": "make check", "action": "allow"}
+        self.assertIsNone(notify_service.submit_prompt(route, "native-permission", detail, agent="codex"))
+        self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
+        self.assertIsNone(self.one.prompt)
+        self.bot.connected = True
+        self.service.deliveries.put(None)
+        with mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api:
+            self.service.send_events()
+        api.assert_called_once()
+        notice = api.call_args.args[2]
+        self.assertIn("Permission required", notice["text"])
+        self.assertIn("terminal or the ChatGPT app", notice["text"])
+        self.assertEqual(notice["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
+
     def test_codex_offers_only_available_decisions(self):
         """A forged button or typed reply cannot turn a decline-only prompt into an approval."""
         self.codex_session()
@@ -1576,9 +1595,10 @@ class TelegramControlTests(unittest.TestCase):
             notify.notify_codex(json.dumps({"hook_event_name": event,
                                             "transcript_path": route[notify_service.SOCKET_ENV] + ".jsonl"}))
 
+        replies = [mock.Mock(returncode=0, stdout=word) for word in (b"busy", b"busy tui", b"sent")]
         with (mock.patch.dict(os.environ, route, clear=True),
               mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "_codex_turn", side_effect=["busy", "busy", "sent"]) as send):
+              mock.patch.object(control.subprocess, "run", side_effect=replies) as send):
             hook("UserPromptSubmit")
             self.handle("cancel me")
             self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
@@ -1586,7 +1606,8 @@ class TelegramControlTests(unittest.TestCase):
             self.press("cancel", 71)
             hook("Stop")
             self.drain()
-            send.assert_called_once_with(self.one.origin, self.one.codex_endpoint, "cancel me")
+            send.assert_called_once()
+            self.assertEqual(send.call_args.kwargs["input"], b"cancel me")
             self.assertIn("Cancelled", self.requests("editMessageText")[-1]["text"])
             hook("UserPromptSubmit")
             self.handle("follow-up")
@@ -1594,7 +1615,9 @@ class TelegramControlTests(unittest.TestCase):
             hook("Stop")
             hook("Stop")
             self.drain()
-            self.assertEqual([call.args[2] for call in send.call_args_list], ["cancel me", "follow-up", "follow-up"])
+            self.assertEqual([call.kwargs["input"] for call in send.call_args_list],
+                             [b"cancel me", b"follow-up", b"follow-up"])
+            self.assertEqual(send.call_args.args[0][-3:], [self.one.codex_endpoint, "--thread", "tui"])
             capture.assert_not_called()
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎"), (103, "👀"), (103, "👍")])
         self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
@@ -1693,7 +1716,7 @@ class TelegramControlTests(unittest.TestCase):
                              notify.inline_keyboard(("Cancel", "cancel")))
             self.advance("finished")
             self.drain()
-        self.assertEqual([call.args[2] for call in send.call_args_list], ["uncertain", "fresh", "later", "later"])
+        self.assertEqual([call.args[2].value for call in send.call_args_list], ["uncertain", "fresh", "later", "later"])
         self.assertIsNone(self.one.queued)
         self.assertEqual(self.reactions()[-1], (103, "👍"))
 

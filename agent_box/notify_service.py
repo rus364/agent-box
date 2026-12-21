@@ -40,6 +40,7 @@ TERMINAL_PROMPTS = {
 }
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
+CODEX_TERMINAL = "Respond in the terminal or the ChatGPT app."
 SILENT_EVENTS = {"started", "stopped", "resumed", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
@@ -483,23 +484,22 @@ class Service:
                             # Concurrent native requests have no unique dialog.
                             if overlap:
                                 entry.prompt_overlap = True
-                                continue
-                        # Even offline, the dialog invalidates queued text before we decline the hook.
+                        if kind in SILENT_EVENTS:
+                            peer.sendall(b"1")
+                            continue
+                        # Terminal notices close the hook socket without promising a decision.
                         if native:
                             bot = self.bots.get(entry.credentials[0])
                             if (entry.prompt_overlap or not bot or not bot.connected
                                     or not bot.current_locked(entry, entry.generation)):
-                                continue
-                        if kind in SILENT_EVENTS:
-                            peer.sendall(b"1")
-                            continue
-                        if kind == "native-question" and not choices:
-                            # Queue a Screen notice, but close the hook socket without
-                            # acknowledging a wait so Claude can open its menu now.
-                            kind = "terminal-question"
-                        elif native:
-                            peer.sendall(b"1")
-                            prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT, choices=choices)
+                                if not permission:
+                                    continue
+                                kind, detail = TERMINAL_PROMPTS[kind], CODEX_TERMINAL
+                            elif kind == "native-question" and not choices:
+                                kind = "terminal-question"
+                            else:
+                                peer.sendall(b"1")
+                                prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT, choices=choices)
                         try:
                             self.deliveries.put_nowait(
                                 (entry, agent, kind, detail, display_project, entry.generation, prompt)

@@ -184,6 +184,11 @@ message is never retried automatically. The turn appears in the terminal and
 leaves any draft intact. Multiline text works independently of tmux paste
 support. Use `/screen` to see the pane.
 
+Queued text stays with its original conversation. If Codex still reports it
+as busy after the Stop hook, the bot rechecks for up to 10 seconds. You can
+still tap **Cancel**. If the conversation stays busy, the message waits for
+the next Stop. Switching conversations with `/resume` or `/new` cannot redirect it.
+
 When Codex routes approvals to you, Telegram can answer command and file-change
 requests. Tap **Allow** or **Deny** on the notice, or reply `/allow` or `/deny`.
 The bot offers only the one-time decisions Codex lists for that request.
@@ -192,9 +197,10 @@ expire after 35 seconds including delivery time. If you answer in the terminal
 or the ChatGPT app first, the bot withdraws the buttons. A timeout leaves
 the Codex dialog open.
 
-For permission grants, questions, MCP forms and approvals the bot cannot
-show or answer safely, the notice directs you to the terminal or the ChatGPT
-app. With `approvals_reviewer = "auto_review"`, Codex sends no approval
+If the bot is starting or reconnecting when an approval arrives, the notice
+directs you to the terminal or the ChatGPT app. The same applies to permission
+grants, questions, MCP forms and approvals the bot cannot show or answer
+safely. With `approvals_reviewer = "auto_review"`, Codex sends no approval
 requests to the bot.
 
 **Terminal input.** For local Codex and other eligible sessions, the bot
