@@ -4,7 +4,7 @@ import json
 from urllib.parse import urlencode, urlsplit
 import urllib.error
 
-from .external_config import EFFORTS, MCODE_FORMATS, agy_endpoint_base, valid_model
+from .external_config import EFFORTS, MCODE_FORMATS, agy_endpoint_base, anthropic_base, valid_model
 from .usage import open_http
 
 TIMEOUT = 5
@@ -271,8 +271,6 @@ def load(provider, *, require_complete=False):
                     'openai-completions': OPENAI, 'openai-responses': OPENAI}.get(mini.get('api_format', MCODE_FORMATS[0]))
         if protocol is None:
             return {}, 'choose a MiniMax API format'
-        if protocol is ANTHROPIC:
-            base = base.removesuffix('/v1')
         attempts.append((protocol, base, 'mcode'))
     if url := provider.get('agy', {}).get('url'):
         attempts.append((GOOGLE, url, 'agy'))
@@ -287,6 +285,8 @@ def load(provider, *, require_complete=False):
                 errors.append(f'Antigravity URL {exc}')
                 break
         try:
+            if protocol is ANTHROPIC:
+                url = anthropic_base(url)
             if protocol is GOOGLE and not urlsplit(url).path:
                 url += '/v1beta'
             items = _items(url, protocol, key, require_complete, model_cli='agy' if cli == 'agy' else None)

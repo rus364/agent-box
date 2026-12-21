@@ -3,6 +3,7 @@
 Open `agent-box config` → **Agents** → **External APIs** → **Add provider**.
 Choose a name such as `deepseek`, enter the API key, and set the URLs for
 the CLIs you use. Antigravity Gateway shares the MiniMax Chat Completions URL.
+Freehand uses the same URL or the Claude URL.
 Under **Models**, use **Sync all models from API** for the entire catalog.
 To select individual IDs, use **Add from provider list** or **Add model**,
 edit the model and choose **Use as default**. All configured CLIs share the
@@ -145,6 +146,43 @@ select an `api_provider` in workflow candidates but cannot define connections,
 URLs or keys. Cancel leaves the saved configuration unchanged.
 
 ## Launch
+
+For **Freehand 0.1.6**, enable the connection and set its key. Freehand uses
+the first matching row below. The selected endpoint supplies the default
+model. There is no separate Freehand URL or key setting.
+
+| Connection settings | Freehand provider | Request path for the example |
+| --- | --- | --- |
+| `mcode.url=https://gateway.example/team/v1` and `mcode.api_format=openai-completions` (default) | `openai-chat` | `/team/v1/chat/completions` |
+| Otherwise, `claude.url=https://gateway.example/team` | `anthropic` | `/team/v1/messages` |
+
+```bash
+agent-box ext lab freehand models
+agent-box ext lab freehand --model org/model --effort high
+agent-box --host ext lab freehand -p 'Read README.md' --json
+agent-box ext lab freehand -c
+agent-box ext lab freehand --resume SESSION_ID
+```
+
+`models` lists IDs from the saved shared catalog. Refresh it under **Models**
+in the provider menu. Pass `--model` for an exact ID, including a manual one.
+Freehand gets an effort only when you request `none`, `low`, `medium`, `high`,
+`xhigh` or `max`. For box setup and account access, see
+[Freehand](../usage.md#freehand).
+
+The launch notice identifies the provider, model and connection paying for
+the request. Check whether your key is metered or covered by a plan with
+the issuer. Quota is unknown. **No Freehand plan route has been verified
+live**, including MiniMax M Plan and Token Plan, OpenCode Go, Kimi Code and
+GitHub Copilot. Claude subscriptions cannot pay for the Anthropic API.
+
+Use `agent-box freehand login` and `agent-box freehand` for ChatGPT sign-in
+and subscription usage. Keep metered credentials out of that environment.
+A named launch removes inherited provider keys and passes only the connection
+key by variable name. A failed request does not switch to another account.
+To resume, use the original connection and endpoint. Run `-c` in the same
+directory or get the ID from `agent-box freehand sessions`. If the provider
+or base URL has changed, start a new conversation.
 
 For MiniMax, set `mcode.url` and choose `mcode.api_format` under the named
 connection. Choose `openai-completions` (default), `openai-responses`,
@@ -487,8 +525,8 @@ addresses through `host.containers.internal`; host-local DNS names retain their
 name for TLS and use the existing host-gateway mapping. Host settings remain
 unchanged. New snapshots do not modify already running sessions.
 
-Fresh Codex `exec`/`review` and Claude `-p` calls are supported. Service, auth,
-resume, cloud and background-management commands are rejected, along with
+Fresh Codex `exec`/`review` and Claude `-p` calls are supported. These two
+CLIs reject service, auth, resume, cloud and background-management commands, along with
 conflicting Codex profiles/API overrides and Claude `--settings`. Use the
 ordinary CLI for those operations. Put literal prompt text after `--` when it
 would otherwise look like an option or command.
@@ -571,7 +609,9 @@ workflow candidate to change API identity.
 
 External Codex launches use its ephemeral credential store, so they neither read
 nor delete the saved subscription login. External launches bypass agent-box Remote Control, do not start an RC
-app-server or acquire its slot, and reject explicit remote/session-reuse flags.
+app-server or acquire its slot, and reject explicit Remote Control flags.
+Freehand can resume a conversation on its original connection as described
+under [Launch](#launch).
 Claude's external session settings also disable native RC startup. A normal
 session and an external process can coexist without changing the parent's
 endpoint, auth, settings or RC lifecycle. See [Remote Control](remote-control.md).

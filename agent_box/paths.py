@@ -655,6 +655,10 @@ def integration_private_paths(environ, *, overrides_only=False):
         yield from (*CONTAINERS_AUTH_FILES, HELM_REGISTRY_CONFIG, HELM_REPOSITORY_CONFIG)
 
 
+def freehand_sessions():
+    return FREEHAND_HOME / "sessions"
+
+
 def freehand_private_files(home):
     yield home
     for name in ("auth.json", "config.json", "sessions", "snapshots", "models.json", "logs"):

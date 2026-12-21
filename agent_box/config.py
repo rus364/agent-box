@@ -197,7 +197,9 @@ AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "mcode": "MiniMax Cod
 LAUNCH_AGENTS = tuple(AGENT_LABELS)
 # Guided setup needs an interactive CLI that accepts an initial prompt.
 CONFIG_AI_AGENTS = tuple(name for name in LAUNCH_AGENTS if name != "freehand")
-EXTERNAL_AGENTS = tuple(name for name in LAUNCH_AGENTS if name in CLI_MODEL_DEFAULTS)
+EXTERNAL_ENDPOINTS = tuple(name for name in LAUNCH_AGENTS if name in CLI_MODEL_DEFAULTS)
+# Freehand shares another CLI's endpoint, catalog and default.
+EXTERNAL_AGENTS = (*EXTERNAL_ENDPOINTS, "freehand")
 
 
 def telegram_id(value: str, *, chat: bool = False) -> int | None:

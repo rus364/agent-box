@@ -222,18 +222,18 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(api_models.load(draft, require_complete=True), ({}, None))
         self.assertTrue(all(headers.get('x-goog-api-key') == KEY for _, headers in server.requests))
 
-    def test_minimax_anthropic_discovery_uses_the_messages_version_prefix_once(self):
-        """MiniMax 0.8.8 appends v1 to an unversioned gateway prefix and preserves a final v1."""
+    def test_anthropic_discovery_uses_the_messages_version_prefix_once(self):
+        """Freehand shares the Claude model list even when the configured URL already ends in v1."""
         path = '/tenant/anthropic/v1/models?limit=1000'
         server = self.serve({path: (200, {'data': [{'id': 'model'}], 'has_more': False})})
         for suffix in ('', '/', '/v1', '/v1/'):
             base = server.url + '/tenant/anthropic' + suffix
-            draft = dict(provider(), mcode=dict(url=base, api_format='anthropic-messages'))
-            with self.subTest(base=base):
-                self.assertEqual(api_models.load(draft, require_complete=True), ({'model': {}}, None))
-                url, headers = server.requests[-1]
-                self.assertEqual(url, path)
-                self.assertEqual(headers['x-api-key'], KEY)
+            for draft in (provider(claude=base), dict(provider(), mcode=dict(url=base, api_format='anthropic-messages'))):
+                with self.subTest(base=base, minimax='mcode' in draft):
+                    self.assertEqual(api_models.load(draft, require_complete=True), ({'model': {}}, None))
+                    url, headers = server.requests[-1]
+                    self.assertEqual(url, path)
+                    self.assertEqual(headers['x-api-key'], KEY)
 
     def test_codex_url_is_asked_first_and_claude_url_is_the_fallback(self):
         """DeepSeek's Anthropic URL has no list, so the OpenAI-compatible one leads; either serves both CLIs."""

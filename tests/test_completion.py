@@ -126,7 +126,7 @@ class CandidateTests(unittest.TestCase):
             "deepseek": unittest.mock.Mock(enabled=True), "idle": unittest.mock.Mock(enabled=False)}
         with unittest.mock.patch("agent_box.config.effective_config", return_value=config):
             self.assertEqual(words("ext ")[1], ["deepseek"])
-            self.assertEqual(words("ext deepseek ")[1], ["claude", "codex", "mcode", "agy"])
+            self.assertEqual(words("ext deepseek ")[1], ["claude", "codex", "mcode", "agy", "freehand"])
 
     def test_panel_completion_offers_a_standalone_usage_mode(self):
         """Widget invocations accept the panel option by itself."""

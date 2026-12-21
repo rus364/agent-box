@@ -1,12 +1,17 @@
 """Launch policy for Freehand's shared native account and image-owned CLI."""
 
+import json
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from . import agy, image_build, paths
-from .errors import AgentBoxError
+from .atomicio import read_shared_file
+from .errors import AgentBoxError, SharedFileConflict
+from .external_config import Endpoint, anthropic_base, valid_name
 from .mounts import inspected_bind_mounts, verify_mounted_object
 
 BINARY = "/usr/local/bin/freehand"
@@ -27,6 +32,60 @@ API_KEY_ENV = (
     "XAI_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY",
 )
 _VALUE_OPTIONS = {"--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--resume"}
+KEY_PREFIX = "AGENT_BOX_FREEHAND_KEY_"
+EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+
+
+def key_name(name):
+    # Both '-' and '_' are legal in connection names. Escaping both keeps
+    # the account identity reversible even after a connection is removed.
+    return KEY_PREFIX + name.upper().replace("_", "_U").replace("-", "_H")
+
+
+def connection_name(variable):
+    if not isinstance(variable, str) or not variable.startswith(KEY_PREFIX):
+        return None
+    name = re.sub("_[UH]", lambda m: "_" if m[0] == "_U" else "-", variable[len(KEY_PREFIX):]).lower()
+    if not valid_name(name) or variable != key_name(name):
+        raise AgentBoxError("Unrecognized Freehand connection identity. Start a new session.")
+    return name
+
+
+def provider_key(name):
+    return name in API_KEY_ENV or name == "ANTHROPIC_AUTH_TOKEN" or name.startswith(KEY_PREFIX)
+
+
+def bind_key(config, name, environment):
+    for key in list(environment):
+        if provider_key(key):
+            del environment[key]
+    variable = key_name(name)
+    environment[variable] = config.agents.external_apis[name].api_key
+    return variable
+
+
+@dataclass
+class ExternalRoute(Endpoint):
+    provider: str = ""
+
+
+def external_route(connection):
+    """Share the selected endpoint's catalog and default, never another CLI's environment."""
+    endpoint = connection.mcode
+    if endpoint.url and endpoint.api_format == "openai-completions":
+        provider = "openai-chat"
+        base = endpoint.url.rstrip("/")
+        if urlsplit(base).path.endswith("/v1/chat/completions"):
+            base = base.removesuffix("/chat/completions")
+        if not urlsplit(base).path.endswith("/v1"):
+            base += "/v1"
+    elif connection.claude.url:
+        endpoint = connection.claude
+        provider = "anthropic"
+        base = anthropic_base(endpoint.url)
+    else:
+        raise AgentBoxError("Freehand requires mcode.url with api_format openai-completions or claude.url")
+    return ExternalRoute(base, endpoint.models, endpoint.default_model, fallback=endpoint.fallback, provider=provider)
 
 
 # Commands that only report state; like Antigravity's listings they skip the package refresh.
@@ -37,6 +96,10 @@ class Invocation(NamedTuple):
     command: str | None
     info: bool
     batch: bool
+    model: str | None
+    effort: str | None
+    resume: str | None
+    arguments: list[str]
 
     @property
     def read_only(self):
@@ -47,12 +110,15 @@ class Invocation(NamedTuple):
         return not self.info and not self.batch and self.command is None
 
 
-def invocation(args):
-    """Inspect native arguments without treating a prompt or session ID as a command."""
+def invocation(args, *, external=False):
+    """Keep prompts opaque while locating selectors, including argparse abbreviations and -cp."""
     command = None
     info = batch = False
+    selected = {}
+    remaining = []
     index = 0
     while index < len(args):
+        start = index
         arg = args[index]
         index += 1
         if arg in ("--help", "-h", "--version"):
@@ -60,30 +126,116 @@ def invocation(args):
         elif arg == "--":
             if command is None and index < len(args):
                 command = args[index]
+            remaining.extend(args[start:])
             break
         elif arg == "--json":
             batch = True
         elif command is None:
-            option, equals, _ = arg.partition("=")
-            if arg.startswith("--"):
-                # argparse accepts unambiguous prefixes. Skipping a value must
-                # still expose an update command following e.g. --mod NAME.
-                matches = [name for name in _VALUE_OPTIONS if name.startswith(option)]
-                if len(matches) == 1:
-                    name = matches[0]
-                    batch |= name == "--print"
-                    if not equals and index < len(args) and (name != "--resume" or not args[index].startswith("-")):
+            option, equals, value = arg.partition("=")
+            matches = [name for name in (*_VALUE_OPTIONS, "--continue") if name.startswith(option)]
+            if arg.startswith("--") and len(matches) == 1:
+                name = matches[0]
+                if external and name in {"--provider", "--api-base", "--api-key-env"}:
+                    raise AgentBoxError("Freehand ext owns --provider, --api-base and --api-key-env")
+                if name != "--continue" and not equals:
+                    if index < len(args) and (name != "--resume" or not args[index].startswith("-")):
+                        value = args[index]
                         index += 1
-            elif arg.startswith("-"):
-                # argparse also accepts -pTASK and combined switches such as -cp.
+                    elif external and name != "--resume":
+                        raise AgentBoxError(f"Freehand requires a value for {name}")
+                if name in ("--resume", "--continue"):
+                    if "resume" in selected or equals and not value:
+                        raise AgentBoxError("Select one Freehand session with -c or --resume ID")
+                    selected["resume"] = value
+                    continue
+                if name in ("--model", "--effort"):
+                    if external and name in selected:
+                        raise AgentBoxError(f"Freehand ext accepts {name} only once")
+                    selected[name] = value
+                    if external:
+                        continue
+                batch |= name == "--print"
+            elif arg.startswith("-") and not arg.startswith("--"):
                 short = arg[1:].lstrip("c")
+                if len(short) < len(arg) - 1:
+                    if "resume" in selected:
+                        raise AgentBoxError("Select one Freehand session with -c or --resume ID")
+                    selected["resume"] = ""
+                    if not short:
+                        continue
+                    arg = "-" + short
                 if short.startswith("p"):
                     batch = True
                     if short == "p":
                         index += 1
-            else:
+            elif not arg.startswith("-"):
                 command = arg
-    return Invocation(command, info, batch or command == "acp")
+        remaining.extend([arg, *args[start + 1:index]])
+    if external:
+        if command is not None:
+            raise AgentBoxError("Freehand ext starts conversations only. Use -p for a prompt or agent-box freehand for commands.")
+        if "--effort" in selected and selected["--effort"] not in EFFORTS:
+            raise AgentBoxError(f"Freehand effort must be one of {', '.join(EFFORTS)}")
+    return Invocation(command, info, batch or command == "acp", selected.get("--model"),
+                      selected.get("--effort"), selected.get("resume"), remaining)
+
+
+def session_record(selector, cwd):
+    """Use the exact ID for the checked conversation, even if a later launch changes the latest one."""
+    check_home()
+    directory = paths.freehand_sessions()
+    identifier = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+    if selector and not identifier.fullmatch(selector):
+        raise AgentBoxError("Use a full Freehand session ID from agent-box freehand sessions")
+    try:
+        if directory.is_symlink():
+            raise ValueError
+        if not directory.exists():
+            return None
+        latest = None
+        ambiguous = False
+        for path in directory.iterdir():
+            if path.suffix not in {".json", ".jsonl"} or selector and path.stem != selector:
+                continue
+            content, meta = read_shared_file(path)
+            if content is None:
+                raise ValueError
+            record = json.loads(content.split(b"\n", 1)[0] if path.suffix == ".jsonl" else content)
+            if not isinstance(record, dict) or not isinstance(record.get("provider"), str):
+                raise ValueError
+            if not identifier.fullmatch(path.stem) or not selector and not isinstance(record.get("cwd"), str):
+                raise ValueError
+            if not selector and record.get("cwd") != str(cwd):
+                continue
+            if latest and (selector or meta.st_mtime_ns == latest[0]):
+                ambiguous = True
+            elif latest is None or meta.st_mtime_ns > latest[0]:
+                latest = (meta.st_mtime_ns, path.stem, record)
+                ambiguous = False
+        if ambiguous:
+            raise AgentBoxError("Ambiguous Freehand session. Check agent-box freehand sessions and select --resume ID.")
+        if latest is not None:
+            return latest[1:]
+    except (OSError, ValueError, SharedFileConflict, RecursionError):
+        raise AgentBoxError("Cannot verify Freehand session metadata. Use agent-box freehand sessions to check the ID.") from None
+    raise AgentBoxError("Cannot verify the Freehand session. Use --resume ID from agent-box freehand sessions.")
+
+
+def resume_arguments(call, *, name="", route=None, cwd=None, original=None):
+    if call.resume is None or call.info:
+        return original if original is not None else call.arguments
+    session = session_record(call.resume, cwd or Path.cwd())
+    if session is None:
+        if not name and original is not None:
+            return original
+        raise AgentBoxError("No Freehand session to resume. Start a new conversation.")
+    session_id, saved = session
+    owner = connection_name(saved.get("api_key_env"))
+    if owner and owner != name:
+        raise AgentBoxError(f"Freehand session belongs to connection {owner}. Use agent-box ext {owner} freehand --resume ID.")
+    if name and (owner != name or saved.get("provider") != route.provider or saved.get("api_base") != route.url):
+        raise AgentBoxError(f"Freehand session does not match the route for connection {name}. Start a new conversation.")
+    return ["--resume", session_id, *call.arguments]
 
 
 def check_command(args):

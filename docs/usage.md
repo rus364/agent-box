@@ -168,6 +168,10 @@ agent-box freehand -c
 agent-box freehand --resume SESSION_ID
 ```
 
+Use `agent-box freehand login` for ChatGPT sign-in. To use a named API key,
+see [Freehand on external providers](integrations/external-providers.md#launch).
+Resume a named conversation with the same `ext NAME freehand` prefix.
+
 Interactive sessions can detach. Print, JSON, ACP and management commands
 run directly. Use `-p -` to read a task from stdin. After a process exits or
 a box stops, return to the same directory and use `-c` for the latest

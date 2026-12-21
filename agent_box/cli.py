@@ -1285,6 +1285,12 @@ def main() -> None:
                 die("External launch requires a valid provider name")
             if rest and rest[0] in {"shell", "doctor"}:
                 die(f"ext runs {' or '.join(EXTERNAL_AGENTS)}; {rest[0]} does not use an API provider")
+            if rest == ["freehand", "models"]:
+                from .external_launch import connection
+                spec, _ = connection(effective_config(include_project=False), name, "freehand")
+                for model in spec.models:
+                    print(model)
+                return
             refused = unknown_command(rest, EXTERNAL_AGENTS, f"agent-box ext {name}")
             if refused:
                 die(refused)

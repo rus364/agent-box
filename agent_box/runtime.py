@@ -43,7 +43,7 @@ from . import agy, agy_bridge, agy_settings, browser, freehand, host_k3s, k3s, m
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
-from .config import EXTERNAL_AGENTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
+from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
@@ -1211,7 +1211,8 @@ def container_tracker_url(raw: str) -> str:
     return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
 
 
-def sync_tracker_runtime(config: Config, directory: Path | None = None, *, policy=False, container=True) -> None:
+def sync_tracker_runtime(config: Config, directory: Path | None = None, *, policy=False, container=True,
+                         freehand_connection="") -> None:
     """Render only explicitly enabled capabilities; directory mounts see atomic updates."""
     guidance = getattr(config, "_workflow_guidance", None)
     launch = getattr(config, "_launch", {})
@@ -1247,9 +1248,16 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     if not config.tracker.enabled:
         tracker["connections"] = {}
     external = {name: spec.to_dict() for name, spec in config.agents.external_apis.items() if spec.enabled}
+    if freehand_connection:
+        # The per-exec variable is the only carrier for this credential, even
+        # if another enabled connection happens to use the same key.
+        key = external[freehand_connection]["api_key"]
+        for spec in external.values():
+            if spec["api_key"] == key:
+                spec["api_key"] = ""
     if isolated_network:
         for spec in external.values():
-            for cli in EXTERNAL_AGENTS:
+            for cli in EXTERNAL_ENDPOINTS:
                 spec[cli]["url"] = container_tracker_url(spec[cli]["url"])
     rendered = {
         **({"private_paths": private_paths} if private_paths else {}),
@@ -1303,7 +1311,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     atomic_write_json(directory / "config.json", rendered, 0o600)
 
 
-def session_runtime(config, *, container=True, runtime_state=None):
+def session_runtime(config, *, container=True, runtime_state=None, freehand_connection=""):
     """Snapshots survive detached sessions; later launches never replace their file."""
     import uuid
     if container:
@@ -1313,7 +1321,7 @@ def session_runtime(config, *, container=True, runtime_state=None):
     else:
         root = TRACKER_RUNTIME_DIR if config.tracker.enabled or config.workflow.enabled else POLICY_RUNTIME_DIR
     directory = root / "sessions" / uuid.uuid4().hex
-    sync_tracker_runtime(config, directory, policy=True, container=container)
+    sync_tracker_runtime(config, directory, policy=True, container=container, freehand_connection=freehand_connection)
     path = directory / "config.json"
     return path
 
@@ -1439,7 +1447,7 @@ def tracker_host_args(config: Config) -> list[str]:
         return []
     urls = [connection.url for connection in config.tracker.connections.values()] if config.tracker.enabled else []
     urls += [getattr(spec, cli).url for spec in config.agents.external_apis.values() if spec.enabled
-             for cli in EXTERNAL_AGENTS]
+             for cli in EXTERNAL_ENDPOINTS]
     hosts = {tracker_host_alias(url) for url in urls}
     return [f"--add-host={host}:{CONTAINER_HOST_GATEWAY}" for host in sorted(hosts) if host]
 
@@ -4414,6 +4422,18 @@ def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | Non
                           apply_integrations=apply_integrations, desktop_recovery=False)
 
 
+def freehand_arguments(config, connection, call, rest, cwd, *, container=False):
+    """Refuse a mismatched account before handing a key to Podman or tmux."""
+    if call.resume is None or call.info:
+        return rest
+    route = None
+    if connection:
+        route = freehand.external_route(config.agents.external_apis[connection])
+        if container and config.box.network.mode != "host":
+            route.url = container_tracker_url(route.url)
+    return freehand.resume_arguments(call, name=connection, route=route, cwd=cwd, original=rest)
+
+
 def _runtime_main(
     args: list[str], script_dir: Path, options: LaunchOptions | None = None,
     *, api_provider: str, inherited_proxy: dict[str, str], apply_integrations: bool, desktop_recovery: bool = True,
@@ -4482,6 +4502,10 @@ def _runtime_main(
         raise AgentBoxError(freehand.STATE_UNAVAILABLE)
     if (freehand_call or requested_freehand) and not config.box.tools.groups["freehand"]:
         raise AgentBoxError(freehand.ENABLE_HINT)
+    freehand_connection = api_provider if freehand_call else ""
+    if freehand_call:
+        rest = freehand_arguments(config, freehand_connection, freehand_call, rest, workspace.container_cwd,
+                                  container=True)
     config._freehand_state = requested_freehand
     config._freehand_state_mounted = has_freehand
     agy_call = agy.invocation(rest) if agent == "agy" else None
@@ -4596,7 +4620,7 @@ def _runtime_main(
         extra_env.append(f"{off}=1")
     elif agent == "codex" and off not in config.box.env.set and (inherited_off := os.environ.get(off)):
         extra_env.append(f"{off}={inherited_off}")
-    snapshot = session_runtime(config, runtime_state=runtime_state)
+    snapshot = session_runtime(config, runtime_state=runtime_state, freehand_connection=freehand_connection)
     snapshot_root, snapshot_destination, _ = tracker_mounts(config, runtime_state)[0]
     snapshot_target = snapshot_destination / snapshot.relative_to(snapshot_root)
     workflow_env = [f"AGENT_BOX_RUNTIME_CONFIG={snapshot_target}"]
@@ -4751,6 +4775,9 @@ def _runtime_main(
             invocation, process_env = codex_environment or invocation_env(
                 config, agent, proxy=proxy, tmux=ordinary_tmux, inherited_proxy=inherited_proxy,
             )
+            if freehand_connection:
+                invocation = [item for item in invocation if not freehand.provider_key(item.partition("=")[0])]
+                freehand_key = freehand.bind_key(config, freehand_connection, process_env)
             process_env.update(notification_env)
             invocation = [*invocation, *notification_env]
             # The first client seeds the shared server. Only TERM belongs
@@ -4827,6 +4854,10 @@ def _runtime_main(
                     command = ["/usr/bin/python3", "-I", "-S", str(runner), *mode, source, *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
                 notify_service.mark_pane(command, session.name, credentials, notification_env)
+            if freehand_connection:
+                invocation.append(freehand_key)
+                if session:
+                    command = relay_pane_key(command, runner, freehand_key, container=True)
             return command, invocation, process_env, pane_env
 
         def box_invocation():
@@ -6134,6 +6165,7 @@ def _host_main(
             getattr(config, "_agy_state_mounted", False) is True and agy.state_mounted()
         ):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
+    freehand_connection = api_provider if agent == "freehand" else ""
     if agent == "freehand":
         call = freehand.check_command(rest)
         if managed:
@@ -6142,6 +6174,7 @@ def _host_main(
             freehand.check_image(require_state=not call.info)
         elif not call.info:
             freehand.check_home()
+        rest = freehand_arguments(config, api_provider, call, rest, workspace.cwd)
     if managed and agent == "freehand":
         executable = freehand.BINARY
     elif bundled_mcode:
@@ -6176,6 +6209,8 @@ def _host_main(
         env.update(config.box.env.set)
         if agent == "freehand":
             env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
+            if api_provider:
+                freehand.bind_key(config, api_provider, env)
             warn(freehand.BOX_NOTICE if managed else freehand.HOST_NOTICE)
         if agent == "agy":
             env = agy.native_environment(env)
@@ -6220,7 +6255,9 @@ def _host_main(
             env.pop(name, None)
         env.update(proxy)
         # Owned metadata describes this launch, even when box.env.set names these keys.
-        env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(config, container=False))
+        env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(
+            config, container=False, freehand_connection=freehand_connection,
+        ))
         env.pop(CLAUDE_SAFE_MODE_ENV, None)
         if claude_safe_mode_invocation(agent, rest):
             env[CLAUDE_SAFE_MODE_ENV] = "1"
@@ -6499,6 +6536,15 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
     return True
 
 
+def relay_pane_key(command, runner, key, *, container):
+    """Only the launching client and its new pane participate in this one-shot handoff."""
+    channel = uuid.uuid4().hex
+    start = command.index(str(runner)) + 1
+    command[start:start] = ["--receive-key", key, channel]
+    python = "/usr/bin/python3" if container else sys.executable
+    return [python, "-I", "-S", str(runner), "--relay-key", key, channel, *command]
+
+
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None,
                      on_started=None, api_provider: str | None = None, notification_credentials=None,
@@ -6538,6 +6584,11 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     for key in ("LANG", "LC_ALL", "LC_CTYPE"):
         if locale_value := environment.get(key):
             server_env[key] = locale_value
+    if agent == "freehand" and api_provider:
+        key = freehand.key_name(api_provider)
+        environment = dict(environment)
+        server_env[key] = environment.pop(key)
+        wrapped = relay_pane_key(wrapped, HOST_SESSION_RUNNER, key, container=False)
     replacing = herdr_key and herdr.recovering()
     if herdr_key:
         environment = environment | {herdr.HELPERS_ENV: executable}

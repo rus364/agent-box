@@ -4,23 +4,41 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase, mock
 
 from agent_box import cli, config, freehand, image_build, launch_options, paths, project_config, runtime, upgrades
+from agent_box import external_launch as ext
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
 
 
+MODEL = "Vendor/Exact-v2:fast"
+SECRET = "fixture-named-key"
+
+
+def named_settings():
+    lab = {"enabled": True, "api_key": SECRET, "models": {"first": {}, MODEL: {"effort": "high"}},
+           "mcode": {"url": "https://chat.invalid/tenant/v1/", "default_model": MODEL},
+           "claude": {"url": "https://messages.invalid/tenant/v1/", "default_model": "first",
+                      "env": {"CLAUDE_ONLY": "unused"}}}
+    return config.Config.from_dict({"agents": {"external_apis": {
+        "team-a": lab, "team_a": {**lab, "api_key": "separate-account"},
+    }}})
+
+
 class FreehandCommandTests(TestCase):
-    def test_help_and_default_selection_offer_launch_without_provider_or_workflow_roles(self):
-        """An ordinary CLI selection must not grant new routing or setup capabilities."""
+    def test_help_and_default_selection_offer_named_launch_without_workflow_roles(self):
+        """A named launch shares existing endpoints and must not grant workflow or setup capabilities."""
         settings = config.Config.from_dict({"agents": {"default": "freehand"}})
         self.assertEqual(config.Config.from_dict(settings.to_dict()).agents.default, "freehand")
-        self.assertNotIn("freehand", config.EXTERNAL_AGENTS)
+        self.assertIn("freehand", config.EXTERNAL_AGENTS)
+        self.assertNotIn("freehand", config.EXTERNAL_ENDPOINTS)
         self.assertNotIn("freehand", config.AGENT_PROVIDERS)
         self.assertNotIn("freehand", config.CONFIG_AI_AGENTS)
         with contextlib.redirect_stdout(io.StringIO()) as output:
@@ -100,6 +118,186 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
             runtime.runtime_main(args, runtime.PACKAGE_ROOT, options or LaunchOptions(tmux=False))
         self.assertEqual(status.exception.code, 0)
         return self.launch.call_args
+
+    def named(self):
+        self.enterContext(mock.patch.object(runtime, "is_host_local", return_value=False))
+        self.config.agents.external_apis = named_settings().agents.external_apis
+        return self.config.agents.external_apis["team-a"]
+
+    def prepare_named(self, *args, name="team-a"):
+        inherited = {key: "inherited" for key in (*freehand.API_KEY_ENV, "ANTHROPIC_AUTH_TOKEN")}
+        inherited["AGENT_BOX_FREEHAND_KEY_OTHER"] = "stale"
+        return ext.prepare(["freehand", *args], name, "freehand", self.config, self.root, inherited)
+
+    def test_shared_catalog_and_route_defaults_preserve_the_exact_wire_model(self):
+        """Each provider appends its own request suffix and only explicit efforts may cross CLIs."""
+        lab = self.named()
+        for api_format, provider, base, path, expected in (
+            ("openai-completions", "openai-chat", "https://chat.invalid/tenant", "/chat/completions", MODEL),
+            ("openai-responses", "anthropic", "https://messages.invalid/tenant", "/v1/messages", "first"),
+        ):
+            lab.mcode.api_format = api_format
+            for suffix in ("", "/", "/v1", "/v1/"):
+                with self.subTest(provider=provider, suffix=suffix):
+                    target = lab.mcode if provider == "openai-chat" else lab.claude
+                    target.url = base + suffix
+                    command, env = self.prepare_named()
+                    self.assertEqual(command[command.index("--provider") + 1], provider)
+                    self.assertEqual(command[command.index("--api-base") + 1] + path,
+                                     base + ("/v1/chat/completions" if provider == "openai-chat" else "/v1/messages"))
+                    self.assertEqual(command[command.index("--model") + 1], expected)
+                    self.assertNotIn("--effort", command)
+                    self.assertNotIn("CLAUDE_ONLY", env)
+                    self.assertNotIn(SECRET, str(command))
+                    self.assertEqual(env, {command[command.index("--api-key-env") + 1]: SECRET})
+            for effort in ("none", "low", "medium", "high", "xhigh", "max"):
+                command, _ = self.prepare_named("--model=Org/Manual:V3", "--effort", effort, "-p", "login")
+                self.assertEqual(command.count("--model"), 1)
+                self.assertEqual(command[command.index("--model") + 1], "Org/Manual:V3")
+                self.assertEqual(command[command.index("--effort") + 1], effort)
+                self.assertEqual(command[-2:], ["-p", "login"])
+        self.assertFalse(any(path.is_file() for path in self.root.glob("*.json")))
+
+    def test_catalog_lists_configured_models_without_opening_a_native_account(self):
+        """Native model discovery would list the sign-in's models and might contact another service."""
+        self.named()
+        with (mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(cli, "effective_config", return_value=self.config),
+              mock.patch.object(cli.sys, "argv", ["agent-box", "ext", "team-a", "freehand", "models"]),
+              mock.patch.object(upgrades, "before_launch") as refresh,
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            cli.main()
+        self.assertEqual(output.getvalue().splitlines(), ["first", MODEL])
+        refresh.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_named_route_cannot_be_replaced_by_native_flags_or_an_unrelated_endpoint(self):
+        """A failure must not permit fallback to a subscription or another provider."""
+        lab = self.named()
+        for args in (["--provider", "openai"], ["--prov=openai"], ["--api-base", "https://wrong.invalid"],
+                     ["--api-k=OPENAI_API_KEY"], ["--effort", "minimal"], ["login"], ["--model", ""]):
+            with self.subTest(args=args), self.assertRaises(AgentBoxError):
+                self.prepare_named(*args)
+        lab.mcode.api_format = "anthropic-messages"
+        lab.claude.url = ""
+        with self.assertRaisesRegex(AgentBoxError, "mcode.url.*claude.url"):
+            self.prepare_named()
+        lab.mcode.api_format = "openai-completions"
+        lab.api_key = ""
+        with self.assertRaisesRegex(AgentBoxError, "API key"):
+            self.prepare_named()
+
+    def test_named_resume_pins_the_checked_directory_session_and_rejects_another_account(self):
+        """Identical models, URLs and similar connection names must not make accounts interchangeable."""
+        lab = self.named()
+        command, _ = self.prepare_named()
+        other, other_env = self.prepare_named(name="team_a")
+        variable = command[command.index("--api-key-env") + 1]
+        self.assertNotIn(variable, other)
+        self.assertEqual(other_env[other[other.index("--api-key-env") + 1]], "separate-account")
+        sessions = self.home / "sessions"
+        sessions.mkdir(parents=True)
+        record = dict(cwd=str(self.workspace.cwd), provider="openai-chat", api_key_env=variable,
+                      api_base="https://chat.invalid/tenant/v1", model=MODEL)
+        for timestamp, session, changes in ((1, "older", {"api_key_env": ""}), (2, "current", {}),
+                                            (3, "elsewhere", {"cwd": str(self.project)})):
+            path = sessions / (session + ".json")
+            path.write_text(json.dumps(record | changes))
+            os.utime(path, (timestamp, timestamp))
+        with contextlib.chdir(self.workspace.cwd):
+            for args in (["--resume", "current"], ["--resume=current"], ["-c"], ["--continue"], ["-cp", "next"]):
+                with self.subTest(args=args):
+                    resumed, env = self.prepare_named(*args)
+                    self.assertEqual(resumed[resumed.index("--resume") + 1], "current")
+                    self.assertEqual(env[variable], SECRET)
+                    with self.assertRaisesRegex(AgentBoxError, "ext team-a freehand"):
+                        self.prepare_named(*args, name="team_a")
+                    with self.assertRaisesRegex(AgentBoxError, "ext team-a freehand"):
+                        runtime.host_main("freehand", args)
+                    with self.assertRaisesRegex(AgentBoxError, "ext team-a freehand"):
+                        self.plan(["freehand", *args])
+        with self.assertRaisesRegex(AgentBoxError, "ext team-a freehand"):
+            runtime.host_main("freehand", ["-c"], api_provider="team_a")
+        with self.assertRaisesRegex(AgentBoxError, "ext team-a freehand"):
+            runtime.runtime_main(["freehand", "-c"], runtime.PACKAGE_ROOT, api_provider="team_a")
+        with self.assertRaisesRegex(AgentBoxError, "route"):
+            self.prepare_named("--resume", "older")
+        lab.mcode.url = "https://different.invalid/v1"
+        with self.assertRaisesRegex(AgentBoxError, "route"):
+            self.prepare_named("--resume", "current")
+        lab.mcode.url = ""
+        with self.assertRaisesRegex(AgentBoxError, "route"):
+            self.prepare_named("--resume", "current")
+        self.launch.assert_not_called()
+
+    def test_named_box_forwards_the_key_by_name_even_when_tmux_is_shared(self):
+        """Neither the Podman command nor a saved snapshot or pane file may contain the connection key."""
+        self.named()
+        self.config.box.env.set.update(OPENAI_API_KEY="metered", ANTHROPIC_API_KEY="other-key")
+        with (mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True),
+              mock.patch.object(runtime, "announce_existing_sessions"),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
+            for tmux in (False, True):
+                with self.subTest(tmux=tmux), self.assertRaises(SystemExit) as status:
+                    runtime.runtime_main(["freehand"], runtime.PACKAGE_ROOT, LaunchOptions(tmux=tmux), api_provider="team-a")
+                self.assertEqual(status.exception.code, 0)
+                plan = self.launch.call_args
+                spec, workspace, command, flags, environment = plan.args
+                variable = freehand.key_name("team-a")
+                argv = runtime.exec_argv(spec.name, workspace, command, flags)
+                self.assertIn("--env=" + variable, argv)
+                self.assertEqual(environment[variable], SECRET)
+                self.assertNotIn("OPENAI_API_KEY", environment)
+                self.assertNotIn("ANTHROPIC_API_KEY", environment)
+                self.assertNotIn(SECRET, str([argv, spec.create_argv, plan.kwargs.get("pane_env")]))
+                self.assertIn("_external", command)
+                if tmux:
+                    self.assertIn("--relay-key", command)
+                    self.assertIn("--receive-key", command)
+                else:
+                    self.assertNotIn("--relay-key", command)
+
+    def test_host_handoff_reconstructs_only_the_selected_key_and_reports_billing_on_stderr(self):
+        """An exhausted connection must fail once even when metered provider keys were available."""
+        self.named()
+        with (mock.patch.dict(os.environ, OPENAI_API_KEY="metered", ANTHROPIC_AUTH_TOKEN="other"),
+              mock.patch.object(runtime.shutil, "which", return_value="/fixture/freehand"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as launch):
+            runtime.host_main("freehand", ["-p", "hello"], LaunchOptions(tmux=False), api_provider="team-a")
+        command = launch.call_args.args[0]
+        env = launch.call_args.kwargs["env"]
+        self.assertNotIn(SECRET, str(command))
+        self.assertNotIn(SECRET, Path(env["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
+        with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(ext, "SESSION_TEMP_ROOT", self.root),
+              mock.patch.object(runtime.host_k3s, "popen") as spawn, contextlib.redirect_stderr(io.StringIO()) as notice):
+            spawn.return_value.wait.return_value = 41
+            self.assertEqual(ext.main(command[command.index("_external") + 1:]), 41)
+        spawn.assert_called_once()
+        native = spawn.call_args.args[0]
+        self.assertEqual(spawn.call_args.kwargs["env"][native[native.index("--api-key-env") + 1]], SECRET)
+        for part in ("openai-chat", "connection team-a", MODEL, "metered", "plan key"):
+            self.assertIn(part, notice.getvalue())
+        self.assertNotIn(SECRET, str(native) + notice.getvalue())
+
+    def test_pane_key_reaches_only_the_private_runner(self):
+        """A tmux client inheriting the key could seed the next pane with the wrong account."""
+        path = self.root / "pane.json"
+        runtime.write_session_environment(path, {})
+        runner = paths.HOST_SESSION_RUNNER
+        name = freehand.key_name("team-a")
+        client = "import os, sys; assert sys.argv[1] not in os.environ; os.execv(sys.argv[2], sys.argv[2:])"
+        pane = "import os, sys; assert os.environ[sys.argv[1]] == sys.stdin.read()"
+        command = [sys.executable, "-I", "-S", "-c", client, name,
+                   sys.executable, "-I", "-S", str(runner), str(path), sys.executable, "-I", "-S", "-c", pane, name]
+        wrapped = runtime.relay_pane_key(command, runner, name, container=False)
+        self.assertNotIn(SECRET, str(wrapped) + path.read_text())
+        result = subprocess.run(wrapped, env={name: SECRET}, input=SECRET, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(SECRET, result.stdout + result.stderr)
+        self.assertFalse(path.exists())
 
     def test_inherited_paths_cannot_redirect_either_launch_or_leak_through_argv(self):
         """The same fixed home wins over relative, aliased and absolute overrides and explicit forwards."""

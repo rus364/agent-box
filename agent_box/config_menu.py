@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_AGENTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
+from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_ENDPOINTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
 from . import api_models, speed
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, agy_endpoint_base, cli_models, cli_settings, draft_agy_gateway, effective_model,
@@ -105,7 +105,7 @@ HELP = {
     "credentials.git": "Configure how much host Git configuration is copied into workspace boxes.",
     "credentials.git.identity": "Copy only user.name and user.email for commit attribution. This exposes no Git credential settings.",
     "credentials.git.full_config": "Copy the complete host Git configuration, which may include credential helpers, headers, URL rewrites, and included files.",
-    "agents.external_apis": "Named external APIs, such as DeepSeek or OpenRouter. Enable explicitly to expose their keys to agent-box sessions. Opening a provider loads its shared model list. Antigravity can use the MiniMax Chat Completions URL. `ext NAME` without a CLI uses the default agent.",
+    "agents.external_apis": "Named external APIs, such as DeepSeek or OpenRouter. Enable explicitly to expose their keys to agent-box sessions. Opening a provider loads its shared model list. Antigravity and Freehand can use the MiniMax Chat Completions URL. Otherwise Freehand uses the Claude URL. `ext NAME` without a CLI uses the default agent.",
     "agents.host_env": "Control which provider-related environment variables are forwarded from the host.",
     "agents.host_env.api_keys": "Forward Anthropic credentials by name to Claude, Codex, shell and doctor. Disabled by default.",
     "agents.host_env.transport": "Forward proxy and CA settings. Claude, Codex, shell and doctor also receive Anthropic endpoint, Bedrock and Vertex settings. Proxy URLs may contain credentials.",
@@ -530,7 +530,7 @@ def json_field(path):
     rel = external(path)
     return (path in (USAGE_LAYOUT_PATH, ('box', 'env', 'set'), ('box', 'k3s', 'registry_mirrors'),
                      ('workflow', 'balance', 'weights')) or rel is not None
-            and (len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and rel[-1] in ('env', 'provider_options', 'config')
+            and (len(rel) == 3 and rel[1] in EXTERNAL_ENDPOINTS and rel[-1] in ('env', 'provider_options', 'config')
                  or len(rel) == 5 and rel[1] == 'models' and rel[-1] in ('env', 'metadata')))
 
 
@@ -547,7 +547,7 @@ def help_for(path):
         # Provider names and model IDs are the user's own; every fixed field below needs its own help.
         if len(rel) == 1:
             return HELP["agents.external_apis"]
-        if len(rel) == 2 and path[-1] in EXTERNAL_AGENTS:
+        if len(rel) == 2 and path[-1] in EXTERNAL_ENDPOINTS:
             if path[-1] == "mcode":
                 return "MiniMax Code endpoint, API format and default model for this connection."
             if path[-1] == "agy":
@@ -562,7 +562,7 @@ def help_for(path):
         if len(rel) == 3 and rel[1] == "models":
             return ("Settings for this model ID, shared by every CLI with a URL here. Workflow candidates select it through the "
                     "model picker; the ID sent to the API is the key itself.")
-        if len(rel) == 4 and rel[1] == "models" and path[-1] in EXTERNAL_AGENTS:
+        if len(rel) == 4 and rel[1] == "models" and path[-1] in EXTERNAL_ENDPOINTS:
             return f"Settings only {path[-1]} uses for this model."
         text = {"enabled": "Expose this API connection to agent-box sessions. Off by default.",
                 "api_format": "Protocol MiniMax uses for model discovery and requests to this URL.",
@@ -657,7 +657,7 @@ def editor_url_error(path, value):
     if path == PROXY_URL:
         return next(iter(AgentProxyConfig(url=value).validate(editing=True)), None)
     rel = external(path)
-    if value and rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and rel[2] == "url":
+    if value and rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_ENDPOINTS and rel[2] == "url":
         try:
             (agy_endpoint_base if path[-2] == "agy" else http_endpoint)(value)
         except ValueError as exc:
@@ -718,7 +718,7 @@ def effort_choices(model, vocabulary, current):
 def candidate_efforts(spec, tree):
     """Efforts a candidate may request: its CLI's, narrowed by a configured API model's declaration."""
     provider, api, value = spec["provider"], spec.get("api_provider"), spec["effort"]
-    if not api or provider not in EXTERNAL_AGENTS:
+    if not api or provider not in EXTERNAL_ENDPOINTS:
         if provider == "mcode" and spec["model"].partition("#")[0] == "minimax/MiniMax-M3":
             return tuple(dict.fromkeys(["default", value]))
         return tuple(dict.fromkeys([*AGENT_EFFORTS.get(provider, ()), value]))
@@ -748,7 +748,7 @@ def value_choices(path, section, tree):
             options = effort_choices(section, EFFORTS, section[name])
         elif len(rel) == 3 and rel[1:] == ('mcode', 'api_format'):
             options = MCODE_FORMATS
-        elif len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and name == 'default_model':
+        elif len(rel) == 3 and rel[1] in EXTERNAL_ENDPOINTS and name == 'default_model':
             connection = tree['agents']['external_apis'][rel[0]]
             gateway = bool(draft_agy_gateway(connection))
             options = ['', *(model for model in connection['models'] if valid_model(model, rel[1], gateway=gateway))]
@@ -758,7 +758,7 @@ def value_choices(path, section, tree):
 def option_help(path, options):
     """What each offered value means, or None when only the field's own help describes them."""
     rel = external(path)
-    if rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_AGENTS and path[-1] == 'default_model':
+    if rel is not None and len(rel) == 3 and rel[1] in EXTERNAL_ENDPOINTS and path[-1] == 'default_model':
         return ["Launches without --model use the first configured ID accepted by this CLI." if not option
                 else f"Launches without --model use {option}." for option in options]
     if rel is not None and path[-1] in ('effort', 'supported_efforts'):
@@ -806,11 +806,11 @@ def sync_models(api, provider, listed, *, workflow=None):
     removed = current.keys() - models.keys()
     added = len(models.keys() - current.keys())
     candidate = {**provider, 'models': models}
-    cleared = [cli for cli in EXTERNAL_AGENTS if provider[cli]['default_model'] in removed]
+    cleared = [cli for cli in EXTERNAL_ENDPOINTS if provider[cli]['default_model'] in removed]
     # JSON storage sorts keys. Pin the surviving implicit choice only if the new order would change it.
     kept = {}
     gateway = bool(draft_agy_gateway(provider))
-    for cli in EXTERNAL_AGENTS:
+    for cli in EXTERNAL_ENDPOINTS:
         implicit = next((model for model in current if valid_model(model, cli, gateway=gateway)), None)
         first = next((model for model in models if valid_model(model, cli, gateway=gateway)), None)
         if not provider[cli]['default_model'] and implicit in models and implicit != first:
@@ -1240,9 +1240,9 @@ def edit(config, *, project=None):
         apis = [(provider, '') for provider in AGENT_PROVIDERS]
         apis += [(provider, name) for name, connection in draft['agents']['external_apis'].items()
                  for provider in AGENT_PROVIDERS
-                 if provider in EXTERNAL_AGENTS and connection['enabled']
+                 if provider in EXTERNAL_ENDPOINTS and connection['enabled']
                  and (connection[provider]['url'] or provider == 'agy' and draft_agy_gateway(connection))]
-        if current and current[:2] not in apis and current[0] in EXTERNAL_AGENTS:
+        if current and current[:2] not in apis and current[0] in EXTERNAL_ENDPOINTS:
             # A deleted or disabled API stays editable by hand rather than silently moving the candidate.
             apis.insert(0, current[:2])
         from .agy import managed_model_error
@@ -1404,7 +1404,7 @@ def edit(config, *, project=None):
         Asked once per combination in a menu session: entering the provider again
         after editing its key or a URL asks again, browsing does not."""
         spec = draft["agents"]["external_apis"][api]
-        identity = (spec["api_key"], *(spec[cli]["url"] for cli in EXTERNAL_AGENTS), spec["mcode"]["api_format"])
+        identity = (spec["api_key"], *(spec[cli]["url"] for cli in EXTERNAL_ENDPOINTS), spec["mcode"]["api_format"])
         cached = published.get(api)
         if sync or not cached or cached[0] != identity:
             paint(screen, [f"Loading the {api} model list..."], 0, "agent-box config / External APIs / " + api,
@@ -1531,7 +1531,7 @@ def edit(config, *, project=None):
                             + ("Copy current global unavailable: no global value for this project identity field. "
                                if default_value(full, global_values) is None
                                else "G: Copy current global (copy and pin current effective global values). ")) + hint
-                elif model_values and keys[selected] not in EXTERNAL_AGENTS:
+                elif model_values and keys[selected] not in EXTERNAL_ENDPOINTS:
                     hint = 'Edit to override. R follows the API or connection default. ' + hint
                 else:
                     hint = "R: Reset to default (built-in program values; remove global override on save). " + hint
@@ -1580,7 +1580,7 @@ def edit(config, *, project=None):
                     notice = "Inherit global: override removed; following global values"
                 elif key in ("r", "R") or project_mode:
                     value = default_value(full, global_values if project_mode else defaults)
-                    if model_values and name not in EXTERNAL_AGENTS:
+                    if model_values and name not in EXTERNAL_ENDPOINTS:
                         section[name] = None
                         notice = 'Model override removed'
                     elif value is None:
@@ -1687,13 +1687,13 @@ def edit(config, *, project=None):
                         provider = draft['agents']['external_apis'][path[2]]
                         if action == 'default_model':
                             gateway = bool(draft_agy_gateway(provider))
-                            eligible = [cli for cli in EXTERNAL_AGENTS if valid_model(path[4], cli, gateway=gateway)]
+                            eligible = [cli for cli in EXTERNAL_ENDPOINTS if valid_model(path[4], cli, gateway=gateway)]
                             for cli in eligible:
                                 provider[cli]['default_model'] = path[4]
                             notice = 'Draft default for ' + ', '.join(AGENT_LABELS[cli] for cli in eligible)
                         elif choose(screen, ['Keep model', 'Delete model'], 'Delete ' + path[4], 0) == 1:
                             del provider['models'][path[4]]
-                            for cli in EXTERNAL_AGENTS:
+                            for cli in EXTERNAL_ENDPOINTS:
                                 if provider[cli]['default_model'] == path[4]:
                                     provider[cli]['default_model'] = ''
                             return None

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import tomllib
 
-from . import agy
+from . import agy, freehand
 from .atomicio import atomic_write_json
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_VARIABLES, EXTERNAL_AGENTS
 from .errors import AgentBoxError
@@ -78,7 +78,7 @@ def codex_config_arguments(args):
 
 def builtin_environment(environment):
     """Restore the environment before ext, including opt-in built-in API keys."""
-    env = dict(environment)
+    env = {k: v for k, v in environment.items() if not k.startswith(freehand.KEY_PREFIX)}
     baseline = env.pop(BASELINE_ENV, None)
     if baseline:
         try:
@@ -121,8 +121,10 @@ def connection(config, name, cli):
     spec = config.agents.external_apis.get(name)
     if spec is None or not spec.enabled:
         raise AgentBoxError(f'External provider {name} is missing or disabled; configure External API providers')
-    endpoint = getattr(spec, cli)
+    endpoint = freehand.external_route(spec) if cli == "freehand" else getattr(spec, cli)
     if not spec.api_key.strip() or not (endpoint.url or cli == 'agy' and spec.agy_gateway):
+        if cli == 'freehand':
+            raise AgentBoxError(f'External provider {name} requires an API key. Check the connection in agent-box config.')
         urls = 'either agy.url or an openai-completions mcode.url' if cli == 'agy' else f'a {cli} URL'
         raise AgentBoxError(f'External provider {name} requires an API key and {urls}')
     return spec, endpoint
@@ -172,6 +174,9 @@ def invocation_settings(cli, args, *, managed=False):
     if cli == 'agy':
         model, effort, _, headless = agy.external_arguments(args)
         return model, effort, headless
+    if cli == 'freehand':
+        call = freehand.invocation(args, external=True)
+        return call.model, call.effort, call.batch
     model, effort = None, None
     commands = ({'agents', 'login', 'logout', 'mcp', 'plugin',
                 'app-server', 'remote-control', 'completion', 'update', 'doctor', 'sandbox',
@@ -272,6 +277,10 @@ def invocation_settings(cli, args, *, managed=False):
 def selected_model(config, name, cli, args):
     _, endpoint = connection(config, name, cli)
     model, effort, _ = invocation_settings(cli, args)
+    return checked_model(endpoint, cli, model, effort)
+
+
+def checked_model(endpoint, cli, model, effort):
     model = choose_model(endpoint, cli, model)
     error = model_effort_error(endpoint, model, cli, effort)
     if error:
@@ -323,20 +332,29 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         from .agy_bridge import split_command
         wrapper, command = split_command(command)
     managed = model is not None
-    if cli == 'agy':
+    if cli == 'freehand':
+        call = freehand.invocation(command[1:], external=True)
+        explicit_model, effort = call.model, call.effort
+    elif cli == 'agy':
         explicit_model, effort, agy_args, headless = agy.external_arguments(command[1:])
     else:
         explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
-    model = choose_model(endpoint, cli, model or explicit_model)
-    settings = model_settings(endpoint.models, model, endpoint.fallback)
-    error = model_effort_error(endpoint, model, cli, effort)
-    if error:
-        raise AgentBoxError(error)
-    default_effort = model_default_effort(endpoint, settings, cli, model)
+    model = checked_model(endpoint, cli, model or explicit_model, effort)
     original = builtin_environment(environment)
     from .herdr import IDENTITY_ENV
     for key in IDENTITY_ENV:
         original.pop(key, None)
+    if cli == 'freehand':
+        env = {k: v for k, v in original.items() if not auth_name(k)}
+        variable = freehand.bind_key(config, name, env)
+        if private_names is not None:
+            private_names.add(variable)
+        flags = ['--provider', endpoint.provider, '--api-base', endpoint.url, '--api-key-env', variable, '--model', model]
+        if effort:
+            flags.extend(['--effort', effort])
+        return [command[0], *flags, *freehand.resume_arguments(call, name=name, route=endpoint)], env
+    settings = model_settings(endpoint.models, model, endpoint.fallback)
+    default_effort = model_default_effort(endpoint, settings, cli, model)
     custom_env = {**endpoint.env, **settings['env']}
     if original.get(AGENT_PROXY_ACTIVE) == "1":
         for key in (*AGENT_PROXY_VARIABLES, AGENT_PROXY_ACTIVE):
@@ -499,8 +517,16 @@ def main(args):
     from .config import effective_config
     from . import host_k3s
     config = effective_config(include_project=False)
+    if cli == 'freehand' and (spec := config.agents.external_apis.get(name)) and not spec.api_key:
+        # The rendered Freehand snapshot deliberately omits this credential.
+        spec.api_key = os.environ.get(freehand.key_name(name), '')
     with tempfile.TemporaryDirectory(prefix='ab-api-', dir=SESSION_TEMP_ROOT) as temp:
         command, env = prepare(command, name, cli, config, temp, os.environ, terminal=sys.stdout.isatty())
+        if cli == 'freehand':
+            provider = command[command.index('--provider') + 1]
+            model = command[command.index('--model') + 1]
+            print(f"agent-box: Freehand {provider} · model {model} · "
+                  f"billing: connection {name} (metered or plan key, quota unknown)", file=sys.stderr)
         if no_daemon and cli == 'codex':
             from .herdr import codex_args
             command = codex_args(command, env=env)

@@ -266,6 +266,9 @@ def model_default_effort(endpoint, spec, cli, model):
     # agy 1.6.0 rejects --effort on the Gateway, even for models that publish a default.
     if cli == 'agy' and not endpoint.url:
         return None
+    # Freehand only gets a level explicitly requested for this conversation.
+    if cli == 'freehand':
+        return None
     if cli == 'mcode' and model.endswith('#none-thinking'):
         return None
     if spec['effort'] != 'default':
@@ -431,6 +434,16 @@ def http_endpoint(url):
         # urllib's error text can contain part of the original URL.
         raise ValueError("must be HTTP(S), without credentials, query or fragment") from None
     return parsed
+
+
+def anthropic_base(url):
+    """Anthropic clients append /v1 themselves, including for model discovery."""
+    base = url.rstrip('/')
+    if urlsplit(base).path.endswith('/v1/messages'):
+        base = base.removesuffix('/messages')
+    if urlsplit(base).path.endswith('/v1'):
+        base = base.removesuffix('/v1').rstrip('/')
+    return base
 
 
 def agy_endpoint_base(url):
