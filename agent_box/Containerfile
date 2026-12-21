@@ -44,6 +44,7 @@ ARG TOOLS_PODMAN=0
 ARG TOOLS_SKOPEO=0
 ARG TOOLS_YC=0
 ARG TOOLS_AWS=0
+ARG TOOLS_FREEHAND=0
 ARG PODMAN_UID_RANGES=[]
 ARG PODMAN_GID_RANGES=[]
 # The canonical, comma-separated set the flags above add up to. Passed
@@ -403,6 +404,19 @@ RUN set -eux; \
         > /etc/dpkg/dpkg.cfg.d/agent-box-binfmt; \
     rm -f /etc/binfmt.d/*.conf /run/binfmt.d/*.conf /usr/lib/binfmt.d/*.conf
 
+# Keep the pinned environment outside user tool caches and the refresh layer.
+COPY freehand-requirements.conf /opt/agent-box-freehand-requirements.conf
+RUN set -eu; \
+    if [ "${TOOLS_FREEHAND}" != "1" ]; then exit 0; fi; \
+    case "$(dpkg --print-architecture)" in amd64|arm64) ;; *) echo "Unsupported architecture for Freehand" >&2; exit 1 ;; esac; \
+    python3 -m venv /opt/agent-box-freehand; \
+    /opt/agent-box-freehand/bin/python -m pip install --require-hashes --only-binary :all: --no-cache-dir \
+        -r /opt/agent-box-freehand-requirements.conf; \
+    printf '%s\n' '#!/bin/sh' \
+        'exec /opt/agent-box-freehand/bin/python -I /opt/agent-box-freehand/bin/freehand "$@"' \
+        > /usr/local/bin/freehand; \
+    chmod 0755 /usr/local/bin/freehand
+
 #
 # ---------------------------------------------------------------------------
 # Frequently updated tools
@@ -699,6 +713,14 @@ RUN set -eux; \
 # Each group verifies only what it actually installed. A check that ran
 # unconditionally would fail the build for everyone who left a group out,
 # which is the whole point of being able to leave it out.
+
+RUN set -eu; \
+    if [ "${TOOLS_FREEHAND}" != "1" ]; then exit 0; fi; \
+    version="$(sed -n 's/^freehand-ai==\([0-9.]*\).*/\1/p' /opt/agent-box-freehand-requirements.conf)"; \
+    test -n "$version"; \
+    test "$(/opt/agent-box-freehand/bin/python -I -c 'from importlib.metadata import version; print(version("freehand-ai"))')" = "$version"; \
+    reported="$(freehand --version)"; \
+    test "${reported##* }" = "$version" || test "${reported##* }" = "v$version"
 
 RUN set -eux; \
     if [ "${TOOLS_ANALYSIS}" != "1" ]; then exit 0; fi; \

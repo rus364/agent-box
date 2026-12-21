@@ -2,11 +2,11 @@
 
 import os
 import re
-import shlex
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
+from . import image_build
 from .errors import AgentBoxError
 from .paths import CONTAINER_MCODE_ROOT, expand_user
 
@@ -358,25 +358,13 @@ def probe_version(binary, *, env, cwd=None, workspace=False):
 
 
 def probe_image(container=None, cwd=None):
-    """Capture the pane baseline first so malformed version output cannot inject environment entries."""
-    prefix = ["podman", "exec", f"--workdir={cwd}", container] if container else []
     try:
-        probe = subprocess.run(
-            [*prefix, "/bin/sh", "-c",
-             "/usr/bin/env -0 && printf '\\0' && "
-             f"exec /usr/bin/env -i PATH=/usr/bin:/bin {shlex.quote(BINARY)} --version"],
-            # Local probes start inside the box. Only the host-side Podman
-            # invocation needs its normal environment and returns a pane baseline.
-            **({} if container else {"env": {"PATH": os.defpath}}),
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
-        )
+        raw, returncode, baseline = image_build.probe_cli(BINARY, container, cwd)
     except (OSError, subprocess.SubprocessError):
         raise AgentBoxError(version_error("version probe failed", workspace=True)) from None
-    environment, separator, raw = probe.stdout.partition(b"\0\0")
-    if not separator:
-        raise AgentBoxError(version_error("workspace probe failed", workspace=True))
-    version = _checked_version(raw, probe.returncode, workspace=True)
-    return version, dict(os.fsdecode(item).split("=", 1) for item in environment.split(b"\0") if item)
+    except ValueError:
+        raise AgentBoxError(version_error("workspace probe failed", workspace=True)) from None
+    return _checked_version(raw, returncode, workspace=True), baseline
 
 
 def check_image(container=None, cwd=None):

@@ -39,7 +39,7 @@ from . import personal_browser, clipboard, herdr, workflow_state
 from . import claude_settings
 from . import notify as notify_module
 from . import notify_service
-from . import agy, agy_bridge, agy_settings, browser, host_k3s, k3s, mcode, mcode_bridge, paths
+from . import agy, agy_bridge, agy_settings, browser, freehand, host_k3s, k3s, mcode, mcode_bridge, paths
 from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
@@ -1026,6 +1026,8 @@ def prepare_container_lifetime_state(
     ensure_state_dirs()
     if getattr(config, "_mcode_state", False):
         mcode_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if getattr(config, "_freehand_state", False):
+        freehand.prepare_home()
     if getattr(config, "_agy_state", False):
         agy_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
     if config.box.persistent_cache:
@@ -1217,6 +1219,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
     # selected a different cluster policy from the saved global default.
     cluster_policy = config.box.k3s.to_dict() if container and policy else getattr(config, "_cluster_policy", None)
     agy_state = getattr(config, "_agy_state_mounted", None)
+    freehand_state = getattr(config, "_freehand_state_mounted", None)
     if container and policy:
         agy_state = bool(agy_state)
     if cluster_policy is not None:
@@ -1293,6 +1296,8 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["cluster_policy"] = copy.deepcopy(cluster_policy)
     if agy_state is not None:
         rendered["agy_state"] = agy_state
+    if freehand_state is not None:
+        rendered["freehand_state"] = freehand_state
     if env_forward:
         rendered["env_forward"] = list(dict.fromkeys(env_forward))
     atomic_write_json(directory / "config.json", rendered, 0o600)
@@ -1663,6 +1668,9 @@ def workspace_binds(
     # that deterministically instead of issuing two overlapping podman
     # --mount flags for the same tree.
     project_mounts = plan_mounts([MountSpec(workspace.host_root, False, "project root"), *extra_mounts])
+    for mount in project_mounts:
+        if freehand.overlaps(mount.path, paths.FREEHAND_HOME):
+            raise AgentBoxError("A workspace mount overlaps the Freehand home. Choose a narrower project or mount.")
     kube_pairs = kubeconfigs.mounts(config, runtime_state.root.name)
     registry_pairs = registries.mounts(config, runtime_state.root.name)
     # Managed credential copies sit at standard tool paths. An explicit mount
@@ -1780,6 +1788,11 @@ def workspace_binds(
         if any(dst.is_relative_to(target) or target.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the managed Antigravity CLI state directory")
         binds[target] = (agy_state_root(STATE_ROOT, runtime_state.root.name), False)
+    if mount_workspace_runtime_state and getattr(config, "_freehand_state", False):
+        freehand.check_home()
+        if paths.FREEHAND_HOME in binds:
+            raise AgentBoxError("A managed mount conflicts with the Freehand home")
+        binds[paths.FREEHAND_HOME] = (paths.FREEHAND_HOME, False)
     return binds
 
 
@@ -2573,6 +2586,10 @@ class WorkspaceContainerSpec:
     requires_agy_profile: bool = False
     agy_conversation: bool = False
 
+    @property
+    def freehand_state(self):
+        return freehand.has_state(self.binds)
+
 
 def explicit_mounts_hash(mounts):
     return hashlib.sha256(json.dumps([
@@ -2789,8 +2806,9 @@ def active_mount_reservations():
             raise AgentBoxError(f"could not verify mount reservation {path}: {exc}") from exc
 
 
-def protect_mounts(binds, *, notify_workspace_source=None):
+def protect_mounts(binds, *, notify_workspace_source=None, freehand_state=False):
     from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
+    freehand.check_state_mounts(binds, allow_home=freehand_state)
     sources, destinations = herdr.host_mount_boundaries()
     reservations = dict(herdr.recovery_reservations())
     try:
@@ -2837,7 +2855,8 @@ def protect_container_mounts(container, *, check_mcode: bool = False, check_agy:
         mcode.check_image_mounts(binds)
     if check_agy:
         agy.check_image_mounts(binds)
-    protect_mounts(binds, notify_workspace_source=inspected_notify_workspace_source(container, binds))
+    protect_mounts(binds, notify_workspace_source=inspected_notify_workspace_source(container, binds),
+                   freehand_state=True)
 
 
 @contextmanager
@@ -3312,7 +3331,8 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         if spec.check_agy:
             agy.check_image_mounts(spec.binds)
         event_directory = spec.runtime_state.notify_events if paths.CONTAINER_NOTIFY_EVENTS in spec.binds else None
-        protect_mounts(spec.binds, notify_workspace_source=event_directory)
+        protect_mounts(spec.binds, notify_workspace_source=event_directory,
+                       freehand_state=getattr(spec.creation_config, "_freehand_state", False))
         if previous is not None and not (previous.box.podman.persistent_data
                                          and spec.creation_config.box.podman.persistent_data):
             remove_nested_podman_volume(spec.workspace_id)
@@ -3861,17 +3881,19 @@ def launch_in_workspace_container(
             if spec.setup_agy or spec.requires_agy_profile:
                 for line in prepare_agy_box_profile(spec, reconcile=spec.setup_agy):
                     warn(line)
-            if clipboard_input:
+            if clipboard_input or spec.freehand_state is True:
                 target = None
                 admitted = inspect_workspace_container(spec.name)
                 require_workspace_launchable(admitted)
                 if workspace_box_recreatable(admitted) or not admitted.get("Id"):
-                    raise AgentBoxError("workspace box disappeared before clipboard access")
+                    raise AgentBoxError("workspace box disappeared before session access")
                 if not _container_belongs_to_workspace(admitted, spec.workspace_id) or (
                         spec.admitted_id and admitted["Id"] != spec.admitted_id):
-                    raise AgentBoxError("workspace box changed before clipboard access")
+                    raise AgentBoxError("workspace box changed before session access")
                 _confirm_creation_policy(admitted, spec)
                 target = admitted["Id"]
+                if spec.freehand_state is True:
+                    freehand.verify_container(admitted)
             if spec.admitted_id and spec.creation_config.box.k3s.enabled:
                 if joined_cluster_endpoint(spec.workspace_id) != spec.joined_cluster:
                     raise AgentBoxError("the k3s sidecar changed during workspace join; stop the box and relaunch")
@@ -4066,6 +4088,10 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
     if agent == "agy":
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "HOME"]
         forwarded.append(f"--env=HOME={HOST_HOME}")
+    if agent == "freehand":
+        env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
+        forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "FREEHAND_HOME"]
+        forwarded.append("--env=FREEHAND_HOME")
     named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV)
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
@@ -4157,6 +4183,23 @@ has_group() { case ",${AGENT_BOX_TOOLS:-}," in *",$1,"*) return 0;; *) return 1;
 
 printf "%-20s %s\n" "tool groups:" "${AGENT_BOX_TOOLS:-(none)}"
 python3 ''' + shlex.quote(str(KEEPER_PATH.with_name("podman_doctor.py"))) + r'''
+if has_group freehand; then
+  freehand_report=$(/usr/bin/env -i /usr/bin/python3 -IB - ''' + shlex.quote(str(KEEPER_PATH.parent.parent)) + r''' <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from agent_box import freehand
+from agent_box.errors import AgentBoxError
+
+try:
+    freehand.check_image()
+    print(freehand.IMAGE_VERSION)
+except AgentBoxError as exc:
+    print(exc)
+PY
+  ) || freehand_report="could not verify workspace Freehand"
+  printf "%-20s %s\n" "freehand:" "$freehand_report"
+fi
 if has_group analysis; then
   printf "%-20s %s\n" "shellcheck:" "$(shellcheck --version | sed -n 's/^version: //p')"
   printf "%-20s %s\n" "jscpd:" "$(jscpd --version 2>/dev/null || echo MISSING)"
@@ -4423,6 +4466,24 @@ def _runtime_main(
         literals.pop("__MAVIS_RUNTIME_MANAGED", None)
         requested_profiles |= mcode.PROFILE_DIR_ENV in data
     config._mcode_state = requested_profiles
+    if options.freehand_state and agent not in {"freehand", "shell"}:
+        raise AgentBoxError("--freehand-state applies only to freehand or shell")
+    freehand_call = freehand.check_command(rest) if agent == "freehand" else None
+    requested_freehand = options.freehand_state or bool(freehand_call and not freehand_call.info)
+    if requested_freehand and inside_box() and KEEPER_PATH.is_file():
+        if getattr(config, "_freehand_state_mounted", False) is not True:
+            raise AgentBoxError(freehand.STATE_UNAVAILABLE)
+        freehand.check_local_mounts(require_state=True)
+    has_freehand = requested_freehand if existing is None else existing.freehand_state
+    if has_freehand and agent not in {"freehand", "shell", "doctor"}:
+        raise AgentBoxError("This box shares the Freehand home. Save active sessions and run agent-box stop "
+                            "before launching another agent.")
+    if requested_freehand and not has_freehand:
+        raise AgentBoxError(freehand.STATE_UNAVAILABLE)
+    if (freehand_call or requested_freehand) and not config.box.tools.groups["freehand"]:
+        raise AgentBoxError(freehand.ENABLE_HINT)
+    config._freehand_state = requested_freehand
+    config._freehand_state_mounted = has_freehand
     agy_call = agy.invocation(rest) if agent == "agy" else None
     if agy_call:
         agy.check_bundled_command(rest)
@@ -4468,7 +4529,9 @@ def _runtime_main(
     else:
         binds = existing.binds
     event_directory = runtime_state.notify_events if paths.CONTAINER_NOTIFY_EVENTS in binds else None
-    protect_mounts(binds, notify_workspace_source=event_directory)
+    if freehand_call or has_freehand:
+        freehand.check_image_mounts(binds)
+    protect_mounts(binds, notify_workspace_source=event_directory, freehand_state=has_freehand)
     # Joining a running workspace never consults or replaces its image.
     selected_image = existing.image if existing is not None else ensure_workspace_image(script_dir, config)
     if (config.box.network.mode != "default" or config.box.network.ports or config.box.network.host_ports
@@ -4494,7 +4557,7 @@ def _runtime_main(
                                  options=options, environment=(settings | data) if agent == "mcode" else None,
                                  mounts=existing.browser_mounts if existing else extra_mounts))
     herdr_key = uuid.uuid4().hex if desktop_created and options.tmux else None
-    detachable = options.tmux and (agent != "mcode" or mcode.interactive(rest)) and (agent != "agy" or agy.interactive(rest))
+    detachable = options.tmux and (agent not in {"mcode", "agy", "freehand"} or host_interactive_invocation(agent, rest))
     session = tmux_session(agent, runtime_state, key=herdr_key) if tmux_enabled(agent, detachable) else None
     if session is None:
         herdr_key = None
@@ -4597,6 +4660,9 @@ def _runtime_main(
                                             desktop=bool(herdr_key) and apply_integrations,
                                             skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
                                             setup=not apply_integrations)
+        elif agent == "freehand":
+            warn(freehand.BOX_NOTICE)
+            command = [freehand.BINARY, *rest]
         elif agent == "agy":
             command = [agy.BINARY, *agy.container_args(rest, bypass_permissions=config.agents.agy.bypass_permissions)]
         elif agent == "codex":
@@ -4757,7 +4823,7 @@ def _runtime_main(
                     pane_env = (path, session, route_env)
                     runner = CONTAINER_LAUNCHER_ROOT / "agent_box" / HOST_SESSION_RUNNER.name
                     # Their image probes provide the baseline instead of the shared tmux server.
-                    mode = [] if agent in {"mcode", "agy"} else ["--overlay-git" if pane_git else "--overlay"]
+                    mode = [] if agent in {"mcode", "agy", "freehand"} else ["--overlay-git" if pane_git else "--overlay"]
                     command = ["/usr/bin/python3", "-I", "-S", str(runner), *mode, source, *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
                 notify_service.mark_pane(command, session.name, credentials, notification_env)
@@ -4770,12 +4836,10 @@ def _runtime_main(
 
         bridge = not inside_box() and interactive_terminal(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
-        if agent == "mcode":
-            launch_args["image_probe"] = mcode.check_image
-            launch_args["tty"] = mcode.use_tty(rest, stderr_terminal=sys.stderr.isatty())
-        elif agent == "agy":
-            launch_args["image_probe"] = agy.check_image
-            launch_args["tty"] = agy.use_tty(rest, stderr_terminal=sys.stderr.isatty())
+        bundled = {"mcode": mcode, "agy": agy, "freehand": freehand}.get(agent)
+        if bundled:
+            launch_args["image_probe"] = bundled.check_image
+            launch_args["tty"] = bundled.use_tty(rest, stderr_terminal=sys.stderr.isatty())
         if herdr_key:
             def box_started(_process):
                 herdr.admit_box_provider(provider_gate, herdr_key, workspace.cwd)
@@ -4900,6 +4964,8 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
                 mcode.check_image_mounts(inspected_bind_mounts(current))
             elif agent == "agy":
                 agy.check_image_mounts(inspected_bind_mounts(current))
+            elif agent == "freehand":
+                freehand.check_image_mounts(inspected_bind_mounts(current))
             ordinary = ordinary_session(session, workspace_runtime_state(workspace).root / "sessions")
             if ordinary:
                 reservation = ordinary.reserve_attachment(attachment)
@@ -5039,13 +5105,13 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
             warn("Herdr could not verify this terminal. To reopen a live session, use attach with the same launcher "
                  "and mode. To resume after exit, select the original conversation manually.")
 
-    if (inside_box() or not interactive_terminal(agent, rest)
+    if (agent not in DESKTOP_RECOVERY_AGENTS or inside_box() or not interactive_terminal(agent, rest)
             or not herdr.terminal(config.host.herdr_desktop, on_unavailable=unavailable)
             or not (created_ms := herdr.terminal_created(on_unavailable=unavailable))):
         herdr.require_recovery_terminal()
         return None
     # A live recorder can restore an existing pane even without an identity hook.
-    recovery = created_ms if agent in DESKTOP_RECOVERY_AGENTS else None
+    recovery = created_ms
     # Recovery uses the original provider policy and confirmed identity.
     # Optional menu reconciliation belongs to a fresh launch or config apply.
     if not register or herdr.recovering() or herdr.registration_deferred():
@@ -5701,7 +5767,8 @@ def uninstall_main(args: list[str]) -> int:
         for directory in (CONFIG_ROOT, STATE_ROOT):
             root = directory.resolve()
             for boundary, purpose in ((HOST_LOCK_ROOT, "host coordination locks"),
-                                      (HOST_PRIVATE_STATE_ROOT, "private state")):
+                                      (HOST_PRIVATE_STATE_ROOT, "private state"),
+                                      (paths.FREEHAND_HOME, "Freehand home")):
                 protected = boundary.resolve()
                 if protected.is_relative_to(root) or root.is_relative_to(protected):
                     raise AgentBoxError(f"Cannot purge {directory}: it overlaps the shared {purpose} directory")
@@ -6067,7 +6134,17 @@ def _host_main(
             getattr(config, "_agy_state_mounted", False) is True and agy.state_mounted()
         ):
             raise AgentBoxError(agy.STATE_UNAVAILABLE)
-    if bundled_mcode:
+    if agent == "freehand":
+        call = freehand.check_command(rest)
+        if managed:
+            if not call.info and getattr(config, "_freehand_state_mounted", False) is not True:
+                raise AgentBoxError(freehand.STATE_UNAVAILABLE)
+            freehand.check_image(require_state=not call.info)
+        elif not call.info:
+            freehand.check_home()
+    if managed and agent == "freehand":
+        executable = freehand.BINARY
+    elif bundled_mcode:
         executable = mcode.BINARY
     elif agent == "agy":
         executable = agy.executable(bundled=bundled_agy)
@@ -6094,6 +6171,9 @@ def _host_main(
         if bundled_agy:
             strip_unforwarded_agy_credentials(config, env)
         env.update(config.box.env.set)
+        if agent == "freehand":
+            env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
+            warn(freehand.BOX_NOTICE if managed else freehand.HOST_NOTICE)
         if agent == "agy":
             env = agy.native_environment(env)
             if not nested and config.agents.agy.workflow_permissions and agy.interactive(rest, batch=True):
@@ -6382,6 +6462,8 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
         return mcode.interactive(rest, batch=batch)
     if agent == "agy":
         return agy.interactive(rest, batch=batch)
+    if agent == "freehand":
+        return freehand.interactive(rest, batch=batch)
     if agent == "claude":
         command = flags
         if command[:1] == ["--model"]:

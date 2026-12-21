@@ -262,6 +262,7 @@ PATH_LABELS = {
     "credentials.cloud.yc.profiles": "yc profiles", "box.tools.yc": "Yandex Cloud CLI (yc)",
     "credentials.cloud.aws": "Amazon Web Services (aws)", "credentials.cloud.aws.profiles": "AWS profiles",
     "box.tools.aws": "AWS CLI v2 (aws)",
+    "box.tools.freehand": "Freehand CLI (freehand-ai)",
     "box.browser": "Browser",
     "box.browser.enabled": "Enabled",
     "box.podman": "Nested Podman storage",

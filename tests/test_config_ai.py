@@ -136,6 +136,15 @@ class ConfigAiTests(unittest.TestCase):
             self.run_ai("gemini")
         self.launch.assert_not_called()
 
+    def test_freehand_default_does_not_receive_a_positional_setup_prompt(self):
+        """Guided configuration requires a CLI that accepts a prompt in interactive mode."""
+        save_config(Config.from_dict({"agents": {"default": "freehand"}}))
+        with self.assertRaisesRegex(AgentBoxError, "agent-box config ai"):
+            self.run_ai()
+        self.launch.assert_not_called()
+        self.run_ai("codex")
+        self.assertEqual(self.launch.call_args.args[0][0], "codex")
+
     def test_the_skill_uses_only_config_commands_that_exist(self):
         """A skill telling the agent to run a missing command would stall the session."""
         text = SKILL.read_text()

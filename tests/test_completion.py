@@ -53,6 +53,8 @@ class CandidateTests(unittest.TestCase):
         self.assertIn("completion", offered)
         self.assertEqual(words("--host ag")[1], ["agy"])
         self.assertEqual(words("--agy-st")[1], ["--agy-state"])
+        self.assertEqual(words("--host free")[1], ["freehand"])
+        self.assertEqual(words("--freehand-st")[1], ["--freehand-state"])
 
     def test_option_values_come_from_their_choices_never_placeholders(self):
         self.assertEqual(words("--review ")[1], ["off", "auto", "always"])

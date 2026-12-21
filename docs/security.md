@@ -1,8 +1,7 @@
 # Workspace and security model
 
-A workspace box is one trust boundary. Claude Code, Codex CLI, MiniMax Code,
-shells, hooks and daemons inside the same box share one Unix user and PID
-namespace. Processes in the box can access each other's mounted state.
+A workspace box is one trust boundary. Agent CLIs, shells, hooks and daemons
+inside the same box share one Unix user and PID namespace. Processes in the box can access each other's mounted state.
 
 ## What a box can reach
 
@@ -19,6 +18,19 @@ The box sees that root at the same absolute path as the host, plus explicit
 shared `~/.agents` tree) and what the integrations you enabled expose. Every
 credential and every optional capability is a switch that starts off; see the
 [integrations](integrations/README.md) for what each one exposes.
+
+A [Freehand launch](usage.md#freehand) or `--freehand-state shell` can give
+a new box read/write access to the host’s `~/.freehand` at the same path.
+This includes ChatGPT sign-in, saved API keys, conversations and configuration.
+Every process in that box can read or change them. In particular, hooks edited
+in the box can run later on the host. Share this account only with trusted
+projects. Folder trust controls project instructions and skills. Freehand
+itself provides no sandbox.
+
+Workspace, extra and browser mounts cannot overlap the Freehand home, even
+before it exists. Keep it outside the project and use a real directory.
+`config apply`, image refresh and uninstall leave this user-owned home alone.
+Purge refuses configuration or state roots that overlap it.
 
 Workspace and browser mounts exclude Herdr Core, private host recovery paths
 and the host coordination locks in `/dev/shm`, including before those paths

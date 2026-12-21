@@ -167,7 +167,8 @@ class ReviewWorkflowTests(WorkflowCase):
         home = self.root
         names = [".codex/auth.json", ".claude/.credentials.json", ".config/agent-box/config.json",
                  "xdg/agent-box/config.json", "data/agent-box/runtime/notify.json",
-                 "other-codex/auth.json", "other-claude/.credentials.json"]
+                 "other-codex/auth.json", "other-claude/.credentials.json",
+                 ".freehand/auth.json", "staged-freehand/auth.json", "staged-freehand/sessions/id"]
         for name in names:
             file = home / name
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +182,8 @@ class ReviewWorkflowTests(WorkflowCase):
               patch.object(paths, "DEFAULT_CLAUDE_HOME", home / ".claude"),
               patch.object(paths, "CODEX_HOME", home / "other-codex"),
               patch.object(paths, "CLAUDE_HOME", home / "other-claude"),
-              patch.dict(os.environ, AGENT_BOX_CONFIG_DIR=str(home / "settings"))):
+              patch.object(paths, "FREEHAND_HOME", home / ".freehand"),
+              patch.dict(os.environ, AGENT_BOX_CONFIG_DIR=str(home / "settings"), FREEHAND_HOME="staged-freehand")):
             private = workflow.private_inputs(home, self.config)
             for name in names:
                 with self.subTest(path=name), self.assertRaises(ValueError):

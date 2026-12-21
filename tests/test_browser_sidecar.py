@@ -166,6 +166,8 @@ class BrowserPolicyTests(unittest.TestCase):
         self.enterContext(patch.object(paths, 'herdr_core_dirs', return_value={Path('/state/herdr-core')}))
         self.enterContext(patch.object(paths, 'herdr_app_dir', return_value=Path('/state/herdr-app')))
         self.enterContext(patch.object(paths, 'default_herdr_app_dir', return_value=Path('/state/herdr-app')))
+        # The suite's temporary home lives under /tmp; a real home never does.
+        self.enterContext(patch.object(paths, 'FREEHAND_HOME', Path('/state/home/.freehand')))
         for container in ('', 'workspace'):
             for personal in (False, True):
                 with self.subTest(container=container, personal=personal):

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -17,7 +18,26 @@ from .errors import AgentBoxError
 LABEL = "io.agent-box.build-inputs"
 # The staged context is also the fingerprint boundary. Adding COPY sources
 # requires adding them here, otherwise the build fails rather than missing drift.
-CONTEXT_FILES = ("Containerfile", ".containerignore", "nested_podman.py")
+CONTEXT_FILES = ("Containerfile", ".containerignore", "nested_podman.py", "freehand-requirements.conf")
+
+
+def probe_cli(binary, container, cwd):
+    """Capture the clean pane baseline before version output can inject environment entries."""
+    prefix = ["podman", "exec", f"--workdir={cwd}", container] if container else []
+    probe = subprocess.run(
+        [*prefix, "/bin/sh", "-c",
+         "/usr/bin/env -0 && printf '\\0' && "
+         f"exec /usr/bin/env -i PATH=/usr/bin:/bin {shlex.quote(binary)} --version"],
+        # Local probes start inside the box. Only the host-side Podman
+        # invocation needs its normal environment and returns a pane baseline.
+        **({} if container else {"env": {"PATH": os.defpath}}),
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+    )
+    environment, separator, raw = probe.stdout.partition(b"\0\0")
+    if not separator:
+        raise ValueError("missing workspace environment")
+    baseline = dict(os.fsdecode(item).split("=", 1) for item in environment.split(b"\0") if item)
+    return raw, probe.returncode, baseline
 
 
 @contextmanager

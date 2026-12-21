@@ -112,6 +112,20 @@ class ImageDriftTests(unittest.TestCase):
                 with self._label(value):
                     self.assertEqual(runtime.image_tool_drift(Config()), ([], []))
 
+    def test_optional_freehand_round_trips_without_inventing_drift_for_an_unknown_image(self):
+        """An absent label gives no evidence that the user needs to rebuild."""
+        self.assertFalse(Config().box.tools.groups["freehand"])
+        selected = Config.from_dict(_config(freehand=True).to_dict())
+        args = runtime.tool_build_args(selected)
+        self.assertIn("TOOLS_FREEHAND=1", args)
+        label = next(item.partition("=")[2] for item in args if item.startswith("AGENT_BOX_TOOLS="))
+        self.assertIn("freehand", label.split(","))
+        for value in (label, None, "", "<no value>"):
+            with self.subTest(value=value), self._label(value):
+                self.assertEqual(runtime.image_tool_drift(selected), ([], []))
+        with self._label("analysis,kubernetes"):
+            self.assertEqual(runtime.image_tool_drift(selected), (["freehand"], []))
+
     def test_podman_being_unavailable_is_not_drift(self):
         with mock.patch.object(runtime.subprocess, "run", side_effect=OSError):
             self.assertIsNone(runtime.image_tool_groups())

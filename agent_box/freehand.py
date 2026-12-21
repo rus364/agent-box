@@ -1,0 +1,182 @@
+"""Launch policy for Freehand's shared native account and image-owned CLI."""
+
+import re
+import subprocess
+from pathlib import Path
+from typing import NamedTuple
+
+from . import agy, image_build, paths
+from .errors import AgentBoxError
+from .mounts import inspected_bind_mounts, verify_mounted_object
+
+BINARY = "/usr/local/bin/freehand"
+INSTALL_ROOT = Path("/opt/agent-box-freehand")
+IMAGE_VERSION = "0.1.6"
+STATE_UNAVAILABLE = ("This box has no persistent Freehand state. Save active sessions, run agent-box stop "
+                     "on the host, then start agent-box freehand or agent-box --freehand-state shell.")
+ENABLE_HINT = ("Enable box.tools.freehand in agent-box config, run agent-box build, "
+               "then save active sessions and run agent-box stop before relaunching.")
+HOST_NOTICE = "Freehand has no sandbox. Its commands run with the caller's permissions."
+BOX_NOTICE = "Freehand commands run inside the workspace box."
+
+_VALUE_OPTIONS = {"--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--resume"}
+
+
+class Invocation(NamedTuple):
+    command: str | None
+    info: bool
+    batch: bool
+
+    @property
+    def interactive(self):
+        return not self.info and not self.batch and self.command is None
+
+
+def invocation(args):
+    """Inspect native arguments without treating a prompt or session ID as a command."""
+    command = None
+    info = batch = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg in ("--help", "-h", "--version"):
+            info = True
+        elif arg == "--":
+            if command is None and index < len(args):
+                command = args[index]
+            break
+        elif arg == "--json":
+            batch = True
+        elif command is None:
+            option, equals, _ = arg.partition("=")
+            if arg.startswith("--"):
+                # argparse accepts unambiguous prefixes. Skipping a value must
+                # still expose an update command following e.g. --mod NAME.
+                matches = [name for name in _VALUE_OPTIONS if name.startswith(option)]
+                if len(matches) == 1:
+                    name = matches[0]
+                    batch |= name == "--print"
+                    if not equals and index < len(args) and (name != "--resume" or not args[index].startswith("-")):
+                        index += 1
+            elif arg.startswith("-"):
+                # argparse also accepts -pTASK and combined switches such as -cp.
+                short = arg[1:].lstrip("c")
+                if short.startswith("p"):
+                    batch = True
+                    if short == "p":
+                        index += 1
+            else:
+                command = arg
+    return Invocation(command, info, batch or command == "acp")
+
+
+def check_command(args):
+    call = invocation(args)
+    if call.command == "update" and not call.info:
+        raise AgentBoxError("The workspace image owns the Freehand version. Use agent-box build and restart the box.")
+    return call
+
+
+def interactive(args, *, batch=False):
+    call = invocation(args)
+    return call.interactive or (batch and not call.info and call.command in (None, "acp"))
+
+
+def use_tty(args, *, stderr_terminal):
+    call = invocation(args)
+    return not call.batch and (stderr_terminal or call.interactive)
+
+
+def overlaps(left, right):
+    return left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def check_image_mounts(destinations):
+    for target in map(Path, destinations):
+        if any(overlaps(target, path) for path in (Path(BINARY), INSTALL_ROOT, Path("/usr/bin/python3"))):
+            raise AgentBoxError(f"Mount at {target} overlaps the bundled Freehand runtime. Choose a narrower mount.")
+
+
+def check_home():
+    # A redirected home could give the CLI a checkout's hooks or expose another account.
+    if paths.FREEHAND_HOME.is_symlink():
+        raise AgentBoxError("The Freehand home is a symbolic link. Use a directory outside workspace mounts.")
+
+
+def has_state(binds):
+    return binds.get(paths.FREEHAND_HOME) == (paths.FREEHAND_HOME, False)
+
+
+def check_state_mounts(binds, *, allow_home=False):
+    """Also reserve a future home and resolved aliases against workspace and browser binds."""
+    home = paths.FREEHAND_HOME
+    try:
+        private = {home.resolve()}
+        private.update(path.resolve() for path in paths.freehand_private_files(home) if path.is_symlink())
+        for destination, (source, read_only) in binds.items():
+            target = Path(destination)
+            if allow_home and target == home and source and Path(source) == home and not read_only:
+                check_home()
+                continue
+            resolved = Path(source).resolve() if source else None
+            if overlaps(target, home) or (resolved and any(overlaps(resolved, path) for path in private)):
+                raise AgentBoxError("A workspace mount overlaps the Freehand home. Choose a narrower project or mount.")
+    except AgentBoxError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        raise AgentBoxError("Cannot verify the Freehand home against workspace mounts") from exc
+
+
+def prepare_home():
+    check_home()
+    try:
+        paths.FREEHAND_HOME.mkdir(mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise AgentBoxError(f"Cannot prepare the Freehand home: {exc.strerror}") from exc
+
+
+def verify_container(container):
+    """A running bind may still point at an old account after its directory was replaced."""
+    home = paths.FREEHAND_HOME
+    mounted = inspected_bind_mounts(container)
+    check_state_mounts(mounted, allow_home=True)
+    check_image_mounts(mounted)
+    hits = [item for item in container.get("Mounts", []) if item.get("Destination") == str(home)]
+    if (len(hits) != 1 or hits[0].get("Type") != "bind" or hits[0].get("RW") is not True
+            or hits[0].get("Source") != str(home) or not home.is_dir()):
+        raise AgentBoxError(STATE_UNAVAILABLE)
+    try:
+        verify_mounted_object(container, home, home)
+    except (OSError, ValueError):
+        raise AgentBoxError(STATE_UNAVAILABLE) from None
+
+
+def check_local_mounts(*, require_state=False, mountinfo=Path("/proc/self/mountinfo")):
+    try:
+        mounts = [(path, flags) for path, flags in agy.mount_entries(mountinfo) if path != Path("/")]
+    except OSError as exc:
+        raise AgentBoxError("Cannot verify workspace mounts for Freehand") from exc
+    check_image_mounts(path for path, _ in mounts)
+    if require_state:
+        home = paths.FREEHAND_HOME
+        hits = [(path, flags) for path, flags in mounts if overlaps(path, home)]
+        if len(hits) != 1 or hits[0][0] != home or b"rw" not in hits[0][1]:
+            raise AgentBoxError(STATE_UNAVAILABLE)
+
+
+def check_image(container=None, cwd=None, *, require_state=False):
+    """Only a parsed version may appear in diagnostics, never arbitrary CLI output."""
+    if container is None:
+        check_local_mounts(require_state=require_state)
+    try:
+        raw, status, baseline = image_build.probe_cli(BINARY, container, cwd)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise AgentBoxError(f"Cannot check workspace Freehand. {ENABLE_HINT}") from None
+    match = re.fullmatch(rb"(?:freehand(?:-ai)? )?v?(\d+\.\d+\.\d+)", raw.strip(), re.I)
+    if status or not match:
+        raise AgentBoxError(f"Freehand is missing or failed its version check. {ENABLE_HINT}")
+    version = match[1].decode("ascii")
+    if version != IMAGE_VERSION:
+        raise AgentBoxError(f"Freehand version drift: found {version}, expected {IMAGE_VERSION}. {ENABLE_HINT}")
+    return baseline

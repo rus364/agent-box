@@ -40,6 +40,7 @@ class Fixture(unittest.TestCase):
         targets = [paths.herdr_state_root() / "fixture", paths.HOST_LOCK_ROOT / "fixture",
                    paths.CONFIG_FILE, paths.TOOLS_REFRESH_FILE,
                    paths.CLAUDE_HOME / "settings.json", paths.CODEX_HOME / "config.toml",
+                   paths.FREEHAND_HOME / "auth.json",
                    paths.AGENT_SKILLS_DIR / "fixture", paths.NOTIFY_CREDENTIALS,
                    paths.TRACKER_RUNTIME_DIR / "token", paths.WORKFLOW_STATE / "fixture"]
         for target in targets:

@@ -1568,6 +1568,18 @@ with registrations(Path(sys.argv[1]), (), launch={}):
                 self.assertTrue(other.is_file())
                 self.assertTrue(self.credentials.exists())
 
+    def test_purge_preserves_freehand_even_when_the_state_root_covers_it(self):
+        """The native home may predate agent-box or contain an unstarted sign-in."""
+        home = self.root / "home/.freehand"
+        home.mkdir()
+        auth = home / "auth.json"
+        auth.write_text("saved sign-in")
+        with mock.patch.object(paths, "FREEHAND_HOME", home):
+            with mock.patch.object(runtime, "STATE_ROOT", home.parent), self.assertRaisesRegex(AgentBoxError, "Freehand"):
+                self._uninstall("--purge", "--yes")
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertEqual(auth.read_text(), "saved sign-in")
+
     def test_purge_cannot_remove_the_directory_that_coordinates_other_profiles(self):
         """Replacing a locked inode could admit new launches while purge is still running."""
         from agent_box import paths

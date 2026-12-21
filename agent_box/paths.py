@@ -357,6 +357,7 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
 
 CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
 CONTAINER_AGY_ROOT = HOST_HOME / ".gemini"
+FREEHAND_HOME = HOST_HOME / ".freehand"
 AGY_USAGE_CACHE_DIR = XDG_CACHE_HOME / "agent-box/agy-usage"
 
 
@@ -399,7 +400,7 @@ def agy_skills_marker_path(root=None) -> Path:
 
 def agy_workflow_excluded_paths() -> tuple[Path, ...]:
     return (CONFIG_ROOT, XDG_CONFIG_HOME, HOST_HOME / ".config", HOST_HOME / ".ssh", HOST_HOME / ".gnupg",
-            CLAUDE_HOME, DEFAULT_CLAUDE_HOME, CODEX_HOME, DEFAULT_CODEX_HOME, CONTAINER_AGY_ROOT,
+            CLAUDE_HOME, DEFAULT_CLAUDE_HOME, CODEX_HOME, DEFAULT_CODEX_HOME, CONTAINER_AGY_ROOT, FREEHAND_HOME,
             AGENTS_DIR, DEFAULT_AGENTS_DIR, HOST_PRIVATE_STATE_ROOT, HOST_RUNTIME_DIR)
 
 
@@ -654,10 +655,20 @@ def integration_private_paths(environ, *, overrides_only=False):
         yield from (*CONTAINERS_AUTH_FILES, HELM_REGISTRY_CONFIG, HELM_REPOSITORY_CONFIG)
 
 
+def freehand_private_files(home):
+    yield home
+    for name in ("auth.json", "config.json", "sessions", "snapshots", "models.json", "logs"):
+        yield home / name
+
+
 def cli_private_paths(environ, minimax=None, *, overrides_only=False):
     """Protect dedicated homes and name sensitive entries when the checkout itself is a home."""
     if not overrides_only:
         yield from (DEFAULT_CLAUDE_SIDECAR, CONTAINER_AGY_ROOT)
+        yield from freehand_private_files(FREEHAND_HOME)
+    # An inactive native profile still needs review and delegation exclusions.
+    if value := environ.get("FREEHAND_HOME"):
+        yield from freehand_private_files(expand_user(value))
     for name in ("CODEX_AUTH_PATH", "CLAUDE_CREDENTIALS_PATH"):
         if value := environ.get(name):
             yield expand_user(value)

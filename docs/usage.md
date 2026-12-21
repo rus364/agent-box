@@ -10,13 +10,14 @@ agent-box mcode login --region global --no-browser
 agent-box mcode exec --output-format json "inspect this repository"
 agent-box mcode --profile work --continue
 agent-box agy
+agent-box freehand                         # requires the freehand image group
 agent-box shell                            # a shell in this project's box
 agent-box doctor                           # check the box and its integrations
 ```
 
-A bare `agent-box` starts Claude. Choose Claude Code, Codex CLI, MiniMax Code or
-Antigravity CLI under **Agents → Default agent** in `agent-box config` (`agents.default`, global).
-An explicit `claude`, `codex`, `mcode` or `agy` always wins. The default agent
+A bare `agent-box` starts Claude. Choose Claude Code, Codex CLI, MiniMax Code,
+Antigravity CLI or Freehand under **Agents → Default agent** in `agent-box config` (`agents.default`, global).
+An explicit `claude`, `codex`, `mcode`, `agy` or `freehand` always wins. The default agent
 receives only options: a prompt needs the agent named, and a word that is not
 a command is refused rather than sent as a prompt.
 
@@ -152,10 +153,39 @@ Use `agent-box update` and restart the box to refresh the bundled CLI.
 For managed Antigravity workers, scouts, reviewers and Plan sync, see
 [workflow billing and prerequisites](integrations/workflow.md#managed-antigravity-roles).
 
+### Freehand
+
+Enable **Workspace box → Image tools → Freehand CLI** (`box.tools.freehand`)
+in `agent-box config` before starting a new box. The group is off by default.
+If the project already has a running box without the tool or its state,
+save active sessions and run `agent-box stop` first.
+
+```bash
+agent-box freehand
+agent-box freehand -p "summarize the tests" --json
+agent-box freehand sessions
+agent-box freehand -c
+agent-box freehand --resume SESSION_ID
+```
+
+Interactive sessions can detach. Print, JSON, ACP and management commands
+run directly. Use `-p -` to read a task from stdin. After a process exits or
+a box stops, return to the same directory and use `-c` for the latest
+conversation or `--resume SESSION_ID` for a specific one.
+
+Freehand shares [the host account](security.md#what-a-box-can-reach) at
+`~/.freehand`. Starting a box with Freehand grants that access except for
+help and version requests. To start with a shell, use
+`agent-box --freehand-state shell`, then `agent-box --host freehand` inside
+the shell. The latter runs in that box. A running box cannot gain the mount.
+Save active sessions and run `agent-box stop` before switching a Freehand
+box to another agent.
+For a new CLI version, follow the [image refresh instructions](image.md#building-and-refreshing).
+
 ## The workspace box
 
 The first command in a project creates its box from the current settings and
-flags. Later `claude`, `codex`, `mcode`, `agy`, `shell` (including `shell -c ...`) and
+flags. Later `claude`, `codex`, `mcode`, `agy`, `freehand`, `shell` (including `shell -c ...`) and
 `doctor` commands for the same workspace join that box with `podman exec`,
 without repeating its creation flags. The box keeps its image, mounts,
 devices, k3s cluster and shared access choices; each new process uses its own
@@ -229,7 +259,7 @@ agent-box --host --no-tmux codex exec "run the tests"
 
 | Group | Options |
 | --- | --- |
-| Launch | `--host`, `--workspace PATH`, `--mount PATH[:ro]`, `--env NAME[=VALUE]`, `--no-tmux`, `--no-kvm`, `--mcode-state`, `--agy-state` |
+| Launch | `--host`, `--workspace PATH`, `--mount PATH[:ro]`, `--env NAME[=VALUE]`, `--no-tmux`, `--no-kvm`, `--mcode-state`, `--agy-state`, `--freehand-state` |
 | Workflow | `--worker SPEC`, `--reviewer SPEC`, `--scout SPEC`, `--sync SPEC`, `--[no-]tiers`, `--review off\|auto\|always`, `--rounds N`, `--merge github\|local`, `--[no-]push`, `--no-workflow` |
 | Tracker | `--tracker URL`, `--project ID` ([details](configuration.md#session-tracker-override)) |
 | Access | `--[no-]gh-token`, `--[no-]gh-config`, `--[no-]glab-config`, `--[no-]git-config`, `--[no-]registries`, `--[no-]kubeconfigs`, `--[no-]cloud-profiles`, `--[no-]k3s`, `--[no-]links`, `--[no-]api-keys`, `--no-browser`, `--[no-]remote-control`, `--[no-]notify` |
@@ -258,7 +288,7 @@ that profile; otherwise it runs managed; see [workflow routing](integrations/wor
 
 ## Detach and reattach
 
-Interactive `claude`, `codex`, `mcode`, `agy` and `shell` sessions run under tmux inside the
+Interactive `claude`, `codex`, `mcode`, `agy`, `freehand` and `shell` sessions run under tmux inside the
 box, so closing the terminal detaches instead of killing the session. Detach on
 purpose with `Ctrl-\ d` and come back with:
 
@@ -383,6 +413,7 @@ whole host environment.
 agent-box --host              # the default agent
 agent-box --host claude
 agent-box --host agy          # use the installed Antigravity CLI and host account
+agent-box --host freehand     # use the installed Freehand CLI and shared account
 agent-box --host attach       # return to a host session in this project
 agent-box --host stop         # end this project's agent-box host sessions
 ```
@@ -393,6 +424,12 @@ container mode. The optional [agent browser](integrations/browser.md) requires
 local Podman and runs in a separate container; disabled host browsing needs no
 Podman. The [k3s cluster](integrations/k3s.md) uses the same enabled setting and managed
 kubeconfig in both modes; host use requires local rootless Podman and kubectl.
+
+For Freehand, install the CLI on the host with `uv tool install freehand-ai`.
+**Freehand has no sandbox.** Its host commands run with your permissions.
+The launcher sets `FREEHAND_HOME` to the passwd home’s `.freehand` directory
+in both modes, overriding inherited values and `--env` assignments. The
+workspace image group has no effect on the installed host CLI.
 
 Direct sessions use Linux process handles through Python or libc. If the host
 cannot open or signal a handle, `--host stop` keeps the session registered.

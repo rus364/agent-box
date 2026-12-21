@@ -19,6 +19,7 @@ chosen under **Workspace box → Image tools** in `agent-box config`
 | `kubernetes` | on | kubectl, Helm, yq |
 | `virtualization` | off | QEMU x86-64 and aarch64, OVMF; also gates `/dev/kvm` passthrough |
 | `podman` | off | Nested rootless Podman, userspace networking and image builds; see [nested Podman](nested-podman.md) |
+| `freehand` | off | [Freehand CLI](usage.md#freehand) for amd64 and arm64 |
 | `skopeo` | off | Inspecting, copying and listing registry images without Podman's namespace permissions |
 | `yc` | off | Yandex Cloud CLI; selected for you when [cloud CLI profiles](integrations/cloud-profiles.md) are forwarded |
 | `aws` | off | AWS CLI v2 for x86_64/aarch64; selected when AWS [cloud CLI profiles](integrations/cloud-profiles.md#aws-cli-v2) are forwarded |
@@ -108,11 +109,18 @@ agent-box rebuild    # pull the base image and rebuild without layer cache
 
 - `build` and `update` reuse the local base image. `update` refreshes Codex,
   Claude, Antigravity CLI, Node.js 22 and npm, mise, uv, Bun and the enabled Kubernetes tools.
-- Pinned jscpd sit above the refresh boundary and are
-  reused while their inputs are unchanged.
+- Pinned jscpd and Freehand layers are reused while their inputs are unchanged.
 - Ubuntu packages, including security fixes, are refreshed only by `rebuild`.
 - APT archives and npm downloads use persistent builder cache mounts
   (`agent-box-apt`, `agent-box-npm`) outside the image; `rebuild` keeps them.
+
+With `box.tools.freehand` enabled, the image installs `freehand-ai==0.1.6`
+into `/opt/agent-box-freehand` with pip hash checking and binary wheels only.
+The build checks the installed distribution and `/usr/local/bin/freehand --version`.
+`agent-box doctor` reports version drift. A missing tool-group label means the
+installed groups are unknown. The launcher refuses `freehand update`. To adopt
+a changed pin after upgrading agent-box, run `agent-box build`, save active
+sessions and run `agent-box stop` before relaunching.
 
 Before creating a new workspace, agent-box compares the image's build-input
 fingerprint with the current recipe, copied assets, host identity and effective

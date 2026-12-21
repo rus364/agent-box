@@ -192,8 +192,11 @@ class CodexConfig:
 
 
 # A launchable CLI can precede its API adapter and workflow role support.
-AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "mcode": "MiniMax Code", "agy": "Antigravity CLI"}
+AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "mcode": "MiniMax Code", "agy": "Antigravity CLI",
+                "freehand": "Freehand"}
 LAUNCH_AGENTS = tuple(AGENT_LABELS)
+# Guided setup needs an interactive CLI that accepts an initial prompt.
+CONFIG_AI_AGENTS = tuple(name for name in LAUNCH_AGENTS if name != "freehand")
 EXTERNAL_AGENTS = tuple(name for name in LAUNCH_AGENTS if name in CLI_MODEL_DEFAULTS)
 
 
@@ -583,6 +586,7 @@ TOOL_GROUPS: dict[str, bool] = {
     # Yandex Cloud CLI; what forwarded yc profiles and exec kubeconfigs run
     "yc": False,
     "aws": False,
+    "freehand": False,
 }
 
 
@@ -595,6 +599,7 @@ TOOL_GROUP_HELP: dict[str, str] = {
     "skopeo": "skopeo (inspect, copy and list tags in container registries without Podman)",
     "yc": "Yandex Cloud CLI (yc)",
     "aws": "AWS CLI v2 (aws)",
+    "freehand": "Freehand CLI (freehand-ai)",
 }
 
 
@@ -1784,6 +1789,7 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
     box_policy = getattr(base, "_box_policy", None)
     cluster_policy = getattr(base, "_cluster_policy", None)
     agy_state = getattr(base, "_agy_state_mounted", None)
+    freehand_state = getattr(base, "_freehand_state_mounted", None)
     env_forward = getattr(base, "_env_forward", None)
     if base is None:
         if not runtime_file:
@@ -1831,6 +1837,9 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
             agy_state = rendered.get("agy_state")
             if isinstance(agy_state, bool):
                 base._agy_state_mounted = agy_state
+            freehand_state = rendered.get("freehand_state")
+            if isinstance(freehand_state, bool):
+                base._freehand_state_mounted = freehand_state
             if isinstance(rendered.get("env_forward"), list) and all(
                     isinstance(item, str) for item in rendered["env_forward"]):
                 env_forward = tuple(rendered["env_forward"])
@@ -1863,6 +1872,8 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
         result._cluster_policy = cluster_policy
     if isinstance(agy_state, bool):
         result._agy_state_mounted = agy_state
+    if isinstance(freehand_state, bool):
+        result._freehand_state_mounted = freehand_state
     if env_forward is not None:
         result._env_forward = env_forward
     return launch_options.apply(result, launch) if launch else result

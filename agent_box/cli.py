@@ -13,6 +13,7 @@ from . import statusline as statusline_module
 from . import usage as usage_module
 from .atomicio import read_json
 from .config import (
+    CONFIG_AI_AGENTS,
     EXTERNAL_AGENTS,
     LAUNCH_AGENTS,
     effective_config,
@@ -41,7 +42,7 @@ def usage_text() -> None:
   agent-box config [--project | show | describe [PATH] | check [mcode|agy] | apply]
   agent-box config set --project|--global [--dry-run] PATH=JSON... [--reset PATH]...
   agent-box config proposal [apply | discard]
-  agent-box config ai [{agents}]
+  agent-box config ai [{"|".join(CONFIG_AI_AGENTS)}]
   agent-box usage [{"|".join(usage_module.PROVIDERS)}|all] [--no-cache] [--json]
   agent-box usage --panel
   agent-box notify test | menu
@@ -68,6 +69,7 @@ billing in a box also needs --env GEMINI_API_KEY.
 Sessions:
   {", ".join(LAUNCH_AGENTS)}
                           Start the agent in this workspace's box, or on the host with --host
+  freehand                Requires box.tools.freehand in a box. Shares ~/.freehand with the host.
   shell, doctor           A shell in the box; check the box and its integrations
                           Create from current settings, or enter the running box;
                           explicit shared-access conflicts require agent-box stop
@@ -849,12 +851,14 @@ def config_ai(args: list[str]) -> None:
     from . import runtime
     from .launch_options import LaunchOptions
     from .paths import CONTAINER_LAUNCHER_ROOT, MANAGED_SKILLS_SOURCE, PACKAGE_ROOT
-    if len(args) > 1 or args and args[0] not in LAUNCH_AGENTS:
-        die(f"expected: agent-box config ai [{'|'.join(LAUNCH_AGENTS)}]")
+    if len(args) > 1 or args and args[0] not in CONFIG_AI_AGENTS:
+        die(f"expected: agent-box config ai [{'|'.join(CONFIG_AI_AGENTS)}]")
     if _inside_session():
         die("config ai starts its own agent session; run it in your own host terminal. Inside this session, ask "
             f"the agent to read {MANAGED_SKILLS_SOURCE / CONFIG_AI_SKILL} and follow it")
     _offer_global_proposal()
+    if not args and load_config().agents.default not in CONFIG_AI_AGENTS:
+        die(f"Choose an interactive setup agent with agent-box config ai [{'|'.join(CONFIG_AI_AGENTS)}]")
     skill = CONTAINER_LAUNCHER_ROOT / "agent_box/skills" / CONFIG_AI_SKILL
     prompt = f"Read {skill} completely and follow it to configure agent-box for this project with me."
     try:
@@ -1062,10 +1066,11 @@ def unknown_command(args: list[str], known, launch: str) -> str:
     import difflib
     close = difflib.get_close_matches(args[0], sorted(known), n=1)
     hint = f"; did you mean '{close[0]}'?" if close else ""
-    names = "|".join(agent for agent in LAUNCH_AGENTS if agent in known and agent != "agy")
+    names = "|".join(agent for agent in LAUNCH_AGENTS if agent in known and agent not in {"agy", "freehand"})
     examples = [f"{launch} {names} PROMPT"] if names else []
-    if "agy" in known:
-        examples.append(f"{launch} agy --print PROMPT")
+    for agent in ("agy", "freehand"):
+        if agent in known:
+            examples.append(f"{launch} {agent} --print PROMPT")
     return (f"unknown command '{args[0]}'{hint}\n"
             f"A prompt needs the agent named: {' or '.join(examples)}; see agent-box help")
 
@@ -1075,13 +1080,17 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
     return (args[0], args[1:]) if args and args[0] in LAUNCH_AGENTS else (None, args)
 
 
-def _agy_read_only_launch(args):
-    from . import agy
+def _read_only_launch(args):
+    from . import agy, freehand
 
     agent, rest = _agent_and_rest(args)
-    if agent not in (None, "agy") or not agy.invocation(rest).read_only:
-        return False
-    return agent == "agy" or (rest[0].startswith("-") and effective_config().agents.default == "agy")
+    if agent is None:
+        if not rest or not rest[0].startswith("-"):
+            return False
+        agent = effective_config().agents.default
+    if agent == "freehand":
+        return freehand.invocation(rest).info
+    return agent == "agy" and agy.invocation(rest).read_only
 
 
 @herdr.host_publisher
@@ -1288,7 +1297,7 @@ def main() -> None:
         if options.host and args and args[0] in {"shell", "doctor"}:
             die("--host runs an agent CLI; shell/doctor are container-only")
         from . import runtime
-        if args[:1] != ["doctor"] and not _agy_read_only_launch(args):
+        if args[:1] != ["doctor"] and not _read_only_launch(args):
             from .upgrades import before_launch
             before_launch()
         if options.host:
