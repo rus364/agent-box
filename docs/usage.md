@@ -374,7 +374,7 @@ endpoint that supports CONNECT, enter optional Basic credentials separately,
 then enable the setting. Use **Bypass proxy for** to list hosts that should
 remain directly reachable. The default list covers localhost and loopback.
 
-The setting applies to new Claude, Codex, MiniMax and Antigravity processes in
+The setting applies to new Claude, Codex, MiniMax, Antigravity and Freehand processes in
 workspace boxes and with `--host`. Managed workflow launches, built-in model
 discovery and live subscription quota checks also use it. Both cases of `HTTP_PROXY`,
 `HTTPS_PROXY`, and `NO_PROXY` are set for the launch and take precedence over

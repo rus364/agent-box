@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Freehand is available as an agent on the host and in workspace boxes
+  (`agent-box freehand`; enable **Workspace box → Image tools → Freehand CLI**
+  for boxes), including ChatGPT sign-in and named external API connections
+  (`agent-box ext NAME freehand`). After the update, the first host launch
+  adds agent-box's own entries to an existing `~/.freehand/config.json`: with
+  Telegram notices, the `post_turn` hook and `notify: off` unless you set
+  `notify`; with `box.browser.enabled` set globally, the isolated browser MCP
+  server. Skills and the delegation grant follow the workflow settings. Your
+  own settings stay. Run `agent-box config apply` on the host after enabling
+  the image group. [Setup](docs/usage.md#freehand)
+
 - Telegram notices report top-level results and foreground prompts. Codex now
   uses a native `Stop` hook. Review and trust the agent-box hook with `/hooks`
   after applying the update. The official Claude Telegram channel integration

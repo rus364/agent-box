@@ -5582,9 +5582,26 @@ def _allow_host_apply(saved_host=False):
     return not inside_box() and (saved_host or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
 
 
-def apply_config(config: Config, *, session=False, saved_host=False, desktop_first_use=False, desktop_only=False,
-                 desktop_app_dir=None, mcode_session=None, agy_workspace=None, agy_skills_dir=None,
-                 agy_workflow_box=None, agy_workspace_ready=False) -> list[str]:
+def apply_config(config: Config, **options) -> list[str]:
+    """Make the host match the configuration; see :func:`_apply_config`.
+
+    A retry skips grants already revoked, so it cannot repeat their warnings:
+    any later failure must carry the ones it would otherwise lose.
+    """
+    grant_report: list[str] = []
+    try:
+        return _apply_config(config, grant_report, **options)
+    except AgentBoxError as exc:
+        message = str(exc)
+        if missing := [line for line in grant_report if line not in message]:
+            exc.args = ("\n".join([message, *missing]),)
+        raise
+
+
+def _apply_config(config: Config, grant_report: list[str], *, session=False, saved_host=False,
+                  desktop_first_use=False, desktop_only=False, desktop_app_dir=None, mcode_session=None,
+                  agy_workspace=None, agy_skills_dir=None, agy_workflow_box=None,
+                  agy_workspace_ready=False) -> list[str]:
     """Make the host match the configuration, and say what that took.
 
     The one place anything agent-box owns *outside its own directories* is
@@ -5678,7 +5695,6 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     saved = getattr(config, "_project_base", config)
     include_freehand = False
     freehand_error = None
-    grant_report = []
     if not session:
         if not inside_box():
             # Freehand has one shared profile, so a host session can apply
@@ -5729,18 +5745,13 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
             _freehand_integrations(saved, report)
         except FreehandRefreshError as exc:
             freehand_error = exc
-    if freehand_error is not None and grant_report:
-        # A retry skips revoked grants and cannot repeat their warnings.
-        freehand_error = FreehandRefreshError("\n".join([str(freehand_error), *grant_report]))
     from . import agent_profiles
     try:
         report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
     except ProfileRefreshError as exc:
-        # The Freehand error already carries the grant warnings.
-        details = [freehand_error.pending] if freehand_error is not None else grant_report
-        if not details:
+        if freehand_error is None:
             raise
-        raise ProfileRefreshError("\n".join([str(exc), *details])) from exc
+        raise ProfileRefreshError(f"{exc}\n{freehand_error.pending}") from exc
     if freehand_error is not None:
         raise freehand_error
     check_agy_errors()

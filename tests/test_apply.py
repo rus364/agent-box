@@ -1576,7 +1576,7 @@ class ApplyConfigTests(unittest.TestCase):
                 upgrades.reconcile(force=True)
             self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
 
-    def test_deferred_refresh_failures_report_the_revocation_warning_once(self):
+    def test_later_apply_failures_report_the_revocation_warning_once(self):
         """A retry cannot warn about independent consent once the managed grant is gone."""
         from agent_box import agent_profiles
 
@@ -1589,13 +1589,16 @@ class ApplyConfigTests(unittest.TestCase):
         grant = home / "AGENTS.md"
         personal = "I authorize agent-box to delegate reviews for one project.\n"
         grant.write_text(personal)
-        for text, conflict, error in (("[", None, FreehandRefreshError),
-                                      ("[", ProfileRefreshError("busy role"), ProfileRefreshError),
-                                      ("{}", ProfileRefreshError("busy role"), ProfileRefreshError)):
-            with self.subTest(settings=text, conflict=conflict):
+        bad_toml = AgentBoxError("malformed Codex config")
+        for text, conflict, retire, error in (("[", None, None, FreehandRefreshError),
+                                              ("[", ProfileRefreshError("busy role"), None, ProfileRefreshError),
+                                              ("{}", ProfileRefreshError("busy role"), None, ProfileRefreshError),
+                                              ("{}", None, bad_toml, AgentBoxError)):
+            with self.subTest(settings=text, conflict=conflict, retire=retire):
                 settings.write_text(text)
                 delegation_grant.reconcile(grant, True, [])
                 with (mock.patch.object(agent_profiles, "sync", return_value=[], side_effect=conflict),
+                      mock.patch.object(codex_settings, "retire_notify", return_value=[], side_effect=retire),
                       self.assertRaises(error) as failure):
                     runtime.apply_config(saved)
                 self.assertEqual(grant.read_text(), personal)
