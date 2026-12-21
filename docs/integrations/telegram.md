@@ -27,8 +27,10 @@ running boxes before setting up a separate host poller.
 
 Completion notices include sanitized, size-limited assistant text when available.
 An oversized report can be replaced by a short notice. Managed workflow roles,
-native subagents, Codex background turns (including ambient suggestions) and
-Claude's generic idle notifications are silent.
+native subagents, Codex turns without a transcript (such as ambient suggestions),
+Codex background threads identified by their transcript header and Claude's
+generic idle notifications are silent. An unreadable or unfamiliar Codex
+transcript keeps the notice.
 
 `--notify` enables configured notifications for one launch from the host,
 even when the shell or saved environment sets `AGENT_BOX_NOTIFY_OFF=1`.
