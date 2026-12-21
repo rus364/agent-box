@@ -15,7 +15,7 @@ import unicodedata
 
 from . import host_podman, sessions
 from .errors import AgentBoxError
-from .notify import inline_keyboard
+from .notify import SCREEN_BUTTON, inline_keyboard
 from .screen_image import HEIGHT, WIDTH, render, visible_text
 
 if TYPE_CHECKING:
@@ -292,15 +292,25 @@ class Bot:
         message_id = result.get("message_id") if isinstance(result, dict) else None
         return message_id if type(message_id) is int and message_id > 0 else None
 
+    def _get_updates(self, offset, *, limit, timeout):
+        payload = self.request(self.token, "getUpdates", {
+            "offset": offset, "limit": limit, "timeout": timeout,
+            "allowed_updates": ["message", "callback_query"],
+        }, proxy=self.proxy, timeout=7)
+        updates = payload.get("result") if payload else None
+        return updates if isinstance(updates, list) else None
+
     def poll(self):
-        offset = None
-        last_offset = None
+        offset = 0
+        unconfirmed = False
+        discarded = False
         started = 0
         try:
-            while not self.service.stopped.is_set():
+            while True:
                 with self.service.lock:
                     entries = self.registrations_locked()
-                    if not entries:
+                    closing = not entries or self.service.stopped.is_set()
+                    if closing and not unconfirmed:
                         # Release the token while holding the registration lock so
                         # a new launch can start a poller after this one has stopped.
                         if self.service.bots.get(self.token) is self:
@@ -316,56 +326,60 @@ class Bot:
                             self.receipts.clear()
                             self.selected = None
                             self.last_message_id = 0
-                            last_offset = None
+                            offset = 0
+                            discarded = False
                             self.connected = False
-                    if not self.connected:
-                        offset = None
-                if len(identities) != 1:
+                    initializing = not self.connected
+                if closing:
+                    # Telegram confirms our last answers only on the next poll.
+                    # Keep the token reserved and recheck registrations after I/O.
+                    updates = self._get_updates(offset, limit=1, timeout=0)
+                elif len(identities) != 1:
                     self.service.stopped.wait(1)
                     continue
-                initializing = offset is None
-                if initializing:
+                elif initializing:
                     started = int(time.time())
-                payload = self.request(self.token, "getUpdates", {
-                    "offset": -1 if initializing else offset,
-                    "limit": 1 if initializing else 8,
-                    "timeout": 0 if initializing else 4,
-                    "allowed_updates": ["message", "callback_query"],
-                }, proxy=self.proxy, timeout=7)
-                updates = payload.get("result") if payload else None
+                    updates = self._get_updates(offset, limit=100, timeout=0)
+                else:
+                    updates = self._get_updates(offset, limit=8, timeout=4)
+
+                # A failed final confirmation must not hold the bot token indefinitely.
+                if updates is not None or closing:
+                    unconfirmed = False
                 with self.service.lock:
-                    if not isinstance(updates, list):
+                    if updates is None:
                         self.connected = False
                     elif (not self.identity_matches(self.registrations_locked())
                           or not initializing and not self.connected):
                         continue
-                    else:
+                    elif initializing and not updates and not closing:
+                        # A new prompt's buttons must not be discarded with the backlog.
                         self.connected = True
-                if not isinstance(updates, list):
-                    self.service.stopped.wait(2)
+                if updates is None:
+                    # Keep the offset across retries so an unconfirmed answer
+                    # cannot be mistaken for a command sent while offline.
+                    if not closing:
+                        self.service.stopped.wait(2)
                     continue
-                if initializing:
-                    # Advance past the last queued update without handling it.
-                    offset = 0
-                discarded = False
+                if closing or (initializing and not updates):
+                    if discarded:
+                        self.say(OFFLINE)
+                        discarded = False
+                    continue
                 for update in updates:
-                    if self.service.stopped.is_set() or not self.connected:
+                    if self.service.stopped.is_set() or (not initializing and not self.connected):
                         break
                     update_id = update.get("update_id") if isinstance(update, dict) else None
                     if type(update_id) is not int or update_id < offset:
                         continue
                     offset = update_id + 1
+                    unconfirmed = True
                     if initializing:
                         query = update.get("callback_query")
                         discarded = discarded or (self.authorized_callback(query) if isinstance(query, dict)
                                                   else self.authorized_message(update.get("message")))
                     else:
                         self.handle(update, started=started)
-                # A failed getUpdates can leave the last offset unconfirmed.
-                # Don't request a resend for an update already handled or announced.
-                if discarded and offset != last_offset:
-                    self.say(OFFLINE)
-                last_offset = offset
         finally:
             with self.service.lock:
                 self.connected = False
@@ -501,7 +515,7 @@ class Bot:
         if entry is None:
             self.say(UNAVAILABLE)
             return
-        message_id = self.say(self.describe(entry, fields), reply_markup=inline_keyboard(("Screen", "screen")))
+        message_id = self.say(self.describe(entry, fields), reply_markup=inline_keyboard(SCREEN_BUTTON))
         if message_id:
             self.remember(message_id, Receipt(entry, generation, time.monotonic() + REPLY_AGE), notice=True)
 

@@ -126,7 +126,7 @@ class NotifyLogicTests(unittest.TestCase):
             self.assertIn("PreToolUse", settings["hooks"])
 
     def test_question_hook_leaves_unsupported_or_unanswered_dialogs_to_claude(self):
-        """An absent grant, timeout or incomplete choice must never synthesize permission."""
+        """Absent grants, timeouts and incomplete or ambiguous choices cannot authorize a tool."""
         route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events"}
         question = {"question": "Which?", "multiSelect": False,
                     "options": [{"label": "One"}, {"label": "Two"}]}
@@ -151,6 +151,8 @@ class NotifyLogicTests(unittest.TestCase):
             for questions in (
                 [question, question], [{**question, "multiSelect": True}],
                 [{**question, "options": [{"label": "One"}, {"label": "One"}]}],
+                [{**question, "options": [{"label": "One"}, {"label": "Screen"}]}],
+                [{**question, "options": [{"label": "One"}, {"label": "  sCrEeN  "}]}],
                 [{**question, "question": "x" * 2000}], [{**question, "options": [None]}],
             ):
                 with self.subTest(questions=questions):

@@ -60,6 +60,17 @@ class TelegramControlTests(unittest.TestCase):
             },
         }
 
+    def queued_updates(self, pending, body):
+        """Reading a page leaves it queued until Telegram sees a higher offset."""
+        self.assertEqual(body["allowed_updates"], ["message", "callback_query"])
+        self.assertTrue(1 <= body["limit"] <= 100)
+        offset = body["offset"]
+        if offset < 0:
+            del pending[:offset]
+        else:
+            pending[:] = [item for item in pending if item["update_id"] >= offset]
+        return {"result": pending[:body["limit"]]}
+
     def press(self, data, message_id, **kwargs):
         self.bot.handle(self.callback(data, message_id, **kwargs), started=0)
 
@@ -157,8 +168,8 @@ class TelegramControlTests(unittest.TestCase):
             self.assertEqual(proxy, self.one.proxy)
             if method == "getUpdates":
                 polls += 1
-                self.assertLessEqual(polls, 2)
-                if body["offset"] == -1:
+                self.assertLessEqual(polls, 3)
+                if not body["timeout"]:
                     return {"result": []}
                 self.assertEqual(bot.entries(), [self.one, self.two])
                 return {"result": [self.update("/sessions", date=int(time.time()) + 2)]}
@@ -179,7 +190,7 @@ class TelegramControlTests(unittest.TestCase):
 
         def request(_token, method, body, **_kwargs):
             self.assertEqual(method, "getUpdates")
-            offsets.append(body["offset"])
+            offsets.append((body["offset"], body["timeout"]))
             if len(offsets) == 1:
                 return {"result": []}
             if len(offsets) == 2:
@@ -201,7 +212,7 @@ class TelegramControlTests(unittest.TestCase):
         with (mock.patch.object(self.service.stopped, "wait", side_effect=wait),
               mock.patch.object(self.bot, "handle") as handle):
             self.bot.poll()
-        self.assertEqual(offsets, [-1, 0, -1])
+        self.assertEqual(offsets, [(0, 0), (0, 4), (0, 0)])
         handle.assert_not_called()
 
     def test_commands_explain_the_missing_step_without_injecting_text(self):
@@ -336,24 +347,95 @@ class TelegramControlTests(unittest.TestCase):
             self.assertIs(self.bot.selected, self.one)
             self.assertIn("unavailable", self.api.call_args.args[2]["text"])
 
-    def test_last_in_flight_command_gets_an_answer_before_the_poller_exits(self):
-        """Closing the final session during the long poll must not swallow a fresh command."""
+    def test_last_in_flight_command_is_answered_and_confirmed_before_restart(self):
+        """The next poller must not ask the user to resend a command already answered."""
+        pending = []
+
         def request(token, method, body, **kwargs):
             if method != "getUpdates":
                 return self.api(token, method, body, **kwargs)
-            if body["offset"] == -1:
-                return {"result": []}
-            self.service.registrations.clear()
-            return {"result": [self.update("/status", date=int(time.time()) + 1)]}
+            if body["timeout"]:
+                self.service.registrations.clear()
+                if self.service.bots[token] is self.bot:
+                    pending.append(self.update("/status", date=int(time.time()) + 1))
+            return self.queued_updates(pending, body)
 
         self.bot.request = request
         self.bot.poll()
+        self.assertNotIn("fake", self.service.bots)
+        with mock.patch.object(control.Bot, "start"):
+            self.service.start_bot(self.registration("next"))
+        second = self.service.bots["fake"]
+        second.request = request
+        second.poll()
         self.api.assert_called_once()
         self.assertIn("No live sessions", self.api.call_args.args[2]["text"])
+        self.assertEqual(pending, [])
+        self.assertNotIn("fake", self.service.bots)
+
+    def test_shutdown_confirms_only_the_backlog_already_read(self):
+        """A final confirmation must warn about discarded work and leave later commands queued."""
+        pending = [self.update("/status")]
+        later = self.update("/sessions")
+
+        def request(_token, method, body, **_kwargs):
+            self.assertEqual(method, "getUpdates")
+            self.assertEqual(body["timeout"], 0)
+            if self.service.registrations:
+                self.service.registrations.clear()
+            else:
+                self.assertNotIn(later, pending)
+                pending.append(later)
+            return self.queued_updates(pending, body)
+
+        self.bot.request = request
+        with mock.patch.object(self.bot, "say") as say:
+            self.bot.poll()
+        say.assert_called_once_with(control.OFFLINE)
+        self.assertEqual(pending, [later])
+
+    def test_service_waits_for_the_last_poller_before_idle_shutdown(self):
+        """An idle timeout must not kill the daemon thread confirming the last answers."""
+        self.service.registrations.clear()
+        listener = mock.Mock()
+        events = mock.Mock()
+        events.getsockname.return_value = "/fixture/events"
+
+        def accept():
+            if listener.accept.call_count == 2:
+                self.bot.poll()
+            raise TimeoutError
+
+        listener.accept.side_effect = accept
+        with mock.patch.object(notify_service, "Thread"), mock.patch.object(notify_service, "time") as clock:
+            clock.monotonic.side_effect = [0, 2, 4]
+            self.service.serve(listener, events)
+        self.assertNotIn("fake", self.service.bots)
+
+    def test_failed_final_confirmation_releases_the_poller(self):
+        """An unreachable bot must not prevent the next launch from starting its poller."""
+        command = self.update("/status", date=int(time.time()) + 1)
+        confirmations = []
+
+        def request(token, method, body, **kwargs):
+            if method != "getUpdates":
+                return self.api(token, method, body, **kwargs)
+            if not self.service.registrations:
+                self.assertFalse(confirmations)
+                confirmations.append((body["offset"], body["timeout"]))
+                return None
+            if body["timeout"]:
+                self.service.registrations.clear()
+                return {"result": [command]}
+            return {"result": []}
+
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(confirmations, [(command["update_id"] + 1, 0)])
         self.assertNotIn("fake", self.service.bots)
 
     def test_poll_discards_backlog_and_duplicate_updates(self):
-        """Each negative offset discards the whole backlog, including the last queued update."""
+        """Only fresh messages and button presses may act, including after a lost connection."""
         with mock.patch.object(control.time, "time", return_value=1000):
             self.receipt(self.one, 71)
             old_command = self.update("/sessions", date=1000)
@@ -362,7 +444,8 @@ class TelegramControlTests(unittest.TestCase):
             offline_callback = self.callback("screen", 71)
             deleted_command = self.update("/status", date=1000)
             fresh_callback = self.callback("screen", 71)
-            offsets, handled = [], []
+            handled = []
+            live = iter(([fresh_message, fresh_message], None, [fresh_callback], []))
             pending = [old_command, old_callback]
 
             def request(_token, method, body, **_kwargs):
@@ -372,24 +455,16 @@ class TelegramControlTests(unittest.TestCase):
                     self.assertEqual(body["callback_query_id"], fresh_callback["callback_query"]["id"])
                     return {"result": True}
                 self.assertEqual(method, "getUpdates")
-                self.assertEqual(body["allowed_updates"], ["message", "callback_query"])
-                offset = body["offset"]
-                offsets.append(offset)
-                if offset == -1:
-                    pending[:] = pending[-1:]
-                    return {"result": pending.copy()}
-                pending[:] = [item for item in pending if item["update_id"] >= offset]
-                self.assertEqual(pending, [])
-                if len(offsets) == 2:
-                    return {"result": [fresh_message, fresh_message]}
-                if len(offsets) == 3:
-                    # Deleting a message does not undo its already queued update.
-                    pending[:] = [offline_callback, deleted_command]
-                    return None
-                if len(offsets) == 5:
-                    return {"result": [fresh_callback]}
-                self.service.stopped.set()
-                return {"result": []}
+                if body["timeout"]:
+                    batch = next(live)
+                    if batch is None:
+                        # Deleting a message does not undo its already queued update.
+                        pending.extend([offline_callback, deleted_command])
+                        return None
+                    if not batch:
+                        self.service.stopped.set()
+                    pending.extend(batch)
+                return self.queued_updates(pending, body)
 
             self.bot.request = request
             handle = self.bot.handle
@@ -403,10 +478,7 @@ class TelegramControlTests(unittest.TestCase):
                   mock.patch.object(control, "capture", return_value=(self.screen(), b"fresh pane")) as capture,
                   mock.patch.object(self.service.stopped, "wait", return_value=False)):
                 self.bot.poll()
-        self.assertEqual(offsets, [
-            -1, old_callback["update_id"] + 1, fresh_message["update_id"] + 1,
-            -1, deleted_command["update_id"] + 1, fresh_callback["update_id"] + 1,
-        ])
+        self.assertEqual(pending, [])
         self.assertEqual(handled, [fresh_message, fresh_callback])
         self.assertEqual(say.call_args_list, [mock.call(control.OFFLINE), mock.call(control.HELP),
                                               mock.call(control.OFFLINE)])
@@ -415,23 +487,56 @@ class TelegramControlTests(unittest.TestCase):
         self.assert_photo(b"fresh pane")
         capture.assert_called_once_with(self.one)
 
-    def test_poll_announces_only_new_discards_for_the_authorized_chat(self):
-        """A retry before Telegram confirms the offset must not repeat an offline warning."""
-        queued = self.update("/screen")
-        results = iter([[], None, [self.update("/help", chat=-102)], None, [queued], None, [queued], []])
+    def test_mixed_backlog_warns_once_even_when_the_latest_update_is_foreign(self):
+        """An unrelated chat cannot hide an earlier command, even across queue pages."""
+        pending = [self.update("/status")]
+        pending.extend(self.update("/help", chat=-102) for _ in range(100))
 
         def request(_token, method, body, **_kwargs):
             self.assertEqual(method, "getUpdates")
-            result = next(results)
-            if result == [] and body["offset"] > 0:
+            if body["timeout"]:
+                self.assertFalse(pending)
                 self.service.stopped.set()
-            return {"result": result} if result is not None else None
+            return self.queued_updates(pending, body)
+
+        self.bot.request = request
+        with (mock.patch.object(self.bot, "say") as say,
+              mock.patch.object(self.bot, "handle") as handle):
+            self.bot.poll()
+        handle.assert_not_called()
+        say.assert_called_once_with(control.OFFLINE)
+
+    def test_poll_announces_only_new_discards_for_the_authorized_chat(self):
+        """A failed confirmation cannot turn a handled command or foreign update into a warning."""
+        pending = [self.update("/help", chat=-102), self.callback("screen", 71, user=203)]
+        command = self.update("/help", date=int(time.time()) + 1)
+        other_user = self.update("/status", user=203)
+        button = self.callback("screen", 71, date=0)
+        other_chat = self.update("/help", chat=-102)
+        live = iter(([command], [other_user], [button, other_chat], []))
+        failed_confirmation = False
+
+        def request(_token, method, body, **_kwargs):
+            nonlocal failed_confirmation
+            self.assertEqual(method, "getUpdates")
+            if body["timeout"]:
+                batch = next(live)
+                pending.extend(batch)
+                if not batch:
+                    self.service.stopped.set()
+                elif batch != [command]:
+                    return None
+            elif body["offset"] == other_chat["update_id"] + 1 and not failed_confirmation:
+                failed_confirmation = True
+                return None
+            return self.queued_updates(pending, body)
 
         self.bot.request = request
         with (mock.patch.object(self.bot, "say") as say,
               mock.patch.object(self.service.stopped, "wait", return_value=False)):
             self.bot.poll()
-        say.assert_called_once_with(control.OFFLINE)
+        self.assertTrue(failed_confirmation)
+        self.assertEqual(say.call_args_list, [mock.call(control.HELP), mock.call(control.OFFLINE)])
 
     def test_retired_and_expired_notice_cannot_select_a_different_pane(self):
         """Expired and retired receipts cannot fall through to the selected or replacement pane."""

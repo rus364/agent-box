@@ -614,6 +614,7 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
         telegram_send(telegram_notice("✅", agent, project, "Turn finished"))
 
 
+SCREEN_BUTTON = ("Screen", "screen")
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
     "native-permission": ("🔐", "Tap Allow or Deny for this Claude request. Reply /allow or /deny to decide by text."),
@@ -646,7 +647,7 @@ def _render_event(agent, project, kind, detail):
 
 def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None, choices=None):
     marker = _delivery.set((credentials, proxy))
-    buttons = [("Screen", "screen")]
+    buttons = [SCREEN_BUTTON]
     if kind == "native-permission":
         buttons.extend((("Allow", "allow"), ("Deny", "deny")))
     elif kind == "native-question" and choices:
@@ -711,6 +712,7 @@ def question_notice(question):
             return "", ()
         label, description = option.get("label"), option.get("description", "")
         if (not isinstance(label, str) or not label.strip() or not label.isprintable()
+                or label.strip().casefold() == SCREEN_BUTTON[0].casefold()
                 or label in labels or not isinstance(description, str)):
             return "", ()
         labels.append(label)

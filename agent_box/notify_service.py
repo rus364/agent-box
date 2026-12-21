@@ -639,7 +639,8 @@ class Service:
                     with peer, suppress(AgentBoxError, OSError, ValueError, TypeError, RuntimeError):
                         self.handle_control(peer, listener_path)
                 with self.lock:
-                    if self.registrations or self.deliveries.unfinished_tasks:
+                    # A daemon poller may still be answering and confirming its final batch.
+                    if self.registrations or self.bots or self.deliveries.unfinished_tasks:
                         idle_since = time.monotonic()
                     elif time.monotonic() - idle_since >= 1:
                         return

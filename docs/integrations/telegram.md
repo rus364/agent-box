@@ -192,8 +192,8 @@ one unconstrained string can receive a text reply.
 
 For one single-choice Claude question, tap the option you want on its notice.
 Use **Screen** and answer in the terminal for multiple questions, multiple
-selections or choices too large to show in full. Complex forms and sign-in
-also need the terminal.
+selections, an option named **Screen** or choices too large to show in full.
+Complex forms and sign-in also need the terminal.
 
 Claude waits up to 35 seconds for each supported request, including delivery
 time. A button can answer only the pending request on its original pane.
