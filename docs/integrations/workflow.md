@@ -619,10 +619,12 @@ receipts against the live JSON Lines stream, model, final result and exit
 status. The editable transcript cannot prove delivery.
 
 The hook refuses any other shell command before it runs. Such a refusal does
-not fail the run, because models with only a shell often try plain commands
-first; the delegate diagnostics count it as `refused_commands`. A Freehand
-command aimed at another server or a tool outside the role, and any scope tool
-denial, fail the run even at exit zero. A list containing Freehand
+not fail the run, because models with only a shell often try plain or
+compound commands first; the delegate diagnostics count it as
+`refused_commands`. A command Freehand itself declines to run, such as one
+with an invalid timeout, is ignored. A refused command that names another MCP
+server or a tool outside the role, and any scope tool denial, fail the run
+even at exit zero. A list containing Freehand
 can switch candidates only on confirmed unavailability or rejection before
 work. Ambiguous activity, invalid evidence and malformed streams stop the
 chain. Cancellation stops Bash, MCP and tracker descendants and closes the

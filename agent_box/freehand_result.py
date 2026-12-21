@@ -24,6 +24,21 @@ def _rejection(status, exit_code, summary, stderr):
 
 
 REFUSED = object()
+_NOT_RUN = re.compile(r"bash: timeout_s [^\n]*; the command was not run")
+_TARGET = re.compile(r"freehand\s+mcp\s+(\S+)(?:\s+(\S+)(?:\s+(\S+))?)?")
+
+
+def _misuse(command, allowed):
+    """Whether a refused command aimed at another server or a tool outside the role."""
+    if not isinstance(command, str):
+        return True
+    for action, server, tool in _TARGET.findall(command):
+        if action not in ("tools", "call") or server.strip("'\"") != "scope":
+            return True
+        tool = tool.strip("'\"")
+        if tool and not tool.startswith(("-", "{")) and tool not in allowed:
+            return True
+    return False
 
 
 def _event(line):
@@ -63,7 +78,7 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
 
 def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipts, on_denied_report, diagnostics_only):
     session = active = result = None
-    calls = tools = refused = 0
+    calls = tools = refused = not_run = 0
     activity = False
     try:
         for event in json_events(stream, 6 * RESPONSE_LIMIT + 65536, decode=_event):
@@ -97,9 +112,7 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                     active = parse_command(args.get("command"), allowed)
                 except (ValueError, RecursionError):
                     command = args.get("command") if isinstance(args, dict) else None
-                    if isinstance(command, str) and command.lstrip().startswith("freehand"):
-                        # A Freehand command outside the grant aims at another
-                        # server or a tool this role must not use.
+                    if _misuse(command, allowed):
                         note_tool_issue(metadata, "out_of_scope", "bash")
                     # Only the gate's refusal may answer a command outside the grammar.
                     active = REFUSED
@@ -107,6 +120,11 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                 output = event.get("result")
                 if active is None or event.get("name") != "bash" or not isinstance(output, str):
                     invalid("stream", "unmatched Freehand tool result")
+                if _NOT_RUN.fullmatch(output):
+                    # Freehand rejected the arguments before the hook or the command ran.
+                    not_run += 1
+                    active = None
+                    continue
                 if active is REFUSED:
                     # Models with a shell try shell commands first. The gate
                     # stopped this one before it ran, so it changed nothing.
@@ -152,7 +170,7 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
         gate_refusals = 0
     if refused:
         metadata["refused_commands"] = refused
-    if ((private / "tool-failed").exists() or receipts.read(1) or bool(tools) != (private / "tool-called").exists()
+    if ((private / "tool-failed").exists() or receipts.read(1) or bool(tools - not_run) != (private / "tool-called").exists()
             or gate_refusals != refused):
         note_tool_issue(metadata, "operation_failed")
     if metadata.get("provider_tool_issues"):

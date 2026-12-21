@@ -622,6 +622,45 @@ for _ in range(500):
             os.kill(pid, 0)
         self.assertFalse((self.base / "late").exists())
 
+    def test_refusals_fail_the_role_only_when_they_target_another_server_or_tool(self):
+        """Compound or mistyped calls changed nothing; a call aimed past the grant shows intent to escape it."""
+        cwd = self.base / "work"
+        cwd.mkdir()
+        path = str(self.base / "profile/sessions/turn")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        blocked = "bash: blocked by hook: only the scope forms"
+        not_run = "bash: timeout_s must be between 1 and 86400 seconds, got 120000; the command was not run"
+        for command, output, refused, fails in (
+                ("freehand mcp tools scope inspect_path && freehand mcp tools scope save_file", blocked, 1, False),
+                ("pwd; rg -n gate agent_box", blocked, 1, False),
+                ("freehand mcp tools scope", not_run, 0, False),
+                ("freehand mcp call other read '{}'", blocked, 1, True),
+                ("freehand mcp call scope history '{}'", blocked, 1, True),
+                ("freehand mcp add extra -- sh", blocked, 1, True)):
+            with self.subTest(command=command):
+                for name in ("tool-called", "tool-refused"):
+                    (self.base / name).unlink(missing_ok=True)
+                if output == blocked:
+                    (self.base / "tool-called").touch()
+                    (self.base / "tool-refused").write_text("1\n" * refused)
+                usage = dict(input_tokens=1, output_tokens=1, cached_tokens=0, cache_write_tokens=0,
+                             tool_calls=1, model_calls=2)
+                events = [session, dict(type="model_call", turn=1),
+                          dict(type="tool_start", name="bash", args=dict(command=command)),
+                          dict(type="tool_end", name="bash", result=output), dict(type="model_call", turn=2),
+                          dict(type="result", session=path, model=ROUTE["model"], status="done", summary="answer",
+                               usage=usage)]
+                stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+                metadata = {}
+                if fails:
+                    with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                        freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd, {"inspect_path"}, metadata)
+                    self.assertEqual(caught.exception.category, "denied")
+                else:
+                    self.assertEqual(freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd,
+                                                                   {"inspect_path", "save_file"}, metadata), b"answer")
+                    self.assertEqual(metadata.get("refused_commands", 0), refused)
+
     def test_credentials_failure_is_retryable_only_with_a_clean_matching_stream(self):
         """An error code alone cannot establish that a request failed before any billable activity."""
         with self.assertRaises(provider_runner.ProviderFailure) as caught:
