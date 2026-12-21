@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
 from unittest import mock
 
 from agent_box import cli, config_menu, paths, project_config, runtime
@@ -25,6 +26,13 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.config = Config()
         self.config.agents.proxy = self.proxy
         self.root = Path(self._state_tmp.name)
+        # The fixture project contains the fixture state; keep Freehand's home
+        # outside it so the Freehand overlap refusal does not preempt these checks.
+        freehand_home = tempfile.TemporaryDirectory()
+        self.addCleanup(freehand_home.cleanup)
+        patcher = mock.patch.object(paths, "FREEHAND_HOME", Path(freehand_home.name) / ".freehand")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.workspace = Workspace(self.root, self.root)
         shared = Config()
         shared._box_policy = None
