@@ -906,8 +906,10 @@ class Bot:
         with self.service.lock:
             if entry.queued is not pending:
                 return
-            if generation is not None and (entry.generation != generation or time.monotonic() >= deadline):
+            if generation is not None and entry.generation != generation:
                 return
+            # A delayed worker may reach an expired deadline: probe once more, then wait for the next Stop.
+            final = after_stop and time.monotonic() >= deadline
             reason = self.blocked_locked(entry, probe_dialog=True)
             if reason or not entry.codex_endpoint or self.service.stopped.is_set():
                 self.drop_locked(entry, reason or UNAVAILABLE)
@@ -937,7 +939,7 @@ class Bot:
             # finished during the probe supersedes the text.
             settling = result == "busy" and entry.generation == generation + 1 and entry.turn is Turn.WAITING
             if settling and after_stop:
-                deadline, generation = time.monotonic() + CODEX_RECHECK, entry.generation
+                deadline, generation, final = time.monotonic() + CODEX_RECHECK, entry.generation, False
             # Only fresh text can queue behind a turn that started during the probe.
             if (result == "busy" and (settling or entry.turn is Turn.BUSY and not (after_stop and changed))
                     and not pending.cancelled and not entry.queued and not self.blocked_locked(entry)
@@ -945,8 +947,9 @@ class Bot:
                 entry.queued = pending
                 if after_stop:
                     # Codex can stay active past Stop. Yield to other text jobs between checks.
-                    self.service.text_jobs.put(partial(self.deliver_codex, entry, pending,
-                                                       deadline=deadline, generation=generation))
+                    if not final:
+                        self.service.text_jobs.put(partial(self.deliver_codex, entry, pending,
+                                                           deadline=deadline, generation=generation))
                     return
                 # Offer Cancel on the original acknowledgement.
                 edit_id, pending.message_id = pending.message_id, None

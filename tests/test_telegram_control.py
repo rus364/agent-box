@@ -1703,6 +1703,18 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIsNone(self.one.queued)
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
 
+    def test_codex_recheck_delayed_past_its_deadline_still_probes_once(self):
+        """No later Stop may follow; a busy worker must not strand text that Codex would now accept."""
+        self.codex_session()
+        self.completion()
+        with (mock.patch.object(control, "CODEX_RECHECK", 0),
+              mock.patch.object(control, "_codex_turn", side_effect=["busy", "sent"]) as send):
+            self.handle("follow-up")
+            self.drain()
+        self.assertEqual(send.call_count, 2)
+        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
+
     def test_codex_cancel_during_a_probe_is_not_lost_to_a_busy_answer(self):
         """A tap on Cancel while the server is being asked must win unless the turn already started."""
         self.codex_session()
