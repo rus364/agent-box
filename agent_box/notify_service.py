@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Full, Queue
 import re
 import secrets
+import select
 import socket
 import stat
 import subprocess
@@ -85,6 +86,25 @@ class Registration:
     prompt: Prompt | None = field(default=None, repr=False)
     prompt_overlap: bool = False
     codex_endpoint: str = ""
+    watcher: socket.socket | None = field(default=None, repr=False)
+
+    def watch(self, peer):
+        if not self.owner:
+            return
+        if self.watcher is not None:
+            # A lost acknowledgement can leave a dead peer. A duplicate must
+            # never displace the launcher that is still watching this grant.
+            if not _readable(self.watcher):
+                return
+            self.watcher.close()
+        self.watcher = peer.dup()
+
+    def close_watch(self, *, retired):
+        if self.watcher is not None:
+            with self.watcher, suppress(OSError):
+                if retired:
+                    self.watcher.sendall(b"retired")
+            self.watcher = None
 
 
 @dataclass
@@ -226,15 +246,23 @@ def control_path(root):
     return root / "notify-control.sock"
 
 
-def _control(root, request):
+def _readable(channel, timeout=0):
+    poll = select.poll()
+    poll.register(channel, select.POLLIN)
+    return bool(poll.poll(timeout * 1000))
+
+
+def _control(root, request, *, watch=False):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.settimeout(1)
         client.connect(str(control_path(root)))
         client.sendall(json.dumps(request).encode())
-        return client.recv(1) == b"1"
+        if client.recv(1) != b"1":
+            return False
+        return client.dup() if watch else True
 
 
-def _register(request):
+def _register(request, *, stopped=None):
     from .runtime import host_coordination_lock
 
     root = paths.HOST_LOCK_ROOT
@@ -242,9 +270,11 @@ def _register(request):
         child = None
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
+            if stopped is not None and stopped.is_set():
+                return None
             try:
-                if _control(root, request):
-                    return
+                if channel := _control(root, request, watch=True):
+                    return channel
             except TimeoutError:
                 pass
             except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
@@ -281,15 +311,65 @@ def launch(origin, credentials, *, proxy=""):
     try:
         prepare_event_directory()
         directory = paths.workspace_notify_events_root(STATE_ROOT, origin.workspace) if origin.container else ""
-        _register(["register", token, asdict(origin), credentials, host_k3s.identity(), proxy, str(directory)])
+        request = ["register", token, asdict(origin), credentials, host_k3s.identity(), proxy, str(directory)]
+        channel = _register(request)
     except (AgentBoxError, OSError, ValueError):
         warn("Telegram notification service could not start; continuing without notices")
         yield {}
         return
+
+    stopped = Event()
+
+    def watch():
+        nonlocal channel
+        codex_endpoint = ""
+        delay = 1
+        while not stopped.is_set():
+            connected = time.monotonic()
+            # EOF means the service vanished. Explicit retirement must survive
+            # even if the old launcher is still unwinding a workspace launch.
+            with channel, suppress(OSError):
+                channel.settimeout(None)
+                while not stopped.is_set() and (message := channel.recv(CONTROL_LIMIT)):
+                    if message == b"retired":
+                        return
+                    codex_endpoint = os.fsdecode(message)
+
+            # A service that accepts and immediately disconnects must also back off.
+            if time.monotonic() - connected >= 1:
+                delay = 1
+            while not stopped.wait(delay):
+                delay = min(delay * 2, 30)
+                try:
+                    replacement = _register(request, stopped=stopped)
+                except (AgentBoxError, OSError, ValueError):
+                    continue
+                if replacement is None:
+                    return
+                channel = replacement
+                if codex_endpoint:
+                    route = {ROUTE_ENV: token, SOCKET_ENV: str(paths.notify_events_root() / SOCKET_NAME)}
+                    # A busy event listener can miss the replay. An endpoint
+                    # echo or disconnect on the control channel ends the retry.
+                    while not stopped.is_set() and not submit(route, "codex", CODEX_ENDPOINT, codex_endpoint):
+                        if _readable(channel, delay):
+                            break
+                        delay = min(delay * 2, 30)
+                break
+
+    watcher = Thread(target=watch, daemon=True)
     endpoint = paths.CONTAINER_NOTIFY_EVENTS if origin.container else paths.notify_events_root()
     try:
+        with suppress(RuntimeError):
+            watcher.start()
         yield {ROUTE_ENV: token, SOCKET_ENV: str(endpoint / SOCKET_NAME)}
     finally:
+        stopped.set()
+        with suppress(OSError):
+            channel.shutdown(socket.SHUT_RDWR)
+        if watcher.ident is not None:
+            watcher.join()
+        channel.close()
         with suppress(OSError, ValueError):
             _control(paths.HOST_LOCK_ROOT, ["release", token])
 
@@ -439,6 +519,11 @@ class Service:
                                     or not os.path.isabs(detail) or not detail.isprintable()
                                     or len(os.fsencode(detail)) >= 108):
                                 continue
+                            # Only the private Codex client learns this path at
+                            # startup. Keep its accepted endpoint with the launcher.
+                            if entry.watcher is not None:
+                                with suppress(OSError):
+                                    entry.watcher.sendall(os.fsencode(detail))
                             entry.codex_endpoint = detail
                             self.activate_control_locked(token, entry)
                             peer.sendall(b"1")
@@ -612,6 +697,7 @@ class Service:
         entry = self.registrations.pop(token, None)
         if not entry:
             return
+        entry.close_watch(retired=not self.stopped.is_set())
         entry.codex_endpoint = ""
         if bot := self.bots.get(entry.credentials[0]):
             bot.drop_locked(entry, "The session closed.")
@@ -641,6 +727,8 @@ class Service:
                         self._drop_registration(key)
             elif not TOKEN.fullmatch(token):
                 return
+            elif action == "register" and token in self.registrations:
+                self.registrations[token].watch(peer)
             elif action == "register":
                 origin_data, credentials, owner, proxy, workspace_events = args
                 origin = Origin(**origin_data)
@@ -674,15 +762,17 @@ class Service:
                     return
                 self.registrations[token] = entry
                 self.activate_control_locked(token, entry)
+                entry.watch(peer)
             elif action == "release" and not args:
                 entry = self.registrations.get(token)
                 if entry and entry.origin.target:
+                    entry.close_watch(retired=True)
                     entry.owner = None
                 else:
                     self._drop_registration(token)
             else:
                 return
-        peer.sendall(b"1")
+            peer.sendall(b"1")
 
     def activate_control_locked(self, token, entry):
         if entry.control_user is None:
