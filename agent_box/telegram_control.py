@@ -270,6 +270,7 @@ _PERMISSION = re.compile(
     r"(?:do you want to (?:allow )?|allow |permission (?:required|request) for )"
     r"(?:claude to )?(?:(run|use|read|write|edit|create|make this edit to) )?(.+?)\??", re.I,
 )
+_DASHES = re.compile(r"[╌┄─━-]{3,}")
 _ALLOW_ONCE = {"yes", "allow", "allow once", "yes, allow once"}
 _DENY = {"no", "deny"}
 
@@ -296,13 +297,19 @@ def _same_permission(detail, lines):
     name = tool.casefold()
     if heading.casefold() in {"do you want to proceed?", "permission required", "permission request"}:
         # A different command's description could repeat the old command.
-        # Only accept the request row, with its own optional description.
-        body = lines[:-1]
-        if body and body[-1] == args.get("description"):
+        # Only accept the request row, with its own optional description
+        # above or below it; Claude frames the request with dashed rules.
+        body = [line for line in lines[:-1] if not _DASHES.fullmatch(line)]
+        description = args.get("description")
+        if body and body[-1] == description:
             body.pop()
+            description = None
         if not body or body[-1] != target:
             return False
-        return len(body) == 1 or body[-2].casefold() in {name, f"{name} command", f"{name} file"}
+        body.pop()
+        if body and description is not None and body[-1] == description:
+            body.pop()
+        return not body or body[-1].casefold() in {name, f"{name} command", f"{name} file"}
     match = _PERMISSION.fullmatch(heading)
     if not match or match[2] != target:
         return False
@@ -353,9 +360,9 @@ def menu_keys(prompt, screen, raw):
             if len(row[1]) == 1:
                 keys[label] = row[1]
         return keys
-    # "Yes, and don't ask again" is a different grant. No can move down one row.
+    # "Yes, and ..." rows are different grants. No is always the last row.
     labels = [row[2].casefold() for row in rows]
-    if (len(labels) in (2, 3) and labels[0] in _ALLOW_ONCE and labels[-1] in _DENY
+    if (len(labels) >= 2 and labels[0] in _ALLOW_ONCE and labels[-1] in _DENY
             and not any(label in _ALLOW_ONCE | _DENY for label in labels[1:-1])
             and _same_permission(prompt.permission_detail, lines[:first])):
         return {"allow": rows[0][1], "deny": rows[-1][1]}

@@ -2323,6 +2323,23 @@ class TelegramControlTests(unittest.TestCase):
                     tmux.assert_called_once()
                     self.assertIn("send-keys -t 0 1 ", tmux.call_args.args[1][-2])
 
+    def test_expired_permission_matches_claudes_framed_four_option_menu(self):
+        """Live Claude draws the description first, dashed rules around the command and two grant rows."""
+        self.bot.connected = True
+        route = self.event_route()
+        rule = "╌" * 40
+        live = (f"Bash command\n Run tests\n{rule}\n make check\n{rule}\nDo you want to proceed?\n"
+                "❯ 1. Yes\n  2. Yes, and always allow access to /work from this project\n"
+                "  3. Yes, and switch to auto mode · auto mode handles these prompts for you\n  4. No\n"
+                "tab to amend · esc to cancel").encode()
+        client, _ = self.native_prompt(route, BASH_REQUEST)
+        self.expire_hook(client)
+        with (mock.patch.object(control, "capture", return_value=(self.screen(), live)),
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.handle("/deny", reply=88)
+        tmux.assert_called_once()
+        self.assertIn("send-keys -t 0 4 ", tmux.call_args.args[1][-2])
+
     def test_oversized_claude_permission_retires_the_old_buttons_before_its_companion(self):
         """An omitted tool input can share the old command, so even a matching menu is unsafe."""
         self.bot.connected = True
