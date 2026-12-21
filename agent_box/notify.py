@@ -615,10 +615,11 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
 
 
 SCREEN_BUTTON = ("Screen", "screen")
+ASK_PERMISSION = "Allow Claude to ask?\n"
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
     "native-permission": ("🔐", "Tap Allow or Deny for this request. Reply /allow or /deny to decide by text."),
-    "native-question": ("💬", "Choose an answer for Claude"),
+    "native-question": ("💬", "Tap an option or reply with its exact label to answer Claude."),
     "terminal-question": ("💬", "Claude is asking a question in the terminal"),
     "native-input": ("💬", "Reply with an answer to this Claude question"),
     "terminal-permission": ("🔐", "Permission required in the terminal"),
@@ -712,9 +713,9 @@ def notify_claude() -> None:
         emit("claude", project, "failed", detail)
 
 
-def question_notice(question):
-    """Only offer choices that one tap can answer completely and unambiguously."""
-    if not isinstance(question, dict) or question.get("multiSelect") is not False:
+def question_notice(question, *, permission=False):
+    """Permission can cover a whole form. A choice must answer it completely."""
+    if not isinstance(question, dict) or (not permission and question.get("multiSelect") is not False):
         return "", ()
     title, options = question.get("question"), question.get("options")
     # Leave one of Telegram's 100 keyboard buttons for Screen.
@@ -728,15 +729,15 @@ def question_notice(question):
             return "", ()
         label, description = option.get("label"), option.get("description", "")
         if (not isinstance(label, str) or not label.strip() or not label.isprintable()
-                or label.strip().casefold() == SCREEN_BUTTON[0].casefold()
-                or label in labels or not isinstance(description, str)):
+                or not isinstance(description, str)
+                or not permission and (label.strip().casefold() == SCREEN_BUTTON[0].casefold() or label in labels)):
             return "", ()
         labels.append(label)
         lines.append(f"{label} — {description}" if description else label)
     detail = "\n".join(lines)
     if len(detail) > NOTICE_DETAIL_LIMIT:
         return "", ()
-    return detail, tuple(labels)
+    return detail, () if permission else tuple(labels)
 
 
 def _claude_question(route, tool_input):
@@ -765,11 +766,22 @@ def _claude_prompt(event, obj):
         if obj.get("tool_name") == "AskUserQuestion":
             _claude_question(route, obj.get("tool_input"))
         return
+    limit = 900
     if event == "PermissionRequest":
         tool = obj.get("tool_name")
         if not isinstance(tool, str) or not tool or not isinstance(obj.get("tool_input"), dict):
             return
-        detail = json.dumps(tool) + "\n" + json.dumps(obj["tool_input"])
+        if tool == "AskUserQuestion":
+            questions = obj["tool_input"].get("questions")
+            if not isinstance(questions, list) or not questions:
+                return
+            parts = [question_notice(question, permission=True)[0] for question in questions]
+            if not all(parts):
+                return
+            detail = ASK_PERMISSION + "\n\n".join(parts)
+            limit = NOTICE_DETAIL_LIMIT
+        else:
+            detail = json.dumps(tool) + "\n" + json.dumps(obj["tool_input"])
         field = ""
         kind = "native-permission"
     else:
@@ -788,7 +800,7 @@ def _claude_prompt(event, obj):
             return
         detail = message + "\n" + field + " " + json.dumps(spec, ensure_ascii=False)
         kind = "native-input"
-    if len(detail) > 900:
+    if len(detail) > limit:
         return
     result = notify_service.submit_prompt(route, kind, detail)
     if kind == "native-permission" and result in ("allow", "deny"):

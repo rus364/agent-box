@@ -35,7 +35,7 @@ HELP = (
     "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
     "Busy sessions queue one message. Tap Cancel to withdraw it or send new text to replace it. "
     "Tap Allow or Deny on a Claude or Codex permission request, or reply /allow or /deny. "
-    "Tap an option to answer a Claude question. Use the terminal for other dialogs."
+    "Tap an option or reply with its label to answer a Claude question. Use the terminal for other dialogs."
 )
 NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
 UNAVAILABLE = "That session is unavailable. Use /sessions."
@@ -44,6 +44,7 @@ TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or 
 DIALOG = "A dialog is open. Answer it first."
 DRAFT = "The input contains a local draft. Clear it first."
 PANE_CHANGED = "The pane changed. Check /screen."
+MENU_CHANGED = "Cannot verify the same Claude dialog and option. Check Screen before answering."
 CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
 UNSURE = "Cannot verify an empty input field. Check /screen."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
@@ -142,6 +143,10 @@ def pane_fields(entry):
     return fields
 
 
+def pane_identity(fields):
+    return tuple(fields[name] for name in _PANE_FIELDS)
+
+
 @dataclass(frozen=True)
 class Screen:
     fields: dict = field(repr=False)
@@ -158,7 +163,7 @@ class Screen:
 
     @property
     def identity(self):
-        return tuple(self.fields[name] for name in _PANE_FIELDS)
+        return pane_identity(self.fields)
 
 
 @dataclass
@@ -176,9 +181,10 @@ class PendingText:
 
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
 _RULE = re.compile(r"\s*[─━]{3,}\s*")
+_MENU_FOOTER = re.compile(r"enter (?:to )?(?:select|confirm|submit)|esc to (?:cancel|go back)", re.I)
 _MENU = re.compile(
     r"^\s*(?:[❯›>]\s*)?\d+[.)]\s+(?:yes|no|allow|deny)\b|^\s*[❯›>]\s*\d+[.)]\s+"
-    r"|enter (?:to )?(?:select|confirm|submit)|esc to (?:cancel|go back)|do you want to proceed\?"
+    rf"|{_MENU_FOOTER.pattern}|do you want to proceed\?"
     r"|permission required|allow once|choose an option|\[y/n\]", re.I | re.M,
 )
 
@@ -254,6 +260,60 @@ def input_refusal(agent, screen, raw, value):
     return ""
 
 
+_OPTION = re.compile(r"(?:[❯›>]\s*)?([0-9]+)[.)]\s+(.+)")
+_PERMISSION = re.compile(r"(?:do you want to |allow |permission (?:required|request)\b)", re.I)
+_ALLOW_ONCE = {"yes", "allow", "allow once", "yes, allow once"}
+_DENY = {"no", "deny"}
+
+
+def menu_keys(prompt, screen, raw):
+    """Bind a single digit to a visible choice, never to an option in the transcript."""
+    if not screen or screen.identity != prompt.pane or not screen.accepts_text:
+        return {}
+    lines = [line.strip() for line in visible_text(raw).splitlines() if line.strip()]
+    # Only the last menu can be active. A later composer or dialog supersedes it.
+    rows = []
+    for first in reversed(range(len(lines))):
+        line = lines[first]
+        if match := _OPTION.fullmatch(line):
+            rows.append(match)
+            if match[1] == "1":
+                break
+        elif line.startswith(("❯", "›", ">")) or _RULE.fullmatch(line):
+            return {}
+    else:
+        return {}
+    rows.reverse()
+    if (not _MENU.search("\n".join(lines[first:]))
+            or not (_OPTION.fullmatch(lines[-1]) or _MENU_FOOTER.search(lines[-1]))
+            or any(row[1] != str(n) for n, row in enumerate(rows, 1))):
+        return {}
+    if prompt.kind == "native-question":
+        # Claude can wrap the title and place descriptions below individual options.
+        title = " ".join(prompt.question.split())
+        heading = ""
+        for line in reversed(lines[:first]):
+            heading = (" ".join(line.split()) + " " + heading).strip()
+            if len(heading) >= len(title):
+                break
+        if not title or heading != title:
+            return {}
+        keys = {}
+        for row, label in zip(rows, prompt.choices.values()):
+            if row[2] != label.strip():
+                return {}
+            if len(row[1]) == 1:
+                keys[label] = row[1]
+        return keys
+    # "Yes, and don't ask again" is a different grant. No can move down one row.
+    labels = [row[2].casefold() for row in rows]
+    if (first and _PERMISSION.match(lines[first - 1]) and len(labels) in (2, 3)
+            and labels[0] in _ALLOW_ONCE and labels[-1] in _DENY
+            and not any(label in _ALLOW_ONCE | _DENY for label in labels[1:-1])):
+        return {"allow": rows[0][1], "deny": rows[-1][1]}
+    return {}
+
+
 def capture(entry, *, for_queue=False):
     fields = pane_fields(entry)
     if not fields or int(fields["pane_width"]) * int(fields["pane_height"]) > 100_000:
@@ -284,6 +344,15 @@ def read_screen(entry):
     return capture(entry)[0]
 
 
+def _guarded_input(screen, command):
+    expected = "|".join(screen.fields[name] for name in _FORMATS)
+    test = "#{==:" + _FORMAT + "," + expected + "}"
+    return (
+        "if-shell", "-F", "-t", screen.fields["pane_id"], test,
+        command + " ; display-message -p sent", "display-message -p changed",
+    )
+
+
 def send_text(entry, screen, value, *, commit):
     # Telegram text travels on stdin. The parsed command contains only pinned
     # tmux identifiers, numeric fields and our generated buffer name.
@@ -295,13 +364,7 @@ def send_text(entry, screen, value, *, commit):
         if read_screen(entry) != screen or not screen.accepts_text:
             return False
         pane = screen.fields["pane_id"]
-        expected = "|".join(screen.fields[name] for name in _FORMATS)
-        test = "#{==:" + _FORMAT + "," + expected + "}"
-        sent = commit((
-            "if-shell", "-F", "-t", pane, test,
-            f"paste-buffer -dpr -b {buffer} -t {pane} ; send-keys -t {pane} Enter ; display-message -p sent",
-            "display-message -p changed",
-        ))
+        sent = commit(_guarded_input(screen, f"paste-buffer -dpr -b {buffer} -t {pane} ; send-keys -t {pane} Enter"))
         return sent == b"sent\n"
     finally:
         _tmux(origin, ("delete-buffer", "-b", buffer))
@@ -321,12 +384,16 @@ class Receipt:
                               or self.entry.last_completion == self.generation
                               and self.entry.turn in (Turn.BUSY, Turn.DIALOG))
 
+    def current_prompt(self):
+        active = self.entry.prompt
+        return (self.entry.generation == self.generation and active is not None
+                and (active is self.prompt or active.prior_question is self.prompt))
+
     def accepts(self, value, callback):
         if value == "/screen":
             return True
         if self.prompt:
-            if (self.entry.generation != self.generation or self.entry.prompt is not self.prompt
-                    or self.prompt.deadline <= time.monotonic()):
+            if not self.current_prompt() or not self.prompt.answerable():
                 return False
             if not callback:
                 return True
@@ -399,11 +466,16 @@ class Bot:
                     prompt.message_id = message_id
                     if prompt.resolved:
                         self.resolved_locked(entry, prompt)
-                    if entry.generation != receipt.generation or entry.prompt is not prompt or not prompt.pending():
+                    if not receipt.current_prompt() or not prompt.answerable():
                         receipt = replace(receipt, text=False, prompt=None)
             self.receipts[message_id] = receipt
             while len(self.receipts) > MAX_RECEIPTS:
                 del self.receipts[next(iter(self.receipts))]
+
+    def remembers_prompt_locked(self, entry, prompt):
+        receipt = self.receipts.get(prompt.message_id)
+        return (isinstance(receipt, Receipt) and receipt.entry is entry and receipt.prompt is prompt
+                and self.current_locked(entry, receipt.generation))
 
     def resolved_locked(self, entry, prompt):
         # A local answer can arrive on either side of the Telegram upload.
@@ -716,7 +788,7 @@ class Bot:
         status = "unavailable"
         if fields:
             status = "attached" if fields["session_attached"] != "0" else "detached"
-            if (prompt := entry.prompt) and time.monotonic() < prompt.deadline:
+            if (prompt := entry.prompt) and (time.monotonic() < prompt.deadline or prompt.menu_ready()):
                 status += f" · {AGENTS[origin.agent]} prompt"
         return f"{entry.control_marker[:12]}  {self.label(entry)} · {mode} · {status}"
 
@@ -739,8 +811,9 @@ class Bot:
         note = "Input is unavailable for this screen. " + TERMINAL
         if entry.origin.provider_remote and not entry.codex_endpoint:
             note = PROVIDER_REMOTE
-        elif (generation == capture_generation and entry.turn in (Turn.BUSY, Turn.WAITING)
-              and (entry.codex_endpoint or screen.accepts_text)):
+        elif (generation == capture_generation and (entry.codex_endpoint or screen.accepts_text)
+              and (entry.turn in (Turn.BUSY, Turn.WAITING) or entry.turn is Turn.UNKNOWN
+                   and (entry.codex_endpoint or not input_refusal(entry.origin.agent, screen, raw, "text")))):
             single_line = not entry.codex_endpoint and screen.single_line_only
             note = "Reply with text for this session" + (" (one line only)." if single_line else ".")
         message_id = None
@@ -773,7 +846,8 @@ class Bot:
             if available:
                 generation = receipt.entry.generation if receipt.current_text() else receipt.generation
         if not available:
-            self.refuse(source_id, "This reply target expired, changed or has no controllable session. Use /sessions.")
+            self.refuse(source_id, "This reply target expired, changed or has no controllable session. "
+                        "Check Screen or use /sessions.")
             return
         entry = receipt.entry
         if value == "/screen":
@@ -825,10 +899,12 @@ class Bot:
             return UNAVAILABLE
         if entry.origin.provider_remote and not entry.codex_endpoint:
             return PROVIDER_REMOTE
-        if entry.prompt or entry.prompt_overlap or (entry.turn is Turn.DIALOG and not probe_dialog):
+        if entry.prompt_overlap or (entry.turn is Turn.DIALOG and not probe_dialog):
             return DIALOG
-        if entry.turn is Turn.UNKNOWN:
-            return "Turn state unknown. Wait for a turn to finish."
+        if entry.prompt and not (entry.turn is Turn.DIALOG and entry.prompt.menu_ready()):
+            return DIALOG
+        if entry.turn is Turn.PROBING:
+            return "Codex is checking the previous message. Please retry shortly."
         return ""
 
     def accept_text(self, entry, value, source_id, *, generation=None):
@@ -919,7 +995,7 @@ class Bot:
             entry.queued = None
             generation = entry.generation
             endpoint = entry.codex_endpoint
-            previous, entry.turn = entry.turn, Turn.UNKNOWN
+            previous, entry.turn = entry.turn, Turn.PROBING
             if pending.message_id:
                 self.probing[pending.message_id] = pending
 
@@ -997,7 +1073,7 @@ class Bot:
         def commit(args):
             nonlocal attempted
             with self.service.lock:
-                if (entry.queued is not pending or entry.turn is not Turn.WAITING
+                if (entry.queued is not pending or entry.turn not in (Turn.UNKNOWN, Turn.WAITING)
                         or self.blocked_locked(entry) or self.service.stopped.is_set()):
                     return None
                 result = _tmux(entry.origin, args)
@@ -1022,31 +1098,77 @@ class Bot:
     def answer_prompt(self, receipt, value, source_id, *, callback=False):
         prompt = receipt.prompt
         if prompt.kind == "native-permission":
+            if prompt.choices and value not in {"/" + key for key in prompt.choices}:
+                offered = " or ".join(prompt.choices.values())
+                action = {"/deny": "decline", "/allow": "approve"}.get(value)
+                hint = f"Use Codex to {action}." if action else "Use Codex for other decisions."
+                self.refuse(source_id, f"Codex offers only {offered} here. {hint}")
+                return
             if value not in {"/allow", "/deny"}:
                 self.refuse(source_id, "Permission dialog open. Tap Allow or Deny, or reply /allow or /deny.")
                 return
             value = value[1:]
-            if prompt.choices and value not in prompt.choices:
-                self.refuse(source_id, "Codex did not offer that decision. Use the button on the notice.")
-                return
         elif prompt.kind == "native-question":
-            if not callback:
-                self.refuse(source_id, "Question dialog open. Tap an option to answer Claude.")
-                return
-            value = prompt.choices[value]
+            if callback:
+                value = prompt.choices[value]
+            else:
+                reply = value.strip().casefold()
+                matches = [label for label in prompt.choices.values() if label.strip().casefold() == reply]
+                if len(matches) != 1:
+                    self.refuse(source_id, "Question dialog open. Tap an option or reply with its exact label.")
+                    return
+                value, = matches
         elif value.lstrip().startswith(("/", "!")) or len(value) > 1000:
             self.refuse(source_id, "Reply with a text answer to this question.")
             return
         entry = receipt.entry
-        fields = pane_fields(entry)
+        if not prompt.menu_ready():
+            fields = pane_fields(entry)
+            with self.service.lock:
+                valid = (fields is not None and entry.prompt is prompt
+                         and self.current_locked(entry, receipt.generation))
+                ok = valid and prompt.finish(value)
+                # The deadline can pass while probing tmux.
+                use_menu = not ok and prompt.menu_ready()
+                if valid and not use_menu:
+                    self.close_prompt_locked(entry, prompt, value if ok else None)
+            if not use_menu:
+                agent = AGENTS[entry.origin.agent]
+                self.say(f"Response sent to {agent}." if ok
+                         else f"{agent}'s prompt is no longer available. Check Screen. " + TERMINAL)
+                return
+        reason = self.answer_menu(receipt, value)
+        if reason:
+            self.refuse(source_id, reason)
+        else:
+            self.say("Response sent to Claude.")
+
+    @staticmethod
+    def close_prompt_locked(entry, prompt, value):
+        if value == "allow" and prompt.prior_question:
+            entry.prompt = prompt.prior_question
+            return
+        entry.generation += 1
+        entry.prompt = None
+        if value is not None:
+            entry.turn = Turn.BUSY
+
+    def answer_menu(self, receipt, value):
+        entry, prompt = receipt.entry, receipt.prompt
+        screen, raw = capture(entry)
+        digit = menu_keys(prompt, screen, raw).get(value)
+        if not digit or read_screen(entry) != screen:
+            return MENU_CHANGED
         with self.service.lock:
-            valid = (fields is not None and entry.prompt is prompt
-                     and self.current_locked(entry, receipt.generation))
-            ok = valid and prompt.finish(value)
-            if valid:
-                entry.generation += 1
-                entry.prompt = None
-                if ok:
-                    entry.turn = Turn.BUSY
-        agent = AGENTS[entry.origin.agent]
-        self.say(f"Response sent to {agent}." if ok else f"{agent}'s prompt is no longer available. " + TERMINAL)
+            if (not receipt.current_prompt() or not entry.prompt.menu_ready() or not self.has_entry_locked(entry)
+                    or entry.turn is not Turn.DIALOG or entry.prompt_overlap or self.service.stopped.is_set()):
+                return MENU_CHANGED
+            pane = screen.fields["pane_id"]
+            result = _tmux(entry.origin, _guarded_input(screen, f"send-keys -t {pane} {digit}"))
+            if result == b"changed\n":
+                return MENU_CHANGED
+            # A lost acknowledgement must not let another tap send a second key.
+            entry.prompt.finish()
+            ok = result == b"sent\n"
+            self.close_prompt_locked(entry, prompt, value if ok else None)
+            return "" if ok else UNCONFIRMED

@@ -63,6 +63,7 @@ class Origin:
 
 class Turn(Enum):
     UNKNOWN = auto()
+    PROBING = auto()
     BUSY = auto()
     WAITING = auto()
     DIALOG = auto()
@@ -96,6 +97,23 @@ class Prompt:
     choices: dict[str, str] = field(default_factory=dict, repr=False)
     message_id: int | None = None
     resolved: bool = False
+    # Only Claude menus with a verified original pane can outlive their hook.
+    pane: tuple | None = field(default=None, repr=False)
+    question: str = field(default="", repr=False)
+    permission_detail: str = field(default="", repr=False)
+    prior_question: Prompt | None = field(default=None, repr=False)
+
+    def menu_ready(self):
+        return self.pane is not None and time.monotonic() >= self.deadline
+
+    def answerable(self):
+        return self.pending() or self.menu_ready()
+
+    def covers(self, kind):
+        if kind == "permission" and self.kind == "native-question":
+            return self.menu_ready()
+        return ((kind, self.kind) in {("permission", "native-permission"), ("input", "native-input")}
+                and (self.queued or self.answerable()))
 
     def pending(self):
         if time.monotonic() >= self.deadline:
@@ -377,6 +395,9 @@ class Service:
         if kind == "resumed":
             # A local answer continues the same turn. A delayed report must not undo Stop.
             if entry.turn is Turn.DIALOG:
+                if entry.prompt and entry.prompt.menu_ready():
+                    entry.prompt.finish()
+                    entry.prompt = None
                 entry.turn = Turn.BUSY
             return
         entry.generation += 1
@@ -398,7 +419,7 @@ class Service:
                 bot.drop_locked(entry, DIALOG)
 
     def receive_events(self, listener):
-        from .notify import NOTICE_KINDS, question_notice
+        from .notify import ASK_PERMISSION, NOTICE_KINDS, question_notice
 
         while not self.stopped.is_set():
             try:
@@ -414,9 +435,11 @@ class Service:
                 if agent not in AGENTS or (kind not in SILENT_EVENTS and kind not in NOTICE_KINDS):
                     continue
                 choices = {}
+                question = ""
                 if kind == "native-question":
                     if not isinstance(detail, dict):
                         continue
+                    question = detail.get("question")
                     detail, options = question_notice(detail)
                     choices = {f"choice:{i}": label for i, label in enumerate(options)}
                 elif agent == "codex" and kind == "native-permission" and isinstance(detail, dict):
@@ -463,14 +486,18 @@ class Service:
                             entry.prompt_overlap = False
                         # The queued native notice already covers its companion dialog,
                         # even if the hook times out before the sender can reach it.
-                        if (controlled and entry.prompt and (entry.prompt.queued or entry.prompt.pending())
-                                and (kind, entry.prompt.kind) in {
-                                    ("permission", "native-permission"), ("input", "native-input"),
-                                }):
+                        if controlled and entry.prompt and entry.prompt.covers(kind):
                             peer.sendall(b"1")
                             continue
                         prompt = None
-                        if controlled:
+                        # Claude may ask for permission between a timed-out question
+                        # and its menu. Only that exact question shares the generation.
+                        prior = None
+                        if (controlled and kind == "native-permission" and entry.prompt
+                                and entry.prompt.kind == "native-question" and time.monotonic() >= entry.prompt.deadline
+                                and detail == entry.prompt.permission_detail):
+                            prior = entry.prompt
+                        if controlled and not prior:
                             self.advance_locked(entry, kind)
                         if controlled and entry.prompt:
                             # The Stop hook can beat the subscriber's resolution notice.
@@ -504,7 +531,11 @@ class Service:
                                 kind = "terminal-question"
                             else:
                                 peer.sendall(b"1")
-                                prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT, choices=choices)
+                                prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT,
+                                                choices=choices, prior_question=prior)
+                                if question:
+                                    prompt.question = question
+                                    prompt.permission_detail = ASK_PERMISSION + detail
                         try:
                             self.deliveries.put_nowait(
                                 (entry, agent, kind, detail, display_project, entry.generation, prompt)
@@ -519,7 +550,7 @@ class Service:
                     peer.sendall(b"1")
 
     def send_events(self):
-        from .telegram_control import Receipt
+        from .telegram_control import capture, menu_keys
 
         while True:
             job = self.deliveries.get()
@@ -530,6 +561,13 @@ class Service:
             try:
                 with suppress(OSError, ValueError, RecursionError):
                     can_reply = control and entry.control_marker and entry.origin.target
+                    if prompt and (prior := prompt.prior_question) and menu_keys(prior, *capture(entry)):
+                        with self.lock:
+                            bot = self.bots.get(entry.credentials[0])
+                            if entry.prompt is prompt and bot and bot.remembers_prompt_locked(entry, prior):
+                                prompt.finish()
+                                entry.prompt = prior
+                                continue
                     receipt = self.notice_receipt(entry, kind, *control) if can_reply else None
                     if prompt and prompt.resolved:
                         continue
@@ -547,28 +585,27 @@ class Service:
                         prompt.queued = False
                         if entry.prompt is prompt:
                             bot = self.bots.get(entry.credentials[0])
-                            if not (prompt.pending() and bot and any(
-                                isinstance(saved, Receipt) and saved.prompt is prompt
-                                and bot.current_locked(entry, saved.generation)
-                                for saved in bot.receipts.values()
-                            )):
+                            if not (prompt.answerable() and bot and bot.remembers_prompt_locked(entry, prompt)):
                                 prompt.finish()
-                                entry.prompt = None
+                                entry.prompt = prompt.prior_question
                 self.deliveries.task_done()
 
     def notice_receipt(self, entry, kind, generation, prompt):
-        from .telegram_control import Receipt, pane_fields
+        from .telegram_control import Receipt, pane_fields, pane_identity
 
         if kind in TERMINAL_PROMPTS:
-            live_pane = prompt is not None and entry.origin.target and pane_fields(entry) is not None
+            if prompt is None:
+                return None
+            fields = pane_fields(entry) if entry.origin.target else None
             with self.lock:
                 bot = self.bots.get(entry.credentials[0])
-                if prompt is None:
-                    return None
-                if (live_pane and bot and bot.connected and bot.current_locked(entry, generation)
-                        and entry.prompt is prompt and prompt.pending()):
-                    receipt = Receipt(entry, generation, prompt=prompt)
-                    return lambda message_id: bot.remember(message_id, receipt, notice=True)
+                receipt = Receipt(entry, generation, prompt=prompt)
+                if (fields and bot and bot.connected and bot.has_entry_locked(entry) and receipt.current_prompt()):
+                    if (entry.origin.agent == "claude" and entry.turn is Turn.DIALOG
+                            and kind in ("native-permission", "native-question")):
+                        prompt.pane = pane_identity(fields)
+                    if prompt.answerable():
+                        return lambda message_id: bot.remember(message_id, receipt, notice=True)
                 if entry.prompt is prompt:
                     prompt.finish()
             return None
@@ -585,9 +622,14 @@ class Service:
             with self.lock:
                 registrations = list(self.registrations.items())
                 for _, entry in registrations:
-                    if entry.prompt and time.monotonic() >= entry.prompt.deadline:
-                        entry.prompt.finish()
-                        if not entry.prompt.queued:
+                    prompt = entry.prompt
+                    if not prompt or prompt.peer.fileno() < 0:
+                        continue
+                    # A hook that disconnected early was cancelled. It must never
+                    # acquire menu access just because its deadline later passes.
+                    if time.monotonic() >= prompt.deadline or prompt.pane and not prompt.pending():
+                        prompt.finish()
+                        if not prompt.menu_ready() and (prompt.pane or not prompt.queued):
                             entry.prompt = None
             cache = {}
             for token, entry in registrations:

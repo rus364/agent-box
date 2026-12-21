@@ -157,13 +157,17 @@ reply to any part of the latest turn report or its screen to target that
 session. An unknown or stale reply never falls through to the selection.
 Older reports can still show the original pane while the bot remembers them.
 
+You can start the first turn from Telegram. The bot checks for an empty
+terminal editor or, for Codex Remote Control, an idle conversation on the
+private app-server. If it cannot verify the target, it tells you why.
 After a turn finishes or fails, the bot sends text immediately, whether the
 session is attached or detached. There is no preview, confirmation or
-five-minute deadline. The bot needs a turn event from the current session
-before it can accept text. Claude, Codex and MiniMax report a new turn through
-`UserPromptSubmit`. Antigravity uses `PreInvocation`. These events send no
-Telegram notice or prompt text. Text starting with `/` or `!` is reserved
-for commands. Send `/help` for the command list.
+five-minute deadline.
+
+Claude, Codex and MiniMax report a new turn through `UserPromptSubmit`.
+Antigravity uses `PreInvocation`. These events send no Telegram notice or
+prompt text. Text starting with `/` or `!` is reserved for commands.
+Send `/help` for the command list.
 
 During a turn the bot queues one message for that session. Tap **Cancel** on
 the acknowledgement to withdraw it. A new accepted message for the same
@@ -192,10 +196,11 @@ the next Stop. Switching conversations with `/resume` or `/new` cannot redirect 
 When Codex routes approvals to you, Telegram can answer command and file-change
 requests. Tap **Allow** or **Deny** on the notice, or reply `/allow` or `/deny`.
 The bot offers only the one-time decisions Codex lists for that request.
-Check the command or file paths and reason before approving. The buttons
-expire after 35 seconds including delivery time. If you answer in the terminal
-or the ChatGPT app first, the bot withdraws the buttons. A timeout leaves
-the Codex dialog open.
+If you reply with an unavailable decision, the bot names the available
+choice. Use Codex for other decisions. Check the command or file paths
+and reason before approving. The buttons expire after 35 seconds including
+delivery time. If you answer in the terminal or the ChatGPT app first, the
+bot withdraws the buttons. A timeout leaves the Codex dialog open.
 
 If the bot is starting or reconnecting when an approval arrives, the notice
 directs you to the terminal or the ChatGPT app. The same applies to permission
@@ -223,16 +228,26 @@ When a Claude permission notice offers **Allow** and **Deny**, tap a button
 or reply `/allow` or `/deny` to that notice. A native Claude MCP form requesting
 one unconstrained string can receive a text reply.
 
-For one single-choice Claude question, tap the option you want on its notice.
-Use **Screen** and answer in the terminal for multiple questions, multiple
-selections, an option named **Screen** or choices too large to show in full.
-Complex forms and sign-in also need the terminal.
+For one single-choice Claude question, tap an option or reply to the question
+notice with its exact label. The bot ignores capitalization and surrounding
+spaces. If several labels match, tap the button. Use **Screen** and answer in
+the terminal for multiple questions, multiple selections, an option named
+**Screen** or choices too large to show in full. Complex forms and sign-in
+also need the terminal.
 
-Claude waits up to 35 seconds for each supported request, including delivery
-time. A button can answer only the pending request on its original pane.
-After a timeout or cancellation, check **Screen** and respond in the terminal
-if needed. Use `agent-box attach`, `agent-box --host attach` or Herdr Desktop
-to return.
+Claude waits up to 35 seconds for a hook reply, including delivery time.
+After that, the same question and permission buttons and replies can still
+work. The bot checks the original pane for the question or permission menu
+and the numbered option. It sends only that digit. If the pane has changed
+or the option cannot be verified, check **Screen**. MCP text replies expire
+with the hook.
+
+Claude may ask for permission before showing the question menu. If you get
+a separate permission notice with the question and options, **Allow** opens
+the menu. Then answer on the original question notice. If the menu is already
+visible and the original buttons work, the bot skips the extra notice.
+Use `agent-box attach`, `agent-box --host attach` or Herdr Desktop to return
+to the terminal if needed.
 
 The Claude Code 2.1.353 probe confirmed that a `PreToolUse` hook matching
 `AskUserQuestion` can skip the terminal menu by returning
