@@ -39,7 +39,7 @@ from . import agy, migrations, networking
 from .paths import CONFIG_FILE
 from .usage_config import checked_layout
 from . import mcode
-from .external_config import API_EFFORTS, CLI_MODEL_DEFAULTS, ExternalProvider, parse_connections, valid_name
+from .external_config import API_EFFORTS, CLI_MODEL_DEFAULTS, ExternalProvider, parse_connections, valid_model, valid_name
 
 VERSION = migrations.GLOBAL_CONFIG.version
 SECRET_MODE = stat.S_IRUSR | stat.S_IWUSR
@@ -784,12 +784,13 @@ class ToolsConfig:
 TRACKER_PROVIDERS = ("vikunja", "jira", "github")
 #: Providers with an adapter; the rest are reserved names that tracker commands refuse.
 IMPLEMENTED_TRACKERS = ("vikunja", "jira", "github")
-AGENT_PROVIDERS = ("codex", "claude", "mcode", "agy")
+AGENT_PROVIDERS = ("codex", "claude", "mcode", "agy", "freehand")
 AGENT_EFFORTS = {
     "codex": ("default", "low", "medium", "high", "xhigh", "max", "ultra"),
     "mcode": mcode.EFFORTS,
     "claude": API_EFFORTS['claude'],
     "agy": agy.EFFORTS,
+    "freehand": API_EFFORTS["freehand"],
 }
 WORKFLOW_SKILLS = ("ab-setup", "ab-adopt", "ab-normalize", "ab-interview", "ab-plan", "ab-work", "ab-sync", "ab-review", "ab-pr", "ab-land")
 REVIEW_PRESETS = {"thorough": (2, 80), "balanced": (5, 200), "light": (10, 500)}
@@ -878,7 +879,7 @@ def model_entry(data):
         raise AgentBoxError("Managed Antigravity requires the scoped agent and does not support --mode")
     # Kept as written, not coerced: a wrong type must reach validate() at its path.
     return {"provider": data.get("provider", ""), "model": data.get("model", ""),
-            "effort": data.get("effort", "default" if data.get("provider") in ("mcode", "agy") else "medium"),
+            "effort": data.get("effort", "default" if data.get("provider") in ("mcode", "agy", "freehand") else "medium"),
             "speed": data.get("speed", "inherit"),
             "api_provider": data.get("api_provider", "")}
 
@@ -1233,6 +1234,8 @@ class WorkflowConfig:
                 continue
             if not isinstance(spec.get("model"), str) or not spec["model"].strip():
                 errors.append(f"{path}: model must be a nonempty string")
+            elif provider == "freehand" and not valid_model(spec["model"], provider):
+                errors.append(f"{path}: invalid Freehand model ID")
             elif provider == "agy":
                 if reason := agy.managed_model_error(spec["model"], external=bool(api)):
                     errors.append(f"{path}: {reason}")
@@ -1249,7 +1252,6 @@ class WorkflowConfig:
                 errors.append(f"{path}: invalid effort{detail}")
             if provider == "mcode" and isinstance(spec.get("model"), str):
                 if api:
-                    from .external_config import valid_model
                     if not valid_model(spec["model"], provider):
                         errors.append(f"{path}: invalid MiniMax model or variant")
                 elif reason := mcode.model_error(spec["model"], spec.get("effort")):

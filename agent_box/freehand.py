@@ -1,9 +1,10 @@
 """Launch policy for Freehand's shared native account and image-owned CLI."""
 
+from dataclasses import dataclass, replace
 import json
+import os
 import re
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 from . import agy, image_build, paths
 from .atomicio import read_shared_file
 from .errors import AgentBoxError, SharedFileConflict
-from .external_config import Endpoint, anthropic_base, valid_name
+from .external_config import FREEHAND_EFFORTS as EFFORTS, Endpoint, anthropic_base, valid_name
 from .mounts import inspected_bind_mounts, verify_mounted_object
 
 BINARY = "/usr/local/bin/freehand"
@@ -33,7 +34,6 @@ API_KEY_ENV = (
 )
 _VALUE_OPTIONS = {"--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--resume"}
 KEY_PREFIX = "AGENT_BOX_FREEHAND_KEY_"
-EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 
 def key_name(name):
@@ -55,12 +55,22 @@ def provider_key(name):
     return name in API_KEY_ENV or name == "ANTHROPIC_AUTH_TOKEN" or name.startswith(KEY_PREFIX)
 
 
+def keyed_connection(config, name):
+    # The rendered snapshot omits the calling Freehand connection's key.
+    # Retrieve only that name without putting it back into the snapshot.
+    spec = config.agents.external_apis[name]
+    if not spec.api_key and os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
+        return replace(spec, api_key=os.environ.get(key_name(name), ""))
+    return spec
+
+
 def bind_key(config, name, environment):
+    connection = keyed_connection(config, name)
     for key in list(environment):
         if provider_key(key):
             del environment[key]
     variable = key_name(name)
-    environment[variable] = config.agents.external_apis[name].api_key
+    environment[variable] = connection.api_key
     return variable
 
 
@@ -69,15 +79,24 @@ class ExternalRoute(Endpoint):
     provider: str = ""
 
 
+def endpoint_name(mcode_url, api_format, claude_url):
+    if mcode_url and api_format == "openai-completions":
+        return "mcode"
+    if claude_url:
+        return "claude"
+    return None
+
+
 def external_route(connection):
     """Share the selected endpoint's catalog and default, never another CLI's environment."""
     endpoint = connection.mcode
-    if endpoint.url and endpoint.api_format == "openai-completions":
+    selected = endpoint_name(endpoint.url, endpoint.api_format, connection.claude.url)
+    if selected == "mcode":
         provider = "openai-chat"
         base = endpoint.url.rstrip("/")
         if urlsplit(base).path.endswith("/chat/completions"):
             base = base.removesuffix("/chat/completions")
-    elif connection.claude.url:
+    elif selected == "claude":
         endpoint = connection.claude
         provider = "anthropic"
         base = anthropic_base(endpoint.url)
@@ -346,6 +365,11 @@ def check_local_mounts(*, require_state=False, mountinfo=Path("/proc/self/mounti
             raise AgentBoxError(STATE_UNAVAILABLE)
 
 
+def version_number(raw):
+    match = re.fullmatch(rb"(?:freehand(?:-ai)? )?v?(\d+\.\d+\.\d+)", raw.strip(), re.I)
+    return match[1].decode("ascii") if match else None
+
+
 def check_image(container=None, cwd=None, *, require_state=False):
     """Only a parsed version may appear in diagnostics, never arbitrary CLI output."""
     if container is None:
@@ -354,10 +378,9 @@ def check_image(container=None, cwd=None, *, require_state=False):
         raw, status, baseline = image_build.probe_cli(BINARY, container, cwd)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise AgentBoxError(f"Cannot check workspace Freehand. {ENABLE_HINT}") from None
-    match = re.fullmatch(rb"(?:freehand(?:-ai)? )?v?(\d+\.\d+\.\d+)", raw.strip(), re.I)
-    if status or not match:
+    version = version_number(raw)
+    if status or not version:
         raise AgentBoxError(f"Freehand is missing or failed its version check. {ENABLE_HINT}")
-    version = match[1].decode("ascii")
     if version != IMAGE_VERSION:
         raise AgentBoxError(f"Freehand version drift: found {version}, expected {IMAGE_VERSION}. {ENABLE_HINT}")
     return baseline

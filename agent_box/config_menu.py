@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_ENDPOINTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
-from . import api_models, speed
+from . import api_models, freehand, speed
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, agy_endpoint_base, cli_models, cli_settings, draft_agy_gateway, effective_model,
                               external_model_entry, http_endpoint, model_settings, valid_model, valid_name,
@@ -176,7 +176,7 @@ HELP = {
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
     "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. After selection, eligible matches use the session's native profile. Other routes use a managed process.",
-    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode, agy or configured external API names (prefix CLI names and unknown with @ for external APIs); values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
+    "workflow.balance.weights": "JSON object of vendor weights, for example {\"claude\": 3, \"codex\": 1}. Keys are codex, claude, mcode, agy, freehand or configured external API names (prefix CLI names and unknown with @ for external APIs); values are nonnegative whole numbers. Weighted mode needs a positive weight. Missing or zero weights stay fallbacks during balancing. Global only.",
     "workflow.merge_mode": "Finish parent work through a GitHub pull request or a local fast-forward into origin's default branch.",
     "workflow.scout": "Read-only scouts the coordinator dispatches for bounded questions, and the models they run.",
     "workflow.scout.limit": "Maximum number of concurrent read-only scouts, from 1 through 16.",
@@ -207,7 +207,7 @@ HELP = {
     "workflow.review.final_reviewer.effort": "Reasoning effort of the selected final reviewer.",
     "workflow.review.final_reviewer.speed": "Speed of the selected final reviewer.",
     "workflow.review.tiers": "Optional reviewer candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
-    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude, mcode, agy). Prefix external API names matching CLI names or unknown with @. The coordinator names the authors with --author on workflow inspect and review. Only configured lists are reordered. Pins and GitHub cloud review are unaffected.",
+    "workflow.review.other_vendor_first": "Run a reviewer from another vendor than the code's authors first, keeping list order within each group; the authors' own candidates stay as last fallbacks. A vendor is a candidate's external API name, else its CLI (codex, claude, mcode, agy, freehand). Prefix external API names matching CLI names or unknown with @. The coordinator names the authors with --author on workflow inspect and review. Only configured lists are reordered. Pins and GitHub cloud review are unaffected.",
     "workflow.review.policy": "Off skips workflow review. Auto triggers on file/line thresholds, sensitive paths, or the review label. Always requires review for every task and the complete parent diff. GitHub merge may still require independent approval.",
     "workflow.review.max_files": "Automatic-review threshold for changed file count. The Review preset action can set this together with max lines.",
     "workflow.review.max_lines": "Automatic-review threshold for changed line count. The Review preset action can set this together with max files.",
@@ -720,19 +720,26 @@ def effort_choices(model, vocabulary, current):
     return tuple(choices)
 
 
+def freehand_endpoint(connection):
+    mini = connection.get("mcode", {})
+    return freehand.endpoint_name(mini.get("url"), mini.get("api_format", MCODE_FORMATS[0]),
+                                  connection.get("claude", {}).get("url"))
+
+
 def candidate_efforts(spec, tree):
     """Efforts a candidate may request: its CLI's, narrowed by a configured API model's declaration."""
     provider, api, value = spec["provider"], spec.get("api_provider"), spec["effort"]
-    if not api or provider not in EXTERNAL_ENDPOINTS:
+    connection = tree["agents"]["external_apis"].get(api, {}) if api else {}
+    endpoint = freehand_endpoint(connection) if provider == "freehand" else provider
+    if not api or endpoint not in EXTERNAL_ENDPOINTS:
         if provider == "mcode" and spec["model"].partition("#")[0] == "minimax/MiniMax-M3":
             return tuple(dict.fromkeys(["default", value]))
         return tuple(dict.fromkeys([*AGENT_EFFORTS.get(provider, ()), value]))
-    connection = tree["agents"]["external_apis"].get(api, {})
     if provider == "agy" and draft_agy_gateway(connection):
         return ("default",)
     defaults = connection.get('model_defaults', {})
-    models = cli_models(connection.get('models', {}), provider, defaults)
-    model = model_settings(models, spec["model"], cli_settings(effective_model({}, defaults), provider))
+    models = cli_models(connection.get('models', {}), endpoint, defaults)
+    model = model_settings(models, spec["model"], cli_settings(effective_model({}, defaults), endpoint))
     levels = API_EFFORTS[provider]
     if provider == "mcode":
         if spec["model"].endswith("#none-thinking"):
@@ -1242,12 +1249,12 @@ def edit(config, *, project=None):
         if model_suggestions is None:
             model_suggestions = load_model_catalogs()
         current = (spec["provider"], spec.get("api_provider", ""), spec["model"]) if spec else None
-        apis = [(provider, '') for provider in AGENT_PROVIDERS]
+        apis = [(provider, '') for provider in AGENT_PROVIDERS if provider != 'freehand']
         apis += [(provider, name) for name, connection in draft['agents']['external_apis'].items()
                  for provider in AGENT_PROVIDERS
-                 if provider in EXTERNAL_ENDPOINTS and connection['enabled']
-                 and (connection[provider]['url'] or provider == 'agy' and draft_agy_gateway(connection))]
-        if current and current[:2] not in apis and current[0] in EXTERNAL_ENDPOINTS:
+                 if connection['enabled'] and (freehand_endpoint(connection) if provider == 'freehand' else
+                    connection[provider]['url'] or provider == 'agy' and draft_agy_gateway(connection))]
+        if current and current[:2] not in apis and current[0] in AGENT_PROVIDERS:
             # A deleted or disabled API stays editable by hand rather than silently moving the candidate.
             apis.insert(0, current[:2])
         from .agy import managed_model_error
@@ -1284,6 +1291,7 @@ def edit(config, *, project=None):
         rows += [row[3] + (' (current)' if row[:3] == current else '') for row in suggestions]
         details += [f'{model}: the saved ID, entered by hand; neither the {provider} CLI\'s model list nor a configured API lists it.'
                     if unlisted and number == 0
+                    else f'{model}: Freehand via the {api} connection.' if api and provider == 'freehand'
                     else f'{model}: configured under External APIs / {api} / {provider}, reached through that endpoint.' if api
                     else f'{model}: a suggested {provider} model, run through {api_source(provider, api)}.'
                     for number, (provider, api, model, _) in enumerate(suggestions)]

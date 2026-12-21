@@ -1,0 +1,155 @@
+"""Validate Freehand's live JSON Lines stream without consulting its editable session."""
+import io
+import json
+import re
+
+from . import freehand, role_tools
+from .freehand_gate import json_object, parse_command
+from .provider_runner import (HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events,
+                              note_tool_issue, response_metadata, tool_failure_reason)
+
+
+_HTTP = re.compile(r"^(?:error:\s*)?(?:HTTP(?: error)?|API error|error code|status code)[: ]+(\d{3})\b", re.I)
+
+
+def _rejection(status, exit_code, summary, stderr):
+    codes = {int(match[1]) for line in [summary, *stderr.splitlines()] if (match := _HTTP.match(line))}
+    if status == "error" and exit_code == 2 and codes <= {401, 403}:
+        return "authentication"
+    if status == "stopped_usage_limit" and exit_code == 1 and codes <= {429}:
+        return "quota"
+    if status == "error" and exit_code == 1 and len(codes) == 1:
+        return HTTP_REJECTIONS.get(codes.pop())
+    return None
+
+
+def _event(line):
+    try:
+        return json_object(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        invalid("stream", "invalid Freehand JSON event")
+
+
+def _confirmed(receipts, name, args, output):
+    try:
+        digest, evidence = json.loads(receipts.readline())
+        if digest != role_tools.call_digest(name, args):
+            return False
+        if evidence is None:
+            return True
+        # Freehand can render MCP text directly or inside a JSON envelope.
+        text = evidence.strip()
+        return bool(text) and (text in output or any(json.dumps(text, ensure_ascii=ascii_only)[1:-1] in output
+                                                    for ascii_only in (True, False)))
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None,
+                  diagnostics_only=False):
+    private = cwd.parent
+    replies = private / "freehand-replies"
+    try:
+        with (role_tools.open_private_file(replies) if not diagnostics_only and replies.exists()
+              else io.BytesIO()) as receipts:
+            return _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipts,
+                          on_denied_report, diagnostics_only)
+    except OSError:
+        invalid("stream", "cannot verify Freehand tool receipts")
+
+
+def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipts, on_denied_report, diagnostics_only):
+    session = active = result = None
+    calls = tools = 0
+    activity = False
+    try:
+        for event in json_events(stream, 6 * RESPONSE_LIMIT + 65536, decode=_event):
+            kind = event.get("type")
+            if not isinstance(kind, str) or not kind or result is not None:
+                invalid("stream", "invalid event or data after Freehand result")
+            if session is None:
+                identifier = event.get("id")
+                if (kind != "session" or type(event.get("schema")) is not int or event["schema"] != 1
+                        or event.get("resumed") is not False or event.get("version") != freehand.IMAGE_VERSION
+                        or not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", identifier)
+                        or event.get("path") != str(private / "profile" / "sessions" / identifier)):
+                    invalid("stream", "Freehand did not open a fresh private session")
+                session = event["path"]
+            elif kind == "session":
+                invalid("stream", "repeated Freehand session")
+            elif kind == "result":
+                result = event
+            elif kind == "model_call":
+                if type(event.get("turn")) is not int or event["turn"] < 0 or active is not None:
+                    invalid("stream", "invalid Freehand model call")
+                calls += 1
+            elif kind == "tool_start":
+                if active is not None or not calls:
+                    invalid("stream", "unmatched Freehand tool start")
+                tools += 1
+                args = event.get("args")
+                try:
+                    if event.get("name") != "bash" or not isinstance(args, dict):
+                        raise ValueError
+                    active = parse_command(args.get("command"), allowed)
+                except (ValueError, RecursionError):
+                    note_tool_issue(metadata, "out_of_scope", "bash")
+                    active = (None, None)
+            elif kind == "tool_end":
+                output = event.get("result")
+                if active is None or event.get("name") != "bash" or not isinstance(output, str):
+                    invalid("stream", "unmatched Freehand tool result")
+                name, args = active
+                if output.startswith("bash: blocked by hook:"):
+                    note_tool_issue(metadata, "permission_denied", name)
+                elif (not output.strip() or output.startswith("bash: ")
+                      or name and not diagnostics_only and not _confirmed(receipts, name, args, output)):
+                    note_tool_issue(metadata, "operation_failed", name)
+                active = None
+            elif kind in ("error", "fatal") or kind.startswith("tool") or (
+                    "delta" in event and not isinstance(event["delta"], str)):
+                invalid("stream", "unexpected Freehand error, tool or malformed delta")
+            else:
+                # Context edits, deltas and other activity cannot establish
+                # that a subsequent error rejected the initial request.
+                activity = True
+    finally:
+        if active is not None:
+            note_tool_issue(metadata, "operation_incomplete", active[0])
+    if diagnostics_only:
+        return
+    if result is None or result.get("session") != session or result.get("model") != model:
+        invalid("stream", "missing Freehand result or mismatched session or model")
+    summary, status, usage = result.get("summary"), result.get("status"), result.get("usage")
+    if not isinstance(summary, str) or not isinstance(status, str) or not isinstance(usage, dict):
+        invalid("envelope", "malformed Freehand result")
+    counters = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")
+    if any(type(usage.get(key)) is not int or usage[key] < 0 for key in (*counters, "model_calls", "tool_calls")):
+        invalid("envelope", "invalid Freehand usage counters")
+    metadata.update(response_source="stdout.result.summary", **response_metadata({"usage": {
+        "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
+        "cached_input_tokens": usage["cached_tokens"], "cache_write_input_tokens": usage["cache_write_tokens"],
+    }}))
+    if (private / "tool-failed").exists() or receipts.read(1) or bool(tools) != (private / "tool-called").exists():
+        note_tool_issue(metadata, "operation_failed")
+    if metadata.get("provider_tool_issues"):
+        if on_denied_report and not exit_code:
+            on_denied_report(summary)
+        raise ProviderFailure("Freehand reported a denied or incomplete operation. Inspect effects", "denied",
+                              reason=tool_failure_reason(metadata))
+    if usage["model_calls"] != calls or usage["tool_calls"] != tools:
+        invalid("stream", "Freehand usage does not match the event stream")
+    if exit_code or status != "done":
+        if exit_code in (129, 130, 137, 143):
+            raise ProviderFailure("Freehand was interrupted", "interrupted")
+        initial = not tools and not activity and calls <= 1 and not any(usage[key] for key in counters)
+        if initial and (category := _rejection(status, exit_code, summary, stderr)):
+            raise ProviderFailure(f"Freehand rejected the initial request ({category})", category,
+                                  stage="initial-rejection")
+        raise ProviderFailure(f"Freehand failed (exit {exit_code})")
+    if not calls or not summary.strip() or result.get("error"):
+        invalid("response", "incomplete Freehand response")
+    try:
+        return summary.encode("utf-8")
+    except UnicodeEncodeError:
+        invalid("response", "invalid Freehand text")

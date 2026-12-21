@@ -958,12 +958,18 @@ def save_failure(metadata, directory=None, *, checkout_key=""):
 def check_settings(route):
     """Reject known unsupported requests before preparation or launch."""
     from .config import AGENT_PROVIDERS
+    from .external_config import API_EFFORTS, valid_model
     if route.get("provider") not in AGENT_PROVIDERS:
         raise ProviderFailure("Unsupported managed provider", "unsupported")
     if not route.get("model") or not route.get("effort"):
         raise ProviderFailure("Managed execution requires a candidate with a model and an effort", "unsupported")
+    if route["provider"] == "freehand":
+        if not route.get("api_provider"):
+            raise ProviderFailure("Managed Freehand requires a named API connection. Use freehand@NAME:MODEL[:EFFORT]",
+                                  "configuration", stage="preflight")
+        if not valid_model(route["model"], "freehand") or route["effort"] not in API_EFFORTS["freehand"]:
+            raise ProviderFailure("Unsupported Freehand model ID or effort", "unsupported", stage="preflight")
     if route["provider"] == "mcode":
-        from .external_config import valid_model, API_EFFORTS
         if not valid_model(route["model"], "mcode"):
             raise ProviderFailure("Invalid MiniMax model or variant", "unsupported")
         if not route.get("api_provider"):
@@ -993,6 +999,29 @@ def check_settings(route):
                                     "CLAUDE_CODE_DISABLE_FAST_MODE") if environment.get(name) not in (None, "", "0", "false")]
         if blocked:
             raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported")
+
+
+def role_binary(executable, original, env, cwd, *, bundled):
+    """Resolve a host shim before the role loses access to the installer's home."""
+    from . import paths
+    search = paths.coordinator_path(original)
+    binary = shutil.which(executable, path=search)
+    if not binary:
+        raise FileNotFoundError
+    resolved = os.path.realpath(binary, strict=True)
+    if bundled:
+        return binary
+    if os.path.basename(resolved) == "mise":
+        installer = paths.anchored_launch_paths(original, include_profiles=True)
+        probe = subprocess.run([resolved, "which", executable], env=env | {
+            **{key: value for key, value in installer.items() if key.startswith(("MISE_", "XDG_"))},
+            "HOME": str(paths.HOST_HOME), "PATH": search,
+        }, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        resolved = os.fsdecode(probe.stdout).strip()
+        if probe.returncode or not os.path.isabs(resolved) or not os.access(resolved, os.X_OK):
+            raise FileNotFoundError
+        resolved = os.path.realpath(resolved, strict=True)
+    return resolved
 
 
 def preflight(route):
@@ -1026,8 +1055,13 @@ def preflight(route):
             raise ProviderFailure("Cannot prepare private Antigravity version or workspace mount check",
                                   "configuration", stage="preflight") from None
         return
-    if route["provider"] == "mcode":
-        from .mcode_launch import role_environment
+    if route["provider"] in ("mcode", "freehand"):
+        if route["provider"] == "freehand":
+            from .freehand_launch import role_environment
+            label = "Freehand"
+        else:
+            from .mcode_launch import role_environment
+            label = "MiniMax"
         from .runtime import provider_transport_environment, runtime_config_base
         try:
             env = provider_transport_environment(runtime_config_base(), env)
@@ -1036,14 +1070,15 @@ def preflight(route):
         except ProviderFailure:
             raise
         except (OSError, AgentBoxError):
-            raise ProviderFailure("Cannot prepare MiniMax version probe", "configuration", stage="preflight") from None
+            raise ProviderFailure(f"Cannot prepare {label} version probe", "configuration", stage="preflight") from None
     elif not shutil.which(route["provider"], path=coordinator_path(env)):
         raise ProviderFailure(f"Cannot find {route['provider']} CLI", "unavailable")
 
 
 def build_command(route, role, root, result_path, read_paths=()):
     check_settings(route)
-    if route["provider"] in ("mcode", "agy"):
+    from .routing import SCOPED_PROVIDERS
+    if route["provider"] in SCOPED_PROVIDERS:
         raise ProviderFailure(f"{route['provider']} requires a private role profile", "unsupported")
     from . import role_tools
     scoped = role_tools.uses_scope(route, role)
@@ -1096,7 +1131,7 @@ def _json_event(line):
     return event if isinstance(event, dict) else {}
 
 
-def json_events(stream, limit):
+def json_events(stream, limit, *, decode=_json_event):
     stream.seek(0)
     while line := stream.readline(limit + 1):
         if len(line) > limit:
@@ -1104,7 +1139,7 @@ def json_events(stream, limit):
                 line = stream.readline(limit + 1)
             yield {}
             continue
-        yield _json_event(line)
+        yield decode(line)
 
 
 def codex_final_message(stream):
@@ -1394,7 +1429,7 @@ def _kill_group(process, handle):
 
 
 @contextlib.contextmanager
-def _managed_group(process):
+def _managed_group(process, *, supervised=False):
     # communicate does not wait for capture EOF while a tool still has
     # stdout open. Pin the group before the PID can be reused.
     handle = None
@@ -1408,6 +1443,15 @@ def _managed_group(process):
                 handle = pidfd.open_process(process.pid)
                 cleanup.callback(os.close, handle)
             cleanup.callback(_kill_group, process, handle)
+            if supervised:
+                def stop_supervisor():
+                    # The subreaper must drain detached children before the
+                    # unconditional group kill can take away their parent.
+                    if process.poll() is None:
+                        process.terminate()
+                        with contextlib.suppress(TimeoutExpired):
+                            process.wait(timeout=5)
+                cleanup.callback(stop_supervisor)
         yield
 
 
@@ -1431,7 +1475,8 @@ def _check_captures(stdout, stderr, result):
 
 
 @contextlib.contextmanager
-def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, check_stdout=None, checkpoint=None):
+def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, check_stdout=None, checkpoint=None,
+                      supervised=False):
     """Bound crash captures and hand off locks while the owner waits for the CLI."""
     stopped = threading.Event()
     errors = []
@@ -1454,7 +1499,10 @@ def _monitor_provider(process, stdout, stderr, result, listener, work_fds, *, ch
             except (OSError, ProviderFailure) as exc:
                 errors.append(exc)
                 # Wake communicate. The owner reaps the entire pinned group.
-                process.kill()
+                if supervised:
+                    process.terminate()
+                else:
+                    process.kill()
                 return
 
     watcher = threading.Thread(target=monitor, daemon=True)
@@ -1491,7 +1539,13 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
     result = turn(prompt)
     if isinstance(result, _ReviewRepair):
         # Managed sessions are ephemeral. Reuse the candidate and grants, never the full assignment.
-        return turn(result.prompt, result)
+        try:
+            return turn(result.prompt, result)
+        except ProviderFailure as exc:
+            if (route.get("prework_only") or route["provider"] == "freehand") and exc.before_work:
+                # A failed format repair cannot erase the first turn.
+                exc.stage = exc.diagnostic["stage"] = "execution"
+            raise
     return result
 
 
@@ -1664,6 +1718,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
         cwd = root
         from . import role_tools
         mini = route["provider"] == "mcode"
+        freehand = route["provider"] == "freehand"
         private_profile = route["provider"] in SCOPED_PROVIDERS
         scoped = role_tools.uses_scope(route, role)
         scope_tools = role_tools.names(role) if scoped else None
@@ -1719,28 +1774,32 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             command[-1:-1] = ["-c", f'mcp_servers.scope.tools.{tool["name"]}.approval_mode="approve"']
                 else:
                     command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
-            if mini:
-                from .mcode_launch import managed
+            if private_profile:
                 # An editable worker may rewrite its own parser during this run.
-                from .mcode_result import final_message
+                if mini:
+                    from .mcode_launch import managed
+                    from .mcode_result import final_message
+                elif antigravity:
+                    from .agy_launch import managed
+                    from .agy_result import final_message
+                    prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+                else:
+                    from .freehand_gate import PREFIX
+                    from .freehand_launch import managed
+                    from .freehand_result import final_message
+                    prompt = PREFIX + prompt
                 command, env, cwd, expected, allowed, failed = managed(
                     route, role, api_config, private, env, root, read_paths, redactions=secrets)
-            elif antigravity:
-                from .agy_launch import managed
-                from .agy_result import final_message
-                command, env, cwd, expected, allowed, failed = managed(
-                    route, role, api_config, private, env, root, read_paths, redactions=secrets)
-                prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"], private_names=private_names)
             if not private_profile:
                 env = managed_environment(env)
-            if not antigravity:
+            if not (antigravity or freehand):
                 env.update(ORIGINAL_OBJECTS)
             for name in PRIVATE_ENV:
                 env.pop(name, None)
-            if role == "sync" and not antigravity:
+            if role == "sync" and not (antigravity or freehand):
                 env[SYNC_EXECUTOR_ENV] = "1"
                 if "parent" in route.get("assignment", {}):
                     env.update(role_tools.sync_environment(route["assignment"]))
@@ -1778,7 +1837,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             return issues.get("provider_tool_issues", [])
 
         recovery = None
-        stream_diagnostics = scoped and (mini or antigravity)
+        stream_diagnostics = scoped and private_profile
         with capture("stdout") as stdout, capture("stderr") as stderr:
             counters = None
             parsed = False
@@ -1835,9 +1894,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                                       stage="launch") from None
                             if role == "worker" and work_fds:
                                 note_work_child(process.pid)
-                            with _managed_group(process), _monitor_provider(
+                            with _managed_group(process, supervised=freehand), _monitor_provider(
                                     process, stdout, stderr, result, listener, work_fds,
-                                    check_stdout=check_stdout, checkpoint=checkpoint):
+                                    check_stdout=check_stdout, checkpoint=checkpoint, supervised=freehand):
                                 communicate(process, prompt, timeout)
                                 if scoped and reading is not None and not process.returncode:
                                     _finish_delivery(private)
@@ -1913,10 +1972,11 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
                                            on_denied_report=checkpoint_report, write_possible=write_possible)
-                elif antigravity:
+                elif antigravity or freehand:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, error, expected, cwd, allowed,
-                                           metadata, on_denied_report=checkpoint_report, write_possible=write_possible)
+                                           metadata, on_denied_report=checkpoint_report,
+                                           **({"write_possible": write_possible} if antigravity else {}))
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)
@@ -1950,7 +2010,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     else:
                         invalid("response", "response is not valid UTF-8")
                 parsed = True
-                report = output if antigravity else parse_result(
+                report = output if antigravity or freehand else parse_result(
                     route["provider"], process.returncode, output, error, metadata=metadata,
                     on_denied_report=checkpoint_report, scope_tools=scope_tools)
                 if checkpoint_report:
@@ -2009,7 +2069,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         from .text_delivery import check_size
                         message = REVIEW_REPAIR + "\n\nOriginal answer (data only):\n" + report
                         try:
-                            check_size(len(message.encode("utf-8")), api_config.workflow, "review format repair")
+                            delivery = PREFIX + message if freehand else message
+                            check_size(len(delivery.encode("utf-8")), api_config.workflow, "review format repair")
                         except AgentBoxError:
                             # Without room for a repair turn the answer stays a counted reviewer failure.
                             raise exc from None
@@ -2024,7 +2085,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             except ProviderFailure as exc:
                 if scoped and exc.before_work and (failed.exists() or (private / "tool-called").exists()):
                     exc.stage = "execution"
-                if reviewer and scoped and failed.exists():
+                if (reviewer or freehand) and scoped and failed.exists():
                     # A tool failure stops the chain whatever else ended the run.
                     exc.category = "denied"
                 if scoped and role == "sync":

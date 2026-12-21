@@ -12,7 +12,9 @@ from .sessions import SESSION_ENV
 
 EFFORTS = ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 MCODE_FORMATS = ('openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai')
-API_EFFORTS = {'mcode': ('default', 'low', 'medium', 'high', 'xhigh'), 'codex': EFFORTS,
+FREEHAND_EFFORTS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
+API_EFFORTS = {'freehand': ('default', *FREEHAND_EFFORTS),
+               'mcode': ('default', 'low', 'medium', 'high', 'xhigh'), 'codex': EFFORTS,
                'claude': ('default', 'low', 'medium', 'high', 'xhigh', 'max'), 'agy': agy.EXTERNAL_EFFORTS}
 CODEX_OWNED_CONFIG = {'model', 'model_provider', 'model_providers', 'model_catalog_json',
                       'forced_login_method', 'cli_auth_credentials_store', 'chatgpt_base_url',
@@ -551,9 +553,18 @@ def validate_connections(config):
         # A malformed name is WorkflowConfig.validate's error to report, not a lookup to crash on.
         connection = config.agents.external_apis.get(api) if isinstance(api, str) else None
         model = candidate.get("model")
-        if (connection and isinstance(cli, str) and cli in CLI_MODEL_DEFAULTS
+        if (connection and isinstance(cli, str) and cli in API_EFFORTS
                 and isinstance(model, str) and model.strip()):
-            error = model_effort_error(getattr(connection, cli), model, cli, candidate.get("effort"))
+            if cli == "freehand":
+                from .freehand import external_route
+                try:
+                    endpoint = external_route(connection)
+                except AgentBoxError as exc:
+                    errors.append(f'{path}: {exc}')
+                    continue
+            else:
+                endpoint = getattr(connection, cli)
+            error = model_effort_error(endpoint, model, cli, candidate.get("effort"))
             if error:
                 errors.append(f'{path}: {error}')
     return errors

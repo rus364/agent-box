@@ -185,13 +185,15 @@ class ExternalConfigTests(unittest.TestCase):
         for index, part in enumerate(path):
             prefix += [*menu_tests.select(part, path[:index]), *(['\n'] if index < len(path) - 1 else [])]
         save = ['\x1b'] * 2 + [curses.KEY_END, curses.KEY_UP, '\n']
-        external = sum(map(len, menu_tests.BUNDLED_MODELS.values()))
-        keys = [*prefix, '\n', '\n', curses.KEY_HOME, *[curses.KEY_DOWN] * (len(menu_tests.BUNDLED_MODELS) + 2 + external), '\n', '\x1b', *save]
-        edited, screen = menu_tests.ConfigMenuTests().edit(config, keys, project={})
-        self.assertEqual(edited.project['workflow']['scout']['models'],
-                         [{'provider': 'codex', 'model': model, 'effort': 'medium', 'speed': 'inherit', 'api_provider': 'deepseek'}])
-        self.assertIn(model + ' [codex]', screen.drawn)
-        self.assertIn(model + f' [codex@deepseek: {model}]', screen.drawn)
+        for cli_name, effort in (('codex', 'medium'), ('freehand', 'default')):
+            label = f'[{cli_name}@deepseek: {model}]'
+            keys = [*prefix, '\n', '\n', *label, '\n', '\x1b', *save]
+            edited, screen = menu_tests.ConfigMenuTests().edit(config, keys, project={})
+            self.assertEqual(edited.project['workflow']['scout']['models'],
+                             [dict(provider=cli_name, model=model, effort=effort, speed='inherit', api_provider='deepseek')])
+            self.assertIn(model + ' [codex]', screen.drawn)
+            self.assertIn(model + ' ' + label, screen.drawn)
+            self.assertNotIn('Enter a custom model ID... [freehand]', screen.drawn)
         reset, _ = menu_tests.ConfigMenuTests().edit(config, [*prefix, 'r', *save], project=edited.project)
         self.assertEqual(reset.project, {})
         copied, _ = menu_tests.ConfigMenuTests().edit(config, [*prefix, 'g', *save], project=edited.project)
@@ -305,7 +307,8 @@ class ExternalConfigTests(unittest.TestCase):
                 value = edited.config.to_dict()
                 for part in path:
                     value = value[part]
-                self.assertEqual(value, [{'provider': 'claude', 'model': 'external-large', 'effort': 'medium',
+                # The last suggestion is the connection's Freehand route, which leaves effort to Freehand.
+                self.assertEqual(value, [{'provider': 'freehand', 'model': 'external-large', 'effort': 'default',
                                           'speed': 'inherit', 'api_provider': 'deepseek'}])
                 self.assertEqual(len(edited.config.workflow.candidates()), 1)
                 self.assertNotIn('private-api-key', '\n'.join(screen.drawn))

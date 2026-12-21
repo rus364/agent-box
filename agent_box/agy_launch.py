@@ -2,14 +2,13 @@
 import contextlib
 import json
 import os
-import shutil
 import stat
 import subprocess
 
 from . import agy, paths
 from .atomicio import atomic_write_bytes, atomic_write_json, parse_shared_json
 from .errors import AgentBoxError
-from .provider_runner import ProviderFailure
+from .provider_runner import ProviderFailure, role_binary
 from .workflow_state import open_directory
 
 
@@ -44,25 +43,7 @@ def role_environment(private, original, config, *, bundled, external=False):
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     minimum = ".".join(map(str, agy.MIN_VERSION))
     try:
-        search = paths.coordinator_path(original)
-        binary = shutil.which(executable, path=search)
-        if not binary:
-            raise FileNotFoundError
-        resolved = os.path.realpath(binary, strict=True)
-        if not bundled and os.path.basename(resolved) == "mise":
-            # The shim resolves via the original installer locations. The
-            # role itself must never inherit those paths or a user's config.
-            installer = paths.anchored_launch_paths(original, include_profiles=True)
-            probe = _probe([resolved, "which", "agy"], env | {
-                **{key: value for key, value in installer.items() if key.startswith(("MISE_", "XDG_"))},
-                "HOME": str(paths.HOST_HOME), "PATH": search,
-            }, cwd)
-            resolved = os.fsdecode(probe.stdout).strip()
-            if probe.returncode or not os.path.isabs(resolved) or not os.access(resolved, os.X_OK):
-                raise FileNotFoundError
-            binary = os.path.realpath(resolved, strict=True)
-        elif not bundled:
-            binary = resolved
+        binary = role_binary(executable, original, env, cwd, bundled=bundled)
         probe = _probe([binary, "--version"], env, cwd)
         version = agy.version_tuple(os.fsdecode(probe.stdout).strip())
         if probe.returncode == 0 and version is not None and version >= agy.MIN_VERSION:

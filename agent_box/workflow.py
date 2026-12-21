@@ -1847,7 +1847,7 @@ def review_descriptor(identity, task, fingerprint, round_id, final_review=None):
             **({"final_reviewer": final_review["reviewer"], "review_stage": final_review["stage"]} if final_review else {})}
 
 
-AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude, mcode, agy or an "
+AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude, mcode, agy, freehand or an "
                "agents.external_apis name, prefix CLI names and unknown with @ for external APIs), or --author unknown")
 
 
@@ -1881,16 +1881,23 @@ def authors_missing(config, authors):
 def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None):
     """Consume one launch choice, with ordered fallbacks bound to their APIs."""
     models = ([final_reviewer] if final_reviewer is not None else config.workflow.models_for(role, tier, authors)[1])
-    # Every role reserves headroom in applicable subscription windows;
-    # external API candidates have no subscription usage to read.
+    # A missing binary must not turn an unconfigured billing source into
+    # an availability fallback or trigger a subscription usage lookup.
+    from .provider_runner import check_settings
+    for spec in models:
+        if spec["provider"] == "freehand" and not spec.get("api_provider"):
+            check_settings(spec)
+    # External API candidates have no subscription usage to read.
     subscribed = {spec["provider"] for spec in models if not spec.get("api_provider")}
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
     from .external_launch import builtin_environment, check_model_effort
     from .agy_launch import binary_name as agy_binary
+    from .freehand_launch import binary_name as freehand_binary
     search = coordinator_path(builtin_environment(os.environ))
+    binaries = {"agy": agy_binary(), "freehand": freehand_binary()}
     result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
                     available=[p for p in AGENT_PROVIDERS
-                               if shutil.which(agy_binary() if p == "agy" else mcode.managed_binary(p), path=search)],
+                               if shutil.which(binaries.get(p, mcode.managed_binary(p)), path=search)],
                     **({"unavailable_reviewer": unavailable_reviewer} if unavailable_reviewer is not None else {}),
                     **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}))
     for candidate in [result, *result["fallbacks"]]:
@@ -1917,17 +1924,26 @@ class NoSyncProvider(ProviderFailures):
     """Every attempted candidate failed before it could write tracker tasks."""
 
 
+def prompt_overhead(candidates):
+    if any(item["provider"] == "freehand" for item in candidates):
+        from .freehand_gate import PREFIX
+        return len(PREFIX.encode("utf-8"))
+    return 0
+
+
 def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignment=None):
     """Check every possible delivery before reserving a round or recording possible writes."""
     from .role_tools import role_prompt, uses_scope
     from .text_delivery import check_size
     pages_only = (assignment or {}).get("pages_only")
     check_size(len(prompt.encode("utf-8")), config, f"{role} assignment")
-    for candidate in [selected, *selected["fallbacks"]]:
+    candidates = [selected, *selected["fallbacks"]]
+    for candidate in candidates:
         if uses_scope(candidate, role, assignment):
             base = read_paths[0] if pages_only else root
             scoped = role_prompt(role, base, prompt, assignment)
-            check_size(len(scoped.encode("utf-8")), config, f"{candidate['provider']} {role} assignment")
+            check_size(len(scoped.encode("utf-8")) + prompt_overhead(candidates),
+                       config, f"{candidate['provider']} {role} assignment")
             return scoped
 
 
@@ -1936,6 +1952,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     failures = []
     candidates = [selected, *selected["fallbacks"]]
+    prework_only = selected.get("prework_only") or any(c["provider"] == "freehand" for c in candidates)
     # Requiring evidence delivery does not change the retry policy for
     # read-only reviews on an ordinary Codex / Claude list.
     strict = (scoped_prompt is not None if role != "reviewer" else
@@ -1949,6 +1966,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             # The same grant applies before and after every provider switch.
             if scoped_prompt is not None:
                 candidate = dict(candidate, scope_required=True, assignment=assignment or {})
+                if prework_only:
+                    candidate["prework_only"] = True
             delivery = scoped_prompt if scoped_prompt is not None else prompt
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
@@ -1960,7 +1979,13 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             failures.append({"provider": candidate["provider"],
                              **({"api_provider": candidate["api_provider"]} if candidate.get("api_provider") else {}),
                              "category": exc.category, **exc.diagnostic})
-            if role == "reviewer":
+            if prework_only and not exc.before_work and exc.category != "interrupted":
+                # Even read-only retries need positive evidence of rejection
+                # before a Freehand assignment can change providers.
+                failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
+                raise failure(f"Managed {role} failed ({exc.category}) without a confirmed pre-work rejection. "
+                              "No provider fallback", failures) from None
+            if role == "reviewer" and not prework_only:
                 # A read-only reviewer can switch even after starting work, with the same evidence grants.
                 if exc.category in REVIEW_UNAVAILABLE:
                     continue
@@ -2025,6 +2050,8 @@ def managed_review_route(selected):
     if not candidates:
         raise AgentBoxError("No managed review route can start: " + json.dumps(failures))
     route = {**candidates[0], "fallbacks": candidates[1:]}
+    if selected.get("prework_only") or any(f["provider"] == "freehand" for f in failures):
+        route["prework_only"] = True
     if selected.get("scope_required") or any(f["provider"] in SCOPED_PROVIDERS for f in failures):
         route["scope_required"] = True
     return route, failures
@@ -2882,7 +2909,7 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Grant a file or directory to workers (forces managed execution even with --native). End new directories with /. Repeat or use . for project-wide work. Required for MiniMax and Antigravity")
+                             help="Grant a file or directory to workers (forces managed execution even with --native). End new directories with /. Repeat or use . for project-wide work. Required for MiniMax, Antigravity and Freehand")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when this session's installed profile runs exactly that model; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -2899,7 +2926,7 @@ def parser():
                 "Optional UTF-8 English note on what the tracker lacks: risks and validation limits. Keep it outside the working tree"))
         if name in ("inspect", "review"):
             cmd.add_argument("--author", nargs="+", metavar="VENDOR", help=(
-                "Vendors that wrote the reviewed code: codex, claude, mcode, agy, an agents.external_apis name, or unknown. "
+                "Vendors that wrote the reviewed code: codex, claude, mcode, agy, freehand, an agents.external_apis name, or unknown. "
                 "Prefix external API names matching CLI names or unknown with @. Required with workflow.review.other_vendor_first to order reviewer candidates"))
         if name == "review":
             mode = cmd.add_mutually_exclusive_group()
@@ -3293,8 +3320,8 @@ def native_list_limitation(role, models):
     providers = {candidate["provider"] for candidate in models}
     if role == "worker" and (scoped := providers & SCOPED_PROVIDERS):
         return f"Worker lists containing {' or '.join(sorted(scoped))} require managed --write-path grants"
-    if "agy" in providers:
-        return "Candidate lists containing agy require managed scope tools"
+    if managed := providers & {"agy", "freehand"}:
+        return f"Candidate lists containing {' or '.join(sorted(managed))} require managed scope tools"
     return None
 
 
@@ -3328,7 +3355,7 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
         route = {"mode": "native", "models": path}
         session = provider or session_provider()
         if session in SCOPED_PROVIDERS:
-            cli = "Antigravity" if session == "agy" else "MiniMax"
+            cli = MANAGED_SESSION_LABELS[session]
             route["native_limitation"] = f"Configure a managed reviewer for {cli} sessions"
         if session == "codex":
             if installed_project_reviewer():
@@ -3375,6 +3402,9 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
 
 SESSION_PROVIDER_HELP = ("Session CLI for --native (auto-detected when omitted). "
                          "Ignored on launches without --native")
+
+
+MANAGED_SESSION_LABELS = {"agy": "Antigravity", "mcode": "MiniMax", "freehand": "Freehand"}
 
 
 def session_provider():
@@ -3583,11 +3613,13 @@ def _delegate(args, root, binding, adapter, config, task):
             item["provider"] in SCOPED_PROVIDERS for item in [selected, *selected["fallbacks"]])):
         raise AgentBoxError("Supply --write-path PATH for each file or subtree assigned to a scoped worker")
     assignment = {"writes": writes}
+    overhead = 0
     if not route:
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
+        overhead = prompt_overhead([selected, *selected["fallbacks"]])
     from .text_summary import compact
     brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
-                                   budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
+                                   budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead)
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
     prompt += assignment_scope
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment", suggest_cut=True)
@@ -3815,7 +3847,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     path, models = config.workflow.models_for("reviewer", tier)
     if not models and not final_reviewer:
         if (session := session_provider()) in SCOPED_PROVIDERS:
-            cli = "Antigravity" if session == "agy" else "MiniMax"
+            cli = MANAGED_SESSION_LABELS[session]
             raise AgentBoxError(f"Configure a managed reviewer in {path} for {cli} sessions")
         raise AgentBoxError(f"No reviewer candidates in {path}; configure them, or review natively with "
                             f"workflow review {task.id} --native")
@@ -3946,7 +3978,7 @@ def native_result(args, root, binding, adapter, config, task):
     descriptor, pending_input = pending_native_round(root, binding, task, args.round)
     round_id = descriptor["delegation"]
     if (session := session_provider()) in SCOPED_PROVIDERS:
-        cli = "Antigravity" if session == "agy" else "MiniMax"
+        cli = MANAGED_SESSION_LABELS[session]
         raise AgentBoxError(
             f"{cli} cannot submit an unverified native verdict. Submit the original answer in Claude Code or "
             "Codex with the round's result_command. For an already recorded answer use agent-box workflow "

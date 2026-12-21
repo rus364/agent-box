@@ -37,6 +37,7 @@ SESSION_MARKERS = {
     "codex": "CODEX_THREAD_ID",
     "mcode": mcode.BROKER,
     "agy": "ANTIGRAVITY_CONVERSATION_ID",
+    "freehand": "FREEHAND_SESSION",
 }
 # The isolated browser socket grants access to just one Freehand session.
 SESSION_ENV = frozenset((*SESSION_MARKERS.values(), mcode.SCOUT_PID, browser.FREEHAND_SOCKET))

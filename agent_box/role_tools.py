@@ -333,7 +333,7 @@ def project_scope(root, original, config, search, *, roots=None, history=False, 
     return protected, sorted(workflow_paths), git, sorted(outside)
 
 
-def server(route, role, private, root, read_paths, *, config=None):
+def server(route, role, private, root, read_paths, *, config=None, protected_paths=()):
     from . import runtime
     from .atomicio import atomic_write_json
     from .external_launch import builtin_environment, tracker_transport
@@ -353,12 +353,14 @@ def server(route, role, private, root, read_paths, *, config=None):
     protected, workflow_paths, git, outside = project_scope(
         root, original, config, None if pages_only else git_path(private, original),
         roots=roots, history=role in ("sync", "reviewer"), pages_only=pages_only)
+    protected.extend(str(path) for path in protected_paths if path.is_relative_to(project))
     failed = private / "tool-failed"
     own = Path(private).resolve()
     scope = private / "scope.json"
     local_workflow = [p for p in workflow_paths if Path(p).is_relative_to(project)]
     atomic_write_json(scope, dict(role=role, root=str(project), paths=list(map(str, paths)),
                                   launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
+                                  freehand=route.get("provider") == "freehand",
                                   protected=protected + local_workflow, evidence_protected=protected,
                                   workflow_paths=workflow_paths,
                                   # Launch credentials and settings live in the run's private directory.
@@ -1677,6 +1679,10 @@ def worker_attempts(private):
     return attempts
 
 
+def call_digest(name, arguments):
+    return hashlib.sha256(json.dumps([name, arguments], sort_keys=True).encode()).hexdigest()
+
+
 def serve(config, work_fds=()):
     """Request mistakes and unmet prerequisites are hints. A confirmed
     refusal to read an unassigned path or tracker task delivers no data.
@@ -1804,16 +1810,21 @@ def serve(config, work_fds=()):
             print(frame, flush=True)
             if delivered:
                 record_delivery(*delivered)
+            if config.get("freehand") and method == "tools/call":
+                # The CLI's Bash result can truncate the inner MCP response.
+                # Verify the outer delivery of required evidence before acceptance.
+                receipt = [call_digest(name, args), delivered[3] if delivered else None]
+                with open_private_file(failed.with_name("freehand-replies"), append=True) as stream:
+                    stream.write(json.dumps(receipt).encode() + b"\n")
 
 
 if __name__ == "__main__":
-    # The runner starts the CLI as session leader. Codex puts stdio servers
-    # in their own groups, outside the runner's cancellation signal. Rejoin
-    # before accepting requests so a tracker child inherits the same group.
-    if os.getpgrp() == os.getpid():
-        os.setpgid(0, os.getsid(0))
     # Under -I the installed package root must be explicit, never the caller's cwd.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     config = json.loads(Path(sys.argv[1]).read_text())
+    # Codex puts stdio servers in their own groups. Rejoin the CLI before
+    # accepting requests. Freehand's subreaper covers even new sessions.
+    if not config.get("freehand") and os.getpgrp() == os.getpid():
+        os.setpgid(0, os.getsid(0))
     with work_locks(config) as work_fds:
         serve(config, work_fds)

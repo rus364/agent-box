@@ -133,6 +133,7 @@ def _saved_result(root, task, scope):
         return {**result, "status": "ERROR", "record_error": "Missing or invalid plan sync status"}
     if result["status"] == "RUNNING" and isinstance(recovery := result.get("recovery"), dict):
         from .provider_runner import recovered_sync_report, recovered_tool_issues
+        from .routing import SCOPED_PROVIDERS
         from .role_tools import read_diagnostics, sync_evidence
         private = recovery_path(recovery.get("private_dir"), "agent-box-api-")
         if private:
@@ -140,7 +141,7 @@ def _saved_result(root, task, scope):
                 result["tool_diagnostics"] = diagnostics
             result.update(sync_evidence(private, str))
         if "provider_tool_issues" not in result:
-            if private and recovery.get("provider") in ("mcode", "agy"):
+            if private and recovery.get("provider") in SCOPED_PROVIDERS:
                 issues = recovered_tool_issues(private)
             else:
                 # Leave the captured report for reconciliation under the task lock.

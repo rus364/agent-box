@@ -1,0 +1,93 @@
+"""Build one fresh Freehand role without loading the interactive account."""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+
+from . import agy, freehand, paths, role_tools
+from .atomicio import atomic_write_json
+from .errors import AgentBoxError
+from .external_launch import prepare, tracker_transport
+from .provider_runner import ProviderFailure, role_binary
+
+
+def binary_name():
+    return freehand.BINARY if agy.in_managed_workspace() else "freehand"
+
+
+def role_environment(private, original, *, connection=None):
+    from .runtime import COMMON_TRANSPORT_ENV
+
+    cwd = private / "work"
+    profile = private / "profile"
+    for directory in (cwd, profile):
+        directory.mkdir(mode=0o700)
+    env = paths.anchor_ca_paths({
+        key: value for key, value in original.items()
+        if key in COMMON_TRANSPORT_ENV or tracker_transport(key) and key != "REQUEST_METHOD"
+    })
+    bypass = env.get("no_proxy", env.get("NO_PROXY", ""))
+    bypass = ",".join(filter(None, (bypass, "127.0.0.1", "localhost")))
+    env.update(HOME=str(private), FREEHAND_HOME=str(profile), LANG="C.UTF-8",
+               TMPDIR=str(private), TEMP=str(private), TMP=str(private),
+               PATH=os.defpath, NO_PROXY=bypass, no_proxy=bypass)
+    bundled = agy.in_managed_workspace()
+    try:
+        if bundled:
+            freehand.check_local_mounts()
+        binary = role_binary(binary_name(), original, env, cwd, bundled=bundled)
+        # This version has one model tool. A new version needs a fresh
+        # confinement check before it receives any role secrets or input.
+        probe = subprocess.run([binary, "--version"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=15)
+        if probe.returncode or freehand.version_number(probe.stdout) != freehand.IMAGE_VERSION:
+            raise ValueError
+    except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError):
+        hint = " " + freehand.ENABLE_HINT if bundled else ""
+        raise ProviderFailure(f"Managed roles require Freehand {freehand.IMAGE_VERSION}.{hint}",
+                              "unavailable", stage="preflight") from None
+
+    # Freehand uses bash -lc. Login profiles can replace PATH or even HOME
+    # before the permitted command runs. Keep both lookups private.
+    bin_dir = private / "bin"
+    bin_dir.mkdir(mode=0o700)
+    (bin_dir / "freehand").symlink_to(binary)
+    bash = bin_dir / "bash"
+    # MCP tool subprocesses have no use for the model credential.
+    unset = f"unset {shlex.quote(freehand.key_name(connection))}\n" if connection else ""
+    bash.write_text('#!/bin/sh\n' + unset + 'exec /bin/bash --noprofile --norc "$@"\n')
+    bash.chmod(0o700)
+    if not os.access(bash, os.X_OK) or os.pathsep in str(bin_dir):
+        raise ProviderFailure("Freehand requires executable private temporary storage", "configuration",
+                              stage="preflight")
+    env["PATH"] = os.pathsep.join((str(bin_dir), os.defpath, paths.coordinator_path(original)))
+    return binary, env, cwd
+
+
+def managed(route, role, config, private, original, root, read_paths, *, redactions):
+    name = route["api_provider"]
+    binary, env, cwd = role_environment(private, original, connection=name)
+    model = route["model"]
+    command = [binary, "-p", "-", "--json"]
+    if route["effort"] != "default":
+        command.extend(["--effort", route["effort"]])
+    command, env = prepare(command, name, "freehand", config, private, env, model=model)
+    redactions.add(env[freehand.key_name(name)])
+
+    # Each MCP invocation launches the CLI again. A project-wide grant
+    # must never allow replacing the very executable that handles it.
+    server, failed = role_tools.server(route, role, private, root, read_paths, config=config,
+                                       protected_paths=(Path(binary).resolve(),))
+    server.pop("type")
+    server["env"] = {}
+    allowed = {name.removeprefix("mcp__scope__") for name in role_tools.names(role)}
+    # Keep both helpers on the scope server's frozen package and interpreter.
+    *flags, script, _ = server["args"]
+    package = Path(script).parent
+    python = [server["command"], *flags]
+    gate = shlex.join([*python, str(package / "freehand_gate.py"), str(private), *sorted(allowed)])
+    atomic_write_json(Path(env["FREEHAND_HOME"]) / "config.json", {
+        "hooks": {"pre_bash": [gate]}, "mcp_servers": {"scope": server}, "notify": "off",
+    }, 0o600)
+    supervised = [*python, str(package / "freehand_supervisor.py"), str(os.getpid()), *command]
+    return supervised, env, cwd, model, allowed, failed

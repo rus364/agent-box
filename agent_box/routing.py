@@ -9,7 +9,7 @@ from .usage import agy_model_windows, finite
 from .workflow_state import balance_vendor
 
 
-SCOPED_PROVIDERS = frozenset({"mcode", "agy"})
+SCOPED_PROVIDERS = frozenset({"mcode", "agy", "freehand"})
 
 
 def applicable_windows(snapshot, model, *, provider=None):
@@ -108,4 +108,5 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     # relax the configured assignment's tool grants or retry policy.
     return {**entry(allowed[0]), "role": role, "reason": f"{reason}; models from {path}",
             **({"scope_required": True} if any(spec["provider"] in SCOPED_PROVIDERS for spec in models) else {}),
+            **({"prework_only": True} if any(spec["provider"] == "freehand" for spec in models) else {}),
             "fallbacks": [entry(spec) for spec in allowed[1:]]}

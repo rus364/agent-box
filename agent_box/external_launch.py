@@ -121,7 +121,11 @@ def connection(config, name, cli):
     spec = config.agents.external_apis.get(name)
     if spec is None or not spec.enabled:
         raise AgentBoxError(f'External provider {name} is missing or disabled; configure External API providers')
-    endpoint = freehand.external_route(spec) if cli == "freehand" else getattr(spec, cli)
+    if cli == "freehand":
+        spec = freehand.keyed_connection(config, name)
+        endpoint = freehand.external_route(spec)
+    else:
+        endpoint = getattr(spec, cli)
     if not spec.api_key.strip() or not (endpoint.url or cli == 'agy' and spec.agy_gateway):
         if cli == 'freehand':
             raise AgentBoxError(f'External provider {name} requires an API key. Check the connection in agent-box config.')
@@ -526,9 +530,6 @@ def main(args):
     from .config import effective_config
     from . import host_k3s
     config = effective_config(include_project=False)
-    if cli == 'freehand' and (spec := config.agents.external_apis.get(name)) and not spec.api_key:
-        # The rendered Freehand snapshot deliberately omits this credential.
-        spec.api_key = os.environ.get(freehand.key_name(name), '')
     with tempfile.TemporaryDirectory(prefix='ab-api-', dir=SESSION_TEMP_ROOT) as temp:
         command, env = prepare(command, name, cli, config, temp, os.environ, terminal=sys.stdout.isatty())
         if cli == 'freehand':

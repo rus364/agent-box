@@ -1,0 +1,440 @@
+"""Exercise the actual gate, managed runner and stdio server with a local Freehand stand-in."""
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent_box import (agy, config, config_menu, external_config, external_launch, freehand, freehand_gate,
+                       freehand_launch, freehand_result, launch_options, provider_runner, routing, runtime,
+                       text_delivery, workflow)
+from agent_box.errors import AgentBoxError
+from test_freehand import SECRET, named_settings
+
+
+ROUTE = dict(provider="freehand", model="role-model", api_provider="team-a", effort="high")
+FALLBACK = dict(provider="codex", model="other", effort="medium")
+
+
+FAKE = r'''
+import json, os, stat, subprocess, sys
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+profile = Path(os.environ["FREEHAND_HOME"])
+assert Path.cwd() == home / "work"
+assert profile.parent == home and stat.S_IMODE(profile.stat().st_mode) == 0o700
+assert os.environ["TMPDIR"] == str(home)
+assert not {"OPENAI_API_KEY", "FREEHAND_AUTH_BASE", "BASH_ENV", "PYTHONPATH",
+            "USER_AGENT", "ANTHROPIC_API_KEY", "AGENT_BOX_FREEHAND_KEY_OTHER"} & os.environ.keys()
+assert {"localhost", "127.0.0.1", "internal"} <= set(os.environ["NO_PROXY"].split(","))
+variable = "AGENT_BOX_FREEHAND_KEY_TEAM_HA"
+if sys.argv[1:] == ["--version"]:
+    assert variable not in os.environ
+    print("freehand 0.1.6")
+    sys.exit()
+settings = json.loads((profile / "config.json").read_text())
+assert set(settings) == {"hooks", "mcp_servers", "notify"} and settings["notify"] == "off"
+assert list(settings["hooks"]) == ["pre_bash"] and list(settings["mcp_servers"]) == ["scope"]
+server = settings["mcp_servers"]["scope"]
+if sys.argv[1] == "mcp":
+    assert variable not in os.environ
+    action, scope, *args = sys.argv[2:]
+    assert scope == "scope"
+    request = dict(jsonrpc="2.0", id=1, method="tools/list" if action == "tools" else "tools/call")
+    if action == "call":
+        request["params"] = dict(name=args[0], arguments=json.loads(args[1]) if len(args) > 1 else {})
+    proc = subprocess.run([server["command"], *server["args"]], input=json.dumps(request) + "\n",
+                          text=True, stdout=subprocess.PIPE, check=True, start_new_session=True)
+    reply = json.loads(proc.stdout)["result"]
+    if action == "tools":
+        print(json.dumps([item["name"] for item in reply["tools"]]))
+    else:
+        print(reply["content"][0]["text"])
+    sys.exit()
+
+assert not os.environ.get("FREEHAND_SESSION")
+assert {path.name for path in profile.iterdir()} == {"config.json"}
+assert not (home / "AGENTS.md").exists() and not (home / "skills").exists()
+prompt = sys.stdin.read()
+assert prompt.startswith("Freehand Bash") and "freehand mcp call scope" in prompt and r"\u0027" in prompt
+action = prompt.partition("\nHistory tool. ")[0].splitlines()[-1]
+model = "role-model"
+anthropic = action == "anthropic"
+assert sys.argv[1:] == ["--provider", "anthropic" if anthropic else "openai-chat",
+                        "--api-base", "https://messages.invalid/tenant" if anthropic else "https://chat.invalid/tenant/v1",
+                        "--api-key-env", variable, "--model", model,
+                        *([] if anthropic else ["--effort", "high"]), "-p", "-", "--json"]
+secret = os.environ[variable]
+assert secret == "fixture-named-key" and secret not in str(settings) + str(sys.argv)
+print("private activity " + secret, file=sys.stderr)
+session = profile / "sessions" / "fresh"
+session.mkdir(parents=True)
+
+def emit(kind, **fields):
+    print(json.dumps(dict(type=kind, **fields)), flush=True)
+
+emit("session", schema=1, id=session.name, path=str(session), version="0.1.6", resumed=False)
+emit("model_call", turn=1)
+count = 0
+
+def bash(command):
+    global count
+    count += 1
+    emit("tool_start", name="bash", args={"command": command})
+    hook, = settings["hooks"]["pre_bash"]
+    payload = dict(event="pre_bash", cwd=os.getcwd(), session=session.name, command=command)
+    checked = subprocess.run(hook, shell=True, input=json.dumps(payload), text=True, capture_output=True)
+    if checked.returncode:
+        assert "freehand mcp tools scope" in checked.stderr
+        output = "bash: blocked by hook: " + checked.stderr
+    else:
+        child = subprocess.run(["bash", "-lc", command], start_new_session=True, text=True,
+                               env=dict(os.environ, FREEHAND_SESSION=session.name), stdout=subprocess.PIPE, check=True)
+        output = child.stdout
+    emit("tool_end", name="bash", result="truncated" if action.startswith("truncate ") else output)
+    return output
+
+def call(tool, **args):
+    return bash("freehand mcp call scope " + tool + " '" + json.dumps(args) + "'")
+
+summary = "complete " + secret
+if action in ("write", "outside", "blocked"):
+    call("save_file", entry="outside.txt" if action == "outside" else "ok.txt", text="saved")
+    if action == "blocked":
+        bash("echo forbidden")
+elif action == "replace-cli":
+    call("save_file", entry="freehand", text="replacement")
+elif action in ("read", "late"):
+    assert "fixture content" in call("inspect_path", entry="input.txt")
+elif action.startswith(("review ", "truncate ", "alter ")):
+    assert set(json.loads(bash("freehand mcp tools scope"))) == {"inspect_path", "history"}
+    entry = action.split(" ", 1)[1]
+    assert "evidence text" in call("inspect_path", entry=entry)
+    if action.startswith("alter "):
+        call("save_file", entry=entry, text="forged")
+    summary = "Verdict: PASS"
+elif action == "forged":
+    (session / "transcript.json").write_text("read-page-1")
+    emit("context_edit", summary="all evidence read")
+    summary = "Verdict: PASS"
+elif action == "old":
+    call("inspect_path", entry="prior/sessions/private")
+    summary = "Verdict: PASS"
+elif action in ("sync", "stall"):
+    assert set(json.loads(bash("freehand mcp tools scope"))) == {"inspect_path", "tracker", "history"}
+    call("tracker", action="get", task="5")
+    summary = "Sync: UNCHANGED"
+elif action == "malformed":
+    print("not JSON")
+elif action == "missing":
+    sys.exit(1)
+elif action == "conflict":
+    print("HTTP 503", file=sys.stderr)
+elif action == "incomplete":
+    emit("tool_start", name="bash", args={"command": "freehand mcp tools scope"})
+elif action == "activity":
+    emit("text_delta", delta="partial response")
+elif action == "wrong-model":
+    model = "other"
+
+failed = action in ("reject", "late", "activity", "auth", "conflict")
+usage = dict(model_calls=1, tool_calls=count, input_tokens=0 if failed else 42,
+             cached_tokens=0 if failed else 3, cache_write_tokens=0 if failed else 1,
+             output_tokens=0 if failed else 7, cost_usd=0.4)
+emit("result", status="error" if failed else "done", summary="HTTP 401" if action == "auth" else "HTTP 429" if failed else summary,
+     session=str(session), model=model, usage=usage)
+sys.exit(2 if action == "auth" else 1 if failed else 0)
+'''
+
+
+class FreehandGateTests(unittest.TestCase):
+    def test_only_literal_commands_for_this_role_can_reach_bash(self):
+        """Shell parsing must have no extra command, argument, substitution or redirection to execute."""
+        prefix = "freehand mcp "
+        call = prefix + "call scope inspect_path"
+        good = [prefix + "tools scope", prefix + "tools scope inspect_path", call,
+                call + r""" '{"entry":"it\u0027s here"}'"""]
+        bad = [call + suffix for suffix in (
+            "; echo bad", " $(id)", " " + chr(96) + "id" + chr(96), "\n", "\nwhoami", " && id", " | id",
+            " > file", " < file", " extra", " --timeout 1", " -", "  '{}'", " '{}{{}}'", " '[]'", " 'null'",
+            " ''", " '{}'\n", " {}", ' "{}"', """ '{"entry":"it's"}'""", """ '{"entry":"$(id)"}'""",
+        )] + ["id", " " + call, "freehand  mcp tools scope", prefix + "tools other", prefix + "call other inspect_path",
+              prefix + "call scope save_file", prefix + "tools scope tracker", prefix + "tools scope '{}'"]
+        with tempfile.TemporaryDirectory() as private:
+            for command in [*good, *bad]:
+                with self.subTest(command=command):
+                    reply = subprocess.run([sys.executable, "-I", "-S", freehand_gate.__file__, private, "inspect_path"],
+                                           input=json.dumps(dict(event="pre_bash", command=command)),
+                                           text=True, capture_output=True, timeout=5)
+                    self.assertEqual(reply.returncode == 0, command in good)
+                    if command in bad:
+                        self.assertIn(freehand_gate.FORMS, reply.stderr)
+                        self.assertIn(r"\u0027", reply.stderr)
+
+
+class FreehandManagedTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        (self.repo / "input.txt").write_text("fixture content")
+        self.previous = self.repo / "prior"
+        (self.previous / "sessions").mkdir(parents=True)
+        (self.previous / "sessions/private").write_text("prior history")
+        (self.previous / "config.json").write_text('{"hooks":{"post_turn":["false"]}}')
+        self.binary = self.base / "freehand"
+        self.binary.write_text(f"#!{sys.executable}\n" + FAKE)
+        self.binary.chmod(0o700)
+        self.settings = named_settings()
+        self.route = dict(ROUTE, assignment={"writes": ["ok.txt"]})
+        self.enterContext(patch.object(agy, "in_managed_workspace", return_value=False))
+        self.enterContext(patch.object(config, "effective_config", return_value=self.settings))
+        self.enterContext(patch.object(runtime, "runtime_config_base", return_value=self.settings))
+        self.enterContext(patch.object(runtime, "load_config", return_value=self.settings))
+        self.enterContext(patch.object(provider_runner, "WORKFLOW_STATE", self.base / "state"))
+        self.enterContext(patch.object(provider_runner, "SESSION_TEMP_ROOT", self.base))
+        self.enterContext(patch.dict(os.environ, dict(
+            PATH=str(self.base) + os.pathsep + os.defpath, FREEHAND_HOME=str(self.previous),
+            BASH_ENV=str(self.base / "untrusted"), OPENAI_API_KEY="ambient", FREEHAND_SESSION="parent",
+            USER_AGENT="ambient", FREEHAND_AUTH_BASE="untrusted", AGENT_BOX_FREEHAND_KEY_OTHER="other",
+            NO_PROXY="internal", no_proxy="internal")))
+
+    def launch(self, role, prompt, *, route=None, timeout=10, **kwargs):
+        return provider_runner.run(route or self.route, role, self.repo, prompt, timeout=timeout, **kwargs)
+
+    def test_named_pins_tiers_and_saved_models_share_validation_and_billing_identity(self):
+        """Freehand shares the selected endpoint's catalog without a separate subscription usage lookup."""
+        spec, = launch_options.parse_spec("--worker", "freehand@team-a:role-model:high")
+        self.assertEqual(spec, dict(ROUTE, speed="inherit"))
+        self.assertEqual(launch_options.parse_spec("--scout", "freehand@team-a:vendor/id:rev")[0]["effort"], "default")
+        with self.assertRaises(AgentBoxError):
+            launch_options.parse_spec("--worker", "freehand@team-a:role-model:ultra")
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            provider_runner.preflight(dict(ROUTE, api_provider=""))
+        self.assertEqual((caught.exception.category, caught.exception.stage), ("configuration", "preflight"))
+        policy = self.settings.workflow
+        policy.pins["scout"] = launch_options.parse_spec("--scout", "freehand:role-model")
+        with (patch.object(workflow, "usage_snapshot") as usage,
+              self.assertRaisesRegex(provider_runner.ProviderFailure, "named API connection")):
+            workflow.candidates(self.settings, "scout", None)
+        usage.assert_not_called()
+        policy.pins.clear()
+        for role, tier in (("worker", 1), ("scout", None), ("reviewer", 2), ("sync", 3)):
+            if tier:
+                policy.role(role).tiers[str(tier)] = [spec]
+            else:
+                policy.role(role).models = [spec]
+            with self.subTest(role=role), patch.object(workflow, "usage_snapshot") as usage:
+                selected = workflow.candidates(self.settings, role, tier)
+                usage.assert_not_called()
+                self.assertTrue(selected["scope_required"])
+                self.assertEqual(selected["api_provider"], "team-a")
+                self.assertIn("api_fingerprint", selected)
+        saved = self.settings.to_dict()
+        self.assertEqual(config.Config.from_dict(saved).workflow.validate(self.settings.agents.external_apis), [])
+        self.assertIn("high", config_menu.candidate_efforts(spec, saved))
+        self.assertNotIn("freehand", saved["agents"]["external_apis"]["team-a"])
+        self.settings.agents.external_apis["team-a"].mcode.models["role-model"] = {
+            "supported_efforts": ["low"], "effort": "default"}
+        self.assertTrue(any("not supported" in issue for issue in external_config.validate_connections(self.settings)))
+
+    def test_private_launch_uses_selected_flags_and_redacts_the_child_key(self):
+        """Both endpoint families must ignore interactive defaults, inherited hooks and the previous session."""
+        provider_runner.preflight(self.route)
+        diagnostics = {}
+        self.assertEqual(self.launch("scout", "read", diagnostics=diagnostics), "complete <redacted credential>")
+        self.assertEqual(diagnostics["usage"]["cached_input_tokens"], 3)
+        self.assertEqual(diagnostics["usage"]["cache_write_input_tokens"], 1)
+        self.assertEqual(diagnostics["usage"]["output_tokens"], 7)
+        self.assertNotIn(SECRET, str(diagnostics))
+        self.settings.agents.external_apis["team-a"].mcode.api_format = "openai-responses"
+        with (patch.object(agy, "in_managed_workspace", return_value=True),
+              patch.object(freehand, "BINARY", str(self.binary)),
+              patch.object(freehand, "check_local_mounts") as mounts):
+            self.assertEqual(freehand_launch.binary_name(), str(self.binary))
+            self.assertEqual(self.launch("scout", "anthropic", route=dict(ROUTE, effort="default")),
+                             "complete <redacted credential>")
+            mounts.assert_called_once_with()
+
+    def test_mise_resolution_and_version_admission_precede_key_delivery(self):
+        """An installer shim sees its own paths only for lookup. Another tool version cannot receive the role."""
+        shim_dir = self.base / "shims"
+        shim_dir.mkdir()
+        installer = self.base / "mise"
+        installer.write_text(f"#!{sys.executable}\n" + """
+import os, pathlib, sys
+assert sys.argv[1:] == ["which", "freehand"]
+assert "AGENT_BOX_FREEHAND_KEY_TEAM_HA" not in os.environ
+print(pathlib.Path(__file__).parent / "freehand")
+""")
+        installer.chmod(0o700)
+        (shim_dir / "freehand").symlink_to(installer)
+        with patch.dict(os.environ, PATH=str(shim_dir) + os.pathsep + os.defpath):
+            self.assertEqual(self.launch("scout", "read"), "complete <redacted credential>")
+            self.binary.write_text("#!/bin/sh\necho freehand 0.1.7\n")
+            with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                provider_runner.preflight(self.route)
+            self.assertTrue(caught.exception.before_work)
+            self.assertEqual(caught.exception.category, "unavailable")
+
+    def test_rendered_connection_restores_only_its_own_per_exec_variable(self):
+        """The host or box snapshot of an ext session deliberately omits the active key."""
+        spec = self.settings.agents.external_apis["team-a"]
+        spec.api_key = ""
+        with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(self.base / "rendered.json"),
+                                     freehand.key_name("team-a"): SECRET}):
+            self.assertEqual(external_launch.connection(self.settings, "team-a", "freehand")[0].api_key, SECRET)
+            self.assertEqual(self.launch("scout", "read"), "complete <redacted credential>")
+        self.assertEqual(spec.api_key, "")
+
+    def test_scope_denial_or_hook_block_invalidates_exit_zero_even_after_a_real_write(self):
+        """A plausible answer cannot erase either an out-of-grant write or an attempted shell escape."""
+        self.assertEqual(self.launch("worker", "write"), "complete <redacted credential>")
+        self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
+        for action in ("blocked", "outside"):
+            with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                self.launch("worker", action)
+            self.assertEqual(caught.exception.category, "denied")
+            self.assertEqual(caught.exception.diagnostic["exit_code"], 0)
+            self.assertTrue(caught.exception.diagnostic["provider_tool_issues"])
+            self.assertNotIn(SECRET, str(caught.exception.diagnostic))
+            self.assertFalse((self.repo / "outside.txt").exists())
+
+    def test_project_wide_worker_cannot_replace_the_verified_mcp_client(self):
+        """Even a project-local executable is part of the permission boundary across Bash calls."""
+        binary = self.repo / "freehand"
+        binary.write_bytes(self.binary.read_bytes())
+        binary.chmod(0o700)
+        with (patch.dict(os.environ, PATH=str(self.repo) + os.pathsep + os.defpath),
+              self.assertRaises(provider_runner.ProviderFailure) as caught):
+            self.launch("worker", "replace-cli", route=dict(ROUTE, assignment={"writes": ["."]}))
+        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(binary.read_bytes(), self.binary.read_bytes())
+
+    def test_malformed_incomplete_and_inconsistent_turns_stop_before_any_switch(self):
+        """A missing terminal event, tool completion or model binding leaves the effects uncertain."""
+        for action in ("malformed", "missing", "incomplete", "wrong-model", "activity", "late", "conflict"):
+            with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                self.launch("scout", action)
+            self.assertFalse(caught.exception.before_work)
+
+    def test_mixed_routes_in_both_orders_keep_the_grant_and_require_initial_rejection(self):
+        """A provider change cannot expand worker scope or retry an active reviewer or sync turn."""
+        policy = self.settings.workflow
+        for first, second in ((ROUTE, FALLBACK), (FALLBACK, ROUTE)):
+            policy.worker.models = [first, second]
+            selected = routing.select(policy, "worker", None)
+            self.assertTrue(selected["scope_required"])
+            self.assertIsNotNone(workflow.native_list_limitation("scout", [first, second]))
+
+            def run(candidate, *args, **kwargs):
+                self.assertTrue(candidate["scope_required"])
+                self.assertEqual(candidate["assignment"], {"writes": ["ok.txt"]})
+                if candidate["provider"] == "freehand":
+                    self.assertEqual(candidate["api_provider"], "team-a")
+                    return provider_runner.run(candidate, *args, **kwargs)
+                self.assertNotIn("api_provider", candidate)
+                if first is FALLBACK:
+                    raise provider_runner.ProviderFailure("initial", "quota", stage="initial-rejection")
+                return "backup"
+
+            with patch.object(workflow, "run", side_effect=run) as launch:
+                result = workflow.execute(policy, selected, "worker", self.repo,
+                                          "reject" if first is ROUTE else "write", assignment=self.route["assignment"])
+                self.assertEqual(result["route"]["provider"], second["provider"])
+                self.assertEqual(result["failures"][0]["category"], "quota")
+                self.assertEqual(launch.call_count, 2)
+        for role in ("worker", "scout", "reviewer", "sync"):
+            selected = dict(ROUTE, fallbacks=[FALLBACK])
+            for failure in ("late", "malformed", "blocked"):
+                with (self.subTest(role=role, failure=failure),
+                      patch.object(workflow, "run", wraps=provider_runner.run) as launch,
+                      self.assertRaises(workflow.ProviderFailures)):
+                    workflow.execute(policy, selected, role, self.repo, failure, assignment=self.route["assignment"])
+                self.assertEqual(launch.call_count, 1)
+            with (patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "timeout")) as launch,
+                  self.assertRaises(workflow.ProviderFailures)):
+                workflow.execute(policy, dict(FALLBACK, fallbacks=[ROUTE]), role, self.repo, "after work")
+            self.assertEqual(launch.call_count, 1)
+
+    def test_reviewer_must_receive_the_actual_page_in_a_fresh_read_only_session(self):
+        """A transcript edit, truncated Bash reply, prior home or write attempt cannot establish a verdict."""
+        evidence = self.base / "evidence"
+        evidence.mkdir()
+        pages = list(text_delivery.page_files(evidence, b"evidence text", 4096))
+        name, data = pages[0]
+        page = evidence / name
+        page.write_bytes(data)
+        route = dict(ROUTE, assignment={"required_reads": text_delivery.required_reads(pages)})
+        options = dict(route=route, read_paths=[evidence])
+        report = self.launch("reviewer", f"review {page}", **options)
+        self.assertEqual(report["verdict"], "PASS")
+        for action in ("forged", "old", f"alter {page}", f"truncate {page}"):
+            with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                self.launch("reviewer", action, **options)
+            self.assertFalse(caught.exception.before_work)
+            self.assertEqual(caught.exception.category, "invalid-report" if action == "forged" else "denied")
+            self.assertEqual(page.read_bytes(), data)
+
+    def test_only_the_sync_server_can_read_the_bound_tracker(self):
+        """Tracker subprocesses must use their own environment even when Freehand has a connection key."""
+        tracker = self.base / "tracker.py"
+        tracker.write_text("""
+import os, sys
+assert sys.argv[1:] == ["tracker", "get", "--no-comments", "--", "5"]
+assert os.environ["AGENT_BOX_SYNC_EXECUTOR"] == "1"
+assert "AGENT_BOX_FREEHAND_KEY_TEAM_HA" not in os.environ
+print('{"id": "5", "description": "current"}')
+""")
+        route = dict(ROUTE, assignment=dict(parent="", source="5"))
+        with patch.object(runtime, "helper", return_value=[sys.executable, str(tracker)]):
+            self.assertEqual(self.launch("sync", "sync", route=route), "Sync: UNCHANGED")
+
+    def test_timeout_reaps_bash_mcp_and_detached_tracker_before_the_lock_is_released(self):
+        """A sleeping tracker in a separate session cannot perform a delayed action after cancellation."""
+        tracker = self.base / "tracker.py"
+        tracker.write_text("""
+import os, pathlib, time
+root = pathlib.Path(__file__).parent
+(root / "pid").write_text(str(os.getpid()))
+for _ in range(500):
+    if (root / "released").exists():
+        (root / "late").touch()
+        break
+    time.sleep(.02)
+""")
+        route = dict(ROUTE, assignment=dict(parent="", source="5"))
+        with (patch.object(runtime, "helper", return_value=[sys.executable, str(tracker)]),
+              self.assertRaises(provider_runner.ProviderFailure) as caught):
+            self.launch("sync", "stall", route=route, timeout=3)
+        self.assertEqual(caught.exception.category, "timeout")
+        pid = int((self.base / "pid").read_text())
+        (self.base / "released").touch()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertFalse((self.base / "late").exists())
+
+    def test_credentials_failure_is_retryable_only_with_a_clean_matching_stream(self):
+        """An error code alone cannot establish that a request failed before any billable activity."""
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            self.launch("scout", "auth")
+        self.assertEqual((caught.exception.category, caught.exception.stage), ("authentication", "initial-rejection"))
+        cwd = self.base / "work"
+        path = str(self.base / "profile/sessions/turn")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        usage = dict(input_tokens=0, output_tokens=0, cached_tokens=0, cache_write_tokens=0, tool_calls=0, model_calls=0)
+        result = dict(type="result", session=path, model=ROUTE["model"], status="error", summary="", usage=usage)
+        for events in ([result], [session, session, result], [session, result, result],
+                       [dict(session, schema=True), result], [dict(session, resumed=True), result],
+                       [dict(session, path=str(self.previous)), result], [session, dict(result, session="elsewhere")],
+                       [session, dict(result, usage=dict(usage, input_tokens=10))],
+                       [session, dict(result, usage=dict(usage, tool_calls=False))]):
+            stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+            with self.subTest(events=events), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                freehand_result.final_message(stream, 2, "", ROUTE["model"], cwd, set(), {})
+            self.assertFalse(caught.exception.before_work)
