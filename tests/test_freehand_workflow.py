@@ -187,7 +187,7 @@ elif action in ("write", "outside") or action.startswith("blocked "):
 elif action == "replace-cli":
     call("save_file", entry="freehand", text="replacement")
 elif action == "replace-interpreter":
-    call("save_file", entry=".venv/bin/python", text="replacement")
+    call("save_file", entry=".venv/pyvenv.cfg", text="replacement")
 elif action == "replace-runtime":
     call("save_file", entry=".venv/lib/freehand/cli.py", text="replacement")
 elif action in ("read", "late", "lost-read", "missing-read-result"):
@@ -613,13 +613,21 @@ print(pathlib.Path(__file__).parent / "freehand")
         environment = self.repo / ".venv"
         (environment / "bin").mkdir(parents=True)
         python = environment / "bin/python"
-        python.write_bytes(Path(sys.executable).read_bytes())
-        python.chmod(0o700)
-        with (patch.object(sys, "executable", str(python)),
-              self.assertRaises(provider_runner.ProviderFailure) as caught):
-            self.launch("worker", "replace-interpreter", route=dict(ROUTE, assignment={"writes": ["."]}))
-        self.assertEqual(caught.exception.category, "denied")
-        self.assertEqual(python.read_bytes(), Path(sys.executable).read_bytes())
+        for layout in ("copy", "link"):
+            with self.subTest(layout=layout):
+                python.unlink(missing_ok=True)
+                if layout == "copy":
+                    python.write_bytes(Path(sys.executable).read_bytes())
+                    python.chmod(0o700)
+                else:
+                    # The usual venv layout links out of the tree; pyvenv.cfg stays inside.
+                    python.symlink_to(sys.executable)
+                (environment / "pyvenv.cfg").write_text("original")
+                with (patch.object(sys, "executable", str(python)),
+                      self.assertRaises(provider_runner.ProviderFailure) as caught):
+                    self.launch("worker", "replace-interpreter", route=dict(ROUTE, assignment={"writes": ["."]}))
+                self.assertEqual(caught.exception.category, "denied")
+                self.assertEqual((environment / "pyvenv.cfg").read_text(), "original")
 
     def test_project_wide_worker_cannot_change_a_checkout_local_freehand_environment(self):
         """The entry point re-runs its environment's modules on every MCP call, so they share its boundary."""
@@ -795,6 +803,7 @@ for _ in range(500):
                 ("echo \"run freehand mcp call scope history '{}'\" > notes.md", blocked, 1, False),
                 ("freehand mcp tools scope\nfreehand mcp call other read", blocked, 1, True),
                 ("env timeout 5 freehand mcp call other read", blocked, 1, True),
+                ("/usr/bin/freehand mcp call scope history '{}'", blocked, 1, True),
                 ("freehand mcp tools scope", not_run, 0, False),
                 ("freehand mcp call other read '{}'", blocked, 1, True),
                 ("freehand mcp call scope history '{}'", blocked, 1, True),

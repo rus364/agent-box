@@ -1,6 +1,7 @@
 """Validate Freehand's live JSON Lines stream without consulting its editable session."""
 import io
 import json
+import os
 import re
 import shlex
 
@@ -52,7 +53,8 @@ def _misuse(command, allowed):
             continue
         # A wrapper such as env or timeout may precede the call; quoted prose
         # stays one word, so a mention inside it never matches.
-        start = next((i for i in range(len(segment) - 1) if segment[i:i + 2] == ["freehand", "mcp"]), None)
+        start = next((i for i in range(len(segment) - 1)
+                      if os.path.basename(segment[i]) == "freehand" and segment[i + 1] == "mcp"), None)
         if start is not None:
             action, server, tool = (segment[start + 2:start + 5] + ["", "", ""])[:3]
             if _IDENTIFIER.fullmatch(action) and action not in ("tools", "call"):

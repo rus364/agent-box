@@ -78,7 +78,10 @@ def installation(binary):
     so the interpreter running them shares the boundary as well.
     """
     resolved = Path(binary).resolve()
-    roots = [resolved, resolved.parent.parent]
+    # A virtual environment links its interpreter out of the tree; its own
+    # prefix (pyvenv.cfg, site-packages) lies at the unresolved location.
+    lexical = Path(os.path.abspath(binary))
+    roots = [resolved, resolved.parent.parent, lexical, lexical.parent.parent]
     try:
         with open(resolved, "rb") as script:
             first = script.readline(4096)
