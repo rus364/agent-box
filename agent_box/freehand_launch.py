@@ -70,6 +70,24 @@ def role_environment(private, original, *, connection=None, config=None):
     return binary, env, cwd
 
 
+def installation(binary):
+    """The entry point, its prefix and the interpreter environment it starts."""
+    resolved = Path(binary).resolve()
+    roots = [resolved, resolved.parent.parent]
+    try:
+        with open(resolved, "rb") as script:
+            first = script.readline(4096)
+    except OSError:
+        first = b""
+    if first.startswith(b"#!"):
+        words = first[2:].split()
+        # A console script names its environment's interpreter, possibly a
+        # link out of a checkout-local virtual environment: keep its parent.
+        if words and os.path.isabs(interpreter := os.fsdecode(words[0])) and Path(interpreter).name != "env":
+            roots.append(Path(os.path.abspath(interpreter)).parent.parent)
+    return tuple(roots)
+
+
 def managed(route, role, config, private, original, root, read_paths, *, redactions, stack):
     name = route.get("api_provider")
     binary, env, cwd = role_environment(private, original, connection=name, config=config)
@@ -87,9 +105,9 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
         redactions.add(env[freehand.key_name(name)])
 
     # Each MCP invocation launches the CLI again. A project-wide grant
-    # must never allow replacing the very executable that handles it.
+    # must never allow changing any code of the installation that handles it.
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config,
-                                       protected_paths=(Path(binary).resolve(),))
+                                       protected_paths=installation(binary))
     server.pop("type")
     server["env"] = {}
     allowed = {name.removeprefix("mcp__scope__") for name in role_tools.names(role)}

@@ -2,6 +2,7 @@
 import io
 import json
 import re
+import shlex
 
 from . import freehand, role_tools
 from .freehand_gate import json_object, parse_command
@@ -25,22 +26,39 @@ def _rejection(status, exit_code, summary, stderr):
 
 REFUSED = object()
 _NOT_RUN = re.compile(r"bash: timeout_s [^\n]*; the command was not run")
-_TARGET = re.compile(r"\bfreehand[ \t]+mcp[ \t]+([^\s;&|<>]+)(?:[ \t]+([^\s;&|<>]+)(?:[ \t]+([^\s;&|<>]+))?)?")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+_OPERATORS = frozenset((";", "&", "&&", "|", "||", "|&", ";;", "(", ")", "\n"))
 
 
 def _misuse(command, allowed):
-    """Whether a refused command aimed at another server or a tool outside the role."""
+    """Whether a refused command aimed at another server or a tool outside the role.
+
+    Only words in command position count: quoted prose that mentions a tool
+    is not a call, and the gate stopped the command either way.
+    """
     if not isinstance(command, str):
         return True
-    for action, server, tool in _TARGET.findall(command):
-        action, server, tool = (token.strip("'\"") for token in (action, server, tool))
-        if _IDENTIFIER.fullmatch(action) and action not in ("tools", "call"):
-            return True
-        if _IDENTIFIER.fullmatch(server) and server != "scope":
-            return True
-        if server == "scope" and _IDENTIFIER.fullmatch(tool) and tool not in allowed:
-            return True
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t"
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    segment = []
+    for word in [*words, ";"]:
+        if word not in _OPERATORS and not set(word) <= set(";&|()\n"):
+            segment.append(word)
+            continue
+        if segment[:2] == ["freehand", "mcp"]:
+            action, server, tool = (segment[2:5] + ["", "", ""])[:3]
+            if _IDENTIFIER.fullmatch(action) and action not in ("tools", "call"):
+                return True
+            if action in ("tools", "call") and _IDENTIFIER.fullmatch(server) and server != "scope":
+                return True
+            if server == "scope" and _IDENTIFIER.fullmatch(tool) and tool not in allowed:
+                return True
+        segment = []
     return False
 
 

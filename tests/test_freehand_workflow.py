@@ -186,6 +186,8 @@ elif action in ("write", "outside") or action.startswith("blocked "):
         assert bash(f"touch {action.split(' ', 1)[1]}").startswith("bash: blocked by hook:")
 elif action == "replace-cli":
     call("save_file", entry="freehand", text="replacement")
+elif action == "replace-runtime":
+    call("save_file", entry=".venv/lib/freehand/cli.py", text="replacement")
 elif action in ("read", "late", "lost-read", "missing-read-result"):
     assert "fixture content" in call("inspect_path", entry="input.txt")
 elif action == "empty":
@@ -604,6 +606,23 @@ print(pathlib.Path(__file__).parent / "freehand")
         self.assertEqual(caught.exception.category, "denied")
         self.assertEqual(binary.read_bytes(), self.binary.read_bytes())
 
+    def test_project_wide_worker_cannot_change_a_checkout_local_freehand_environment(self):
+        """The entry point re-runs its environment's modules on every MCP call, so they share its boundary."""
+        environment = self.repo / ".venv"
+        (environment / "bin").mkdir(parents=True)
+        (environment / "lib/freehand").mkdir(parents=True)
+        module = environment / "lib/freehand/cli.py"
+        module.write_text("original")
+        (environment / "bin/python").symlink_to(sys.executable)
+        binary = environment / "bin/freehand"
+        binary.write_text(f"#!{environment / 'bin/python'}\n" + FAKE)
+        binary.chmod(0o700)
+        with (patch.dict(os.environ, PATH=str(environment / "bin") + os.pathsep + os.defpath),
+              self.assertRaises(provider_runner.ProviderFailure) as caught):
+            self.launch("worker", "replace-runtime", route=dict(ROUTE, assignment={"writes": ["."]}))
+        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(module.read_text(), "original")
+
     def test_malformed_incomplete_and_inconsistent_turns_stop_before_any_switch(self):
         """A missing terminal event, tool completion or model binding leaves the effects uncertain."""
         for action in ("malformed", "missing", "incomplete", "wrong-model", "activity", "late", "conflict"):
@@ -758,6 +777,8 @@ for _ in range(500):
                 ("freehand mcp tools scope --help", blocked, 1, False),
                 ("freehand mcp tools other > file", blocked, 1, True),
                 ("freehand mcp tools scope history | head", blocked, 1, True),
+                ("echo \"run freehand mcp call scope history '{}'\" > notes.md", blocked, 1, False),
+                ("freehand mcp tools scope\nfreehand mcp call other read", blocked, 1, True),
                 ("freehand mcp tools scope", not_run, 0, False),
                 ("freehand mcp call other read '{}'", blocked, 1, True),
                 ("freehand mcp call scope history '{}'", blocked, 1, True),
