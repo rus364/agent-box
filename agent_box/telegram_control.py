@@ -16,6 +16,7 @@ import unicodedata
 from . import host_podman, sessions
 from .errors import AgentBoxError
 from .notify import inline_keyboard
+from .screen_image import HEIGHT, WIDTH, render, visible_text
 
 if TYPE_CHECKING:
     from .notify_service import Prompt, Registration
@@ -140,15 +141,23 @@ def capture(entry):
     fields = pane_fields(entry)
     if not fields or int(fields["pane_width"]) * int(fields["pane_height"]) > 100_000:
         return None, b""
-    raw = _tmux(entry.origin, ("capture-pane", "-p", "-t", fields["pane_id"]))
+    raw = _tmux(entry.origin, ("capture-pane", "-p", "-e", "-t", fields["pane_id"]))
     if raw is not None and pane_fields(entry) == fields:
         return Screen(fields, hashlib.sha256(raw).digest()), raw
     return None, b""
 
 
-def visible_text(raw):
-    body = raw.decode("utf-8", errors="replace")
-    return "".join(c for c in body if c == "\n" or not unicodedata.category(c).startswith("C"))
+def _screen_media(screen, raw):
+    cols, rows = int(screen.fields["pane_width"]), int(screen.fields["pane_height"])
+    try:
+        png = render(raw, cols, rows)
+    except Exception:
+        # A renderer failure must leave the shared poller and text delivery usable.
+        return None
+    width, height = cols * WIDTH, rows * HEIGHT
+    if width + height > 10_000 or max(width, height) > 20 * min(width, height) or len(png) > 10 * 1024 * 1024:
+        return "sendDocument", {"document": png}
+    return "sendPhoto", {"photo": png}
 
 
 def read_screen(entry):
@@ -262,14 +271,17 @@ class Bot:
                 del self.receipts[next(iter(self.receipts))]
 
     def say(self, text, *, screen=False, reply_to=None, reply_markup=None):
-        body = {"chat_id": self.chat, "text": text, "link_preview_options": {"is_disabled": True}}
+        body = {"text": text, "link_preview_options": {"is_disabled": True}}
         if screen:
             body["parse_mode"] = "HTML"
         if reply_to is not None:
             body["reply_parameters"] = {"message_id": reply_to}
         if reply_markup:
             body["reply_markup"] = reply_markup
-        payload = self.request(self.token, "sendMessage", body, proxy=self.proxy, timeout=5)
+        return self._send("sendMessage", body)
+
+    def _send(self, method, body, *, timeout=5):
+        payload = self.request(self.token, method, {**body, "chat_id": self.chat}, proxy=self.proxy, timeout=timeout)
         result = payload.get("result") if payload else None
         message_id = result.get("message_id") if isinstance(result, dict) else None
         return message_id if type(message_id) is int and message_id > 0 else None
@@ -486,6 +498,7 @@ class Bot:
             capture_generation = entry.generation
             generation = capture_generation if generation is None else generation
         screen, raw = capture(entry)
+        media = _screen_media(screen, raw) if screen else None
         with self.service.lock:
             if not self.current_locked(entry, capture_generation):
                 screen = None
@@ -496,16 +509,28 @@ class Bot:
         if screen is None:
             self.say("The pane is unavailable or changed during capture. Try /screen again.")
             return
-        body = visible_text(raw)
-        if len(body) > 3600:
-            body = "…\n" + body[-3600:]
         note = "Input is unavailable for this screen. " + TERMINAL
         if entry.origin.provider_remote:
             note = PROVIDER_REMOTE
         elif ready:
             note = "Reply with text to request a preview"
             note += " (one line only)." if screen.single_line_only else "."
-        if (message_id := self.say(f"{escape(note)}\n<pre>{escape(body or ' ')}</pre>", screen=True)):
+        message_id = None
+        if media:
+            method, attachment = media
+            # An upload that times out after delivery would be followed by a duplicate text screen.
+            message_id = self._send(method, {**attachment, "caption": escape(note[:1024]), "parse_mode": "HTML"},
+                                    timeout=20)
+        if not message_id:
+            # The grant or turn can disappear while the upload is in flight.
+            with self.service.lock:
+                if not self.current_locked(entry, capture_generation):
+                    return
+            body = visible_text(raw)
+            if len(body) > 3600:
+                body = "…\n" + body[-3600:]
+            message_id = self.say(f"{escape(note)}\n<pre>{escape(body or ' ')}</pre>", screen=True)
+        if message_id:
             self.remember(message_id, Receipt(entry, generation, expires, can_propose=ready))
 
     def reply(self, message_id, value, *, source_id, callback=False):

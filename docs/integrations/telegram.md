@@ -140,12 +140,20 @@ every existing command and description, including `/send`, `/allow` and
 
 Send `/help` or `/sessions`. The list shows up to 20 sessions per page and
 includes commands for adjacent pages, such as `/sessions 2`. Tap a session or
-send `/select 7e28d91c052a` using its ID. Tap **Screen** after selecting a
-session or send `/screen` to see the visible pane text. Use `/status` to check
-the selected session. Tap **Screen** on a notice or reply to it with `/screen`
-to see its origin. The selection stays where it is. Screens requested from an
-earlier turn are read-only. A reply to any part of a recent report goes to that
-report's session, including when another session is selected.
+send `/select 7e28d91c052a` using its ID. Use `/status` to check the selection.
+
+Tap **Screen** or send `/screen` to see the selected session's visible pane.
+Agent-box renders a PNG with the terminal's columns, colors and bold text,
+without the cursor or scrollback. Open the photo and zoom in to read wide lines.
+The embedded public-domain X11 misc-fixed 9×15 font needs no installation.
+Missing glyphs appear as boxes. Images outside Telegram's photo limits arrive
+as PNG files. If rendering or upload fails, the bot sends the last part of the
+pane as text.
+
+Tap **Screen** on a notice or reply to it with `/screen` to see its origin
+without changing the selection. Screens requested from an earlier turn are
+read-only. A reply to any part of a recent report goes to that report's
+session, including when another session is selected.
 
 For a follow-up, detach the terminal before the turn finishes. Reply with your
 proposed text to the completion notice or to a screen that invites a preview.

@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from agent_box import notify, notify_service, paths, sessions, telegram_control as control
+from agent_box import notify, notify_service, paths, screen_image, sessions, telegram_control as control
 from agent_box.config import Config
 
 
@@ -71,8 +71,18 @@ class TelegramControlTests(unittest.TestCase):
 
     def screen(self, **overrides):
         fields = dict.fromkeys(control._FORMATS, "0")
-        fields.update(session_activity="10", bracket_paste_flag="1")
+        fields.update(session_activity="10", bracket_paste_flag="1", pane_width="24", pane_height="2")
         return control.Screen(fields | overrides, b"editor")
+
+    def assert_photo(self, raw, screen=None):
+        _, method, body = self.api.call_args.args
+        self.assertEqual(method, "sendPhoto")
+        self.assertEqual(body["chat_id"], -101)
+        self.assertEqual(body["parse_mode"], "HTML")
+        fields = (screen or self.screen()).fields
+        expected = screen_image.render(raw, int(fields["pane_width"]), int(fields["pane_height"]))
+        self.assertEqual(body["photo"], expected)
+        return body["caption"]
 
     def completion(self, fields, *, message_ids=(11, 12)):
         with (mock.patch.object(control, "pane_fields", return_value=fields),
@@ -253,7 +263,7 @@ class TelegramControlTests(unittest.TestCase):
             with mock.patch.object(control, "capture", return_value=(self.screen(), b"Codex pane")) as capture:
                 self.press(screen["callback_data"], 72)
                 capture.assert_called_once_with(self.two)
-                self.assertIn("Codex pane", self.api.call_args.args[2]["text"])
+                self.assert_photo(b"Codex pane")
                 self.assertIs(self.bot.selected, self.one)
 
             self.registration("two")
@@ -275,6 +285,8 @@ class TelegramControlTests(unittest.TestCase):
             pending = [old_command, old_callback]
 
             def request(_token, method, body, **_kwargs):
+                if method == "sendPhoto":
+                    return self.api(_token, method, body, **_kwargs)
                 if method == "answerCallbackQuery":
                     self.assertEqual(body["callback_query_id"], fresh_callback["callback_query"]["id"])
                     return {"result": True}
@@ -316,7 +328,7 @@ class TelegramControlTests(unittest.TestCase):
         ])
         self.assertEqual(handled, [fresh_message, fresh_callback])
         self.assertEqual(say.call_args_list[0], mock.call(control.HELP))
-        self.assertIn("fresh pane", say.call_args.args[0])
+        self.assert_photo(b"fresh pane")
         capture.assert_called_once_with(self.one)
 
     def test_retired_and_expired_notice_cannot_select_a_different_pane(self):
@@ -438,6 +450,81 @@ class TelegramControlTests(unittest.TestCase):
                     capture.assert_called_once_with(self.one)
                     tmux.assert_not_called()
 
+    def test_photo_reply_previews_the_same_colored_pane_without_escape_codes(self):
+        """The photo ID must route replies, and a color-only change must invalidate Send."""
+        fields = self.screen(pane_id="%7").fields
+        self.completion(fields)
+        self.bot.selected = self.two
+        raw = b"\x1b[31m<draft>\x1b[m"
+        with (mock.patch.object(control, "pane_fields", return_value=fields),
+              mock.patch.object(control, "_tmux", return_value=raw) as tmux):
+            self.handle("/screen", reply=11)
+            tmux.assert_called_once_with(self.one.origin, ("capture-pane", "-p", "-e", "-t", "%7"))
+            self.assertIn("Reply with text", self.assert_photo(raw))
+            self.assertIs(self.bot.receipts[71].entry, self.one)
+            self.api.return_value = {"result": {"message_id": 72}}
+            self.handle("follow-up", reply=71)
+            self.assertIn("Current pane\n<pre>&lt;draft&gt;</pre>", self.api.call_args.args[2]["text"])
+            tmux.reset_mock()
+            tmux.side_effect = [b"", raw.replace(b"31m", b"32m"), b""]
+            self.handle("/send", reply=72)
+            self.assertIn("pane changed", self.api.call_args.args[2]["text"])
+            self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
+                             ["load-buffer", "capture-pane", "delete-buffer"])
+
+    def test_screen_document_only_outside_photo_limits(self):
+        """The Bot API counts pixels and rejects extreme proportions in either orientation."""
+        self.bot.selected = self.one
+        for cols, rows, document in [(100, 3, False), (101, 3, True), (1, 13, True),
+                                     (1000, 66, False), (1000, 67, True)]:
+            screen = self.screen(pane_width=str(cols), pane_height=str(rows))
+            with (self.subTest(cols=cols, rows=rows),
+                  mock.patch.object(control, "capture", return_value=(screen, b"pane")),
+                  mock.patch.object(control, "render", return_value=b"png")):
+                self.handle("/screen")
+                _, method, body = self.api.call_args.args
+                self.assertEqual(method, "sendDocument" if document else "sendPhoto")
+                self.assertEqual(body["document" if document else "photo"], b"png")
+                self.assertEqual(body["chat_id"], -101)
+                self.assertIn("Input is unavailable", body["caption"])
+                self.assertIs(self.bot.receipts[71].entry, self.one)
+
+    def test_screen_failures_keep_a_readable_text_reply_target(self):
+        """An unavailable renderer or upload must not leave the user without a usable screen."""
+        raw = b"\x1b]8;;https://hidden\x1b\\\x1b[1m<&>\x1b[0m\x1b]8;;\x07"
+        self.bot.selected = self.one
+        self.completion(self.screen().fields)
+        for stage in ("render", "upload"):
+            with (self.subTest(stage=stage), ExitStack() as stack,
+                  mock.patch.object(control, "capture", return_value=(self.screen(), raw))):
+                self.api.reset_mock()
+                self.bot.receipts.clear()
+                if stage == "render":
+                    stack.enter_context(mock.patch.object(control, "render", side_effect=ValueError))
+                else:
+                    self.api.side_effect = [None, {"result": {"message_id": 71}}]
+                self.handle("/screen")
+                methods = [call.args[1] for call in self.api.call_args_list]
+                self.assertEqual(methods, ["sendMessage"] if stage == "render" else ["sendPhoto", "sendMessage"])
+                body = self.api.call_args.args[2]
+                self.assertEqual(body["text"], "Reply with text to request a preview.\n<pre>&lt;&amp;&gt;</pre>")
+                self.assertEqual(body["parse_mode"], "HTML")
+                self.assertTrue(self.bot.receipts[71].can_propose)
+
+    def test_revoked_pane_does_not_retry_with_text(self):
+        """The first upload can outlive the grant authorizing the fallback."""
+        self.bot.selected = self.one
+
+        def retire(*_args, **_kwargs):
+            del self.service.registrations["one"]
+
+        self.api.side_effect = retire
+        with mock.patch.object(control, "capture", return_value=(self.screen(), b"private")):
+            self.handle("/screen")
+        self.api.assert_called_once()
+        self.assertEqual(self.api.call_args.args[1], "sendPhoto")
+        self.assertFalse(self.bot.receipts)
+
     def test_screen_refresh_requires_untouched_live_editor(self):
         """A refresh cannot grant text after local input, pane changes, a prompt or expiry."""
         self.bot.selected = self.one
@@ -462,7 +549,7 @@ class TelegramControlTests(unittest.TestCase):
                       mock.patch.object(control, "pane_fields", return_value=new.fields),
                       mock.patch.object(control, "send_text") as send):
                     self.handle("/screen")
-                    self.assertIn("Input is unavailable", self.api.call_args.args[2]["text"])
+                    self.assertIn("Input is unavailable", self.assert_photo(b"visible"))
                     self.handle("text", reply=71)
                     send.assert_not_called()
                 self.one.prompt = None
@@ -482,9 +569,7 @@ class TelegramControlTests(unittest.TestCase):
         self.api.return_value = {"result": {"message_id": 72}}
         with mock.patch.object(control, "capture", return_value=(screen, b"current pane")) as capture:
             self.handle("/screen", reply=12)
-            snapshot = self.api.call_args.args[2]["text"]
-            self.assertIn("current pane", snapshot)
-            self.assertIn("Input is unavailable", snapshot)
+            self.assertIn("Input is unavailable", self.assert_photo(b"current pane"))
             self.assertNotIn(72, self.bot.receipts)
             for message_id in (11, 71, 72):
                 self.handle("stale text", reply=message_id)
@@ -521,8 +606,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertFalse(self.bot.receipts[11].can_propose)
                 with mock.patch.object(control, "capture", return_value=(screen, b"origin pane")) as capture:
                     self.handle("/screen", reply=11)
-                    self.assertIn("origin pane", self.api.call_args.args[2]["text"])
-                    self.assertIn("Input is unavailable", self.api.call_args.args[2]["text"])
+                    self.assertIn("Input is unavailable", self.assert_photo(b"origin pane"))
                     self.handle("stale text", reply=11)
                     self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
                     capture.assert_called_once_with(self.one)
@@ -568,7 +652,7 @@ class TelegramControlTests(unittest.TestCase):
               mock.patch.object(control, "read_screen", return_value=screen),
               mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
             self.handle("/screen", reply=11)
-            self.assertIn("preview (one line only).", self.api.call_args.args[2]["text"])
+            self.assertIn("preview (one line only).", self.assert_photo(b"editor"))
             self.api.return_value = {"result": {"message_id": 72}}
             for value in ("first\nsecond", "trailing newline\n", "first\u2028second", "escape\x1b", "return\r"):
                 with self.subTest(value=value):
@@ -669,8 +753,7 @@ class TelegramControlTests(unittest.TestCase):
         with mock.patch.object(control, "capture", return_value=(screen, b"current origin")) as capture:
             for message_id in (11, 12, 13):
                 self.handle("/screen", reply=message_id)
-                self.assertIn("current origin", self.api.call_args.args[2]["text"])
-                self.assertIn("Input is unavailable", self.api.call_args.args[2]["text"])
+                self.assertIn("Input is unavailable", self.assert_photo(b"current origin"))
                 self.handle("stale text", reply=message_id)
                 self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
             self.assertEqual(capture.call_args_list, [mock.call(self.one)] * 3)
@@ -694,7 +777,7 @@ class TelegramControlTests(unittest.TestCase):
                 with (mock.patch.object(control, "pane_fields", return_value={"live": "1"}),
                       mock.patch.object(control, "capture", return_value=(self.screen(), b"current prompt"))):
                     self.handle("/screen", reply=61)
-                    self.assertIn("current prompt", self.api.call_args.args[2]["text"])
+                    self.assert_photo(b"current prompt")
                     for message_id in (61, 71):
                         self.handle(response, reply=message_id)
                         self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
@@ -717,8 +800,7 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("/select " + self.one.control_marker[:12])
             self.assertIs(self.bot.selected, self.one)
             self.handle("/screen", reply=11)
-            self.assertIn("visible", self.api.call_args.args[2]["text"])
-            self.assertIn(html.escape(control.PROVIDER_REMOTE), self.api.call_args.args[2]["text"])
+            self.assertEqual(self.assert_photo(b"visible"), html.escape(control.PROVIDER_REMOTE))
             self.handle("text", reply=11)
             self.handle("text", reply=71)
             send.assert_not_called()
@@ -799,7 +881,7 @@ class TelegramControlTests(unittest.TestCase):
                                 self.assertIsNone(receipt.prompt)
                                 with mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")):
                                     self.handle("/screen", reply=88)
-                                self.assertIn("origin pane", self.api.call_args.args[2]["text"])
+                                self.assert_photo(b"origin pane")
                             self.assertIs(self.one.prompt, replacement)
                             if prompt is not None and case not in {"canceled", "turnover"}:
                                 self.assertEqual(hook.recv(1), b"")
@@ -857,8 +939,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
                 fields.assert_not_called()
                 self.handle("/screen", reply=11)
-                self.assertIn("origin pane", self.api.call_args.args[2]["text"])
-                self.assertIn("Input is unavailable", self.api.call_args.args[2]["text"])
+                self.assertIn("Input is unavailable", self.assert_photo(b"origin pane"))
                 capture.assert_called_once_with(self.one)
 
             with (mock.patch.object(control.time, "monotonic", return_value=now + control.REPLY_AGE),
@@ -988,8 +1069,7 @@ class TelegramControlTests(unittest.TestCase):
                         self.assertFalse(output.exists())
                         self.api.return_value = {"result": {"message_id": 72}}
                         self.handle("/screen", reply=12)
-                        self.assertIn("Reply with text to request a preview", self.api.call_args.args[2]["text"])
-                        self.assertIn("UPDATED", self.api.call_args.args[2]["text"])
+                        self.assertIn("Reply with text to request a preview", self.assert_photo(b"UPDATED", refreshed))
                         value = '$(echo literal); "quoted" \\ paths'
                         if refreshed.single_line_only:
                             self.handle(value + "\nsecond line", reply=72)
@@ -1006,9 +1086,8 @@ class TelegramControlTests(unittest.TestCase):
                         self.assertIsNone(self.one.turn)
                         self.api.return_value = {"result": {"message_id": 74}}
                         self.handle("/screen", reply=12)
-                        snapshot = self.api.call_args.args[2]["text"]
-                        self.assertIn("RECEIVED", snapshot)
-                        self.assertIn("Input is unavailable", snapshot)
+                        caption = self.assert_photo(b"UPDATED\nRECEIVED", refreshed)
+                        self.assertIn("Input is unavailable", caption)
                         self.assertIs(self.bot.selected, self.two)
                         for message_id in (12, 74):
                             self.handle("stale text", reply=message_id)

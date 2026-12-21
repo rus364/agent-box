@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import urllib.error
@@ -104,14 +105,32 @@ _delivery = ContextVar("telegram_delivery", default=(None, None))
 _message_controls = ContextVar("telegram_message_controls", default=(None, None))
 
 
+def _multipart_png(body):
+    """Keep screen bytes in memory and use only fixed Bot API field names."""
+    boundary = secrets.token_hex(24)
+    parts = []
+    for name, value in body.items():
+        header = f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
+        if isinstance(value, bytes):
+            header += '; filename="screen.png"\r\nContent-Type: image/png'
+        else:
+            value = str(value).encode()
+        parts.extend((header.encode(), b"\r\n\r\n", value, b"\r\n"))
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 def bot_request(token, method, body, *, proxy=None, timeout=20):
     """Return a successful Bot API envelope without exposing request details."""
 
     url = f"https://{TELEGRAM_HOST}/bot{token}/{method}"
-    body = json.dumps(body).encode()
     try:
+        if method in {"sendPhoto", "sendDocument"}:
+            data, content_type = _multipart_png(body)
+        else:
+            data, content_type = json.dumps(body).encode(), "application/json"
         request = urllib.request.Request(
-            url, data=body, headers={"Content-Type": "application/json"}, method="POST",
+            url, data=data, headers={"Content-Type": content_type}, method="POST",
         )
         open_request = urllib.request.urlopen
         if proxy is not None:

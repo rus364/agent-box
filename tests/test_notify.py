@@ -1,3 +1,4 @@
+from email.parser import BytesParser
 import io
 import json
 import os
@@ -867,6 +868,32 @@ class NotifyLogicTests(unittest.TestCase):
             notify.TELEGRAM_TEXT_LIMIT,
         )
         self.assertEqual(fallback[1]["text"], "🙂")
+
+    def test_screen_multipart_preserves_binary_data_and_delivery_proxy(self):
+        """Photos and files must reach the chosen proxy without re-encoding the PNG as text."""
+        png = b"\x89PNG\r\n\x1a\n\x00\xff\r\n"
+        for method, field in (("sendPhoto", "photo"), ("sendDocument", "document")):
+            with (self.subTest(method=method),
+                  mock.patch.object(notify.urllib.request, "build_opener") as build):
+                opener = build.return_value
+                opener.open.return_value = io.BytesIO(b'{"ok":true,"result":{"message_id":71}}')
+                body = {"chat_id": -101, "caption": "É &amp; Ж", "parse_mode": "HTML", field: png}
+                response = notify.bot_request("secret-token", method, body, proxy="http://proxy:8080", timeout=5)
+                self.assertEqual(response["result"]["message_id"], 71)
+                self.assertEqual(build.call_args.args[-1].proxy.hostname, "proxy")
+                request = opener.open.call_args.args[0]
+                self.assertEqual(opener.open.call_args.kwargs, {"timeout": 5})
+                self.assertTrue(request.full_url.endswith("/" + method))
+                self.assertNotIn(b"secret-token", request.data)
+                header = f"Content-Type: {request.get_header('Content-type')}\r\n\r\n".encode()
+                message = BytesParser().parsebytes(header + request.data)
+                self.assertEqual(message.get_content_type(), "multipart/form-data")
+                parts = {p.get_param("name", header="content-disposition"): p for p in message.get_payload()}
+                self.assertEqual(parts[field].get_filename(), "screen.png")
+                self.assertEqual(parts[field].get_content_type(), "image/png")
+                for name, value in body.items():
+                    expected = png if name == field else str(value).encode()
+                    self.assertEqual(parts[name].get_payload(decode=True), expected)
 
     def test_telegram_errors_do_not_leak_token(self):
         output = io.StringIO()
