@@ -116,6 +116,23 @@ class LaunchOptionDispatchTests(unittest.TestCase):
                 pass
         return die, (host, box, attach, show)
 
+    def test_version_prints_the_installed_version_without_starting_an_agent(self):
+        """A version query must work outside a valid project without preparing or launching a box."""
+        from agent_box import cli, project_config, runtime
+        with unittest.mock.patch("sys.argv", ["agent-box", "--version"]), \
+             unittest.mock.patch("importlib.metadata.version", return_value="2.3.4") as version, \
+             unittest.mock.patch.object(project_config, "load", side_effect=AgentBoxError("broken project")), \
+             unittest.mock.patch("agent_box.upgrades.before_launch") as prepare, \
+             unittest.mock.patch.object(runtime, "runtime_main") as launch, \
+             unittest.mock.patch.object(runtime, "build_image") as build, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main()
+        version.assert_called_once_with("agent-box-tool")
+        self.assertEqual(output.getvalue(), "2.3.4\n")
+        prepare.assert_not_called()
+        launch.assert_not_called()
+        build.assert_not_called()
+
     def test_options_that_cannot_apply_are_refused_instead_of_ignored(self):
         for argv, message in ((["--host", "--mount", "/x", "claude"], "--mount needs a container"),
                               (["--host", "--network=host"], "--network needs a container"),
@@ -149,7 +166,8 @@ class LaunchOptionDispatchTests(unittest.TestCase):
 
     def test_options_and_named_agents_still_launch(self):
         """Only a bare word is refused: options reach the default agent, a prompt reaches a named one."""
-        for argv in ([], ["--continue"], ["claude", "fix it"], ["ext", "openrouter", "--model", "x"]):
+        for argv in ([], ["--continue"], ["claude", "fix it"], ["codex", "--version"],
+                     ["ext", "openrouter", "--model", "x"]):
             with self.subTest(argv=argv):
                 die, (_, box, _, _) = self.run_main(argv)
                 die.assert_not_called()

@@ -50,7 +50,7 @@ def usage_text() -> None:
   agent-box uninstall [--purge] [--yes]
   agent-box completion bash|zsh
   agent-box tracker COMMAND | workflow COMMAND | text COMMAND
-  agent-box selftest | help
+  agent-box selftest | help | --version
 
 Options go before the agent; everything after it reaches the agent unchanged,
 and '--' ends them early. Without an agent name the default agent starts
@@ -1072,6 +1072,10 @@ def _agy_read_only_launch(args):
 
 @herdr.host_publisher
 def main() -> None:
+    if sys.argv[1:] == ["--version"]:
+        from .runtime_bundle import package_version
+        print(package_version(Path(__file__).parent) or "unknown")
+        return
     if sys.argv[1:2] in (["_agy-start"], ["_agy-watch"]):
         from . import agy_bridge
         if sys.argv[1] == "_agy-start" and len(sys.argv) >= 4:

@@ -1,4 +1,5 @@
 """Deletion is conditional on live integration proof, never on tracker Done alone."""
+import os
 import copy
 import tempfile
 import unittest
@@ -877,12 +878,48 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(result['remote']['status'], 'deleted')
         self.assertFalse(self.exists(remote=True))
 
-    def test_transport_failure_preserves_remote_and_retry_uses_fresh_proof(self):
+    def test_box_skips_unreachable_file_origin_and_names_the_parent_host_retry(self):
+        """An unmounted origin defers remote cleanup for the whole tree without blocking local cleanup."""
         self.integrated()
+        self.descendant('8')
+        missing = self.directory / 'outside mounts.git'
+        self.config._session_container = True
+        for url in (str(missing), missing.as_uri(), '../outside mounts.git'):
+            with self.subTest(url=url):
+                gw.git(self.root, 'config', 'remote.origin.pushurl', url)
+                result = self.dispatch_land('cleanup')['cleanup']
+                for item in (result, self.descendant_outcomes(result)['8']):
+                    self.assertEqual(item['remote']['status'], 'skipped')
+                    self.assertIn('on the host', item['remote']['reason'])
+                    self.assertIn('agent-box workflow land 7 cleanup', item['remote']['reason'])
+                self.assertFalse(self.exists())
+                self.assertTrue(self.exists(remote=True))
+
+        self.config._session_container = False
+        self.assertEqual(self.run_cleanup()['remote']['status'], 'error')
+        gw.git(self.root, 'config', '--unset', 'remote.origin.pushurl')
+        self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
+
+    def test_box_treats_an_unsearchable_origin_directory_as_unreachable(self):
+        """A box without the host's groups can read but not enter an origin; that still belongs on the host."""
+        self.config._session_container = True
+        origin = self.directory / 'readable-only.git'
+        origin.mkdir()
+        self.assertFalse(cleanup._inaccessible_file_origin(self.root, str(origin)))
+        with patch.object(cleanup.os, 'access', side_effect=lambda path, mode: not mode & os.X_OK):
+            self.assertTrue(cleanup._inaccessible_file_origin(self.root, str(origin)))
+        # An untraversable ancestor raises on Python before 3.14 instead of answering False.
+        with patch.object(cleanup.Path, 'is_dir', side_effect=PermissionError):
+            self.assertTrue(cleanup._inaccessible_file_origin(self.root, str(origin)))
+
+    def test_transport_failure_preserves_remote_and_retry_uses_fresh_proof(self):
+        """A failed query for a visible origin remains an error even inside a box."""
+        self.integrated()
+        self.config._session_container = True
         with patch.object(cleanup, '_remote_refs', side_effect=AgentBoxError('origin unavailable')):
             result = self.run_cleanup()
         self.assertEqual(result['local']['status'], 'deleted')
-        self.assertIn('origin unavailable', result['remote']['reason'])
+        self.assertEqual(result['remote'], {'status': 'error', 'reason': 'origin unavailable'})
         self.assertTrue(self.exists(remote=True))
         self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
 

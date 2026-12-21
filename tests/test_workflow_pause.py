@@ -200,7 +200,7 @@ class PauseTests(WorkflowCase):
         self.task.state = 'Done'
         self.config.workflow.merge_mode = 'local'
         self.config.workflow.cleanup_local_branches = True
-        result = branch_cleanup._cleanup_branch(self.root, self.config, self.task, base='main')
+        result = branch_cleanup._cleanup_branch(self.root, self.config, self.task, retry='land 1 cleanup', base='main')
         self.assertEqual(result['local']['status'], 'error')
         self.assertEqual(gw.local_branch_head(self.root, self.branch), self.head)
 

@@ -20,7 +20,12 @@ An explicit `claude`, `codex`, `mcode` or `agy` always wins. The default agent
 receives only options: a prompt needs the agent named, and a word that is not
 a command is refused rather than sent as a prompt.
 
-Everything after the agent name reaches the agent unchanged; `--` ends
+Run `agent-box --version` to print the installed package version without
+building an image or starting an agent. A workspace bundle without package
+metadata prints `unknown`.
+
+Everything after the agent name reaches the agent unchanged. For example,
+`agent-box codex --version` asks Codex for its version. Use `--` to end
 agent-box options early.
 
 Container launches keep the CLI's own permission settings by default. To

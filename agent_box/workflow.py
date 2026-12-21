@@ -1584,7 +1584,7 @@ def missing_worktree_hint(task_id, *, path=None, done=False, parent=True):
         retry = f"agent-box workflow land {ident} cleanup" if parent else f"agent-box workflow finish {ident}"
         return (f"Task {task_id} is Done and its checkout {shlex.quote(str(path))} is not visible here. "
                 f"From the host, run {retry}; it reports how to release the registration safely")
-    return f"From an accessible checkout, run agent-box workflow resume {ident} --worktree"
+    return f"From an accessible checkout on the host, run agent-box workflow resume {ident}"
 
 
 def worktree_status(path, ownership, task_id):
@@ -1622,6 +1622,10 @@ def managed_task_worktree(root, task, main, worktrees):
     return match
 
 
+class MissingManagedWorktree(AgentBoxError):
+    """Only a missing directory with a registered task branch allows automatic recovery."""
+
+
 def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
     """Prefer a managed checkout, optionally following a uniquely occupied task branch elsewhere."""
     main, worktrees = gw.worktree_inventory(root)
@@ -1647,7 +1651,8 @@ def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
         if branch is None:
             raise AgentBoxError(f"Detached managed worktree for task {task.id} is missing at {path}. "
                                 "If moved, reconnect it with git worktree repair NEW_PATH before retrying")
-        raise AgentBoxError(f"Managed worktree for {branch} is missing at {path}. {missing_worktree_hint(task.id)}")
+        raise MissingManagedWorktree(
+            f"Managed worktree for {branch} is missing at {path}. {missing_worktree_hint(task.id)}")
     gw.verify_task_worktree(root, path, branch)
     return path
 
@@ -2817,7 +2822,7 @@ def parser():
     for name in ("begin", "pause", "resume", "inspect", "approve", "delegate", "review", "review-result", "review-budget", "validate", "finish", "pr", "land", "sync"):
         description = {
             "pause": "Preserve committed task work in its managed checkout or return a regular checkout to the base",
-            "resume": "Resume verified branches in the task checkout; use --worktree to recreate a missing managed checkout",
+            "resume": "Resume verified branches and recreate a missing registered managed checkout on the host",
             "sync": "Synchronize tracker tasks with a separate agent using read-only repository access. "
                     "A scheduled run can read a locally available source commit after checkout cleanup. "
                     "A managed run may use a scout for an oversized report.",
@@ -4025,7 +4030,11 @@ def _start(args, root, binding, config, adapter, task):
             locks.enter_context(task_lock(root, ident, operation, holder_task=task.id))
         worktree = args.worktree or args.command == "begin" and isolates_start(root, task, config)
         if args.command == "resume" and not worktree:
-            root = task_checkout(root, task)
+            try:
+                root = task_checkout(root, task)
+            except MissingManagedWorktree:
+                # Only the locked lookup can authorize recovery. Dispatch just chose the configuration.
+                worktree = True
         if worktree and not config.workflow.worktrees:
             existing = task_checkout(root, task, allow_missing=True)
             if not managed_storage_key(existing) or not (gw.current_branch(existing) or "").startswith(gw.branch_prefix(task.id)):
@@ -4121,7 +4130,7 @@ def _dispatch(args, *, resolved_binding=None):
         from .mcode_scout import result_checkout
         root = result_checkout(args.mcode_scout, invocation)
     elif invocation is not None and args.task:
-        allow_missing = (read_review_result or args.command == "finish"
+        allow_missing = (read_review_result or args.command in ("finish", "resume")
                          or args.command == "land" and args.action in ("merge", "cleanup"))
         root = task_checkout(invocation, SimpleNamespace(id=args.task), allow_missing=allow_missing,
                              include_user_owned=route_user_checkout)
