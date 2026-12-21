@@ -44,6 +44,19 @@ class AgyNotifyTests(unittest.TestCase):
             notify.notify_agy(json.dumps({**self.payload, **overrides}))
         self.assertEqual(output.getvalue(), "{}\n")
 
+    def test_pre_invocation_only_marks_the_root_turn_busy(self):
+        """The hook must acknowledge children without invalidating a parent's queue or sending a notice."""
+        route = fixture_route()
+        with (mock.patch.dict(os.environ, route, clear=True),
+              mock.patch.object(notify.notify_service, "submit") as submit):
+            self.hook(hookEventName="PreInvocation", prompt="private")
+            self.hook(hookEventName="PreInvocation", conversationId="child")
+            os.environ[notify.NOTIFY_OFF_ENV] = "1"
+            self.hook(hookEventName="PreInvocation")
+        submit.assert_called_once_with(route, "agy", "started", "")
+        self.send.assert_not_called()
+        self.report.assert_not_called()
+
     def test_hook_uses_final_planner_response_for_root_turn(self):
         """The final response can be included, while tool call arguments stay private."""
         self.hook()
@@ -124,6 +137,11 @@ class AgyNotifyTests(unittest.TestCase):
     def test_canceled_stop_acknowledges_without_sending_any_notification(self):
         """Canceling a turn never sends a completion or replays its previous reply."""
         self.hook(terminationReason="USER_CANCELED")
+        route = fixture_route()
+        with (mock.patch.dict(os.environ, route, clear=True),
+              mock.patch.object(notify.notify_service, "submit") as submit):
+            self.hook(terminationReason="USER_CANCELED")
+        submit.assert_called_once_with(route, "agy", "stopped", "")
         self.report.assert_not_called()
         self.send.assert_not_called()
 

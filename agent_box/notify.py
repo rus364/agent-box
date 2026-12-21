@@ -671,6 +671,12 @@ def emit(agent, project, kind, detail="", *, environment=None):
         _render_event(notify_service.AGENTS[agent], project, kind, detail)
 
 
+def _turn_boundary(agent, kind):
+    """Only a launch grant needs the boundary. Never forward the user's prompt."""
+    if not os.environ.get(NOTIFY_OFF_ENV) and (route := notify_service.route_environment(os.environ)):
+        notify_service.submit(route, agent, kind, "")
+
+
 def notify_claude() -> None:
     obj = parse_payload(sys.stdin.read())
     if os.environ.get(NOTIFY_OFF_ENV) or obj.get("agent_id"):
@@ -678,7 +684,9 @@ def notify_claude() -> None:
     event = obj.get("hook_event_name")
     kind = obj.get("notification_type")
     project = notify_project(str(obj.get("cwd") or ""))
-    if event in {"PermissionRequest", "Elicitation", "PreToolUse"}:
+    if event == "UserPromptSubmit":
+        _turn_boundary("claude", "started")
+    elif event in {"PermissionRequest", "Elicitation", "PreToolUse"}:
         _claude_prompt(event, obj)
     elif event == "Notification":
         # These notifications correspond to visible prompts. PermissionRequest
@@ -789,7 +797,9 @@ def _claude_prompt(event, obj):
 def notify_mcode(event: str, project: str, detail: str = "") -> None:
     if os.environ.get(NOTIFY_OFF_ENV):
         return
-    if event == "PermissionRequest":
+    if event == "UserPromptSubmit":
+        _turn_boundary("mcode", "started")
+    elif event == "PermissionRequest":
         emit("mcode", project, "terminal-permission")
     elif event == "Stop":
         emit("mcode", project, "finished", detail)
@@ -839,12 +849,17 @@ def _codex_background_rollout(transcript: str) -> bool:
 
 def notify_codex(payload: str | None = None) -> None:
     obj = parse_payload(sys.stdin.read() if payload is None else payload)
-    if (os.environ.get(NOTIFY_OFF_ENV) or obj.get("hook_event_name") != "Stop"
-            or obj.get("agent_id")):
+    event = obj.get("hook_event_name")
+    if os.environ.get(NOTIFY_OFF_ENV) or event not in ("Stop", "UserPromptSubmit") or obj.get("agent_id"):
+        return
+    transcript = obj.get("transcript_path")
+    if isinstance(transcript, str) and _codex_background_rollout(transcript):
+        return
+    if event == "UserPromptSubmit":
+        _turn_boundary("codex", "started")
         return
     # Ambient suggestions run Stop without a local rollout. A user's reply can contain the same JSON.
-    transcript = obj.get("transcript_path")
-    if transcript is None or (isinstance(transcript, str) and _codex_background_rollout(transcript)):
+    if transcript is None:
         return
     project = notify_project(str(obj.get("cwd") or os.getcwd()))
     emit("codex", project, "finished", obj.get("last_assistant_message"))
@@ -896,10 +911,17 @@ def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
         return
     try:
         obj = parse_payload(sys.stdin.read() if stdin_text is None else stdin_text)
-        if (obj.get("hookEventName") != "Stop" or obj.get("terminationReason") == "USER_CANCELED"
-                or not _agy_notification_allowed()):
-            return
         if obj.get("rootConversationId") and obj["rootConversationId"] != obj.get("conversationId"):
+            return
+        if obj.get("hookEventName") == "PreInvocation":
+            _turn_boundary("agy", "started")
+            return
+        if obj.get("hookEventName") != "Stop":
+            return
+        if obj.get("terminationReason") == "USER_CANCELED":
+            _turn_boundary("agy", "stopped")
+            return
+        if not _agy_notification_allowed():
             return
         workspace = obj.get("workspacePaths")
         cwd = obj.get("cwd") or (workspace[0] if isinstance(workspace, list) and workspace else "")
@@ -1011,6 +1033,7 @@ def reconcile_claude_notify_hooks(settings, enabled, path, report, *, control=Fa
         ("Notification", "idle_prompt", False),
         ("Notification", "permission_prompt", enabled),
         ("Notification", "elicitation_dialog", enabled),
+        ("UserPromptSubmit", None, enabled),
         ("Stop", None, enabled),
         ("StopFailure", None, enabled),
     ):

@@ -15,8 +15,11 @@ from .errors import AgentBoxError
 from .mounts import verify_mounted_object
 
 NOTIFY_KEY = "agent-box-notify"
+TURN_KEY = "agent-box-turn-start"
 HERDR_KEY = "agent-box-herdr"
 NOTIFY_HOOK = {"enabled": True, "Stop": [{"type": "command", "command": "exec agent-box notify agy"}]}
+# Keep separate ownership so adding a start hook never claims or rewrites a user's Stop group.
+TURN_HOOK = {"enabled": True, "PreInvocation": NOTIFY_HOOK["Stop"]}
 _STATUSLINE_COMMAND = {"type": "command", "command": claude_settings.STATUSLINE_COMMAND}
 _STATUSLINE = {**_STATUSLINE_COMMAND, "enabled": True, "stack_with_default": True}
 _HIDDEN_STATUSLINE = {**_STATUSLINE, "enabled": False}
@@ -472,7 +475,8 @@ def owns_hook(entry, expected):
 
 
 def reconcile_hooks(root, *, notify=None, herdr_desktop=None, report=None):
-    groups = ((NOTIFY_KEY, NOTIFY_HOOK, notify), (HERDR_KEY, herdr_hook_entry(), herdr_desktop))
+    groups = ((NOTIFY_KEY, NOTIFY_HOOK, notify), (TURN_KEY, TURN_HOOK, notify),
+              (HERDR_KEY, herdr_hook_entry(), herdr_desktop))
     if all(intent is None for _, _, intent in groups):
         return False
     path = paths.agy_hooks_path(root)
@@ -486,6 +490,8 @@ def reconcile_hooks(root, *, notify=None, herdr_desktop=None, report=None):
         changed = False
         for key, expected, intent in groups:
             if intent is None:
+                continue
+            if key == TURN_KEY and intent and not owns_hook(data.get(NOTIFY_KEY), NOTIFY_HOOK):
                 continue
             if key in data:
                 if not owns_hook(data[key], expected):
@@ -637,7 +643,8 @@ def check_profile(root=None):
                                    any(not isinstance(handler, dict) for handler in entry[event])
                                    for event in events & entry.keys())):
                         errors.append(f"Invalid hook group {group} in {path}")
-                for key, expected in ((NOTIFY_KEY, NOTIFY_HOOK), (HERDR_KEY, herdr_hook_entry())):
+                for key, expected in ((NOTIFY_KEY, NOTIFY_HOOK), (TURN_KEY, TURN_HOOK),
+                                      (HERDR_KEY, herdr_hook_entry())):
                     if key in content and not owns_hook(content[key], expected):
                         errors.append(f"Customized or disabled {key} hook in {path}")
             elif name == "MCP":

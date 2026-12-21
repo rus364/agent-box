@@ -1251,7 +1251,7 @@ class ApplyConfigTests(unittest.TestCase):
             upgrades.reconcile()
             self.assertTrue(marker.exists())
             hooks = json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes())
-            self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.STOP_HOOK])
+            self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.NOTIFY_HOOK])
 
     def test_failed_codex_config_read_does_not_complete_package_application(self):
         """Read access recovery must trigger a retry without requiring another upgrade."""
@@ -1271,7 +1271,7 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
             self.assertEqual(path.read_text(), original)
             hooks = json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes())
-            self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.STOP_HOOK])
+            self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.NOTIFY_HOOK])
 
     def test_ordinary_package_refresh_completes_with_an_unchanged_claude_settings_link(self):
         """A user-owned link requires no write when its target already matches the host settings."""
@@ -1370,7 +1370,7 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue((self.claude / "skills/ab-tracker").is_symlink())
         self.assertTrue((self.claude / "settings.json").is_file())
         codex_hooks = json.loads((self.root / "home/.codex/hooks.json").read_text())["hooks"]
-        self.assertIn(codex_settings.STOP_HOOK, codex_hooks["Stop"])
+        self.assertIn(codex_settings.NOTIFY_HOOK, codex_hooks["Stop"])
         self.assertTrue((self.root / "home/.codex/agents/ab-worker-1.toml").is_file())
         (self.shipped / "ab-tracker/SKILL.md").write_text("# vikunja v2\n")
         snapshot = self.root / "session/config.json"

@@ -1145,6 +1145,7 @@ input()
             doc["hooks"]["Stop"][-1]["hooks"][0]["timeout"] = 7
             path.write_text(json.dumps(doc))
         del doc["hooks"]["PermissionRequest"]
+        self.assertEqual(doc["hooks"].pop("UserPromptSubmit"), [bridge.hook_entry()])
         self.assertEqual(json.loads(path.read_text()), doc)
 
     def test_provider_does_not_receive_observer_secrets(self):
@@ -1208,6 +1209,31 @@ input()
               mock.patch.object(notify, "notify_mcode") as send):
             bridge.serve(os.getppid(), 9, server, {}, bridge.NOTICE_EVENTS)
         send.assert_called_once_with("Stop", "другой проект", "Finished <b>work</b>")
+
+    def test_prompt_observer_works_with_and_without_desktop(self):
+        """One root hook must invalidate Telegram input even when it also records Desktop identity."""
+        route = fixture_route()
+        session = "mvs_" + "1" * 32
+        message = f'UserPromptSubmit {session} ["project", ""]\n'.encode()
+        for desktop in (False, True):
+            env = dict(route)
+            if desktop:
+                env.update({bridge.herdr.RUN_ENV: "mcode/" + "a" * 32, bridge.herdr.ROOT_PID_ENV: str(os.getpid())})
+            server, peer = mock.Mock(), mock.MagicMock()
+            server.accept.return_value = peer, None
+            peer.makefile.return_value = io.BytesIO(message)
+            with (self.subTest(desktop=desktop), mock.patch.dict(os.environ, env, clear=True),
+                  mock.patch.object(bridge, "peer_pid", return_value=1),
+                  mock.patch.object(herdr_identity, "parent_pid", return_value=os.getppid()),
+                  mock.patch.object(bridge.select, "select", side_effect=[([server], [], []), ([9], [], [])]),
+                  mock.patch.object(bridge.herdr, "save_conversation") as identity,
+                  mock.patch.object(notify.notify_service, "submit") as submit):
+                settings = {"desktop": desktop, "interactive": True, "notifications": True}
+                events = bridge.session_events(settings, os.getpid())
+                self.assertEqual(events.count("UserPromptSubmit"), 1)
+                bridge.serve(os.getppid(), 9, server, {}, events)
+                submit.assert_called_once_with(route, "mcode", "started", "")
+                self.assertEqual(identity.called, desktop)
 
     def test_minimax_sanitizes_assistant_text_and_keeps_permission_notices_generic(self):
         """A foreground permission is actionable and raw assistant markup is unsafe."""

@@ -46,7 +46,7 @@ class AgyHerdrTests(unittest.TestCase):
             self.assertEqual(entry["run"], ["agent-box", *flags, "agy"])
 
     def test_hook_reconciliation_preserves_customizations_and_emits_inactive_reply(self):
-        """The two owned groups can be enabled and retired independently."""
+        """Desktop identity can retire independently of the two notification hooks."""
         path = paths.agy_hooks_path()
         personal = {"enabled": True, "Stop": [{"type": "command", "command": "true"}]}
         self._json(path, {"personal": personal})
@@ -57,12 +57,18 @@ class AgyHerdrTests(unittest.TestCase):
         data = json.loads(path.read_text())
         self.assertEqual(data[agy_settings.HERDR_KEY], agy_settings.herdr_hook_entry())
         self.assertTrue(agy_settings.reconcile_hooks(self.home, herdr_desktop=False))
-        self.assertEqual(json.loads(path.read_text()), {"personal": personal, agy_settings.NOTIFY_KEY: agy_settings.NOTIFY_HOOK})
+        self.assertEqual(json.loads(path.read_text()), {
+            "personal": personal, agy_settings.NOTIFY_KEY: agy_settings.NOTIFY_HOOK,
+            agy_settings.TURN_KEY: {
+                "enabled": True, "PreInvocation": [{"type": "command", "command": "exec agent-box notify agy"}],
+            },
+        })
         data[agy_settings.HERDR_KEY]["enabled"] = False
         self._json(path, data)
         report = []
         self.assertEqual(agy_settings.cleanup(self.home, report=report), [])
         del data[agy_settings.NOTIFY_KEY]
+        del data[agy_settings.TURN_KEY]
         self.assertEqual(json.loads(path.read_text()), data)
         self.assertTrue(any(agy_settings.HERDR_KEY in line for line in report))
 

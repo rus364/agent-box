@@ -1308,7 +1308,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                                                     side_effect=SystemExit("registration intercepted")) as register,
                                   self.assertRaisesRegex(SystemExit, "registration intercepted")):
                                 bridge.start(command[start + 1], command[start + 2:])
-                            events = ("Stop",) if args == batch else ("Stop", "PermissionRequest")
+                            events = ("Stop",) if args == batch else ("Stop", "PermissionRequest", "UserPromptSubmit")
                             self.assertEqual(register.call_args.args[2], events if expected else ())
 
     def test_box_information_commands_do_not_receive_notification_credentials(self):

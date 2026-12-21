@@ -1,7 +1,9 @@
 """Guarded terminal access for host-registered Telegram sessions."""
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 import hashlib
 from html import escape
 from pathlib import Path
@@ -16,22 +18,22 @@ import unicodedata
 from . import host_podman, sessions
 from .errors import AgentBoxError
 from .notify import SCREEN_BUTTON, inline_keyboard
-from .screen_image import HEIGHT, WIDTH, render, visible_text
+from .notify_service import Turn
+from .screen_image import HEIGHT, WIDTH, render, styled_lines, visible_text
 
 if TYPE_CHECKING:
     from .notify_service import Prompt, Registration
 
 PANE_MARKER = "@agent-box-telegram-pane"
-REPLY_AGE = 300
-CONFIRM_AGE = 45
+PAGE_AGE = 300
 UPDATE_AGE = 90
 MAX_RECEIPTS = 512
 SESSION_PAGE_SIZE = 20
 HELP = (
     "/sessions lists enabled sessions. Use /sessions 2 for the next page if available. "
     "Tap a session or use /select ID. /status checks it. "
-    "Tap Screen or use /screen to see the pane. Reply to a turn notice or eligible screen to preview text. "
-    "Tap Send or reply /send to that preview only if the editor is empty and idle. "
+    "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
+    "Busy sessions queue one message. Tap Cancel to withdraw it or send new text to replace it. "
     "Tap Allow or Deny on a Claude permission request, or reply /allow or /deny. "
     "Tap an option to answer a Claude question. Use the terminal for other dialogs."
 )
@@ -39,20 +41,17 @@ NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
 UNAVAILABLE = "That session is unavailable. Use /sessions."
 OFFLINE = "The bot was offline. Please resend your commands and replies or tap the buttons again."
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
-CONFIRM = ("Verify the text to send and check that the editor in the current pane is empty and idle. "
-           "Tap Send or reply /send to this preview to submit the text shown here. "
-           "If you see a draft or a dialog, return to the terminal. ")
+DIALOG = "A dialog is open. Answer it first."
+DRAFT = "The input contains a local draft. Clear it first."
+UNSURE = "Cannot verify an empty input field. Check /screen."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 
 
 # Numeric formats can be reused in tmux's final guard without parsing TUI content.
-_TURN_FIELDS = (
-    PANE_MARKER, "pid", "session_id", "window_id", "pane_id", "pane_pid",
-    "session_created", "session_activity",
-)
+_PANE_FIELDS = (PANE_MARKER, "pid", "session_id", "window_id", "pane_id", "pane_pid", "session_created")
 # Output can advance window_activity without changing the captured editor.
 _FORMATS = (
-    *_TURN_FIELDS, "session_attached", "session_windows", "window_panes",
+    *_PANE_FIELDS, "session_activity", "session_attached", "session_windows", "window_panes",
     "pane_dead", "pane_in_mode", "pane_input_off", "bracket_paste_flag",
     "cursor_x", "cursor_y", "pane_width", "pane_height", "history_size", "alternate_on",
 )
@@ -106,39 +105,67 @@ class Screen:
 
     @property
     def accepts_text(self):
-        return (self.fields["session_attached"] == "0" and self.fields["pane_in_mode"] == "0"
+        return (self.fields["pane_in_mode"] == "0"
                 and self.fields["pane_input_off"] == "0" and self.fields["bracket_paste_flag"] in {"", "1"})
 
     @property
     def single_line_only(self):
         return self.fields["bracket_paste_flag"] == ""
 
-
-@dataclass(frozen=True)
-class Confirmation:
-    message_id: int
-    screen: Screen = field(repr=False)
-    value: str = field(repr=False)
-    expires: float
+    @property
+    def identity(self):
+        return tuple(self.fields[name] for name in _PANE_FIELDS)
 
 
 @dataclass
-class Turn:
-    fields: dict = field(repr=False)
-    expires: float
-    confirmation: Confirmation | None = field(default=None, repr=False)
+class PendingText:
+    source_id: int
+    chat: int
+    value: str = field(repr=False)
+    pane: tuple = field(repr=False)
+    message_id: int | None = None
+    reason: str = ""
 
-    @classmethod
-    def from_completion(cls, fields, received):
-        # tmux reports activity in whole seconds. Input or detach in the
-        # hook's second is ambiguous even when the editor looks idle.
-        if (fields and fields["session_attached"] == "0"
-                and int(fields["session_activity"]) < received[1]):
-            return cls({name: fields[name] for name in _TURN_FIELDS}, received[0] + REPLY_AGE)
-        return None
 
-    def matches(self, fields):
-        return fields is not None and all(fields[name] == value for name, value in self.fields.items())
+_PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
+_MENU = re.compile(
+    r"^\s*(?:[❯›>]\s*)?\d+[.)]\s+(?:yes|no|allow|deny)\b|^\s*[❯›>]\s*\d+[.)]\s+"
+    r"|enter to (?:select|confirm|submit)|esc to (?:cancel|go back)|do you want to proceed\?"
+    r"|permission required|allow once|choose an option|\[y/n\]", re.I | re.M,
+)
+
+
+def input_refusal(agent, screen, raw, value):
+    """A prompt in the transcript is insufficient evidence of an empty composer."""
+    if not screen or not screen.accepts_text:
+        return "The pane is unavailable, changing or not accepting input."
+    if screen.single_line_only and value.splitlines() != [value]:
+        return "This pane accepts only one line."
+    if _MENU.search("\n".join(visible_text(raw).rstrip().split("\n")[-8:])):
+        return DIALOG
+    # Faint text in a composer is a placeholder (Codex: "Ask Codex to do anything"), not a draft.
+    lines = "\n".join("".join(" " if style.dim or style.hidden else char for char, style in cells).rstrip()
+                      for cells in styled_lines(raw)).rstrip().split("\n")
+    markers = _PROMPTS.get(agent, "")
+    for row in range(len(lines) - 1, max(-1, len(lines) - 7), -1):
+        line = lines[row].strip()
+        if not line or line[0] not in markers:
+            continue
+        if line[1:].strip():
+            return DRAFT
+        # Claude draws a rule under its editor. Other layouts need a cursor
+        # on the prompt itself. Never paste over a multiline continuation.
+        tail = lines[row + 1:]
+        ruled = bool(tail and re.fullmatch(r"\s*[─━]{3,}\s*", tail[0]))
+        if int(screen.fields["cursor_y"]) != row and not (agent == "claude" and ruled):
+            return UNSURE
+        if tail and not ruled and any(s.strip() for s in tail):
+            if len(tail) > 2 or not re.search(r"for shortcuts|context left|esc to interrupt", tail[-1], re.I):
+                return DRAFT
+            if any(s.strip() for s in tail[:-1]):
+                return DRAFT
+        return ""
+    return UNSURE
 
 
 def capture(entry):
@@ -195,10 +222,29 @@ def send_text(entry, screen, value, *, commit):
 class Receipt:
     entry: Registration
     generation: int
-    expires: float
-    can_propose: bool = False
     prompt: Prompt | None = None
-    confirmation: bool = False
+    text: bool = True
+
+    def current_text(self):
+        # The latest completion still identifies a busy session. Once a newer
+        # completion arrives, replies to the old turn can only request a screen.
+        return self.text and (self.entry.generation == self.generation
+                              or self.entry.last_completion == self.generation
+                              and self.entry.turn in (Turn.BUSY, Turn.DIALOG))
+
+    def accepts(self, value, callback):
+        if value == "/screen":
+            return True
+        if self.prompt:
+            if (self.entry.generation != self.generation or self.entry.prompt is not self.prompt
+                    or self.prompt.deadline <= time.monotonic()):
+                return False
+            if not callback:
+                return True
+            if self.prompt.kind == "native-permission":
+                return value in {"/allow", "/deny"}
+            return self.prompt.kind == "native-question" and value in self.prompt.choices
+        return not callback and (self.entry.generation == self.generation or self.current_text())
 
 
 @dataclass(frozen=True)
@@ -250,28 +296,17 @@ class Bot:
     def current_locked(self, entry, generation):
         return entry.generation == generation and self.has_entry_locked(entry)
 
-    def turn_locked(self, entry, generation):
-        if not entry.origin.provider_remote and self.current_locked(entry, generation) and entry.prompt is None:
-            turn = entry.turn
-            if turn and turn.expires > time.monotonic():
-                return turn
-        return None
-
     def remember(self, message_id, receipt, *, notice=False):
         with self.service.lock:
-            if receipt.expires <= time.monotonic():
-                return
             if isinstance(receipt, Receipt):
                 entry = receipt.entry
                 if not entry.origin.target or not self.has_entry_locked(entry):
                     return
-                if entry.generation != receipt.generation:
-                    if not notice:
-                        return
-                    # A delayed notice can still identify its pane for /screen.
-                    receipt = replace(receipt, can_propose=False, prompt=None)
-                elif (prompt := receipt.prompt) and (entry.prompt is not prompt or not prompt.pending()):
-                    receipt = replace(receipt, prompt=None)
+                if entry.generation != receipt.generation and not notice:
+                    return
+                if (prompt := receipt.prompt) and (entry.generation != receipt.generation
+                                                   or entry.prompt is not prompt or not prompt.pending()):
+                    receipt = replace(receipt, text=False, prompt=None)
             self.receipts[message_id] = receipt
             while len(self.receipts) > MAX_RECEIPTS:
                 del self.receipts[next(iter(self.receipts))]
@@ -435,15 +470,13 @@ class Bot:
             target_id = original.get("message_id") if isinstance(original, dict) else None
             if (not isinstance(original_chat, dict) or original_chat.get("id") != self.chat
                     or type(target_id) is not int or "external_reply" in message):
-                self.say("This reply does not identify a local session. Use /sessions.")
+                self.refuse(message_id, "This reply does not identify a local session. Use /sessions.")
                 return
             self.reply(target_id, value, source_id=message_id)
             return
 
         if command in {"/allow", "/deny"}:
             self.say(f"Use {command} as a reply to the Claude permission notice.")
-        elif command == "/send":
-            self.say("Use /send as a reply to the text preview.")
         elif command in {"/screen", "/status", "/help"} and arg:
             self.say(f"Use {command} without arguments.")
         elif command == "/sessions":
@@ -470,19 +503,34 @@ class Bot:
         elif command == "/start":
             self.say("Use /sessions to select a session or /help for commands." if entries else NO_SESSIONS)
         elif command.startswith(("/", "!")):
-            self.say("Unknown command. Use /help for commands.")
+            self.refuse(message_id, "Unknown command. Text starting with / or ! is reserved. Use /help.")
+        elif not entries or self.selected is None:
+            self.refuse(message_id, "No session selected. Choose one with /sessions." if entries else NO_SESSIONS)
         else:
-            self.say("Reply to a notice to send text, or use /sessions." if entries else NO_SESSIONS)
+            self.accept_text(self.selected, value, message_id)
 
     def handle_callback(self, query):
         message, query_id = query.get("message"), query.get("id")
         if not self.authorized_callback(query) or not isinstance(query_id, str) or not query_id:
             return
+        # Claim a cancellation before a slow Bot API answer can let a Stop overtake it.
+        message_id, date = message.get("message_id"), message.get("date")
+        cancel = (query.get("data") == "cancel" and type(date) is int and date > 0
+                  and type(message_id) is int and message_id > 0)
+        if cancel:
+            with self.service.lock:
+                entry = next((e for e in self.entries_locked() if e.queued and e.queued.message_id == message_id), None)
+                if entry:
+                    self.drop_locked(entry, "Cancelled.")
         self.request(self.token, "answerCallbackQuery", {"callback_query_id": query_id}, proxy=self.proxy, timeout=5)
+        if cancel:
+            if not entry:
+                self.say("This queued message is no longer available.")
+            return
         if not self.entries():
             self.say(NO_SESSIONS)
             return
-        date, message_id, data = message.get("date"), message.get("message_id"), query.get("data")
+        data = query.get("data")
         # InaccessibleMessage has date 0. An accessible button's date is the
         # bot message's date, so the poll offset determines when it was pressed.
         if (type(date) is not int or date <= 0 or type(message_id) is not int or message_id <= 0
@@ -498,7 +546,7 @@ class Bot:
                     entry = next((item for item in page.entries
                                   if item.control_marker[:12] == arg and self.has_entry_locked(item)), None)
             self.select(entry)
-        elif data in {"screen", "send", "allow", "deny"}:
+        elif data in {"screen", "allow", "deny"}:
             self.reply(message_id, "/" + data, source_id=None, callback=True)
         elif action == "choice" and sep:
             self.reply(message_id, data, source_id=None, callback=True)
@@ -518,7 +566,7 @@ class Bot:
             return
         message_id = self.say(self.describe(entry, fields), reply_markup=inline_keyboard(SCREEN_BUTTON))
         if message_id:
-            self.remember(message_id, Receipt(entry, generation, time.monotonic() + REPLY_AGE), notice=True)
+            self.remember(message_id, Receipt(entry, generation), notice=True)
 
     def show_sessions(self, entries, arg):
         if not entries:
@@ -544,7 +592,7 @@ class Bot:
             lines.append(f"Page {page} of {pages} · " + " · ".join(navigation))
         message_id = self.say("\n".join(lines), reply_markup=inline_keyboard(*buttons))
         if message_id and offered:
-            self.remember(message_id, SessionPage(tuple(offered), time.monotonic() + REPLY_AGE))
+            self.remember(message_id, SessionPage(tuple(offered), time.monotonic() + PAGE_AGE))
 
     @staticmethod
     def label(entry):
@@ -578,19 +626,14 @@ class Bot:
         with self.service.lock:
             if not self.current_locked(entry, capture_generation):
                 screen = None
-            # Input stays bound to the source receipt even when the capture shows a newer turn.
-            turn = self.turn_locked(entry, generation)
-            ready = bool(turn and screen and screen.accepts_text and turn.matches(screen.fields))
-            expires = turn.expires if ready else time.monotonic() + REPLY_AGE
         if screen is None:
             self.say("The pane is unavailable or changed during capture. Try /screen again.")
             return
         note = "Input is unavailable for this screen. " + TERMINAL
         if entry.origin.provider_remote:
             note = PROVIDER_REMOTE
-        elif ready:
-            note = "Reply with text to request a preview"
-            note += " (one line only)." if screen.single_line_only else "."
+        elif generation == capture_generation and entry.turn in (Turn.BUSY, Turn.WAITING):
+            note = "Reply with text for this session" + (" (one line only)." if screen.single_line_only else ".")
         message_id = None
         if media:
             method, attachment = media
@@ -611,129 +654,179 @@ class Bot:
                 body = "…\n" + body[-3600:]
             message_id = self.say(f"{escape(note)}\n<pre>{escape(body or ' ')}</pre>", screen=True)
         if message_id:
-            self.remember(message_id, Receipt(entry, generation, expires, can_propose=ready))
+            self.remember(message_id, Receipt(entry, generation))
 
     def reply(self, message_id, value, *, source_id, callback=False):
-        is_screen = value == "/screen"
         with self.service.lock:
             receipt = self.receipts.get(message_id)
-            now = time.monotonic()
-            available = (
-                isinstance(receipt, Receipt) and receipt.expires > now
-                and (not callback or is_screen
-                     or (value == "/send" and receipt.confirmation)
-                     or (receipt.prompt and receipt.prompt.kind == "native-permission" and value in {"/allow", "/deny"})
-                     or (receipt.prompt and receipt.prompt.kind == "native-question" and value in receipt.prompt.choices))
-                and (is_screen or receipt.prompt is None
-                     or (receipt.entry.prompt is receipt.prompt and receipt.prompt.deadline > now))
-                and (self.has_entry_locked(receipt.entry) if is_screen
-                     else self.current_locked(receipt.entry, receipt.generation))
-            )
+            available = (isinstance(receipt, Receipt) and self.has_entry_locked(receipt.entry)
+                         and receipt.accepts(value, callback))
+            if available:
+                generation = receipt.entry.generation if receipt.current_text() else receipt.generation
         if not available:
-            self.say("This reply target expired, changed or has no controllable session. Use /sessions.")
+            self.refuse(source_id, "This reply target expired, changed or has no controllable session. Use /sessions.")
             return
         entry = receipt.entry
-        if is_screen:
-            self.show(entry, generation=receipt.generation)
+        if value == "/screen":
+            self.show(entry, generation=generation)
         elif receipt.prompt:
-            self.answer_prompt(receipt, value, callback=callback)
+            self.answer_prompt(receipt, value, source_id, callback=callback)
         elif value in {"/allow", "/deny"}:
             self.say("Reply to a pending Claude permission notice to use this command.")
-        elif entry.origin.provider_remote:
-            self.say(PROVIDER_REMOTE)
-        elif value == "/send":
-            self.confirm_text(receipt, message_id)
-        elif receipt.confirmation:
-            self.say("Tap Send or reply /send to this preview only if the editor is empty and idle. " + TERMINAL)
-        elif (not receipt.can_propose or value.lstrip().startswith(("/", "!")) or len(value) > 4096
-              or any(c != "\n" and unicodedata.category(c).startswith("C") for c in value)):
-            self.say("This reply cannot be entered at the current prompt. " + TERMINAL)
+        elif not receipt.text:
+            self.refuse(source_id, DIALOG if entry.turn is Turn.DIALOG else "This notice is for /screen only.")
         else:
-            self.preview_text(receipt, value, source_id)
+            self.accept_text(entry, value, source_id, generation=generation)
 
-    def preview_text(self, receipt, value, source_id):
-        entry = receipt.entry
+    def react(self, chat, source_id, emoji):
+        # Some chats disallow reactions. Neither their policy nor a timeout vetoes input.
+        with suppress(OSError, ValueError):
+            self.request(self.token, "setMessageReaction", {
+                "chat_id": chat, "message_id": source_id, "reaction": [{"type": "emoji", "emoji": emoji}],
+            }, proxy=self.proxy, timeout=2)
+
+    def refuse(self, source_id, reason):
+        if source_id is not None:
+            self.react(self.chat, source_id, "👎")
+        self.say(reason, reply_to=source_id)
+
+    def outcome(self, pending, reason):
+        # The last grant can retire and the poller change chats during tmux I/O.
+        self.react(pending.chat, pending.source_id, "👎" if reason else "👍")
+        body = {"chat_id": pending.chat, "message_id": pending.message_id,
+                "text": reason or "Delivered.", "reply_markup": {"inline_keyboard": []}}
+        if not self.request(self.token, "editMessageText", body, proxy=self.proxy, timeout=5):
+            self.request(self.token, "sendMessage", {
+                "chat_id": pending.chat, "text": body["text"], "reply_parameters": {"message_id": pending.source_id},
+            }, proxy=self.proxy, timeout=5)
+
+    def drop_locked(self, entry, reason):
+        pending = entry.queued
+        if pending:
+            entry.queued = None
+            pending.reason = "Not delivered. " + reason
+            if pending.message_id:
+                self.service.text_jobs.put(partial(self.outcome, pending, pending.reason))
+
+    def schedule_locked(self, entry):
+        self.service.text_jobs.put(partial(self.deliver_text, entry, entry.queued))
+
+    def blocked_locked(self, entry):
+        if not self.has_entry_locked(entry):
+            return UNAVAILABLE
+        if entry.origin.provider_remote:
+            return PROVIDER_REMOTE
+        if entry.prompt or entry.prompt_overlap or entry.turn is Turn.DIALOG:
+            return DIALOG
+        if entry.turn is Turn.UNKNOWN:
+            return "Turn state unknown. Wait for a turn to finish."
+        return ""
+
+    def accept_text(self, entry, value, source_id, *, generation=None):
+        if value.lstrip().startswith(("/", "!")):
+            self.refuse(source_id, "Text starting with / or ! is reserved.")
+            return
+        if len(value) > 4096 or any(c != "\n" and unicodedata.category(c).startswith("C") for c in value):
+            self.refuse(source_id, "Text is too long or contains unsupported control characters.")
+            return
         with self.service.lock:
-            turn = self.turn_locked(entry, receipt.generation)
-            if turn:
-                turn.confirmation = None
-        screen, raw = capture(entry) if turn else (None, b"")
+            reason = self.blocked_locked(entry)
+            if generation is None:
+                generation = entry.generation
+        if not reason:
+            screen, raw = capture(entry)
+            reason = input_refusal(entry.origin.agent, screen, raw, value)
+        if reason:
+            self.refuse(source_id, reason)
+            return
         with self.service.lock:
-            ready = (turn is not None and turn is self.turn_locked(entry, receipt.generation)
-                     and screen and screen.accepts_text and turn.matches(screen.fields))
-        if not ready:
-            self.say("Text is unavailable for this reply. " + TERMINAL)
+            reason = self.blocked_locked(entry)
+            if entry.generation != generation:
+                reason = reason or "The turn changed. Please resend."
+            if not reason:
+                busy = entry.turn is Turn.BUSY
+                self.drop_locked(entry, "Replaced by newer text.")
+                pending = PendingText(source_id, self.chat, value, screen.identity)
+                entry.queued = pending
+        if reason:
+            self.refuse(source_id, reason)
             return
-        if screen.single_line_only and value.splitlines() != [value]:
-            self.say("Reply to the same notice or screen with one line. " + TERMINAL)
-            return
-        body = visible_text(raw) or " "
-        # Keep both blocks complete and leave room for labels and instructions.
-        if len((value + body).encode("utf-16-le")) > 7000:
-            self.say("The text and pane are too large to preview together. " + TERMINAL)
-            return
-        expires = min(turn.expires, time.monotonic() + CONFIRM_AGE)
-        message_id = self.say(
-            f"{escape(CONFIRM + TERMINAL)}\n"
-            f"Text to send\n<pre>{escape(value)}</pre>\n"
-            f"Current pane\n<pre>{escape(body)}</pre>",
-            screen=True, reply_to=source_id, reply_markup=inline_keyboard(("Send", "send")),
-        )
-        if message_id:
-            with self.service.lock:
-                if turn is not self.turn_locked(entry, receipt.generation) or time.monotonic() >= expires:
+        self.react(self.chat, source_id, "👀")
+        ack = self.say(("Queued for " if busy else "Sending to ") + self.label(entry) + ".",
+                       reply_to=source_id, reply_markup=inline_keyboard(("Cancel", "cancel")) if busy else None)
+        with self.service.lock:
+            # Stop, a new turn or retirement can arrive before Telegram returns the button ID.
+            if not ack:
+                if entry.queued is pending:
+                    entry.queued = None
+            else:
+                pending.message_id = ack
+                reason = pending.reason
+                if not reason and busy:
+                    if entry.turn is Turn.WAITING:
+                        self.schedule_locked(entry)
                     return
-                turn.confirmation = Confirmation(message_id, screen, value, expires)
-            self.remember(message_id, Receipt(entry, receipt.generation, expires, confirmation=True))
+        if not ack:
+            self.refuse(source_id, "Could not acknowledge the message. Text was not sent.")
+        elif reason:
+            self.outcome(pending, reason)
+        else:
+            self.deliver_text(entry, pending, screen)
 
-    def confirm_text(self, receipt, message_id):
-        entry = receipt.entry
-        with self.service.lock:
-            turn = self.turn_locked(entry, receipt.generation)
-            pending = turn.confirmation if turn else None
-        if (not receipt.confirmation or not pending or pending.message_id != message_id
-                or time.monotonic() >= pending.expires):
-            self.say("This confirmation is unavailable. " + TERMINAL)
-            return
+    def deliver_text(self, entry, pending, screen=None):
+        if screen is None:
+            # Stop runs inside the CLI. Give it a chance to restore the editor after the hook exits.
+            self.service.stopped.wait(0.2)
+            with self.service.lock:
+                if entry.queued is not pending:
+                    return
+            screen, raw = capture(entry)
+            reason = input_refusal(entry.origin.agent, screen, raw, pending.value)
+            if not reason and screen.identity != pending.pane:
+                reason = "The pane was replaced."
+            if reason:
+                with self.service.lock:
+                    if entry.queued is pending:
+                        self.drop_locked(entry, reason)
+                return
 
         attempted = False
 
         def commit(args):
             nonlocal attempted
             with self.service.lock:
-                if (turn is self.turn_locked(entry, receipt.generation) and turn.confirmation is pending
-                        and time.monotonic() < pending.expires):
-                    # The paste may have reached tmux even if its acknowledgement is lost.
-                    entry.generation += 1
-                    entry.turn = None
-                    attempted = True
-                    return _tmux(entry.origin, args)
-            return None
+                if (entry.queued is not pending or entry.turn is not Turn.WAITING
+                        or self.blocked_locked(entry) or self.service.stopped.is_set()):
+                    return None
+                # Consume before the paste. A lost tmux acknowledgement must never cause a retry.
+                entry.queued = None
+                entry.generation += 1
+                entry.turn = Turn.BUSY
+                attempted = True
+                return _tmux(entry.origin, args)
 
-        if send_text(entry, pending.screen, pending.value, commit=commit):
-            self.say("Text sent.")
-        elif attempted:
-            self.say("Input could not be confirmed. Check /screen or the terminal before retrying.")
+        sent = send_text(entry, screen, pending.value, commit=commit)
+        if attempted:
+            self.outcome(pending, "" if sent else "Input unconfirmed. Check /screen before retrying.")
         else:
             with self.service.lock:
-                if turn.confirmation is pending:
-                    turn.confirmation = None
-            self.say("The preview expired or the pane changed. " + TERMINAL)
+                if entry.queued is pending:
+                    self.drop_locked(entry, self.blocked_locked(entry) or "The pane changed. Check /screen.")
 
-    def answer_prompt(self, receipt, value, *, callback=False):
+    def answer_prompt(self, receipt, value, source_id, *, callback=False):
         prompt = receipt.prompt
         if prompt.kind == "native-permission":
             if value not in {"/allow", "/deny"}:
-                self.say("Tap Allow or Deny, or reply /allow or /deny to this request.")
+                self.refuse(source_id, "Permission dialog open. Tap Allow or Deny, or reply /allow or /deny.")
                 return
             value = value[1:]
         elif prompt.kind == "native-question":
             if not callback:
-                self.say("Tap an option on the question to answer Claude.")
+                self.refuse(source_id, "Question dialog open. Tap an option to answer Claude.")
                 return
             value = prompt.choices[value]
         elif value.lstrip().startswith(("/", "!")) or len(value) > 1000:
-            self.say("Reply with a text answer to this question.")
+            self.refuse(source_id, "Reply with a text answer to this question.")
             return
         entry = receipt.entry
         fields = pane_fields(entry)
@@ -744,4 +837,6 @@ class Bot:
             if valid:
                 entry.generation += 1
                 entry.prompt = None
+                if ok:
+                    entry.turn = Turn.BUSY
         self.say("Response sent to Claude." if ok else "Claude's prompt is no longer available. " + TERMINAL)

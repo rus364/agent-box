@@ -114,7 +114,7 @@ class ScreenImageTests(unittest.TestCase):
                          self.decode(b"\x1b[32mA\x1b[m  \n\x1b[32mB\x1b[m  \n   ", 3, 3))
 
     def test_nonprinting_sequences_never_expose_link_targets_or_cursor_controls(self):
-        """A preview must describe the same visible characters without hidden terminal metadata."""
+        """The text fallback must describe the same visible characters without hidden terminal metadata."""
         text = "\x1b[?25l\x1b]8;;private\x1b\\link\x1b]8;;\x07\x1b(B\x1bPsecret\nprivate\x1b\\\x1b[2K!"
         self.assertEqual(screen_image.visible_text(text.encode()), "link!")
         self.assertEqual(self.cells(text, 8), self.cells("link!", 8))

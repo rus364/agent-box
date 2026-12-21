@@ -106,14 +106,43 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual(notify.parse_payload('{"a": 1}'), {"a": 1})
 
     def test_hook_install_and_remove_roundtrip(self):
+        """Turn boundaries must share Claude's user-owned hook lists without taking them over."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
+            user = {"hooks": [{"type": "command", "command": "user-start"}]}
+            original = {"hooks": {"UserPromptSubmit": [user]}}
+            path.write_text(json.dumps(original))
             notify.install_claude_notify_hooks(path)
-            settings = __import__("json").loads(path.read_text())
-            self.assertIn("Stop", settings["hooks"])
+            notify.install_claude_notify_hooks(path)
+            hooks = json.loads(path.read_text())["hooks"]
+            self.assertEqual(hooks["UserPromptSubmit"], [user, notify.hook_entry()])
+            self.assertIn("Stop", hooks)
             notify.remove_claude_notify_hooks(path)
-            settings = __import__("json").loads(path.read_text())
-            self.assertNotIn("hooks", settings)
+            self.assertEqual(json.loads(path.read_text()), original)
+
+    def test_turn_starts_forward_no_prompt_or_standalone_notice(self):
+        """Only a foreground launch can invalidate queued input. Prompts never leave the CLI."""
+        route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events.sock"}
+        payload = {"hook_event_name": "UserPromptSubmit", "prompt": "private"}
+        with (mock.patch.dict(os.environ, route, clear=True),
+              mock.patch.object(notify_service, "submit") as submit,
+              mock.patch.object(notify, "_render_event") as render):
+            def invoke(data):
+                with mock.patch.object(notify.sys, "stdin", io.StringIO(json.dumps(data))):
+                    notify.notify_claude()
+                notify.notify_codex(json.dumps(data))
+
+            invoke(payload)
+            invoke(payload | {"agent_id": "child"})
+            background = str(self._codex_rollout(source="background"))
+            notify.notify_codex(json.dumps(payload | {"transcript_path": background}))
+            os.environ[notify.NOTIFY_OFF_ENV] = "1"
+            invoke(payload)
+            os.environ.clear()
+            invoke(payload)
+        self.assertEqual(submit.call_args_list, [mock.call(route, "claude", "started", ""),
+                                                 mock.call(route, "codex", "started", "")])
+        render.assert_not_called()
 
     def test_hook_install_preserves_unrelated_settings(self):
         import json

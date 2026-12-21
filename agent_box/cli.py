@@ -904,7 +904,8 @@ def config_check() -> None:
         print("Telegram session control is inactive. Set a numeric chat ID and a positive numeric user ID under Host > Notifications.")
     else:
         print("Telegram session control is off.")
-    print("Codex notices require native hooks to be enabled. Open /hooks in Codex and trust the agent-box Stop hook if prompted.")
+    print("Codex notices require native hooks to be enabled. Open /hooks in Codex and trust the agent-box "
+          "UserPromptSubmit and Stop hooks if prompted.")
 
 
 def config_interactive(project=False, *, baseline=None) -> None:

@@ -1,11 +1,12 @@
-"""Retire the unchanged Codex TOML callback and define its native Stop hook."""
+"""Retire the unchanged Codex TOML callback and define its native turn hooks."""
 import tomllib
 from pathlib import Path
 
 from .atomicio import read_shared_file, write_shared_text
 from .errors import AgentBoxError
 
-STOP_HOOK = {"hooks": [{"type": "command", "command": "agent-box notify codex"}]}
+NOTIFY_EVENTS = ("UserPromptSubmit", "Stop")
+NOTIFY_HOOK = {"hooks": [{"type": "command", "command": "agent-box notify codex"}]}
 NOTIFY_MARKER = "# BEGIN AGENT-BOX NOTIFY"
 NOTIFY_BLOCK = (
     f"{NOTIFY_MARKER}\n"
@@ -33,7 +34,7 @@ def retire_notify(path: Path) -> list[str]:
                             "and retry the launch or agent-box config apply") from None
     if not source.startswith(NOTIFY_BLOCK):
         if "notify" in data or NOTIFY_MARKER in source:
-            return [f"warning: preserved custom Codex notify in {path}; review it separately from the Stop hook"]
+            return [f"warning: preserved custom Codex notify in {path}; review it separately from the turn hooks"]
         return []
     try:
         write_shared_text(path, source[len(NOTIFY_BLOCK):], original, info)

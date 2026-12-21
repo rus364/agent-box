@@ -797,9 +797,12 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
         runtime.apply_config(self._notifying())
         self.assertFalse(retired.exists())
         path = runtime.CODEX_HOME / "hooks.json"
-        self.assertIn(codex_settings.STOP_HOOK, json.loads(path.read_text())["hooks"]["Stop"])
+        installed = json.loads(path.read_text())["hooks"]
+        for event in ("UserPromptSubmit", "Stop"):
+            self.assertIn(codex_settings.NOTIFY_HOOK, installed[event])
         runtime.apply_config(Config())
-        self.assertNotIn("Stop", json.loads(path.read_text()).get("hooks", {}))
+        for event in ("UserPromptSubmit", "Stop"):
+            self.assertNotIn(codex_settings.NOTIFY_HOOK, json.loads(path.read_text()).get("hooks", {}).get(event, []))
         self.assertFalse(retired.exists())
 
     def test_apply_installs_the_managed_hooks_and_disturbs_nothing_else(self):
@@ -825,13 +828,13 @@ class ClaudeNotifyHookLifecycleTests(IsolatedRuntimeTest):
                 "my-stop-hook",
                 [h["command"] for e in settings["hooks"]["Stop"] for h in e["hooks"]])
 
-            managed = {event: 0 for event in ("Notification", "Stop", "StopFailure")}
+            managed = {}
             for event, entries in settings["hooks"].items():
                 for entry in entries:
                     for handler in entry.get("hooks", []):
                         if handler.get("command") == notify.NOTIFY_COMMAND:
                             managed[event] = managed.get(event, 0) + 1
-            self.assertEqual(managed, {"Notification": 2, "Stop": 1, "StopFailure": 1})
+            self.assertEqual(managed, {"Notification": 2, "UserPromptSubmit": 1, "Stop": 1, "StopFailure": 1})
 
     def test_applying_an_unchanged_configuration_rewrites_nothing(self):
         """Idempotence, asserted at the write rather than at the content."""

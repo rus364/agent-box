@@ -14,7 +14,7 @@ from .screen_font import DATA, HEIGHT, WIDTH
 
 
 # Remove whole control strings before splitting lines. Link targets and other
-# terminal metadata must stay out of images and confirmation previews.
+# terminal metadata must stay out of images and text captures.
 _CONTROL_STRING = re.compile(r"(?:\x1b[P\]X^_]|[\x90\x98\x9d-\x9f]).*?(?:\x07|\x1b\\|\x9c|\Z)", re.DOTALL)
 _ESCAPE = re.compile(r"(?:\x1b\[|\x9b)(?:([0-9;:]*)m|[0-?]*[ -/]*[@-~]?)|\x1b[ -/]*[0-~]?")
 
@@ -49,7 +49,7 @@ def _decode(raw):
     return unicodedata.normalize("NFC", _CONTROL_STRING.sub("", raw.decode("utf-8", errors="replace")))
 
 
-def _lines(raw, limit=-1):
+def styled_lines(raw, limit=-1):
     """Yield each line's printable characters with the style tmux applied to them."""
     style = _DEFAULT
     for line in _decode(raw).split("\n", limit):
@@ -68,7 +68,7 @@ def visible_text(raw: bytes) -> str:
     # Image capture keeps trailing blanks for their background; text does not need them.
     return "\n".join("".join(" " if style.hidden else char for char, style in cells
                              if not unicodedata.category(char).startswith("C")).rstrip()
-                     for cells in _lines(raw))
+                     for cells in styled_lines(raw))
 
 
 def _extended_color(parts):
@@ -117,7 +117,7 @@ def _sgr(style, params):
 
 
 def _rows(raw, cols, rows):
-    lines = _lines(raw, rows)
+    lines = styled_lines(raw, rows)
     for _ in range(rows):
         cells = []
         for char, style in next(lines, ()):

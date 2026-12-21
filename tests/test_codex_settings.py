@@ -47,28 +47,33 @@ class CodexNotificationsTests(unittest.TestCase):
         self.assertEqual(other.read_text(), codex_settings.NOTIFY_BLOCK)
         self.assertTrue(self.config.is_symlink())
 
-    def test_stop_hook_and_desktop_hooks_reconcile_independently(self):
-        """Toggling either integration leaves the other and custom Stop hooks usable."""
-        user = {"hooks": [{"type": "command", "command": "user-stop"}]}
-        self.hooks.write_text(json.dumps({"hooks": {"Stop": [user]}}))
+    def test_turn_hooks_and_desktop_hooks_reconcile_independently(self):
+        """Toggling either integration leaves the other and personal turn hooks usable."""
+        user = {"hooks": [{"type": "command", "command": "user-command"}]}
+        self.hooks.write_text(json.dumps({"hooks": {"Stop": [user], "UserPromptSubmit": [user]}}))
         report, _ = herdr.reconcile_codex_hooks(True, self.home, notifications=True)
         self.assertTrue(any("/hooks" in message for message in report))
         installed = json.loads(self.hooks.read_bytes())["hooks"]
-        self.assertEqual(installed["Stop"], [user, codex_settings.STOP_HOOK])
+        self.assertEqual(installed["Stop"], [user, codex_settings.NOTIFY_HOOK])
         self.assertTrue(set(herdr.EVENTS).issubset(installed))
         inode = self.hooks.stat().st_ino
         herdr.reconcile_codex_hooks(True, self.home, notifications=True)
         self.assertEqual(self.hooks.stat().st_ino, inode)
         herdr.reconcile_codex_hooks(False, self.home, notifications=True)
-        self.assertEqual(json.loads(self.hooks.read_bytes())["hooks"], {"Stop": installed["Stop"]})
+        self.assertEqual(json.loads(self.hooks.read_bytes())["hooks"], {
+            "Stop": installed["Stop"], "UserPromptSubmit": [user, codex_settings.NOTIFY_HOOK],
+        })
         herdr.reconcile_codex_hooks(True, self.home, notifications=False)
         remaining = json.loads(self.hooks.read_bytes())["hooks"]
         self.assertEqual(remaining["Stop"], [user])
         self.assertTrue(set(herdr.EVENTS).issubset(remaining))
+        self.assertEqual(remaining["UserPromptSubmit"], [user, *remaining["SessionStart"]])
+        herdr.reconcile_codex_hooks(False, self.home, notifications=False)
+        self.assertEqual(json.loads(self.hooks.read_bytes())["hooks"], {"Stop": [user], "UserPromptSubmit": [user]})
 
     def test_customized_stop_and_non_regular_hook_files_are_preserved(self):
         """Cleanup leaves a customized handler and never follows a user's link."""
-        handler, = codex_settings.STOP_HOOK["hooks"]
+        handler, = codex_settings.NOTIFY_HOOK["hooks"]
         custom = {"hooks": {"Stop": [{"hooks": [{**handler, "timeout": 7}, handler]}]}}
         self.hooks.write_text(json.dumps(custom))
         herdr.reconcile_codex_hooks(False, self.home, notifications=False)

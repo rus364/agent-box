@@ -778,7 +778,7 @@ class HerdrTests(unittest.TestCase):
         runtime.apply_desktop_settings(cfg)
 
         path.unlink()
-        original = json.dumps({"hooks": {"Stop": [codex_settings.STOP_HOOK]}})
+        original = json.dumps({"hooks": {"Stop": [codex_settings.NOTIFY_HOOK]}})
         path.write_text(original)
         with mock.patch.object(claude_settings, "write_shared_json", side_effect=PermissionError("fixture denied write")):
             with self.assertRaisesRegex(HerdrApplyError, "fixture denied write"):
@@ -788,8 +788,8 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()), {})
         with mock.patch.object(cfg.host.notifications, "enabled", True):
             report = "\n".join(runtime.apply_desktop_settings(cfg))
-        self.assertIn("review and trust the agent-box Stop hook with /hooks", report)
-        self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [codex_settings.STOP_HOOK])
+        self.assertIn("review and trust the agent-box UserPromptSubmit and Stop hooks with /hooks", report)
+        self.assertEqual(json.loads(path.read_text())["hooks"]["Stop"], [codex_settings.NOTIFY_HOOK])
 
     def test_disabling_registered_profile_reports_symlinks_and_keeps_cleanup_retryable(self):
         """Disabling preserves user links and retains ownership until a repair can be applied."""

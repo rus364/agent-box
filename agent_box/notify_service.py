@@ -23,7 +23,7 @@ from . import host_k3s, host_podman, paths, sessions
 from .errors import AgentBoxError
 
 if TYPE_CHECKING:
-    from .telegram_control import Turn
+    from .telegram_control import PendingText
 
 ROUTE_ENV = "AGENT_BOX_NOTIFY_ROUTE"
 SOCKET_ENV = "AGENT_BOX_NOTIFY_SOCKET"
@@ -38,6 +38,8 @@ TERMINAL_PROMPTS = {
     "native-input": "terminal-input",
     "native-question": "terminal-question",
 }
+COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
+SILENT_EVENTS = {"started", "stopped"}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
@@ -57,6 +59,13 @@ class Origin:
     provider_remote: bool = False
 
 
+class Turn(Enum):
+    UNKNOWN = auto()
+    BUSY = auto()
+    WAITING = auto()
+    DIALOG = auto()
+
+
 @dataclass
 class Registration:
     origin: Origin
@@ -68,7 +77,9 @@ class Registration:
     control_user: int | None = None
     control_marker: str = ""
     generation: int = 0
-    turn: Turn | None = field(default=None, repr=False)
+    turn: Turn = Turn.UNKNOWN
+    last_completion: int | None = None
+    queued: PendingText | None = field(default=None, repr=False)
     prompt: Prompt | None = field(default=None, repr=False)
     prompt_overlap: bool = False
 
@@ -343,6 +354,38 @@ class Service:
         self.stopped = Event()
         self.deliveries = Queue(maxsize=32)
         self.bots = {}
+        # A blocked notice upload must not hold up cancellation or the next paste.
+        self.text_jobs = Queue()
+
+    def send_texts(self):
+        while (job := self.text_jobs.get()) is not None:
+            try:
+                with suppress(OSError, ValueError, RecursionError):
+                    job()
+            finally:
+                self.text_jobs.task_done()
+
+    def advance_locked(self, entry, kind):
+        """Record boundaries on receipt. Sending a delayed notice must never rewind a turn."""
+        from .telegram_control import DIALOG
+
+        entry.generation += 1
+        bot = self.bots.get(entry.credentials[0])
+        if kind in COMPLETIONS:
+            entry.prompt_overlap = False
+            entry.last_completion = entry.generation
+            if bot and entry.turn is Turn.BUSY and entry.queued and entry.queued.message_id:
+                bot.schedule_locked(entry)
+            entry.turn = Turn.WAITING
+        elif kind == "started":
+            entry.turn = Turn.BUSY
+            entry.prompt_overlap = False
+            if bot:
+                bot.drop_locked(entry, "A newer local turn started.")
+        else:
+            entry.turn = Turn.DIALOG
+            if bot:
+                bot.drop_locked(entry, DIALOG)
 
     def receive_events(self, listener):
         from .notify import NOTICE_KINDS, question_notice
@@ -358,7 +401,7 @@ class Service:
                         and all(isinstance(item, str) for item in event[:3] + event[4:])):
                     continue
                 token, agent, kind, detail, *project = event
-                if agent not in AGENTS or kind not in NOTICE_KINDS:
+                if agent not in AGENTS or (kind not in SILENT_EVENTS and kind not in NOTICE_KINDS):
                     continue
                 options = ()
                 if kind == "native-question":
@@ -388,7 +431,6 @@ class Service:
                             and bot.current_locked(entry, entry.generation)
                         ):
                             continue
-                        received = time.monotonic(), int(time.time())
                         # The queued native notice already covers its companion dialog,
                         # even if the hook times out before the sender can reach it.
                         if (controlled and entry.prompt and (entry.prompt.queued or entry.prompt.pending())
@@ -397,17 +439,20 @@ class Service:
                                 }):
                             peer.sendall(b"1")
                             continue
-                        generation = entry.generation + 1
                         prompt = None
+                        if controlled:
+                            self.advance_locked(entry, kind)
                         if controlled and entry.prompt:
                             overlap = native and entry.prompt.pending()
                             entry.prompt.finish()
                             entry.prompt = None
                             # Concurrent native requests have no unique dialog.
                             if overlap:
-                                entry.generation = generation
                                 entry.prompt_overlap = True
                                 continue
+                        if kind in SILENT_EVENTS:
+                            peer.sendall(b"1")
+                            continue
                         if kind == "native-question" and not options:
                             # Queue a Screen notice, but close the hook socket without
                             # acknowledging a wait so Claude can open its menu now.
@@ -417,20 +462,15 @@ class Service:
                             choices = {f"choice:{i}": label for i, label in enumerate(options)}
                             prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT, choices=choices)
                         try:
-                            self.deliveries.put_nowait((entry, agent, kind, detail, display_project, generation, prompt, received))
+                            self.deliveries.put_nowait(
+                                (entry, agent, kind, detail, display_project, entry.generation, prompt)
+                            )
                         except Full:
                             if prompt:
                                 prompt.finish()
-                            if controlled:
-                                entry.generation = generation
-                                entry.turn = None
                             continue
                         if controlled:
-                            entry.generation = generation
-                            entry.turn = None
                             entry.prompt = prompt
-                            if kind in {"finished", "failed", "oversized"}:
-                                entry.prompt_overlap = False
                 if entry and not native:
                     peer.sendall(b"1")
 
@@ -450,8 +490,7 @@ class Service:
                     if kind in TERMINAL_PROMPTS and receipt is None:
                         kind = TERMINAL_PROMPTS[kind]
                         if can_reply:
-                            generation, _, received = control
-                            receipt = self.notice_receipt(entry, kind, generation, None, received)
+                            receipt = self.notice_receipt(entry, kind, control[0], None)
                     self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials,
                                  proxy=entry.proxy, display_project=display_project,
                                  **({"receipt": receipt} if receipt else {}),
@@ -471,10 +510,9 @@ class Service:
                                 entry.prompt = None
                 self.deliveries.task_done()
 
-    def notice_receipt(self, entry, kind, generation, prompt, received):
-        from .telegram_control import REPLY_AGE, Receipt, Turn, pane_fields
+    def notice_receipt(self, entry, kind, generation, prompt):
+        from .telegram_control import Receipt, pane_fields
 
-        expires = received[0] + REPLY_AGE
         if kind in TERMINAL_PROMPTS:
             live_pane = prompt is not None and entry.origin.target and pane_fields(entry) is not None
             with self.lock:
@@ -482,8 +520,8 @@ class Service:
                 if prompt is None:
                     return None
                 if (live_pane and bot and bot.connected and bot.current_locked(entry, generation)
-                        and entry.prompt is prompt and prompt.pending() and time.monotonic() < expires):
-                    receipt = Receipt(entry, generation, expires, prompt=prompt)
+                        and entry.prompt is prompt and prompt.pending()):
+                    receipt = Receipt(entry, generation, prompt=prompt)
                     return lambda message_id: bot.remember(message_id, receipt, notice=True)
                 if entry.prompt is prompt:
                     prompt.finish()
@@ -491,21 +529,9 @@ class Service:
 
         with self.lock:
             bot = self.bots.get(entry.credentials[0])
-            if (not entry.origin.target or not bot or not bot.has_entry_locked(entry)
-                    or time.monotonic() >= expires):
+            if not entry.origin.target or not bot or not bot.has_entry_locked(entry):
                 return None
-            current = entry.generation == generation
-        turn = None
-        if current and not entry.origin.provider_remote and kind in {"finished", "oversized"}:
-            turn = Turn.from_completion(pane_fields(entry), received)
-        with self.lock:
-            if not bot.has_entry_locked(entry) or time.monotonic() >= expires:
-                return None
-            if entry.generation == generation:
-                entry.turn = turn
-            else:
-                turn = None
-        receipt = Receipt(entry, generation, expires, can_propose=turn is not None)
+        receipt = Receipt(entry, generation, text=kind in COMPLETIONS)
         return lambda message_id: bot.remember(message_id, receipt, notice=True)
 
     def retire_closed(self):
@@ -538,6 +564,8 @@ class Service:
 
     def _drop_registration(self, token):
         entry = self.registrations.pop(token, None)
+        if entry and (bot := self.bots.get(entry.credentials[0])):
+            bot.drop_locked(entry, "The session closed.")
         if entry and entry.prompt:
             entry.prompt.finish()
             entry.prompt = None
@@ -618,12 +646,17 @@ class Service:
             self.bots[token] = bot
             bot.start()
         elif not self.bots[token].entries_locked():
-            self.bots[token].connected = False
+            bot = self.bots[token]
+            bot.connected = False
+            for item in bot.registrations_locked():
+                bot.drop_locked(item, "Session control permissions changed.")
 
     def serve(self, control, events):
         receiver = Thread(target=self.receive_events, args=(events,), daemon=True)
         sender = Thread(target=self.send_events, daemon=True)
         reaper = Thread(target=self.retire_closed, daemon=True)
+        texts = Thread(target=self.send_texts, daemon=True)
+        texts.start()
         receiver.start()
         sender.start()
         reaper.start()
@@ -640,7 +673,8 @@ class Service:
                         self.handle_control(peer, listener_path)
                 with self.lock:
                     # A daemon poller may still be answering and confirming its final batch.
-                    if self.registrations or self.bots or self.deliveries.unfinished_tasks:
+                    if (self.registrations or self.bots or self.deliveries.unfinished_tasks
+                            or self.text_jobs.unfinished_tasks):
                         idle_since = time.monotonic()
                     elif time.monotonic() - idle_since >= 1:
                         return
@@ -652,6 +686,8 @@ class Service:
             receiver.join()
             self.deliveries.put(None)
             sender.join()
+            self.text_jobs.put(None)
+            texts.join()
 
 
 @contextmanager

@@ -22,8 +22,8 @@ from .errors import AgentBoxError, SharedFileConflict
 
 
 LOCK = paths.MCODE_LOCK
-NOTICE_EVENTS = ("Stop", "PermissionRequest")
-HOOK_EVENTS = NOTICE_EVENTS + herdr.EVENTS
+NOTICE_EVENTS = ("Stop", "PermissionRequest", "UserPromptSubmit")
+HOOK_EVENTS = tuple(dict.fromkeys(NOTICE_EVENTS + herdr.EVENTS))
 HOOK_BYTES = 256 * 1024
 
 
@@ -815,9 +815,10 @@ def serve(pid, life, server, browsers, events):
                 kind, _, detail = name.partition(" ")
                 session, _, body = detail.partition(" ")
                 if kind in events and herdr.conversation(session, "mcode"):
-                    if kind in herdr.EVENTS:
+                    # UserPromptSubmit serves both integrations through the same temporary hook.
+                    if kind in herdr.EVENTS and "SessionStart" in events:
                         herdr.save_conversation(os.environ[herdr.RUN_ENV].split("/"), session)
-                    else:
+                    if kind in NOTICE_EVENTS and "Stop" in events:
                         data = json.loads(body)
                         if isinstance(data, list) and len(data) == 2 and all(isinstance(item, str) for item in data):
                             # A headless provider can exit as soon as its hook returns.
@@ -847,7 +848,7 @@ def session_events(settings, pid):
         events = NOTICE_EVENTS if settings.get("interactive") else ("Stop",)
     if (settings.get("desktop") and re.fullmatch(r"mcode/[0-9a-f]{32}", os.environ.get(herdr.RUN_ENV, ""))
             and os.environ.get(herdr.ROOT_PID_ENV) == str(pid)):
-        events += herdr.EVENTS
+        events += tuple(event for event in herdr.EVENTS if event not in events)
     return events
 
 

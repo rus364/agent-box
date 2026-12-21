@@ -479,7 +479,8 @@ def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, cleanup_er
             message = f"{label}: preserved non-regular hook file {path}"
             if notifications:
                 message += (". Agent-box could not install Codex Stop notices. Use a regular hooks.json, "
-                            "run agent-box config apply, then review and trust the Stop hook in Codex with /hooks")
+                            "run agent-box config apply, then review and trust UserPromptSubmit and Stop "
+                            "in Codex with /hooks")
             # With no Desktop registration or notification install, a user
             # symlink need not be repaired for refresh to proceed.
             unused_link = enabled is None and notifications is False and stat.S_ISLNK(snapshot[1].st_mode)
@@ -490,7 +491,7 @@ def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, cleanup_er
                                   report=report, snapshot=snapshot):
             report.append(f"updated agent-box hooks in {path}")
         if notifications:
-            report.append("Codex: review and trust the agent-box Stop hook with /hooks if prompted.")
+            report.append("Codex: review and trust the agent-box UserPromptSubmit and Stop hooks with /hooks if prompted.")
     except SharedFileConflict:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:

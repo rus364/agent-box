@@ -15,13 +15,13 @@ running boxes before setting up a separate host poller.
 1. Under **Host → Notifications** in `agent-box config`, enable them and set
    the bot token and chat ID (`host.notifications.*`).
 2. Save, then run `agent-box notify test` from the host to check bot delivery.
-3. In Codex, open `/hooks` and review and trust the agent-box `Stop` hook when
-   prompted. `agent-box config check` reports notification configuration.
+3. In Codex, open `/hooks` and review and trust the agent-box `UserPromptSubmit`
+   and `Stop` hooks when prompted. `agent-box config check` reports notification configuration.
 
 | Agent | You are notified when |
 | --- | --- |
 | Claude | A foreground permission or input dialog opens, or a top-level turn finishes or fails |
-| Codex | A top-level turn with a transcript path finishes after you trust the native hook |
+| Codex | A top-level turn with a transcript path finishes after you trust the native hooks |
 | MiniMax | The terminal needs permission or a top-level turn finishes |
 | Antigravity | A turn finishes or fails, or the interactive session requests permission, input or sign-in |
 
@@ -39,39 +39,39 @@ keeps them off. Each launch reevaluates the shell environment and saved settings
 For interactive Codex launches with configured notifications or an opt-out,
 agent-box uses `--no-daemon` when the installed CLI supports it. The shared
 Codex server can otherwise reuse the first client's environment for later
-Stop hooks. This also applies when a Remote Control launch falls back to the
+turn hooks. This also applies when a Remote Control launch falls back to the
 local terminal. Telegram control requires a local Codex launch using
 `--no-daemon`. Local launches without confirmed isolation, API/external
 provider launches, and Codex phone-control launches can still send outbound
 notices. See [Codex phone access](remote-control.md#codex) for launch options.
 
 When you pass Codex's `--remote` to connect to an existing server, that server
-runs the Stop hook with its own environment. Agent-box rejects the connection
+runs the turn hooks with its own environment. Agent-box rejects the connection
 if you pass `--notify` or opt out of notifications for that launch. To connect,
 clear the launch overrides and manage notifications on the server.
 
 Saving or running `agent-box config apply` registers Claude hooks in
-`~/.claude/settings.json` and the Codex `Stop` hook in `~/.codex/hooks.json`.
+`~/.claude/settings.json` and Codex turn hooks in `~/.codex/hooks.json`.
 This also covers native CLI launches with `agent-box` on PATH. For headless
-Codex, review the hook in the interactive CLI first. Disabling notifications
+Codex, review the hooks in the interactive CLI first. Disabling notifications
 or uninstalling removes unchanged agent-box hooks. Customized Claude handlers
 stay in place and can still run. Apply and uninstall also remove the
 previous marked Codex TOML block when unchanged. A custom Codex `notify` setting
 can still send separately.
 
-MiniMax registers temporary `PermissionRequest` and `Stop` commands in the
-selected profile's `hooks.json` for agent-box sessions. Headless launches
-register completion only. With `mcode exec --cwd`, the notice shows the
-selected project's name. Disabled hooks stay disabled. The local observer
+MiniMax registers temporary `UserPromptSubmit`, `PermissionRequest` and `Stop`
+commands in the selected profile's `hooks.json` for agent-box sessions.
+Headless launches register completion only. With `mcode exec --cwd`, the notice
+shows the selected project's name. Disabled hooks stay disabled. The local observer
 receives events from its own MiniMax process and removes unchanged commands
 after the last launch exits. It keeps the bot
 credentials out of the MiniMax process, browser and hook settings. Respond
 to MiniMax dialogs in the terminal. Telegram can send follow-up text after
 a supported turn. MiniMax Code 0.8.8 on Linux has no native phone control.
 
-Antigravity uses the `agent-box notify agy` command from its native `Stop`
-hook. Canceled turns are silent. Interactive terminal status reports also send
-one notice per blocked episode. Herdr Desktop forwards the same OSC 7501 status
+Antigravity uses the `agent-box notify agy` command from its native
+`PreInvocation` and `Stop` hooks. Canceled turns are silent. Interactive
+terminal status reports also send one notice per blocked episode. Herdr Desktop forwards the same OSC 7501 status
 to Desktop. Both kinds of notice use the launch's host event route.
 A standalone native `agy` session can use the configured host credentials.
 Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
@@ -135,7 +135,7 @@ and a positive private chat ID equal to your user ID. Telegram stores the menu
 for that chat across restarts. It adds any missing entries for `/sessions`,
 `/status`, `/screen` and `/help` to the first nonempty unlocalized menu found
 for the chat, private chats or the bot default, in that order. It removes
-the reply-only commands `/send`, `/allow` and `/deny` from the chat menu.
+the retired `/send` command and reply-only `/allow` and `/deny` from the chat menu.
 Other commands and their descriptions stay intact. Run the command again
 to refresh an existing menu.
 
@@ -152,31 +152,38 @@ as PNG files. If rendering or upload fails, the bot sends the last part of the
 pane as text.
 
 Tap **Screen** on a notice or reply to it with `/screen` to see its origin
-without changing the selection. Screens requested from an earlier turn are
-read-only. A reply to any part of a recent report goes to that report's
-session, including when another session is selected.
+without changing the selection. Send plain text to the selected session, or
+reply to any part of the latest turn report or its screen to target that
+session. An unknown or stale reply never falls through to the selection.
+Older reports can still show the original pane while the bot remembers them.
 
-For a follow-up, detach the terminal before the turn finishes. Reply with your
-proposed text to the completion notice or to a screen that invites a preview.
-The bot shows the exact stored proposal under **Text to send** and the full
-snapshot under **Current pane**. Verify the text and check that the editor is
-empty and idle, then tap **Send** or reply `/send` to that preview within 45
-seconds. Send a new reply to the notice or screen to change the proposal.
-Return to the terminal if the preview is too large or you see a draft or dialog.
+After a turn finishes or fails, the bot sends text directly to an empty
+editor, including an attached terminal or Herdr Desktop pane. There is no
+preview, confirmation or five-minute deadline. The bot needs a turn event
+from the current session before it can accept text. Claude, Codex and MiniMax
+report a new turn through `UserPromptSubmit`. Antigravity uses `PreInvocation`.
+These events send no Telegram notice or prompt text.
 
-You have up to five minutes after completion to submit text. The pane must
-stay detached, out of copy mode and accepting input, with no local activity or
-newer turn. The preview is valid for the captured frame and the most recent
-proposal. A successful send consumes the turn. A stale confirmation cannot
-refresh its preview. If the frame changes, review the pane before proposing
-the text again. Return to the terminal for an expired or used turn, local
-activity, or an unsupported prompt.
+During a turn the bot queues one message for that session. Tap **Cancel** on
+the acknowledgement to withdraw it. A new accepted message for the same
+session replaces it. The bot checks the pane again when the turn ends and
+attempts delivery once. A newer local turn, a dialog or session exit discards
+the queued text. Queues live in the host service's memory.
+
+The bot reacts to your message with 👀 when accepted or queued, 👍 when
+delivered and 👎 when refused, cancelled or replaced. It edits its
+acknowledgement to show the outcome and remove **Cancel**. A reaction can
+be unavailable in your chat without affecting delivery. If input is
+unconfirmed, check `/screen` before retrying.
+
+Clear a local draft, close a dialog or leave tmux copy mode before sending.
+The bot refuses input if it cannot recognize an empty editor in the visible
+pane or if the pane changes during delivery. Return to the terminal if needed.
 
 If tmux reports bracketed paste enabled, the bot accepts multiple lines. If
 tmux leaves the paste state unreported, as tmux 3.6 does, use one line. If it
 reports bracketed paste disabled, enter text in the terminal. Text starting
 with `/` or `!` is reserved for commands. Send `/help` for the command list.
-Unquoted text and commands sent without a required reply get a short hint.
 
 Claude and Antigravity launches that request [provider Remote Control](remote-control.md),
 including native `--remote-control` and Claude's `--rc`, allow selection, screen
@@ -209,10 +216,8 @@ selection the hook prints nothing, leaving the terminal menu in charge.
 
 Direct launches, independently launched hooks, nested `--host` and
 reports from a different CLI can deliver notices without a controllable
-reply target. Desktop panes support screen capture and native decisions while
-attached. Text entry needs a detached completion and a confirmed preview.
-Polling stops when the last control-enabled session closes. At startup and
-after a connection failure the bot discards queued commands, replies and
+reply target. Polling stops when the last control-enabled session closes.
+At startup and after a connection failure the bot discards queued commands, replies and
 button presses, including updates for deleted messages. When it finds a
 queued update from the authorized user, it sends one offline notice for that
-batch. Resend the commands or tap again. Old buttons keep their original expiry.
+batch. Resend the commands or tap again. Expired buttons cannot be reused.
