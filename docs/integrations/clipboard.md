@@ -78,9 +78,9 @@ confirmed the attachment was ready to send. Antigravity CLI 1.5.32 attached a
 68-byte PNG in an offline rootless workspace. Tests cover transfer bounds, private storage,
 the absence of a configuration switch, automatic launch/attach routing and
 native PTY input, resize and cleanup.
-Freehand 0.1.6 reads PNGs with `wl-paste` or `xclip` on the host. The box
-bridge delivers a bracketed PNG path. Check for an attachment before
-submitting because Freehand’s interpretation of the path is unverified.
+Freehand 0.1.6 reads PNGs with `wl-paste` or `xclip` on the host. In a box,
+the bridge delivers a bracketed PNG path, which Freehand attaches as
+`[Image #1]`. A live Wayland paste in a box session reached the ChatGPT model.
 
 Desktop clipboard → Podman → provider delivery still needs live acceptance in
 the intended environment; image support also depends on the selected model.
