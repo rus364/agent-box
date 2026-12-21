@@ -43,6 +43,7 @@ OFFLINE = "The bot was offline. Please resend your commands and replies or tap t
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
 DIALOG = "A dialog is open. Answer it first."
 DRAFT = "The input contains a local draft. Clear it first."
+PANE_CHANGED = "The pane changed. Check /screen."
 UNSURE = "Cannot verify an empty input field. Check /screen."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 
@@ -128,6 +129,7 @@ class PendingText:
 
 
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
+_RULE = re.compile(r"\s*[─━]{3,}\s*")
 _MENU = re.compile(
     r"^\s*(?:[❯›>]\s*)?\d+[.)]\s+(?:yes|no|allow|deny)\b|^\s*[❯›>]\s*\d+[.)]\s+"
     r"|enter to (?:select|confirm|submit)|esc to (?:cancel|go back)|do you want to proceed\?"
@@ -141,31 +143,43 @@ def input_refusal(agent, screen, raw, value):
         return "The pane is unavailable, changing or not accepting input."
     if screen.single_line_only and value.splitlines() != [value]:
         return "This pane accepts only one line."
-    if _MENU.search("\n".join(visible_text(raw).rstrip().split("\n")[-8:])):
-        return DIALOG
+    visible = visible_text(raw).rstrip().split("\n")
     # Faint text in a composer is a placeholder (Codex: "Ask Codex to do anything"), not a draft.
     lines = "\n".join("".join(" " if style.dim or style.hidden else char for char, style in cells).rstrip()
                       for cells in styled_lines(raw)).rstrip().split("\n")
-    markers = _PROMPTS.get(agent, "")
-    for row in range(len(lines) - 1, max(-1, len(lines) - 7), -1):
-        line = lines[row].strip()
-        if not line or line[0] not in markers:
-            continue
-        if line[1:].strip():
+    markers = tuple(_PROMPTS.get(agent, ""))
+    row = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 7), -1)
+                if lines[i].lstrip().startswith(markers)), None)
+
+    # A dialog can replace the composer. Otherwise ignore menu words in the transcript.
+    start = None
+    if row is not None and agent == "claude":
+        upper = next((i for i in range(row - 1, -1, -1) if _RULE.fullmatch(visible[i])), None)
+        lower = next((i for i in range(row + 1, len(visible)) if _RULE.fullmatch(visible[i])), None)
+        if upper is not None and lower is not None:
+            start = upper + 1
+    elif row is not None and int(screen.fields["cursor_y"]) == row:
+        start = row
+    if _MENU.search("\n".join(visible[start:][-8:])):
+        return DIALOG
+    if row is None:
+        return UNSURE
+    if lines[row].lstrip()[1:].strip():
+        return DRAFT
+    if agent == "claude":
+        # A continuation can itself be a bare marker just above the lower rule.
+        if (upper is not None and any(lines[upper + 1:row])) or any(lines[row + 1:lower]):
             return DRAFT
-        # Claude draws a rule under its editor. Other layouts need a cursor
-        # on the prompt itself. Never paste over a multiline continuation.
-        tail = lines[row + 1:]
-        ruled = bool(tail and re.fullmatch(r"\s*[─━]{3,}\s*", tail[0]))
-        if int(screen.fields["cursor_y"]) != row and not (agent == "claude" and ruled):
-            return UNSURE
-        if tail and not ruled and any(s.strip() for s in tail):
-            if len(tail) > 2 or not re.search(r"for shortcuts|context left|esc to interrupt", tail[-1], re.I):
-                return DRAFT
-            if any(s.strip() for s in tail[:-1]):
-                return DRAFT
-        return ""
-    return UNSURE
+        return "" if upper == row - 1 and lower == row + 1 else UNSURE
+    if start is None:
+        return UNSURE
+    tail = lines[row + 1:]
+    if tail and not _RULE.fullmatch(tail[0]) and any(tail):
+        if len(tail) > 2 or not re.search(r"for shortcuts|context left|esc to interrupt", tail[-1], re.I):
+            return DRAFT
+        if any(tail[:-1]):
+            return DRAFT
+    return ""
 
 
 def capture(entry):
@@ -212,6 +226,7 @@ def send_text(entry, screen, value, *, commit):
         sent = commit((
             "if-shell", "-F", "-t", pane, test,
             f"paste-buffer -dpr -b {buffer} -t {pane} ; send-keys -t {pane} Enter ; display-message -p sent",
+            "display-message -p changed",
         ))
         return sent == b"sent\n"
     finally:
@@ -798,12 +813,16 @@ class Bot:
                 if (entry.queued is not pending or entry.turn is not Turn.WAITING
                         or self.blocked_locked(entry) or self.service.stopped.is_set()):
                     return None
-                # Consume before the paste. A lost tmux acknowledgement must never cause a retry.
+                result = _tmux(entry.origin, args)
+                if result == b"changed\n":
+                    self.drop_locked(entry, PANE_CHANGED)
+                    return result
+                # Only the guard's explicit refusal proves the paste did not run.
                 entry.queued = None
                 entry.generation += 1
                 entry.turn = Turn.BUSY
                 attempted = True
-                return _tmux(entry.origin, args)
+                return result
 
         sent = send_text(entry, screen, pending.value, commit=commit)
         if attempted:
@@ -811,7 +830,7 @@ class Bot:
         else:
             with self.service.lock:
                 if entry.queued is pending:
-                    self.drop_locked(entry, self.blocked_locked(entry) or "The pane changed. Check /screen.")
+                    self.drop_locked(entry, self.blocked_locked(entry) or PANE_CHANGED)
 
     def answer_prompt(self, receipt, value, source_id, *, callback=False):
         prompt = receipt.prompt

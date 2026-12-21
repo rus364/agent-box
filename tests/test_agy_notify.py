@@ -178,7 +178,7 @@ class AgyNotifyTests(unittest.TestCase):
         question = OPEN + b"state=blocked:kind=question\x07"
         self.assertEqual(watcher.feed(OPEN + b"?\x07" + working + question, incoming), working + question)
         self.assertEqual(incoming, CAPABILITIES)
-        self.assertEqual(seen, ["permission", "question"])
+        self.assertEqual(seen, ["permission", "resumed", "question"])
 
     def test_child_status_cannot_notify_or_reset_root_debounce(self):
         """Direct and Herdr watchers ignore the same child frames for outbound notices."""
@@ -199,7 +199,7 @@ class AgyNotifyTests(unittest.TestCase):
                 )
                 for body in frames:
                     receiver.feed(OPEN + body + b"\x07", incoming)
-                self.assertEqual(seen, ["permission", "question"])
+                self.assertEqual(seen, ["permission", "resumed", "question"])
 
     def test_launch_notification_grants_skip_management_and_respect_notify_off(self):
         """Only opted-in session invocations receive an intact pair."""

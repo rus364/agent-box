@@ -314,7 +314,7 @@ class AgyHerdrTests(unittest.TestCase):
         self.assertIn(herdr_pane.passthrough_frame(report), reports.replay())
         self.assertEqual(seen, ["permission"])
         reports.feed(herdr_pane.OPEN + b"state=working\x07" + herdr_pane.OPEN + b"state=blocked:kind=auth\x07", incoming)
-        self.assertEqual(seen, ["permission", "auth"])
+        self.assertEqual(seen, ["permission", "resumed", "auth"])
 
     def test_tmux_without_passthrough_keeps_the_admitted_notification_watcher(self):
         """Hosts and boxes can notify about blocked episodes when tmux cannot relay Desktop status."""
@@ -360,7 +360,7 @@ class AgyHerdrTests(unittest.TestCase):
 
                 proxy.wait.side_effect = feed_events
                 self.assertEqual(herdr_pane.run("agy", command), 143)
-                self.assertEqual(seen, ["permission", "question", "auth"])
+                self.assertEqual(seen, ["permission", "resumed", "question", "resumed", "auth"])
                 watcher.assert_called_once()
                 self.assertEqual({name: watcher.call_args.kwargs["environment"][name] for name in grant}, grant)
                 execute.assert_not_called()

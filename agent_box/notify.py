@@ -671,9 +671,10 @@ def emit(agent, project, kind, detail="", *, environment=None):
         _render_event(notify_service.AGENTS[agent], project, kind, detail)
 
 
-def _turn_boundary(agent, kind):
+def _turn_boundary(agent, kind, *, environment=None):
     """Only a launch grant needs the boundary. Never forward the user's prompt."""
-    if not os.environ.get(NOTIFY_OFF_ENV) and (route := notify_service.route_environment(os.environ)):
+    env = os.environ if environment is None else environment
+    if not env.get(NOTIFY_OFF_ENV) and (route := notify_service.route_environment(env)):
         notify_service.submit(route, agent, kind, "")
 
 
@@ -963,9 +964,11 @@ class AgyStatusWatcher:
             self.worker.start()
 
     def _send(self):
-        while True:
-            emit("agy", notify_project(os.getcwd()), AGY_BLOCKED_NOTICES[self.queue.get()],
-                 environment=self.environment)
+        while (kind := self.queue.get()) is not None:
+            if kind == "resumed":
+                _turn_boundary("agy", kind, environment=self.environment)
+            else:
+                emit("agy", notify_project(os.getcwd()), AGY_BLOCKED_NOTICES[kind], environment=self.environment)
 
     def feed(self, chunk, incoming):
         from .herdr_pane import CAPABILITIES, END, OPEN, STATES
@@ -1008,6 +1011,8 @@ class AgyStatusWatcher:
 
     def _state(self, fields):
         if fields[b"state"] != b"blocked":
+            if self.blocked and fields[b"state"] == b"working":
+                self.dispatch("resumed")
             self.blocked = False
             return
         kind = fields.get(b"kind", b"").decode("ascii", errors="replace")

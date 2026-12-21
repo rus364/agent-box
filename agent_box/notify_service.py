@@ -39,7 +39,7 @@ TERMINAL_PROMPTS = {
     "native-question": "terminal-question",
 }
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
-SILENT_EVENTS = {"started", "stopped"}
+SILENT_EVENTS = {"started", "stopped", "resumed"}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
@@ -369,6 +369,11 @@ class Service:
         """Record boundaries on receipt. Sending a delayed notice must never rewind a turn."""
         from .telegram_control import DIALOG
 
+        if kind == "resumed":
+            # A local answer continues the same turn. A delayed report must not undo Stop.
+            if entry.turn is Turn.DIALOG:
+                entry.turn = Turn.BUSY
+            return
         entry.generation += 1
         bot = self.bots.get(entry.credentials[0])
         if kind in COMPLETIONS:
@@ -403,6 +408,8 @@ class Service:
                 token, agent, kind, detail, *project = event
                 if agent not in AGENTS or (kind not in SILENT_EVENTS and kind not in NOTICE_KINDS):
                     continue
+                if kind == "resumed" and agent != "agy":
+                    continue
                 options = ()
                 if kind == "native-question":
                     if not isinstance(detail, dict):
@@ -425,11 +432,7 @@ class Service:
                                 display_project = label
                         native = kind in TERMINAL_PROMPTS
                         controlled = entry.control_marker and entry.origin.target
-                        if native and not (
-                            controlled and not entry.prompt_overlap and entry.origin.agent == agent == "claude"
-                            and (bot := self.bots.get(entry.credentials[0])) and bot.connected
-                            and bot.current_locked(entry, entry.generation)
-                        ):
+                        if native and not (controlled and entry.origin.agent == agent == "claude"):
                             continue
                         # The queued native notice already covers its companion dialog,
                         # even if the hook times out before the sender can reach it.
@@ -449,6 +452,12 @@ class Service:
                             # Concurrent native requests have no unique dialog.
                             if overlap:
                                 entry.prompt_overlap = True
+                                continue
+                        # Even offline, the dialog invalidates queued text before we decline the hook.
+                        if native:
+                            bot = self.bots.get(entry.credentials[0])
+                            if (entry.prompt_overlap or not bot or not bot.connected
+                                    or not bot.current_locked(entry, entry.generation)):
                                 continue
                         if kind in SILENT_EVENTS:
                             peer.sendall(b"1")
