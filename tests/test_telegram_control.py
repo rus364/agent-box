@@ -2323,6 +2323,22 @@ class TelegramControlTests(unittest.TestCase):
                     tmux.assert_called_once()
                     self.assertIn("send-keys -t 0 1 ", tmux.call_args.args[1][-2])
 
+    def test_expired_permission_with_unshown_arguments_never_matches_by_tool_name(self):
+        """A heading naming only the tool could belong to a later fetch of another URL."""
+        self.bot.connected = True
+        route = self.event_route()
+        generic = PERMISSION_MENU[PERMISSION_MENU.index(b"Do you want"):]
+        options = generic[generic.index(b"\n"):]
+        client, _ = self.native_prompt(route, '"WebFetch"\n{"url": "https://a.example/"}')
+        self.expire_hook(client)
+        self.assertTrue(notify_service.submit(route, "claude", "permission", ""))
+        with (mock.patch.object(control, "capture") as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            capture.return_value = self.screen(), b"Allow Claude to use WebFetch?" + options
+            self.press("allow", 88)
+            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
+            tmux.assert_not_called()
+
     def test_expired_permission_matches_claudes_framed_four_option_menu(self):
         """Live Claude draws the description first, dashed rules around the command and two grant rows."""
         self.bot.connected = True

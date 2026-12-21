@@ -289,8 +289,8 @@ def _same_permission(detail, lines):
             return False
         if not isinstance(tool, str) or not isinstance(args, dict):
             return False
-    # A tool name alone cannot distinguish two commands or two files.
-    target = args.get("command", args.get("file_path", args.get("path", tool)))
+    # A tool name alone cannot distinguish two commands, two files or two URLs.
+    target = args.get("command", args.get("file_path", args.get("path", None if args else tool)))
     if not isinstance(target, str) or not target.strip() or not target.isprintable():
         return False
     heading = lines[-1]
