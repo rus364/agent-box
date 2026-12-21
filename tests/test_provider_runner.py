@@ -1821,6 +1821,54 @@ print(json.dumps(dict(type="turn.completed")))
         self.assertEqual(report, self.report)
         completed.assert_called_once_with(self.report)
 
+    def test_scoped_codex_reviewer_can_correct_the_required_page_directory(self):
+        """A corrected typo preserves the verdict, but reading another round still denies it."""
+        import tomllib
+        from agent_box import config, role_tools, text_delivery, workflow_state
+
+        root = self.root / "repo"
+        root.mkdir()
+        current = self.state / "families/project/review-inputs/task/round"
+        current.mkdir(parents=True)
+        pages = list(text_delivery.page_files(current, b"review", 4096))
+        name, data = pages[0]
+        (current / name).write_bytes(data)
+        assignment = dict(review_head="a" * 40, required_reads=text_delivery.required_reads(pages))
+        route = dict(self.route, provider="codex", assignment=assignment)
+
+        def launch(command, **kwargs):
+            setting = next(arg for arg in command if arg.startswith("mcp_servers.scope.args="))
+            args = tomllib.loads(setting)["mcp_servers"]["scope"]["args"]
+            scope = json.loads(Path(args[-1]).read_bytes())
+            calls = [dict(id=i, method="tools/call", params=dict(name="inspect_path", arguments=dict(entry=str(path))))
+                     for i, path in enumerate(entries)]
+            with patch.object(sys, "stdin", io.StringIO("\n".join(map(json.dumps, calls)))), \
+                    patch.object(sys, "stdout", io.StringIO()):
+                role_tools.serve(scope)
+            codex_reply(kwargs["stdout"], self.text)
+            return unittest.mock.Mock(returncode=0)
+
+        with (patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(workflow_state, "WORKFLOW_STATE", self.state),
+              patch.object(workflow_state, "checkout_key", return_value="a" * 24),
+              patch.object(self.r.subprocess, "Popen", side_effect=launch)):
+            entries = [current.parent / name]
+            with self.assertRaises(self.r.ProviderFailure) as missed:
+                self.r.run(route, "reviewer", root, "Read the page", read_paths=[current])
+            self.assertEqual(missed.exception.category, "invalid-report")
+            self.assertEqual(missed.exception.stage, "evidence")
+            entries.append(current / name)
+            report = self.r.run(route, "reviewer", root, "Read the page", read_paths=[current])
+            self.assertEqual(report, self.report)
+
+            sibling = current.parent / "prior" / name
+            sibling.parent.mkdir()
+            sibling.write_bytes(data)
+            entries[0] = sibling
+            with self.assertRaises(self.r.ProviderFailure) as denied:
+                self.r.run(route, "reviewer", root, "Read the page", read_paths=[current])
+            self.assertEqual(denied.exception.category, "denied")
+
     def test_outage_during_a_scoped_read_stays_a_fallback_reason(self):
         """A provider outage that interrupts a read must let the next reviewer candidate run."""
         message = "unexpected status 503 Service Unavailable"
