@@ -173,21 +173,23 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     model, effort = route["model"], route["effort"]
     if name:
         spec, endpoint = connection(config, name, "agy")
-        settings.update(agy.external_settings(model))
-        if effort == "default":
+        # A pin or saved candidate can specify a level even when the picker offers only default.
+        if spec.agy_gateway:
+            effort = None
+        elif effort == "default":
             selected = model_settings(endpoint.models, model, endpoint.fallback)
             effort = model_default_effort(endpoint, selected, "agy", model)
-        model = agy.EXTERNAL_MODEL
-        provider = "gemini"
-        env.update({agy.API_KEY_ENV: spec.api_key, agy.API_URL_ENV: endpoint.url,
-                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"})
+        billing, model, overrides = agy.external_launch(spec, model, private)
+        settings.update(billing)
+        env.update(overrides)
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
         redactions.add(spec.api_key)
     else:
         provider = _billing(profile, original, env, config, bundled, redactions, model=model)
         if provider:
             settings["modelProvider"] = provider
     atomic_write_json(paths.agy_settings_path(profile), settings, 0o600)
-    if provider != "gemini":
+    if not name and settings.get("modelProvider") != "gemini":
         # Account files are optional on keyring-backed installations. Check
         # the isolated CLI itself before it can open an interactive sign-in.
         try:

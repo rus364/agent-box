@@ -276,10 +276,10 @@ and moved-scout notes under `.agent-box-scout-recovery`. Inspect the
 reported path manually, restore or move the surviving files, remove the
 note, and run `agent-box config apply` on the same account.
 
-A brief is a compact English file outside the working tree: the goal, scope
-and relevant paths, decisions and limitations. Every assignment gets a fresh
-agent with no conversation history. The coordinator checks the answer against
-the code and commits only what it accepts.
+Write the agent's brief in English outside the working tree. Keep it compact
+and include the goal, scope, relevant paths, decisions and limitations. Every
+assignment gets a fresh agent with no conversation history. The coordinator
+checks the answer against the code and commits only what it accepts.
 
 When a managed MiniMax or Antigravity worker is on the list, including as a
 fallback, add `--write-path PATH` for each writable file or subtree to the delegate
@@ -472,6 +472,8 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   such as `:free` remain part of the ID for Claude, Codex and MiniMax.
   Antigravity model IDs cannot contain colons, so any suffix after the
   model must be a supported effort for the selected connection.
+  Antigravity Gateway connections run every pin at the model's own level:
+  agy 1.6.0 rejects `--effort` there, so a pinned effort is not passed.
 - **One delegate launch** can select its own model with
   `workflow delegate TASK --role worker|scout --brief FILE --model PROVIDER[@API]:MODEL[:EFFORT]`.
   For example, `agent-box workflow delegate TASK --role worker --brief brief.md --model codex:gpt-6.1-sol:high`.
@@ -521,7 +523,7 @@ mode. Enter an ID manually if the catalog is unavailable.
 The private profiles used by built-in managed runs omit native custom model
 aliases. The picker filters aliases by their exact IDs, and entering one by
 hand fails before execution. Use a named `agy@NAME` route with the underlying
-model ID for a custom Gemini endpoint. Standalone Antigravity can use aliases
+model ID for Gemini or Chat Completions. Standalone Antigravity can use aliases
 from its native profile.
 Managed roles reject Orchestrator models. For an ID with effort already in its
 name, use `default` to let the CLI keep that effort. Explicit built-in
@@ -538,9 +540,18 @@ scope agent and permissions, so `--mode` is unavailable.
   in the environment. Forward the key by name with `--env GEMINI_API_KEY`
   before the agent when launching a box. This opt-in is separate from
   `--api-keys`. Gemini API-key billing has no subscription reserve.
-- **Named Gemini endpoint.** Use a candidate such as
-  `agy@lab:gemini-test:low`. It uses the [connection's endpoint and key](external-providers.md#launch)
-  in a private profile and needs only the CLI in the execution environment.
+- **Named Gateway.** Use `agy@openrouter:openrouter/free` or
+  `agy@opencode:subq-savant-1.4-free` with the
+  [OpenRouter and OpenCode Go connections](external-providers.md#launch).
+  With `agy.url` empty, Antigravity uses the same connection's
+  `openai-completions` MiniMax URL, key and model list. Each managed run
+  has its own `x-opencode-session` value, including across retries within
+  the turn.
+- **Named Gemini endpoint.** An explicit `agy.url` takes precedence.
+  Use a plain ID, for example `agy@lab:gemini-test:low`.
+
+Both named routes use a private profile. They require the CLI and a named
+key, and skip Google sign-in and native account credentials.
 
 For either built-in billing mode in a box, start it with `agy` or pass
 `--agy-state` before another agent. Save active sessions and stop the box
@@ -592,9 +603,43 @@ existing controls. A local fallback gets the same handoff storage. Connected
 Remote Control, resumed, relocated and independent sessions keep their own
 permissions.
 
-If you authorize all four roles, you can put this example in your personal
-agent instructions, such as `~/.codex/AGENTS.md`. Limit the projects, roles,
-providers or materials as needed.
+**Standing delegation grant.** In `agent-box config`, open **Workflow → Delegation**
+and enable **Delegation grant** (`workflow.delegation_grant`, off by default).
+This global setting covers all projects and the current and future providers
+selected by the effective workflow, including configured fallbacks. Review
+project overrides and session pins before opting in. The grant includes scout
+summaries and scoped tracker updates by the sync agent. It excludes credentials,
+unrelated material and other destinations. Check GitHub and the PR audience
+separately before a cloud review.
+
+Host apply maintains one marked block in each personal instruction file.
+Codex auto-review reads `~/.codex/AGENTS.md` for standing authorization.
+Claude Code receives `~/.claude/CLAUDE.md` as your standing instruction in
+context. Whether a Claude permission mode consults it depends on that mode.
+The file locations follow `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set. The
+grant leaves sandbox and permission settings unchanged. Start a fresh session
+to pick up changes.
+
+Saving the setting, running `agent-box config apply` on the host or launching
+after a package update refreshes the block. To revoke it, turn off **Delegation
+grant** even if you already disabled the workflow. That change and
+`agent-box uninstall` remove only the managed block. Host apply and uninstall
+visit only the current `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. If you used
+multiple homes, keep the setting off and run `agent-box config apply` on the
+host for each combination you used. Apply inside a workspace box leaves
+personal instructions untouched.
+
+If a block was edited or its markers are malformed or duplicated, inspect
+the reported file and reconcile the markers manually before retrying. Check
+both files when revoking access.
+
+For narrower consent, leave the setting off and adapt the text below in your
+personal instructions. Name the projects, roles, providers, fallbacks and
+materials you authorize. Apply warns about possible overlapping hand-written
+grants and leaves them intact. Disabling the managed grant cannot revoke those
+permissions.
+
+The managed block contains the following authorization.
 
 > I authorize agent-box to share relevant task requirements, repository
 > instructions, code, diffs, assignment notes and validation evidence with
@@ -1087,6 +1132,7 @@ for a subtask that just finished.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
+| `workflow.delegation_grant` | off | Maintain the [standing delegation grant](#delegation-approvals) in personal Codex and Claude Code instructions for all projects (global only) |
 | `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
@@ -1114,8 +1160,9 @@ for a subtask that just finished.
 | `workflow.review.github_provider` | `auto` | `auto`, `local`, `codex` or `claude` |
 | `workflow.review.wait_seconds` | 3600 | How long to wait for a cloud reviewer |
 
-All workflow settings except `enabled`, `reserve_percent`, `balance`, `text_max_bytes`, `text_retention_days`,
-`review.final_review` and `review.final_reviewer` can be overridden per project in
+All workflow settings except `enabled`, `delegation_grant`, `reserve_percent`,
+`balance`, `text_max_bytes`, `text_retention_days`, `review.final_review` and
+`review.final_reviewer` can be overridden per project in
 `.agent-box.json`. Session options such as `--review`, `--rounds`, `--merge`
 and `--no-push` override them for one session; see
 [session options](../usage.md#session-options).

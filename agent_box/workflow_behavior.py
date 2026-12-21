@@ -21,6 +21,12 @@ Use focused tests while fixing. After committing, start `workflow validate ID --
 For each substantive review finding, verify the reproduction and cause. Identify where the same assumption or transition occurs, assess what the fix could break, and check the original case and a representative neighboring path. Compare what each path returns or leaves behind with the intended outcome. If findings recur in the same user-visible contract, use prior rounds and validation to reassess the affected flow from entry through cleanup before opening another round. Check the modes and failure transitions that share the contract, or explain concretely which check cannot run. Reuse evidence that still applies to the current head. For a narrow change, a source trace and one focused check can suffice. Record concise evidence in the existing validation or review brief and send scope expansions to triage with their evidence.
 """
 
+COORDINATOR_LANGUAGE = (
+    "Use the user's language for every message to them, even after context compaction. "
+    "This includes progress updates, review status, summaries, questions, option explanations, labels and final answers.\n\n"
+    "Agent-to-agent handoffs and reports stay English, as do agent briefs and agent-box CLI output, errors and help.\n"
+)
+
 COORDINATOR_VOICE = (
     "If the user asks for status or asks a question while work continues after a Codex voice handoff, "
     "answer them directly and concisely with send_message_to_user_async when available and allowed. "
@@ -84,6 +90,7 @@ def instructions(role):
         raise AgentBoxError("Unknown workflow behavior role")
     text = f"Workflow behavior ({role}).\n" + COMMON + ("" if role == "reviewer" else CHOICES) + ROLE_RULES[role]
     if role == "coordinator":
+        text += COORDINATOR_LANGUAGE + "Use the configured languages for tracker and engineering text.\n"
         text += COORDINATOR_DISCOVERY + COORDINATOR_VERIFICATION + COORDINATOR_VOICE + DELEGATION_APPROVAL + COORDINATOR_REVIEW
     return text
 

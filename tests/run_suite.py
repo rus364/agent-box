@@ -55,7 +55,7 @@ def reload_test_paths():
 
 
 def isolate_fixed_paths():
-    from agent_box import links, paths
+    from agent_box import links, paths, sessions
 
     # These defaults deliberately use passwd home in production, not env paths.
     directory = Path(os.environ["AGENT_BOX_STATE_DIR"]).parent
@@ -64,6 +64,9 @@ def isolate_fixed_paths():
     paths.HOST_LOCK_ROOT = directory / "host-locks"
     paths.MCODE_PROFILES_HOME = directory
     paths.CONTAINER_AGY_ROOT = directory / ".gemini"
+    # tmux keeps a socket file per server name after the server exits, and
+    # fixture roots give every run new names: keep them out of the real /tmp/tmux-UID.
+    sessions.HOST_TMUX_TMPDIR = os.environ.get("TMUX_TMPDIR")
     # Fixtures may create a handoff before running the launcher's first admission.
     paths.HOST_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
 
@@ -101,7 +104,10 @@ def run_child(arguments):
 
 @contextmanager
 def child_process(arguments, *, report=False):
-    with tempfile.TemporaryDirectory(prefix="agent-box-tests-") as tmp:
+    # The runner owns the socket root so it disappears even when a child dies.
+    # A long inherited TMPDIR would push socket paths past the 107-byte limit.
+    with (tempfile.TemporaryDirectory(prefix="agent-box-tests-") as tmp,
+          tempfile.TemporaryDirectory(prefix="abt-", dir="/tmp") as tmux):
         if report:
             arguments = ["--result", str(Path(tmp) / "result.json"), *arguments]
         # A test that reaches the real podman passes only where Podman happens
@@ -113,7 +119,7 @@ def child_process(arguments, *, report=False):
         command = [sys.executable, str(Path(__file__).resolve()), "--child", *arguments]
         # Pipes keep the suite noninteractive even when this wrapper has a PTY;
         # individual terminal tests create their own PTYs.
-        with subprocess.Popen(command, cwd=ROOT, env=isolated_environment(Path(tmp)),
+        with subprocess.Popen(command, cwd=ROOT, env={**isolated_environment(Path(tmp)), "TMUX_TMPDIR": tmux},
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as process:
             try:

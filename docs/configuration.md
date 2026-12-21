@@ -193,6 +193,12 @@ for billing, model and effort requirements.
 New assignments use the maintained instructions for their role. See
 [engineering guidance](integrations/workflow.md#engineering-guidance).
 
+**Delegation grant.** Workflow → Delegation → Delegation grant
+(`workflow.delegation_grant`, off by default) adds standing permission to
+share relevant work with the configured providers and fallbacks for all four
+workflow roles across all projects. Read the [authorization and how to limit
+it](integrations/workflow.md#delegation-approvals) before enabling it on the host.
+
 **Text delivery.** Workflow → Delegation exposes the positive global-only
 `workflow.text_max_bytes` (65,536 UTF-8 bytes) and `workflow.text_retention_days`
 (7 days). The first limits one complete delivery; the second fixes each new
@@ -231,15 +237,16 @@ Tracker settings also apply without workflow enabled. A rewritten task
 description is saved wholly in the tracker language; older comments and
 untouched files are not translated. Agents report conflicting repository
 language requirements before editing and preserve user-owned instructions.
-Conversation with you stays in your language; agent-to-agent handoffs/reports
-and agent-box output stay English. These instructions guide agents; they do
-not translate text automatically.
+Coordinators use your language for every message, including progress updates,
+review status and labels, questions and summaries, even after context compaction.
+Agent briefs, handoffs, agent reports and agent-box CLI output stay in English.
+These instructions guide agents. They do not translate text automatically.
 
 **Inside a workspace box** the saved file is not mounted. There
 `agent-box config apply` applies the session's rendered configuration — the
 shipped skills and the configured agent profiles — and leaves host-only parts
-(notifications, hooks, status line, credentials, PATH, Claude's skill links)
-alone. The interactive menu refuses in a box.
+(personal delegation grants, notifications, hooks, status line, credentials,
+PATH and Claude's skill links) alone. The interactive menu refuses in a box.
 
 **Telegram.** The global bot token, chat ID and control user ID stay in the
 saved host configuration. Telegram session control has a separate switch in
@@ -342,7 +349,8 @@ keep those changes. Opening or cancelling the project menu saves nothing.
 
 A project may set:
 
-- `workflow`, except global-only `enabled`, `reserve_percent`, `balance`, `text_max_bytes` and `text_retention_days` — including each role's
+- `workflow`, except global-only `enabled`, `delegation_grant`, `reserve_percent`,
+  `balance`, `text_max_bytes` and `text_retention_days` — including each role's
   candidate lists (`models`, and `tiers.N` for worker, sync and
   reviewer models), `use_tiers`, `language` and `tracker_language`;
 - `box.tools`, `box.k3s`, `box.podman` and `box.persistent_cache`;

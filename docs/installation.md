@@ -187,8 +187,9 @@ uv tool uninstall agent-box-tool
 # pipx users: pipx uninstall agent-box-tool
 ```
 
-`agent-box uninstall` removes its status line and hooks, owned skills and skill
-links, rendered credentials and workspace boxes. User-owned integrations stay.
+`agent-box uninstall` removes its status line and hooks, managed delegation
+grants, owned skills and skill links, rendered credentials and workspace boxes.
+User-owned integrations and hand-written grants stay.
 If workspace box state exists, keep local Podman available until uninstall
 confirms that all boxes have stopped, even if no agent is currently running.
 Unset `CONTAINER_HOST` and `CONTAINER_CONNECTION` and check that `podman info`

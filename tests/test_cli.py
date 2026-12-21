@@ -164,6 +164,18 @@ class LaunchOptionDispatchTests(unittest.TestCase):
                 for call in calls:
                     call.assert_not_called()
 
+    def test_ext_rejects_empty_or_invalid_provider_names_before_host_or_container_dispatch(self):
+        """An empty provider must never turn a named Antigravity launch into a built-in account session."""
+        for flags in ([], ["--host"]):
+            for name in ("", "bad/name"):
+                with (self.subTest(flags=flags, name=name),
+                      unittest.mock.patch("agent_box.upgrades.before_launch") as prepare):
+                    die, (host, box, _, _) = self.run_main([*flags, "ext", name, "agy"])
+                    self.assertIn("valid provider name", die.call_args.args[0])
+                    prepare.assert_not_called()
+                    host.assert_not_called()
+                    box.assert_not_called()
+
     def test_options_and_named_agents_still_launch(self):
         """Only a bare word is refused: options reach the default agent, a prompt reaches a named one."""
         for argv in ([], ["--continue"], ["claude", "fix it"], ["codex", "--version"],

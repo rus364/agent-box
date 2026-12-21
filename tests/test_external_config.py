@@ -219,8 +219,11 @@ class ExternalConfigTests(unittest.TestCase):
     def test_a_malformed_candidate_api_name_is_a_validation_error_not_a_crash(self):
         """The menu and config set run both validators; a list-valued name must reach the schema error."""
         config = external_config()
-        config.workflow.scout.models = [{'provider': 'codex', 'model': 'm', 'effort': 'medium', 'speed': 'inherit', 'api_provider': []}]
-        self.assertIn('workflow.scout.models.0: invalid API provider name', config_menu.validate(config))
+        for provider in ('codex', 'agy'):
+            with self.subTest(provider=provider):
+                config.workflow.scout.models = [dict(provider=provider, model='m', effort='medium',
+                                                      speed='inherit', api_provider=[])]
+                self.assertIn('workflow.scout.models.0: invalid API provider name', config_menu.validate(config))
 
     def test_invalid_connections_fail_without_echoing_values(self):
         """An invalid URL must not expose embedded credentials in diagnostics."""

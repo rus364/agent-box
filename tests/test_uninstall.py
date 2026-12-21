@@ -129,6 +129,63 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_uninstall_revokes_only_managed_delegation_in_both_personal_files(self):
+        """Revocation must work even when the saved configuration no longer requests a grant."""
+        from agent_box.repo_binding import block_text
+
+        self._installed_state()
+        paths = (runtime.CODEX_HOME / "AGENTS.md", self.claude / "CLAUDE.md")
+        before = b"I authorize agent-box to delegate reviews for this project.\r\n"
+        after = b"\r\nPersonal notes"
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(before + block_text("Older grant\n", "delegation").encode() + after)
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall(), 0)
+        for path in paths:
+            self.assertIn(str(path), report.getvalue())
+            self.assertEqual(path.read_bytes(), before + after)
+
+    def test_purge_ignores_non_utf8_personal_text_only_when_no_grant_may_remain(self):
+        """A possible authorization needs manual cleanup, but unrelated file encodings must not block purge."""
+        from agent_box.repo_binding import block_text
+
+        self._installed_state()
+        path = self.claude / "CLAUDE.md"
+        personal = b"Personal notes: caf\xe9"
+        marked = block_text("Older grant\n", "delegation").encode() + personal
+        path.write_bytes(marked)
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertIn(f"grant unchanged in {path}", report.getvalue())
+        self.assertEqual(path.read_bytes(), marked)
+        self.assertTrue(self.config_root.exists())
+
+        path.write_bytes(personal)
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertNotIn(str(path), report.getvalue())
+        self.assertEqual(path.read_bytes(), personal)
+        self.assertFalse(self.config_root.exists())
+
+    def test_uninstall_flags_ambiguous_grants_and_still_cleans_independent_files(self):
+        """An edited authorization may remain active and needs an explicit warning before purge."""
+        from agent_box.repo_binding import block_text
+
+        self._installed_state()
+        codex = runtime.CODEX_HOME / "AGENTS.md"
+        codex.parent.mkdir(parents=True, exist_ok=True)
+        grant = block_text("Older grant\n", "delegation")
+        codex.write_text(grant + grant)
+        claude = self.claude / "CLAUDE.md"
+        claude.write_text(grant + "user text")
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertIn(str(codex), report.getvalue())
+        self.assertEqual(codex.read_text(), grant + grant)
+        self.assertEqual(claude.read_text(), "user text")
+        self.assertTrue(self.config_root.exists())
+
     def test_purge_on_a_lease_free_mount_reports_inactive_copies_and_removes_live_profiles(self):
         """A late editor write can survive purge in the provider home outside launcher state."""
         import fcntl

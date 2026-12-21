@@ -597,6 +597,7 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
         spec = config.agents.external_apis['deepseek']
         spec.codex.url = 'http://127.0.0.1:8123/v1'
         spec.claude.url = 'http://localhost:8124/anthropic'
+        spec.mcode.url = 'http://127.0.0.1:8126/tenant/v1'
         agy_endpoint = config.agents.external_apis['lab'].agy
         agy_endpoint.url = 'http://127.0.0.1:8125/gateway'
         with tempfile.TemporaryDirectory() as tmp:
@@ -615,9 +616,15 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                     _, env = ext.prepare(['agy'], 'lab', 'agy', loaded, invocation, {})
                     target = 'host.containers.internal' if container and mode != 'host' else '127.0.0.1'
                     self.assertEqual(env[agy.API_URL_ENV], f'http://{target}:8125/gateway')
+                with tempfile.TemporaryDirectory() as invocation:
+                    _, env = ext.prepare(['agy'], 'deepseek', 'agy', loaded, invocation, {})
+                    self.assertEqual(env['AGY_LLM_GATEWAY_URL'], f'http://{target}:8126/tenant')
+                    self.assertEqual(loaded.agents.external_apis['deepseek'].agy.url, '')
         self.assertEqual(spec.codex.url, 'http://127.0.0.1:8123/v1')
         self.assertEqual(spec.claude.url, 'http://localhost:8124/anthropic')
         self.assertEqual(agy_endpoint.url, 'http://127.0.0.1:8125/gateway')
+        self.assertEqual(spec.mcode.url, 'http://127.0.0.1:8126/tenant/v1')
+        spec.mcode.url = ''
         spec.codex.url = 'https://api.internal/v1'
         spec.claude.url = ''
         agy_endpoint.url = ''

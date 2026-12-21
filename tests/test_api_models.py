@@ -153,6 +153,19 @@ class LoadTests(unittest.TestCase):
         self.addCleanup(server.close)
         return server
 
+    def test_agy_gateway_shares_one_openai_listing_with_minimax(self):
+        """An empty Gemini URL must preserve slash IDs and never send a Google key header."""
+        path = '/api/v1/models'
+        server = self.serve({path: (200, {'data': [{'id': 'openrouter/free'}]})})
+        for options in ({}, {'api_format': 'openai-completions'}):
+            draft = dict(api_key=KEY, agy={'url': ''}, mcode=dict(url=server.url + '/api/v1/', **options))
+            with self.subTest(options=options):
+                self.assertEqual(api_models.load(draft, require_complete=True), ({'openrouter/free': {}}, None))
+        self.assertEqual([url for url, _ in server.requests], [path, path])
+        for _, headers in server.requests:
+            self.assertEqual(headers['authorization'], 'Bearer ' + KEY)
+            self.assertNotIn('x-goog-api-key', headers)
+
     def test_agy_model_discovery_adds_the_version_to_gateway_paths(self):
         """The list and generation requests use the same Gemini endpoint and key header."""
         draft = {'api_key': KEY, 'agy': {'url': 'https://api.example/gateway/'}}

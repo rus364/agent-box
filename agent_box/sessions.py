@@ -156,11 +156,20 @@ def discard_status(path, opened, *, host):
     directory.rmdir()
 
 
+#: The test runner points this at disposable state. tmux leaves a socket
+#: file behind after its server exits; production keeps one per workspace
+#: identity, which tmux reuses, but each fixture root would add a new one.
+HOST_TMUX_TMPDIR: str | None = None
+
+
 def host_tmux_env(environment: dict[str, str] | None = None) -> dict[str, str]:
     # All clients use tmux's default socket directory, even across different
     # shells. An outer user tmux must not prevent attaching to our server.
     source = os.environ if environment is None else environment
-    return {key: value for key, value in source.items() if key not in {"TMUX_TMPDIR", "TMUX"}}
+    env = {key: value for key, value in source.items() if key not in {"TMUX_TMPDIR", "TMUX"}}
+    if HOST_TMUX_TMPDIR is not None:
+        env["TMUX_TMPDIR"] = HOST_TMUX_TMPDIR
+    return env
 
 
 def desktop_session(name: str) -> bool:

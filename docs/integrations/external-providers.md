@@ -1,15 +1,15 @@
 # External API providers
 
 Open `agent-box config` → **Agents** → **External APIs** → **Add provider**.
-Choose a name such as `deepseek`, enter the API key, and set the URL under
-each CLI you intend to use. Under **Models**, use **Sync all models from API** for
-the entire catalog. To select individual IDs, use **Add from provider list** or
-**Add model**, edit its fields, then **Use as default**. One model list serves
-all configured CLIs. Each CLI has its own endpoint and there is one key per named
-connection. All four URL editors show text as you enter it. Press Enter to
-validate the URL and update the draft. Use HTTP(S) URLs without credentials,
-queries or fragments. Enable the connection and save. New connections start
-disabled.
+Choose a name such as `deepseek`, enter the API key, and set the URLs for
+the CLIs you use. Antigravity Gateway shares the MiniMax Chat Completions URL.
+Under **Models**, use **Sync all models from API** for the entire catalog.
+To select individual IDs, use **Add from provider list** or **Add model**,
+edit the model and choose **Use as default**. All configured CLIs share the
+connection’s model list and key. All four URL editors show text as you enter
+it. Press Enter to validate the URL and update the draft. Use HTTP(S) URLs
+without credentials, queries or fragments. Enable the connection and save.
+New connections start disabled.
 
 ## Provider model lists
 
@@ -21,7 +21,9 @@ discovery uses the same prefix as MiniMax Code 0.8 inference. Both
 `/tenant/anthropic` and `/tenant/anthropic/v1` select
 `/tenant/anthropic/v1/models` for listing and
 `/tenant/anthropic/v1/messages` for inference.
-Antigravity follows with `GET {agy URL}/v1beta/models` using `x-goog-api-key`.
+Antigravity Gateway shares the MiniMax `GET {mcode URL}/models` request and
+Bearer key. Only an explicit Gemini URL adds `GET {agy URL}/v1beta/models`
+using `x-goog-api-key`.
 The first successful list is shared. DeepSeek's Anthropic URL has none, while its
 OpenAI-compatible one does. Pages are followed only on the configured host.
 Browsing reuses the list for the same key and URLs during the menu session.
@@ -166,10 +168,42 @@ and xhigh (Google supports up to high). Select `#thinking` or `#none-thinking`
 on a launch ID where supported. The latter suppresses inherited effort and conflicts
 with explicit effort or required reasoning. The shared catalog uses base IDs without a variant.
 
-For Antigravity, set `agy.url` to a versionless Gemini-compatible HTTP(S)
-base URL, such as `https://gateway.example/gemini`. The CLI appends
-`/v1beta`. Leave the endpoint environment empty and set the key on the named
-connection. Use a plain Gemini model ID such as `gemini-test`.
+For **Antigravity Gateway**, leave `agy.url` empty. Under **MiniMax Code** on
+the same connection, choose `openai-completions` (the default). Enter the base
+URL below, set the connection key and add the model under **Models**. Enable
+the connection and save. No MiniMax login or separate Gateway key is needed.
+
+| Connection | `mcode.url` | Model ID |
+| --- | --- | --- |
+| `openrouter` | `https://openrouter.ai/api/v1` | `openrouter/free` |
+| `opencode` | `https://opencode.ai/inference/go/openai/v1` | `subq-savant-1.4-free` |
+
+```bash
+agent-box ext openrouter agy --model openrouter/free
+agent-box ext opencode agy --model subq-savant-1.4-free
+```
+
+The provider menu, workflow picker and `agent-box config show` identify the
+Gateway route. These examples use Antigravity CLI 1.6.0. It sends the exact
+model ID to `/api/v1/chat/completions` on OpenRouter or
+`/inference/go/openai/v1/chat/completions` on OpenCode Go.
+Every Gateway request carries an `x-opencode-session` header. OpenCode Go
+requires it. Reattaching to a running conversation keeps its ID. A fresh
+launch gets a new ID.
+
+<a id="gateway-effort"></a>
+
+Antigravity 1.6.0 accepts only the first 32 Gateway models and rejects
+`--effort` for all of them. agent-box sends the selected model first and
+ignores catalog effort. The workflow picker offers only `default`. Managed
+launches omit `--effort` even when a saved candidate specifies a level.
+On a standalone launch, an explicit `--effort` reaches the CLI, which refuses it.
+
+For **Gemini**, set `agy.url` to a versionless Gemini-compatible HTTP(S)
+base URL such as `https://gateway.example/gemini`. This takes precedence over
+`mcode.url`. Antigravity appends `/v1beta`. Use a plain Gemini ID such as
+`gemini-test`. Both routes require the named connection's key and an empty
+`agy.env`.
 
 ```bash
 agent-box ext lab agy
@@ -305,11 +339,12 @@ model's settings. The provider's `model_defaults` holds shared fallbacks.
 A null or omitted model field inherits. The model's `discovered` object
 records published fields separately from explicit overrides.
 
-Antigravity named routes use the selected model ID and effort.
-Use `default`, `low`, `medium`, `high`, `xhigh` or `max`. With workflow
-`default`, the connection's effective model effort applies. If that effort
-is also `default`, the CLI chooses. Shared context and token limits can be
-recorded in the catalog for other CLIs.
+Both named Antigravity routes use the selected model ID. Only the Gemini
+route supports effort levels. Choose `default`, `low`, `medium`, `high`, `xhigh`
+or `max`. With workflow `default`, Gemini uses the connection's effective
+model effort. If that effort is also `default`, the CLI chooses. See the
+[Gateway effort limits](#gateway-effort) for standalone and managed launches.
+Shared context and token limits can be recorded in the catalog for other CLIs.
 
 Settings one CLI alone uses live in the entry's `codex` and `claude` objects.
 Both accept `auto_compact_token_limit` (default: `0`, CLI default) and `env` (a

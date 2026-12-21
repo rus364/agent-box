@@ -291,8 +291,12 @@ personal tmux configuration and Codex preferences. It caps scrollback at
 1,000,000 lines per pane. Memory use grows as each pane accumulates history.
 tmux reads the configuration at server startup and sets each pane's limit at
 creation.
+The bundled configuration also forwards modified keys such as Ctrl+Enter to
+programs that request them, so Claude Code can send queued messages
+immediately. An outer tmux with extended keys disabled can still turn
+Ctrl+Enter into Enter before it reaches agent-box.
 A running box uses the runtime bundle from its initial launch. To pick up an
-updated limit, end its sessions with `agent-box stop`, then launch again.
+updated limit or key setting, end its sessions with `agent-box stop`, then launch again.
 
 ## Extra mounts
 

@@ -250,6 +250,17 @@ class ConfigShowTests(unittest.TestCase):
 
 
 class WorkflowConfigTests(unittest.TestCase):
+    def test_only_an_explicit_global_boolean_can_grant_delegation(self):
+        """Project files and truthy strings cannot authorize transfers across projects."""
+        from agent_box import project_config
+
+        for workflow in ({}, {"enabled": True}, {"delegation_grant": "true"}, {"delegation_grant": 1}):
+            self.assertEqual(shown(Config.from_dict({"workflow": workflow}))["workflow.delegation_grant"], "off")
+        config = Config.from_dict({"workflow": {"delegation_grant": True}})
+        self.assertEqual(shown(Config.from_dict(config.to_dict()))["workflow.delegation_grant"], "on")
+        with self.assertRaisesRegex(AgentBoxError, "workflow.delegation_grant is not a project field"):
+            project_config.validate({"workflow": {"delegation_grant": True}}, Path(".agent-box.json"))
+
     def test_agy_candidates_round_trip_in_roles_tiers_and_final_review(self):
         """The built-in Antigravity vendor remains eligible everywhere a saved candidate can run."""
         model = {"provider": "agy", "model": "gemini-4-neon-low"}
@@ -270,7 +281,7 @@ class WorkflowConfigTests(unittest.TestCase):
         """Unsafe IDs and settings should fail validation instead of reaching the CLI or changing billing."""
         model = {"provider": "agy", "model": "gemini-4-neon-low"}
         for changes, expected in (
-            ({"api_provider": "lab", "model": "models/actor"}, "invalid Antigravity model ID"),
+            ({"api_provider": "lab", "model": "models//actor"}, "invalid Antigravity model ID"),
             ({"api_provider": "lab", "effort": "none"}, "invalid effort for agy"),
             ({"model": "gemini-pro-orchestrator"}, "Orchestrator models cannot run managed roles"),
             ({"model": "gemini-pro-orchestrator-neon"}, "Orchestrator models cannot run managed roles"),

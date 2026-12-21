@@ -73,7 +73,8 @@ class ConfigMenuTests(unittest.TestCase):
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'claude_skill_links'],
             ('workflow',): ['enabled', 'worktrees', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
-                           'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
+                           'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync',
+                           'delegation_grant', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
             ('workflow', 'worker'): ['delegate', 'models', 'tiers'],
             ('workflow', 'scout'): ['delegate', 'limit', 'models'],
             ('workflow', 'sync'): ['policy', 'events', 'paths', 'scope', 'references', 'models', 'tiers'],
@@ -1380,7 +1381,7 @@ class ProjectMenuTests(unittest.TestCase):
         save = [curses.KEY_END, curses.KEY_UP, '\n']
         pinned, _ = self.edit(config, [*workflow, 'g', *save], project={})
         expected = config.workflow.to_dict()
-        for key in ('enabled', 'text_max_bytes', 'text_retention_days', 'reserve_percent', 'balance'):
+        for key in ('enabled', 'delegation_grant', 'text_max_bytes', 'text_retention_days', 'reserve_percent', 'balance'):
             del expected[key]
         for key in ('final_review', 'final_reviewer'):
             del expected['review'][key]

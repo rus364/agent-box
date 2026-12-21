@@ -778,6 +778,7 @@ class TmuxConfigTests(unittest.TestCase):
         self.assertIn("escape-time 0", config)
         self.assertIn("set -g history-limit 1000000", config.splitlines())
         self.assertIn("set -g mouse on", config.splitlines())
+        self.assertIn("set -s extended-keys on", config.splitlines())
 
     def test_launch_modes_select_their_bundled_configuration(self):
         """Host and box launches select the packaged settings for their private servers."""
@@ -821,6 +822,28 @@ class TmuxScrollbackTests(unittest.TestCase):
                 self.fail(f"Expected {expected!r} from {args}, got {output!r}")
             time.sleep(0.01)
 
+    def test_ctrl_enter_reaches_a_pane_that_requests_extended_keys(self):
+        """Claude Code sends queued messages on Ctrl+Enter; tmux's default turns it into Enter.
+
+        Panes that do not ask for extended keys must still receive a plain Enter.
+        """
+        for request, expected in ((True, "1b5b32373b353b31337e"), (False, "0d")):
+            with self.subTest(request=request), self._server(host=True) as tmux, \
+                    tempfile.TemporaryDirectory(prefix="ab-keys-") as directory:
+                received = Path(directory) / "received"
+                prefix = "printf '\\033[>4;1m'; " if request else ""
+                self._tmux(tmux, "new-session", "-d", "-s", "scrollback", "-x", "80", "-y", "24", "--",
+                           "/bin/sh", "-c", f"{prefix}stty raw -echo; printf 'READY\\r\\n'; "
+                           f"dd bs=1 count={len(expected) // 2} 2>/dev/null | od -An -tx1 > {received}; read -r hold")
+                self._wait_for(tmux, "READY", "capture-pane", "-p", "-t", "scrollback")
+                with self._attached(tmux) as master:
+                    os.write(master, b"\x1b[27;5;13~")
+                    deadline = time.monotonic() + 15
+                    while not (received.exists() and received.read_text().strip()):
+                        self.assertLess(time.monotonic(), deadline, "pane received no key")
+                        time.sleep(0.01)
+                self.assertEqual("".join(received.read_text().split()), expected)
+
     @staticmethod
     def _pane_command(count, app=""):
         return ["/bin/sh", "-c", f"seq 1 {count}\n{app}\nprintf 'READY\\n'\nread -r hold"]
@@ -861,7 +884,7 @@ class TmuxScrollbackTests(unittest.TestCase):
                     drain.start()
                     cleanup.callback(drain.join)
                     self._wait_for(tmux, "1", "display-message", "-p", "-t", "scrollback", "#{session_attached}")
-                    yield
+                    yield master
                     self._tmux(tmux, "detach-client", "-s", "scrollback")
                     self.assertEqual(client.wait(timeout=5), 0)
                 finally:
