@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 import pty
+import re
 import shutil
 import socket
 import stat
@@ -825,24 +826,32 @@ class TmuxScrollbackTests(unittest.TestCase):
     def test_ctrl_enter_reaches_a_pane_that_requests_extended_keys(self):
         """Claude Code sends queued messages on Ctrl+Enter; tmux's default turns it into Enter.
 
-        Panes that do not ask for extended keys must still receive a plain Enter.
+        Panes that do not ask for extended keys must still accept plain Enter.
         """
-        for request, expected in ((True, "1b5b32373b353b31337e"), (False, "0d")):
+        version = self._tmux(["tmux"], "-V")
+        match = re.match(r"tmux (\d+)\.(\d+)", version)
+        self.assertIsNotNone(match, version)
+        legacy = tuple(map(int, match.groups())) < (3, 5)
+        ctrl_enter = b"\x1b[27;5;13~"
+        # Before 3.5, tmux emits CSI-u and discards modified Enter in legacy panes.
+        cases = ((True, ctrl_enter, b"\x1b[13;5u" if legacy else ctrl_enter),
+                 (False, b"\r" if legacy else ctrl_enter, b"\r"))
+        for request, key, expected in cases:
             with self.subTest(request=request), self._server(host=True) as tmux, \
                     tempfile.TemporaryDirectory(prefix="ab-keys-") as directory:
                 received = Path(directory) / "received"
                 prefix = "printf '\\033[>4;1m'; " if request else ""
                 self._tmux(tmux, "new-session", "-d", "-s", "scrollback", "-x", "80", "-y", "24", "--",
                            "/bin/sh", "-c", f"{prefix}stty raw -echo; printf 'READY\\r\\n'; "
-                           f"dd bs=1 count={len(expected) // 2} 2>/dev/null | od -An -tx1 > {received}; read -r hold")
+                           f"dd bs=1 count={len(expected)} 2>/dev/null | od -An -tx1 > {received}; read -r hold")
                 self._wait_for(tmux, "READY", "capture-pane", "-p", "-t", "scrollback")
                 with self._attached(tmux) as master:
-                    os.write(master, b"\x1b[27;5;13~")
+                    os.write(master, key)
                     deadline = time.monotonic() + 15
                     while not (received.exists() and received.read_text().strip()):
                         self.assertLess(time.monotonic(), deadline, "pane received no key")
                         time.sleep(0.01)
-                self.assertEqual("".join(received.read_text().split()), expected)
+                self.assertEqual(bytes.fromhex(received.read_text()), expected)
 
     @staticmethod
     def _pane_command(count, app=""):
