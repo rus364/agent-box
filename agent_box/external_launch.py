@@ -179,11 +179,6 @@ def invocation_settings(cli, args, *, managed=False):
     if cli == 'agy':
         model, effort, _, headless = agy.external_arguments(args)
         return model, effort, headless
-    if cli == 'freehand':
-        call = freehand.invocation(args, external=True)
-        # A resumed session keeps its own model, so the default cannot judge the effort.
-        kept = call.resume is not None and not call.model and not managed
-        return call.model, None if kept else call.effort, call.batch
     model, effort = None, None
     commands = ({'agents', 'login', 'logout', 'mcp', 'plugin',
                 'app-server', 'remote-control', 'completion', 'update', 'doctor', 'sandbox',
@@ -283,8 +278,18 @@ def invocation_settings(cli, args, *, managed=False):
 
 def selected_model(config, name, cli, args):
     _, endpoint = connection(config, name, cli)
+    if cli == 'freehand':
+        return freehand_model(endpoint, freehand.invocation(args, external=True))
     model, effort, _ = invocation_settings(cli, args)
     return checked_model(endpoint, cli, model, effort)
+
+
+def freehand_model(endpoint, call, model=None):
+    # Freehand checks effort against the saved model. Supplying a connection
+    # default on resume would replace that model, even on the same account.
+    if call.resume is not None and call.model is None and model is None:
+        return None
+    return checked_model(endpoint, 'freehand', model or call.model, call.effort)
 
 
 def checked_model(endpoint, cli, model, effort):
@@ -339,19 +344,15 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         from .agy_bridge import split_command
         wrapper, command = split_command(command)
     managed = model is not None
-    keeps_model = False
     if cli == 'freehand':
         call = freehand.invocation(command[1:], external=True)
-        explicit_model, effort = call.model, call.effort
-        # Freehand applies --model to a resumed session, so a default would
-        # silently switch the conversation's model.
-        keeps_model = call.resume is not None and not explicit_model and not managed
-    elif cli == 'agy':
-        explicit_model, effort, agy_args, headless = agy.external_arguments(command[1:])
+        model = freehand_model(endpoint, call, model)
     else:
-        explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
-    # A kept model is the session's, not the default; Freehand checks the effort against it.
-    model = checked_model(endpoint, cli, model or explicit_model, None if keeps_model else effort)
+        if cli == 'agy':
+            explicit_model, effort, agy_args, headless = agy.external_arguments(command[1:])
+        else:
+            explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
+        model = checked_model(endpoint, cli, model or explicit_model, effort)
     original = builtin_environment(environment)
     from .herdr import IDENTITY_ENV
     for key in IDENTITY_ENV:
@@ -362,10 +363,10 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         if private_names is not None:
             private_names.add(variable)
         flags = ['--provider', endpoint.provider, '--api-base', endpoint.url, '--api-key-env', variable]
-        if not keeps_model:
+        if model is not None:
             flags.extend(['--model', model])
-        if effort:
-            flags.extend(['--effort', effort])
+        if call.effort:
+            flags.extend(['--effort', call.effort])
         return [command[0], *flags, *freehand.resume_arguments(call, name=name, route=endpoint)], env
     settings = model_settings(endpoint.models, model, endpoint.fallback)
     default_effort = model_default_effort(endpoint, settings, cli, model)

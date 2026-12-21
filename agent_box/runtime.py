@@ -6324,6 +6324,11 @@ def _host_main(
             if api_provider:
                 freehand.bind_key(config, api_provider, env)
             warn(freehand.BOX_NOTICE if managed else freehand.HOST_NOTICE)
+        elif api_provider and (variable := freehand.key_name(api_provider)) in os.environ:
+            # A Freehand parent kept this key out of the snapshot. Restore
+            # just its handoff for _external, which binds the child's own auth.
+            if not config.agents.external_apis[api_provider].api_key:
+                env[variable] = os.environ[variable]
         if agent == "agy":
             env = agy.native_environment(env)
             if not nested and config.agents.agy.workflow_permissions and agy.interactive(rest, batch=True):

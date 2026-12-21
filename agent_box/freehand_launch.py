@@ -17,7 +17,7 @@ def binary_name():
     return freehand.BINARY if agy.in_managed_workspace() else "freehand"
 
 
-def role_environment(private, original, *, connection=None, config=None):
+def role_environment(private, original, *, connection=None, config=None, check_path=None):
     from .runtime import COMMON_TRANSPORT_ENV
 
     cwd = private / "work"
@@ -42,13 +42,15 @@ def role_environment(private, original, *, connection=None, config=None):
         except AgentBoxError as exc:
             raise ProviderFailure(str(exc), "unavailable", stage="preflight") from None
     try:
-        binary = role_binary(binary_name(), original, env, cwd, bundled=bundled)
+        binary = role_binary(binary_name(), original, env, cwd, bundled=bundled, check_path=check_path)
         # This version has one model tool. A new version needs a fresh
         # confinement check before it receives any role secrets or input.
         probe = subprocess.run([binary, "--version"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                capture_output=True, timeout=15)
         if probe.returncode or freehand.version_number(probe.stdout) != freehand.IMAGE_VERSION:
             raise ValueError
+    except ProviderFailure:
+        raise
     except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError):
         hint = " " + freehand.ENABLE_HINT if bundled else ""
         raise ProviderFailure(f"Managed roles require Freehand {freehand.IMAGE_VERSION}.{hint}",
@@ -98,20 +100,32 @@ def installation(binary):
     return tuple(roots)
 
 
-def runtime_paths(root, binary):
-    """Freehand and the interpreter of its gate, minus any prefix holding the project.
-
-    A tool kept in <checkout>/bin would otherwise make the checkout itself
-    its prefix and forbid every project file to the worker.
-    """
+def runtime_paths(root, binary, role):
+    """Protect runtime files without hiding the whole checkout from disjoint grants."""
     project = Path(root).resolve()
-    return tuple(path for path in (*installation(binary), *installation(sys.executable))
-                 if not project.is_relative_to(path))
+    protected = (*installation(binary), *installation(sys.executable))
+    if role == "worker":
+        # A narrower grant can still name an individual module next to the script.
+        protected += (Path(binary).resolve().parent,)
+    return tuple(path for path in protected if not project.is_relative_to(path))
 
 
 def managed(route, role, config, private, original, root, read_paths, *, redactions, stack):
+    def check_path(entry, target):
+        # Each MCP call can import from the script directory. The prefix,
+        # directory and script can each be a separate symlink.
+        project = Path(root).resolve()
+        script = Path(os.path.abspath(entry))
+        locations = (script, Path(target), script.parent.resolve() / script.name, script.parent.parent.resolve())
+        for grant in route.get("assignment", {}).get("writes", ()):
+            if any(path.is_relative_to(project / grant) for path in locations):
+                raise ProviderFailure("Worker write grant covers Freehand. "
+                                      "Please install Freehand outside the checkout.",
+                                      "configuration", stage="preflight")
+
     name = route.get("api_provider")
-    binary, env, cwd = role_environment(private, original, connection=name, config=config)
+    binary, env, cwd = role_environment(private, original, connection=name, config=config,
+                                        check_path=check_path if role == "worker" else None)
     profile = Path(env["FREEHAND_HOME"])
     model = route["model"]
     command = [binary]
@@ -125,10 +139,8 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
         command, env = prepare(command, name, "freehand", config, private, env, model=model)
         redactions.add(env[freehand.key_name(name)])
 
-    # Each MCP invocation launches the CLI again. A project-wide grant
-    # must never allow changing any code of the installation that handles it.
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config,
-                                       protected_paths=runtime_paths(root, binary))
+                                       protected_paths=runtime_paths(root, binary, role))
     server.pop("type")
     server["env"] = {}
     allowed = {name.removeprefix("mcp__scope__") for name in role_tools.names(role)}

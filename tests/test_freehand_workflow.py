@@ -701,7 +701,8 @@ print(pathlib.Path(__file__).parent / "freehand")
         with (patch.dict(os.environ, PATH=str(self.repo) + os.pathsep + os.defpath),
               self.assertRaises(provider_runner.ProviderFailure) as caught):
             self.launch("worker", "replace-cli", route=dict(ROUTE, assignment={"writes": ["."]}))
-        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(caught.exception.category, "configuration")
+        self.assertEqual(caught.exception.stage, "preflight")
         self.assertEqual(binary.read_bytes(), self.binary.read_bytes())
 
     def test_project_wide_worker_cannot_replace_the_interpreter_running_the_gate(self):
@@ -725,16 +726,45 @@ print(pathlib.Path(__file__).parent / "freehand")
                 self.assertEqual(caught.exception.category, "denied")
                 self.assertEqual((environment / "pyvenv.cfg").read_text(), "original")
 
-    def test_a_checkout_bin_freehand_still_leaves_ordinary_project_files_writable(self):
-        """Protecting the runtime must never treat the checkout itself as its installation prefix."""
-        (self.repo / "bin").mkdir()
+    def test_worker_refuses_a_writable_checkout_bin_freehand_before_work_without_fallback(self):
+        """Every MCP call imports from the script directory, even if the script itself is protected."""
         binary = self.repo / "bin/freehand"
+        binary.parent.mkdir()
         binary.write_bytes(self.binary.read_bytes())
         binary.chmod(0o700)
-        with patch.dict(os.environ, PATH=str(self.repo / "bin") + os.pathsep + os.defpath):
-            self.assertEqual(self.launch("worker", "write", route=dict(ROUTE, assignment={"writes": ["."]})),
-                             "complete <redacted credential>")
+        selected = dict(ROUTE, fallbacks=[dict(ROUTE, model="backup")])
+        with patch.dict(os.environ, PATH=str(binary.parent) + os.pathsep + os.defpath):
+            for grant in (".", "bin/", "bin/freehand"):
+                with self.subTest(grant=grant), self.assertRaises(workflow.ProviderFailures) as caught:
+                    workflow.execute(self.settings.workflow, selected, "worker", self.repo, "write",
+                                     assignment={"writes": [grant]})
+                failure, = caught.exception.failures
+                self.assertEqual(failure["category"], "configuration")
+                self.assertEqual(failure["stage"], "preflight")
+                self.assertIn("install Freehand outside the checkout", failure["reason"])
+                self.assertFalse((self.repo / "ok.txt").exists())
+            self.assertEqual(self.launch("scout", "read"), "complete <redacted credential>")
+            self.assertEqual(self.launch("worker", "write"), "complete <redacted credential>")
         self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
+
+    def test_worker_checks_both_ends_of_a_freehand_symlink_against_its_grants(self):
+        """Resolving the host executable must not hide a writable entry point or target."""
+        local = self.repo / "bin/freehand"
+        local.parent.mkdir()
+        local.symlink_to(self.binary)
+        route = dict(ROUTE, assignment={"writes": ["bin/"]})
+        external = self.base / "tools/freehand"
+        external.parent.mkdir()
+        target = self.repo / "bin/entry"
+        target.write_bytes(self.binary.read_bytes())
+        target.chmod(0o700)
+        external.symlink_to(target)
+        for entry in (local, external):
+            with (self.subTest(entry=entry), patch.dict(os.environ, PATH=str(entry.parent) + os.pathsep + os.defpath),
+                  self.assertRaises(provider_runner.ProviderFailure) as caught):
+                self.launch("worker", "write", route=route)
+            self.assertEqual(caught.exception.category, "configuration")
+            self.assertEqual(caught.exception.stage, "preflight")
 
     def test_a_tool_event_other_than_bash_is_not_a_freehand_stream(self):
         """Freehand has one tool, so any other tool identity cannot be paired with a bash result."""
@@ -755,7 +785,7 @@ print(pathlib.Path(__file__).parent / "freehand")
             freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd, {"inspect_path"}, {})
         self.assertEqual(caught.exception.category, "invalid-report")
 
-    def test_project_wide_worker_cannot_change_a_checkout_local_freehand_environment(self):
+    def test_worker_cannot_change_a_checkout_local_freehand_environment(self):
         """The entry point re-runs its environment's modules on every MCP call, so they share its boundary."""
         environment = self.repo / ".venv"
         (environment / "bin").mkdir(parents=True)
@@ -766,11 +796,12 @@ print(pathlib.Path(__file__).parent / "freehand")
         binary = environment / "bin/freehand"
         binary.write_text(f"#!{environment / 'bin/python'}\n" + FAKE)
         binary.chmod(0o700)
-        with (patch.dict(os.environ, PATH=str(environment / "bin") + os.pathsep + os.defpath),
-              self.assertRaises(provider_runner.ProviderFailure) as caught):
-            self.launch("worker", "replace-runtime", route=dict(ROUTE, assignment={"writes": ["."]}))
-        self.assertEqual(caught.exception.category, "denied")
-        self.assertEqual(module.read_text(), "original")
+        with patch.dict(os.environ, PATH=str(environment / "bin") + os.pathsep + os.defpath):
+            for grant, category in ((".", "configuration"), (".venv/lib/", "denied")):
+                with self.subTest(grant=grant), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                    self.launch("worker", "replace-runtime", route=dict(ROUTE, assignment={"writes": [grant]}))
+                self.assertEqual(caught.exception.category, category)
+                self.assertEqual(module.read_text(), "original")
 
     def test_an_interpreter_link_into_the_checkout_protects_the_environment_it_reaches(self):
         """A shebang outside the tree can still resolve to a checkout environment that runs every MCP call."""

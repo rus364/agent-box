@@ -998,14 +998,21 @@ def check_settings(route):
             raise ProviderFailure("Claude fast is unsupported with " + ", ".join(blocked), "unsupported")
 
 
-def role_binary(executable, original, env, cwd, *, bundled):
+def role_binary(executable, original, env, cwd, *, bundled, check_path=None):
     """Resolve a host shim before the role loses access to the installer's home."""
     from . import paths
+
+    def resolve(path):
+        target = os.path.realpath(path, strict=True)
+        if check_path is not None:
+            check_path(path, target)
+        return target
+
     search = paths.coordinator_path(original)
     binary = shutil.which(executable, path=search)
     if not binary:
         raise FileNotFoundError
-    resolved = os.path.realpath(binary, strict=True)
+    resolved = resolve(binary)
     if bundled:
         return binary
     if os.path.basename(resolved) == "mise":
@@ -1017,7 +1024,7 @@ def role_binary(executable, original, env, cwd, *, bundled):
         resolved = os.fsdecode(probe.stdout).strip()
         if probe.returncode or not os.path.isabs(resolved) or not os.access(resolved, os.X_OK):
             raise FileNotFoundError
-        resolved = os.path.realpath(resolved, strict=True)
+        resolved = resolve(resolved)
     return resolved
 
 

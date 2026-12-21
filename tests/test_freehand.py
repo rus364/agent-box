@@ -240,11 +240,32 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         chosen, _ = self.prepare_named("--model", "other-model", "--resume", SESSION_ID)
         self.assertEqual(chosen[chosen.index("--model") + 1], "other-model")
         # The default model must not judge an effort meant for the session's own model.
-        with mock.patch.object(ext, "model_effort_error", side_effect=lambda *a: a[-1] and "unsupported") as check:
+        with mock.patch.object(ext, "model_effort_error") as check:
             kept, _ = self.prepare_named("--effort", "high", "--resume", SESSION_ID)
             ext.selected_model(self.config, "team-a", "freehand", ["--effort", "high", "--resume", SESSION_ID])
         self.assertEqual(kept[kept.index("--effort") + 1], "high")
-        self.assertTrue(all(call.args[-1] is None for call in check.call_args_list))
+        check.assert_not_called()
+
+    def test_named_resume_without_a_catalog_keeps_the_manual_session_model(self):
+        """The launch precheck and the helper must both accept a model supplied by the saved session."""
+        self.config = config.Config.from_dict({"agents": {"external_apis": {
+            "team-a": {"enabled": True, "api_key": SECRET, "mcode": {"url": "https://chat.invalid/tenant/v1"}},
+        }}})
+        manual = "Org/Manual:V3"
+        new, _ = self.prepare_named("--model", manual)
+        self.assertEqual(new[new.index("--model") + 1], manual)
+        self.session(model=manual)
+        with contextlib.chdir(self.workspace.cwd):
+            for args in (["--resume", SESSION_ID], ["-c"]):
+                with self.subTest(args=args):
+                    ext.selected_model(self.config, "team-a", "freehand", args)
+                    resumed, _ = self.prepare_named(*args)
+                    self.assertNotIn("--model", resumed)
+                    self.assertEqual(resumed[-len(args):], args)
+        with self.assertRaisesRegex(AgentBoxError, "requires a model ID"):
+            ext.selected_model(self.config, "team-a", "freehand", [])
+        with self.assertRaisesRegex(AgentBoxError, "requires a model ID"):
+            self.prepare_named()
 
     def test_named_resume_checks_the_saved_route_even_when_the_key_name_matches(self):
         """Freehand ignores launch provider and URL overrides on resume, so stale settings must fail early."""
@@ -396,6 +417,33 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         for part in ("openai-chat", "connection team-a", MODEL, "API key of connection team-a", "metered or plan"):
             self.assertIn(part, notice.getvalue())
         self.assertNotIn(SECRET, str(native) + notice.getvalue())
+
+    def test_nested_host_claude_uses_only_the_selected_freehand_connection_key(self):
+        """The Freehand snapshot omits its active key, so the nested helper needs a private handoff."""
+        self.named()
+        snapshot = runtime.session_runtime(self.config, container=False, freehand_connection="team-a")
+        variable = freehand.key_name("team-a")
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot), variable: SECRET}),
+              mock.patch.object(runtime, "launch_config", return_value=runtime.runtime_config_base()),
+              mock.patch.object(runtime.shutil, "which", return_value="/fixture/claude"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as launch,
+              mock.patch.object(ext, "SESSION_TEMP_ROOT", self.root),
+              mock.patch.object(runtime.host_k3s, "popen") as spawn):
+            spawn.return_value.wait.return_value = 0
+            for name, key in (("team-a", SECRET), ("team_a", "separate-account")):
+                with self.subTest(connection=name):
+                    runtime.host_main("claude", ["-p", "hello"], LaunchOptions(tmux=False), api_provider=name)
+                    command = launch.call_args.args[0]
+                    env = launch.call_args.kwargs["env"]
+                    self.assertNotIn(SECRET, Path(env["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
+                    if name != "team-a":
+                        self.assertNotIn(variable, env)
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        self.assertEqual(ext.main(command[command.index("_external") + 1:]), 0)
+                    native = spawn.call_args.kwargs["env"]
+                    self.assertEqual(native["ANTHROPIC_API_KEY"], key)
+                    self.assertNotIn(variable, native)
+                    self.assertNotIn(key, str([command, spawn.call_args.args[0]]))
 
     def test_host_tmux_passes_the_key_only_through_the_private_pane_file(self):
         """The first client seeds the shared server, so it must never receive the connection key."""

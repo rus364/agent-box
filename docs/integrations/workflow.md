@@ -598,6 +598,12 @@ provider and model on every launch. Choose `none`, `low`, `medium`, `high`,
 `xhigh` or `max` if supported. Omit effort or use `default` to leave it unset.
 Speed must be `inherit`.
 
+Install Freehand outside the checkout for managed workers. Each MCP call
+can import Python modules from the script directory. If a worker's write
+grant covers the executable, its symlink target, the script directory or
+the installation prefix, preflight stops with a configuration error.
+No fallback runs. This check does not apply to scouts, reviewers or Plan sync.
+
 - **ChatGPT plan.** Sign in with `agent-box --host freehand login` or
   `agent-box freehand login`. In a box, start with `freehand` or
   `--freehand-state shell` to mount the shared account. The role uses
