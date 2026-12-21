@@ -177,7 +177,10 @@ During a turn the bot queues one message for that session. Tap **Cancel** on
 the acknowledgement to withdraw it. A new accepted message for the same
 session replaces it. When the turn ends, the bot checks the target and tries
 delivery once. A newer local turn, a reported dialog or session exit discards
-the queued text. Queues live in the host service's memory.
+the queued text. Queues live in the host service's memory. A fresh or restored
+session whose running turn started before the service saw it has no turn end to
+wait for, so the bot refuses the text with a reason; resend it when the turn
+finishes.
 
 The bot reacts to your message with 👀 when accepted or queued, 👍 when
 delivered and 👎 when refused, cancelled or replaced. It edits its

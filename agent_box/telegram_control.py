@@ -275,6 +275,28 @@ _ALLOW_ONCE = {"yes", "allow", "allow once", "yes, allow once"}
 _DENY = {"no", "deny"}
 
 
+def _take_wrapped(body, text):
+    """Drop TEXT from the end of BODY when its rows reproduce it exactly.
+
+    Claude wraps long commands and descriptions; only the spaces of TEXT
+    itself may disappear at a row break, so a changed command never matches.
+    """
+    for count in range(1, min(len(body), 64) + 1):
+        position = 0
+        for index, row in enumerate(body[-count:]):
+            if index:
+                while text.startswith(" ", position):
+                    position += 1
+            if not row or not text.startswith(row, position):
+                break
+            position += len(row)
+        else:
+            if position == len(text):
+                del body[-count:]
+                return True
+    return False
+
+
 def _same_permission(detail, lines):
     """Require the specific request in the current dialog, never a match in scrollback."""
     if not lines:
@@ -301,14 +323,12 @@ def _same_permission(detail, lines):
         # above or below it; Claude frames the request with dashed rules.
         body = [line for line in lines[:-1] if not _DASHES.fullmatch(line)]
         description = args.get("description")
-        if body and body[-1] == description:
-            body.pop()
+        if isinstance(description, str) and _take_wrapped(body, description):
             description = None
-        if not body or body[-1] != target:
+        if not _take_wrapped(body, target):
             return False
-        body.pop()
-        if body and description is not None and body[-1] == description:
-            body.pop()
+        if isinstance(description, str):
+            _take_wrapped(body, description)
         return not body or body[-1].casefold() in {name, f"{name} command", f"{name} file"}
     match = _PERMISSION.fullmatch(heading)
     if not match or match[2] != target:

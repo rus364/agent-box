@@ -2370,6 +2370,37 @@ class TelegramControlTests(unittest.TestCase):
         tmux.assert_called_once()
         self.assertIn("send-keys -t 0 4 ", tmux.call_args.args[1][-2])
 
+    def test_expired_permission_follows_wrapped_rows_but_not_a_changed_command(self):
+        """A long command or description wraps in the pane; only its own spaces may vanish at a break."""
+        self.bot.connected = True
+        route = self.event_route()
+        rule = "╌" * 40
+        command = "make check TESTS='unit integration' && make lint"
+        detail = '"Bash"\n' + json.dumps({"command": command, "description": "Run the unit and integration tests"})
+        options = ("Do you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to /work from this project\n"
+                   "  3. No\ntab to amend · esc to cancel")
+
+        def pane(rows):
+            return (f"Bash command\n Run the unit and\n integration tests\n{rule}\n" + "\n".join(rows)
+                    + f"\n{rule}\n" + options).encode()
+
+        wrapped = pane([" make check TESTS='unit", " integration' && make lint"])
+        joined = pane([" make check TESTS='unitintegration' && make lint"])
+        changed = pane([" make check TESTS='unit", " integration' && make install"])
+        client, _ = self.native_prompt(route, detail)
+        self.expire_hook(client)
+        with (mock.patch.object(control, "capture") as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            for refused in (changed, joined):
+                capture.return_value = self.screen(), refused
+                self.handle("/allow", reply=88)
+                self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
+            tmux.assert_not_called()
+            capture.return_value = self.screen(), wrapped
+            self.handle("/allow", reply=88)
+        tmux.assert_called_once()
+        self.assertIn("send-keys -t 0 1 ", tmux.call_args.args[1][-2])
+
     def test_oversized_claude_permission_retires_the_old_buttons_before_its_companion(self):
         """An omitted tool input can share the old command, so even a matching menu is unsafe."""
         self.bot.connected = True
