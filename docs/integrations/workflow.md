@@ -293,6 +293,19 @@ Every candidate uses the same file tools, including
 fallbacks. Without a path grant, ordinary Codex and Claude Code worker
 launches retain their existing tools.
 
+Within the write grants, prefer `edit_file(entry, old, new)` for small
+changes to an existing UTF-8 file. The non-empty `old` string must match
+exactly once, including line endings. If it is missing, reread the file.
+For multiple matches, include surrounding context. Either mistake leaves
+the file unchanged. An empty `new` deletes the matched fragment. Edits
+preserve the rest of the file and its permissions. Like `inspect_path`,
+`edit_file` refuses files with multiple hard links.
+
+Use `save_file(entry, text)` to create a file or replace its full contents.
+Empty text can create an empty file but cannot clear a non-empty one.
+Use `remove_file(entry)` for removal or `move_file(entry, destination)`
+to move a file to an unused path. Both paths need write permission.
+
 For scoped source reads, pass a limit of 1 through 2000 lines to
 `inspect_path`. Use the returned start line and character offset to continue.
 Any role can correct a mistyped path, invalid page or malformed history
@@ -618,14 +631,16 @@ single-quoted one-line form, use JSON escapes for apostrophes, shell
 operators, dollar signs and backticks.
 
 For file contents and other large or quote-heavy arguments, use the quoted
-here-document. Bash passes the body literally to stdin. Only JSON escaping
-applies inside it.
+here-document shown in the hook's refusal message. Bash passes the body
+literally to stdin. Only JSON escaping applies inside it. Workers can use
+`edit_file` to send just the changed fragment of an existing file.
 
 ```bash
-freehand mcp call scope save_file - <<'END_JSON'
+freehand mcp call scope edit_file - <<'END_JSON'
 {
   "entry": "example.txt",
-  "text": "It's \"$HOME\" & `pwd`\n"
+  "old": "placeholder\n",
+  "new": "It's \"$HOME\" & `pwd`\n"
 }
 END_JSON
 ```
@@ -633,7 +648,9 @@ END_JSON
 Choose a delimiter matching `[A-Za-z_][A-Za-z0-9_]*`. Single-quote it on the
 opening line and put it alone, unquoted, on the closing line. It must never
 appear alone on an earlier body line. Only one optional newline may follow
-the closing line. The hook refuses `<<-` and extra commands.
+the closing line. The hook refuses `<<-`, unquoted or double-quoted
+delimiters and extra commands. When classifying a refusal, the runner skips
+the here-document body and checks commands after the first closing line.
 
 Only workers can edit granted paths. Only Plan sync can update the assigned
 tracker tasks. Reviewers must receive the required evidence through the

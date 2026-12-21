@@ -201,6 +201,90 @@ class RecordedSourceTests(unittest.TestCase):
             self.assertEqual(role_tools.file_tool(root, [], "inspect_path", {"path": ".agent-box/worktrees/8-child/a.txt"}),
                              role_tools.OTHER_WORKTREE_HINT)
 
+    def test_edit_replaces_only_the_exact_fragment_and_records_the_granted_path(self):
+        """A small edit must keep the surrounding bytes and mode and leave a matching write receipt."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            path = root / "run"
+            path.write_bytes("café\r\nold\r\nline\nold\rend".encode())
+            path.chmod(0o751)
+            failed = root.parent / "failed"
+            args = dict(entry="dir/../run", old="old\r\nline", new="it's €\r\nnew")
+            reply, = self.calls(root, failed, "worker", [("edit_file", args)], writes=["run"])
+            self.assertFalse(reply.get("isError"))
+            self.assertEqual(path.read_bytes(), "café\r\nit's €\r\nnew\nold\rend".encode())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o751)
+            key = role_tools.file_write_key(root, "edit_file", {"entry": "run"})
+            self.assertEqual(role_tools.worker_attempts(failed.parent), {"edit_file": {key}})
+            self.assertFalse(failed.exists())
+
+    def test_missing_ambiguous_or_invalid_edits_do_not_write_or_claim_a_write(self):
+        """Workers can retry with exact context, including when two matches overlap."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            path = root / "file"
+            path.write_bytes(b"aaa\r\nsame\nsame")
+            original = path.stat()
+            failed = root.parent / "failed"
+            for old, new, hint in (("absent", "x", "reread"), ("aaa\n", "x", "reread"),
+                                   ("same", "x", "context"), ("aa", "", "context"),
+                                   ("", "x", "non-empty"), (1, "x", "string"), ("aaa", None, "string")):
+                with self.subTest(old=old, new=new):
+                    args = dict(entry="file", old=old, new=new)
+                    reply, = self.calls(root, failed, "worker", [("edit_file", args)], writes=["."])
+                    self.assertIn(hint, reply["content"][0]["text"].lower())
+                    self.assertTrue(os.path.samestat(original, path.stat()))
+                    self.assertEqual(path.read_bytes(), b"aaa\r\nsame\nsame")
+            self.calls(root, failed, "worker", [
+                ("edit_file", dict(entry="missing/file", old="x", new="y"))], writes=["."])
+            self.assertFalse((root / "missing").exists())
+            self.assertFalse(failed.exists())
+            self.assertEqual(role_tools.worker_attempts(failed.parent), {})
+            self.calls(root, failed, "worker", [
+                ("edit_file", dict(entry="file", old="same\n", new=""))], writes=["file"])
+            self.assertEqual(path.read_bytes(), b"aaa\r\nsame")
+
+    def test_edit_requires_the_entire_source_to_be_utf8(self):
+        """A matching prefix cannot authorize a partial rewrite of undecodable content."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            path = root / "file"
+            path.write_bytes(b"original\xff")
+            failed = root.parent / "failed"
+            reply, = self.calls(root, failed, "worker", [
+                ("edit_file", dict(entry="file", old="original", new="changed"))], writes=["file"])
+            self.assertTrue(reply["isError"])
+            diagnostic, = role_tools.read_diagnostics(failed.parent)
+            self.assertEqual((diagnostic["tool"], diagnostic["code"]), ("edit_file", "source_encoding"))
+            self.assertEqual(path.read_bytes(), b"original\xff")
+            self.assertEqual(role_tools.worker_attempts(failed.parent), {})
+
+    def test_empty_save_can_create_an_empty_file_but_cannot_erase_work(self):
+        """An accidental empty body must leave existing content and permissions intact."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            path = root / "existing"
+            path.write_bytes(b"\n")
+            original = path.stat()
+            failed = root.parent / "failed"
+            refused, created = self.calls(root, failed, "worker", [
+                ("save_file", dict(entry="existing", text="", executable=True)),
+                ("save_file", dict(entry="empty", text=""))], writes=["."])
+            self.assertIn("edit_file", refused["content"][0]["text"])
+            self.assertIn("remove_file", refused["content"][0]["text"])
+            self.assertTrue(os.path.samestat(original, path.stat()))
+            self.assertEqual(path.read_bytes(), b"\n")
+            self.assertEqual(path.stat().st_mode, original.st_mode)
+            self.assertFalse(created.get("isError"))
+            self.assertEqual((root / "empty").read_bytes(), b"")
+            self.assertFalse(failed.exists())
+            key = role_tools.file_write_key(root, "save_file", {"entry": "empty"})
+            self.assertEqual(role_tools.worker_attempts(failed.parent), {"save_file": {key}})
+
     def test_normalized_paths_obey_both_move_grants_and_private_exclusions(self):
         """A lexical shortcut can select an assigned file, never an unassigned destination."""
         with tempfile.TemporaryDirectory() as temp:
@@ -216,6 +300,7 @@ class RecordedSourceTests(unittest.TestCase):
             rejected = self.calls(root, failed, "worker", [
                 ("move_file", dict(entry="docs/moved", destination="docs/../outside")),
                 ("save_file", dict(entry="docs/../../outside", text="no")),
+                ("edit_file", dict(entry="docs/../outside", old="kept", new="no")),
                 ("inspect_path", dict(entry="docs/../.git/config", limit=0)),
                 ("history", {})], writes=["docs/"])
             self.assertTrue(all(reply.get("isError") for reply in rejected))
@@ -360,6 +445,7 @@ class RecordedSourceTests(unittest.TestCase):
             cases = [("inspect_path", {"entry": ".agent-box"}),
                      ("inspect_path", {"entry": other}),
                      ("save_file", {"entry": other, "text": "replaced"}),
+                     ("edit_file", {"entry": other, "old": "another", "new": "edited"}),
                      ("remove_file", {"entry": other}),
                      ("move_file", {"entry": source.name, "destination": other})]
             requests = "".join(json.dumps(dict(id=index, method="tools/call",

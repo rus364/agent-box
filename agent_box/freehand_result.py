@@ -6,7 +6,7 @@ import re
 import shlex
 
 from . import freehand, role_tools
-from .freehand_gate import command_parts, json_object, parse_command
+from .freehand_gate import json_object, parse_command
 from .provider_runner import (HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events,
                               note_tool_issue, response_metadata, tool_failure_reason)
 
@@ -36,6 +36,39 @@ _REDIRECTION = re.compile(r"\d*[<>]")
 _OPERATORS = frozenset((";", "&", "&&", "|", "||", "|&", ";;", "(", ")", "\n"))
 
 
+# Consume whole shell words, comments and here-strings so a quoted or
+# incidental << cannot hide a later command. Only the gate admits commands.
+_HEADER_WORD = re.compile(
+    r"#.*|<<<|(?:(?P<op><<-?)[ \t]*)?"
+    r"""(?P<word>(?:[^ \t;&|()<>\\'"]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)"""
+)
+
+
+def _shell_text(command):
+    header, newline, body = command.partition("\n")
+    if not newline or "<<" not in header:
+        return command
+    # Bash reads pending here-documents in order, even for refused openers.
+    lines = io.StringIO(body)
+    for token in _HEADER_WORD.finditer(header):
+        if token[0].startswith("#"):
+            # shlex would also consume the newline separating the next command.
+            header = header[:token.start()]
+            break
+        if not (op := token["op"]):
+            continue
+        word = shlex.shlex(token["word"], posix=True)
+        word.whitespace = word.commenters = ""
+        word.whitespace_split = True
+        delimiter = word.get_token()
+        for line in lines:
+            if op == "<<-":
+                line = line.lstrip("\t")
+            if line.removesuffix("\n") == delimiter:
+                break
+    return header + "\n" + lines.read()
+
+
 def _misuse(command, allowed):
     """Whether a refused command aimed at another server or a tool outside the role.
 
@@ -44,10 +77,7 @@ def _misuse(command, allowed):
     """
     if not isinstance(command, str):
         return True
-    match, body, tail = command_parts(command)
-    if body is not None:
-        # shlex would read literal stdin as shell commands. Keep any commands after the closer.
-        command = match[0] + "\n" + (tail or "")
+    command = _shell_text(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
     lexer.whitespace = " \t"
     lexer.whitespace_split = True

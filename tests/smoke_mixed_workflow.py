@@ -454,7 +454,10 @@ class ModelFixture:
                 for stage in STAGES
             ], "Steps finished."
         if model == "worker":
-            return [("save_file", dict(entry="total.txt", text="14\n"))], (
+            return [
+                ("save_file", dict(entry="total.txt", text="9 + 5\n")),
+                ("edit_file", dict(entry="total.txt", old="9 + 5", new="14")),
+            ], (
                 "## Done\nWrote the total.\n## Evidence\n9 + 5 = 14.\n## Limitations\nGarden example only."
             )
         if model == "sync":

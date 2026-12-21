@@ -282,7 +282,9 @@ file at the recorded review head even if the checkout changes.
 Source reads preserve line endings. A reviewer that encounters invalid UTF-8
 or lacks permission to traverse or read an assigned path must explain the
 limitation and return `INCONCLUSIVE`.
-Only workers can save, move or remove regular files.
+Only workers can edit, save, move or remove regular files. Prefer
+`edit_file(entry, old, new)` for small changes with one exact match.
+`save_file` cannot replace a non-empty file with empty text.
 For a managed MiniMax worker (including a fallback), pass one
 `workflow delegate` option `--write-path PATH` per assigned file or subtree
 relative to the checkout. End a new directory with `/`. Other new paths
@@ -290,9 +292,9 @@ grant one file. Both sides of a move need permission. The tools verify
 parent locations before and after reversible renames. If another writer
 prevents rollback, inspect both paths and any `.agent-box-move-*`,
 `.agent-box-edit-*` or `.agent-box-retire-*` recovery files before retrying.
-Save and removal verify the displaced content and access controls before
+Edits, saves and removals verify the displaced content and access controls before
 discarding it. Coordinate concurrent editors, since a writer with an open
-descriptor can still write after that check. Saving preserves ownership,
+descriptor can still write after that check. Edits and saves preserve ownership,
 permissions, ACLs and extended attributes. Files with setuid, setgid or
 file capabilities cannot be replaced by a worker.
 Use `executable: true` on save to grant owner execution. Use `.` for

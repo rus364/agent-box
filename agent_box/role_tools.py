@@ -78,10 +78,17 @@ def names(role):
     return {"mcp__scope__" + item["name"] for item in tools(role)}
 
 
+EDIT_HELP = ("edit_file(entry, old, new) is preferred for small changes. Replace one exact, unique, "
+             "non-empty old fragment with new in an existing UTF-8 file.")
+
+
 def role_prompt(role, root, prompt, assignment=None):
     if role == "reviewer" and "required_reads" in (assignment or {}):
         # The sealed handoff already includes managed reader instructions.
         return prompt
+    if role == "worker":
+        # Shell-only workers see tool names before they request the schemas.
+        prompt = EDIT_HELP + "\n" + prompt
     if role == "sync":
         from .plan_sync import tool_prompt
         prompt = tool_prompt(prompt)
@@ -417,7 +424,10 @@ def tools(role):
                    limit=dict(type="integer", minimum=1, maximum=PAGE_MAX_LINES),
                    offset=dict(type="integer", minimum=0))]
     if role == "worker":
-        result.append(tool("save_file", "Create or replace a project text file. Preserve original line endings when editing. Parent directories may be new.",
+        result.append(tool("edit_file", EDIT_HELP, ["entry", "old", "new"],
+                           entry="string", old=dict(type="string", minLength=1), new="string"))
+        result.append(tool("save_file", "Create or replace a project text file. Preserve line endings. Parent directories may be new. "
+                           "Empty text cannot replace a non-empty file.",
                            ["entry", "text"], entry="string", text="string", executable="boolean"))
         result.append(tool("remove_file", "Remove a regular project file.", ["entry"], entry="string"))
         result.append(tool("move_file", "Move a regular project file to a new path.",
@@ -457,7 +467,7 @@ DIAGNOSTIC_MESSAGES = {
     "tool_outside_scope": "Operation is outside the role",
     "tool_error": "Operation failed or outside scope",
 }
-FILE_DIAGNOSTIC_TOOLS = ("inspect_path", "save_file", "remove_file", "move_file")
+FILE_DIAGNOSTIC_TOOLS = ("inspect_path", "edit_file", "save_file", "remove_file", "move_file")
 DIAGNOSTIC_TOOLS = (*FILE_DIAGNOSTIC_TOOLS, "history", "tracker")
 TRACKER_ACTIONS = ("update", "comment", "get", "comments", "search")
 DIAGNOSTIC_FILE = "tool-diagnostics.jsonl"
@@ -1145,7 +1155,7 @@ def at_location(fd, expected, *, changed=ValueError):
     check_location(fd, expected, changed=changed)
 
 
-def file_revision(path, expected, *, renamed=False):
+def file_snapshot(path, expected, *, renamed=False, for_edit=False):
     """A rename changes ctime, and an editor may restore both size and mtime."""
     from agent_box.atomicio import _access_identity, _shared_attributes
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -1154,17 +1164,23 @@ def file_revision(path, expected, *, renamed=False):
                 or opened.st_mtime_ns != expected.st_mtime_ns or opened.st_size != expected.st_size
                 or not renamed and opened.st_ctime_ns != expected.st_ctime_ns):
             raise ValueError
-        digest = hashlib.file_digest(stream, "sha256").digest()
+        # Derive the edit from the same bytes we verify after the exchange.
+        # As for inspect_path, another hard link could name a private file.
+        if for_edit and opened.st_nlink != 1:
+            raise ValueError
+        contents = stream.read() if for_edit else None
+        hasher = hashlib.sha256(contents) if for_edit else hashlib.file_digest(stream, "sha256")
         attributes = _shared_attributes(stream.fileno())
         after = os.lstat(path)
         if not os.path.samestat(opened, after) or opened.st_ctime_ns != after.st_ctime_ns:
             raise ValueError
-        return digest, attributes
+        return (hasher.digest(), attributes), contents
 
 
 def same_revision(path, expected, revision):
     try:
-        return file_revision(path, expected, renamed=True) == revision
+        current, _ = file_snapshot(path, expected, renamed=True)
+        return current == revision
     except (OSError, ValueError):
         return False
 
@@ -1251,6 +1267,20 @@ def navigation_access():
         raise NavigationEvidenceError from exc
 
 
+def edited_text(contents, old, new):
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ScopeRejection("source_encoding") from exc
+    start = text.find(old)
+    if start < 0:
+        raise RequestHint("Old fragment not found. Reread the file and match it exactly.")
+    # Overlapping matches are ambiguous too.
+    if text.find(old, start + 1) >= 0:
+        raise RequestHint("Old fragment matches more than once. Add surrounding context.")
+    return text[:start] + new + text[start + len(old):]
+
+
 PATCH_VIEWS = ("full.diff",)
 
 
@@ -1296,6 +1326,9 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         raise ScopeRejection("path_outside_scope", path=refused if _safe_diagnostic_path(refused) else "invalid path")
     if name == "save_file" and (not isinstance(args.get("text"), str) or type(args.get("executable", False)) is not bool):
         raise RequestHint("Use text and an optional boolean executable.")
+    if name == "edit_file" and (not isinstance(args.get("old"), str) or not args["old"]
+                                or not isinstance(args.get("new"), str)):
+        raise RequestHint("Supply a non-empty old string and a new string.")
     if name == "move_file" and not args.get("destination"):
         raise RequestHint("Supply a destination.")
     # The same entry can have another spelling on a case-insensitive mount.
@@ -1375,7 +1408,8 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
         parents = [(fd, parent)]
         if name == "remove_file":
             retired = entry.with_name(".agent-box-retire-" + secrets.token_hex(16))
-            checked_rename(entry, retired, info, parents, retire=True, displaced=file_revision(entry, info))
+            displaced, _ = file_snapshot(entry, info)
+            checked_rename(entry, retired, info, parents, retire=True, displaced=displaced)
             return "Removed"
         if name == "move_file":
             hint = file_tool(root, paths, "destination", dict(path=args["destination"], source=(fd, parent, entry, info)),
@@ -1389,24 +1423,30 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             return
         if write:
             from agent_box.atomicio import _shared_attributes, preserve_access
-            displaced = file_revision(entry, info) if info else None
+            displaced, contents = file_snapshot(entry, info, for_edit=name == "edit_file") if info else (None, None)
             if info and (info.st_mode & (stat.S_ISUID | stat.S_ISGID) or "security.capability" in displaced[1]):
                 raise ValueError
+            if name == "edit_file":
+                text = edited_text(contents, args["old"], args["new"])
+            else:
+                text = args["text"]
+                if not text and info and info.st_size:
+                    raise RequestHint("Cannot clear a non-empty file. Use edit_file for changes or remove_file for removal.")
             tmp, temp = tempfile.mkstemp(prefix=".agent-box-edit-", dir=f"/proc/self/fd/{fd}")
             staged = os.fstat(tmp)
             candidate = None
             try:
                 with os.fdopen(tmp, "w", encoding="utf-8", newline="") as out:
-                    out.write(args["text"])
+                    out.write(text)
                     out.flush()
                     if info:
                         preserve_access(tmp, info, displaced[1])
-                    if "executable" in args:
+                    if name == "save_file" and "executable" in args:
                         mode = info.st_mode & 0o777 if info else 0o600
                         mode = mode | stat.S_IXUSR if args["executable"] else mode & ~0o111
                         os.fchmod(tmp, mode)
                     staged = os.fstat(tmp)
-                    candidate = (hashlib.sha256(args["text"].encode()).digest(), _shared_attributes(tmp))
+                    candidate = (hashlib.sha256(text.encode()).digest(), _shared_attributes(tmp))
                 checked_rename(temp, entry, staged, parents, replaced=info, displaced=displaced, candidate=candidate)
             finally:
                 with contextlib.suppress(FileNotFoundError):

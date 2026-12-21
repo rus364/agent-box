@@ -130,6 +130,7 @@ class MiniMaxTests(unittest.TestCase):
                     route = launch.args[0]
                     self.assertEqual(route.get("assignment"), grants)
                     self.assertIn("mcp__scope__save_file", launch.args[3])
+                    self.assertIn("mcp__scope__edit_file", launch.args[3])
                     if route["provider"] == "mcode":
                         continue
                     command = provider_runner.build_command(route, "worker", ".", None)
@@ -394,6 +395,8 @@ class MiniMaxTests(unittest.TestCase):
                 ("save_file", {"entry": ".agent-box.json", "text": "private body"}, "protected path"),
                 ("save_file", {"entry": str(evidence / "page.txt"), "text": "private body"}, "outside the checkout"),
                 ("save_file", {"entry": "docs/café.txt", "text": "private body"}, "docs/café.txt"),
+                ("edit_file", {"entry": "docs/café.txt", "old": "private", "new": "edit"}, "docs/café.txt"),
+                ("edit_file", {"entry": ".agent-box.json", "old": "private", "new": "edit"}, "protected path"),
                 ("save_file", {"entry": nonprintable, "text": "private body"}, "invalid path"),
                 ("save_file", {"entry": long_path, "text": "private body"}, "invalid path"),
                 ("move_file", {"entry": "source.txt", "destination": "docs/denied.txt"}, "docs/denied.txt"),
@@ -1354,6 +1357,10 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             for path in ("link/original", "../original", ".git/config", ".agent-box.json", str(outside)):
                 with self.assertRaises((OSError, ValueError)):
                     role_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
+            # A fragment edit would copy uninspected content from the other name.
+            with self.assertRaises(ValueError):
+                role_tools.file_tool(root, [], "edit_file", dict(path="hard", old="k", new="x"), ["."])
+            self.assertTrue((root / "hard").samefile(outside))
             for path in ("hard", "new/file"):
                 role_tools.file_tool(root, [], "save_file", dict(path=path, text="change"), ["."])
                 self.assertEqual((root / path).read_text(), "change")
@@ -1377,6 +1384,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             hidden_requests = [
                 ("inspect_path", {"entry": entry}),
                 ("save_file", {"entry": entry, "text": "change"}),
+                ("edit_file", {"entry": entry, "old": "keep", "new": "change"}),
                 ("remove_file", {"entry": entry}),
                 ("move_file", {"entry": entry, "destination": "moved.py"}),
                 ("move_file", {"entry": "module.py", "destination": entry + ".new"}),
@@ -1709,6 +1717,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         """Both old and new names must remain intact if a parent moves at the last syscall."""
         from agent_box import atomicio
         for action, fields, moved in (("remove_file", {}, "docs"), ("save_file", {"text": "edit"}, "docs"),
+                                      ("edit_file", {"old": "original", "new": "edit"}, "docs"),
                                       ("move_file", {"destination": "dest/new"}, "docs"),
                                       ("move_file", {"destination": "dest/new"}, "dest")):
             with self.subTest(action=action, moved=moved), tempfile.TemporaryDirectory() as tmp:
@@ -1734,7 +1743,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
     def test_concurrent_editor_save_survives_scoped_replacement_removal_or_move(self):
         """A different inode claimed at the final rename belongs back at the live name."""
         from agent_box import atomicio
-        for action in ("remove_file", "save_file", "move_file"):
+        for action in ("remove_file", "save_file", "edit_file", "move_file"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "file").write_text("original")
@@ -1748,15 +1757,15 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                     rename(*args, **kwargs)
 
                 with patch.object(atomicio, "_rename_shared_file", side_effect=publish), self.assertRaises(ValueError):
-                    role_tools.file_tool(root, [], action, dict(path="file", text="edit", destination="new/to"),
-                                         ["file", "new/"])
+                    role_tools.file_tool(root, [], action, dict(path="file", text="edit", old="original", new="edit",
+                                                                destination="new/to"), ["file", "new/"])
                 self.assertEqual(list(root.iterdir()), [root / "file"])
                 self.assertEqual((root / "file").read_text(), "concurrent")
 
     def test_in_place_edits_survive_scoped_removal_and_replacement_even_with_restored_mtime(self):
         """A pinned inode can change both before and after the name is exchanged."""
         from agent_box import atomicio
-        for action in ("save_file", "remove_file"):
+        for action in ("save_file", "edit_file", "remove_file"):
             for after in (False, True):
                 with self.subTest(action=action, after=after), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
@@ -1776,7 +1785,8 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                             if after and not editor.tell():
                                 edit()
                         with patch.object(atomicio, "_rename_shared_file", side_effect=publish), self.assertRaises(ValueError):
-                            role_tools.file_tool(root, [], action, dict(path="file", text="worker"), ["file"])
+                            args = dict(path="file", text="worker", old="original", new="worker")
+                            role_tools.file_tool(root, [], action, args, ["file"])
                     self.assertEqual(path.read_bytes(), b"modified")
                     self.assertTrue(os.path.samestat(path.stat(), before))
                     self.assertEqual(list(root.iterdir()), [path])
@@ -2019,6 +2029,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertEqual(env["MAVIS_REGION"], "cn")
                 self.assertEqual(expected["providerKind"], "minimax-api-key")
                 self.assertEqual("mcp__scope__save_file" in allowed, role == "worker")
+                self.assertEqual("mcp__scope__edit_file" in allowed, role == "worker")
                 self.assertEqual("mcp__scope__history" in allowed, role in ("reviewer", "sync"))
                 self.assertEqual("mcp__scope__tracker" in allowed, role == "sync")
                 policy = json.loads((Path(env["MINIMAX_DATA_DIR"]) / "permission.json").read_text())
@@ -2192,6 +2203,7 @@ class MixedWorkflowTests(WorkflowCase):
                 # The holder note beside the lock is informational; the lock file is what excludes workers.
                 lock, = (path for path in (state / "locks").iterdir() if path.suffix != ".holder")
                 for name, arguments in (("remove_file", dict(path=lock)), ("save_file", dict(path=lock, text="lost")),
+                                        ("edit_file", dict(path=lock, old="work", new="lost")),
                                         ("move_file", dict(path=lock, destination="moved"))):
                     with self.subTest(name=name), self.assertRaises(ValueError):
                         role_tools.file_tool(self.root, [], name, arguments, ["."], protected)
@@ -3040,12 +3052,12 @@ open('consumed', 'w').close()
             protected = [store]
             def apply(action, name, **fields):
                 return role_tools.file_tool(root, [], action, dict(path=name, **fields), ["."], protected)
-            for action in ("save_file", "remove_file", "move_file"):
+            for action in ("save_file", "edit_file", "remove_file", "move_file"):
                 alias = root / action
                 alias.hardlink_to(binding)
                 with self.subTest(action=action):
                     with self.assertRaises(ValueError):
-                        apply(action, alias.name, text="new", destination="other")
+                        apply(action, alias.name, text="new", old="keep", new="new", destination="other")
                     self.assertTrue(binding.samefile(alias))
             # Simulate case-insensitive directory lookup on a Linux test volume.
             def lookup(operation):
@@ -3361,10 +3373,11 @@ open('consumed', 'w').close()
             with patch.dict(os.environ, MINIMAX_DATA_DIR=str(root)):
                 role_tools.server({}, "worker", private, root, [])
             protected = json.loads((private / "scope.json").read_bytes())["protected"]
-            for name in ("inspect_path", "save_file", "remove_file"):
+            for name in ("inspect_path", "save_file", "edit_file", "remove_file"):
                 for entry in entries:
                     with self.subTest(action=name, entry=entry), self.assertRaises(ValueError):
-                        role_tools.file_tool(root, [], name, dict(path=entry, text="change"), ["."], protected)
+                        args = dict(path=entry, text="change", old="keep", new="change")
+                        role_tools.file_tool(root, [], name, args, ["."], protected)
             for entry in (".minimax/hooks.json", ".minimax/permission.json", "ordinary"):
                 role_tools.file_tool(root, [], "save_file", dict(path=entry, text="ok"), ["."], protected)
                 self.assertEqual((root / entry).read_text(), "ok")
@@ -3539,6 +3552,7 @@ open('consumed', 'w').close()
             (root / "source").write_text("original")
             for action, fields in (("inspect_path", dict(path="store/config")),
                                    ("save_file", dict(path="store/refs/heads/new", text="changed")),
+                                   ("edit_file", dict(path="store/HEAD", old="ref:", new="changed")),
                                    ("remove_file", dict(path="store/HEAD")),
                                    ("move_file", dict(path="source", destination="store/new/file"))):
                 with self.subTest(action=action), self.assertRaises(ValueError):
@@ -3658,6 +3672,8 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
             for path in ("local/HEAD", "metadata/config"):
                 with self.assertRaises(ValueError):
                     apply("save_file", path, text="overwrite")
+                with self.assertRaises(ValueError):
+                    apply("edit_file", path, old="ref:", new="changed")
                 with self.assertRaises(ValueError):
                     apply("remove_file", path)
                 with self.assertRaises(ValueError):

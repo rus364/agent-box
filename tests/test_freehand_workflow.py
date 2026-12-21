@@ -192,6 +192,12 @@ END"""
 elif action.startswith("bash "):
     for command in json.loads(action.removeprefix("bash ")):
         bash(command)
+elif action == "edit":
+    assert "edit_file" in json.loads(bash("freehand mcp tools scope"))
+    assert "edit_file" in call("save_file", entry="ok.txt", text="")
+    bash("""freehand mcp call scope edit_file - <<'END'
+{"entry":"ok.txt","old":"before","new":"it's $HOME & `pwd`"}
+END""")
 elif action in ("write", "outside") or action.startswith("blocked "):
     call("save_file", entry="outside.txt" if action == "outside" else "ok.txt", text="saved")
     if action.startswith("blocked "):
@@ -613,6 +619,15 @@ print(pathlib.Path(__file__).parent / "freehand")
                 parse.assert_any_call(body)
                 self.assertEqual((self.repo / "ok.txt").read_bytes(), contents.encode())
 
+    def test_worker_can_discover_and_apply_a_small_edit_after_an_empty_save(self):
+        """An empty save must leave the original available for a verified edit via stdin."""
+        path = self.repo / "ok.txt"
+        path.write_bytes(b"first\r\nbefore\r\nlast")
+        diagnostics = {}
+        self.assertEqual(self.launch("worker", "edit", diagnostics=diagnostics), "complete <redacted credential>")
+        self.assertNotIn("refused_commands", diagnostics)
+        self.assertEqual(path.read_bytes(), b"first\r\nit's $HOME & `pwd`\r\nlast")
+
     def test_heredoc_arguments_must_match_the_scope_receipt(self):
         """A successful read of another file cannot confirm the path in the event."""
         with self.assertRaises(provider_runner.ProviderFailure) as caught:
@@ -637,7 +652,14 @@ print(pathlib.Path(__file__).parent / "freehand")
             call + "<<'true'\n" + body[:-1] + ',"executable":\ntrue\n}\ntrue',
             command.replace(body, "[]"), command.replace(body, "null"),
             command.replace(body, '{"text":"one","text":"two"}'), command.replace(body, '{"value":NaN}'),
-            command.replace(body, "freehand mcp call other read"),
+        ] + [
+            call + opener + "\nfreehand mcp call other read\n" + closer
+            for opener, closer in (
+                ("<<'END'", "END"), ("<<END", "END"), ('<<"END"', "END"),
+                ("<<-'END'", "\tEND"), ("<<-END", "\tEND"), ('<<-"END"', "\tEND"),
+                ("<<- 'END'", " \tEND"), ("<< END", "\tEND"), ("<<\\END", ""),
+                ("<<'END' && echo extra", "END"), ("<<'BAD-NAME'", "BAD-NAME"),
+            )
         ]
         diagnostics = {}
         self.assertEqual(self.launch("worker", "bash " + json.dumps(commands), diagnostics=diagnostics),
@@ -649,7 +671,10 @@ print(pathlib.Path(__file__).parent / "freehand")
         """Only the body is literal data. Check destinations before and after the first closer."""
         command = "freehand mcp call scope inspect_path - <<'END'\n{}\nEND"
         for refused in (command.replace("scope", "other"), command.replace("inspect_path", "tracker"),
-                        command + "\nfreehand mcp call other read\nEND"):
+                        command + "\nfreehand mcp call other read\nEND",
+                        command.replace("<<'END'", "<<END") + "\nfreehand mcp call other read",
+                        command.replace("<<'END'", '<<-"END"').replace("\nEND", "\n\tEND")
+                        + "\nfreehand mcp call other read"):
             with self.subTest(command=refused), self.assertRaises(provider_runner.ProviderFailure) as caught:
                 self.launch("worker", "bash " + json.dumps([refused]))
             self.assertEqual(caught.exception.category, "denied")
@@ -911,9 +936,11 @@ for _ in range(500):
         path = str(self.base / "profile/sessions/turn")
         session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
         blocked = "bash: blocked by hook: only the scope forms"
+        allowed = {"inspect_path", "save_file", "edit_file"}
         not_run = "bash: timeout_s must be between 1 and 86400 seconds, got 120000; the command was not run"
         for command, output, refused, fails in (
                 ("freehand mcp tools scope inspect_path && freehand mcp tools scope save_file", blocked, 1, False),
+                ("freehand mcp call scope edit_file - <<END\nfreehand mcp call other read\nEND", blocked, 1, False),
                 ("pwd; rg -n gate agent_box", blocked, 1, False),
                 ("freehand mcp tools scope | head", blocked, 1, False),
                 ("freehand mcp tools scope ; echo", blocked, 1, False),
@@ -925,6 +952,12 @@ for _ in range(500):
                 ("freehand mcp tools scope history | head", blocked, 1, True),
                 ("echo \"run freehand mcp call scope history '{}'\" > notes.md", blocked, 1, False),
                 ("freehand mcp tools scope\nfreehand mcp call other read", blocked, 1, True),
+                ("echo '<<END'\nfreehand mcp call other read", blocked, 1, True),
+                ("cat <<<END\nfreehand mcp call other read", blocked, 1, True),
+                ("freehand mcp tools scope <<END # input\nEND\nfreehand mcp call other read", blocked, 1, True),
+                ("cat <<A <<-'B'\nA\nfreehand mcp call other read\n\tB", blocked, 1, False),
+                ("cat <<-END\n END\nfreehand mcp call other read\nEND", blocked, 1, False),
+                ("cat <<END\n\tEND\nfreehand mcp call other read\nEND", blocked, 1, False),
                 ("env timeout 5 freehand mcp call other read", blocked, 1, True),
                 ("/usr/bin/freehand mcp call scope history '{}'", blocked, 1, True),
                 ("freehand mcp call other read '{\"entry\": \"x", blocked, 1, True),
@@ -955,7 +988,7 @@ for _ in range(500):
                     self.assertEqual(caught.exception.category, "denied")
                 else:
                     self.assertEqual(freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd,
-                                                                   {"inspect_path", "save_file"}, metadata), b"answer")
+                                                                   allowed, metadata), b"answer")
                     self.assertEqual(metadata.get("refused_commands", 0), refused)
 
     def test_credentials_failure_is_retryable_only_with_a_clean_matching_stream(self):

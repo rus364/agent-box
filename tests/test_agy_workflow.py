@@ -282,7 +282,9 @@ emit("init", dict(model=started_model, cwd=os.getcwd(), agent="scope", tools=["r
 step("user_input", "DONE", index=0)
 if action in ("allowed", "outside", "outside-read"):
     scope = json.loads((profile/"config/mcp_config.json").read_text())["mcpServers"]["scope"]
-    assert "excludeDefaultComponents: true" in (profile/"config/agents/scope.md").read_text()
+    instructions = (profile/"config/agents/scope.md").read_text()
+    assert "excludeDefaultComponents: true" in instructions
+    assert ("edit_file: " in instructions) == (action != "outside-read")
     if action == "outside-read":
         name, args = "inspect_path", dict(entry="/agent-box-unassigned.txt")
     else:

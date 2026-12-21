@@ -222,7 +222,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertIn("shell_tool", command)
             self.assertEqual({arg for arg in command if "approval_mode" in arg},
                              {f'mcp_servers.scope.tools.{tool}.approval_mode="approve"'
-                              for tool in ("save_file", "move_file", "remove_file")})
+                              for tool in ("save_file", "edit_file", "move_file", "remove_file")})
             setting = next(arg for arg in command if arg.startswith("mcp_servers.scope.args="))
             path = tomllib.loads(setting)["mcp_servers"]["scope"]["args"][-1]
             scope = json.loads(Path(path).read_bytes())
@@ -279,7 +279,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             scope.update(json.loads(Path(server["args"][-1]).read_text()))
             if provider == "mcode":
                 return [provider], env, private, expected, role_tools.names(role), failed
-            return [provider], env, Path("/private/work"), model, {"save_file", "remove_file"}, failed
+            allowed = {tool["name"] for tool in role_tools.tools(role)}
+            return [provider], env, Path("/private/work"), model, allowed, failed
 
         def launch(command, **kwargs):
             if provider == "codex":
@@ -322,6 +323,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             for provider, model in (("codex", "fixture"), ("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"])):
                 route = dict(provider=provider, model=model, effort="default", assignment={"writes": ["edited", "other"]})
                 for tool, arguments, uncertain in (("remove_file", {"entry": "edited"}, False),
+                                                   ("edit_file", dict(entry="edited", old="edit", new="change"), False),
                                                    ("save_file", dict(saved, entry="other"), False),
                                                    ("save_file", dict(saved, entry="dir/../edited"), True)):
                     with self.subTest(provider=provider, tool=tool, entry=arguments["entry"]):
@@ -352,7 +354,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 allowed = role_tools.names(role)
             else:
                 expected = model
-                allowed = {"save_file"}
+                allowed = {tool["name"] for tool in role_tools.tools(role)}
             return [provider], env, private, expected, allowed, failed
 
         def launch(command, **kwargs):
@@ -450,6 +452,9 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual(read_tool["inputSchema"]["properties"]["limit"],
                              {"type": "integer", "minimum": 1, "maximum": 2000})
             self.assertIn("limit 1..2000", read_tool["description"])
+            edit = next(tool for tool in catalog["tools"] if tool["name"] == "edit_file")
+            self.assertEqual(set(edit["inputSchema"]["required"]), {"entry", "old", "new"})
+            self.assertIn("preferred for small changes", edit["description"].lower())
             if rejection:
                 self.assertTrue(results.pop(0)["isError"])
             malformed, retry, read, save = results
@@ -484,6 +489,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     ("inspect_path", {"entry": ".git/config"}, "protected path"),
                     ("history", {}, None),
                     ("save_file", {"entry": outside, "text": "private argument"}, "outside the checkout"),
+                    ("edit_file", dict(entry="source.txt", old="source", new="private argument"), "source.txt"),
                     ("save_file", {"entry": str(root / "docs/denied.txt"), "text": "private argument"},
                      "docs/denied.txt")):
                 with self.subTest(rejection=rejection):
