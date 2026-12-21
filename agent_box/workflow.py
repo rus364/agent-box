@@ -54,7 +54,7 @@ from .routing import SCOPED_PROVIDERS, eligible_weights, reserve_excluded, selec
 from .sessions import SESSION_MARKERS
 from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
 from .tracker.registry import make_adapter
-from .usage import usage_snapshot
+from .usage import PROVIDERS as USAGE_PROVIDERS, usage_snapshot
 from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, checkout_context,
                              checkout_storage_key, family_directory, lock, managed_checkout_key,
                              managed_storage_key, open_directory, repository_family_key, scout_slot,
@@ -1881,14 +1881,9 @@ def authors_missing(config, authors):
 def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None):
     """Consume one launch choice, with ordered fallbacks bound to their APIs."""
     models = ([final_reviewer] if final_reviewer is not None else config.workflow.models_for(role, tier, authors)[1])
-    # A missing binary must not turn an unconfigured billing source into
-    # an availability fallback or trigger a subscription usage lookup.
-    from .provider_runner import check_settings
-    for spec in models:
-        if spec["provider"] == "freehand" and not spec.get("api_provider"):
-            check_settings(spec)
-    # External API candidates have no subscription usage to read.
-    subscribed = {spec["provider"] for spec in models if not spec.get("api_provider")}
+    # Named APIs and Freehand's ChatGPT plan have no usage adapter.
+    subscribed = {spec["provider"] for spec in models
+                  if not spec.get("api_provider") and spec["provider"] in USAGE_PROVIDERS}
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
     from .external_launch import builtin_environment, check_model_effort
     from .agy_launch import binary_name as agy_binary
@@ -2042,7 +2037,9 @@ def managed_review_route(selected):
             preflight(candidate)
             candidates.append(candidate)
         except ProviderFailure as exc:
-            if index == 0 and exc.category not in REVIEW_UNAVAILABLE:
+            missing_login = (candidate["provider"] == "freehand" and not candidate.get("api_provider")
+                             and exc.category == "authentication" and exc.before_work)
+            if index == 0 and exc.category not in REVIEW_UNAVAILABLE and not missing_login:
                 raise AgentBoxError(f"Managed review preflight failed; correct the route before review: {exc}") from None
             failures.append({"provider": candidate.get("provider"), "category": exc.category,
                              **({"api_provider": candidate["api_provider"]} if candidate.get("api_provider") else {}),

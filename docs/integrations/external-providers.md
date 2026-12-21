@@ -550,8 +550,8 @@ Correct the candidate ID or add that model under **External APIs → Models**.
 An explicit unlisted model remains allowed and uses the connection defaults;
 agent-box never guesses an alias or copies another model's metadata.
 
-Open **Model** for a Codex, Claude Code, MiniMax Code or Antigravity CLI candidate in any
-role's `models` list or a worker, reviewer or sync `tiers.N` list. The picker includes
+Open **Model** for a Codex, Claude Code, MiniMax Code, Antigravity CLI or Freehand
+candidate in any role's `models` list or a worker, reviewer or sync `tiers.N` list. The picker includes
 built-in models and configured models from enabled API connections, labeled
 with their API. Selecting a row saves API and model together; project overrides
 pin both, and resetting the model restores inheritance for both. Custom IDs can
@@ -585,9 +585,10 @@ the original API environment restored. Configured candidates for
 external sessions, including launch-time picks of the session's own CLI.
 A changed endpoint, a deleted or disabled connection or a missing key fails
 before anything runs. With an empty reviewer list, Codex and Claude Code
-can launch a fresh native reviewer on the coordinator's own API. MiniMax and
-Antigravity coordinators require a configured managed reviewer, including on
-named APIs. Antigravity candidates always run [managed](workflow.md#managed-antigravity-roles).
+can launch a fresh native reviewer on the coordinator's own API. MiniMax,
+Antigravity and Freehand coordinators require a configured managed reviewer,
+including on named APIs. [Antigravity](workflow.md#managed-antigravity-roles)
+and [Freehand](workflow.md#managed-freehand-roles) candidates always run managed.
 
 Pinned native profiles use only built-in candidates and are removed when none
 remain. With configured candidates, the project Codex reviewer profile requires

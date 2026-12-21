@@ -1,4 +1,4 @@
-"""Build one fresh Freehand role without loading the interactive account."""
+"""Build one fresh Freehand role with only its selected billing source and scope."""
 import os
 from pathlib import Path
 import shlex
@@ -8,6 +8,7 @@ from . import agy, freehand, paths, role_tools
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_launch import prepare, tracker_transport
+from .freehand_auth import plan_broker
 from .provider_runner import ProviderFailure, role_binary
 
 
@@ -15,7 +16,7 @@ def binary_name():
     return freehand.BINARY if agy.in_managed_workspace() else "freehand"
 
 
-def role_environment(private, original, *, connection=None):
+def role_environment(private, original, *, connection=None, config=None):
     from .runtime import COMMON_TRANSPORT_ENV
 
     cwd = private / "work"
@@ -32,9 +33,14 @@ def role_environment(private, original, *, connection=None):
                TMPDIR=str(private), TEMP=str(private), TMP=str(private),
                PATH=os.defpath, NO_PROXY=bypass, no_proxy=bypass)
     bundled = agy.in_managed_workspace()
+    if bundled:
+        if not connection and getattr(config, "_freehand_state_mounted", False) is not True:
+            raise ProviderFailure(freehand.STATE_UNAVAILABLE, "unavailable", stage="preflight")
+        try:
+            freehand.check_local_mounts(require_state=not connection)
+        except AgentBoxError as exc:
+            raise ProviderFailure(str(exc), "unavailable", stage="preflight") from None
     try:
-        if bundled:
-            freehand.check_local_mounts()
         binary = role_binary(binary_name(), original, env, cwd, bundled=bundled)
         # This version has one model tool. A new version needs a fresh
         # confinement check before it receives any role secrets or input.
@@ -64,15 +70,21 @@ def role_environment(private, original, *, connection=None):
     return binary, env, cwd
 
 
-def managed(route, role, config, private, original, root, read_paths, *, redactions):
-    name = route["api_provider"]
-    binary, env, cwd = role_environment(private, original, connection=name)
+def managed(route, role, config, private, original, root, read_paths, *, redactions, stack):
+    name = route.get("api_provider")
+    binary, env, cwd = role_environment(private, original, connection=name, config=config)
+    profile = Path(env["FREEHAND_HOME"])
     model = route["model"]
-    command = [binary, "-p", "-", "--json"]
+    command = [binary]
+    if not name:
+        command.extend(["--provider", "openai-responses", "--model", model])
+        env["FREEHAND_AUTH_BASE"] = stack.enter_context(plan_broker(binary, env, cwd, profile, redactions))
     if route["effort"] != "default":
         command.extend(["--effort", route["effort"]])
-    command, env = prepare(command, name, "freehand", config, private, env, model=model)
-    redactions.add(env[freehand.key_name(name)])
+    command.extend(["-p", "-", "--json"])
+    if name:
+        command, env = prepare(command, name, "freehand", config, private, env, model=model)
+        redactions.add(env[freehand.key_name(name)])
 
     # Each MCP invocation launches the CLI again. A project-wide grant
     # must never allow replacing the very executable that handles it.
@@ -86,7 +98,7 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     package = Path(script).parent
     python = [server["command"], *flags]
     gate = shlex.join([*python, str(package / "freehand_gate.py"), str(private), *sorted(allowed)])
-    atomic_write_json(Path(env["FREEHAND_HOME"]) / "config.json", {
+    atomic_write_json(profile / "config.json", {
         "hooks": {"pre_bash": [gate]}, "mcp_servers": {"scope": server}, "notify": "off",
     }, 0o600)
     supervised = [*python, str(package / "freehand_supervisor.py"), str(os.getpid()), *command]

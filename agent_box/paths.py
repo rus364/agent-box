@@ -661,7 +661,7 @@ def freehand_sessions():
 
 def freehand_private_files(home):
     yield home
-    for name in ("auth.json", "config.json", "sessions", "snapshots", "models.json", "logs"):
+    for name in ("auth.json", "auth.lock", "host_id", "config.json", "sessions", "snapshots", "models.json", "logs"):
         yield home / name
 
 

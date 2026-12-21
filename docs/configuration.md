@@ -179,6 +179,9 @@ candidate lists: add, reorder, change effort or speed, or remove a candidate.
 The picker offers built-in Codex, Claude Code, MiniMax Code and Antigravity
 models alongside configured models from enabled
 [external API connections](integrations/external-providers.md#workflow).
+For [managed Freehand roles](integrations/workflow.md#managed-freehand-roles),
+enter a custom model ID under `freehand` for ChatGPT plan billing or select
+a model under `freehand@NAME` for connection billing.
 Codex and Claude Code query the installed CLI and use bundled suggestions if
 the probe fails. MiniMax uses a bundled list. Antigravity queries `agy models`
 with the selected Google sign-in or Gemini API-key billing. Its managed picker

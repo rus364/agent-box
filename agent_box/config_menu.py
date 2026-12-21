@@ -181,13 +181,13 @@ HELP = {
     "workflow.scout": "Read-only scouts the coordinator dispatches for bounded questions, and the models they run.",
     "workflow.scout.limit": "Maximum number of concurrent read-only scouts, from 1 through 16.",
     "workflow.scout.delegate": "Send bounded research questions to the scout Models. Off: the coordinator researches itself in its own session and the Models stay saved; oversized texts still use them for a summary. A --scout launch pin or one-launch --model still delegates. A project may override it.",
-    "workflow.scout.models": "Scout candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator researches in its own session. Scouts have no tiers. Native scouting requires an eligible matching profile in Claude Code, Codex CLI or MiniMax Code. Lists containing Antigravity use managed scope tools.",
+    "workflow.scout.models": "Scout candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator researches in its own session. Scouts have no tiers. Native scouting requires an eligible matching profile in Claude Code, Codex CLI or MiniMax Code. Lists containing Antigravity or Freehand use managed scope tools.",
     "workflow.auto_push": "Within the opt-in workflow, publish the parent task in GitHub mode or the accepted base after a local fast-forward. Turning this off keeps completion local.",
     "workflow.pause_push": "On explicit workflow pause, publish and verify unfinished task branches in either merge mode. Off preserves locally only; --push/--no-push overrides one pause. Never changes task lifecycle.",
     "workflow.timeout_seconds": "Maximum delegated agent runtime in seconds, from 30 through 86400.",
     "workflow.worker": "Worker delegation and model selection for workflow delegate.",
     "workflow.worker.delegate": "Send implementation to the worker Models. Off: the coordinator implements in its own session and the Models and tiers stay saved. A --worker launch pin or one-launch --model still delegates. A project may override it.",
-    "workflow.worker.models": "Worker candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator implements in its own session. An enabled task tier can supply its own list. Lists containing MiniMax Code or Antigravity require managed execution and explicit write paths.",
+    "workflow.worker.models": "Worker candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator implements in its own session. An enabled task tier can supply its own list. Lists containing MiniMax Code, Antigravity or Freehand require managed execution and explicit write paths.",
     "workflow.worker.tiers": "Optional worker candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
     "workflow.sync": "The sync agent reads project files and updates only tracker task descriptions and comments. Choose its models and when plan sync runs.",
     "workflow.sync.policy": "Off disables automatic runs. Always runs at every selected event; auto runs before work/after planning and after changes matching Paths. Manual plan sync works in every mode, independently of review.",
@@ -195,10 +195,10 @@ HELP = {
     "workflow.sync.scope": "Discovery boundary: source parent tree or bound project, respecting recursion. Read affected candidates, not every task.",
     "workflow.sync.references": "Repair references needed by affected tasks: repository path#heading and purpose. Never edit documents or backfill unrelated tasks.",
     "workflow.sync.paths": "Repository-relative globs for auto after-events; intact managed AGENTS.md workflow-block-only changes are skipped. Always ignores this filter.",
-    "workflow.sync.models": "Sync candidates in preference order, with effort and speed. Plan sync requires a configured model. Native sync requires an eligible matching Codex profile. Lists containing Antigravity use managed scope tools.",
+    "workflow.sync.models": "Sync candidates in preference order, with effort and speed. Plan sync requires a configured model. Native sync requires an eligible matching Codex profile. Lists containing Antigravity or Freehand use managed scope tools.",
     "workflow.sync.tiers": "Optional sync models per source task tier, following Use tiers. Empty tier lists inherit Models.",
     "workflow.review": "Review thresholds, attempts, reviewer candidates and GitHub review.",
-    "workflow.review.models": "Reviewer candidates in preference order. Unavailable CLIs and subscriptions at or below Reserve percent are skipped. Balance may change the opener. An enabled task tier can supply its own list. An empty local list needs a fresh native reviewer in Codex CLI or Claude Code. MiniMax and Antigravity sessions require a configured local reviewer.",
+    "workflow.review.models": "Reviewer candidates in preference order. Unavailable CLIs and subscriptions at or below Reserve percent are skipped. Balance may change the opener. An enabled task tier can supply its own list. An empty local list needs a fresh native reviewer in Codex CLI or Claude Code. MiniMax, Antigravity and Freehand sessions require a configured local reviewer.",
     "workflow.review.final_review": "Require a PASS from the final reviewer for every review triggered by the policy. Choose the final reviewer in Models. The second candidate is suggested when enabling this without a selection.",
     "workflow.review.final_reviewer": "Candidate selected using Use as final reviewer in the Models list.",
     "workflow.review.final_reviewer.provider": "CLI of the selected final reviewer.",
@@ -351,7 +351,7 @@ EFFORT_HELP = {
     "ultra": "Codex's highest reasoning level; the slowest and most expensive.",
 }
 SPEED_HELP = {
-    "inherit": "Keep the session's or provider's speed. Required for MiniMax Code, Antigravity CLI, external APIs and native agents.",
+    "inherit": "Keep the session's or provider's speed. Required for MiniMax Code, Antigravity CLI, Freehand, external APIs and native agents.",
     "standard": "Explicitly turn fast mode off; runs as a managed CLI.",
     "fast": "Request faster output at higher provider usage or cost; runs as a managed CLI.",
 }
@@ -1249,7 +1249,7 @@ def edit(config, *, project=None):
         if model_suggestions is None:
             model_suggestions = load_model_catalogs()
         current = (spec["provider"], spec.get("api_provider", ""), spec["model"]) if spec else None
-        apis = [(provider, '') for provider in AGENT_PROVIDERS if provider != 'freehand']
+        apis = [(provider, '') for provider in AGENT_PROVIDERS]
         apis += [(provider, name) for name, connection in draft['agents']['external_apis'].items()
                  for provider in AGENT_PROVIDERS
                  if connection['enabled'] and (freehand_endpoint(connection) if provider == 'freehand' else
@@ -1284,6 +1284,8 @@ def edit(config, *, project=None):
                 return f'the {api} external API'
             if provider == 'agy':
                 return 'Google sign-in or Gemini API-key billing'
+            if provider == 'freehand':
+                return f'the active ChatGPT plan in Freehand {freehand.IMAGE_VERSION}'
             return "the CLI's built-in account"
 
         details = [f'Type a model ID for {provider} through {api_source(provider, api)}.' for provider, api in apis]
@@ -1297,7 +1299,7 @@ def edit(config, *, project=None):
                     for number, (provider, api, model, _) in enumerate(suggestions)]
         index = next((i + offset for i, row in enumerate(suggestions) if row[:3] == current), offset)
         about = ('Select the CLI, API and model together. Native routes need an eligible matching profile in the session CLI. '
-                 'Antigravity candidates and named external APIs use managed execution. Account access determines model availability.')
+                 'Antigravity, Freehand and named external APIs use managed execution. Account access determines model availability.')
         picked = choose(screen, rows, 'Model', index, explanation=about, details=details, searchable=True)
         if picked is None:
             return None

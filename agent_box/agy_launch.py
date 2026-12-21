@@ -2,11 +2,11 @@
 import contextlib
 import json
 import os
-import stat
 import subprocess
 
 from . import agy, paths
 from .atomicio import atomic_write_bytes, atomic_write_json, parse_shared_json
+from .atomicio import read_owned_file as _read_file
 from .errors import AgentBoxError
 from .provider_runner import ProviderFailure, role_binary
 from .workflow_state import open_directory
@@ -52,24 +52,6 @@ def role_environment(private, original, config, *, bundled, external=False):
         pass
     raise ProviderFailure(f"Managed roles require Antigravity CLI {minimum} or newer",
                           "unavailable", stage="preflight")
-
-
-def _read_file(directory, name):
-    # Bind to the admitted directory and refuse links and special files even
-    # when another process replaces an entry during this read.
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        limit = 1024 * 1024
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-            raise ValueError
-        data = stream.read(limit + 1)
-        if len(data) > limit or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
-            raise ValueError
-        return data
 
 
 def _redact_auth(data, redactions):

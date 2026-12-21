@@ -964,9 +964,6 @@ def check_settings(route):
     if not route.get("model") or not route.get("effort"):
         raise ProviderFailure("Managed execution requires a candidate with a model and an effort", "unsupported")
     if route["provider"] == "freehand":
-        if not route.get("api_provider"):
-            raise ProviderFailure("Managed Freehand requires a named API connection. Use freehand@NAME:MODEL[:EFFORT]",
-                                  "configuration", stage="preflight")
         if not valid_model(route["model"], "freehand") or route["effort"] not in API_EFFORTS["freehand"]:
             raise ProviderFailure("Unsupported Freehand model ID or effort", "unsupported", stage="preflight")
     if route["provider"] == "mcode":
@@ -1056,17 +1053,21 @@ def preflight(route):
                                   "configuration", stage="preflight") from None
         return
     if route["provider"] in ("mcode", "freehand"):
-        if route["provider"] == "freehand":
-            from .freehand_launch import role_environment
-            label = "Freehand"
-        else:
-            from .mcode_launch import role_environment
-            label = "MiniMax"
         from .runtime import provider_transport_environment, runtime_config_base
+        label = "Freehand" if route["provider"] == "freehand" else "MiniMax"
         try:
-            env = provider_transport_environment(runtime_config_base(), env)
+            config = runtime_config_base()
+            env = provider_transport_environment(config, env)
             with private_api_temp({}, Path.cwd()) as directory:
-                role_environment(Path(directory), env)
+                if route["provider"] == "freehand":
+                    from .freehand_auth import plan_login
+                    from .freehand_launch import role_environment
+                    role_environment(Path(directory), env, connection=route.get("api_provider"), config=config)
+                    if not route.get("api_provider"):
+                        plan_login()
+                else:
+                    from .mcode_launch import role_environment
+                    role_environment(Path(directory), env)
         except ProviderFailure:
             raise
         except (OSError, AgentBoxError):
@@ -1789,7 +1790,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     from .freehand_result import final_message
                     prompt = PREFIX + prompt
                 command, env, cwd, expected, allowed, failed = managed(
-                    route, role, api_config, private, env, root, read_paths, redactions=secrets)
+                    route, role, api_config, private, env, root, read_paths, redactions=secrets,
+                    **({"stack": temporary} if freehand else {}))
             elif route.get("api_provider"):
                 command, env = prepare(command, route["api_provider"], route["provider"], api_config,
                                        private, env, model=route["model"], private_names=private_names)

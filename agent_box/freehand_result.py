@@ -143,9 +143,12 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
         if exit_code in (129, 130, 137, 143):
             raise ProviderFailure("Freehand was interrupted", "interrupted")
         initial = not tools and not activity and calls <= 1 and not any(usage[key] for key in counters)
-        if initial and (category := _rejection(status, exit_code, summary, stderr)):
+        category = _rejection(status, exit_code, summary, stderr)
+        if initial and category:
             raise ProviderFailure(f"Freehand rejected the initial request ({category})", category,
                                   stage="initial-rejection")
+        if category == "authentication":
+            raise ProviderFailure("Freehand authentication failed during the run", category)
         raise ProviderFailure(f"Freehand failed (exit {exit_code})")
     if not calls or not summary.strip() or result.get("error"):
         invalid("response", "incomplete Freehand response")

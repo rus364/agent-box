@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from agent_box.config import Config, TrackerConnection
+from agent_box.config import AGENT_PROVIDERS, Config, TrackerConnection
 from agent_box import config_menu
 from agent_box.model_catalog import BUNDLED_MODELS
 
@@ -1025,7 +1025,7 @@ class ConfigMenuTests(unittest.TestCase):
         opened = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n", *select("models", ("workflow", "scout")), "\n"]
         claude_suggestion = len(BUNDLED_MODELS["codex"])  # suggestions list every Codex model before Claude's
         keys = [*opened,
-                "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * (len(BUNDLED_MODELS) + claude_suggestion), "\n",   # add the first Claude suggestion
+                "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * (len(AGENT_PROVIDERS) + claude_suggestion), "\n",   # add the first Claude suggestion
                 curses.KEY_END, "\n", curses.KEY_HOME, "\n", *"gpt-6-astra", "\n",       # add a custom Codex model
                 curses.KEY_HOME, curses.KEY_DOWN, "\n", *[curses.KEY_DOWN] * 3, "\n",        # move it up
                 curses.KEY_HOME, "\n", curses.KEY_DOWN, "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * 3, "\n",  # effort high
@@ -1135,6 +1135,7 @@ class ConfigMenuTests(unittest.TestCase):
         for provider, model, api, reason in (
             ("mcode", "minimax/MiniMax-M4", "", "MiniMax Code has no service tier switch"),
             ("agy", "gemini-pro-orchestrator", "", "Antigravity CLI has no service tier switch"),
+            ("freehand", "role-model", "", "Freehand has no service tier switch"),
             ("codex", "gpt-6-astra", "lab", "Explicit speed is not supported for external API candidates"),
         ):
             with self.subTest(provider=provider):
@@ -1245,28 +1246,30 @@ class ConfigMenuTests(unittest.TestCase):
                 self.assertIn("new-mcode [mcode]", screen.drawn)
                 self.assertIn("new-agy [agy]", screen.drawn)
                 self.assertIn("Enter a custom model ID... [agy]", screen.drawn)
+                self.assertIn("Enter a custom model ID... [freehand]", screen.drawn)
                 self.assertIn("Enter a custom model ID... [codex]", screen.drawn)
                 # A kept ID is described as entered by hand, never as coming from a catalog it is not in.
                 text = [" ".join(frame.split()) for frame in screen.frames]
                 self.assertTrue(any("private-model: the saved ID, entered by hand" in frame for frame in text))
                 self.assertFalse(any("private-model: a suggested" in frame for frame in text))
 
-    def test_picker_allows_manual_agy_ids_without_a_catalog_or_named_endpoint(self):
-        """An offline Antigravity CLI can still be configured alongside a named Codex connection."""
+    def test_picker_allows_manual_plan_ids_without_a_catalog_or_named_endpoint(self):
+        """Both CLI accounts must stay selectable alongside an unrelated named Codex connection."""
         import curses
         config = Config.from_dict({"agents": {"external_apis": {"lab": {
             "enabled": True, "api_key": "fixture", "codex": {"url": "https://api.example.invalid/v1"},
         }}}})
-        model = "gemini-4-neon-low"
-        keys = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
-                *select("models", ("workflow", "scout")), "\n", "\n",
-                curses.KEY_HOME, *[curses.KEY_DOWN] * 3, "\n", *model, "\n",
-                "\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
-        result, screen = self.edit(config, keys, catalogs=BUNDLED_MODELS)
-        self.assertEqual(result.config.workflow.scout.models,
-                         [dict(provider="agy", model=model, api_provider="", effort="default", speed="inherit")])
-        self.assertIn("Enter a custom model ID... [codex@lab]", screen.drawn)
-        self.assertNotIn("Enter a custom model ID... [agy@lab]", screen.drawn)
+        for provider, model in (("agy", "gemini-4-neon-low"), ("freehand", "role-model")):
+            with self.subTest(provider=provider):
+                keys = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
+                        *select("models", ("workflow", "scout")), "\n", "\n",
+                        *f"custom model ID... [{provider}]", "\n", *model, "\n",
+                        "\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+                result, screen = self.edit(config, keys, catalogs=BUNDLED_MODELS)
+                self.assertEqual(result.config.workflow.scout.models,
+                                 [dict(provider=provider, model=model, api_provider="", effort="default", speed="inherit")])
+                self.assertIn("Enter a custom model ID... [codex@lab]", screen.drawn)
+                self.assertNotIn(f"Enter a custom model ID... [{provider}@lab]", screen.drawn)
 
     def test_picker_enters_a_named_agy_candidate_and_omits_orchestrator(self):
         """The named Gemini URL enables the choice independently of the built-in listing."""
@@ -1277,7 +1280,7 @@ class ConfigMenuTests(unittest.TestCase):
         model = "gemini-test"
         keys = [*select("workflow"), "\n", *select("scout", ("workflow",)), "\n",
                 *select("models", ("workflow", "scout")), "\n", "\n",
-                curses.KEY_HOME, *[curses.KEY_DOWN] * 4, "\n", *model, "\n",
+                *"[agy@lab]", "\n", *model, "\n",
                 "\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
         catalogs = {**BUNDLED_MODELS, "agy": ("gemini-pro-orchestrator-neon",)}
         result, screen = self.edit(config, keys, catalogs=catalogs)

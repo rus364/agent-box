@@ -22,6 +22,24 @@ def read_json(path: Path) -> Any:
         return json.load(f)
 
 
+def read_owned_file(directory, name):
+    # Bind to the admitted directory and refuse links and special files even
+    # when another process replaces an entry during this read.
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        limit = 1024 * 1024
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError
+        data = stream.read(limit + 1)
+        if len(data) > limit or os.fstat(stream.fileno()).st_ctime_ns != info.st_ctime_ns:
+            raise ValueError
+        return data
+
+
 def read_shared_file(path, *, allow_link=False, preserve_special=False):
     """Read a pinned regular settings file and distinguish conflict from initial absence."""
     try:

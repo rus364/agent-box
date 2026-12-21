@@ -1,8 +1,8 @@
 # Task workflow
 
 The workflow turns tracked tasks into reviewed, merged work. Your Claude Code,
-Codex CLI, MiniMax Code or Antigravity CLI session coordinates the work using the `ab-*` skills
-shipped with agent-box. It clarifies the task, plans and implements the work
+Codex CLI, MiniMax Code, Antigravity CLI or Freehand session coordinates the
+work using the `ab-*` skills shipped with agent-box. It clarifies the task, plans and implements the work
 on a task branch, runs validation, obtains an independent review and lands
 the changes. The [tracker](tracker.md) records the task lifecycle. Git and
 GitHub hold the code and branches.
@@ -22,7 +22,7 @@ How the guarantees below are implemented is recorded in the
    tracker's own GitHub token does not cover it. Local merge mode needs only
    working Git transport.
 3. Configure model lists for the roles you want to delegate (optional; see
-   [models and routing](#models-and-routing)). MiniMax and Antigravity
+   [models and routing](#models-and-routing)). MiniMax, Antigravity and Freehand
    coordinators need a configured managed reviewer for local review.
 
 | Skill | Use it to |
@@ -281,8 +281,8 @@ and include the goal, scope, relevant paths, decisions and limitations. Every
 assignment gets a fresh agent with no conversation history. The coordinator
 checks the answer against the code and commits only what it accepts.
 
-When a managed MiniMax or Antigravity worker is on the list, including as a
-fallback, add `--write-path PATH` for each writable file or subtree to the delegate
+When a MiniMax, Antigravity or Freehand worker is on the list, including as
+a fallback, add `--write-path PATH` for each writable file or subtree to the delegate
 command. For example, `--write-path docs --write-path README.md` permits
 documentation edits when `docs` is a directory. End a new directory
 with `/`, for example `--write-path docs/`. Other new paths and existing
@@ -313,8 +313,8 @@ checks lock availability at issuance. Native workers inherit the coordinator's
 workspace and credentials, so the coordinator must serialize their work
 through completion, including its own edits and Git commands. Locks apply
 to sessions sharing the resolved checkout and underlying `WORKFLOW_STATE`
-(selected by `AGENT_BOX_WORKFLOW_STATE`). All assigned Antigravity roles run
-managed.
+(selected by `AGENT_BOX_WORKFLOW_STATE`). Assigned Antigravity and Freehand
+roles always run managed.
 
 Scoped reviewer and sync project reads use the commit recorded for the
 assignment. Review evidence pages retain their hash checks. Native agents
@@ -330,7 +330,7 @@ finish first. [Plan sync](#plan-sync) uses the repository family's task lock.
 Each role has its own ordered **candidate list** under **Workflow** in
 `agent-box config`: `workflow.worker`, `workflow.scout`, `workflow.sync` and
 `workflow.review`, each with `models`. A candidate names the CLI (`codex`,
-`claude`, `mcode` or `agy`), the model, an effort, a speed and optionally an
+`claude`, `mcode`, `agy` or `freehand`), the model, an effort, a speed and optionally an
 [external API provider](external-providers.md#workflow). The lists start
 empty.
 
@@ -338,7 +338,7 @@ MiniMax uses [managed roles](minimax.md#managed-workflow-roles) and can run
 a [native read-only scout](minimax.md#native-scout) in eligible sessions.
 For example, pin a built-in scout with `--scout mcode:minimax/MiniMax-M4:high`
 or use `--reviewer mcode@lab:org/model:high` with an enabled external API.
-A MiniMax or Antigravity coordinator needs a configured managed reviewer.
+MiniMax, Antigravity and Freehand coordinators need a configured managed reviewer.
 
 - **With balancing off, the first available candidate runs**; the rest are fallbacks, used only
   when a CLI or model is unavailable, subscription usage reaches the reserve,
@@ -348,15 +348,16 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   A worker whose failed attempt could have edited files checks that its working
   tree is clean before switching. Pre-existing edits allow a retry when the
   provider rejected the attempt before work.
-  Read-only reviewers immediately try the next candidate after quota,
-  timeout, interruption or unavailability, including on lists containing
-  MiniMax or Antigravity. An invalid review answer also permits fallback.
-  Permission and evidence checks still apply to every candidate.
-  Workers and scouts on these lists, and scouts summarizing supplied pages,
-  need evidence of unavailability or rejection before work to switch.
-  [Plan sync](#plan-sync) can also switch after a verified read-only failure.
+  With [Freehand](#managed-freehand-roles) anywhere on the list, every role
+  needs evidence of unavailability or rejection before work to switch.
+  This rule also applies to scoped workers and scouts, including scouts
+  summarizing supplied pages. On lists without Freehand, read-only reviewers
+  can also switch after quota, timeout, interruption, unavailability or an
+  invalid review answer. [Plan sync](#plan-sync) on those lists can switch
+  after a verified read-only failure. Permission and evidence checks still
+  apply to every candidate.
   CLI, reserve and version filtering preserve these rules. Managed candidates
-  on such a list share the assigned scope across fallbacks. Workers retain the
+  share the assigned scope across fallbacks. Workers retain the
   same write paths and exclusive worker lock. Reviewers retain the evidence
   directory and recorded head. Ambiguous effects stop the chain. Inspect the attempt's
   diagnostics and reconcile any changes before launching again.
@@ -404,7 +405,7 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
 - **Vendor balancing.** Global `workflow.balance.mode` is `off` by default.
   Set it to `weighted` and set `workflow.balance.weights`, for example
   `{"claude": 3, "codex": 1}`, to spread launches in that proportion.
-  Keys are `codex`, `claude`, `mcode`, `agy` or configured external API names.
+  Keys are `codex`, `claude`, `mcode`, `agy`, `freehand` or configured external API names.
   For weights and `--author`, prefix an external name matching a built-in CLI
   or `unknown` with `@`. For example, `codex@mcode` and `claude@mcode` share
   the vendor `@mcode`. Built-in MiniMax uses `mcode`.
@@ -419,11 +420,11 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   when weights can change the opener. For a detected CLI,
   `for_this_session: balanced` means candidate selection waits until launch.
   A native handoff still requires a pick matching the session CLI and its
-  installed profile. Lists containing `agy` for any role or `mcode` for a worker
-  always run managed. With a detected CLI they show
+  installed profile. Lists containing `agy` or `freehand` for any role or
+  `mcode` for a worker always run managed. With a detected CLI they show
   `for_this_session: managed` even with `balanced: true`. Run the command
-  shown in `managed` without `--native`. For worker lists containing `agy` or
-  `mcode`, add `--write-path PATH` for each assigned file or subtree on every
+  shown in `managed` without `--native`. For worker lists containing `agy`,
+  `freehand` or `mcode`, add `--write-path PATH` for each assigned file or subtree on every
   launch, whichever vendor is picked.
 - **An empty list means "do it yourself"** for workers and scouts: the
   coordinator does the work in its own session. `workflow.worker.delegate` or
@@ -431,8 +432,8 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   inspect reports `self` with that reason and `workflow delegate` refuses. A
   launch pin or one-launch `--model` still delegates, and oversized-text
   summaries still use the scout models. With an empty reviewer list, Codex
-  and Claude Code use a fresh native reviewer in a separate agent. MiniMax
-  and Antigravity require a configured managed reviewer. On Codex, the empty-list route
+  and Claude Code use a fresh native reviewer in a separate agent. MiniMax,
+  Antigravity and Freehand require a configured managed reviewer. On Codex, the empty-list route
   requires the current owned `ab-reviewer-project` profile and leaves model
   and effort unpinned. To restore a missing or stale profile, move any custom
   profile aside, run `agent-box config apply` and start a new session. You can
@@ -469,7 +470,7 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   A final segment matching a known effort must be supported by the selected
   CLI and connection. For literal model IDs ending in an effort name, append
   `:default`, for example `mcode@lab:org/model:max:default`. Other suffixes
-  such as `:free` remain part of the ID for Claude, Codex and MiniMax.
+  such as `:free` remain part of the ID for Claude, Codex, MiniMax and Freehand.
   Antigravity model IDs cannot contain colons, so any suffix after the
   model must be a supported effort for the selected connection.
   Antigravity Gateway connections run every pin at the model's own level:
@@ -498,7 +499,7 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
 - **Speed.** Each candidate's speed is `inherit` (default), `standard` or
   `fast`. An explicit speed always runs as a managed process, since native
   subagents inherit the session's speed. Fast is accepted only for models known
-  to support it. MiniMax, Antigravity and external API candidates require `inherit`.
+  to support it. MiniMax, Antigravity, Freehand and external API candidates require `inherit`.
 - **Scouts** may run in parallel up to `workflow.scout.limit` (default 3).
   Each coordinator counts its managed and native scouts together through
   completion. Managed processes hold checkout slots while running. A native
@@ -574,6 +575,54 @@ model/effort combinations before retrying. Failure diagnostics identify
 the attempt and point to private captures when available. Keep raw streams
 private. Reported usage counters describe the completed call and do not
 verify billing.
+
+### Managed Freehand roles
+
+Use `freehand:MODEL[:EFFORT]` or `freehand@NAME:MODEL[:EFFORT]` for a worker,
+scout, reviewer or Plan sync. These roles require **Freehand 0.1.6** on the
+host or in the [workspace image](../usage.md#freehand). The runner pins the
+provider and model on every launch. Choose `none`, `low`, `medium`, `high`,
+`xhigh` or `max` if supported. Omit effort or use `default` to leave it unset.
+Speed must be `inherit`.
+
+- **ChatGPT plan.** Sign in with `agent-box --host freehand login` or
+  `agent-box freehand login`. In a box, start with `freehand` or
+  `--freehand-state shell` to mount the shared account. The role uses
+  `openai-responses` with the active account's access token. A per-run
+  secret replaces the refresh token. A loopback broker checks that secret
+  and the client ID, runs `freehand models --provider openai-responses`
+  against the shared login so Freehand obtains a current access token, and
+  returns it for the same account. Freehand alone rotates the shared refresh
+  token under its own lock; cancelling a role never interrupts a refresh. Agent-box has no
+  Freehand quota data for subscription reserve.
+- **Named connection.** `freehand@NAME` bills the
+  [connection](external-providers.md#launch) using its key and
+  `openai-completions` MiniMax endpoint, otherwise its Claude endpoint.
+  This route needs no shared login or broker.
+
+Each run starts with an empty working directory and a private `FREEHAND_HOME`.
+It inherits no session history, hooks, skills or MCP servers. Bash is the only
+model tool in 0.1.6. The runner installs the role's `scope` server and a
+`pre_bash` hook that permits only these literal forms.
+
+```text
+freehand mcp tools scope [TOOL]
+freehand mcp call scope TOOL ['JSON']
+```
+
+Use bare tool names and single spaces. Supply arguments as a single-quoted,
+one-line JSON object. Use JSON escapes for apostrophes, shell operators,
+dollar signs and backticks. Only workers can edit granted paths. Only Plan
+sync can update the assigned tracker tasks. Reviewers must receive the
+required evidence through the read-only tools. The runner checks tool
+receipts against the live JSON Lines stream, model, final result and exit
+status. The editable transcript cannot prove delivery.
+
+A denied command fails the run even at exit zero. A list containing Freehand
+can switch candidates only on confirmed unavailability or rejection before
+work. Ambiguous activity, invalid evidence and malformed streams stop the
+chain. Cancellation stops Bash, MCP and tracker descendants and closes the
+broker.
 
 ### Delegation approvals
 
@@ -858,8 +907,8 @@ endpoint `config`.
 Scoped file tools exclude launcher configuration, runtime snapshots and
 dedicated CLI profiles inside the checkout. If a CLI home is the checkout
 itself, its credential and configuration files remain excluded. This includes
-MiniMax `config.yaml`, Codex `config.toml`, Claude Code `settings.json` and
-Antigravity's native profile.
+MiniMax `config.yaml`, Codex `config.toml`, Claude Code `settings.json`,
+Freehand credentials and settings, and Antigravity's native profile.
 Session snapshots retain private path exclusions across account overrides
 and nested launches without copying the environment. Selected kubeconfigs,
 YC credentials and AWS login and SSO caches retain these exclusions at
@@ -905,7 +954,7 @@ all later tracker writes in that run. Inspect
 `tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
 provider-reported operations outside the assigned tool catalog, allowed
 operations that failed or were denied, and operations without a confirmed
-completion. MiniMax and Antigravity retain these categories on timeout or
+completion. MiniMax, Antigravity and Freehand retain these categories on timeout or
 interruption from the available event prefix. After launcher loss, inspect the
 last saved sample. It may omit later activity, so confirm effects on the tracker.
 Diagnostics carry allowlisted tool names, actions and codes. They exclude operation arguments,
@@ -1272,8 +1321,8 @@ another repository's files.
 
 **Local review navigation.** Native and managed reviewers start at
 `navigation.entry` (`nav/index-000001.txt`). Read one page per call. Managed
-Codex, Claude and MiniMax use `inspect_path(entry=...)` with only the supplied
-absolute page path. Native Claude uses `Read` and native Codex uses its file
+reviewers use the scoped `inspect_path` tool with only the supplied absolute
+page path as `entry`. Native Claude uses `Read` and native Codex uses its file
 reader. A complete page has at most **8,192 UTF-8 bytes**, **150 lines** and
 **1,000 bytes per line**, including headers, footers, links and escaping. The
 budgets reserve room for physical line number prefixes on managed reads.

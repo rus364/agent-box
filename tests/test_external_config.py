@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_box import cli, config_menu, external_launch, project_config
-from agent_box.config import Config, load_config, save_config
+from agent_box.config import AGENT_PROVIDERS, Config, load_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.external_config import codex_options, toml_string, validate_connections
 from agent_box.sessions import SESSION_ENV
@@ -193,7 +193,8 @@ class ExternalConfigTests(unittest.TestCase):
                              [dict(provider=cli_name, model=model, effort=effort, speed='inherit', api_provider='deepseek')])
             self.assertIn(model + ' [codex]', screen.drawn)
             self.assertIn(model + ' ' + label, screen.drawn)
-            self.assertNotIn('Enter a custom model ID... [freehand]', screen.drawn)
+            # The ChatGPT plan route keeps its own manual row beside the connection's.
+            self.assertIn('Enter a custom model ID... [freehand]', screen.drawn)
         reset, _ = menu_tests.ConfigMenuTests().edit(config, [*prefix, 'r', *save], project=edited.project)
         self.assertEqual(reset.project, {})
         copied, _ = menu_tests.ConfigMenuTests().edit(config, [*prefix, 'g', *save], project=edited.project)
@@ -327,7 +328,7 @@ class ExternalConfigTests(unittest.TestCase):
             keys = []
             for index, part in enumerate(path):
                 keys += [*menu_tests.select(part, path[:index]), '\n']
-            row = 0 if deleted else len(menu_tests.BUNDLED_MODELS)
+            row = 0 if deleted else len(AGENT_PROVIDERS)
             keys += ['\n', '\n', curses.KEY_HOME, *[curses.KEY_DOWN] * row, '\n', '\x15', *'manual-model', '\n', '\x1b']
             keys += ['\x1b'] * 2 + [curses.KEY_END, curses.KEY_UP, '\n']
             with self.subTest(deleted=deleted):

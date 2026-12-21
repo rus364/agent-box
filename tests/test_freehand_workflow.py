@@ -3,20 +3,23 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import signal
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from agent_box import (agy, config, config_menu, external_config, external_launch, freehand, freehand_gate,
-                       freehand_launch, freehand_result, launch_options, provider_runner, routing, runtime,
+                       freehand_launch, freehand_result, launch_options, paths, provider_runner, routing, runtime,
                        text_delivery, workflow)
 from agent_box.errors import AgentBoxError
 from test_freehand import SECRET, named_settings
 
 
 ROUTE = dict(provider="freehand", model="role-model", api_provider="team-a", effort="high")
+PLAN = dict(provider="freehand", model="role-model", effort="high")
 FALLBACK = dict(provider="codex", model="other", effort="medium")
 
 
@@ -26,15 +29,42 @@ from pathlib import Path
 
 home = Path(os.environ["HOME"])
 profile = Path(os.environ["FREEHAND_HOME"])
+base = Path(__file__).parent
+assert not {"OPENAI_API_KEY", "BASH_ENV", "PYTHONPATH", "USER_AGENT",
+            "ANTHROPIC_API_KEY", "AGENT_BOX_FREEHAND_KEY_OTHER"} & os.environ.keys()
+assert {"localhost", "127.0.0.1", "internal"} <= set(os.environ["NO_PROXY"].split(","))
+if sys.argv[1:] == ["models", "--provider", "openai-responses"]:
+    import signal, time
+    assert home == base and profile == base / "account"
+    assert "FREEHAND_AUTH_BASE" not in os.environ and os.environ["PATH"] == os.defpath
+    (base / "status-pid").write_text(str(os.getpid()))
+    if (base / "cancel").exists():
+        runner = int((base / "cancel").read_text())
+        assert os.getppid() == runner
+        os.kill(runner, signal.SIGTERM)
+        time.sleep(30)
+    auth = profile / "auth.json"
+    data = json.loads(auth.read_text())
+    account = data["accounts"]["active-user"]
+    assert account["refresh_token"] == "shared-refresh"
+    if (base / "logout").exists():
+        auth.unlink()
+    elif (base / "switch").exists():
+        data["active"] = "other"
+        data["accounts"]["other"] = dict(account, subject="other", access_token="different-account")
+        auth.write_text(json.dumps(data))
+    else:
+        account.update(access_token="renewed-access", refresh_token="rotated-refresh", id_token="renewed-id",
+                       expires_at=time.time() + 3600, scopes=["read", "write"])
+        auth.write_text(json.dumps(data))
+    sys.exit()
 assert Path.cwd() == home / "work"
 assert profile.parent == home and stat.S_IMODE(profile.stat().st_mode) == 0o700
 assert os.environ["TMPDIR"] == str(home)
-assert not {"OPENAI_API_KEY", "FREEHAND_AUTH_BASE", "BASH_ENV", "PYTHONPATH",
-            "USER_AGENT", "ANTHROPIC_API_KEY", "AGENT_BOX_FREEHAND_KEY_OTHER"} & os.environ.keys()
-assert {"localhost", "127.0.0.1", "internal"} <= set(os.environ["NO_PROXY"].split(","))
+issuer = os.environ.get("FREEHAND_AUTH_BASE")
 variable = "AGENT_BOX_FREEHAND_KEY_TEAM_HA"
 if sys.argv[1:] == ["--version"]:
-    assert variable not in os.environ
+    assert variable not in os.environ and issuer is None
     print("freehand 0.1.6")
     sys.exit()
 settings = json.loads((profile / "config.json").read_text())
@@ -58,19 +88,46 @@ if sys.argv[1] == "mcp":
     sys.exit()
 
 assert not os.environ.get("FREEHAND_SESSION")
-assert {path.name for path in profile.iterdir()} == {"config.json"}
+assert {path.name for path in profile.iterdir()} == ({"auth.json", "host_id", "config.json"} if issuer else {"config.json"})
 assert not (home / "AGENTS.md").exists() and not (home / "skills").exists()
 prompt = sys.stdin.read()
 assert prompt.startswith("Freehand Bash") and "freehand mcp call scope" in prompt and r"\u0027" in prompt
 action = prompt.partition("\nHistory tool. ")[0].splitlines()[-1]
 model = "role-model"
 anthropic = action == "anthropic"
-assert sys.argv[1:] == ["--provider", "anthropic" if anthropic else "openai-chat",
-                        "--api-base", "https://messages.invalid/tenant" if anthropic else "https://chat.invalid/tenant/v1",
-                        "--api-key-env", variable, "--model", model,
-                        *([] if anthropic else ["--effort", "high"]), "-p", "-", "--json"]
-secret = os.environ[variable]
-assert secret == "fixture-named-key" and secret not in str(settings) + str(sys.argv)
+if issuer:
+    from http.client import HTTPConnection
+    from urllib.parse import urlencode, urlsplit
+    assert sys.argv[1:] == ["--provider", "openai-responses", "--model", model,
+                            *([] if action == "default" else ["--effort", "high"]), "-p", "-", "--json"]
+    assert variable not in os.environ and issuer.startswith("http://127.0.0.1:")
+    for name in ("auth.json", "host_id"):
+        assert stat.S_IMODE((profile / name).stat().st_mode) == 0o600
+    assert (profile / "host_id").read_bytes() == b"urn:uuid:fixture\n"
+    data = json.loads((profile / "auth.json").read_text())
+    assert data["active"] == "active-user" and list(data["accounts"]) == ["active-user"]
+    account = data["accounts"]["active-user"]
+    assert account["access_token"] == "first-access" and account["id_token"] == "first-id"
+    secret = account["refresh_token"]
+    assert len(secret) >= 32 and "shared-refresh" not in str(data)
+    port = urlsplit(issuer).port
+    (base / "port").write_text(str(port))
+
+    def request(method="POST", path="/api/accounts/oauth/token", **changes):
+        form = dict(grant_type="refresh_token", refresh_token=secret, client_id="fixture-client", resource="model")
+        conn = HTTPConnection("127.0.0.1", port, timeout=8)
+        conn.request(method, path, urlencode(form | changes), {"Content-Type": "application/x-www-form-urlencoded"})
+        response = conn.getresponse()
+        result = response.status, json.loads(response.read())
+        conn.close()
+        return result
+else:
+    assert sys.argv[1:] == ["--provider", "anthropic" if anthropic else "openai-chat",
+                            "--api-base", "https://messages.invalid/tenant" if anthropic else "https://chat.invalid/tenant/v1",
+                            "--api-key-env", variable, "--model", model,
+                            *([] if anthropic else ["--effort", "high"]), "-p", "-", "--json"]
+    secret = os.environ[variable]
+    assert secret == "fixture-named-key" and secret not in str(settings) + str(sys.argv)
 print("private activity " + secret, file=sys.stderr)
 session = profile / "sessions" / "fresh"
 session.mkdir(parents=True)
@@ -103,7 +160,22 @@ def call(tool, **args):
     return bash("freehand mcp call scope " + tool + " '" + json.dumps(args) + "'")
 
 summary = "complete " + secret
-if action in ("write", "outside", "blocked"):
+if action in ("refresh", "cancel", "logout", "switch"):
+    if action == "refresh":
+        for bad in (dict(refresh_token="wrong"), dict(path="/wrong"), dict(method="GET"),
+                    dict(grant_type="password"), dict(client_id="wrong")):
+            assert request(**bad) == (400, {"error": "invalid_grant"})
+        assert not (base / "status-pid").exists()
+    if action in ("logout", "switch"):
+        assert "fixture content" in call("inspect_path", entry="input.txt")
+        assert request() == (400, {"error": "invalid_grant"})
+        action = "auth"
+    else:
+        status, token = request()
+        assert status == 200 and 3500 <= token.pop("expires_in") <= 3600
+        assert token == dict(access_token="renewed-access", refresh_token=secret, scope="read write", token_type="Bearer")
+        summary += " first-access first-id shared-refresh renewed-access renewed-id rotated-refresh"
+elif action in ("write", "outside", "blocked"):
     call("save_file", entry="outside.txt" if action == "outside" else "ok.txt", text="saved")
     if action == "blocked":
         bash("echo forbidden")
@@ -187,6 +259,9 @@ class FreehandManagedTests(unittest.TestCase):
         (self.previous / "sessions").mkdir(parents=True)
         (self.previous / "sessions/private").write_text("prior history")
         (self.previous / "config.json").write_text('{"hooks":{"post_turn":["false"]}}')
+        self.account = self.base / "account"
+        self.enterContext(patch.object(paths, "FREEHAND_HOME", self.account))
+        self.enterContext(patch.object(paths, "HOST_HOME", self.base))
         self.binary = self.base / "freehand"
         self.binary.write_text(f"#!{sys.executable}\n" + FAKE)
         self.binary.chmod(0o700)
@@ -214,15 +289,14 @@ class FreehandManagedTests(unittest.TestCase):
         self.assertEqual(launch_options.parse_spec("--scout", "freehand@team-a:vendor/id:rev")[0]["effort"], "default")
         with self.assertRaises(AgentBoxError):
             launch_options.parse_spec("--worker", "freehand@team-a:role-model:ultra")
-        with self.assertRaises(provider_runner.ProviderFailure) as caught:
-            provider_runner.preflight(dict(ROUTE, api_provider=""))
-        self.assertEqual((caught.exception.category, caught.exception.stage), ("configuration", "preflight"))
         policy = self.settings.workflow
-        policy.pins["scout"] = launch_options.parse_spec("--scout", "freehand:role-model")
-        with (patch.object(workflow, "usage_snapshot") as usage,
-              self.assertRaisesRegex(provider_runner.ProviderFailure, "named API connection")):
-            workflow.candidates(self.settings, "scout", None)
+        policy.pins["scout"] = launch_options.parse_spec("--scout", "freehand:role-model:high")
+        with patch.object(workflow, "usage_snapshot") as usage:
+            plan = workflow.candidates(self.settings, "scout", None)
         usage.assert_not_called()
+        self.assertNotIn("api_provider", plan)
+        self.assertTrue(plan["scope_required"] and plan["prework_only"])
+        self.assertEqual(plan["effort"], "high")
         policy.pins.clear()
         for role, tier in (("worker", 1), ("scout", None), ("reviewer", 2), ("sync", 3)):
             if tier:
@@ -243,6 +317,126 @@ class FreehandManagedTests(unittest.TestCase):
             "supported_efforts": ["low"], "effort": "default"}
         self.assertTrue(any("not supported" in issue for issue in external_config.validate_connections(self.settings)))
 
+    def sign_in(self, **overrides):
+        self.account.mkdir(exist_ok=True)
+        current = dict(subject="active-user", access_token="first-access", id_token="first-id",
+                       refresh_token="shared-refresh", expires_at=1.0, client_id="fixture-client",
+                       scopes=["read"], plan_usage=True, token_type="Bearer")
+        data = {"active": "active-user", "accounts": {
+            "active-user": current | overrides, "other": {"refresh_token": "another-refresh"}}}
+        (self.account / "auth.json").write_text(json.dumps(data))
+        (self.account / "host_id").write_bytes(b"urn:uuid:fixture\n")
+        (self.account / "config.json").write_text('{"model":"interactive","hooks":{"post_turn":["false"]}}')
+
+    def assert_broker_closed(self):
+        port = int((self.base / "port").read_text())
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+    def test_plan_refresh_keeps_rotation_in_the_shared_store_and_redacts_both_generations(self):
+        """Only an authenticated refresh can run status and return the new access token to the private login."""
+        self.sign_in()
+        provider_runner.preflight(PLAN)
+        self.assertFalse((self.base / "status-pid").exists())
+        diagnostics = {}
+        report = self.launch("scout", "refresh", route=PLAN, diagnostics=diagnostics)
+        self.assertEqual(report, "complete" + " <redacted credential>" * 7)
+        self.assertNotIn("renewed-access", str(diagnostics))
+        auth = json.loads((self.account / "auth.json").read_text())
+        self.assertEqual(auth["accounts"]["active-user"]["refresh_token"], "rotated-refresh")
+        self.assertEqual(auth["accounts"]["other"]["refresh_token"], "another-refresh")
+        self.assert_broker_closed()
+
+    def test_workspace_plan_requires_the_admitted_host_mount_and_honors_default_effort(self):
+        """A box-local account cannot stand in for the selected shared ChatGPT plan."""
+        self.sign_in()
+        with (patch.object(agy, "in_managed_workspace", return_value=True),
+              patch.object(freehand, "BINARY", str(self.binary)),
+              patch.object(freehand, "check_local_mounts") as mounts):
+            with self.assertRaisesRegex(provider_runner.ProviderFailure, "persistent Freehand state"):
+                provider_runner.preflight(PLAN)
+            self.settings._freehand_state_mounted = True
+            result = self.launch("scout", "default", route=dict(PLAN, effort="default", api_provider=""))
+            self.assertEqual(result, "complete <redacted credential>")
+            mounts.assert_called_once_with(require_state=True)
+            self.assert_broker_closed()
+
+    def test_plan_preflight_distinguishes_missing_login_from_unsafe_credentials(self):
+        """Only a missing login permits fallback. Linked, malformed or oversized state needs repair."""
+        def failure(category):
+            with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                provider_runner.preflight(PLAN)
+            self.assertEqual((caught.exception.category, caught.exception.stage), (category, "preflight"))
+
+        failure("authentication")
+        for changes in (dict(plan_usage=False), dict(refresh_token="")):
+            self.sign_in(**changes)
+            failure("authentication")
+        self.sign_in()
+        for filename in ("auth.json", "host_id"):
+            path = self.account / filename
+            original = path.rename(self.base / filename)
+            path.symlink_to(original)
+            failure("configuration")
+            path.unlink()
+            original.rename(path)
+        real = self.account.rename(self.base / "moved")
+        self.account.symlink_to(real)
+        failure("configuration")
+        self.account.unlink()
+        real.rename(self.account)
+        auth = self.account / "auth.json"
+        alias = self.base / "alias"
+        alias.hardlink_to(auth)
+        failure("configuration")
+        alias.unlink()
+        auth.write_text("{" + " " * (1024 * 1024) + "}")
+        failure("configuration")
+        auth.write_text('{"accounts":')
+        failure("configuration")
+        self.assertFalse((self.base / "port").exists())
+
+    def test_missing_plan_falls_back_to_named_billing_with_the_original_scope(self):
+        """Both routing and review preflight keep the same grants when the plan is signed out."""
+        selected = dict(PLAN, fallbacks=[ROUTE])
+        candidate, failures = workflow.managed_review_route(selected)
+        self.assertEqual(failures[0]["category"], "authentication")
+        self.assertEqual(candidate["api_provider"], "team-a")
+        self.assertTrue(candidate["scope_required"] and candidate["prework_only"])
+        result = workflow.execute(self.settings.workflow, selected, "worker", self.repo, "write",
+                                  assignment=self.route["assignment"])
+        self.assertEqual(result["route"]["api_provider"], "team-a")
+        self.assertEqual(result["failures"][0]["stage"], "preflight")
+        self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
+        self.assertFalse((self.base / "port").exists())
+
+    def test_logout_or_account_switch_after_a_tool_stops_fallback(self):
+        """A failed refresh cannot turn completed work into an initial request rejection or change accounts."""
+        for action in ("logout", "switch"):
+            self.sign_in()
+            marker = self.base / action
+            marker.touch()
+            with (self.subTest(action=action), patch.object(workflow, "run", wraps=provider_runner.run) as launch,
+                  self.assertRaises(workflow.ProviderFailures) as caught):
+                workflow.execute(self.settings.workflow, dict(PLAN, fallbacks=[ROUTE]), "scout", self.repo, action)
+            marker.unlink()
+            self.assertEqual(launch.call_count, 1)
+            failure, = caught.exception.failures
+            self.assertEqual((failure["category"], failure["stage"]), ("authentication", "execution"))
+            self.assert_broker_closed()
+
+    def test_runner_signal_closes_the_broker_but_lets_a_started_refresh_finish(self):
+        """A cancelled role must not keep a refresh endpoint, nor cut off a rotation that would sign the login out."""
+        self.sign_in()
+        (self.base / "cancel").write_text(str(os.getpid()))
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            self.launch("scout", "cancel", route=PLAN)
+        self.assertEqual(caught.exception.category, "interrupted")
+        self.assert_broker_closed()
+        refresh = int((self.base / "status-pid").read_text())
+        os.kill(refresh, 0)
+        os.kill(refresh, signal.SIGKILL)
+
     def test_private_launch_uses_selected_flags_and_redacts_the_child_key(self):
         """Both endpoint families must ignore interactive defaults, inherited hooks and the previous session."""
         provider_runner.preflight(self.route)
@@ -259,7 +453,7 @@ class FreehandManagedTests(unittest.TestCase):
             self.assertEqual(freehand_launch.binary_name(), str(self.binary))
             self.assertEqual(self.launch("scout", "anthropic", route=dict(ROUTE, effort="default")),
                              "complete <redacted credential>")
-            mounts.assert_called_once_with()
+            mounts.assert_called_once_with(require_state=False)
 
     def test_mise_resolution_and_version_admission_precede_key_delivery(self):
         """An installer shim sees its own paths only for lookup. Another tool version cannot receive the role."""
