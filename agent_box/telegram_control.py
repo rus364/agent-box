@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 import hashlib
 from html import escape
+import json
 from pathlib import Path
 import re
 import secrets
@@ -17,7 +18,7 @@ import unicodedata
 
 from . import host_podman, sessions
 from .errors import AgentBoxError
-from .notify import SCREEN_BUTTON, inline_keyboard
+from .notify import ASK_PERMISSION, SCREEN_BUTTON, inline_keyboard
 from .notify_service import AGENTS, Turn
 from .screen_image import HEIGHT, WIDTH, render, styled_lines, visible_text
 
@@ -182,6 +183,7 @@ class PendingText:
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
 _RULE = re.compile(r"\s*[─━]{3,}\s*")
 _MENU_FOOTER = re.compile(r"enter (?:to )?(?:select|confirm|submit)|esc to (?:cancel|go back)", re.I)
+_ACTIVE_TURN = re.compile(r"\besc(?:ape)?\s+to\s+(?:interrupt|stop)\b|^\s*[✢✳✶✻✽]\s+.+…", re.I | re.M)
 _MENU = re.compile(
     r"^\s*(?:[❯›>]\s*)?\d+[.)]\s+(?:yes|no|allow|deny)\b|^\s*[❯›>]\s*\d+[.)]\s+"
     rf"|{_MENU_FOOTER.pattern}|do you want to proceed\?"
@@ -197,7 +199,7 @@ def _placeholder(style):
     return style.dim or style.hidden or (red == green == blue and 0x40 <= red <= 0xc0)
 
 
-def input_refusal(agent, screen, raw, value):
+def input_refusal(agent, screen, raw, value, *, require_idle=False):
     """A prompt in the transcript is insufficient evidence of an empty composer."""
     if not screen or not screen.accepts_text:
         return "The pane is unavailable, changing or not accepting input."
@@ -233,6 +235,9 @@ def input_refusal(agent, screen, raw, value):
         return DIALOG
     if row is None:
         return UNSURE
+    # The status can be dimmed above the editor (Codex) or below it (Claude).
+    if require_idle and _ACTIVE_TURN.search("\n".join(visible[max(0, row - 3):])):
+        return "The terminal shows an active turn. Wait for it to finish and check /screen."
     # The last line of a multiline draft can itself be a bare prompt marker.
     if lines[row].lstrip()[1:].strip() or (upper is not None and any(lines[upper + 1:row])):
         return DRAFT
@@ -261,9 +266,52 @@ def input_refusal(agent, screen, raw, value):
 
 
 _OPTION = re.compile(r"(?:[❯›>]\s*)?([0-9]+)[.)]\s+(.+)")
-_PERMISSION = re.compile(r"(?:do you want to |allow |permission (?:required|request)\b)", re.I)
+_PERMISSION = re.compile(
+    r"(?:do you want to (?:allow )?|allow |permission (?:required|request) for )"
+    r"(?:claude to )?(?:(run|use|read|write|edit|create|make this edit to) )?(.+?)\??", re.I,
+)
 _ALLOW_ONCE = {"yes", "allow", "allow once", "yes, allow once"}
 _DENY = {"no", "deny"}
+
+
+def _same_permission(detail, lines):
+    """Require the specific request in the current dialog, never a match in scrollback."""
+    if not lines:
+        return False
+    if detail.startswith(ASK_PERMISSION):
+        tool, args = "AskUserQuestion", {}
+    else:
+        try:
+            encoded_tool, payload = detail.split("\n", 1)
+            tool, args = json.loads(encoded_tool), json.loads(payload)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(tool, str) or not isinstance(args, dict):
+            return False
+    # A tool name alone cannot distinguish two commands or two files.
+    target = args.get("command", args.get("file_path", args.get("path", tool)))
+    if not isinstance(target, str) or not target.strip() or not target.isprintable():
+        return False
+    heading = lines[-1]
+    name = tool.casefold()
+    if heading.casefold() in {"do you want to proceed?", "permission required", "permission request"}:
+        # A different command's description could repeat the old command.
+        # Only accept the request row, with its own optional description.
+        body = lines[:-1]
+        if body and body[-1] == args.get("description"):
+            body.pop()
+        if not body or body[-1] != target:
+            return False
+        return len(body) == 1 or body[-2].casefold() in {name, f"{name} command", f"{name} file"}
+    match = _PERMISSION.fullmatch(heading)
+    if not match or match[2] != target:
+        return False
+    action = (match[1] or "").casefold()
+    if "command" in args:
+        return action in {"", "run"}
+    if "file_path" in args or "path" in args:
+        return action in {"", name} or (name, action) in {("edit", "make this edit to"), ("write", "create")}
+    return action in {"", "use"}
 
 
 def menu_keys(prompt, screen, raw):
@@ -307,9 +355,9 @@ def menu_keys(prompt, screen, raw):
         return keys
     # "Yes, and don't ask again" is a different grant. No can move down one row.
     labels = [row[2].casefold() for row in rows]
-    if (first and _PERMISSION.match(lines[first - 1]) and len(labels) in (2, 3)
-            and labels[0] in _ALLOW_ONCE and labels[-1] in _DENY
-            and not any(label in _ALLOW_ONCE | _DENY for label in labels[1:-1])):
+    if (len(labels) in (2, 3) and labels[0] in _ALLOW_ONCE and labels[-1] in _DENY
+            and not any(label in _ALLOW_ONCE | _DENY for label in labels[1:-1])
+            and _same_permission(prompt.permission_detail, lines[:first])):
         return {"allow": rows[0][1], "deny": rows[-1][1]}
     return {}
 
@@ -813,7 +861,8 @@ class Bot:
             note = PROVIDER_REMOTE
         elif (generation == capture_generation and (entry.codex_endpoint or screen.accepts_text)
               and (entry.turn in (Turn.BUSY, Turn.WAITING) or entry.turn is Turn.UNKNOWN
-                   and (entry.codex_endpoint or not input_refusal(entry.origin.agent, screen, raw, "text")))):
+                   and (entry.codex_endpoint or not input_refusal(entry.origin.agent, screen, raw, "text",
+                                                                   require_idle=True)))):
             single_line = not entry.codex_endpoint and screen.single_line_only
             note = "Reply with text for this session" + (" (one line only)." if single_line else ".")
         message_id = None
@@ -919,6 +968,7 @@ class Bot:
             if generation is None:
                 generation = entry.generation
             for_queue = entry.turn in (Turn.BUSY, Turn.DIALOG)
+            require_idle = entry.turn is Turn.UNKNOWN
             endpoint = entry.codex_endpoint
         if reason:
             self.refuse(source_id, reason)
@@ -926,7 +976,7 @@ class Bot:
         screen, refusal = None, ""
         if not endpoint:
             screen, raw = capture(entry, for_queue=for_queue)
-            refusal = input_refusal(entry.origin.agent, screen, raw, value)
+            refusal = input_refusal(entry.origin.agent, screen, raw, value, require_idle=require_idle)
         with self.service.lock:
             reason = self.blocked_locked(entry, probe_dialog=True)
             if entry.generation != generation:
@@ -1112,8 +1162,11 @@ class Bot:
             if callback:
                 value = prompt.choices[value]
             else:
-                reply = value.strip().casefold()
-                matches = [label for label in prompt.choices.values() if label.strip().casefold() == reply]
+                reply = value.strip()
+                matches = [label for label in prompt.choices.values() if label.strip() == reply]
+                if not matches:
+                    folded = reply.casefold()
+                    matches = [label for label in prompt.choices.values() if label.strip().casefold() == folded]
                 if len(matches) != 1:
                     self.refuse(source_id, "Question dialog open. Tap an option or reply with its exact label.")
                     return

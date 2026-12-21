@@ -33,6 +33,10 @@ EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
 TARGET_PROBE_GRACE = 60
 PROMPT_TIMEOUT = 35
+# The reaper can first see a closed socket after the deadline. Only a normal
+# Claude timeout leaves this byte behind, so a cancelled hook cannot gain menu access.
+HOOK_TIMED_OUT = b"T"
+CLAUDE_MENUS = {"native-question", "native-permission"}
 TERMINAL_PROMPTS = {
     "native-permission": "terminal-permission",
     "native-input": "terminal-input",
@@ -41,7 +45,7 @@ TERMINAL_PROMPTS = {
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
 CODEX_TERMINAL = "Respond in the terminal or the ChatGPT app."
-SILENT_EVENTS = {"started", "stopped", "resumed", CODEX_ENDPOINT}
+SILENT_EVENTS = {"started", "stopped", "resumed", "unsupported-permission", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
@@ -97,6 +101,7 @@ class Prompt:
     choices: dict[str, str] = field(default_factory=dict, repr=False)
     message_id: int | None = None
     resolved: bool = False
+    cancelled: bool = False
     # Only Claude menus with a verified original pane can outlive their hook.
     pane: tuple | None = field(default=None, repr=False)
     question: str = field(default="", repr=False)
@@ -104,7 +109,7 @@ class Prompt:
     prior_question: Prompt | None = field(default=None, repr=False)
 
     def menu_ready(self):
-        return self.pane is not None and time.monotonic() >= self.deadline
+        return self.pane is not None and not self.cancelled and time.monotonic() >= self.deadline
 
     def answerable(self):
         return self.pending() or self.menu_ready()
@@ -116,15 +121,16 @@ class Prompt:
                 and (self.queued or self.answerable()))
 
     def pending(self):
-        if time.monotonic() >= self.deadline:
+        if self.cancelled or self.peer.fileno() < 0:
             return False
         try:
             self.peer.setblocking(False)
-            self.peer.recv(1, socket.MSG_PEEK)
+            marker = self.peer.recv(1, socket.MSG_PEEK)
         except BlockingIOError:
-            return True
+            return time.monotonic() < self.deadline
         except OSError:
-            pass
+            marker = b""
+        self.cancelled = marker != HOOK_TIMED_OUT or time.monotonic() < self.deadline
         return False
 
     def finish(self, response=None):
@@ -181,7 +187,12 @@ def submit_prompt(route, kind, detail, *, agent="claude", client=None):
             if client.recv(1) == b"1":
                 client.settimeout(PROMPT_TIMEOUT)
                 with client.makefile("rb") as stream:
-                    result = json.loads(stream.readline(CONTROL_LIMIT))
+                    try:
+                        result = json.loads(stream.readline(CONTROL_LIMIT))
+                    except TimeoutError:
+                        if agent == "claude" and kind in CLAUDE_MENUS:
+                            client.sendall(HOOK_TIMED_OUT)
+                        return None
                     return result if isinstance(result, str) else None
     except (OSError, ValueError, RecursionError):
         pass
@@ -484,8 +495,8 @@ class Service:
                             if not (controlled and private_codex):
                                 continue
                             entry.prompt_overlap = False
-                        # The queued native notice already covers its companion dialog,
-                        # even if the hook times out before the sender can reach it.
+                        # A companion has no request ID. Suppress the duplicate notice,
+                        # but any later menu answer still needs the original request on screen.
                         if controlled and entry.prompt and entry.prompt.covers(kind):
                             peer.sendall(b"1")
                             continue
@@ -530,12 +541,14 @@ class Service:
                             elif kind == "native-question" and not choices:
                                 kind = "terminal-question"
                             else:
+                                deadline = time.monotonic() + PROMPT_TIMEOUT
                                 peer.sendall(b"1")
-                                prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT,
-                                                choices=choices, prior_question=prior)
+                                prompt = Prompt(peer.dup(), kind, deadline, choices=choices, prior_question=prior)
                                 if question:
                                     prompt.question = question
                                     prompt.permission_detail = ASK_PERMISSION + detail
+                                elif agent == "claude" and kind == "native-permission":
+                                    prompt.permission_detail = detail
                         try:
                             self.deliveries.put_nowait(
                                 (entry, agent, kind, detail, display_project, entry.generation, prompt)
@@ -602,7 +615,7 @@ class Service:
                 receipt = Receipt(entry, generation, prompt=prompt)
                 if (fields and bot and bot.connected and bot.has_entry_locked(entry) and receipt.current_prompt()):
                     if (entry.origin.agent == "claude" and entry.turn is Turn.DIALOG
-                            and kind in ("native-permission", "native-question")):
+                            and kind in CLAUDE_MENUS):
                         prompt.pane = pane_identity(fields)
                     if prompt.answerable():
                         return lambda message_id: bot.remember(message_id, receipt, notice=True)
@@ -625,11 +638,13 @@ class Service:
                     prompt = entry.prompt
                     if not prompt or prompt.peer.fileno() < 0:
                         continue
-                    # A hook that disconnected early was cancelled. It must never
-                    # acquire menu access just because its deadline later passes.
-                    if time.monotonic() >= prompt.deadline or prompt.pane and not prompt.pending():
+                    # Codex reports local resolutions separately. Claude can cancel
+                    # while its notice is still queued and has no assigned pane.
+                    if entry.origin.agent != "claude" and time.monotonic() < prompt.deadline:
+                        continue
+                    if not prompt.pending():
                         prompt.finish()
-                        if not prompt.menu_ready() and (prompt.pane or not prompt.queued):
+                        if prompt.cancelled or (not prompt.menu_ready() and not prompt.queued):
                             entry.prompt = None
             cache = {}
             for token, entry in registrations:

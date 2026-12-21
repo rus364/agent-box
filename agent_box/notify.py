@@ -758,6 +758,21 @@ def _claude_question(route, tool_input):
         }}))
 
 
+def _claude_permission_detail(obj):
+    tool, tool_input = obj.get("tool_name"), obj.get("tool_input")
+    if not isinstance(tool, str) or not tool or not isinstance(tool_input, dict):
+        return ""
+    if tool == "AskUserQuestion":
+        questions = tool_input.get("questions")
+        if not isinstance(questions, list) or not questions:
+            return ""
+        parts = [question_notice(question, permission=True)[0] for question in questions]
+        detail = ASK_PERMISSION + "\n\n".join(parts)
+        return detail if all(parts) and len(detail) <= NOTICE_DETAIL_LIMIT else ""
+    detail = json.dumps(tool) + "\n" + json.dumps(tool_input)
+    return detail if len(detail) <= 900 else ""
+
+
 def _claude_prompt(event, obj):
     route = notify_service.route_environment(os.environ)
     if not route or route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX):
@@ -766,22 +781,13 @@ def _claude_prompt(event, obj):
         if obj.get("tool_name") == "AskUserQuestion":
             _claude_question(route, obj.get("tool_input"))
         return
-    limit = 900
     if event == "PermissionRequest":
-        tool = obj.get("tool_name")
-        if not isinstance(tool, str) or not tool or not isinstance(obj.get("tool_input"), dict):
+        detail = _claude_permission_detail(obj)
+        if not detail:
+            # Retire any previous buttons before the generic permission_prompt
+            # notification arrives, without sending a partial request.
+            notify_service.submit(route, "claude", "unsupported-permission", "")
             return
-        if tool == "AskUserQuestion":
-            questions = obj["tool_input"].get("questions")
-            if not isinstance(questions, list) or not questions:
-                return
-            parts = [question_notice(question, permission=True)[0] for question in questions]
-            if not all(parts):
-                return
-            detail = ASK_PERMISSION + "\n\n".join(parts)
-            limit = NOTICE_DETAIL_LIMIT
-        else:
-            detail = json.dumps(tool) + "\n" + json.dumps(obj["tool_input"])
         field = ""
         kind = "native-permission"
     else:
@@ -799,9 +805,9 @@ def _claude_prompt(event, obj):
                 or spec.keys() - {"type", "title", "description"}):
             return
         detail = message + "\n" + field + " " + json.dumps(spec, ensure_ascii=False)
+        if len(detail) > 900:
+            return
         kind = "native-input"
-    if len(detail) > limit:
-        return
     result = notify_service.submit_prompt(route, kind, detail)
     if kind == "native-permission" and result in ("allow", "deny"):
         output = {"decision": {"behavior": result}}
