@@ -183,6 +183,9 @@ _MENU = re.compile(
 )
 
 
+_FRAME = "❯›>─━"
+
+
 def _placeholder(style):
     red, green, blue = style.fg
     return style.dim or style.hidden or (red == green == blue and 0x40 <= red <= 0xc0)
@@ -197,7 +200,8 @@ def input_refusal(agent, screen, raw, value):
     visible = visible_text(raw).rstrip().split("\n")
     # Faint or grey text in a composer is a placeholder, not a draft: Codex dims
     # "Ask Codex to do anything", Antigravity and MiniMax draw theirs in grey.
-    lines = "\n".join("".join(" " if _placeholder(style) else char for char, style in cells).rstrip()
+    # Busy Claude greys its own prompt and rules; those still frame the editor.
+    lines = "\n".join("".join(" " if _placeholder(style) and char not in _FRAME else char for char, style in cells).rstrip()
                       for cells in styled_lines(raw)).rstrip().split("\n")
     markers = tuple(_PROMPTS.get(agent, ""))
     # Claude draws its prompt and rules from the first column and indents draft

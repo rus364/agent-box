@@ -1017,6 +1017,13 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(control.input_refusal("codex", screen, idle, "hello"), "")
         self.assertIn("draft", control.input_refusal("codex", screen, typed, "hello"))
 
+    def test_a_busy_claude_with_a_grey_prompt_still_shows_an_empty_editor(self):
+        """Claude greys its prompt and rules while working; blanking them refused every queued follow-up."""
+        rule = "\x1b[38;2;128;128;128m" + "─" * 20 + "\x1b[39m\n"
+        busy = ("✶ Baking…\n" + rule + "\x1b[38;2;168;168;168m❯\xa0\x1b[39m\n" + rule
+                + "  status\n  auto mode on · esc to interrupt").encode()
+        self.assertEqual(control.input_refusal("claude", self.screen(cursor_y="2"), busy, "hello"), "")
+
     def test_grey_placeholders_and_labelled_rules_leave_an_idle_composer_empty(self):
         """Live Antigravity and MiniMax panes draw placeholders and rules in grey; reading them as drafts refused every message."""
         rule = "\x1b[90m" + "─" * 20 + "\x1b[39m\n"
