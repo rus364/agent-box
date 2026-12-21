@@ -201,7 +201,8 @@ def _placeholder(style):
 
 
 _FREEHAND_RULE = re.compile(r"\s*[-─━╌╍┄┅┈┉]{3,}\s*")
-_FREEHAND_FOOTER = re.compile(r"\s*\S.*? · \S+\s+\? for shortcuts\s+context\s+[\u2500-\u259f]+\s*\d+%\s*")
+# A new session shows no context meter until its first turn.
+_FREEHAND_FOOTER = re.compile(r"\s*\S.*? · \S+\s+\? for shortcuts(?:\s+context\s+[\u2500-\u259f]+\s*\d+%)?\s*")
 
 
 def _freehand_refusal(screen, lines):

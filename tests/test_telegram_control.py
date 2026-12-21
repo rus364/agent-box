@@ -600,7 +600,9 @@ class TelegramControlTests(unittest.TestCase):
         screen = self.screen(cursor_y="2", cursor_x="2", pane_width="80", pane_height="5")
         raw = ("╰─ ✓ Worked for 1s\n" + "─" * 76 + "\n› Ask anything · / commands · @ files\n"
                + "─" * 76 + "\n  deepseek-chat · high   ? for shortcuts   context ━━━ 1%").encode()
-        initial = raw.replace("╰─ ✓ Worked for 1s".encode(), b"")
+        # A new session has no context meter in its footer yet.
+        initial = raw.replace("╰─ ✓ Worked for 1s".encode(), b"").replace("   context ━━━ 1%".encode(), b"")
+        self.assertNotIn(b"context", initial)
         with mock.patch.object(control, "capture", return_value=(screen, initial)) as capture:
             self.handle("/screen")
             self.assertIn("Reply with text", self.assert_photo(initial, screen))
