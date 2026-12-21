@@ -227,6 +227,19 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
                 with self.assertRaisesRegex(AgentBoxError, "agent-box ext team-a freehand --resume " + SESSION_ID):
                     self.prepare_named(*args, name="team_a")
 
+    def test_named_resume_keeps_the_session_model_unless_one_is_given(self):
+        """Freehand applies --model to a resumed session; a connection default would switch it silently."""
+        self.named()
+        self.session()
+        for args in (["--resume", SESSION_ID], ["-c"]):
+            with self.subTest(args=args), contextlib.chdir(self.workspace.cwd):
+                resumed, _ = self.prepare_named(*args)
+                self.assertNotIn("--model", resumed)
+        new, _ = self.prepare_named()
+        self.assertIn("--model", new)
+        chosen, _ = self.prepare_named("--model", "other-model", "--resume", SESSION_ID)
+        self.assertEqual(chosen[chosen.index("--model") + 1], "other-model")
+
     def test_named_resume_checks_the_saved_route_even_when_the_key_name_matches(self):
         """Freehand ignores launch provider and URL overrides on resume, so stale settings must fail early."""
         lab = self.named()

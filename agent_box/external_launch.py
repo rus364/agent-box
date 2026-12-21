@@ -349,7 +349,11 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         variable = freehand.bind_key(config, name, env)
         if private_names is not None:
             private_names.add(variable)
-        flags = ['--provider', endpoint.provider, '--api-base', endpoint.url, '--api-key-env', variable, '--model', model]
+        flags = ['--provider', endpoint.provider, '--api-base', endpoint.url, '--api-key-env', variable]
+        # Freehand applies --model to a resumed session, so a default would
+        # silently switch the conversation's model.
+        if call.resume is None or explicit_model or managed:
+            flags.extend(['--model', model])
         if effort:
             flags.extend(['--effort', effort])
         return [command[0], *flags, *freehand.resume_arguments(call, name=name, route=endpoint)], env
@@ -524,7 +528,7 @@ def main(args):
         command, env = prepare(command, name, cli, config, temp, os.environ, terminal=sys.stdout.isatty())
         if cli == 'freehand':
             provider = command[command.index('--provider') + 1]
-            model = command[command.index('--model') + 1]
+            model = command[command.index('--model') + 1] if '--model' in command else "kept from the session"
             print(f"agent-box: Freehand {provider} · model {model} · "
                   f"billing: connection {name} (metered or plan key, quota unknown)", file=sys.stderr)
         if no_daemon and cli == 'codex':
