@@ -248,8 +248,8 @@ class TelegramControlTests(unittest.TestCase):
                 self.bot.selected = selected
                 for value, hint in (
                     ("/send", "reserved"),
-                    ("/allow", "reply to the Claude permission notice"),
-                    ("/deny", "reply to the Claude permission notice"),
+                    ("/allow", "reply to the permission notice"),
+                    ("/deny", "reply to the permission notice"),
                     ("/select", "/select ID"), ("/select bad", "unavailable"),
                     ("/status extra", "without arguments"), ("/screen extra", "without arguments"),
                     ("/help extra", "without arguments"), ("/unknown", "Unknown command"),
@@ -1430,6 +1430,115 @@ class TelegramControlTests(unittest.TestCase):
                                   executable="/podman" if container else "/tmux")
         self.one.codex_endpoint = "/tmp/ab-rc-test/server.sock"
         self.bot.selected = self.one
+
+    def codex_prompt(self, route, detail="make check", *, during_send=None):
+        client = self.enterContext(socket.socket(socket.AF_UNIX))
+        client.settimeout(2)
+        client.connect(route[notify_service.SOCKET_ENV])
+        client.sendall(json.dumps([route[notify_service.ROUTE_ENV], "codex", "native-permission", detail]).encode()
+                       + b"\n")
+        self.assertEqual(client.recv(1), b"1")
+        job = self.service.deliveries.get(timeout=2)
+        self.service.deliveries.task_done()
+        self.service.deliveries.put(job)
+        self.service.deliveries.put(None)
+        with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields),
+              mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}},
+                                side_effect=during_send) as api):
+            self.service.send_events()
+        return client, api.call_args.args[2]
+
+    def test_codex_permissions_require_the_sessions_own_private_endpoint(self):
+        """A grant for local input, an inherited route or another agent must never authorize an approval."""
+        route = self.event_route()
+        self.bot.connected = True
+        self.one.origin = replace(self.one.origin, agent="codex", provider_remote=True)
+
+        def refused(grant, agent, kind):
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(2)
+                client.connect(grant[notify_service.SOCKET_ENV])
+                client.sendall(json.dumps([grant[notify_service.ROUTE_ENV], agent, kind, "check"]).encode() + b"\n")
+                self.assertEqual(client.recv(1), b"")
+                self.assertTrue(self.service.deliveries.empty())
+                self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
+
+        refused(route, "codex", "native-permission")
+        notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, "/tmp/ab-rc-test/server.sock")
+        refused(notify_service.route_environment(route, inherited=True), "codex", "native-permission")
+        refused(route, "claude", "native-permission")
+        refused(route, "codex", "native-input")
+        self.bot.selected = self.one
+        self.advance("started")
+        self.handle("queued before approval")
+        self.assertIsNotNone(self.one.queued)
+        client, notice = self.codex_prompt(route)
+        self.assertIn("Codex", notice["text"])
+        self.assertNotIn("Claude", notice["text"])
+        self.assertIn("make check", notice["text"])
+        self.assertEqual(notice["reply_markup"], notify.inline_keyboard(("Screen", "screen"), ("Allow", "allow"),
+                                                                        ("Deny", "deny")))
+        self.assertIsNone(self.one.queued)
+        self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
+        with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
+            self.handle("/allow", reply=88)
+        self.assertEqual(json.loads(client.recv(1024)), "allow")
+        self.assertIs(self.one.turn, notify_service.Turn.BUSY)
+        self.assertIn("sent to Codex", self.requests("sendMessage")[-1]["text"])
+        self.drain()
+        self.assertIn(control.DIALOG, self.requests("editMessageText")[-1]["text"])
+
+    def test_codex_offers_only_available_decisions(self):
+        """A forged button or typed reply cannot turn a decline-only prompt into an approval."""
+        self.codex_session()
+        route = self.event_route()
+        self.bot.connected = True
+        client, notice = self.codex_prompt(route, {"detail": "make check", "action": "deny"})
+        self.assertEqual(notice["reply_markup"], notify.inline_keyboard(("Screen", "screen"), ("Deny", "deny")))
+        self.assertNotIn("/allow", notice["text"])
+        with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
+            self.press("allow", 88)
+            self.handle("/allow", reply=88)
+            self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
+            self.press("deny", 88)
+        self.assertEqual(json.loads(client.recv(1024)), "deny")
+
+    def test_codex_local_answer_retires_buttons_and_resumes_queueing(self):
+        """A terminal answer can race the Telegram upload but must leave no actionable permission behind."""
+        self.codex_session()
+        route = self.event_route()
+        self.bot.connected = True
+
+        def resolve(*args, **kwargs):
+            notify_service.submit(route, "codex", "resumed", "")
+            return {"result": {"message_id": 88}}
+
+        for during_send, stopped in ((None, False), (resolve, False), (None, True)):
+            with self.subTest(in_flight=bool(during_send), stopped=stopped):
+                self.api.reset_mock()
+                self.advance("started")
+                client, _ = self.codex_prompt(route, during_send=during_send)
+                if stopped:
+                    notify_service.submit(route, "codex", "finished", "")
+                if not during_send:
+                    resolve()
+                self.assertEqual(client.recv(1), b"")
+                self.assertIsNone(self.one.prompt)
+                expected = notify_service.Turn.WAITING if stopped else notify_service.Turn.BUSY
+                self.assertIs(self.one.turn, expected)
+                self.drain()
+                edit, = self.requests("editMessageText")
+                self.assertEqual(edit["message_id"], 88)
+                self.assertIn("Answered in the terminal", edit["text"])
+                self.assertEqual(edit["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
+                self.press("allow", 88)
+                self.assertIn("expired", self.requests("sendMessage")[-1]["text"])
+                if stopped:
+                    continue
+                self.handle("follow-up")
+                self.assertIsNotNone(self.one.queued)
+                self.press("cancel", 71)
+                self.drain()
 
     def test_codex_screen_reply_uses_host_or_box_launcher_with_stdin_only(self):
         """A private turn bypasses the composer and paste limits even when the visible pane is attached."""

@@ -76,10 +76,17 @@ With [Telegram session control](telegram.md#session-control) enabled, a
 tmux session can receive follow-up text through this private app-server
 while attached or detached. The host service connects over the session's
 Unix socket, running the client inside the box for workspace sessions.
-It starts a turn only when exactly one thread is loaded and idle with no
-active flags. Starting a turn on a busy thread would interrupt it, so the
+It starts a turn only when it finds one loaded user conversation, idle with
+no active flags. Starting a turn on a busy thread would interrupt it, so the
 bot holds one message until the turn ends. Tap **Cancel** to withdraw it.
-Answer approvals in the terminal or the ChatGPT app.
+
+The launcher subscribes to that conversation on the private server. When
+Codex routes approvals to you, Telegram can offer **Allow** and **Deny** for
+command and file-change requests with those one-time decisions. You can
+still answer in the terminal or the ChatGPT app. Use either for other
+requests and for approvals that time out in Telegram. With
+`approvals_reviewer = "auto_review"`, Codex handles approvals without
+sending them to Telegram.
 
 For first-time pairing on a slow connection, run
 `agent-box --remote-control codex` in a workspace or

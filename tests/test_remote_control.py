@@ -624,10 +624,13 @@ def response(message, connection_id=None):
         assert message['params'] == {}
         result = thread_fixture().get('loaded', {'data': ['tui']})
     elif method == 'thread/read':
-        event('thread_read', params=message['params'])
+        event('thread_read', params=message['params'], connection_id=connection_id)
         thread_id = message['params']['threadId']
         extra = {'ephemeral': True, 'threadSource': 'thread_title'} if thread_id == 'title' else {}
         result = {'thread': {'id': thread_id, 'status': thread_fixture().get('status', {'type': 'idle'}), **extra}}
+    elif method == 'thread/resume':
+        event('subscribed', params=message['params'], connection_id=connection_id)
+        result = {'thread': {'id': message['params']['threadId']}}
     elif method == 'turn/start':
         params = message['params']
         event('turn_request', params=params)
@@ -640,6 +643,11 @@ def response(message, connection_id=None):
         result = {'turn': {'id': 'turn-1', 'status': 'inProgress'}}
     else: return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
     return {'id':message['id'], 'result':result}
+
+def send_message(connection, message):
+    payload = json.dumps(message).encode()
+    length = bytes([len(payload)]) if len(payload)<126 else b'\x7e'+len(payload).to_bytes(2,'big')
+    connection.sendall(b'\x81'+length+payload)
 
 def serve_connection(connection, connection_id):
     probe_release = os.environ.get('RC_TEST_PROBE_RELEASE_FILE')
@@ -663,15 +671,25 @@ def serve_connection(connection, connection_id):
                 mask = stream.read(4)
                 data = bytes(value ^ mask[index%4] for index,value in enumerate(stream.read(size)))
                 message = json.loads(data)
+                if 'method' not in message:
+                    event('approval_reply', reply=message)
+                    continue
                 result = response(message, connection_id)
                 if result is None:
                     continue
                 if connection_id == 1 and probe_release and message['method'] == probe_method:
                     while not Path(probe_release).exists():
                         time.sleep(.02)
-                payload = json.dumps(result).encode()
-                length = bytes([len(payload)]) if len(payload)<126 else b'\x7e'+len(payload).to_bytes(2,'big')
-                connection.sendall(b'\x81'+length+payload)
+                send_message(connection, result)
+                if message['method'] == 'thread/resume':
+                    fixture = thread_fixture()
+                    for request in fixture.get('requests', []):
+                        send_message(connection, request)
+                    if 'later' in fixture:
+                        while not (home / 'release-approval').exists():
+                            time.sleep(.01)
+                        for request in fixture['later']:
+                            send_message(connection, request)
     except (BrokenPipeError, ConnectionResetError):
         pass
 
@@ -868,17 +886,148 @@ class CodexLifecycleTests(unittest.TestCase):
         with service.lock:
             service.advance_locked(entry, 'started')
         bot.accept_text(entry, value, 6)
-        self.assertFalse(any(e['kind'] == 'thread_read' for e in self.events()))
+        subscriber = self.wait_event('subscribed')['connection_id']
+        self.assertFalse(any(e['kind'] == 'thread_read' and e['connection_id'] != subscriber for e in self.events()))
         with service.lock:
             service.advance_locked(entry, 'finished')
             service.advance_locked(entry, 'finished')
         service.text_jobs.put(None)
         service.send_texts()
-        self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'thread_read'], [{'threadId': 'tui'}])
+        self.assertEqual([e['params'] for e in self.events()
+                          if e['kind'] == 'thread_read' and e['connection_id'] != subscriber], [{'threadId': 'tui'}])
         self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'turn_request'],
                          [{'threadId': 'tui', 'input': [{'type': 'text', 'text': value}]}])
         self.assertIs(entry.turn, notify_service.Turn.BUSY)
         self.assertEqual(api.call_args.args[2]['text'], 'Delivered.')
+
+    def approval(self, key, method='item/commandExecution/requestApproval', **params):
+        return {'id': key, 'method': method, 'params': {
+            'threadId': 'tui', 'turnId': 'turn', 'itemId': 'item', 'reason': 'Check the project',
+            'command': 'make check', 'cwd': '/workspace', 'availableDecisions': ['accept', 'decline'], **params,
+        }}
+
+    def approval_session(self, requests, *, later=None):
+        fixture = {'loaded': {'data': ['title', 'tui']}, 'requests': requests}
+        if later:
+            fixture['later'] = later
+        (self.home / 'thread.json').write_text(json.dumps(fixture))
+        self.listener = self.enterContext(notify_service._listener(self.home / 'notify.sock', socket.SOCK_STREAM))
+        self.listener.settimeout(8)
+        self.launch(RC_TEST_WAIT='1', AGENT_BOX_NOTIFY_ROUTE='a' * 64,
+                    AGENT_BOX_NOTIFY_SOCKET=self.listener.getsockname())
+        endpoint, path = self.notification(notify_service.CODEX_ENDPOINT)
+        endpoint.close()
+        self.assertEqual(path, self.wait_event('server')['path'])
+        self.assertEqual(self.wait_event('subscribed')['params'], {'threadId': 'tui', 'excludeTurns': True})
+
+    def notification(self, kind):
+        peer = self.enterContext(self.listener.accept()[0])
+        event = notify_service._read_event(peer)
+        self.assertEqual(event[:3], ['a' * 64, 'codex', kind])
+        peer.sendall(b'1')
+        peer.settimeout(3)
+        return peer, event[3]
+
+    def decide(self, key, decision, expected):
+        peer, detail = self.notification('native-permission')
+        peer.sendall(json.dumps(decision).encode() + b'\n')
+        self.assertEqual(self.wait_event('approval_reply')['reply'], {'id': key, 'result': {'decision': expected}})
+        return detail
+
+    def test_codex_command_approval_accepts_only_the_telegram_decision(self):
+        """The original server request ID and a one-time decision keep the grant scoped to one command."""
+        self.approval_session([self.approval(0, reason='Check the project ' * 100)])
+        detail = self.decide(0, 'allow', 'accept')
+        self.assertIn('make check', detail)
+        self.assertIn('/workspace', detail)
+        self.assertIn('Check the project', detail)
+        self.assertLessEqual(len(detail), 900)
+
+    def test_codex_command_denial_declines_without_canceling_the_turn(self):
+        """Deny must decline this request, leaving the rest of the turn to Codex."""
+        self.approval_session([
+            self.approval('request-2'),
+            {'method': 'serverRequest/resolved', 'params': {'threadId': 'tui', 'requestId': 'other'}},
+            {'method': 'turn/completed', 'params': {'threadId': 'tui', 'turn': {'id': 'older'}}},
+            {'method': 'thread/status/changed', 'params': {'threadId': 'phone', 'status': {'type': 'idle'}}},
+            {'method': 'thread/status/changed', 'params': {
+                'threadId': 'tui', 'status': {'type': 'active', 'activeFlags': ['waitingOnApproval']},
+            }},
+        ])
+        self.decide('request-2', 'deny', 'decline')
+
+    def test_codex_file_approval_names_the_changed_paths_without_forwarding_the_patch(self):
+        """The file item supplies paths when the approval itself only carries a reason."""
+        started = {'method': 'item/started', 'params': {'threadId': 'tui', 'turnId': 'turn', 'item': {
+            'type': 'fileChange', 'id': 'item', 'changes': [{'path': 'notes.txt', 'diff': 'private contents'}],
+        }}}
+        self.approval_session([started, self.approval(3, 'item/fileChange/requestApproval', command=None)])
+        detail = self.decide(3, 'allow', 'accept')
+        self.assertIn('notes.txt', detail)
+        self.assertIn('Check the project', detail)
+        self.assertNotIn('private contents', detail)
+
+    def test_codex_missing_decision_leaves_the_dialog_to_the_tui(self):
+        """Closing the prompt socket must never synthesize a denial or stop the subscriber."""
+        self.approval_session([self.approval(4)], later=[self.approval(5, itemId='next', availableDecisions=['decline'])])
+        peer, _ = self.notification('native-permission')
+        peer.close()
+        (self.home / 'release-approval').touch()
+        detail = self.decide(5, 'deny', 'decline')
+        self.assertEqual(detail['action'], 'deny')
+        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [5])
+
+    def assert_local_resolution(self, method, **params):
+        completed = {'method': method, 'params': {'threadId': 'tui', **params}}
+        self.approval_session([self.approval(6)], later=[completed, self.approval(7, turnId='new', itemId='next')])
+        peer, _ = self.notification('native-permission')
+        (self.home / 'release-approval').touch()
+        self.assertEqual(peer.recv(1), b'')
+        with self.assertRaises(OSError):
+            peer.sendall(b'"allow"\n')
+        resumed, _ = self.notification('resumed')
+        resumed.close()
+        self.decide(7, 'deny', 'decline')
+        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
+
+    def test_codex_terminal_resolution_cancels_the_prompt_before_a_late_answer(self):
+        """The reader must see a local answer while Telegram waits and leave only the next request live."""
+        self.assert_local_resolution('serverRequest/resolved', requestId=6)
+
+    def test_codex_completed_item_cancels_its_pending_approval(self):
+        """An item that already ran in the terminal must never get a second decision."""
+        self.assert_local_resolution('item/completed', turnId='turn', item={'id': 'item'})
+
+    def test_codex_completed_turn_retires_its_approvals(self):
+        """A turn can end before an individual resolution reaches the subscriber."""
+        self.assert_local_resolution('turn/completed', turn={'id': 'turn'})
+
+    def test_codex_cleared_approval_flag_retires_the_dialog(self):
+        """A thread that resumed work no longer has an approval to answer."""
+        self.assert_local_resolution('thread/status/changed', status={'type': 'active', 'activeFlags': []})
+
+    def test_codex_unsupported_requests_and_other_threads_stay_local(self):
+        """Neither unfamiliar dialogs nor session-wide grants may borrow an Allow button."""
+        requests = [self.approval(index, method) for index, method in enumerate((
+            'item/permissions/requestApproval', 'item/tool/requestUserInput', 'mcpServer/elicitation/request',
+        ))]
+        requests.extend([self.approval(3, availableDecisions=['acceptForSession', 'cancel']),
+                         self.approval(4, threadId='phone'), self.approval(5, availableDecisions=None),
+                         self.approval(6, command='ok ' + 'x' * 900 + ' && hidden'),
+                         self.approval(7, command='only this request')])
+        self.approval_session(requests)
+        self.assertIn('only this request', self.decide(7, 'allow', 'accept'))
+        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
+
+    def test_codex_without_own_route_never_subscribes_to_approvals(self):
+        """Neither a plain launch nor a nested one may expose dialogs on another session's grant."""
+        for route in ({}, {'AGENT_BOX_NOTIFY_ROUTE': 'a' * 64 + notify_service.INHERITED_ROUTE_SUFFIX,
+                           'AGENT_BOX_NOTIFY_SOCKET': str(self.home / 'missing.sock')}):
+            with self.subTest(route=route):
+                process = self.launch(RC_TEST_TURN_INPUT='local turn', **route)
+                self.assertEqual(process.wait(timeout=10), 23)
+                self.assertFalse(any(e['kind'] in ('thread_read', 'subscribed') for e in self.events()))
+        self.assertEqual(len([e for e in self.events() if e['kind'] == 'turn_done']), 2)
 
     def test_codex_turn_refuses_ambiguous_active_or_blocked_threads(self):
         """An incomplete thread list or active thread must never let Telegram supersede a turn."""

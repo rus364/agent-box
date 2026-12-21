@@ -93,6 +93,8 @@ class Prompt:
     deadline: float
     queued: bool = True
     choices: dict[str, str] = field(default_factory=dict, repr=False)
+    message_id: int | None = None
+    resolved: bool = False
 
     def pending(self):
         if time.monotonic() >= self.deadline:
@@ -150,13 +152,13 @@ def submit(route, agent, kind, detail, *, display_project=""):
         pass
 
 
-def submit_prompt(route, kind, detail):
-    """Wait only when the host accepted this exact native hook request."""
+def submit_prompt(route, kind, detail, *, agent="claude", client=None):
+    """A subscriber can shut down the prompt socket if another client answers first."""
     try:
-        with socket.socket(socket.AF_UNIX) as client:
+        with (client or socket.socket(socket.AF_UNIX)) as client:
             client.settimeout(0.5)
             client.connect(route[SOCKET_ENV])
-            client.sendall(json.dumps([route[ROUTE_ENV], "claude", kind, detail]).encode() + b"\n")
+            client.sendall(json.dumps([route[ROUTE_ENV], agent, kind, detail]).encode() + b"\n")
             if client.recv(1) == b"1":
                 client.settimeout(PROMPT_TIMEOUT)
                 with client.makefile("rb") as stream:
@@ -410,13 +412,17 @@ class Service:
                 token, agent, kind, detail, *project = event
                 if agent not in AGENTS or (kind not in SILENT_EVENTS and kind not in NOTICE_KINDS):
                     continue
-                if kind == "resumed" and agent != "agy":
-                    continue
-                options = ()
+                choices = {}
                 if kind == "native-question":
                     if not isinstance(detail, dict):
                         continue
                     detail, options = question_notice(detail)
+                    choices = {f"choice:{i}": label for i, label in enumerate(options)}
+                elif agent == "codex" and kind == "native-permission" and isinstance(detail, dict):
+                    action, detail = detail.get("action"), detail.get("detail")
+                    if action not in ("allow", "deny") or not isinstance(detail, str):
+                        continue
+                    choices = {action: action.title()}
                 elif not isinstance(detail, str):
                     continue
                 registered_token = token.removesuffix(INHERITED_ROUTE_SUFFIX)
@@ -445,8 +451,14 @@ class Service:
                                 display_project = label
                         native = kind in TERMINAL_PROMPTS
                         controlled = entry.control_marker and entry.origin.target
-                        if native and not (controlled and entry.origin.agent == agent == "claude"):
+                        private_codex = agent == "codex" and entry.codex_endpoint
+                        permission = private_codex and kind == "native-permission"
+                        if native and not (controlled and (agent == "claude" or permission)):
                             continue
+                        if kind == "resumed" and agent != "agy":
+                            if not (controlled and private_codex):
+                                continue
+                            entry.prompt_overlap = False
                         # The queued native notice already covers its companion dialog,
                         # even if the hook times out before the sender can reach it.
                         if (controlled and entry.prompt and (entry.prompt.queued or entry.prompt.pending())
@@ -459,6 +471,11 @@ class Service:
                         if controlled:
                             self.advance_locked(entry, kind)
                         if controlled and entry.prompt:
+                            # The Stop hook can beat the subscriber's resolution notice.
+                            if private_codex and (kind == "resumed" or kind in COMPLETIONS):
+                                entry.prompt.resolved = True
+                                if bot := self.bots.get(entry.credentials[0]):
+                                    bot.resolved_locked(entry, entry.prompt)
                             overlap = native and entry.prompt.pending()
                             entry.prompt.finish()
                             entry.prompt = None
@@ -475,13 +492,12 @@ class Service:
                         if kind in SILENT_EVENTS:
                             peer.sendall(b"1")
                             continue
-                        if kind == "native-question" and not options:
+                        if kind == "native-question" and not choices:
                             # Queue a Screen notice, but close the hook socket without
                             # acknowledging a wait so Claude can open its menu now.
                             kind = "terminal-question"
                         elif native:
                             peer.sendall(b"1")
-                            choices = {f"choice:{i}": label for i, label in enumerate(options)}
                             prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT, choices=choices)
                         try:
                             self.deliveries.put_nowait(
@@ -509,6 +525,8 @@ class Service:
                 with suppress(OSError, ValueError, RecursionError):
                     can_reply = control and entry.control_marker and entry.origin.target
                     receipt = self.notice_receipt(entry, kind, *control) if can_reply else None
+                    if prompt and prompt.resolved:
+                        continue
                     if kind in TERMINAL_PROMPTS and receipt is None:
                         kind = TERMINAL_PROMPTS[kind]
                         if can_reply:
@@ -516,7 +534,7 @@ class Service:
                     self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials,
                                  proxy=entry.proxy, display_project=display_project,
                                  **({"receipt": receipt} if receipt else {}),
-                                 **({"choices": prompt.choices} if kind == "native-question" else {}))
+                                 **({"choices": prompt.choices} if kind in TERMINAL_PROMPTS and prompt.choices else {}))
             finally:
                 if prompt is not None:
                     with self.lock:

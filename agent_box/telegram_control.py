@@ -18,7 +18,7 @@ import unicodedata
 from . import host_podman, sessions
 from .errors import AgentBoxError
 from .notify import SCREEN_BUTTON, inline_keyboard
-from .notify_service import Turn
+from .notify_service import AGENTS, Turn
 from .screen_image import HEIGHT, WIDTH, render, styled_lines, visible_text
 
 if TYPE_CHECKING:
@@ -34,7 +34,7 @@ HELP = (
     "Tap a session or use /select ID. /status checks it. "
     "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
     "Busy sessions queue one message. Tap Cancel to withdraw it or send new text to replace it. "
-    "Tap Allow or Deny on a Claude permission request, or reply /allow or /deny. "
+    "Tap Allow or Deny on a Claude or Codex permission request, or reply /allow or /deny. "
     "Tap an option to answer a Claude question. Use the terminal for other dialogs."
 )
 NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
@@ -376,12 +376,24 @@ class Bot:
                     return
                 if entry.generation != receipt.generation and not notice:
                     return
-                if (prompt := receipt.prompt) and (entry.generation != receipt.generation
-                                                   or entry.prompt is not prompt or not prompt.pending()):
-                    receipt = replace(receipt, text=False, prompt=None)
+                if prompt := receipt.prompt:
+                    prompt.message_id = message_id
+                    if prompt.resolved:
+                        self.resolved_locked(entry, prompt)
+                    if entry.generation != receipt.generation or entry.prompt is not prompt or not prompt.pending():
+                        receipt = replace(receipt, text=False, prompt=None)
             self.receipts[message_id] = receipt
             while len(self.receipts) > MAX_RECEIPTS:
                 del self.receipts[next(iter(self.receipts))]
+
+    def resolved_locked(self, entry, prompt):
+        # A local answer can arrive on either side of the Telegram upload.
+        if prompt.message_id:
+            body = {"chat_id": int(entry.credentials[1]), "message_id": prompt.message_id,
+                    "text": f"{self.label(entry)} · Answered in the terminal or the ChatGPT app.",
+                    "reply_markup": inline_keyboard(SCREEN_BUTTON)}
+            self.service.text_jobs.put(partial(self.request, self.token, "editMessageText", body,
+                                               proxy=self.proxy, timeout=5))
 
     def say(self, text, *, screen=False, reply_to=None, reply_markup=None):
         body = {"text": text, "link_preview_options": {"is_disabled": True}}
@@ -548,7 +560,7 @@ class Bot:
             return
 
         if command in {"/allow", "/deny"}:
-            self.say(f"Use {command} as a reply to the Claude permission notice.")
+            self.say(f"Use {command} as a reply to the permission notice.")
         elif command in {"/screen", "/status", "/help"} and arg:
             self.say(f"Use {command} without arguments.")
         elif command == "/sessions":
@@ -668,8 +680,6 @@ class Bot:
 
     @staticmethod
     def label(entry):
-        from .notify_service import AGENTS
-
         origin = entry.origin
         # Keep twenty complete rows within Telegram's message limit.
         project = "".join(ch for ch in origin.project if ch.isprintable())[:56]
@@ -682,7 +692,7 @@ class Bot:
         if fields:
             status = "attached" if fields["session_attached"] != "0" else "detached"
             if (prompt := entry.prompt) and time.monotonic() < prompt.deadline:
-                status += " · Claude prompt"
+                status += f" · {AGENTS[origin.agent]} prompt"
         return f"{entry.control_marker[:12]}  {self.label(entry)} · {mode} · {status}"
 
     def show(self, entry, *, generation=None):
@@ -745,7 +755,7 @@ class Bot:
         elif receipt.prompt:
             self.answer_prompt(receipt, value, source_id, callback=callback)
         elif value in {"/allow", "/deny"}:
-            self.say("Reply to a pending Claude permission notice to use this command.")
+            self.say("Reply to a pending permission notice to use this command.")
         elif not receipt.text:
             self.refuse(source_id, DIALOG if entry.turn is Turn.DIALOG else "This notice is for /screen only.")
         else:
@@ -958,6 +968,9 @@ class Bot:
                 self.refuse(source_id, "Permission dialog open. Tap Allow or Deny, or reply /allow or /deny.")
                 return
             value = value[1:]
+            if prompt.choices and value not in prompt.choices:
+                self.refuse(source_id, "Codex did not offer that decision. Use the button on the notice.")
+                return
         elif prompt.kind == "native-question":
             if not callback:
                 self.refuse(source_id, "Question dialog open. Tap an option to answer Claude.")
@@ -977,4 +990,5 @@ class Bot:
                 entry.prompt = None
                 if ok:
                     entry.turn = Turn.BUSY
-        self.say("Response sent to Claude." if ok else "Claude's prompt is no longer available. " + TERMINAL)
+        agent = AGENTS[entry.origin.agent]
+        self.say(f"Response sent to {agent}." if ok else f"{agent}'s prompt is no longer available. " + TERMINAL)

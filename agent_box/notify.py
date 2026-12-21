@@ -617,7 +617,7 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
 SCREEN_BUTTON = ("Screen", "screen")
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
-    "native-permission": ("🔐", "Tap Allow or Deny for this Claude request. Reply /allow or /deny to decide by text."),
+    "native-permission": ("🔐", "Tap Allow or Deny for this request. Reply /allow or /deny to decide by text."),
     "native-question": ("💬", "Choose an answer for Claude"),
     "terminal-question": ("💬", "Claude is asking a question in the terminal"),
     "native-input": ("💬", "Reply with an answer to this Claude question"),
@@ -635,26 +635,29 @@ def event_granted(environment):
     return not environment.get(NOTIFY_OFF_ENV) and bool(notify_service.route_environment(environment))
 
 
-def _render_event(agent, project, kind, detail):
+def _render_event(agent, project, kind, detail, *, choices=None):
     if kind == "finished":
         turn_finished(agent, project, detail)
     elif kind == "oversized":
         _telegram_report_notice(agent, project, "Turn finished", "Full report was too large for bounded Telegram delivery.")
     else:
         icon, title = NOTICE_KINDS[kind]
+        if kind == "native-permission" and choices:
+            action, = choices
+            title = f"Tap {choices[action]} or reply /{action}. Use Codex for other decisions."
         telegram_send(telegram_notice(icon, agent, project, title, detail[:NOTICE_DETAIL_LIMIT]))
 
 
 def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None, choices=None):
     marker = _delivery.set((credentials, proxy))
     buttons = [SCREEN_BUTTON]
-    if kind == "native-permission":
-        buttons.extend((("Allow", "allow"), ("Deny", "deny")))
-    elif kind == "native-question" and choices:
+    if choices:
         buttons.extend((label, data) for data, label in choices.items())
+    elif kind == "native-permission":
+        buttons.extend((("Allow", "allow"), ("Deny", "deny")))
     controls = _message_controls.set((receipt, inline_keyboard(*buttons) if receipt else None))
     try:
-        _render_event(agent, display_project or origin.project, kind, detail)
+        _render_event(agent, display_project or origin.project, kind, detail, choices=choices)
     finally:
         _message_controls.reset(controls)
         _delivery.reset(marker)

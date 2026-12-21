@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from threading import Event, Thread
 from pathlib import Path
 
@@ -293,7 +294,8 @@ class Rpc:
         self.buffer = b""
         self.sequence = 0
 
-    def call(self, method: str, params: dict, *, timeout: float | None = None) -> dict:
+    def call(self, method: str, params: dict, *, timeout: float | None = None,
+             on_message: Callable[[dict], None] | None = None) -> dict:
         deadline = time.monotonic() + (START_TIMEOUT if timeout is None else timeout)
         self.sequence += 1
         request = json.dumps({"id": self.sequence, "method": method, "params": params}) + "\n"
@@ -303,7 +305,10 @@ class Rpc:
                 reply = self.read_message(deadline)
                 if not isinstance(reply, dict):
                     raise Unavailable("Codex app-server returned an invalid message")
-                if reply.get("id") != self.sequence:
+                # Server requests have an independent ID space, even during thread/resume.
+                if "method" in reply or reply.get("id") != self.sequence:
+                    if on_message is not None:
+                        on_message(reply)
                     reply_time_left(deadline)
                     continue
                 if "error" in reply:
@@ -400,6 +405,9 @@ class UnixRpc(Rpc):
                 if opcode == 9:
                     self.reader.settimeout(reply_time_left(deadline))
                     self.send_frame(payload, 10)
+                if not started:
+                    # Give the subscriber a chance to send a decision between keepalives.
+                    return {}
                 continue
             if opcode not in (0, 1) or (opcode == 0) != started:
                 raise Unavailable("Codex app-server closed or changed its WebSocket protocol")
@@ -417,6 +425,23 @@ def connect_unix_rpc(connection: socket.socket, endpoint: Path, deadline: float)
     return rpc
 
 
+def _conversation(rpc: UnixRpc, deadline: float) -> tuple[str, dict] | None:
+    loaded = rpc.call("thread/loaded/list", {}, timeout=reply_time_left(deadline))
+    threads = loaded.get("data")
+    if (not isinstance(threads, list) or not 0 < len(threads) <= 8 or loaded.get("nextCursor") is not None
+            or not all(isinstance(item, str) and item for item in threads)):
+        return None
+    # After its first turn Codex keeps an ephemeral title thread loaded beside the conversation.
+    conversations = []
+    for item in threads:
+        thread = rpc.call("thread/read", {"threadId": item}, timeout=reply_time_left(deadline)).get("thread")
+        if not isinstance(thread, dict) or thread.get("id", item) != item:
+            return None
+        if thread.get("ephemeral") is not True and thread.get("threadSource") in (None, "user"):
+            conversations.append((item, thread))
+    return conversations[0] if len(conversations) == 1 else None
+
+
 def codex_turn(endpoint: Path, text: str) -> str | None:
     """The private server can load other threads and turn/start supersedes an active turn."""
     deadline = time.monotonic() + TURN_TIMEOUT
@@ -424,22 +449,10 @@ def codex_turn(endpoint: Path, text: str) -> str | None:
     try:
         with socket.socket(socket.AF_UNIX) as connection:
             rpc = connect_unix_rpc(connection, endpoint, deadline)
-            loaded = rpc.call("thread/loaded/list", {}, timeout=reply_time_left(deadline))
-            threads = loaded.get("data")
-            if (not isinstance(threads, list) or not 0 < len(threads) <= 8 or loaded.get("nextCursor") is not None
-                    or not all(isinstance(item, str) and item for item in threads)):
+            conversation = _conversation(rpc, deadline)
+            if conversation is None:
                 return "unavailable"
-            # After its first turn Codex keeps an ephemeral title thread loaded beside the conversation.
-            conversations = []
-            for item in threads:
-                thread = rpc.call("thread/read", {"threadId": item}, timeout=reply_time_left(deadline)).get("thread")
-                if not isinstance(thread, dict) or thread.get("id", item) != item:
-                    return "unavailable"
-                if thread.get("ephemeral") is not True and thread.get("threadSource") in (None, "user"):
-                    conversations.append((item, thread))
-            if len(conversations) != 1:
-                return "unavailable"
-            (identifier, thread), = conversations
+            identifier, thread = conversation
             target = {"threadId": identifier}
             status = thread.get("status")
             if not isinstance(status, dict) or not isinstance(flags := status.get("activeFlags", []), list):
@@ -458,6 +471,162 @@ def codex_turn(endpoint: Path, text: str) -> str | None:
         return "unavailable"
     except (Unavailable, OSError, ValueError, RecursionError):
         return None if starting else "unavailable"
+
+
+_DECISIONS = {"allow": "accept", "deny": "decline"}
+
+
+@dataclass
+class _Approval:
+    turn: str
+    item: str
+    client: socket.socket = field(default_factory=lambda: socket.socket(socket.AF_UNIX))
+    decision: str | None = None
+
+    def ask(self, route, detail, actions):
+        from . import notify_service
+
+        answer = notify_service.submit_prompt(route, "native-permission", detail, agent="codex", client=self.client)
+        if answer in actions:
+            self.decision = _DECISIONS[answer]
+
+    def cancel(self):
+        # A blocked makefile read retains the descriptor even after close.
+        with contextlib.suppress(OSError):
+            self.client.shutdown(socket.SHUT_RDWR)
+        self.client.close()
+
+
+def _file_paths(changes):
+    if not isinstance(changes, list):
+        return []
+    return [change["path"] for change in changes if isinstance(change, dict)
+            and isinstance(change.get("path"), str)]
+
+
+def _approval_detail(method, params, files):
+    if method == "item/commandExecution/requestApproval":
+        command = params.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        detail = "Command " + json.dumps(command, ensure_ascii=False)
+        cwd = params.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            detail += "\nIn " + json.dumps(cwd, ensure_ascii=False)
+    elif method == "item/fileChange/requestApproval":
+        names = _file_paths(params.get("changes")) or files
+        detail = "File changes"
+        if names:
+            detail += " " + json.dumps(names, ensure_ascii=False)
+        elif isinstance(params.get("grantRoot"), str):
+            detail += " under " + json.dumps(params["grantRoot"], ensure_ascii=False)
+        else:
+            detail += " (check /screen for paths)"
+    else:
+        return None
+    # As with Claude, never offer Allow for a command with a hidden suffix.
+    if len(detail) > 900:
+        return None
+    reason = params.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        detail += "\n" + reason.strip()
+    return detail if len(detail) <= 900 else detail[:899] + "…"
+
+
+def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
+    from . import notify_service
+
+    pending: dict[int | str, _Approval] = {}
+    files = {}
+
+    def receive(message):
+        method, params = message.get("method"), message.get("params")
+        if not isinstance(params, dict) or params.get("threadId") != thread_id:
+            return
+        turn, item = params.get("turnId"), params.get("itemId")
+        if method == "item/started":
+            data = params.get("item")
+            if (isinstance(data, dict) and data.get("type") == "fileChange"
+                    and isinstance(data.get("id"), str) and isinstance(turn, str)):
+                files[turn, data["id"]] = _file_paths(data.get("changes"))
+            return
+        if method == "item/completed":
+            data = params.get("item")
+            if isinstance(data, dict):
+                item = data.get("id")
+            if isinstance(turn, str) and isinstance(item, str):
+                files.pop((turn, item), None)
+            resolved = [key for key, req in pending.items() if req.item == item and turn in (None, req.turn)]
+        elif method == "turn/completed":
+            data = params.get("turn")
+            if isinstance(data, dict):
+                turn = data.get("id")
+            for key in list(files):
+                if key[0] == turn:
+                    del files[key]
+            resolved = [key for key, req in pending.items() if req.turn == turn]
+        elif method == "serverRequest/resolved":
+            resolved = [key for key in pending if key == params.get("requestId")]
+        elif method == "thread/status/changed":
+            status = params.get("status")
+            if not isinstance(status, dict):
+                return
+            flags = status.get("activeFlags", [])
+            if not isinstance(flags, list) or "waitingOnApproval" in flags:
+                return
+            resolved = list(pending)
+        else:
+            key, decisions = message.get("id"), params.get("availableDecisions")
+            if (type(key) not in (int, str) or key in pending or not isinstance(turn, str) or not turn
+                    or not isinstance(item, str) or not item or not isinstance(decisions, list)):
+                return
+            actions = [action for action, decision in _DECISIONS.items() if decision in decisions]
+            detail = _approval_detail(method, params, files.get((turn, item)))
+            if actions and detail:
+                if len(actions) == 1:
+                    detail = {"detail": detail, "action": actions[0]}
+                request = pending[key] = _Approval(turn, item)
+                Thread(target=request.ask, args=(route, detail, actions), daemon=True).start()
+            return
+        for key in resolved:
+            pending.pop(key).cancel()
+        if resolved and not pending:
+            notify_service.submit(route, "codex", "resumed", "")
+
+    try:
+        rpc.call("thread/resume", {"threadId": thread_id, "excludeTurns": True},
+                 timeout=reply_time_left(deadline), on_message=receive)
+        while True:
+            # One owner for all WebSocket frames, including pongs. Process a local
+            # resolution already on the wire before sending any Telegram answer.
+            timeout = INITIAL_POLL_INTERVAL if pending else None
+            if any(request.decision for request in pending.values()):
+                timeout = 0
+            if select.select([rpc.reader], [], [], timeout)[0]:
+                message = rpc.read_message(time.monotonic() + START_TIMEOUT)
+                if not isinstance(message, dict):
+                    return
+                receive(message)
+                continue
+            for key, request in list(pending.items()):
+                if request.decision:
+                    reply = {"id": key, "result": {"decision": request.decision}}
+                    rpc.send_text(json.dumps(reply).encode(), time.monotonic() + TURN_TIMEOUT)
+                    del pending[key]
+    finally:
+        for request in pending.values():
+            request.cancel()
+
+
+def _subscribe_approvals(route, endpoint: Path):
+    # The TUI can take a while to load the conversation. Only discovery is timed.
+    with contextlib.suppress(Unavailable, OSError, ValueError, RecursionError, RuntimeError):
+        deadline = time.monotonic() + CONNECT_TIMEOUT
+        with socket.socket(socket.AF_UNIX) as connection:
+            rpc = connect_unix_rpc(connection, endpoint, deadline)
+            while not (conversation := _conversation(rpc, deadline)):
+                time.sleep(min(INITIAL_POLL_INTERVAL, reply_time_left(deadline)))
+            _watch_approvals(rpc, route, conversation[0], deadline)
 
 
 def preflight(server: list[str], cwd: Path) -> None:
@@ -681,8 +850,11 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
         # Only a live private client identifies the endpoint. Startup may still fall back before this.
         from . import notify_service
 
-        if route := notify_service.route_environment(os.environ):
+        route = notify_service.route_environment(os.environ)
+        if route and not route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX):
             notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, str(endpoint))
+            with contextlib.suppress(RuntimeError):
+                Thread(target=_subscribe_approvals, args=(route, endpoint), daemon=True).start()
 
     try:
         server, client, cwd = codex_commands(command)
