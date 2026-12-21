@@ -191,10 +191,13 @@ Every Gateway request carries an `x-opencode-session` header. OpenCode Go
 requires it. Reattaching to a running conversation keeps its ID. A fresh
 launch gets a new ID.
 
+<a id="gateway-effort"></a>
+
 Antigravity 1.6.0 accepts only the first 32 Gateway models and rejects
-`--effort` for all of them. agent-box sends the selected model first and omits
-the catalog's default effort. An explicit `--effort` still reaches the CLI,
-which refuses it.
+`--effort` for all of them. agent-box sends the selected model first and
+ignores catalog effort. The workflow picker offers only `default`. Managed
+launches omit `--effort` even when a saved candidate specifies a level.
+On a standalone launch, an explicit `--effort` reaches the CLI, which refuses it.
 
 For **Gemini**, set `agy.url` to a versionless Gemini-compatible HTTP(S)
 base URL such as `https://gateway.example/gemini`. This takes precedence over
@@ -336,11 +339,12 @@ model's settings. The provider's `model_defaults` holds shared fallbacks.
 A null or omitted model field inherits. The model's `discovered` object
 records published fields separately from explicit overrides.
 
-Antigravity named routes use the selected model ID and effort.
-Use `default`, `low`, `medium`, `high`, `xhigh` or `max`. With workflow
-`default`, the connection's effective model effort applies. If that effort
-is also `default`, the CLI chooses. Shared context and token limits can be
-recorded in the catalog for other CLIs.
+Both named Antigravity routes use the selected model ID. Only the Gemini
+route supports effort levels. Choose `default`, `low`, `medium`, `high`, `xhigh`
+or `max`. With workflow `default`, Gemini uses the connection's effective
+model effort. If that effort is also `default`, the CLI chooses. See the
+[Gateway effort limits](#gateway-effort) for standalone and managed launches.
+Shared context and token limits can be recorded in the catalog for other CLIs.
 
 Settings one CLI alone uses live in the entry's `codex` and `claude` objects.
 Both accept `auto_compact_token_limit` (default: `0`, CLI default) and `env` (a

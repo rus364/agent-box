@@ -722,8 +722,10 @@ def candidate_efforts(spec, tree):
             return tuple(dict.fromkeys(["default", value]))
         return tuple(dict.fromkeys([*AGENT_EFFORTS.get(provider, ()), value]))
     connection = tree["agents"]["external_apis"].get(api, {})
+    if provider == "agy" and draft_agy_gateway(connection):
+        return ("default",)
     defaults = connection.get('model_defaults', {})
-    models = cli_models(connection.get('models', {}), provider, defaults, gateway=bool(draft_agy_gateway(connection)))
+    models = cli_models(connection.get('models', {}), provider, defaults)
     model = model_settings(models, spec["model"], cli_settings(effective_model({}, defaults), provider))
     levels = API_EFFORTS[provider]
     if provider == "mcode":

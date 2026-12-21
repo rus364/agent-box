@@ -263,6 +263,9 @@ def model_settings(models, model, fallback):
 
 def model_default_effort(endpoint, spec, cli, model):
     """A published restriction can rule out a native endpoint default for this model alone."""
+    # agy 1.6.0 rejects --effort on the Gateway, even for models that publish a default.
+    if cli == 'agy' and not endpoint.url:
+        return None
     if cli == 'mcode' and model.endswith('#none-thinking'):
         return None
     if spec['effort'] != 'default':

@@ -633,6 +633,7 @@ def config_set(args: list[str]) -> None:
     after = project_config.changed(before, assignments, resets)
     # The refusal is about the proposal; the file on disk was not changed and holds no such value.
     project_config.validate(after, f"{file} (proposed change; file unchanged)")
+    project_config.apply(effective_config(include_project=False), after)
     diff = "".join(difflib.unified_diff(
         (json.dumps(before, indent=2, ensure_ascii=False) + "\n").splitlines(keepends=True),
         (json.dumps(after, indent=2, ensure_ascii=False) + "\n").splitlines(keepends=True),
@@ -1258,7 +1259,10 @@ def main() -> None:
             if len(args) < 2:
                 die(f"usage: agent-box [--host] ext NAME [{'|'.join(EXTERNAL_AGENTS)}] [CLI args]")
             from . import runtime
+            from .external_config import valid_name
             name, rest = args[1], args[2:]
+            if not valid_name(name):
+                die("External launch requires a valid provider name")
             if rest and rest[0] in {"shell", "doctor"}:
                 die(f"ext runs {' or '.join(EXTERNAL_AGENTS)}; {rest[0]} does not use an API provider")
             refused = unknown_command(rest, EXTERNAL_AGENTS, f"agent-box ext {name}")

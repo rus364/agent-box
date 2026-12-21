@@ -12,7 +12,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agent_box import agy, cli, config_menu, external_launch as ext, provider_runner, runtime
+from agent_box import agy, agy_launch, cli, config_menu, external_launch as ext, provider_runner, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 import test_config_menu as menu
@@ -27,6 +27,16 @@ def connection(url="https://example.invalid/api/v1/", **options):
         "enabled": True, "api_key": KEY, "models": {ROUTER: {}, GO: {}},
         "mcode": {"url": url}, **options,
     }}}})
+
+
+def managed_command(config, route):
+    ext.check_model_effort(config, route)
+    with (tempfile.TemporaryDirectory() as directory,
+          patch.object(agy_launch, "role_environment", return_value=("agy", {}, Path(directory))),
+          patch("agent_box.role_tools.server", return_value=({"type": "stdio"}, None))):
+        private = Path(directory)
+        command, *_ = agy_launch.managed(route, "scout", config, private, {}, private, (), redactions=set())
+    return command
 
 
 class GatewayTests(unittest.TestCase):
@@ -103,6 +113,40 @@ class GatewayTests(unittest.TestCase):
         spec.mcode.url = "https://changed.invalid/v1"
         with self.assertRaisesRegex(AgentBoxError, "changed"):
             ext.check_route(config, route)
+
+    def test_switching_to_gateway_resets_effort_and_managed_launch_ignores_saved_levels(self):
+        """A carried Codex effort would make agy reject both a new selection and an existing saved route."""
+        config = connection()
+        config.workflow.scout.models = [dict(provider="codex", model="gpt-6-astra", effort="high",
+                                             api_provider="", speed="inherit")]
+        keys = [*menu.select("workflow"), "\n", *menu.select("scout", ("workflow",)), "\n",
+                *menu.select("models", ("workflow", "scout")), "\n", "\n", "\n",
+                *f"[agy@lab: {ROUTER}]", "\n", "\x1b", "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, _ = menu.ConfigMenuTests().edit(config, keys)
+        candidate, = result.config.workflow.scout.models
+        self.assertEqual(candidate, dict(provider="agy", api_provider="lab", model=ROUTER,
+                                         effort="default", speed="inherit"))
+        saved = dict(candidate, effort="high")
+        self.assertEqual(config_menu.candidate_efforts(saved, config.to_dict()), ("default",))
+        self.assertNotIn("--effort", managed_command(config, saved))
+
+    def test_discovered_minimal_effort_cannot_block_either_gateway_launcher(self):
+        """A shared catalog can advertise a default outside agy's vocabulary that Gateway never sends."""
+        config = connection(models={ROUTER: {"discovered": {"effort": "minimal",
+                                                            "supported_efforts": ["minimal", "high"]}}})
+        route = dict(provider="agy", api_provider="lab", model=ROUTER, effort="default")
+        self.assertEqual(ext.selected_model(config, "lab", "agy", []), ROUTER)
+        with tempfile.TemporaryDirectory() as directory:
+            standalone, _ = ext.prepare(["agy"], "lab", "agy", config, directory, {})
+        for command in (standalone, managed_command(config, route)):
+            self.assertEqual(command[command.index("--model") + 1], ROUTER)
+            self.assertNotIn("--effort", command)
+
+    def test_standalone_gateway_forwards_explicit_effort_for_the_cli_to_reject(self):
+        """Silently dropping a standalone flag would hide agy's unsupported effort error."""
+        with tempfile.TemporaryDirectory() as directory:
+            command, _ = ext.prepare(["agy", "--effort", "high"], "lab", "agy", connection(), directory, {})
+        self.assertEqual(command[command.index("--effort") + 1], "high")
 
     def test_gateway_launch_omits_the_catalog_default_effort(self):
         """agy 1.6.0 rejects --effort for Gateway models, so a discovered default would break every launch."""

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_box import cli, completion, config_proposal, project_config, runtime
-from agent_box.config import Config
+from agent_box.config import Config, save_config
 from agent_box.errors import AgentBoxError
 
 
@@ -29,6 +29,7 @@ class ConfigSetTests(unittest.TestCase):
 
         for patcher in (patch.dict(os.environ, {}, clear=True),
                         patch.object(project_config, "project_path", return_value=self.file),
+                        patch("agent_box.config.CONFIG_FILE", self.file.with_name("config.json")),
                         patch.object(cli, "die", side_effect=die)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -103,6 +104,22 @@ class ConfigSetTests(unittest.TestCase):
                     # Blaming the file on disk would send the user hunting for a secret that is not there.
                     self.assertIn("proposed change; file unchanged", str(error.exception))
                 self.assertEqual(self.file.read_text(), before)
+
+    def test_project_set_rejects_slash_ids_for_known_gemini_but_allows_unresolved_connections(self):
+        """A saved project must still load with the current connections while remaining portable to other hosts."""
+        config = Config.from_dict({"agents": {"external_apis": {"lab": {
+            "enabled": True, "api_key": "fixture", "agy": {"url": "https://gemini.invalid"},
+        }}}})
+        save_config(config)
+        candidate = dict(provider="agy", api_provider="lab", model="openrouter/free")
+        before = self.file.read_bytes()
+        for flags in ([], ["--dry-run"]):
+            with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "plain model ID"):
+                self.run_set("--project", *flags, "workflow.scout.models=" + json.dumps([candidate]))
+            self.assertEqual(self.file.read_bytes(), before)
+        candidate["api_provider"] = "unknown"
+        self.run_set("--project", "workflow.scout.models=" + json.dumps([candidate]))
+        self.assertEqual(self.saved()["workflow"]["scout"]["models"], [candidate])
 
     def test_global_set_and_reset_refuse_descendants_of_protected_objects(self):
         """Proposals inherit the redaction of whole provider and environment maps."""

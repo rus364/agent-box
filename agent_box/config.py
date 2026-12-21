@@ -1220,28 +1220,28 @@ class WorkflowConfig:
                 elif not isinstance(models, list):
                     errors.append(f"workflow.{section}.tiers.{tier} must be a list of candidates")
         for path, spec in self.candidates():
-            provider = spec.get("provider")
+            provider, api = spec.get("provider"), spec.get("api_provider", "")
             if provider not in AGENT_PROVIDERS:
                 errors.append(f"{path}: provider must be one of {', '.join(AGENT_PROVIDERS)}")
                 continue
             if not isinstance(spec.get("model"), str) or not spec["model"].strip():
                 errors.append(f"{path}: model must be a nonempty string")
             elif provider == "agy":
-                if reason := agy.managed_model_error(spec["model"], external=bool(spec.get("api_provider"))):
+                if reason := agy.managed_model_error(spec["model"], external=bool(api)):
                     errors.append(f"{path}: {reason}")
                 # A known Gemini-URL connection takes only plain IDs; unresolved pins keep the Gateway grammar.
-                elif ((known := (external_apis or {}).get(spec.get("api_provider")))
+                elif (isinstance(api, str) and (known := (external_apis or {}).get(api))
                       and known.agy.url and not agy.valid_external_model(spec["model"])):
                     errors.append(f"{path}: Antigravity Gemini connections require a plain model ID")
-            if spec.get("api_provider", "") != "" and not valid_name(spec.get("api_provider")):
+            if api != "" and not valid_name(api):
                 errors.append(f"{path}: invalid API provider name")
-            efforts = API_EFFORTS if spec.get('api_provider') else AGENT_EFFORTS
+            efforts = API_EFFORTS if api else AGENT_EFFORTS
             levels = efforts[provider]
             if spec.get("effort") not in levels:
                 detail = f" for agy; use {', '.join(levels)}" if provider == "agy" else ""
                 errors.append(f"{path}: invalid effort{detail}")
             if provider == "mcode" and isinstance(spec.get("model"), str):
-                if spec.get("api_provider"):
+                if api:
                     from .external_config import valid_model
                     if not valid_model(spec["model"], provider):
                         errors.append(f"{path}: invalid MiniMax model or variant")
