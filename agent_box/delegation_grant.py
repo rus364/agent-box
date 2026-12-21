@@ -3,7 +3,7 @@ import re
 
 from .atomicio import read_shared_file, write_shared_text
 from .errors import AgentBoxError
-from .repo_binding import block_text, verified_block
+from .repo_binding import block_text, split_instruction_bom, verified_block
 
 TAG = "delegation"
 GRANT = """I authorize agent-box to share relevant task requirements, repository
@@ -37,8 +37,7 @@ def reconcile(path, enabled, report, *, cleanup_errors=None):
         return
     try:
         source = (original or b"").decode("utf-8")
-        bom = "\ufeff" if source.startswith("\ufeff") else ""
-        text = source[len(bom):]
+        bom, text = split_instruction_bom(source)
         match = verified_block(text, TAG, path)
     except (UnicodeError, AgentBoxError) as exc:
         diagnostics = report if cleanup_errors is None else cleanup_errors

@@ -204,6 +204,12 @@ def block_text(body, name):
     return f"<!-- BEGIN AGENT-BOX {name} sha256={digest} -->\n{body}<!-- END AGENT-BOX {name} -->\n"
 
 
+def split_instruction_bom(source: str):
+    """The UTF-8 signature must precede even a newly inserted block and survive removal."""
+    bom = "\ufeff" if source.startswith("\ufeff") else ""
+    return bom, source[len(bom):]
+
+
 def verified_block(original: str, name: str, path: Path):
     """Replacement and removal both require a single intact, standalone block."""
     tag = re.escape(name)
@@ -223,10 +229,11 @@ def verified_block(original: str, name: str, path: Path):
 
 
 def update_block(original: str, body: str, name: str, path: Path):
-    match = verified_block(original, name, path)
+    bom, text = split_instruction_bom(original)
+    match = verified_block(text, name, path)
     if match is None:
-        return block_text(body, name) + "\n" + original
-    return original[:match.start()] + block_text(body, name) + original[match.end():]
+        return bom + block_text(body, name) + "\n" + text
+    return bom + text[:match.start()] + block_text(body, name) + text[match.end():]
 
 
 AGENT_RULES = f"""Read the tracked task before work; .agent-box.json binds this repository to its tracker project.

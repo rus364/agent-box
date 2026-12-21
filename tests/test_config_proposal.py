@@ -64,6 +64,25 @@ class ConfigProposalTests(unittest.TestCase):
             self.command("proposal", "apply", answer="y")
         self.apply.assert_not_called()
 
+    def test_a_box_can_propose_both_revoking_and_enabling_the_host_delegation_grant(self):
+        """A missing opt-in would make revocation look like a no-op before the host can confirm it."""
+        directory = self.root / "rendered"
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config = load_config()
+                config.workflow.delegation_grant = not enabled
+                save_config(config)
+                runtime.sync_tracker_runtime(config, directory, policy=True)
+                with (patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}),
+                      patch.object(config_module, "CONFIG_FILE", self.root / "unmounted.json")):
+                    self.command("set", "--global", f"workflow.delegation_grant={json.dumps(enabled)}")
+                self.assertEqual(config_proposal.load(self.proposal)["set"], {"workflow.delegation_grant": enabled})
+                self.assertIs(load_config().workflow.delegation_grant, not enabled)
+                with (patch.object(cli, "_inside_session", return_value=False),
+                      patch("agent_box.upgrades.reconcile", return_value=[])):
+                    self.command("proposal", "apply", answer="y")
+                self.assertIs(load_config().workflow.delegation_grant, enabled)
+
     def test_a_confirmed_proposal_is_saved_sparse_applied_and_removed(self):
         """Consent is the only way in; afterwards the file must hold the change and keep everything else."""
         self.command("set", "--global", "workflow.review.max_files=9", "box.browser.enabled=true")

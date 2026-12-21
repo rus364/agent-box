@@ -286,17 +286,17 @@ class ConfigDescribeTests(unittest.TestCase):
             self.assertFalse(fields[path]["project_allowed"])
 
     def test_a_session_snapshot_claims_no_global_value_for_host_only_settings(self):
-        """Inside a box a missing section is unknown; reporting defaults would misstate the host's choices."""
+        """A box can propose grant changes but cannot infer the host's omitted status line or link settings."""
         config = Config()
         config.tracker.enabled = True
         config.agents.claude.statusline.enabled = False
         config.workflow.delegation_grant = True
         _, fields = self.in_session(config)
         grant = fields["workflow.delegation_grant"]
-        self.assertEqual(grant["source"], "host-only")
+        self.assertEqual(grant["source"], "global")
         self.assertFalse(grant["project_allowed"])
-        self.assertNotIn("global", grant)
-        self.assertNotIn("effective", grant)
+        self.assertIs(grant["global"], True)
+        self.assertIs(grant["effective"], True)
         statusline = fields["agents.claude.statusline.enabled"]
         self.assertEqual(statusline["source"], "host-only")
         self.assertNotIn("global", statusline)

@@ -1,4 +1,5 @@
 """Projects lazily adopt owned package guidance without overwriting user instructions."""
+from codecs import BOM_UTF8
 import errno
 import json
 import os
@@ -44,6 +45,29 @@ class RepositoryGuidanceTests(unittest.TestCase):
         with patch.object(repo_binding, "atomic_write_text") as write:
             self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "current")
         write.assert_not_called()
+
+    def test_refresh_recognizes_the_first_workflow_marker_after_a_utf8_bom(self):
+        """An encoding signature must not strand old guidance or move into the project text."""
+        tail = b"\r\nProject rules\r\n"
+        self.path.write_bytes(BOM_UTF8 + repo_binding.block_text("Old rules\n", "workflow").encode() + tail)
+        result = upgrades.repository_guidance(self.settings, self.root)
+        self.assertEqual(result["status"], "updated")
+        current = repo_binding.block_text(repo_binding.AGENT_RULES, "workflow").encode()
+        self.assertEqual(self.path.read_bytes(), BOM_UTF8 + current + tail)
+
+    def test_setup_keeps_the_bom_before_existing_and_new_instruction_blocks(self):
+        """Setup must leave the signature at byte zero across insertion and repeated verification."""
+        claude = self.root / "CLAUDE.md"
+        tail = b"Local rules\r\n"
+        self.path.write_bytes(BOM_UTF8 + repo_binding.block_text("Old rules\n", "workflow").encode() + tail)
+        claude.write_bytes(BOM_UTF8 + tail)
+        binding = repo_binding.Binding.load(self.root)
+        workflow = repo_binding.block_text(repo_binding.AGENT_RULES, "workflow").encode()
+        include = repo_binding.block_text("@AGENTS.md\n", "instructions").encode()
+        for _ in range(2):
+            repo_binding.write_setup(self.root, binding, instructions_only=True)
+            self.assertEqual(self.path.read_bytes(), BOM_UTF8 + workflow + tail)
+            self.assertEqual(claude.read_bytes(), BOM_UTF8 + include + b"\n" + tail)
 
     def test_missing_block_is_restored_without_rewriting_binding_or_claude(self):
         """Only AGENTS guidance belongs to this lazy upgrade, not all repository setup."""

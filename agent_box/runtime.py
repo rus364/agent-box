@@ -1448,8 +1448,8 @@ def rendered_workflow(config: Config, external: dict) -> dict:
     than rendering a placeholder API entry. Without a reachable positive
     weight the session has nothing to balance and runs list order.
     """
+    # Global proposals need the saved grant value to recognize a revocation.
     workflow = config.workflow.to_dict()
-    workflow.pop("delegation_grant")  # A session cannot grant or revoke host authorization.
     balance = workflow["balance"]
     reachable = set(vendor_names(external))
     balance["weights"] = {name: weight for name, weight in balance["weights"].items() if name in reachable}

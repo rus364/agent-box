@@ -45,6 +45,8 @@ class ApplyConfigTests(unittest.TestCase):
         self.state = self.root / "state"
         self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.root / "home/.gemini"))
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "host-private"))
+        # Podman marks the test runner too. Box cases override this host fixture.
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         self.enterContext(mock.patch.object(runtime.host_podman, "mount_inspector", return_value=None))
         self.shared.mkdir(parents=True)
         (self.shipped / "ab-tracker/scripts").mkdir(parents=True)
@@ -849,7 +851,6 @@ class ApplyConfigTests(unittest.TestCase):
 
     def test_antigravity_apply_ignores_foreign_boxes_in_a_mixed_inventory(self):
         """A foreign box must leave its profile alone and allow local setup and cleanup to finish."""
-        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         foreign_state = self.root / "foreign"
         active = paths.agy_state_root(self.state, "0123456789abcdef")
         dormant = paths.agy_state_root(self.state, "fedcba9876543210")
@@ -876,7 +877,6 @@ class ApplyConfigTests(unittest.TestCase):
 
     def test_antigravity_apply_checks_local_binds_with_ambiguous_keeper_metadata(self):
         """Malformed keeper metadata or an alias of the local state cannot bypass profile verification."""
-        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         root = paths.agy_state_root(self.state, "0123456789abcdef")
         root.mkdir(parents=True)
         agy_settings.reconcile_settings(root, statusline=True, container=True)
@@ -912,7 +912,6 @@ class ApplyConfigTests(unittest.TestCase):
 
     def test_apply_retires_abandoned_antigravity_browser_entries(self):
         """Host refresh reclaims idle registrations in either profile and leaves active sessions alone."""
-        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         workspace = paths.agy_state_root(self.state, "0123456789abcdef")
         host_registry = self._temporary_agy_browser(paths.CONTAINER_AGY_ROOT)
         workspace_registry = self._temporary_agy_browser(workspace)
@@ -933,7 +932,6 @@ class ApplyConfigTests(unittest.TestCase):
 
     def test_antigravity_browser_cleanup_failure_defers_package_and_workspace_markers(self):
         """Host refresh retries cleanup in either profile after preserving a malformed native registry."""
-        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         config_module.save_config(Config())
         workspace = paths.agy_state_root(self.state, "0123456789abcdef")
         workspace.mkdir(parents=True)
@@ -965,7 +963,6 @@ class ApplyConfigTests(unittest.TestCase):
 
     def test_antigravity_first_workspace_setup_retries_failed_browser_cleanup(self):
         """An ordinary launch can mark first setup complete only after retiring abandoned browser entries."""
-        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
         state = runtime.workspace_runtime_state(Workspace(self.root, self.root))
         root = paths.agy_state_root(self.state, state.root.name)
         registry = self._temporary_agy_browser(root)
@@ -1039,7 +1036,6 @@ class ApplyConfigTests(unittest.TestCase):
         mounted = Path(f"/proc/{os.getpid()}/root") / paths.CONTAINER_AGY_ROOT.relative_to("/")
         samefile = os.path.samefile
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
-              mock.patch.object(runtime, "inside_box", return_value=False),
               mock.patch.object(upgrades, "in_session", return_value=False),
               mock.patch.object(os.path, "samefile", side_effect=lambda src, dst:
                                 samefile(src, root if dst == mounted else dst))):
@@ -1163,7 +1159,6 @@ class ApplyConfigTests(unittest.TestCase):
         root.mkdir(parents=True)
         receipt = root / agy_settings.WORKSPACE_SETUP
         with (self.inspect_agy_box(root) as container,
-              mock.patch.object(runtime, "inside_box", return_value=False),
               mock.patch.object(runtime, "host_main", return_value=0) as launch,
               mock.patch("agent_box.project_config.load", return_value={}),
               mock.patch.object(upgrades, "in_session", return_value=False),
@@ -1495,7 +1490,9 @@ class ApplyConfigTests(unittest.TestCase):
         snapshot = self.root / "session/config.json"
         snapshot.parent.mkdir(parents=True)
         rendered = json.loads((runtime.TRACKER_RUNTIME_DIR / "config.json").read_bytes())
-        self.assertNotIn("delegation_grant", rendered["workflow"])
+        self.assertIs(rendered["workflow"]["delegation_grant"], True)
+        # A session launched before opt-in must not revoke the host's newer grant.
+        rendered["workflow"]["delegation_grant"] = False
         snapshot.write_text(json.dumps(rendered))
         before = _tree(self.root)
         saved = self.root / "host/config.json"  # never mounted inside a session box
