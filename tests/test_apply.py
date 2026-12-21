@@ -1382,6 +1382,56 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue(path.is_symlink())
         self.assertEqual(target.read_bytes(), b"personal")
 
+    def test_host_session_apply_revokes_freehand_grant_despite_a_stale_snapshot(self):
+        """A current package will not retry a saved revocation skipped in a host session."""
+        from agent_box import freehand_settings
+
+        saved = self._enabled()
+        saved.box.tools.groups["freehand"] = True
+        saved.box.browser.enabled = True
+        saved.workflow.delegation_grant = True
+        config_module.save_config(saved)
+        with mock.patch.object(upgrades, "in_session", return_value=False):
+            upgrades.reconcile()
+        marker = upgrades.APPLIED_PACKAGE.read_bytes()
+        snapshot = runtime.session_runtime(saved, container=False)
+        home = paths.FREEHAND_HOME
+        grant = home / "AGENTS.md"
+        settings = home / "config.json"
+        skill = home / "skills/ab-tracker"
+        self.assertIn("BEGIN AGENT-BOX delegation", grant.read_text())
+        self.assertIn("agent_box_browser", json.loads(settings.read_bytes())["mcp_servers"])
+        self.assertTrue(skill.is_dir())
+
+        revoked = Config()
+        revoked.host.notifications = config_module.NotificationsConfig(True, "token", "42")
+        config_module.save_config(revoked)
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            cli.config_apply()
+        self.assertEqual(grant.read_bytes(), b"")
+        data = json.loads(settings.read_bytes())
+        self.assertNotIn("mcp_servers", data)
+        self.assertIn(freehand_settings.NOTIFY_COMMAND, data["hooks"]["post_turn"])
+        self.assertFalse(skill.exists())
+        self.assertEqual(upgrades.APPLIED_PACKAGE.read_bytes(), marker)
+
+    def test_host_session_apply_preserves_grants_if_saved_configuration_disappears(self):
+        """Falling back to defaults after the initial host check could silently revoke grants."""
+        saved = self._enabled()
+        saved.box.tools.groups["freehand"] = True
+        saved.workflow.delegation_grant = True
+        config_module.save_config(saved)
+        runtime.apply_config(saved)
+        snapshot = runtime.session_runtime(saved, container=False)
+        grant = paths.FREEHAND_HOME / "AGENTS.md"
+        before = grant.read_bytes()
+        with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+              mock.patch.object(config_module, "migrate_config", side_effect=config_module.CONFIG_FILE.unlink),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(AgentBoxError)):
+            cli.config_apply()
+        self.assertEqual(grant.read_bytes(), before)
+
     def test_freehand_only_the_saved_host_choice_can_install_the_shared_profile(self):
         """A fresh host, a project override and a rendered session cannot silently opt in."""
         home = paths.FREEHAND_HOME
@@ -1525,6 +1575,30 @@ class ApplyConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ProfileRefreshError, "busy role"):
                 upgrades.reconcile(force=True)
             self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+
+    def test_freehand_refresh_failure_reports_revocation_warning_once_even_with_a_native_conflict(self):
+        """A retry cannot warn about independent consent once the managed grant is gone."""
+        from agent_box import agent_profiles
+
+        saved = self._enabled()
+        saved.box.browser.enabled = True
+        home = paths.FREEHAND_HOME
+        home.mkdir()
+        settings = home / "config.json"
+        settings.write_text("[")
+        grant = home / "AGENTS.md"
+        personal = "I authorize agent-box to delegate reviews for one project.\n"
+        grant.write_text(personal)
+        for conflict, error in ((None, FreehandRefreshError), (ProfileRefreshError("busy role"), ProfileRefreshError)):
+            with self.subTest(conflict=conflict):
+                delegation_grant.reconcile(grant, True, [])
+                with (mock.patch.object(agent_profiles, "sync", return_value=[], side_effect=conflict),
+                      self.assertRaises(error) as failure):
+                    runtime.apply_config(saved)
+                self.assertEqual(grant.read_text(), personal)
+                message = str(failure.exception)
+                self.assertIn(str(settings), message)
+                self.assertEqual(message.count(f"overlapping hand-written delegation grant in {grant}"), 1)
 
     def test_native_and_freehand_failures_are_both_reported_before_retry(self):
         """A second deferred failure must stay visible on both automatic and explicit apply."""

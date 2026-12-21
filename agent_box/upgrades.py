@@ -67,14 +67,16 @@ def reconcile(*, force=False, from_host_menu=False):
                     return []
             if refresh_host:
                 config.migrate_config()
-            # A menu save can run in a host pane. Reload the actual saved file
-            # under the lock before overriding the Antigravity snapshot guard.
-            saved_host = force and from_host_menu and bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
-            saved = config.load_config(required=True) if saved_host else config.load_config()
+            # If the saved file vanished while a host session waited for the
+            # lock, applying defaults could revoke shared integrations.
+            host_session = force and bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
+            saved = config.load_config(required=host_session)
             if problem := saved.workflow.review.final_selection_error():
                 raise AgentBoxError(problem)
             if refresh_host:
-                report = runtime.apply_config(saved, saved_host=True) if saved_host else runtime.apply_config(saved)
+                # Only a menu save overrides the Antigravity snapshot guard.
+                report = (runtime.apply_config(saved, saved_host=True) if host_session and from_host_menu
+                          else runtime.apply_config(saved))
                 if not in_session():
                     migrations.write(APPLIED_PACKAGE, {"package": identity}, migrations.APPLIED_PACKAGE)
             else:

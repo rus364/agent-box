@@ -5528,7 +5528,6 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
 
     # A busy editor in one home must not prevent revocation in the others.
     errors = [] if cleanup_errors is None else cleanup_errors
-    start = len(report)
     instructions = [CODEX_HOME / "AGENTS.md", CLAUDE_HOME / "CLAUDE.md"]
     home_error = None
     if include_freehand:
@@ -5545,14 +5544,13 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
             delegation_grant.reconcile(path, enabled, report, cleanup_errors=cleanup_errors)
         except (AgentBoxError, OSError) as exc:
             errors.append(f"Cannot reconcile delegation grant in {path} ({exc})")
-    # A retry skips revoked grants, so their warnings cannot be recovered later.
     # Never downgrade a separate grant failure to an optional home problem.
     if home_error is not None:
         if cleanup_errors is None and not errors:
-            raise FreehandRefreshError("\n".join([home_error, *report[start:]]))
+            raise FreehandRefreshError(home_error)
         errors.append(home_error)
     if cleanup_errors is None and errors:
-        raise AgentBoxError("\n".join(errors + report[start:]))
+        raise AgentBoxError("\n".join(errors + report))
 
 
 def _freehand_integrations(config, report, *, cleanup_errors=None):
@@ -5678,14 +5676,19 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     ensure_state_dirs()
     profiles = {}
     saved = getattr(config, "_project_base", config)
-    include_freehand = apply_host and (saved.box.tools.groups["freehand"] or os.path.lexists(paths.FREEHAND_HOME))
+    include_freehand = False
     freehand_error = None
+    grant_report = []
     if not session:
         if not inside_box():
+            # Freehand has one shared profile, so a host session can apply
+            # the saved settings without inspecting per-workspace mounts.
+            include_freehand = saved.box.tools.groups["freehand"] or os.path.lexists(paths.FREEHAND_HOME)
             try:
-                _delegation_grants(saved.workflow.delegation_grant, report, include_freehand=include_freehand)
+                _delegation_grants(saved.workflow.delegation_grant, grant_report, include_freehand=include_freehand)
             except FreehandRefreshError as exc:
                 freehand_error = exc
+            report.extend(grant_report)
         NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
         report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
@@ -5726,6 +5729,9 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
             _freehand_integrations(saved, report)
         except FreehandRefreshError as exc:
             freehand_error = exc
+    if freehand_error is not None and grant_report:
+        # A retry skips revoked grants and cannot repeat their warnings.
+        freehand_error = FreehandRefreshError("\n".join([str(freehand_error), *grant_report]))
     from . import agent_profiles
     try:
         report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
