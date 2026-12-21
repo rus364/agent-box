@@ -22,7 +22,7 @@ def _possible_grant(text):
     """A hint for the user only. Prose never establishes ownership."""
     text = text.casefold()
     return ("agent-box" in text
-            and re.search(r"\b(?:authori[sz]|allow|approv|permit|grant|consent|may\b)", text)
+            and re.search(r"\b(?:authori[sz]|allow|approv|permi[st]|grant|consent|may\b)", text)
             and re.search(r"\b(?:delegat|review|worker|scout|sync|share|send)", text))
 
 

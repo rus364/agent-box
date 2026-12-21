@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, paths, runtime, upgrades
+from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, delegation_grant, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
 from agent_box.config_menu import EditResult
 from agent_box.errors import AgentBoxError, AgyRefreshError, SharedFileConflict
@@ -1268,6 +1268,12 @@ class ApplyConfigTests(unittest.TestCase):
         copies = {copy.read_bytes(): copy for copy in path.parent.glob("*/AGENTS.md.saved")}
         self.assertIn(str(copies[personal]), "\n".join(installed))
         self.assertIn(str(copies[granted]), "\n".join(removed))
+
+    def test_permission_wording_counts_as_a_possible_hand_written_grant(self):
+        """Revocation leaves user prose in place, so common consent wording must still draw the overlap warning."""
+        self.assertTrue(delegation_grant._possible_grant(
+            "I give agent-box permission to share code with the reviewer."))
+        self.assertFalse(delegation_grant._possible_grant("agent-box builds images for the reviewer."))
 
     def test_non_utf8_instructions_need_a_warning_only_for_possible_grant_changes(self):
         """An undecodable file is safe to ignore only when cleanup has no marker to check."""
