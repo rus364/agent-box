@@ -1470,7 +1470,8 @@ class TelegramControlTests(unittest.TestCase):
         refused(route, "codex", "native-input")
         self.bot.selected = self.one
         self.advance("started")
-        self.handle("queued before approval")
+        with mock.patch.object(control, "_codex_turn", return_value="busy"):
+            self.handle("queued before approval")
         self.assertIsNotNone(self.one.queued)
         client, notice = self.codex_prompt(route)
         self.assertIn("Codex", notice["text"])
@@ -1529,13 +1530,14 @@ class TelegramControlTests(unittest.TestCase):
                 self.drain()
                 edit, = self.requests("editMessageText")
                 self.assertEqual(edit["message_id"], 88)
-                self.assertIn("Answered in the terminal", edit["text"])
+                self.assertIn("Approval closed here", edit["text"])
                 self.assertEqual(edit["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
                 self.press("allow", 88)
                 self.assertIn("expired", self.requests("sendMessage")[-1]["text"])
                 if stopped:
                     continue
-                self.handle("follow-up")
+                with mock.patch.object(control, "_codex_turn", return_value="busy"):
+                    self.handle("follow-up")
                 self.assertIsNotNone(self.one.queued)
                 self.press("cancel", 71)
                 self.drain()
@@ -1576,36 +1578,35 @@ class TelegramControlTests(unittest.TestCase):
 
         with (mock.patch.dict(os.environ, route, clear=True),
               mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "_codex_turn", return_value="sent") as send):
+              mock.patch.object(control, "_codex_turn", side_effect=["busy", "busy", "sent"]) as send):
             hook("UserPromptSubmit")
             self.handle("cancel me")
-            self.assertEqual(self.requests("sendMessage")[-1]["reply_markup"],
+            self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
                              notify.inline_keyboard(("Cancel", "cancel")))
             self.press("cancel", 71)
             hook("Stop")
             self.drain()
-            send.assert_not_called()
+            send.assert_called_once_with(self.one.origin, self.one.codex_endpoint, "cancel me")
             self.assertIn("Cancelled", self.requests("editMessageText")[-1]["text"])
             hook("UserPromptSubmit")
             self.handle("follow-up")
-            send.assert_not_called()
+            self.assertIsNotNone(self.one.queued)
             hook("Stop")
             hook("Stop")
             self.drain()
-            send.assert_called_once_with(self.one.origin, self.one.codex_endpoint, "follow-up")
+            self.assertEqual([call.args[2] for call in send.call_args_list], ["cancel me", "follow-up", "follow-up"])
             capture.assert_not_called()
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎"), (103, "👀"), (103, "👍")])
         self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
 
     def test_codex_refusals_never_fall_through_to_the_pane(self):
-        """A busy server without a matching start hook cannot establish a safe queue boundary."""
+        """A refused private turn must leave both the terminal editor and the queue untouched."""
         self.codex_session()
         self.completion()
-        for code, output, reason in ((0, b"busy", control.TURN_CHANGED), (0, b"dialog", control.DIALOG),
-                                     (0, b"unavailable", control.UNAVAILABLE), (1, b"", control.UNAVAILABLE)):
+        for output, reason in ((b"dialog", control.DIALOG), (b"unavailable", control.UNAVAILABLE)):
             with (self.subTest(output=output),
                   mock.patch.object(control.subprocess, "run", return_value=mock.Mock(
-                      returncode=code, stdout=output)) as run,
+                      returncode=0, stdout=output)) as run,
                   mock.patch.object(control, "_tmux") as tmux):
                 self.handle("refuse this")
                 self.drain()
@@ -1642,13 +1643,66 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIsNone(self.one.queued)
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
 
+    def test_codex_new_local_turn_during_stop_delivery_discards_the_old_text(self):
+        """A busy reply after a new local turn must never resurrect the previous turn's queue."""
+        self.codex_session()
+        self.advance("started")
+
+        def deliver(*_args):
+            self.advance("started")
+            return "busy"
+
+        with mock.patch.object(control, "_codex_turn", return_value="busy") as send:
+            self.handle("old")
+            self.assertIsNotNone(self.one.queued)
+            send.side_effect = deliver
+            self.advance("finished")
+            self.drain()
+            self.assertIsNone(self.one.queued)
+            self.advance("finished")
+            self.drain()
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
+        self.assertIn("A newer local turn started.", self.requests("editMessageText")[-1]["text"])
+
+    def test_codex_workspace_exec_failure_leaves_delivery_unconfirmed_without_retry(self):
+        """Podman can return 125 after turn/start, so a failed exec cannot prove non-delivery."""
+        self.codex_session(container="box-id")
+        self.completion()
+        with mock.patch.object(control.subprocess, "run", return_value=mock.Mock(returncode=125, stdout=b"")) as run:
+            self.handle("once")
+            self.advance("finished")
+            self.drain()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][:5], ["/podman", "--remote=false", "exec", "-i", "box-id"])
+        self.assertEqual(self.requests("editMessageText")[-1]["text"], control.UNCONFIRMED)
+        self.assertIsNone(self.one.queued)
+
+    def test_codex_new_text_rechecks_the_server_after_an_unconfirmed_turn_without_stop(self):
+        """A lost reply must neither block later text on a missing Stop nor retry the original message."""
+        self.codex_session()
+        self.completion()
+        with mock.patch.object(control, "_codex_turn", side_effect=[None, "sent", "busy", "sent"]) as send:
+            self.handle("uncertain")
+            self.assertEqual(self.requests("editMessageText")[-1]["text"], control.UNCONFIRMED)
+            self.handle("fresh")
+            self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
+            self.handle("later")
+            self.assertEqual(self.one.queued.value, "later")
+            self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
+                             notify.inline_keyboard(("Cancel", "cancel")))
+            self.advance("finished")
+            self.drain()
+        self.assertEqual([call.args[2] for call in send.call_args_list], ["uncertain", "fresh", "later", "later"])
+        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.reactions()[-1], (103, "👍"))
+
     def test_codex_command_timeout_does_not_retry_or_claim_non_delivery(self):
         """The box command may already have submitted the text when Podman stops answering."""
         self.codex_session(container="box-id")
         self.advance("started")
         with mock.patch.object(control.subprocess, "run", side_effect=subprocess.TimeoutExpired("podman", 5)) as run:
             self.handle("once")
-            self.advance("finished")
             self.drain()
             self.assertIs(self.one.turn, notify_service.Turn.BUSY)
             self.advance("finished")

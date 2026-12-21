@@ -135,7 +135,7 @@ def route_environment(environment, *, inherited=False):
     return {}
 
 
-def submit(route, agent, kind, detail, *, display_project=""):
+def submit(route, agent, kind, detail, *, display_project="") -> bool:
     project = [display_project] if display_project else []
     message = [route[ROUTE_ENV], agent, kind, detail, *project]
     try:
@@ -147,9 +147,9 @@ def submit(route, agent, kind, detail, *, display_project=""):
             client.connect(route[SOCKET_ENV])
             client.sendall(wire + b"\n")
             # Acceptance precedes hook exit, even when the provider exits next.
-            client.recv(1)
+            return client.recv(1) == b"1"
     except (OSError, ValueError):
-        pass
+        return False
 
 
 def submit_prompt(route, kind, detail, *, agent="claude", client=None):
@@ -432,7 +432,8 @@ class Service:
                         inherited = token != registered_token
                         if kind == CODEX_ENDPOINT:
                             # A nested client must never redirect its parent's input.
-                            if (inherited or agent != "codex" or entry.origin.agent != agent
+                            if (inherited or entry.control_user is None
+                                    or agent != "codex" or entry.origin.agent != agent
                                     or not entry.origin.provider_remote or entry.codex_endpoint
                                     or not os.path.isabs(detail) or not detail.isprintable()
                                     or len(os.fsencode(detail)) >= 108):

@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from threading import Event, Thread
 from pathlib import Path
 
@@ -30,6 +30,7 @@ START_TIMEOUT = 10
 CONNECT_TIMEOUT = 30
 INITIAL_CONNECT_WAIT = 0.5
 INITIAL_POLL_INTERVAL = 0.1
+CONVERSATION_POLL_INTERVAL = 1.0
 CONNECT_HELP = ("check network/VPN access to ChatGPT or disable Remote Control on the native Codex daemon "
                 "(codex app-server daemon disable-remote-control)")
 RPC_TIMEOUT_MESSAGE = "Codex app-server did not answer in time"
@@ -425,8 +426,8 @@ def connect_unix_rpc(connection: socket.socket, endpoint: Path, deadline: float)
     return rpc
 
 
-def _conversation(rpc: UnixRpc, deadline: float) -> tuple[str, dict] | None:
-    loaded = rpc.call("thread/loaded/list", {}, timeout=reply_time_left(deadline))
+def _conversation(rpc: UnixRpc, deadline: float, *, on_message=None) -> tuple[str, dict] | None:
+    loaded = rpc.call("thread/loaded/list", {}, timeout=reply_time_left(deadline), on_message=on_message)
     threads = loaded.get("data")
     if (not isinstance(threads, list) or not 0 < len(threads) <= 8 or loaded.get("nextCursor") is not None
             or not all(isinstance(item, str) and item for item in threads)):
@@ -434,7 +435,12 @@ def _conversation(rpc: UnixRpc, deadline: float) -> tuple[str, dict] | None:
     # After its first turn Codex keeps an ephemeral title thread loaded beside the conversation.
     conversations = []
     for item in threads:
-        thread = rpc.call("thread/read", {"threadId": item}, timeout=reply_time_left(deadline)).get("thread")
+        try:
+            thread = rpc.call("thread/read", {"threadId": item}, timeout=reply_time_left(deadline),
+                              on_message=on_message).get("thread")
+        except RpcRejected:
+            # The TUI can unload a thread between list and read.
+            return None
         if not isinstance(thread, dict) or thread.get("id", item) != item:
             return None
         if thread.get("ephemeral") is not True and thread.get("threadSource") in (None, "user"):
@@ -478,9 +484,10 @@ _DECISIONS = {"allow": "accept", "deny": "decline"}
 
 @dataclass
 class _Approval:
-    turn: str
-    item: str
-    client: socket.socket = field(default_factory=lambda: socket.socket(socket.AF_UNIX))
+    turn: str | None
+    item: str | None
+    flag: str
+    client: socket.socket | None = None
     decision: str | None = None
 
     def ask(self, route, detail, actions):
@@ -491,6 +498,8 @@ class _Approval:
             self.decision = _DECISIONS[answer]
 
     def cancel(self):
+        if self.client is None:
+            return
         # A blocked makefile read retains the descriptor even after close.
         with contextlib.suppress(OSError):
             self.client.shutdown(socket.SHUT_RDWR)
@@ -539,6 +548,12 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
     pending: dict[int | str, _Approval] = {}
     files = {}
 
+    def retire(keys):
+        for key in keys:
+            pending.pop(key).cancel()
+        if keys and not pending:
+            notify_service.submit(route, "codex", "resumed", "")
+
     def receive(message):
         method, params = message.get("method"), message.get("params")
         if not isinstance(params, dict) or params.get("threadId") != thread_id:
@@ -572,61 +587,88 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float):
             if not isinstance(status, dict):
                 return
             flags = status.get("activeFlags", [])
-            if not isinstance(flags, list) or "waitingOnApproval" in flags:
+            if not isinstance(flags, list):
                 return
-            resolved = list(pending)
+            resolved = [key for key, req in pending.items() if req.flag not in flags]
         else:
             key, decisions = message.get("id"), params.get("availableDecisions")
-            if (type(key) not in (int, str) or key in pending or not isinstance(turn, str) or not turn
-                    or not isinstance(item, str) or not item or not isinstance(decisions, list)):
+            if type(key) not in (int, str) or key in pending or not isinstance(method, str):
                 return
-            actions = [action for action, decision in _DECISIONS.items() if decision in decisions]
-            detail = _approval_detail(method, params, files.get((turn, item)))
-            if actions and detail:
-                if len(actions) == 1:
-                    detail = {"detail": detail, "action": actions[0]}
-                request = pending[key] = _Approval(turn, item)
-                Thread(target=request.ask, args=(route, detail, actions), daemon=True).start()
+            if method.endswith("/requestApproval"):
+                kind, flag = "terminal-permission", "waitingOnApproval"
+            elif method in ("item/tool/requestUserInput", "mcpServer/elicitation/request"):
+                kind, flag = "terminal-input", "waitingOnUserInput"
+            else:
+                return
+            # Some dialogs have no item or turn ID. Track the request until resolution
+            # so a repeated notification cannot create a second notice or a new grant.
+            request = pending[key] = _Approval(turn, item, flag)
+            if isinstance(turn, str) and turn and isinstance(item, str) and item and isinstance(decisions, list):
+                actions = [action for action, decision in _DECISIONS.items() if decision in decisions]
+                detail = _approval_detail(method, params, files.get((turn, item)))
+                if actions and detail:
+                    if len(actions) == 1:
+                        detail = {"detail": detail, "action": actions[0]}
+                    request.client = socket.socket(socket.AF_UNIX)
+                    Thread(target=request.ask, args=(route, detail, actions), daemon=True).start()
+                    return
+            notify_service.submit(route, "codex", kind, "Respond in the terminal or the ChatGPT app.")
             return
-        for key in resolved:
-            pending.pop(key).cancel()
-        if resolved and not pending:
-            notify_service.submit(route, "codex", "resumed", "")
+        retire(resolved)
 
     try:
+        # Discovery and resume share the subscription socket. Preserve intervening
+        # requests and local resolutions without nesting RPCs in a reply handler.
+        messages = []
         rpc.call("thread/resume", {"threadId": thread_id, "excludeTurns": True},
-                 timeout=reply_time_left(deadline), on_message=receive)
+                 timeout=reply_time_left(deadline), on_message=messages.append)
+        recheck = time.monotonic() + CONVERSATION_POLL_INTERVAL
         while True:
-            # One owner for all WebSocket frames, including pongs. Process a local
-            # resolution already on the wire before sending any Telegram answer.
-            timeout = INITIAL_POLL_INTERVAL if pending else None
-            if any(request.decision for request in pending.values()):
-                timeout = 0
-            if select.select([rpc.reader], [], [], timeout)[0]:
+            answers = [(key, request) for key, request in pending.items() if request.decision]
+            timeout = max(0, recheck - time.monotonic())
+            if pending:
+                timeout = min(timeout, INITIAL_POLL_INTERVAL)
+            if not messages and select.select([rpc.reader], [], [], 0 if answers else timeout)[0]:
                 message = rpc.read_message(time.monotonic() + START_TIMEOUT)
                 if not isinstance(message, dict):
+                    raise Unavailable("Codex app-server returned an invalid message")
+                messages.append(message)
+            if (answers or time.monotonic() >= recheck
+                    or any("id" in msg or msg.get("method") == "thread/started" for msg in messages)):
+                current = _conversation(rpc, time.monotonic() + START_TIMEOUT, on_message=messages.append)
+                if not current or current[0] != thread_id:
+                    retire(list(pending))
                     return
+                recheck = time.monotonic() + CONVERSATION_POLL_INTERVAL
+            # Process a local resolution already on the wire before sending a Telegram answer.
+            for message in messages:
                 receive(message)
-                continue
-            for key, request in list(pending.items()):
-                if request.decision:
-                    reply = {"id": key, "result": {"decision": request.decision}}
-                    rpc.send_text(json.dumps(reply).encode(), time.monotonic() + TURN_TIMEOUT)
-                    del pending[key]
+            messages.clear()
+            for key, request in answers:
+                if pending.get(key) is not request:
+                    continue
+                reply = {"id": key, "result": {"decision": request.decision}}
+                rpc.send_text(json.dumps(reply).encode(), time.monotonic() + TURN_TIMEOUT)
+                del pending[key]
     finally:
         for request in pending.values():
             request.cancel()
 
 
 def _subscribe_approvals(route, endpoint: Path):
-    # The TUI can take a while to load the conversation. Only discovery is timed.
     with contextlib.suppress(Unavailable, OSError, ValueError, RecursionError, RuntimeError):
-        deadline = time.monotonic() + CONNECT_TIMEOUT
-        with socket.socket(socket.AF_UNIX) as connection:
-            rpc = connect_unix_rpc(connection, endpoint, deadline)
-            while not (conversation := _conversation(rpc, deadline)):
-                time.sleep(min(INITIAL_POLL_INTERVAL, reply_time_left(deadline)))
-            _watch_approvals(rpc, route, conversation[0], deadline)
+        startup = time.monotonic() + CONNECT_TIMEOUT
+        while True:
+            # Disconnect on a switch so our subscription cannot keep the old thread loaded.
+            with socket.socket(socket.AF_UNIX) as connection:
+                rpc = connect_unix_rpc(connection, endpoint, time.monotonic() + START_TIMEOUT)
+                while not (conversation := _conversation(rpc, time.monotonic() + START_TIMEOUT)):
+                    time.sleep(INITIAL_POLL_INTERVAL if time.monotonic() < startup else CONVERSATION_POLL_INTERVAL)
+                try:
+                    _watch_approvals(rpc, route, conversation[0], time.monotonic() + START_TIMEOUT)
+                except RpcRejected:
+                    # A switch can also race thread/resume after a successful read.
+                    time.sleep(CONVERSATION_POLL_INTERVAL)
 
 
 def preflight(server: list[str], cwd: Path) -> None:
@@ -851,8 +893,8 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
         from . import notify_service
 
         route = notify_service.route_environment(os.environ)
-        if route and not route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX):
-            notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, str(endpoint))
+        if (route and not route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX)
+                and notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, str(endpoint))):
             with contextlib.suppress(RuntimeError):
                 Thread(target=_subscribe_approvals, args=(route, endpoint), daemon=True).start()
 

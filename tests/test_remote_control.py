@@ -649,6 +649,12 @@ def send_message(connection, message):
     length = bytes([len(payload)]) if len(payload)<126 else b'\x7e'+len(payload).to_bytes(2,'big')
     connection.sendall(b'\x81'+length+payload)
 
+def send_later(connection, requests):
+    while not (home / 'release-approval').exists():
+        time.sleep(.01)
+    for request in requests:
+        send_message(connection, request)
+
 def serve_connection(connection, connection_id):
     probe_release = os.environ.get('RC_TEST_PROBE_RELEASE_FILE')
     probe_method = os.environ.get('RC_TEST_PROBE_METHOD', 'remoteControl/status/read')
@@ -686,10 +692,8 @@ def serve_connection(connection, connection_id):
                     for request in fixture.get('requests', []):
                         send_message(connection, request)
                     if 'later' in fixture:
-                        while not (home / 'release-approval').exists():
-                            time.sleep(.01)
-                        for request in fixture['later']:
-                            send_message(connection, request)
+                        # Keep answering discovery RPCs while a Telegram prompt is open.
+                        Thread(target=send_later, args=(connection, fixture['later']), daemon=True).start()
     except (BrokenPipeError, ConnectionResetError):
         pass
 
@@ -883,22 +887,31 @@ class CodexLifecycleTests(unittest.TestCase):
         bot = telegram_control.Bot(service, 'bot', 101, 202, '', request=api)
         service.bots['bot'] = bot
         value = '  literal "$(echo hello)" & π\nline two  '
+        self.set_threads(status={'type': 'active'})
         with service.lock:
             service.advance_locked(entry, 'started')
         bot.accept_text(entry, value, 6)
         subscriber = self.wait_event('subscribed')['connection_id']
-        self.assertFalse(any(e['kind'] == 'thread_read' and e['connection_id'] != subscriber for e in self.events()))
+        self.assertIsNotNone(entry.queued)
+        self.assertFalse(any(e['kind'] == 'turn_request' for e in self.events()))
+        self.set_threads(status={'type': 'idle'})
         with service.lock:
             service.advance_locked(entry, 'finished')
             service.advance_locked(entry, 'finished')
         service.text_jobs.put(None)
         service.send_texts()
         self.assertEqual([e['params'] for e in self.events()
-                          if e['kind'] == 'thread_read' and e['connection_id'] != subscriber], [{'threadId': 'tui'}])
+                          if e['kind'] == 'thread_read' and e['connection_id'] != subscriber], [{'threadId': 'tui'}] * 2)
         self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'turn_request'],
                          [{'threadId': 'tui', 'input': [{'type': 'text', 'text': value}]}])
         self.assertIs(entry.turn, notify_service.Turn.BUSY)
         self.assertEqual(api.call_args.args[2]['text'], 'Delivered.')
+
+    def set_threads(self, **fixture):
+        # The live subscriber may be reading the fixture while the TUI switches threads.
+        path = self.home / 'thread.tmp'
+        path.write_text(json.dumps(fixture))
+        path.replace(self.home / 'thread.json')
 
     def approval(self, key, method='item/commandExecution/requestApproval', **params):
         return {'id': key, 'method': method, 'params': {
@@ -910,7 +923,7 @@ class CodexLifecycleTests(unittest.TestCase):
         fixture = {'loaded': {'data': ['title', 'tui']}, 'requests': requests}
         if later:
             fixture['later'] = later
-        (self.home / 'thread.json').write_text(json.dumps(fixture))
+        self.set_threads(**fixture)
         self.listener = self.enterContext(notify_service._listener(self.home / 'notify.sock', socket.SOCK_STREAM))
         self.listener.settimeout(8)
         self.launch(RC_TEST_WAIT='1', AGENT_BOX_NOTIFY_ROUTE='a' * 64,
@@ -1006,8 +1019,8 @@ class CodexLifecycleTests(unittest.TestCase):
         """A thread that resumed work no longer has an approval to answer."""
         self.assert_local_resolution('thread/status/changed', status={'type': 'active', 'activeFlags': []})
 
-    def test_codex_unsupported_requests_and_other_threads_stay_local(self):
-        """Neither unfamiliar dialogs nor session-wide grants may borrow an Allow button."""
+    def test_codex_unsupported_requests_get_one_terminal_notice_and_no_decision(self):
+        """A hidden command or unsupported dialog needs a local answer, even if Codex repeats the request."""
         requests = [self.approval(index, method) for index, method in enumerate((
             'item/permissions/requestApproval', 'item/tool/requestUserInput', 'mcpServer/elicitation/request',
         ))]
@@ -1015,9 +1028,52 @@ class CodexLifecycleTests(unittest.TestCase):
                          self.approval(4, threadId='phone'), self.approval(5, availableDecisions=None),
                          self.approval(6, command='ok ' + 'x' * 900 + ' && hidden'),
                          self.approval(7, command='only this request')])
+        requests[2]['params'] = {'threadId': 'tui'}
+        requests.insert(1, requests[0])
         self.approval_session(requests)
+        for kind in ('permission', 'input', 'input', 'permission', 'permission', 'permission'):
+            peer, detail = self.notification('terminal-' + kind)
+            self.assertIn('terminal or the ChatGPT app', detail)
+            self.assertNotIn('hidden', detail)
+            self.assertEqual(peer.recv(1), b'')
         self.assertIn('only this request', self.decide(7, 'allow', 'accept'))
         self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
+
+    def test_codex_switch_retires_old_prompt_and_waits_for_a_single_conversation(self):
+        """An ambiguous /resume must withdraw old buttons and allow decisions only on the new thread."""
+        self.approval_session([self.approval(8)])
+        old, _ = self.notification('native-permission')
+        self.set_threads(loaded={'data': ['tui', 'next']}, requests=[self.approval(9)])
+        self.assertEqual(old.recv(1), b'')
+        resumed, _ = self.notification('resumed')
+        resumed.close()
+        self.wait_event('thread_read', after=len(self.events()))
+        self.set_threads(loaded={'data': ['title', 'next']},
+                         requests=[self.approval(10), self.approval(11, threadId='next', command='new command')])
+        self.assertIn('new command', self.decide(11, 'deny', 'decline'))
+        self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'subscribed'],
+                         [{'threadId': name, 'excludeTurns': True} for name in ('tui', 'next')])
+        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [11])
+
+    def test_codex_outbound_only_route_never_subscribes_after_endpoint_rejection(self):
+        """A notification grant alone must not expose private Codex dialogs to the bot."""
+        token = 'a' * 64
+        service = notify_service.Service()
+        origin = notify_service.Origin('codex', 'project', 'work', target='pane', provider_remote=True)
+        entry = service.registrations[token] = notify_service.Registration(origin, ('bot', '101'), None)
+        listener = self.enterContext(notify_service._listener(self.home / 'notify.sock', socket.SOCK_STREAM))
+        receiver = rc.Thread(target=service.receive_events, args=(listener,), daemon=True)
+        receiver.start()
+        self.addCleanup(receiver.join, 2)
+        self.addCleanup(service.stopped.set)
+        environment = dict(self.environment, AGENT_BOX_NOTIFY_ROUTE=token, AGENT_BOX_NOTIFY_SOCKET=listener.getsockname())
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.multiple(rc, CODEX_REMOTE_LOCK=self.home / 'remote-control.lock', SESSION_TEMP_ROOT=self.home),
+              mock.patch.object(rc, 'Thread') as subscriber, contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(rc.run_codex([str(self.fake)], wait_for_connection=True), 23)
+        self.assertTrue(self.wait_event('client')['remote'])
+        self.assertFalse(entry.codex_endpoint)
+        subscriber.assert_not_called()
 
     def test_codex_without_own_route_never_subscribes_to_approvals(self):
         """Neither a plain launch nor a nested one may expose dialogs on another session's grant."""

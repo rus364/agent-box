@@ -74,7 +74,7 @@ def _box_exec(origin, command, *, stdin):
 
 
 def _codex_turn(origin, endpoint, value):
-    from .remote_control import TURN_TIMEOUT, TURN_UNCONFIRMED
+    from .remote_control import TURN_TIMEOUT
     from .runtime import helper
 
     command = [*helper(bool(origin.container)), "notify", "codex-turn", endpoint]
@@ -87,15 +87,14 @@ def _codex_turn(origin, endpoint, value):
     try:
         result = subprocess.run(command, input=value.encode("utf-8"), capture_output=True,
                                 timeout=TURN_TIMEOUT + 2, env=env)
-    except subprocess.TimeoutExpired:
-        return None
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (FileNotFoundError, PermissionError, ValueError):
         return "unavailable"
-    if result.returncode == TURN_UNCONFIRMED or result.returncode < 0 or result.returncode >= 128:
+    except (OSError, subprocess.SubprocessError):
         return None
+    # Even Podman status 125 can follow a successful exec. Only a complete
+    # helper reply can confirm that the turn did or did not start.
     if result.returncode:
-        return "unavailable"
-    # An incomplete reply cannot rule out delivery.
+        return None
     word = result.stdout.strip()
     return word.decode("ascii") if word in (b"sent", b"busy", b"dialog", b"unavailable") else None
 
@@ -390,7 +389,7 @@ class Bot:
         # A local answer can arrive on either side of the Telegram upload.
         if prompt.message_id:
             body = {"chat_id": int(entry.credentials[1]), "message_id": prompt.message_id,
-                    "text": f"{self.label(entry)} · Answered in the terminal or the ChatGPT app.",
+                    "text": f"{self.label(entry)} · Approval closed here. Check the terminal or the ChatGPT app.",
                     "reply_markup": inline_keyboard(SCREEN_BUTTON)}
             self.service.text_jobs.put(partial(self.request, self.token, "editMessageText", body,
                                                proxy=self.proxy, timeout=5))
@@ -834,9 +833,10 @@ class Bot:
             if (not reason and not endpoint and entry.turn is Turn.DIALOG and entry.origin.agent != "agy"
                     and refusal in ("", DRAFT, UNSURE)):
                 self.service.advance_locked(entry, "resumed")
-            reason = reason or (DIALOG if entry.turn is Turn.DIALOG else refusal)
+            reason = reason or (DIALOG if entry.turn is Turn.DIALOG and not endpoint else refusal)
             if not reason:
-                busy = entry.turn is Turn.BUSY
+                # A lost turn/start reply can leave us without a matching Stop.
+                busy = entry.turn is Turn.BUSY and not endpoint
                 self.drop_locked(entry, "Replaced by newer text.")
                 pending = PendingText(source_id, self.chat, value, screen.identity if screen else None)
                 entry.queued = pending
@@ -876,32 +876,33 @@ class Bot:
         with self.service.lock:
             if entry.queued is not pending:
                 return
-            reason = self.blocked_locked(entry)
+            reason = self.blocked_locked(entry, probe_dialog=True)
             if reason or not entry.codex_endpoint or self.service.stopped.is_set():
                 self.drop_locked(entry, reason or UNAVAILABLE)
-                return
-            if entry.turn is Turn.BUSY:
                 return
             # Claim the send without holding the service lock across turn/start.
             # Its own UserPromptSubmit or Stop hook can arrive before the reply.
             entry.queued = None
             generation = entry.generation
             endpoint = entry.codex_endpoint
-            entry.turn = Turn.UNKNOWN
+            previous, entry.turn = entry.turn, Turn.UNKNOWN
 
         result = _codex_turn(entry.origin, endpoint, pending.value)
         with self.service.lock:
-            if entry.generation == generation:
-                if result in ("sent", None):
+            changed = entry.generation != generation
+            if not changed:
+                entry.turn = previous
+                if result == "sent":
                     self.service.advance_locked(entry, "started")
-                else:
-                    entry.turn = Turn.WAITING
-            if (result == "busy" and entry.turn is Turn.BUSY and not entry.queued
-                    and not self.blocked_locked(entry) and not self.service.stopped.is_set()):
+                elif result == "busy":
+                    entry.turn = Turn.BUSY
+            # Only fresh text can queue behind a turn that started during the probe.
+            if (result == "busy" and entry.turn is Turn.BUSY and not (after_stop and changed)
+                    and not entry.queued and not self.blocked_locked(entry) and not self.service.stopped.is_set()):
                 entry.queued = pending
                 if after_stop:
                     return
-                # A local turn won the race with immediate delivery. Offer Cancel on the same message.
+                # Offer Cancel on the original acknowledgement.
                 edit_id, pending.message_id = pending.message_id, None
             else:
                 edit_id = None
@@ -911,6 +912,8 @@ class Bot:
             self.outcome(pending, "" if result else UNCONFIRMED)
         else:
             reason = {"busy": TURN_CHANGED, "dialog": DIALOG}.get(result, UNAVAILABLE)
+            if result == "busy" and after_stop and changed:
+                reason = "A newer local turn started."
             self.outcome(pending, "Not delivered. " + reason)
 
     def deliver_text(self, entry, pending, screen=None, *, after_stop=False):

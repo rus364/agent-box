@@ -21,7 +21,7 @@ running boxes before setting up a separate host poller.
 | Agent | You are notified when |
 | --- | --- |
 | Claude | A foreground permission or input dialog opens, or a top-level turn finishes or fails |
-| Codex | A top-level turn with a transcript path finishes after you trust the native hooks, or a supported Remote Control approval arrives with session control enabled |
+| Codex | A top-level turn with a transcript path finishes after you trust the native hooks, or Remote Control requests permission or input with session control enabled |
 | MiniMax | The terminal needs permission or a top-level turn finishes |
 | Antigravity | A turn finishes or fails, or the interactive session requests permission, input or sign-in |
 
@@ -177,11 +177,12 @@ acknowledgement to show the outcome and remove **Cancel**. A reaction can
 be unavailable in your chat without affecting delivery. If input is
 unconfirmed, check `/screen` before retrying.
 
-**Codex Remote Control.** The bot starts a turn through the session's private
-app-server when it finds one loaded user conversation, idle with no active
-flags. The turn appears in the terminal and leaves any draft intact.
-Multiline text works independently of tmux paste support. Use `/screen` to
-see the pane.
+**Codex Remote Control.** The bot checks the private app-server for each new
+message and again when queued text is due. It starts a turn only if a single
+user conversation is loaded and idle with no active flags. An unconfirmed
+message is never retried automatically. The turn appears in the terminal and
+leaves any draft intact. Multiline text works independently of tmux paste
+support. Use `/screen` to see the pane.
 
 When Codex routes approvals to you, Telegram can answer command and file-change
 requests. Tap **Allow** or **Deny** on the notice, or reply `/allow` or `/deny`.
@@ -191,9 +192,10 @@ expire after 35 seconds including delivery time. If you answer in the terminal
 or the ChatGPT app first, the bot withdraws the buttons. A timeout leaves
 the Codex dialog open.
 
-With `approvals_reviewer = "auto_review"`, Codex sends no approval requests to
-the bot. Use the terminal or the ChatGPT app for other requests, including
-permission grants, questions, MCP forms and commands too long to show in full.
+For permission grants, questions, MCP forms and approvals the bot cannot
+show or answer safely, the notice directs you to the terminal or the ChatGPT
+app. With `approvals_reviewer = "auto_review"`, Codex sends no approval
+requests to the bot.
 
 **Terminal input.** For local Codex and other eligible sessions, the bot
 pastes into an empty editor. Clear a draft, close a dialog or leave tmux

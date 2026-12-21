@@ -80,10 +80,12 @@ It starts a turn only when it finds one loaded user conversation, idle with
 no active flags. Starting a turn on a busy thread would interrupt it, so the
 bot holds one message until the turn ends. Tap **Cancel** to withdraw it.
 
-The launcher subscribes to that conversation on the private server. When
-Codex routes approvals to you, Telegram can offer **Allow** and **Deny** for
-command and file-change requests with those one-time decisions. You can
-still answer in the terminal or the ChatGPT app. Use either for other
+The launcher follows the conversation across `/resume` and `/new`. It
+withdraws pending prompts on a switch and offers no approval buttons while
+several user conversations are loaded. When Codex routes approvals to you,
+Telegram can offer **Allow** and **Deny** for command and file-change
+requests with those one-time decisions. You can still answer in the
+terminal or the ChatGPT app. Use either for other
 requests and for approvals that time out in Telegram. With
 `approvals_reviewer = "auto_review"`, Codex handles approvals without
 sending them to Telegram.
