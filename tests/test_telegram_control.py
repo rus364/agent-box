@@ -772,6 +772,41 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"replacement")
         self.assertEqual(self.two.queued.value, "other")
 
+    def test_local_claude_and_minimax_answers_reopen_the_queue_until_stop(self):
+        """A local answer has no resume hook. Only the same dialog's disappearance can reopen the queue."""
+        self.bot.selected = self.one
+        for agent, kind, editor in (("claude", "permission", CLAUDE_EDITOR), ("mcode", "terminal-permission", b">")):
+            with (self.subTest(agent=agent),
+                  mock.patch.object(control, "capture", return_value=(self.screen(), b"Allow once")) as capture,
+                  mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+                self.one.origin = replace(self.one.origin, agent=agent)
+                self.advance("started")
+                self.advance(kind)
+                self.handle("while open")
+                self.assertEqual(self.requests("sendMessage")[-1]["text"], control.DIALOG)
+                self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
+
+                def newer_dialog(_entry, **_kwargs):
+                    self.advance(kind)
+                    return self.screen(), editor
+
+                capture.side_effect = newer_dialog
+                self.handle("stale capture")
+                self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
+                self.assertIsNone(self.one.queued)
+                generation = self.one.generation
+                capture.side_effect = None
+                capture.return_value = self.screen(), editor
+                self.handle("after local answer")
+                self.assertEqual(self.one.generation, generation)
+                self.assertIs(self.one.turn, notify_service.Turn.BUSY)
+                self.assertIn("Queued", self.requests("sendMessage")[-1]["text"])
+                tmux.assert_not_called()
+                self.advance("finished")
+                self.drain()
+                self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"after local answer")
+                self.assertEqual(self.reactions()[-1], (self.message_id, "👍"))
+
     def test_local_antigravity_answer_silently_reopens_the_queue_for_the_same_turn(self):
         """Working after a dialog must accept follow-ups without sending a notice or discarding queued text."""
         self.one.origin = replace(self.one.origin, agent="agy")
@@ -936,6 +971,15 @@ class TelegramControlTests(unittest.TestCase):
                 screen = self.screen(cursor_y=str(raw.count("\n", 0, raw.rindex("❯"))))
                 self.assertEqual(control.input_refusal("claude", screen, raw.encode(), "hello"), reason)
 
+    def test_bare_continuation_markers_cannot_hide_non_claude_drafts(self):
+        """Pasting at a bare marker would submit earlier lines of the user's draft with the follow-up."""
+        for agent, prompt, marker in (("mcode", "❯", ">"), ("agy", "❯", ">"), ("codex", "›", "›")):
+            for prefix in (f"{prompt} Explain this output", "  continuation", "────\nlocal text\n"):
+                with self.subTest(agent=agent, prefix=prefix):
+                    raw = f"{prefix}\n  {marker}"
+                    screen = self.screen(cursor_y=str(raw.count("\n")))
+                    self.assertEqual(control.input_refusal(agent, screen, raw.encode(), "hello"), control.DRAFT)
+
     def test_menu_words_in_history_do_not_block_an_empty_composer(self):
         """Only the active input area or a menu replacing it can signal a dialog."""
         for agent, raw, reason in (
@@ -954,8 +998,50 @@ class TelegramControlTests(unittest.TestCase):
         screen = self.screen(cursor_y="1")
         idle = b"history\n\x1b[1m\x1b[39m\xe2\x80\xba\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m   "
         typed = b"history\n\x1b[1m\x1b[39m\xe2\x80\xba\x1b[0m draft text here   "
+        framed = "────\n› \x1b[2mAsk Codex to do anything\n────\x1b[0m\nmodel\ncontext left".encode()
+        self.assertEqual(control.input_refusal("codex", screen, framed, "hello"), "")
         self.assertEqual(control.input_refusal("codex", screen, idle, "hello"), "")
         self.assertIn("draft", control.input_refusal("codex", screen, typed, "hello"))
+
+    def test_grey_placeholders_and_labelled_rules_leave_an_idle_composer_empty(self):
+        """Live Antigravity and MiniMax panes draw placeholders and rules in grey; reading them as drafts refused every message."""
+        rule = "\x1b[90m" + "─" * 20 + "\x1b[39m\n"
+        agy_idle = (rule + "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits auto-approved\x1b[39m\n"
+                    "\x1b[90m" + "─" * 12 + " ctx 0% ──\x1b[39m\n? for shortcuts\nstatus").encode()
+        mcode_idle = ("    ────\n  \x1b[1m›  \x1b[0m\x1b[7m\x1b[38;2;173;173;173mA\x1b[0m"
+                      "\x1b[38;2;173;173;173msk Mcode to do anything\x1b[39m\n    ────\n  status").encode()
+        self.assertEqual(control.input_refusal("agy", self.screen(cursor_y="1"), agy_idle, "hello"), "")
+        self.assertEqual(control.input_refusal("mcode", self.screen(cursor_y="1"), mcode_idle, "hello"), "")
+        typed = agy_idle.replace("\x1b[90mAuto mode: edits auto-approved".encode(), b"draft text")
+        self.assertEqual(control.input_refusal("agy", self.screen(cursor_y="1"), typed, "hello"), control.DRAFT)
+        menu = b"  Not now\n  Wait until quota resets\nKeyboard: \xe2\x86\x91/\xe2\x86\x93 Navigate  enter Select  esc Close"
+        self.assertEqual(control.input_refusal("agy", self.screen(cursor_y="2"), menu, "hello"), control.DIALOG)
+
+    def test_streaming_output_allows_queueing_but_must_settle_before_paste(self):
+        """Scrolling must not lose a follow-up, but a moving pane cannot authorize the final paste."""
+        self.bot.selected = self.one
+        self.advance("started")
+        screen = self.screen(pane_id="%7")
+        fields = screen.fields
+        moved = fields | {"history_size": "1", "cursor_x": "2", "cursor_y": "1"}
+        with (mock.patch.object(control, "_tmux", return_value=CLAUDE_EDITOR) as tmux,
+              mock.patch.object(control, "pane_fields") as probe):
+            for change in ({"pane_id": "%8"}, {"pane_width": "80"}, {"pane_in_mode": "1"}):
+                with self.subTest(change=change):
+                    probe.side_effect = [fields, moved | change]
+                    self.handle("unsafe")
+                    self.assertIsNone(self.one.queued)
+                    self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
+
+            probe.side_effect = [fields, moved]
+            self.handle("follow-up")
+            self.assertEqual(self.one.queued.pane, screen.identity)
+            self.assertIn("Queued", self.requests("sendMessage")[-1]["text"])
+            self.advance("finished")
+            probe.side_effect = [moved, moved, moved, moved | {"history_size": "2"}]
+            self.drain()
+        self.assertNotIn("if-shell", [call.args[1][0] for call in tmux.call_args_list])
+        self.assertIn("pane changed", self.requests("editMessageText")[-1]["text"])
 
     def test_stop_rechecks_queued_composer_and_original_pane(self):
         """A draft or a replacement pane can appear while the agent is still working."""

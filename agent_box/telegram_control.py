@@ -57,6 +57,9 @@ _FORMATS = (
     "cursor_x", "cursor_y", "pane_width", "pane_height", "history_size", "alternate_on",
 )
 _FORMAT = "|".join("#{" + name + "}" for name in _FORMATS)
+# Output may move while queueing. Delivery still needs every tmux field to match.
+_QUEUE_FIELDS = (*_PANE_FIELDS, "pane_width", "pane_height", "alternate_on",
+                 "pane_in_mode", "pane_input_off", "bracket_paste_flag")
 _FIELDS = re.compile(
     r"[0-9a-f]{64}:[0-9]+:[0-9]+\|[0-9]+\|\$[0-9]+\|@[0-9]+\|%[0-9]+"
     # tmux 3.6 leaves this format empty. Every other field must still verify.
@@ -132,9 +135,14 @@ _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>
 _RULE = re.compile(r"\s*[─━]{3,}\s*")
 _MENU = re.compile(
     r"^\s*(?:[❯›>]\s*)?\d+[.)]\s+(?:yes|no|allow|deny)\b|^\s*[❯›>]\s*\d+[.)]\s+"
-    r"|enter to (?:select|confirm|submit)|esc to (?:cancel|go back)|do you want to proceed\?"
+    r"|enter (?:to )?(?:select|confirm|submit)|esc to (?:cancel|go back)|do you want to proceed\?"
     r"|permission required|allow once|choose an option|\[y/n\]", re.I | re.M,
 )
+
+
+def _placeholder(style):
+    red, green, blue = style.fg
+    return style.dim or style.hidden or (red == green == blue and 0x40 <= red <= 0xc0)
 
 
 def input_refusal(agent, screen, raw, value):
@@ -144,8 +152,9 @@ def input_refusal(agent, screen, raw, value):
     if screen.single_line_only and value.splitlines() != [value]:
         return "This pane accepts only one line."
     visible = visible_text(raw).rstrip().split("\n")
-    # Faint text in a composer is a placeholder (Codex: "Ask Codex to do anything"), not a draft.
-    lines = "\n".join("".join(" " if style.dim or style.hidden else char for char, style in cells).rstrip()
+    # Faint or grey text in a composer is a placeholder, not a draft: Codex dims
+    # "Ask Codex to do anything", Antigravity and MiniMax draw theirs in grey.
+    lines = "\n".join("".join(" " if _placeholder(style) else char for char, style in cells).rstrip()
                       for cells in styled_lines(raw)).rstrip().split("\n")
     markers = tuple(_PROMPTS.get(agent, ""))
     row = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 7), -1)
@@ -153,28 +162,37 @@ def input_refusal(agent, screen, raw, value):
 
     # A dialog can replace the composer. Otherwise ignore menu words in the transcript.
     start = None
-    if row is not None and agent == "claude":
-        upper = next((i for i in range(row - 1, -1, -1) if _RULE.fullmatch(visible[i])), None)
-        lower = next((i for i in range(row + 1, len(visible)) if _RULE.fullmatch(visible[i])), None)
-        if upper is not None and lower is not None:
-            start = upper + 1
-    elif row is not None and int(screen.fields["cursor_y"]) == row:
-        start = row
+    if row is not None:
+        top = 0 if agent == "claude" else max(0, row - 6)
+        upper = next((i for i in reversed(range(top, row)) if _RULE.fullmatch(visible[i])), None)
+        if agent == "claude":
+            lower = next((i for i in range(row + 1, len(visible)) if _RULE.fullmatch(visible[i])), None)
+            if upper is not None and lower is not None:
+                start = upper + 1
+        elif int(screen.fields["cursor_y"]) == row:
+            start = row
     if _MENU.search("\n".join(visible[start:][-8:])):
         return DIALOG
     if row is None:
         return UNSURE
-    if lines[row].lstrip()[1:].strip():
+    # The last line of a multiline draft can itself be a bare prompt marker.
+    if lines[row].lstrip()[1:].strip() or (upper is not None and any(lines[upper + 1:row])):
         return DRAFT
     if agent == "claude":
-        # A continuation can itself be a bare marker just above the lower rule.
-        if (upper is not None and any(lines[upper + 1:row])) or any(lines[row + 1:lower]):
+        if any(lines[row + 1:lower]):
             return DRAFT
         return "" if upper == row - 1 and lower == row + 1 else UNSURE
+    if upper is None and row:
+        previous = lines[row - 1]
+        if previous[:1].isspace() or previous.startswith(markers):
+            return DRAFT
     if start is None:
         return UNSURE
+    # Antigravity labels its lower rule ("─── ctx 0% ──").
+    if row + 1 < len(visible) and re.match(r"\s*[─━]{3,}", visible[row + 1]):
+        return ""
     tail = lines[row + 1:]
-    if tail and not _RULE.fullmatch(tail[0]) and any(tail):
+    if any(tail):
         if len(tail) > 2 or not re.search(r"for shortcuts|context left|esc to interrupt", tail[-1], re.I):
             return DRAFT
         if any(tail[:-1]):
@@ -182,14 +200,16 @@ def input_refusal(agent, screen, raw, value):
     return ""
 
 
-def capture(entry):
+def capture(entry, *, for_queue=False):
     fields = pane_fields(entry)
     if not fields or int(fields["pane_width"]) * int(fields["pane_height"]) > 100_000:
         return None, b""
     # -N keeps trailing blanks so a colored bar keeps its background to the right edge.
     raw = _tmux(entry.origin, ("capture-pane", "-p", "-e", "-N", "-t", fields["pane_id"]))
-    if raw is not None and pane_fields(entry) == fields:
-        return Screen(fields, hashlib.sha256(raw).digest()), raw
+    if raw is not None:
+        after = pane_fields(entry)
+        if after == fields or (for_queue and after and all(after[key] == fields[key] for key in _QUEUE_FIELDS)):
+            return Screen(fields, hashlib.sha256(raw).digest()), raw
     return None, b""
 
 
@@ -726,12 +746,12 @@ class Bot:
     def schedule_locked(self, entry):
         self.service.text_jobs.put(partial(self.deliver_text, entry, entry.queued))
 
-    def blocked_locked(self, entry):
+    def blocked_locked(self, entry, *, probe_dialog=False):
         if not self.has_entry_locked(entry):
             return UNAVAILABLE
         if entry.origin.provider_remote:
             return PROVIDER_REMOTE
-        if entry.prompt or entry.prompt_overlap or entry.turn is Turn.DIALOG:
+        if entry.prompt or entry.prompt_overlap or (entry.turn is Turn.DIALOG and not probe_dialog):
             return DIALOG
         if entry.turn is Turn.UNKNOWN:
             return "Turn state unknown. Wait for a turn to finish."
@@ -745,19 +765,23 @@ class Bot:
             self.refuse(source_id, "Text is too long or contains unsupported control characters.")
             return
         with self.service.lock:
-            reason = self.blocked_locked(entry)
+            reason = self.blocked_locked(entry, probe_dialog=True)
             if generation is None:
                 generation = entry.generation
-        if not reason:
-            screen, raw = capture(entry)
-            reason = input_refusal(entry.origin.agent, screen, raw, value)
+            for_queue = entry.turn in (Turn.BUSY, Turn.DIALOG)
         if reason:
             self.refuse(source_id, reason)
             return
+        screen, raw = capture(entry, for_queue=for_queue)
+        refusal = input_refusal(entry.origin.agent, screen, raw, value)
         with self.service.lock:
-            reason = self.blocked_locked(entry)
+            reason = self.blocked_locked(entry, probe_dialog=True)
             if entry.generation != generation:
                 reason = reason or "The turn changed. Please resend."
+            # Claude and MiniMax have no resume hook. Only these results reached the pane's menu check.
+            if not reason and entry.turn is Turn.DIALOG and refusal in ("", DRAFT, UNSURE):
+                self.service.advance_locked(entry, "resumed")
+            reason = reason or refusal
             if not reason:
                 busy = entry.turn is Turn.BUSY
                 self.drop_locked(entry, "Replaced by newer text.")
