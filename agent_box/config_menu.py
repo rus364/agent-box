@@ -149,7 +149,12 @@ HELP = {
     "tracker.recursive": "Project tracker identity: include every project under the bound project in the workflow. Project setting only.",
     "tracker.connections": "Provider URLs and tokens rendered into minimal runtime credential files only when tracker integration is enabled.",
     "box.browser": "Isolated Playwright MCP + Chromium in a separate container per agent session. Requires local rootless Podman in host and workspace modes; first use downloads the pinned image. No personal browser/profile access.",
-    "box.browser.enabled": "Start the isolated browser for Claude Code, Codex CLI, MiniMax Code and Antigravity CLI. Host sessions use host networking. Workspace sessions share their workspace network. Project files, explicit extra mounts and session outputs are accessible. Private workspace /tmp files are excluded. No workspace image rebuild needed.",
+    "box.browser.enabled": (
+        "Start the isolated browser for Claude Code, Codex CLI, MiniMax Code, Antigravity CLI and Freehand. "
+        "Freehand needs this setting enabled globally to register agent_box_browser. "
+        "Host sessions use host networking. Workspace sessions share their workspace network. "
+        "Project files, explicit extra mounts and session outputs are accessible. "
+        "Private workspace /tmp files are excluded. No workspace image rebuild needed."),
     "box.podman": "Where nested Podman's images, build cache, containers and volumes live: the host Podman volume agent-box-podman-<workspace id>. The tool group itself is under Image tools.",
     "box.persistent_cache": "Keep tool caches on the host between boxes. Off leaves the usual cache in the workspace container's filesystem until it is removed; tools may need fresh downloads next time. Installed tools and agent state stay persistent. Changing this requires stop/relaunch and never deletes an existing host cache.",
     "box.podman.persistent_data": "Keep the volume after the box is gone, so pulls and build cache survive between sessions. Off deletes it whenever the box goes away, so each box starts empty. `agent-box stop --podman-data` deletes it on demand.",
@@ -162,7 +167,7 @@ HELP = {
     "workflow": "Opt-in tracked-work orchestration, role models, review, publication, and cleanup policy.",
     "workflow.enabled": "Enable agent-box's tracked-task workflow. Enabling it does not itself expose provider or tracker credentials.",
     "workflow.delegation_grant": (
-        "Add a standing grant to personal Codex and Claude Code instructions for all projects. Authorize sharing "
+        "Add a standing grant to personal Codex, Claude Code and Freehand instructions for all projects. Authorize sharing "
         "relevant task text, code, diffs and evidence with current and future reviewer, worker, scout and sync "
         "providers and fallbacks, including scout summaries and sync tracker edits. Excludes credentials. "
         "Off removes only the managed grant. Global only."),

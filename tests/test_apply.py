@@ -18,7 +18,7 @@ from unittest import mock
 from agent_box import agy, agy_bridge, agy_settings, claude_settings, codex_settings, cli, config as config_module, delegation_grant, paths, runtime, upgrades
 from agent_box.config import Config, TrackerConnection
 from agent_box.config_menu import EditResult
-from agent_box.errors import AgentBoxError, AgyRefreshError, SharedFileConflict
+from agent_box.errors import AgentBoxError, AgyRefreshError, FreehandRefreshError, ProfileRefreshError, SharedFileConflict
 from agent_box.workspace import Workspace
 
 
@@ -1469,6 +1469,84 @@ class ApplyConfigTests(unittest.TestCase):
             runtime.apply_config(saved)
         self.assertTrue(path.is_symlink())
         self.assertFalse(path.exists())
+
+    def test_refused_freehand_home_defers_only_automatic_refresh_and_never_writes_through_a_link(self):
+        """Other homes must refresh safely while a refused Freehand home awaits repair and retry."""
+        saved = self._enabled()
+        saved.workflow.delegation_grant = True
+        saved.box.browser.enabled = True
+        config_module.save_config(saved)
+        home = paths.FREEHAND_HOME
+        target = self.root / "redirected"
+        target.mkdir()
+        home.symlink_to(target, target_is_directory=True)
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+            self.assertIn("Freehand configuration refresh pending", log.getvalue())
+            self.assertIn("symbolic link", log.getvalue())
+            self.assertIn("BEGIN AGENT-BOX delegation", (runtime.CODEX_HOME / "AGENTS.md").read_text())
+            with self.assertRaisesRegex(FreehandRefreshError, "symbolic link"):
+                upgrades.reconcile(force=True)
+            self.assertTrue(home.is_symlink())
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            home.unlink()
+            home.mkdir()
+            with mock.patch.object(runtime.freehand, "prepare_home", side_effect=AgentBoxError("home refused")):
+                upgrades.before_launch()
+                self.assertIn("home refused", log.getvalue())
+                self.assertEqual(list(home.iterdir()), [])
+                self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            upgrades.before_launch()
+        self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+        self.assertIn("agent_box_browser", json.loads((home / "config.json").read_bytes())["mcp_servers"])
+
+    def test_native_profile_conflict_still_refreshes_freehand_hooks_browser_and_skills(self):
+        """An editor holding a native role must not leave an unrelated Freehand session without its tools."""
+        from agent_box import agent_profiles, freehand_settings
+
+        saved = self._enabled()
+        saved.box.tools.groups["freehand"] = True
+        saved.box.browser.enabled = True
+        saved.host.notifications = config_module.NotificationsConfig(True, "token", "42")
+        config_module.save_config(saved)
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(agent_profiles, "sync", side_effect=ProfileRefreshError("busy role")),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+            self.assertIn("Native profile refresh pending", log.getvalue())
+            self.assertIn("busy role", log.getvalue())
+            home = paths.FREEHAND_HOME
+            data = json.loads((home / "config.json").read_bytes())
+            self.assertIn(freehand_settings.NOTIFY_COMMAND, data["hooks"]["post_turn"])
+            self.assertEqual(data["mcp_servers"]["agent_box_browser"], freehand_settings.BROWSER_SERVER)
+            self.assertEqual((home / "skills/ab-tracker/SKILL.md").read_text(), "# vikunja\n")
+            with self.assertRaisesRegex(ProfileRefreshError, "busy role"):
+                upgrades.reconcile(force=True)
+            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+
+    def test_native_and_freehand_failures_are_both_reported_before_retry(self):
+        """A second deferred failure must stay visible on both automatic and explicit apply."""
+        from agent_box import agent_profiles
+
+        saved = self._enabled()
+        saved.box.browser.enabled = True
+        config_module.save_config(saved)
+        paths.FREEHAND_HOME.mkdir()
+        path = paths.FREEHAND_HOME / "config.json"
+        path.write_text("[")
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch.object(agent_profiles, "sync", side_effect=ProfileRefreshError("busy role")),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+            with self.assertRaises(AgentBoxError) as failure:
+                upgrades.reconcile(force=True)
+            for message in (log.getvalue(), str(failure.exception)):
+                self.assertIn("busy role", message)
+                self.assertIn(str(path), message)
+            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            self.assertEqual(path.read_text(), "[")
 
     def test_freehand_invalid_profile_defers_the_upgrade_without_blocking_other_agents(self):
         """An unrelated launch can proceed, but the next launch must retry after the owner repairs the file."""

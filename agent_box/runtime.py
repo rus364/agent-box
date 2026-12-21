@@ -1300,6 +1300,10 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["box_policy"]["box"]["network"] = network
         # Browser containers are per-session capabilities, independent of the box image.
         rendered["box_policy"]["box"]["browser"] = {"enabled": browser_enabled}
+        # A joined box snapshots the per-launch choice. Nested Freehand still
+        # needs the global opt-in that controls its shared MCP registration.
+        if (global_enabled := _global_browser_enabled(config)) != browser_enabled:
+            rendered["global_browser_enabled"] = global_enabled
         rendered["box"]["browser"] = {"enabled": browser_enabled}
     if cluster_policy is not None:
         rendered["cluster_policy"] = copy.deepcopy(cluster_policy)
@@ -1488,6 +1492,18 @@ def tracker_warnings(config: Config) -> list[str]:
     if config.workflow.enabled and not config.tracker.enabled:
         problems.append("Workflow needs an enabled tracker connection before tracked work")
     return problems
+
+
+def _global_browser_enabled(config: Config) -> bool:
+    saved = getattr(config, "_project_base", config)
+    return getattr(saved, "_global_browser_enabled", saved.box.browser.enabled)
+
+
+def browser_warnings(config: Config, agent: str) -> list[str]:
+    if agent == "freehand" and config.box.browser.active() and not _global_browser_enabled(config):
+        return ["Freehand browser unavailable. Enable box.browser.enabled globally and run "
+                f"agent-box config apply on the host to register {browser.SERVER}."]
+    return []
 
 
 def browser_invocation(agent, rest):
@@ -4098,18 +4114,17 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         forwarded.extend(f"--env={name}" for name in forwarded_user_values(config, env))
     else:
         forwarded.extend(user_env(config, environment=env))
-    if agent in LAUNCH_AGENTS:
-        for name in SESSION_ENV:
-            env.pop(name, None)
-        forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in SESSION_ENV]
+    # Shell and doctor can also be launched from a Freehand session.
+    private = SESSION_ENV if agent in LAUNCH_AGENTS else {browser.FREEHAND_SOCKET}
+    for name in private:
+        env.pop(name, None)
+    forwarded = [item for item in forwarded if item[6:].partition("=")[0] not in private]
     if agent == "agy":
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "HOME"]
         forwarded.append(f"--env=HOME={HOST_HOME}")
     if agent == "freehand":
         env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
-        env.pop(browser.FREEHAND_SOCKET, None)
-        forwarded = [item for item in forwarded
-                     if item[6:].partition("=")[0] not in {"FREEHAND_HOME", browser.FREEHAND_SOCKET}]
+        forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "FREEHAND_HOME"]
         forwarded.append("--env=FREEHAND_HOME")
     named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV, *freehand.API_KEY_ENV)
     for index, item in enumerate(forwarded):
@@ -4600,8 +4615,11 @@ def _runtime_main(
     # The session directory is already mounted; browser choice is per invocation.
     session_tools = (apply_integrations and browser_invocation(agent, rest)
                      if agent in {"mcode", "agy", "freehand"} else True)
+    browser_problems = browser_warnings(config, agent) if session_tools else []
+    for problem in browser_problems:
+        warn(problem)
     browser_dir = (browser_session(config, workspace, runtime_state, agent)
-                   if session_tools and (agent != "agy" or config.box.browser.active()) else None)
+                   if session_tools and config.box.browser.active() and not browser_problems else None)
     if browser_dir is not None:
         try:
             inherited = existing.browser_mounts if existing is not None else extra_mounts
@@ -5512,6 +5530,7 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
     errors = [] if cleanup_errors is None else cleanup_errors
     start = len(report)
     instructions = [CODEX_HOME / "AGENTS.md", CLAUDE_HOME / "CLAUDE.md"]
+    home_error = None
     if include_freehand:
         try:
             if cleanup_errors is None:
@@ -5520,14 +5539,19 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
                 freehand.check_home()
             instructions.append(paths.FREEHAND_HOME / "AGENTS.md")
         except AgentBoxError as exc:
-            errors.append(str(exc))
+            home_error = str(exc)
     for path in instructions:
         try:
             delegation_grant.reconcile(path, enabled, report, cleanup_errors=cleanup_errors)
         except (AgentBoxError, OSError) as exc:
             errors.append(f"Cannot reconcile delegation grant in {path} ({exc})")
+    # A retry skips revoked grants, so their warnings cannot be recovered later.
+    # Never downgrade a separate grant failure to an optional home problem.
+    if home_error is not None:
+        if cleanup_errors is None and not errors:
+            raise FreehandRefreshError("\n".join([home_error, *report[start:]]))
+        errors.append(home_error)
     if cleanup_errors is None and errors:
-        # A retry skips revoked grants, so their warnings cannot be recovered later.
         raise AgentBoxError("\n".join(errors + report[start:]))
 
 
@@ -5655,9 +5679,13 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     profiles = {}
     saved = getattr(config, "_project_base", config)
     include_freehand = apply_host and (saved.box.tools.groups["freehand"] or os.path.lexists(paths.FREEHAND_HOME))
+    freehand_error = None
     if not session:
         if not inside_box():
-            _delegation_grants(saved.workflow.delegation_grant, report, include_freehand=include_freehand)
+            try:
+                _delegation_grants(saved.workflow.delegation_grant, report, include_freehand=include_freehand)
+            except FreehandRefreshError as exc:
+                freehand_error = exc
         NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
         report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
@@ -5691,12 +5719,22 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
             agy_errors.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=report))
             for root in profiles:
                 agy_errors.extend(agy_bridge.cleanup(root, report=report))
-    # Finish unrelated integrations before a profile conflict defers the update.
-    # Shared agent homes always use the saved lists, never one project's overlay.
+    # Shared homes use saved settings. A conflict in either profile must leave
+    # the other usable, but neither failure can advance the package marker.
+    if include_freehand and freehand_error is None:
+        try:
+            _freehand_integrations(saved, report)
+        except FreehandRefreshError as exc:
+            freehand_error = exc
     from . import agent_profiles
-    report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
-    if include_freehand:
-        _freehand_integrations(saved, report)
+    try:
+        report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
+    except ProfileRefreshError as exc:
+        if freehand_error is None:
+            raise
+        raise ProfileRefreshError(f"{exc}\n{freehand_error.pending}") from exc
+    if freehand_error is not None:
+        raise freehand_error
     check_agy_errors()
     for root, profile in profiles.items():
         if profile is not None:
@@ -6338,11 +6376,12 @@ def _host_main(
         detachable = tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest)
         tmux = shutil.which("tmux") if detachable else None
         session_name = None
-        if agent == "freehand":
-            env.pop(browser.FREEHAND_SOCKET, None)
         session_tools = (browser_invocation(agent, rest) if agent in {"mcode", "agy", "freehand"} else
                          agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))
-        if session_tools and config.box.browser.active():
+        browser_problems = browser_warnings(config, agent) if session_tools else []
+        for problem in browser_problems:
+            warn(problem)
+        if session_tools and config.box.browser.active() and not browser_problems:
             browser_dir = browser_root / uuid.uuid4().hex
             try:
                 broker = {}

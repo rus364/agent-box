@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import mcode, paths
+from . import browser, mcode, paths
 from .errors import AgentBoxError
 from .paths import CONTAINER_LAUNCHER_ROOT, HOST_TMUX_CONFIG
 
@@ -38,7 +38,8 @@ SESSION_MARKERS = {
     "mcode": mcode.BROKER,
     "agy": "ANTIGRAVITY_CONVERSATION_ID",
 }
-SESSION_ENV = frozenset((*SESSION_MARKERS.values(), mcode.SCOUT_PID))
+# The isolated browser socket grants access to just one Freehand session.
+SESSION_ENV = frozenset((*SESSION_MARKERS.values(), mcode.SCOUT_PID, browser.FREEHAND_SOCKET))
 
 
 def shell_status(returncode: int) -> int:

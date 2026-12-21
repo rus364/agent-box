@@ -615,6 +615,77 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
             self.plan(["freehand", "mcp", "tools", "user-server"])
             self.assertEqual(prepare.call_count, 2)
 
+    def test_nested_host_and_box_launches_cannot_reuse_the_parent_freehand_socket(self):
+        """A different CLI or a --no-browser launch must not get the parent grant, even by explicit forwarding."""
+        from agent_box import browser
+
+        key = browser.FREEHAND_SOCKET
+        self.config.box.env.forward = [key]
+        self.config.box.browser.enabled = True
+        options, _ = launch_options.parse(["--no-browser", "--no-tmux", "freehand"])
+        launch_options.apply(self.config, options.overrides)
+        with (mock.patch.dict(os.environ, {key: "/parent/mcp.sock"}),
+              mock.patch.object(runtime.shutil, "which", return_value="/fixture/cli"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as native,
+              mock.patch.object(browser, "prepare") as prepare):
+            for agent in ("claude", "freehand"):
+                with self.subTest(agent=agent):
+                    self.assertEqual(runtime.host_main(agent, [], options), 0)
+                    self.assertNotIn(key, native.call_args.kwargs["env"])
+                    plan = self.plan([agent], options)
+                    self.assertNotIn(key, plan.args[4])
+                    self.assertNotIn(key, plan.args[3])
+            self.config.box.env.set[key] = "/configured/mcp.sock"
+            for agent in ("shell", "doctor"):
+                with self.subTest(agent=agent):
+                    flags, env = runtime.invocation_env(self.config, agent)
+                    self.assertNotIn(key, env)
+                    self.assertFalse(any(item.partition("=")[0] == key for item in flags))
+            prepare.assert_not_called()
+
+    def test_project_only_browser_opt_in_warns_and_skips_freehand_brokers_in_both_modes(self):
+        """A project cannot register MCP in the shared profile, so starting a broker would waste resources."""
+        from agent_box import browser
+
+        overlay = project_config.apply(self.config, {"box": {"browser": {"enabled": True}}})
+        with (mock.patch.object(runtime, "launch_config", return_value=overlay),
+              mock.patch.object(runtime.shutil, "which", return_value="/fixture/freehand"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as native,
+              mock.patch.object(runtime, "browser_session") as session,
+              mock.patch.object(browser, "prepare") as prepare):
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(runtime.host_main("freehand", [], LaunchOptions(tmux=False)), 0)
+            self.assertIn("box.browser.enabled globally", log.getvalue())
+            self.assertNotIn(browser.FREEHAND_SOCKET, native.call_args.kwargs["env"])
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                plan = self.plan(["freehand"])
+            self.assertIn("box.browser.enabled globally", log.getvalue())
+            self.assertNotIn(browser.FREEHAND_SOCKET, plan.args[4])
+            session.assert_not_called()
+            prepare.assert_not_called()
+        with (mock.patch.object(cli, "effective_config", return_value=overlay),
+              mock.patch.object(cli, "_show_notes", return_value={}),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as log):
+            cli.config_show()
+        self.assertIn("box.browser.enabled globally", log.getvalue())
+        self.assertEqual(runtime.browser_warnings(overlay, "claude"), [])
+        overlay.box.browser.off = True
+        self.assertEqual(runtime.browser_warnings(overlay, "freehand"), [])
+
+    def test_joined_box_snapshot_keeps_project_browser_access_distinct_from_freehand_registration(self):
+        """A nested launch must not mistake another CLI's project opt-in for a global Freehand grant."""
+        spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)
+        with mock.patch.object(runtime, "image_tool_groups", return_value=None):
+            config.apply_box_policy(self.config, runtime.workspace_box_policy(spec))
+        with mock.patch.object(project_config, "load", return_value={"box": {"browser": {"enabled": True}}}):
+            joined = config.effective_config(self.config)
+            path = runtime.session_runtime(joined, runtime_state=spec.runtime_state)
+            with mock.patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(path)):
+                nested = config.effective_config()
+        self.assertTrue(nested.box.browser.active())
+        self.assertEqual(runtime.browser_warnings(nested, "claude"), [])
+        self.assertIn("box.browser.enabled", " ".join(runtime.browser_warnings(nested, "freehand")))
+
     def test_freehand_browser_uses_only_the_launch_socket_and_opt_out_withholds_it(self):
         """A disabled or management launch cannot reuse a parent session's browser through user environment."""
         from agent_box import browser, browser_client

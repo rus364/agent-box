@@ -1832,6 +1832,8 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
                 base._global_tracker_urls = rendered["global_tracker_urls"]
             launch = rendered.get("launch") if isinstance(rendered.get("launch"), dict) else {}
             box_policy = rendered.get("box_policy")
+            if isinstance(rendered.get("global_browser_enabled"), bool):
+                base._global_browser_enabled = rendered["global_browser_enabled"]
             cluster_policy = rendered.get("cluster_policy")
             if cluster_policy is not None:
                 base.box.k3s = K3sConfig.from_dict(cluster_policy)

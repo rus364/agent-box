@@ -1133,7 +1133,7 @@ for a subtask that just finished.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
-| `workflow.delegation_grant` | off | Maintain the [standing delegation grant](#delegation-approvals) in personal Codex and Claude Code instructions for all projects (global only) |
+| `workflow.delegation_grant` | off | Maintain the [standing delegation grant](#delegation-approvals) in personal Codex, Claude Code and Freehand instructions for all projects (global only) |
 | `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |

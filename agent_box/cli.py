@@ -899,7 +899,8 @@ def config_show() -> None:
         print(name + note if value is None else name.ljust(width + 2) + value + note)
     from . import runtime
     from .external_config import model_warnings
-    for problem in runtime.k3s_warnings(config) + model_warnings(config):
+    for problem in (runtime.k3s_warnings(config) + runtime.browser_warnings(config, config.agents.default)
+                    + model_warnings(config)):
         print(f"agent-box: warning: {problem}", file=sys.stderr)
 
 

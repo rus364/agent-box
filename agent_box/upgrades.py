@@ -101,7 +101,7 @@ def before_launch():
     except AgyRefreshError as exc:
         report = [f"Antigravity configuration refresh pending. {exc}"]
     except FreehandRefreshError as exc:
-        report = [f"Freehand configuration refresh pending. {exc}. Resolve the problem and run agent-box config apply"]
+        report = [exc.pending]
     except ProfileRefreshError as exc:
         report = [f"Native profile refresh pending. Use managed roles until the next successful apply. {exc}"]
     except HerdrApplyError as exc:

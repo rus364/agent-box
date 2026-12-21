@@ -17,6 +17,10 @@ class AgyRefreshError(AgentBoxError):
 class FreehandRefreshError(AgentBoxError):
     """A Freehand profile problem can defer refresh without blocking other agents."""
 
+    @property
+    def pending(self):
+        return f"Freehand configuration refresh pending. {self}. Resolve the problem and run agent-box config apply"
+
 
 class HerdrStateUnavailable(AgentBoxError):
     """A Desktop recovery record could not be stored before any provider starts."""
