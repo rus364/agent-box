@@ -110,12 +110,16 @@ while existing managed worktrees remain usable.
   delegation. Managed MiniMax and Antigravity lists use private scope tools
   across provider fallbacks. Workers and scouts are only launched, never tracked.
 - The scoped server returns guidance for a bad selector, missing file or
-  unmet tracker prerequisite. When the server confirms that a path or
-  tracker task lies outside the read assignment, it records the refusal
-  and returns its text as a hint. The read delivers no data or evidence
-  credit, so a completed report, verdict or sync outcome stands. A CLI
-  permission refusal can also appear in the diagnostics of a complete
-  answer. Protected or private entries, unauthorized tools or commits,
+  unmet tracker prerequisite. In workflow storage, a missing entry directly
+  in a granted reading directory or one of its ancestors gets a hint naming
+  the matching directories. The reviewer can retry without losing the run.
+  The hint earns no reading credit. Other rounds, existing ungranted entries
+  (including dangling links) and private names remain protected.
+  For ordinary paths and tracker tasks outside the read assignment, the
+  server records the refusal and returns its text as a hint. The read delivers
+  no data or evidence credit, so a completed report, verdict or sync outcome
+  stands. A CLI permission refusal can also appear in the diagnostics of a
+  complete answer. Protected or private entries, unauthorized tools or commits,
   damaged evidence, unresolved tracker reads, unexpected Git or I/O errors
   and out-of-scope or unconfirmed writes still prevent acceptance.
   Reviewers can report INCONCLUSIVE when they cannot read required evidence.

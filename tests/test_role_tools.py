@@ -2,13 +2,14 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import git_workflow as gw, role_tools
+from agent_box import git_workflow as gw, role_tools, text_delivery, workflow_state
 from workflow_fixtures import repository
 
 
@@ -16,6 +17,10 @@ class RecordedSourceTests(unittest.TestCase):
     @staticmethod
     def calls(root, failed, role, calls, **assignment):
         config = dict(role=role, root=str(root), paths=[], failed=str(failed), protected=[], assignment=assignment)
+        return RecordedSourceTests.serve(config, calls)
+
+    @staticmethod
+    def serve(config, calls):
         requests = [dict(id=i, method="tools/call", params=dict(name=name, arguments=args))
                     for i, (name, args) in enumerate(calls)]
         output = io.StringIO()
@@ -71,6 +76,74 @@ class RecordedSourceTests(unittest.TestCase):
                 self.assertEqual(role_tools.read_diagnostics(failed.parent), [
                     dict(tool=tool, code="path_outside_scope", path="outside the checkout", message=message)
                     for _ in entries])
+
+    def test_missing_workflow_page_points_to_grant_without_credit_or_denial(self):
+        """Omitting the round directory must allow a retry, and only the real page earns credit."""
+        for inside in (False, True):
+            with self.subTest(inside=inside), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / "repo"
+                root.mkdir()
+                state = (root if inside else Path(temp)) / "workflow"
+                current = state / "families/project/review-inputs/task/round"
+                current.mkdir(parents=True)
+                pages = list(text_delivery.page_files(current, b"required reading", 4096))
+                name, data = pages[0]
+                (current / name).write_bytes(data)
+                reading = text_delivery.required_reads(pages)
+                route = {"assignment": {"review_head": "a" * 40, "required_reads": reading}}
+                with patch.object(workflow_state, "WORKFLOW_STATE", state):
+                    server, failed = role_tools.server(route, "reviewer", Path(temp), root, [current])
+                scope = json.loads(Path(server["args"][-1]).read_bytes())
+                entries = (current.parent / name, current.parent.parent / "missing", current / "typo",
+                           Path(os.path.relpath(current.parent, root)) / "unused/.." / name)
+                replies = self.serve(scope, [("inspect_path", {"entry": str(entry)}) for entry in entries])
+                for reply in replies:
+                    self.assertFalse(reply.get("isError"))
+                    self.assertIn(str(current), reply["content"][0]["text"])
+                    self.assertNotIn("required reading", reply["content"][0]["text"])
+                self.assertFalse(failed.exists())
+                self.assertFalse(role_tools.reading_delivered(failed.parent, reading))
+                self.assertEqual(role_tools.read_diagnostics(failed.parent), [])
+
+                page, = self.serve(scope, [("inspect_path", {"entry": str(current / name)})])
+                self.assertEqual(page["content"][0]["text"].encode(), data)
+                self.assertTrue(role_tools.reading_delivered(failed.parent, reading))
+                self.assertFalse(failed.exists())
+
+    def test_workflow_hint_cannot_excuse_protected_entries_or_other_rounds(self):
+        """Existing siblings, links and private names must deny even beside a granted round."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            state = Path(temp) / "workflow"
+            family = state / "review-inputs/task"
+            current, prior = family / "current", family / "prior"
+            current.mkdir(parents=True)
+            prior.mkdir()
+            name = "page-000001.txt"
+            (prior / name).write_text("other review")
+            (family / name).write_text("private file")
+            (family / "dangling").symlink_to(family / "absent")
+            with patch.object(workflow_state, "WORKFLOW_STATE", state), \
+                    patch.dict(os.environ, CODEX_AUTH_PATH=str(family / "login")):
+                route = {"assignment": {"review_head": "a" * 40}}
+                server, failed = role_tools.server(route, "reviewer", Path(temp), root, [current])
+            scope = json.loads(Path(server["args"][-1]).read_bytes())
+            entries = (prior / name, prior / "missing", prior, family / name, family / "dangling",
+                       family / "login", family / ".git", family / ".agent-box.json")
+            calls = [("inspect_path", {"entry": str(entry)}) for entry in entries]
+            calls.append(("history", {"entry": str(family / "absent")}))
+            calls.append(("inspect_path", {"entry": str(family / "absent")}))
+            *denials, history, hint = self.serve(scope, calls)
+            for entry, reply in zip(entries, denials, strict=True):
+                with self.subTest(entry=entry):
+                    self.assertTrue(reply.get("isError"))
+                    self.assertNotIn(str(current), str(reply))
+            self.assertTrue(history.get("isError"))
+            self.assertFalse(hint.get("isError"))
+            self.assertTrue(failed.exists())
+            self.assertEqual([row["path"] for row in role_tools.read_diagnostics(failed.parent)],
+                             ["protected path"] * (len(entries) + 1))
 
     def test_outside_hint_cannot_clear_a_protected_history_denial(self):
         """An absolute history selector must not disguise a private entry as a harmless mistake."""
