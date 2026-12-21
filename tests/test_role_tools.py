@@ -110,6 +110,28 @@ class RecordedSourceTests(unittest.TestCase):
                 self.assertTrue(role_tools.reading_delivered(failed.parent, reading))
                 self.assertFalse(failed.exists())
 
+    def test_missing_page_hint_needs_only_search_permission_on_ancestors(self):
+        """A searchable but unlistable parent, as in a shared home, must still yield the retry hint."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            root.mkdir()
+            state = Path(temp) / "workflow"
+            current = state / "families/project/review-inputs/task/round"
+            current.mkdir(parents=True)
+            route = {"assignment": {"review_head": "a" * 40}}
+            with patch.object(workflow_state, "WORKFLOW_STATE", state):
+                server, failed = role_tools.server(route, "reviewer", Path(temp), root, [current])
+            scope = json.loads(Path(server["args"][-1]).read_bytes())
+            locked = state / "families"
+            locked.chmod(0o311)
+            try:
+                reply, = self.serve(scope, [("inspect_path", {"entry": str(current.parent / "page-000001.txt")})])
+            finally:
+                locked.chmod(0o700)
+            self.assertFalse(reply.get("isError"))
+            self.assertIn(str(current), reply["content"][0]["text"])
+            self.assertFalse(failed.exists())
+
     def test_workflow_hint_cannot_excuse_protected_entries_or_other_rounds(self):
         """Existing siblings, links and private names must deny even beside a granted round."""
         with tempfile.TemporaryDirectory() as temp:

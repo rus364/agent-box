@@ -509,20 +509,21 @@ def workflow_read_hint(target, paths, workflow_paths, config, *, evidence):
     grants = [str(path) for path in paths if path.is_relative_to(target.parent)]
     if not grants or not any(target.parent.is_relative_to(root) for root in workflow_paths):
         return
-    private = (*config["evidence_protected"], *config.get("outside_protected", ()))
-    reject_private_path(target, private, Path(config["profiles"]))
     hint = "Not found. Use the supplied path under " + " or ".join(map(json.dumps, grants)) + "."
     if evidence:
-        # The granted read already checks the leaf without following links.
+        # Granted reading keeps its own exclusions and checks the leaf without following links.
         return hint
+    private = (*config["evidence_protected"], *config.get("outside_protected", ()))
+    reject_private_path(target, private, Path(config["profiles"]))
 
     # A substituted parent must not turn this check into a probe elsewhere.
     # A dangling leaf is an existing entry and keeps the usual protection.
-    from agent_box.workflow_state import open_directory
+    # O_PATH only needs search permission, like the granted reads themselves.
     with contextlib.ExitStack() as stack:
         parent = None
         for part in target.parent.parts:
-            parent = stack.enter_context(open_directory(part, parent))
+            parent = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
         try:
             os.lstat(target.name, dir_fd=parent)
         except FileNotFoundError as exc:
