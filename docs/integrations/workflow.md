@@ -608,15 +608,38 @@ model tool in 0.1.6. The runner installs the role's `scope` server and a
 ```text
 freehand mcp tools scope [TOOL]
 freehand mcp call scope TOOL ['JSON']
+freehand mcp call scope TOOL - <<'DELIM'
+JSON
+DELIM
 ```
 
-Use bare tool names and single spaces. Supply arguments as a single-quoted,
-one-line JSON object. Use JSON escapes for apostrophes, shell operators,
-dollar signs and backticks. Only workers can edit granted paths. Only Plan
-sync can update the assigned tracker tasks. Reviewers must receive the
-required evidence through the read-only tools. The runner checks tool
-receipts against the live JSON Lines stream, model, final result and exit
-status. The editable transcript cannot prove delivery.
+Use bare tool names, single spaces and a JSON object for arguments. In the
+single-quoted one-line form, use JSON escapes for apostrophes, shell
+operators, dollar signs and backticks.
+
+For file contents and other large or quote-heavy arguments, use the quoted
+here-document. Bash passes the body literally to stdin. Only JSON escaping
+applies inside it.
+
+```bash
+freehand mcp call scope save_file - <<'END_JSON'
+{
+  "entry": "example.txt",
+  "text": "It's \"$HOME\" & `pwd`\n"
+}
+END_JSON
+```
+
+Choose a delimiter matching `[A-Za-z_][A-Za-z0-9_]*`. Single-quote it on the
+opening line and put it alone, unquoted, on the closing line. It must never
+appear alone on an earlier body line. Only one optional newline may follow
+the closing line. The hook refuses `<<-` and extra commands.
+
+Only workers can edit granted paths. Only Plan sync can update the assigned
+tracker tasks. Reviewers must receive the required evidence through the
+read-only tools. The runner checks tool receipts against the live JSON Lines
+stream, model, final result and exit status. The editable transcript cannot
+prove delivery.
 
 The hook refuses any other shell command before it runs. Such a refusal does
 not fail the run, because models with only a shell often try plain or

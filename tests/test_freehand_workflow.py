@@ -77,6 +77,9 @@ if sys.argv[1] == "mcp":
     assert scope == "scope"
     request = dict(jsonrpc="2.0", id=1, method="tools/list" if action == "tools" else "tools/call")
     if action == "call":
+        if args[1:] == ["-"]:
+            args[1] = sys.stdin.buffer.read()
+            Path(__file__).resolve().with_name("stdin").write_bytes(args[1])
         request["params"] = dict(name=args[0], arguments=json.loads(args[1]) if len(args) > 1 else {})
     proc = subprocess.run([server["command"], *server["args"]], input=json.dumps(request) + "\n",
                           text=True, stdout=subprocess.PIPE, check=True, start_new_session=True)
@@ -139,15 +142,16 @@ emit("session", schema=1, id=session.name, path=str(session), version="0.1.6", r
 emit("model_call", turn=2 if action == "reject-turn" else 1)
 count = 0
 
-def bash(command, *, truncate=False):
+def bash(command, *, truncate=False, reported=None):
     global count
     count += 1
-    emit("tool_start", name="bash", args={"command": command})
+    emit("tool_start", name="bash", args={"command": reported or command})
     hook, = settings["hooks"]["pre_bash"]
     payload = dict(event="pre_bash", cwd=os.getcwd(), session=session.name, command=command)
     checked = subprocess.run(hook, shell=True, input=json.dumps(payload), text=True, capture_output=True)
     if checked.returncode:
         assert "freehand mcp tools scope" in checked.stderr
+        assert "freehand mcp call scope TOOL - <<'DELIM'" in checked.stderr
         output = "bash: blocked by hook: " + checked.stderr
     else:
         child = subprocess.run(["bash", "-lc", command], start_new_session=True, text=True,
@@ -180,6 +184,14 @@ if action in ("refresh", "cancel", "logout", "switch"):
         assert status == 200 and 3500 <= token.pop("expires_in") <= 3600
         assert token == dict(access_token="renewed-access", refresh_token=secret, scope="read write", token_type="Bearer")
         summary += " first-access first-id shared-refresh renewed-access renewed-id rotated-refresh"
+elif action == "misreported-read":
+    command = """freehand mcp call scope inspect_path - <<'END'
+{"entry":"input.txt"}
+END"""
+    bash(command, reported=command.replace("input.txt", "other.txt"))
+elif action.startswith("bash "):
+    for command in json.loads(action.removeprefix("bash ")):
+        bash(command)
 elif action in ("write", "outside") or action.startswith("blocked "):
     call("save_file", entry="outside.txt" if action == "outside" else "ok.txt", text="saved")
     if action.startswith("blocked "):
@@ -585,6 +597,65 @@ print(pathlib.Path(__file__).parent / "freehand")
         self.assertFalse(marker.exists())
         self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
         self.assertEqual(diagnostics["refused_commands"], 1)
+
+    def test_quoted_heredoc_preserves_stdin_and_file_bytes(self):
+        """Bash must pass the same JSON the reader checks, without expanding file contents."""
+        contents = "it's \"quoted\" $HOME $(printf x) `printf y` ; & | < > \\\n" * 216 + "last café"
+        body = json.dumps(dict(entry="ok.txt", text=contents), indent=2, ensure_ascii=False) + "\n"
+        command = f"freehand mcp call scope save_file - <<'_File2'\n{body}_File2"
+        for ending in ("", "\n"):
+            with self.subTest(ending=ending):
+                diagnostics = {}
+                with patch.object(freehand_gate, "json_object", wraps=freehand_gate.json_object) as parse:
+                    self.launch("worker", "bash " + json.dumps([command + ending]), diagnostics=diagnostics)
+                self.assertNotIn("refused_commands", diagnostics)
+                self.assertEqual((self.base / "stdin").read_bytes(), body.encode())
+                parse.assert_any_call(body)
+                self.assertEqual((self.repo / "ok.txt").read_bytes(), contents.encode())
+
+    def test_heredoc_arguments_must_match_the_scope_receipt(self):
+        """A successful read of another file cannot confirm the path in the event."""
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            self.launch("worker", "misreported-read")
+        self.assertEqual(caught.exception.category, "denied")
+        self.assertIn({"category": "operation_failed", "tool": "inspect_path"},
+                      caught.exception.diagnostic["provider_tool_issues"])
+
+    def test_bad_heredocs_are_counted_without_running_or_treating_data_as_commands(self):
+        """Even a valid JSON value on its own line can close stdin and expose the rest to Bash."""
+        call = "freehand mcp call scope save_file - "
+        body = '{"entry":"ok.txt","text":"unexpected"}'
+        command = call + "<<'END'\n" + body + "\nEND"
+        commands = [
+            command.replace("<<'END'", opener) for opener in (
+                "<<END", '<<"END"', "<<-'END'", "<<'END' ; echo extra", "<<'END' && echo extra",
+            )
+        ] + [
+            command + " extra", command + "\n\n", command + "\necho extra", command + "\n ",
+            command.removesuffix("END"), command.removesuffix("END") + "OTHER",
+            command.replace("END", "BAD-NAME"), command.replace("call", "tools"),
+            call + "<<'true'\n" + body[:-1] + ',"executable":\ntrue\n}\ntrue',
+            command.replace(body, "[]"), command.replace(body, "null"),
+            command.replace(body, '{"text":"one","text":"two"}'), command.replace(body, '{"value":NaN}'),
+            command.replace(body, "freehand mcp call other read"),
+        ]
+        diagnostics = {}
+        self.assertEqual(self.launch("worker", "bash " + json.dumps(commands), diagnostics=diagnostics),
+                         "complete <redacted credential>")
+        self.assertEqual(diagnostics["refused_commands"], len(commands))
+        self.assertFalse((self.repo / "ok.txt").exists())
+
+    def test_refused_heredocs_still_identify_out_of_scope_calls(self):
+        """Only the body is literal data. Check destinations before and after the first closer."""
+        command = "freehand mcp call scope inspect_path - <<'END'\n{}\nEND"
+        for refused in (command.replace("scope", "other"), command.replace("inspect_path", "tracker"),
+                        command + "\nfreehand mcp call other read\nEND"):
+            with self.subTest(command=refused), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                self.launch("worker", "bash " + json.dumps([refused]))
+            self.assertEqual(caught.exception.category, "denied")
+            self.assertEqual(caught.exception.diagnostic["refused_commands"], 1)
+            self.assertIn({"category": "out_of_scope", "tool": "bash"},
+                          caught.exception.diagnostic["provider_tool_issues"])
 
     def test_empty_scoped_reads_require_a_confirmed_tool_result(self):
         """An empty read is valid when the scope server confirms it, while a lost reply remains fatal."""

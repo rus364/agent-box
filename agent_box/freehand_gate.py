@@ -5,14 +5,20 @@ import re
 import sys
 
 
-FORMS = "freehand mcp tools scope [TOOL] or freehand mcp call scope TOOL ['JSON']"
+FORMS = ("freehand mcp tools scope [TOOL], freehand mcp call scope TOOL ['JSON'] "
+         "or freehand mcp call scope TOOL - <<'DELIM'")
 INSTRUCTIONS = (
-    f"Freehand Bash accepts only {FORMS}. Use bare tool names without mcp__scope__. "
-    "Use one space between arguments and a single-quoted JSON object on one line. "
-    r"Use JSON escapes for apostrophes (\u0027), shell operators (; & | < >), dollar signs and backticks."
+    f"Freehand Bash accepts only {FORMS}. Use single spaces and bare tool names without mcp__scope__. "
+    "Pass a JSON object. For file contents and other large or quote-heavy arguments, use the quoted "
+    "here-document. Start JSON on the next line and end with DELIM alone on the final line. "
+    r"In one-line 'JSON', use JSON escapes for apostrophes (\u0027), "
+    "shell operators (; & | < >), dollar signs and backticks."
 )
 PREFIX = INSTRUCTIONS + "\n\n"
-_COMMAND = re.compile(r"freehand mcp (tools|call) scope(?: ([a-z_]+))?(?: '([^'\x00-\x1f;&|<>$\x60]*)')?")
+_COMMAND = re.compile(
+    r"freehand mcp (tools|call) scope(?: ([a-z_]+))?"
+    r"(?: '([^'\x00-\x1f;&|<>$\x60]*)'| - <<'(?P<delimiter>[A-Za-z_][A-Za-z0-9_]*)')?"
+)
 
 
 def _object(pairs):
@@ -34,11 +40,29 @@ def json_object(raw):
     return value
 
 
+def command_parts(command):
+    """Keep literal stdin out of shell text even for invalid JSON. None for the tail means no closer."""
+    header, _, body = command.partition("\n")
+    match = _COMMAND.fullmatch(header)
+    if not match or not (delimiter := match["delimiter"]):
+        return match, None, command[len(header):]
+    # Bash stops at the first exact line, including at EOF. The preceding LF belongs to stdin.
+    marker = f"\n{delimiter}\n"
+    end = (command + "\n").find(marker)
+    if end < 0:
+        return match, body, None
+    return match, command[len(header) + 1:end + 1], command[end + len(marker):]
+
+
 def parse_command(command, allowed):
-    match = _COMMAND.fullmatch(command) if isinstance(command, str) else None
-    if not match:
+    if not isinstance(command, str):
         raise ValueError
-    action, tool, raw = match.groups()
+    match, body, tail = command_parts(command)
+    if not match or tail != "":
+        raise ValueError
+    action, tool, raw, _ = match.groups()
+    if body is not None:
+        raw = body
     if tool and tool not in allowed:
         raise ValueError
     if action == "tools":

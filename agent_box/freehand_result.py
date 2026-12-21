@@ -6,7 +6,7 @@ import re
 import shlex
 
 from . import freehand, role_tools
-from .freehand_gate import json_object, parse_command
+from .freehand_gate import command_parts, json_object, parse_command
 from .provider_runner import (HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events,
                               note_tool_issue, response_metadata, tool_failure_reason)
 
@@ -44,6 +44,10 @@ def _misuse(command, allowed):
     """
     if not isinstance(command, str):
         return True
+    match, body, tail = command_parts(command)
+    if body is not None:
+        # shlex would read literal stdin as shell commands. Keep any commands after the closer.
+        command = match[0] + "\n" + (tail or "")
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
     lexer.whitespace = " \t"
     lexer.whitespace_split = True
