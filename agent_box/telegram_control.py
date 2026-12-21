@@ -44,6 +44,7 @@ TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or 
 DIALOG = "A dialog is open. Answer it first."
 DRAFT = "The input contains a local draft. Clear it first."
 PANE_CHANGED = "The pane changed. Check /screen."
+CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
 UNSURE = "Cannot verify an empty input field. Check /screen."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 TURN_CHANGED = "The turn changed. Please resend."
@@ -169,6 +170,8 @@ class PendingText:
     message_id: int | None = None
     reason: str = ""
     thread_id: str | None = None
+    # Set by Cancel while a Codex probe holds the text outside the queue.
+    cancelled: bool = False
 
 
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
@@ -344,6 +347,8 @@ class Bot:
         self.proxy = proxy
         self.request = request or bot_request
         self.receipts = {}
+        # Queued Codex texts by acknowledgement ID while a probe holds them outside the queue.
+        self.probing = {}
         self.selected = None
         self.connected = False
         self.last_message_id = 0
@@ -614,6 +619,10 @@ class Bot:
                 entry = next((e for e in self.entries_locked() if e.queued and e.queued.message_id == message_id), None)
                 if entry:
                     self.drop_locked(entry, "Cancelled.")
+                elif (probing := self.probing.get(message_id)) is not None:
+                    # The probe reports the outcome: cancelled unless the turn already started.
+                    probing.cancelled = True
+                    entry = True
         self.request(self.token, "answerCallbackQuery", {"callback_query_id": query_id}, proxy=self.proxy, timeout=5)
         if cancel:
             if not entry:
@@ -900,9 +909,12 @@ class Bot:
             generation = entry.generation
             endpoint = entry.codex_endpoint
             previous, entry.turn = entry.turn, Turn.UNKNOWN
+            if pending.message_id:
+                self.probing[pending.message_id] = pending
 
         result = _codex_turn(entry.origin, endpoint, pending)
         with self.service.lock:
+            self.probing.pop(pending.message_id, None)
             changed = entry.generation != generation
             if not changed:
                 entry.turn = previous
@@ -912,7 +924,8 @@ class Bot:
                     entry.turn = Turn.BUSY
             # Only fresh text can queue behind a turn that started during the probe.
             if (result == "busy" and entry.turn is Turn.BUSY and not (after_stop and changed)
-                    and not entry.queued and not self.blocked_locked(entry) and not self.service.stopped.is_set()):
+                    and not pending.cancelled and not entry.queued and not self.blocked_locked(entry)
+                    and not self.service.stopped.is_set()):
                 entry.queued = pending
                 if after_stop:
                     # Codex can stay active past Stop. Yield to other text jobs between checks.
@@ -921,10 +934,16 @@ class Bot:
                     return
                 # Offer Cancel on the original acknowledgement.
                 edit_id, pending.message_id = pending.message_id, None
+                recheck = entry.generation
             else:
                 edit_id = None
         if edit_id:
             self.acknowledge_text(entry, pending, True, edit_id=edit_id)
+            # Text sent right after Stop can find Codex still active, and no later Stop may follow.
+            self.service.text_jobs.put(partial(self.deliver_codex, entry, pending,
+                                               deadline=time.monotonic() + CODEX_RECHECK, generation=recheck))
+        elif pending.cancelled and result not in ("sent", None):
+            self.outcome(pending, "Cancelled.")
         elif result in ("sent", None):
             self.outcome(pending, "" if result else UNCONFIRMED)
         else:
@@ -938,7 +957,7 @@ class Bot:
             # Stop runs inside the CLI. Let it finish before checking the thread or editor.
             self.service.stopped.wait(0.2)
         if pending.pane is None:
-            self.deliver_codex(entry, pending, deadline=time.monotonic() + 10 if after_stop else None)
+            self.deliver_codex(entry, pending, deadline=time.monotonic() + CODEX_RECHECK if after_stop else None)
             return
         if screen is None:
             with self.service.lock:

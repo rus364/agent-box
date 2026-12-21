@@ -1666,6 +1666,39 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIsNone(self.one.queued)
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
 
+    def test_codex_text_sent_just_after_stop_waits_for_the_thread_to_settle(self):
+        """Codex can report active briefly after Stop; with no later Stop the text must still go out once."""
+        self.codex_session()
+        self.completion()
+        with mock.patch.object(control, "_codex_turn", side_effect=["busy", "busy", "sent"]) as send:
+            self.handle("follow-up")
+            self.assertIsNotNone(self.one.queued)
+            self.drain()
+        self.assertEqual(send.call_count, 3)
+        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
+
+    def test_codex_cancel_during_a_probe_is_not_lost_to_a_busy_answer(self):
+        """A tap on Cancel while the server is being asked must win unless the turn already started."""
+        self.codex_session()
+        self.advance("started")
+        with mock.patch.object(control, "_codex_turn", return_value="busy") as send:
+            self.handle("old")
+            message_id = self.one.queued.message_id
+            self.assertTrue(message_id)
+
+            def cancel_while_probing(*_args):
+                self.press("cancel", message_id)
+                return "busy"
+
+            send.side_effect = cancel_while_probing
+            self.advance("finished")
+            self.drain()
+        self.assertIsNone(self.one.queued)
+        self.assertNotIn("This queued message is no longer available.",
+                         [body["text"] for body in self.requests("sendMessage")])
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
+
     def test_codex_new_local_turn_during_stop_delivery_discards_the_old_text(self):
         """A busy reply after a new local turn must never resurrect the previous turn's queue."""
         self.codex_session()
