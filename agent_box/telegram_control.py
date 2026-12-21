@@ -234,9 +234,11 @@ def input_refusal(agent, screen, raw, value):
         if any(lines[row + 1:lower]):
             return DRAFT
         return "" if upper == row - 1 and lower == row + 1 else UNSURE
-    if upper is None and row:
-        previous = lines[row - 1]
-        if previous[:1].isspace() or previous.startswith(markers):
+    if upper is None:
+        # Without an upper rule an indented marker can be a draft's continuation
+        # line, even across blank lines; frame-less composers draw it flush.
+        previous = lines[row - 1] if row else ""
+        if lines[row][:1].isspace() or previous[:1].isspace() or previous.startswith(markers):
             return DRAFT
     if start is None:
         return UNSURE
@@ -926,8 +928,13 @@ class Bot:
                     self.service.advance_locked(entry, "started")
                 elif result == "busy":
                     entry.turn = Turn.BUSY
+            # A Stop during the probe cannot schedule delivery while the queue is
+            # claimed, and an active answer may predate it: recheck after that Stop.
+            settling = result == "busy" and changed and entry.turn is Turn.WAITING
+            if settling:
+                deadline, generation, after_stop = time.monotonic() + CODEX_RECHECK, entry.generation, True
             # Only fresh text can queue behind a turn that started during the probe.
-            if (result == "busy" and entry.turn is Turn.BUSY and not (after_stop and changed)
+            if (result == "busy" and (settling or entry.turn is Turn.BUSY and not (after_stop and changed))
                     and not pending.cancelled and not entry.queued and not self.blocked_locked(entry)
                     and not self.service.stopped.is_set()):
                 entry.queued = pending

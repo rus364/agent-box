@@ -988,7 +988,8 @@ class TelegramControlTests(unittest.TestCase):
     def test_bare_continuation_markers_cannot_hide_non_claude_drafts(self):
         """Pasting at a bare marker would submit earlier lines of the user's draft with the follow-up."""
         for agent, prompt, marker in (("mcode", "❯", ">"), ("agy", "❯", ">"), ("codex", "›", "›")):
-            for prefix in (f"{prompt} Explain this output", "  continuation", "────\nlocal text\n"):
+            for prefix in (f"{prompt} Explain this output", f"{prompt} Explain this output\n",
+                           "  continuation", "────\nlocal text\n"):
                 with self.subTest(agent=agent, prefix=prefix):
                     raw = f"{prefix}\n  {marker}"
                     screen = self.screen(cursor_y=str(raw.count("\n")))
@@ -1705,6 +1706,28 @@ class TelegramControlTests(unittest.TestCase):
         self.assertNotIn("This queued message is no longer available.",
                          [body["text"] for body in self.requests("sendMessage")])
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
+
+    def test_codex_stop_during_a_busy_probe_keeps_the_text_for_a_recheck(self):
+        """A Stop that lands while Codex still answers active must not discard the queued text."""
+        self.codex_session()
+        self.advance("started")
+
+        answers = iter(("busy", "sent"))
+
+        def stop_during_the_first_probe(*_args):
+            if send.call_count == 2:
+                self.advance("finished")
+            return next(answers)
+
+        with mock.patch.object(control, "_codex_turn", return_value="busy") as send:
+            self.handle("follow-up")
+            self.assertIsNotNone(self.one.queued)
+            send.side_effect = stop_during_the_first_probe
+            self.advance("finished")
+            self.drain()
+        self.assertEqual(send.call_count, 3)
+        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
 
     def test_codex_new_local_turn_during_stop_delivery_discards_the_old_text(self):
         """A busy reply after a new local turn must never resurrect the previous turn's queue."""
