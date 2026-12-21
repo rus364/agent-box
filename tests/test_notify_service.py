@@ -1,7 +1,7 @@
 """The host broker admits launch targets and accepts only scoped outbound notices."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 import http.client
 from io import BytesIO, StringIO
 import json
@@ -9,13 +9,16 @@ import os
 from pathlib import Path
 from queue import Queue
 import socket
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
+import time
 import unittest
 from unittest import mock
 from urllib.response import addinfourl
 
-from agent_box import cli, notify, notify_service, paths, runtime, sessions
+from agent_box import cli, notify, notify_service, paths, runtime, sessions, telegram_control
 from agent_box.config import AgentProxyConfig, Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
@@ -277,6 +280,185 @@ class NotificationServiceTests(unittest.TestCase):
                 self.assertFalse(listener.exists())
                 self.assertEqual(list(box_directory.iterdir()), [])
                 self.assertTrue(delivered.empty())
+
+    def test_killed_service_restores_only_live_grants_in_one_replacement(self):
+        """Both launchers must recover their original routes, including private Codex control."""
+        root = Path(self.enterContext(TemporaryDirectory(prefix="ab-restart-")))
+        self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        self.enterContext(mock.patch.object(sessions, "tmux_sessions", return_value=[]))
+        credentials = ("fake", "-101", 202)
+        proxy = "http://fixture"
+        claude = notify_service.Origin("claude", "project", "id", "pane-a", host_root=str(root))
+        codex = notify_service.Origin("codex", "project", "b" * 16, "pane-b",
+                                      container="1" * 64, provider_remote=True)
+        state = root / "state"
+        mounted = root / "notify-events"
+        self.enterContext(mock.patch.object(runtime, "STATE_ROOT", state))
+        self.enterContext(mock.patch.object(paths, "CONTAINER_NOTIFY_EVENTS", mounted))
+        directory = paths.workspace_notify_events_root(state, codex.workspace)
+        notify_service.prepare_workspace_event_directory(directory)
+        mounted.symlink_to(directory)
+        endpoint = str(root / "server.sock")
+        delivered = Queue()
+        service = notify_service.Service(deliver=lambda *args, **kw: delivered.put((args, kw)))
+        self.enterContext(mock.patch.object(notify_service, "Service", return_value=service))
+        poller = self.enterContext(mock.patch.object(telegram_control.Bot, "start"))
+        popen = subprocess.Popen
+        processes = []
+        servers = []
+
+        def start(_command, **options):
+            if not processes:
+                # Kill a separate process so its sockets vanish without cleanup.
+                # Disable the network and allow the suite itself to run in a box.
+                bootstrap = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from agent_box import notify, notify_service, paths, runtime, telegram_control
+paths.HOST_LOCK_ROOT = Path(sys.argv[2])
+runtime.inside_box = lambda: False
+telegram_control.Bot.start = lambda self: None
+notify.deliver_event = lambda *args, **kwargs: None
+notify_service.run(paths.HOST_LOCK_ROOT)
+"""
+                process = popen([sys.executable, "-I", "-S", "-c", bootstrap,
+                                 str(paths.PACKAGE_ROOT.parent), str(root)], **options)
+                processes.append(process)
+                return process
+            # Keep the replacement in process to inspect control and turn state.
+            server = Thread(target=notify_service.run, args=(root,), daemon=True)
+            servers.append(server)
+            server.start()
+            return mock.Mock(poll=lambda: None if server.is_alive() else 0)
+
+        def cleanup():
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+            with service.lock:
+                service.bots.clear()  # The stub poller cannot retire itself.
+            for server in servers:
+                server.join(5)
+                self.assertFalse(server.is_alive())
+
+        self.enterContext(mock.patch.object(subprocess, "Popen", side_effect=start))
+        self.addCleanup(cleanup)
+        with notify_service.launch(replace(claude, target=""), credentials) as released:
+            self.assertTrue(notify_service.submit(released, "claude", "started", ""))
+        routes = [self.enterContext(notify_service.launch(origin, credentials, proxy=proxy))
+                  for origin in (claude, codex)]
+        tokens = [route[notify_service.ROUTE_ENV] for route in routes]
+        self.assertTrue(notify_service.submit(routes[1], "codex", notify_service.CODEX_ENDPOINT, endpoint))
+        for route, agent in zip(routes, ("claude", "codex")):
+            self.assertTrue(notify_service.submit(route, agent, "started", ""))
+
+        race = Barrier(2)
+        register = notify_service._register
+
+        def recover(request, *, stopped):
+            race.wait(timeout=5)
+            return register(request, stopped=stopped)
+
+        self.enterContext(mock.patch.object(notify_service, "_register", side_effect=recover))
+        processes[0].kill()
+        processes[0].wait(timeout=5)
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            with service.lock:
+                if set(service.registrations) == set(tokens) and service.registrations[tokens[1]].codex_endpoint:
+                    break
+            time.sleep(0.025)
+        self.assertEqual(len(servers), 1)
+        self.assertEqual(set(service.registrations), set(tokens))
+        poller.assert_called_once()
+        bot = service.bots["fake"]
+        self.assertEqual(len(bot.entries()), 2)
+        for token, origin in zip(tokens, (claude, codex)):
+            entry = service.registrations[token]
+            self.assertEqual(entry.origin, origin)
+            self.assertEqual(entry.credentials, credentials[:2])
+            self.assertEqual(entry.control_user, credentials[2])
+            self.assertEqual(entry.control_marker, notify_service.pane_marker(token))
+            self.assertEqual(entry.proxy, proxy)
+            self.assertIs(entry.turn, notify_service.Turn.UNKNOWN)
+            self.assertIsNone(entry.queued)
+            self.assertIsNone(entry.prompt)
+        remote = service.registrations[tokens[1]]
+        self.assertEqual(remote.codex_endpoint, endpoint)
+        self.assertTrue(Path(routes[1][notify_service.SOCKET_ENV]).samefile(routes[0][notify_service.SOCKET_ENV]))
+        self.assertFalse(notify_service.submit(released, "claude", "started", ""))
+        self.assertTrue(notify_service.submit(routes[0], "claude", "finished", "restored"))
+        args, kwargs = delivered.get(timeout=3)
+        self.assertEqual(args, (claude, "Claude", "finished", "restored", credentials[:2]))
+        self.assertEqual(kwargs["proxy"], proxy)
+        completed = service.registrations[tokens[0]]
+        self.assertIs(completed.turn, notify_service.Turn.WAITING)
+
+        # A retry after a lost reply must preserve the completed turn and the live watcher.
+        duplicate = ["register", tokens[0], asdict(claude), credentials, completed.owner, proxy, ""]
+        self.assertTrue(notify_service._control(root, duplicate))
+        self.assertIs(service.registrations[tokens[0]], completed)
+        self.assertIs(completed.turn, notify_service.Turn.WAITING)
+        poller.assert_called_once()
+
+        bot.request = mock.Mock(return_value={"result": {"message_id": 1}})
+        with mock.patch.object(telegram_control, "pane_fields", return_value={"session_attached": "1"}):
+            for message_id, command in enumerate(("/help", "/sessions"), 1):
+                bot.handle({"message": {
+                    "message_id": message_id, "date": int(time.time()), "text": command,
+                    "from": {"id": 202, "is_bot": False}, "chat": {"id": -101},
+                }}, started=0)
+        help_reply, listing = [call.args[2]["text"] for call in bot.request.call_args_list]
+        self.assertEqual(help_reply, telegram_control.HELP)
+        for token in tokens:
+            self.assertIn(notify_service.pane_marker(token)[:12], listing)
+
+        # The restored private endpoint is probed at once; a busy thread refuses
+        # because no Stop of a turn this service never saw is promised.
+        with mock.patch.object(telegram_control, "_codex_turn", side_effect=["busy", "sent"]) as send:
+            bot.accept_text(remote, "too soon", 3)
+            self.assertEqual(send.call_args.args[:2], (codex, endpoint))
+            self.assertIn("Codex is not idle yet", json.dumps([c.args for c in bot.request.call_args_list]))
+            self.assertIsNone(remote.queued)
+            bot.accept_text(remote, "continue", 4)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args.args[2].value, "continue")
+
+    def test_release_waits_for_registration_already_in_flight(self):
+        """An acknowledgement crossing session exit must never restore the token after release."""
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(mock.patch.object(paths, "HOST_LOCK_ROOT", root))
+        self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
+        launcher, service = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        replacement, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        for channel in (launcher, service, replacement, peer):
+            self.addCleanup(channel.close)
+        reconnecting = Event()
+        actions = []
+
+        def register(request, *, stopped=None):
+            if stopped is None:
+                return launcher
+            reconnecting.set()
+            stopped.wait(5)
+            actions.append(request[:2])
+            return replacement
+
+        def release(_root, request):
+            actions.append(request)
+
+        with (mock.patch.object(notify_service, "_register", side_effect=register),
+              mock.patch.object(notify_service, "_control", side_effect=release)):
+            origin = notify_service.Origin("claude", "project", "id")
+            with notify_service.launch(origin, ("fake", "chat")) as route:
+                token = route[notify_service.ROUTE_ENV]
+                service.close()
+                self.assertTrue(reconnecting.wait(4))
+        self.assertEqual(actions, [["register", token], ["release", token]])
+        self.assertEqual(replacement.fileno(), -1)
 
     def test_relative_host_origin_addresses_same_tmux_server_from_service_cwd(self):
         """The service must find the launcher's private tmux server after detach."""

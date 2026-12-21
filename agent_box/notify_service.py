@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Full, Queue
 import re
 import secrets
+import select
 import socket
 import stat
 import subprocess
@@ -33,6 +34,10 @@ EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
 TARGET_PROBE_GRACE = 60
 PROMPT_TIMEOUT = 35
+# The reaper can first see a closed socket after the deadline. Only a normal
+# Claude timeout leaves this byte behind, so a cancelled hook cannot gain menu access.
+HOOK_TIMED_OUT = b"T"
+CLAUDE_MENUS = {"native-question", "native-permission"}
 TERMINAL_PROMPTS = {
     "native-permission": "terminal-permission",
     "native-input": "terminal-input",
@@ -41,7 +46,7 @@ TERMINAL_PROMPTS = {
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
 CODEX_TERMINAL = "Respond in the terminal or the ChatGPT app."
-SILENT_EVENTS = {"started", "stopped", "resumed", CODEX_ENDPOINT}
+SILENT_EVENTS = {"started", "stopped", "resumed", "unsupported-permission", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity", "freehand": "Freehand"}
@@ -63,6 +68,7 @@ class Origin:
 
 class Turn(Enum):
     UNKNOWN = auto()
+    PROBING = auto()
     BUSY = auto()
     WAITING = auto()
     DIALOG = auto()
@@ -85,6 +91,25 @@ class Registration:
     prompt: Prompt | None = field(default=None, repr=False)
     prompt_overlap: bool = False
     codex_endpoint: str = ""
+    watcher: socket.socket | None = field(default=None, repr=False)
+
+    def watch(self, peer):
+        if not self.owner:
+            return
+        if self.watcher is not None:
+            # A lost acknowledgement can leave a dead peer. A duplicate must
+            # never displace the launcher that is still watching this grant.
+            if not _readable(self.watcher):
+                return
+            self.watcher.close()
+        self.watcher = peer.dup()
+
+    def close_watch(self, *, retired):
+        if self.watcher is not None:
+            with self.watcher, suppress(OSError):
+                if retired:
+                    self.watcher.sendall(b"retired")
+            self.watcher = None
 
     @property
     def pane_only(self):
@@ -101,17 +126,36 @@ class Prompt:
     choices: dict[str, str] = field(default_factory=dict, repr=False)
     message_id: int | None = None
     resolved: bool = False
+    cancelled: bool = False
+    # Only Claude menus with a verified original pane can outlive their hook.
+    pane: tuple | None = field(default=None, repr=False)
+    question: str = field(default="", repr=False)
+    permission_detail: str = field(default="", repr=False)
+    prior_question: Prompt | None = field(default=None, repr=False)
+
+    def menu_ready(self):
+        return self.pane is not None and not self.cancelled and time.monotonic() >= self.deadline
+
+    def answerable(self):
+        return self.pending() or self.menu_ready()
+
+    def covers(self, kind):
+        if kind == "permission" and self.kind == "native-question":
+            return self.menu_ready()
+        return ((kind, self.kind) in {("permission", "native-permission"), ("input", "native-input")}
+                and (self.queued or self.answerable()))
 
     def pending(self):
-        if time.monotonic() >= self.deadline:
+        if self.cancelled or self.peer.fileno() < 0:
             return False
         try:
             self.peer.setblocking(False)
-            self.peer.recv(1, socket.MSG_PEEK)
+            marker = self.peer.recv(1, socket.MSG_PEEK)
         except BlockingIOError:
-            return True
+            return time.monotonic() < self.deadline
         except OSError:
-            pass
+            marker = b""
+        self.cancelled = marker != HOOK_TIMED_OUT or time.monotonic() < self.deadline
         return False
 
     def finish(self, response=None):
@@ -168,7 +212,12 @@ def submit_prompt(route, kind, detail, *, agent="claude", client=None):
             if client.recv(1) == b"1":
                 client.settimeout(PROMPT_TIMEOUT)
                 with client.makefile("rb") as stream:
-                    result = json.loads(stream.readline(CONTROL_LIMIT))
+                    try:
+                        result = json.loads(stream.readline(CONTROL_LIMIT))
+                    except TimeoutError:
+                        if agent == "claude" and kind in CLAUDE_MENUS:
+                            client.sendall(HOOK_TIMED_OUT)
+                        return None
                     return result if isinstance(result, str) else None
     except (OSError, ValueError, RecursionError):
         pass
@@ -231,15 +280,23 @@ def control_path(root):
     return root / "notify-control.sock"
 
 
-def _control(root, request):
+def _readable(channel, timeout=0):
+    poll = select.poll()
+    poll.register(channel, select.POLLIN)
+    return bool(poll.poll(timeout * 1000))
+
+
+def _control(root, request, *, watch=False):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.settimeout(1)
         client.connect(str(control_path(root)))
         client.sendall(json.dumps(request).encode())
-        return client.recv(1) == b"1"
+        if client.recv(1) != b"1":
+            return False
+        return client.dup() if watch else True
 
 
-def _register(request):
+def _register(request, *, stopped=None):
     from .runtime import host_coordination_lock
 
     root = paths.HOST_LOCK_ROOT
@@ -247,9 +304,11 @@ def _register(request):
         child = None
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
+            if stopped is not None and stopped.is_set():
+                return None
             try:
-                if _control(root, request):
-                    return
+                if channel := _control(root, request, watch=True):
+                    return channel
             except TimeoutError:
                 pass
             except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
@@ -286,15 +345,65 @@ def launch(origin, credentials, *, proxy=""):
     try:
         prepare_event_directory()
         directory = paths.workspace_notify_events_root(STATE_ROOT, origin.workspace) if origin.container else ""
-        _register(["register", token, asdict(origin), credentials, host_k3s.identity(), proxy, str(directory)])
+        request = ["register", token, asdict(origin), credentials, host_k3s.identity(), proxy, str(directory)]
+        channel = _register(request)
     except (AgentBoxError, OSError, ValueError):
         warn("Telegram notification service could not start; continuing without notices")
         yield {}
         return
+
+    stopped = Event()
+
+    def watch():
+        nonlocal channel
+        codex_endpoint = ""
+        delay = 1
+        while not stopped.is_set():
+            connected = time.monotonic()
+            # EOF means the service vanished. Explicit retirement must survive
+            # even if the old launcher is still unwinding a workspace launch.
+            with channel, suppress(OSError):
+                channel.settimeout(None)
+                while not stopped.is_set() and (message := channel.recv(CONTROL_LIMIT)):
+                    if message == b"retired":
+                        return
+                    codex_endpoint = os.fsdecode(message)
+
+            # A service that accepts and immediately disconnects must also back off.
+            if time.monotonic() - connected >= 1:
+                delay = 1
+            while not stopped.wait(delay):
+                delay = min(delay * 2, 30)
+                try:
+                    replacement = _register(request, stopped=stopped)
+                except (AgentBoxError, OSError, ValueError):
+                    continue
+                if replacement is None:
+                    return
+                channel = replacement
+                if codex_endpoint:
+                    route = {ROUTE_ENV: token, SOCKET_ENV: str(paths.notify_events_root() / SOCKET_NAME)}
+                    # A busy event listener can miss the replay. An endpoint
+                    # echo or disconnect on the control channel ends the retry.
+                    while not stopped.is_set() and not submit(route, "codex", CODEX_ENDPOINT, codex_endpoint):
+                        if _readable(channel, delay):
+                            break
+                        delay = min(delay * 2, 30)
+                break
+
+    watcher = Thread(target=watch, daemon=True)
     endpoint = paths.CONTAINER_NOTIFY_EVENTS if origin.container else paths.notify_events_root()
     try:
+        with suppress(RuntimeError):
+            watcher.start()
         yield {ROUTE_ENV: token, SOCKET_ENV: str(endpoint / SOCKET_NAME)}
     finally:
+        stopped.set()
+        with suppress(OSError):
+            channel.shutdown(socket.SHUT_RDWR)
+        if watcher.ident is not None:
+            watcher.join()
+        channel.close()
         with suppress(OSError, ValueError):
             _control(paths.HOST_LOCK_ROOT, ["release", token])
 
@@ -382,6 +491,9 @@ class Service:
         if kind == "resumed":
             # A local answer continues the same turn. A delayed report must not undo Stop.
             if entry.turn is Turn.DIALOG:
+                if entry.prompt and entry.prompt.menu_ready():
+                    entry.prompt.finish()
+                    entry.prompt = None
                 entry.turn = Turn.BUSY
             return
         entry.generation += 1
@@ -410,7 +522,7 @@ class Service:
                 bot.drop_locked(entry, DIALOG)
 
     def receive_events(self, listener):
-        from .notify import NOTICE_KINDS, question_notice
+        from .notify import ASK_PERMISSION, NOTICE_KINDS, question_notice
 
         while not self.stopped.is_set():
             try:
@@ -426,9 +538,11 @@ class Service:
                 if agent not in AGENTS or (kind not in SILENT_EVENTS and kind not in NOTICE_KINDS):
                     continue
                 choices = {}
+                question = ""
                 if kind == "native-question":
                     if not isinstance(detail, dict):
                         continue
+                    question = detail.get("question")
                     detail, options = question_notice(detail)
                     choices = {f"choice:{i}": label for i, label in enumerate(options)}
                 elif agent == "codex" and kind == "native-permission" and isinstance(detail, dict):
@@ -451,6 +565,11 @@ class Service:
                                     or not os.path.isabs(detail) or not detail.isprintable()
                                     or len(os.fsencode(detail)) >= 108):
                                 continue
+                            # Only the private Codex client learns this path at
+                            # startup. Keep its accepted endpoint with the launcher.
+                            if entry.watcher is not None:
+                                with suppress(OSError):
+                                    entry.watcher.sendall(os.fsencode(detail))
                             entry.codex_endpoint = detail
                             self.activate_control_locked(token, entry)
                             peer.sendall(b"1")
@@ -473,16 +592,20 @@ class Service:
                             if not (controlled and private_codex):
                                 continue
                             entry.prompt_overlap = False
-                        # The queued native notice already covers its companion dialog,
-                        # even if the hook times out before the sender can reach it.
-                        if (controlled and entry.prompt and (entry.prompt.queued or entry.prompt.pending())
-                                and (kind, entry.prompt.kind) in {
-                                    ("permission", "native-permission"), ("input", "native-input"),
-                                }):
+                        # A companion has no request ID. Suppress the duplicate notice,
+                        # but any later menu answer still needs the original request on screen.
+                        if controlled and entry.prompt and entry.prompt.covers(kind):
                             peer.sendall(b"1")
                             continue
                         prompt = None
-                        if controlled:
+                        # Claude may ask for permission between a timed-out question
+                        # and its menu. Only that exact question shares the generation.
+                        prior = None
+                        if (controlled and kind == "native-permission" and entry.prompt
+                                and entry.prompt.kind == "native-question" and time.monotonic() >= entry.prompt.deadline
+                                and detail == entry.prompt.permission_detail):
+                            prior = entry.prompt
+                        if controlled and not prior:
                             self.advance_locked(entry, kind)
                         if controlled and entry.prompt:
                             # The Stop hook can beat the subscriber's resolution notice.
@@ -515,8 +638,14 @@ class Service:
                             elif kind == "native-question" and not choices:
                                 kind = "terminal-question"
                             else:
+                                deadline = time.monotonic() + PROMPT_TIMEOUT
                                 peer.sendall(b"1")
-                                prompt = Prompt(peer.dup(), kind, time.monotonic() + PROMPT_TIMEOUT, choices=choices)
+                                prompt = Prompt(peer.dup(), kind, deadline, choices=choices, prior_question=prior)
+                                if question:
+                                    prompt.question = question
+                                    prompt.permission_detail = ASK_PERMISSION + detail
+                                elif agent == "claude" and kind == "native-permission":
+                                    prompt.permission_detail = detail
                         try:
                             self.deliveries.put_nowait(
                                 (entry, agent, kind, detail, display_project, entry.generation, prompt)
@@ -531,7 +660,7 @@ class Service:
                     peer.sendall(b"1")
 
     def send_events(self):
-        from .telegram_control import Receipt
+        from .telegram_control import capture, menu_keys
 
         while True:
             job = self.deliveries.get()
@@ -542,6 +671,13 @@ class Service:
             try:
                 with suppress(OSError, ValueError, RecursionError):
                     can_reply = control and entry.control_marker and entry.origin.target
+                    if prompt and (prior := prompt.prior_question) and menu_keys(prior, *capture(entry)):
+                        with self.lock:
+                            bot = self.bots.get(entry.credentials[0])
+                            if entry.prompt is prompt and bot and bot.remembers_prompt_locked(entry, prior):
+                                prompt.finish()
+                                entry.prompt = prior
+                                continue
                     receipt = self.notice_receipt(entry, kind, *control) if can_reply else None
                     if prompt and prompt.resolved:
                         continue
@@ -559,28 +695,27 @@ class Service:
                         prompt.queued = False
                         if entry.prompt is prompt:
                             bot = self.bots.get(entry.credentials[0])
-                            if not (prompt.pending() and bot and any(
-                                isinstance(saved, Receipt) and saved.prompt is prompt
-                                and bot.current_locked(entry, saved.generation)
-                                for saved in bot.receipts.values()
-                            )):
+                            if not (prompt.answerable() and bot and bot.remembers_prompt_locked(entry, prompt)):
                                 prompt.finish()
-                                entry.prompt = None
+                                entry.prompt = prompt.prior_question
                 self.deliveries.task_done()
 
     def notice_receipt(self, entry, kind, generation, prompt):
-        from .telegram_control import Receipt, pane_fields
+        from .telegram_control import Receipt, pane_fields, pane_identity
 
         if kind in TERMINAL_PROMPTS:
-            live_pane = prompt is not None and entry.origin.target and pane_fields(entry) is not None
+            if prompt is None:
+                return None
+            fields = pane_fields(entry) if entry.origin.target else None
             with self.lock:
                 bot = self.bots.get(entry.credentials[0])
-                if prompt is None:
-                    return None
-                if (live_pane and bot and bot.connected and bot.current_locked(entry, generation)
-                        and entry.prompt is prompt and prompt.pending()):
-                    receipt = Receipt(entry, generation, prompt=prompt)
-                    return lambda message_id: bot.remember(message_id, receipt, notice=True)
+                receipt = Receipt(entry, generation, prompt=prompt)
+                if (fields and bot and bot.connected and bot.has_entry_locked(entry) and receipt.current_prompt()):
+                    if (entry.origin.agent == "claude" and entry.turn is Turn.DIALOG
+                            and kind in CLAUDE_MENUS):
+                        prompt.pane = pane_identity(fields)
+                    if prompt.answerable():
+                        return lambda message_id: bot.remember(message_id, receipt, notice=True)
                 if entry.prompt is prompt:
                     prompt.finish()
             return None
@@ -597,9 +732,16 @@ class Service:
             with self.lock:
                 registrations = list(self.registrations.items())
                 for _, entry in registrations:
-                    if entry.prompt and time.monotonic() >= entry.prompt.deadline:
-                        entry.prompt.finish()
-                        if not entry.prompt.queued:
+                    prompt = entry.prompt
+                    if not prompt or prompt.peer.fileno() < 0:
+                        continue
+                    # Codex reports local resolutions separately. Claude can cancel
+                    # while its notice is still queued and has no assigned pane.
+                    if entry.origin.agent != "claude" and time.monotonic() < prompt.deadline:
+                        continue
+                    if not prompt.pending():
+                        prompt.finish()
+                        if prompt.cancelled or (not prompt.menu_ready() and not prompt.queued):
                             entry.prompt = None
             cache = {}
             for token, entry in registrations:
@@ -624,6 +766,7 @@ class Service:
         entry = self.registrations.pop(token, None)
         if not entry:
             return
+        entry.close_watch(retired=not self.stopped.is_set())
         entry.codex_endpoint = ""
         if bot := self.bots.get(entry.credentials[0]):
             bot.drop_locked(entry, "The session closed.")
@@ -653,6 +796,8 @@ class Service:
                         self._drop_registration(key)
             elif not TOKEN.fullmatch(token):
                 return
+            elif action == "register" and token in self.registrations:
+                self.registrations[token].watch(peer)
             elif action == "register":
                 origin_data, credentials, owner, proxy, workspace_events = args
                 origin = Origin(**origin_data)
@@ -686,15 +831,17 @@ class Service:
                     return
                 self.registrations[token] = entry
                 self.activate_control_locked(token, entry)
+                entry.watch(peer)
             elif action == "release" and not args:
                 entry = self.registrations.get(token)
                 if entry and entry.origin.target:
+                    entry.close_watch(retired=True)
                     entry.owner = None
                 else:
                     self._drop_registration(token)
             else:
                 return
-        peer.sendall(b"1")
+            peer.sendall(b"1")
 
     def activate_control_locked(self, token, entry):
         if entry.control_user is None:

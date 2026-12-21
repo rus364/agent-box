@@ -194,6 +194,24 @@ class NotifyLogicTests(unittest.TestCase):
                 invoke(event, route)
                 submit.assert_called_once_with(route, "native-question", question)
 
+    def test_question_permission_offers_readable_choices_without_tool_json(self):
+        """After PreToolUse times out, the user still needs to see what Allow authorizes."""
+        route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events"}
+        question = {"question": "Which colour?", "multiSelect": False,
+                    "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue"}]}
+        event = {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
+                 "tool_input": {"questions": [question], "metadata": {"source": "hidden"}}}
+        with (mock.patch.dict(os.environ, route, clear=True),
+              mock.patch.object(notify.sys, "stdin", io.StringIO(json.dumps(event))),
+              mock.patch.object(notify.sys, "stdout", io.StringIO()) as output,
+              mock.patch.object(notify_service, "submit_prompt", return_value="allow") as submit):
+            notify.notify_claude()
+        _, kind, detail = submit.call_args.args
+        self.assertEqual(kind, "native-permission")
+        self.assertIn("Which colour?\nRed — Warm\nBlue", detail)
+        self.assertNotRegex(detail, r"[{}]|hidden")
+        self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["decision"], {"behavior": "allow"})
+
     def test_claude_sends_only_foreground_actionable_notifications(self):
         """Print-mode permission checks, idle redraws and child prompts must stay quiet."""
         base = {"cwd": "/work/project", "message": "private tool input"}
