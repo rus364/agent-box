@@ -148,7 +148,7 @@ supported; unchanged launches leave them alone. See the
 | [Workspace image](docs/image.md) | Included tools, optional groups, building and refreshing |
 | [Security model](docs/security.md) | What a box can reach and how it is hardened |
 | [Integrations](docs/integrations/README.md) | Tracker and workflow, browser, k3s, Telegram, credentials and more — all optional |
-| [Four-CLI capability matrix](docs/integrations/antigravity.md) | Host and rootless box support, Antigravity orchestration and verification limits |
+| [Capability matrix](docs/integrations/antigravity.md) | Host and rootless box support, Antigravity orchestration and verification limits |
 | [Troubleshooting](docs/troubleshooting.md) | Diagnostics, common problems, known limitations |
 
 The full index, including design records for contributors, is in

@@ -5736,9 +5736,11 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     try:
         report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
     except ProfileRefreshError as exc:
-        if freehand_error is None:
+        # The Freehand error already carries the grant warnings.
+        details = [freehand_error.pending] if freehand_error is not None else grant_report
+        if not details:
             raise
-        raise ProfileRefreshError(f"{exc}\n{freehand_error.pending}") from exc
+        raise ProfileRefreshError("\n".join([str(exc), *details])) from exc
     if freehand_error is not None:
         raise freehand_error
     check_agy_errors()

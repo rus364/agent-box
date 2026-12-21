@@ -13,7 +13,7 @@ template.
 The global `agents.default` setting accepts `claude`, `codex`, `mcode`, `agy` or `freehand`.
 Use `--agy-state` when creating a box with another agent or shell that will
 also run Antigravity. See [workspace sign-in and persistence](usage.md#antigravity-cli).
-The [four-CLI capability matrix](integrations/antigravity.md#capability-matrix)
+The [capability matrix](integrations/antigravity.md#capability-matrix)
 lists the integrations available to each CLI in both modes.
 
 ```bash
