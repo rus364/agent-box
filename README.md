@@ -2,7 +2,7 @@
 
 # agent-box
 
-**Run Claude Code, Codex CLI, MiniMax Code and Antigravity CLI in isolated Podman workspaces.**
+**Run Claude Code, Codex CLI, MiniMax Code, Antigravity CLI and Microsoft Freehand in isolated Podman workspaces.**
 
 One project. One shared container. Your agents, shell, tools, state, and detachable sessions stay together without giving the container your whole host.
 
@@ -31,9 +31,9 @@ agent-box runs agents inside a reusable rootless Podman container while keeping 
 - **Workspace isolation** — only the project root and the mounts you ask for are exposed.
 - **One box per project** — agents and `agent-box shell` can share a compatible container.
 - **Same paths as the host** — `/home/you/code/project` is `/home/you/code/project` inside the box too.
-- **Persistent agent state** — logins, settings and history stay in the host's `~/.claude` and `~/.codex` or in workspace-specific MiniMax and Antigravity state.
+- **Persistent agent state** — Claude, Codex and Freehand reuse host profiles. MiniMax and Antigravity keep separate workspace profiles.
 - **Detachable sessions** — sessions run under tmux and survive a closed terminal or a dropped SSH connection.
-- **Herdr Desktop** — Run any of the four CLIs in [Herdr Desktop](https://github.com/herdrdev/herdr-app) to see when an agent needs input and reconnect to the session, on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md).
+- **Herdr Desktop** — Claude Code, Codex CLI, MiniMax Code and Antigravity CLI show when an agent needs input and let you reconnect from [Herdr Desktop](https://github.com/herdrdev/herdr-app) on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md).
 - **Nothing exposed by accident** — every credential, host directory and optional capability is a switch you turn on.
 
 > [!IMPORTANT]
@@ -65,13 +65,13 @@ agent-box config
 The distribution is `agent-box-tool`; the command stays `agent-box`.
 [pipx, public Git and editable installs](docs/installation.md) are also supported.
 
-3. Log in to Claude or Codex on the host. For MiniMax or Antigravity, follow the workspace sign-in steps in the [usage guide](docs/usage.md#starting-agents).
+3. Log in to Claude or Codex on the host. For MiniMax or Antigravity, follow the workspace sign-in steps in the [usage guide](docs/usage.md#starting-agents). For Freehand, enable **Workspace box → Image tools → Freehand CLI**, then run `agent-box freehand login` for ChatGPT sign-in. See [Freehand setup](docs/usage.md#freehand).
 4. Start a session in your project. The workspace image is built automatically
    the first time, which takes a few minutes once.
 
 ```bash
 cd ~/code/my-project
-agent-box claude          # or agent-box codex, agent-box mcode, agent-box agy
+agent-box claude          # or use codex, mcode, agy or freehand
 ```
 
 Shell completion, updating and uninstalling are covered in
@@ -103,15 +103,18 @@ flowchart LR
     Box --> Codex["Codex CLI"]
     Box --> MiniMax["MiniMax Code"]
     Box --> Antigravity["Antigravity CLI"]
+    Box --> Freehand["Microsoft Freehand"]
     Box --> Shell["Shell"]
 
     Claude --> Tmux["tmux sessions"]
     Codex --> Tmux
     MiniMax --> Tmux
     Antigravity --> Tmux
+    Freehand --> Tmux
     Shell --> Tmux
 
     State["~/.claude / ~/.codex"] -. host-backed state .-> Box
+    FreehandState["~/.freehand"] -. Freehand launch or explicit grant .-> Box
     Profiles["MiniMax and Antigravity workspace state"] -. optional mounts .-> Box
     Project["Project root\nsame absolute path"] -. explicit bind mount .-> Box
 ```
@@ -122,13 +125,14 @@ workload left exits and is removed. The box mounts the Git top level of the
 current directory and your agent state; any other host path, credential or
 device only when you enable it.
 
-**Host mode.** `--host` runs your installed `claude`, `codex`, `mcode` or `agy` directly with
-your own environment and credentials. All four support
+**Host mode.** `--host` runs your installed `claude`, `codex`, `mcode`, `agy` or
+`freehand` directly with your own environment and credentials. All five support
 [workflow model routing](docs/integrations/workflow.md#models-and-routing)
 on the host and in a box. They also support the optional
 [isolated browser](docs/integrations/browser.md). See managed role setup for
-[MiniMax](docs/integrations/minimax.md#managed-workflow-roles) and
-[Antigravity](docs/integrations/workflow.md#managed-antigravity-roles).
+[MiniMax](docs/integrations/minimax.md#managed-workflow-roles),
+[Antigravity](docs/integrations/workflow.md#managed-antigravity-roles) and
+[Freehand](docs/integrations/workflow.md#managed-freehand-roles).
 Extra workspace mounts remain container-only.
 
 **Configuration.** Built-in defaults, then your global
@@ -148,7 +152,7 @@ supported; unchanged launches leave them alone. See the
 | [Workspace image](docs/image.md) | Included tools, optional groups, building and refreshing |
 | [Security model](docs/security.md) | What a box can reach and how it is hardened |
 | [Integrations](docs/integrations/README.md) | Tracker and workflow, browser, k3s, Telegram, credentials and more — all optional |
-| [Capability matrix](docs/integrations/antigravity.md) | Host and rootless box support, Antigravity orchestration and verification limits |
+| [Capability matrix](docs/integrations/antigravity.md#capability-matrix) | Host and rootless box support across the five CLIs |
 | [Troubleshooting](docs/troubleshooting.md) | Diagnostics, common problems, known limitations |
 
 The full index, including design records for contributors, is in

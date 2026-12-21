@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.5.0
+## 0.5.1
 
 - Freehand is available as an agent on the host and in workspace boxes
   (`agent-box freehand`; enable **Workspace box → Image tools → Freehand CLI**
