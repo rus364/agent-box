@@ -737,7 +737,8 @@ class Bot:
         note = "Input is unavailable for this screen. " + TERMINAL
         if entry.origin.provider_remote and not entry.codex_endpoint:
             note = PROVIDER_REMOTE
-        elif generation == capture_generation and entry.turn in (Turn.BUSY, Turn.WAITING):
+        elif (generation == capture_generation and entry.turn in (Turn.BUSY, Turn.WAITING)
+              and (entry.codex_endpoint or screen.accepts_text)):
             single_line = not entry.codex_endpoint and screen.single_line_only
             note = "Reply with text for this session" + (" (one line only)." if single_line else ".")
         message_id = None
@@ -930,7 +931,9 @@ class Bot:
                     entry.turn = Turn.BUSY
             # A Stop during the probe cannot schedule delivery while the queue is
             # claimed, and an active answer may predate it: recheck after that Stop.
-            settling = result == "busy" and changed and entry.turn is Turn.WAITING
+            # Exactly one boundary, the Stop itself: a turn that also started and
+            # finished during the probe supersedes the text.
+            settling = result == "busy" and entry.generation == generation + 1 and entry.turn is Turn.WAITING
             if settling and after_stop:
                 deadline, generation = time.monotonic() + CODEX_RECHECK, entry.generation
             # Only fresh text can queue behind a turn that started during the probe.

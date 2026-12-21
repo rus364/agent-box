@@ -1125,6 +1125,17 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertIn("Input is unavailable", body["caption"])
                 self.assertIs(self.bot.receipts[71].entry, self.one)
 
+    def test_screen_offers_text_only_when_the_pane_accepts_it(self):
+        """Copy mode or disabled input refuses a later reply, so the caption must not invite one."""
+        self.bot.selected = self.one
+        self.completion()
+        for fields, invited in (({}, True), ({"pane_in_mode": "1"}, False), ({"bracket_paste_flag": "0"}, False)):
+            with (self.subTest(fields=fields),
+                  mock.patch.object(control, "capture", return_value=(self.screen(**fields), b"pane"))):
+                self.handle("/screen")
+                caption = self.assert_photo(b"pane")
+                self.assertEqual(caption.startswith("Reply with text"), invited, caption)
+
     def test_screen_failures_keep_a_readable_text_reply_target(self):
         """An unavailable renderer or upload must not leave the user without a usable screen."""
         raw = b"\x1b]8;;https://hidden\x1b\\\x1b[1m<&>\x1b[0m\x1b]8;;\x07"
@@ -1743,6 +1754,22 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIsNotNone(self.one.queued)
         self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
                          control.inline_keyboard(("Cancel", "cancel")))
+
+    def test_codex_turn_started_and_finished_during_a_probe_supersedes_the_text(self):
+        """Only a lone Stop during the probe may keep text; a whole newer turn makes it stale."""
+        self.codex_session()
+        self.completion()
+
+        def local_turn_while_probing(*_args):
+            self.advance("started")
+            self.advance("finished")
+            return "busy"
+
+        with mock.patch.object(control, "_codex_turn", side_effect=local_turn_while_probing):
+            self.handle("old")
+            self.drain()
+        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
 
     def test_codex_new_local_turn_during_stop_delivery_discards_the_old_text(self):
         """A busy reply after a new local turn must never resurrect the previous turn's queue."""
