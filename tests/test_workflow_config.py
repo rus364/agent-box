@@ -281,7 +281,7 @@ class WorkflowConfigTests(unittest.TestCase):
         """Unsafe IDs and settings should fail validation instead of reaching the CLI or changing billing."""
         model = {"provider": "agy", "model": "gemini-4-neon-low"}
         for changes, expected in (
-            ({"api_provider": "lab", "model": "models/actor"}, "invalid Antigravity model ID"),
+            ({"api_provider": "lab", "model": "models//actor"}, "invalid Antigravity model ID"),
             ({"api_provider": "lab", "effort": "none"}, "invalid effort for agy"),
             ({"model": "gemini-pro-orchestrator"}, "Orchestrator models cannot run managed roles"),
             ({"model": "gemini-pro-orchestrator-neon"}, "Orchestrator models cannot run managed roles"),

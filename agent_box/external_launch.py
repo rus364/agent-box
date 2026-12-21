@@ -122,15 +122,19 @@ def connection(config, name, cli):
     if spec is None or not spec.enabled:
         raise AgentBoxError(f'External provider {name} is missing or disabled; configure External API providers')
     endpoint = getattr(spec, cli)
-    if not spec.api_key.strip() or not endpoint.url:
-        raise AgentBoxError(f'External provider {name} requires an API key and a {cli} URL')
+    if not spec.api_key.strip() or not (endpoint.url or cli == 'agy' and spec.agy_gateway):
+        urls = 'either agy.url or an openai-completions mcode.url' if cli == 'agy' else f'a {cli} URL'
+        raise AgentBoxError(f'External provider {name} requires an API key and {urls}')
     return spec, endpoint
 
 
 def route_identity(config, name, cli):
-    _, endpoint = connection(config, name, cli)
+    spec, endpoint = connection(config, name, cli)
     # Credentials stay private; rotation does not change the routed endpoint.
-    payload = json.dumps([name, cli, asdict(endpoint)], sort_keys=True).encode()
+    definition = asdict(endpoint)
+    if cli == 'agy' and (gateway := spec.agy_gateway):
+        definition['gateway'] = gateway
+    payload = json.dumps([name, cli, definition], sort_keys=True).encode()
     return {'api_provider': name, 'api_fingerprint': hashlib.sha256(payload).hexdigest()}
 
 
@@ -278,8 +282,8 @@ def selected_model(config, name, cli, args):
 def choose_model(endpoint, cli, model):
     if model is None:
         model = endpoint.default_model or next(iter(endpoint.models), None)
-    if not valid_model(model, cli):
-        if cli == 'agy':
+    if not valid_model(model, cli, gateway=cli == 'agy' and not endpoint.url):
+        if cli == 'agy' and endpoint.url:
             raise AgentBoxError('Antigravity ext requires a plain model ID: configure models or pass --model ID')
         raise AgentBoxError('External launch requires a model ID: configure models or pass --model ID')
     return model
@@ -383,9 +387,11 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         if 'MAVIS_REGION' in original:
             custom_env.setdefault('MAVIS_REGION', original['MAVIS_REGION'])
     elif cli == 'agy':
-        # Record both overrides even when absent originally so a nested launch
-        # drops the named credentials without filtering other CLIs' Google env.
-        custom_env.update({agy.API_KEY_ENV: spec.api_key, agy.API_URL_ENV: endpoint.url})
+        # Record all overrides, even originally absent ones, so nested
+        # launches can restore the account before selecting another route.
+        run = original.get('AGENT_BOX_RUNTIME_CONFIG') or directory
+        agy_settings, agy_model, overrides = agy.external_launch(spec, model, run)
+        custom_env.update(overrides)
     hidden = {k: v for k, v in original.items() if auth_name(k, include_agy=cli == 'agy')}
     baseline = directory / 'api-baseline.json'
     atomic_write_json(baseline, {**hidden, **{k: original.get(k) for k in custom_env}}, 0o600)
@@ -394,8 +400,8 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
     env.update(custom_env)
     if cli == 'agy':
         path = directory / 'agy-settings.json'
-        atomic_write_json(path, agy.external_settings(model), 0o600)
-        flags = ['--settings', str(path), '--model', agy.EXTERNAL_MODEL]
+        atomic_write_json(path, agy_settings, 0o600)
+        flags = ['--settings', str(path), '--model', agy_model]
         level = default_effort if effort in (None, 'default') else effort
         if level:
             flags.extend(['--effort', level])

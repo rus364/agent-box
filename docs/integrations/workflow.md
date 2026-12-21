@@ -521,7 +521,7 @@ mode. Enter an ID manually if the catalog is unavailable.
 The private profiles used by built-in managed runs omit native custom model
 aliases. The picker filters aliases by their exact IDs, and entering one by
 hand fails before execution. Use a named `agy@NAME` route with the underlying
-model ID for a custom Gemini endpoint. Standalone Antigravity can use aliases
+model ID for Gemini or Chat Completions. Standalone Antigravity can use aliases
 from its native profile.
 Managed roles reject Orchestrator models. For an ID with effort already in its
 name, use `default` to let the CLI keep that effort. Explicit built-in
@@ -538,9 +538,18 @@ scope agent and permissions, so `--mode` is unavailable.
   in the environment. Forward the key by name with `--env GEMINI_API_KEY`
   before the agent when launching a box. This opt-in is separate from
   `--api-keys`. Gemini API-key billing has no subscription reserve.
-- **Named Gemini endpoint.** Use a candidate such as
-  `agy@lab:gemini-test:low`. It uses the [connection's endpoint and key](external-providers.md#launch)
-  in a private profile and needs only the CLI in the execution environment.
+- **Named Gateway.** Use `agy@openrouter:openrouter/free` or
+  `agy@opencode:subq-savant-1.4-free` with the
+  [OpenRouter and OpenCode Go connections](external-providers.md#launch).
+  With `agy.url` empty, Antigravity uses the same connection's
+  `openai-completions` MiniMax URL, key and model list. Each managed run
+  has its own `x-opencode-session` value, including across retries within
+  the turn.
+- **Named Gemini endpoint.** An explicit `agy.url` takes precedence.
+  Use a plain ID, for example `agy@lab:gemini-test:low`.
+
+Both named routes use a private profile. They require the CLI and a named
+key, and skip Google sign-in and native account credentials.
 
 For either built-in billing mode in a box, start it with `agy` or pass
 `--agy-state` before another agent. Save active sessions and stop the box

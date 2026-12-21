@@ -391,8 +391,10 @@ def _show_rows(data, path=(), tree=None):
                 shown += f" [{config_menu.model_source(data, key, model_values[key], path, tree)}]"
             yield len(path), key, shown, at
         elif len(at) > 2 and all(leaf(item, (*at, name)) for name, item in value.items()):
-            yield len(path), key, "; ".join(f"{name} {_show_value(item, (*at, name))}"
-                                             for name, item in value.items()), at
+            shown = "; ".join(f"{name} {_show_value(item, (*at, name))}" for name, item in value.items())
+            if len(path) == 3 and path[:2] == config_menu.EXTERNAL and key == "agy":
+                shown += f" [{config_menu.agy_route_label(data)}]"
+            yield len(path), key, shown, at
         else:
             yield len(path), key, None, at
             yield from _show_rows(value, at, tree)

@@ -4,7 +4,7 @@ import json
 from urllib.parse import urlencode, urlsplit
 import urllib.error
 
-from .external_config import EFFORTS, agy_endpoint_base, valid_model
+from .external_config import EFFORTS, MCODE_FORMATS, agy_endpoint_base, valid_model
 from .usage import open_http
 
 TIMEOUT = 5
@@ -265,8 +265,10 @@ def load(provider, *, require_complete=False):
     mini = provider.get('mcode', {})
     if mini.get('url'):
         base = mini['url'].rstrip('/')
+        # Antigravity Gateway shares the MiniMax OpenAI catalog, including
+        # slash IDs. Only an explicit agy URL adds a separate Gemini listing.
         protocol = {'anthropic-messages': ANTHROPIC, 'google-generative-ai': GOOGLE,
-                    'openai-completions': OPENAI, 'openai-responses': OPENAI}.get(mini.get('api_format'))
+                    'openai-completions': OPENAI, 'openai-responses': OPENAI}.get(mini.get('api_format', MCODE_FORMATS[0]))
         if protocol is None:
             return {}, 'choose a MiniMax API format'
         if protocol is ANTHROPIC:

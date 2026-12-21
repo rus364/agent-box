@@ -1,6 +1,7 @@
 """Launch conventions for the bundled Antigravity CLI."""
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -9,6 +10,7 @@ import stat
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from . import paths
 from .errors import AgentBoxError
@@ -407,12 +409,16 @@ def valid_model(model):
     return isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", model) is not None
 
 
-def valid_external_model(model):
+def valid_external_model(model, *, gateway=False):
+    if gateway:
+        return valid_model(model) and all(part not in ("", ".", "..") for part in model.split("/"))
     return isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", model) is not None
 
 
 def managed_model_error(model, *, external=False):
-    valid = valid_external_model(model) if external else valid_model(model)
+    # Pins are parsed before the connection is available. The resolved
+    # endpoint also enforces Gemini's narrower grammar before execution.
+    valid = valid_external_model(model, gateway=True) if external else valid_model(model)
     if not valid:
         return "invalid Antigravity model ID"
     name = model.rsplit("/", 1)[-1].lower()
@@ -422,10 +428,21 @@ def managed_model_error(model, *, external=False):
 
 
 def api_environment_name(name):
-    return (name.startswith(("GEMINI_", "GOOGLE_GEMINI_", "GOOGLE_GENAI_"))
+    return (name.startswith(("AGY_LLM_GATEWAY_", "GEMINI_", "GOOGLE_GEMINI_", "GOOGLE_GENAI_"))
             or name in {"GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
                         "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_VERTEX_BASE_URL",
-                        "GOOGLE_OAUTH_ACCESS_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN"})
+                        "GOOGLE_OAUTH_ACCESS_TOKEN", "GOOGLE_CLOUD_API_KEY", "CLOUDSDK_AUTH_ACCESS_TOKEN",
+                        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"})
+
+
+def gateway_base(agy_url, mcode_url, api_format):
+    """Only the native Gateway appends /v1/chat/completions to its base."""
+    if agy_url or api_format != "openai-completions" or not mcode_url:
+        return ""
+    base = mcode_url.rstrip("/")
+    if urlsplit(base).path.endswith("/v1"):
+        base = base.removesuffix("/v1").rstrip("/")
+    return base
 
 
 def external_settings(model):
@@ -434,6 +451,31 @@ def external_settings(model):
     return {"modelProvider": "gemini", "customModelsConfig": {"customModels": {
         EXTERNAL_MODEL: {"modelName": f"gemini-api://{model}", "label": EXTERNAL_MODEL},
     }}}
+
+
+def external_launch(connection, model, run):
+    """Bind settings, CLI model and credentials to the same named route."""
+    endpoint = connection.agy
+    if endpoint.url:
+        return external_settings(model), EXTERNAL_MODEL, {
+            API_KEY_ENV: connection.api_key, API_URL_ENV: endpoint.url,
+        }
+    base = connection.agy_gateway
+    if not base or not valid_external_model(model, gateway=True):
+        raise AgentBoxError("Antigravity Gateway requires a Chat Completions endpoint and a valid model ID")
+    # Requests and retries in one conversation share an opaque ID. Never
+    # disclose snapshot or private profile paths to the endpoint.
+    session = hashlib.sha256(os.fsencode(run)).hexdigest()
+    models = dict.fromkeys((*endpoint.models, model))
+    # The Gateway is selected by its environment alone; agy rejects any
+    # named provider for it. The empty value overrides a saved "gemini".
+    return {"modelProvider": ""}, model, {
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "openai",
+        "AGY_LLM_GATEWAY_URL": base,
+        "AGY_LLM_GATEWAY_API_KEY": connection.api_key,
+        "AGY_LLM_GATEWAY_MODELS": ",".join(models),
+        "AGY_LLM_GATEWAY_HEADERS": json.dumps({"x-opencode-session": session}),
+    }
 
 
 def external_arguments(args):

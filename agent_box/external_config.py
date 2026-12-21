@@ -118,12 +118,19 @@ def codex_options(raw, path, *, provider=False):
     return dict(raw)
 
 
-def valid_model(model, cli=None):
+def draft_agy_gateway(provider):
+    """Resolve the same route while editing an unsaved provider or parsing its catalog."""
+    mini = provider.get('mcode', {})
+    return agy.gateway_base(provider.get('agy', {}).get('url'), mini.get('url'),
+                            mini.get('api_format', MCODE_FORMATS[0]))
+
+
+def valid_model(model, cli=None, *, gateway=False):
     """A configured ID never carries ``[1m]``; Claude accepts it on an explicit launch ID."""
     if cli == 'mcode':
         return isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]*(?:#(?:thinking|none-thinking))?', model) is not None
     if cli == 'agy':
-        return agy.valid_external_model(model)
+        return agy.valid_external_model(model, gateway=gateway)
     suffix = r'(?:\[1m\])?' if cli == 'claude' else ''
     return isinstance(model, str) and re.fullmatch(r'~?[A-Za-z0-9][A-Za-z0-9._:/-]*' + suffix, model) is not None
 
@@ -207,10 +214,10 @@ def cli_settings(spec, cli):
     return flat
 
 
-def cli_models(models, cli, defaults):
+def cli_models(models, cli, defaults, *, gateway=False):
     result = {}
     for model, entry in models.items():
-        if not valid_model(model, cli):
+        if not valid_model(model, cli, gateway=gateway):
             continue
         if cli == 'claude' and entry.get('effort') not in API_EFFORTS['claude'][1:]:
             # A model-specific native preference is an operator override for this CLI alone.
@@ -275,6 +282,8 @@ def model_default_effort(endpoint, spec, cli, model):
 
 
 def model_effort_error(endpoint, model, cli, effort):
+    if cli == 'agy' and endpoint.url and not agy.valid_external_model(model):
+        return 'invalid Antigravity model ID for Gemini. Use a plain model ID'
     spec = model_settings(endpoint.models, model, endpoint.fallback)
     if effort in (None, 'default'):
         effort = model_default_effort(endpoint, spec, cli, model)
@@ -391,6 +400,10 @@ class ExternalProvider:
     agy: Endpoint = field(default_factory=Endpoint)
     model_defaults: dict = field(default_factory=lambda: copy.deepcopy(SHARED_DEFAULTS))
 
+    @property
+    def agy_gateway(self):
+        return agy.gateway_base(self.agy.url, self.mcode.url, self.mcode.api_format)
+
     def to_dict(self):
         data = asdict(self)
         for cli in CLI_MODEL_DEFAULTS:
@@ -477,7 +490,8 @@ def parse_connections(data):
                         http_endpoint(url)
                 except ValueError as exc:
                     invalid(f'{path}.{cli}.url {exc}')
-            models = cli_models(spec.models, cli, spec.model_defaults)
+            gateway = cli == 'agy' and bool(draft_agy_gateway(raw))
+            models = cli_models(spec.models, cli, spec.model_defaults, gateway=gateway)
             default = endpoint.get('default_model', '')
             if not isinstance(default, str) or default and default not in models:
                 invalid(f'{path}.{cli}.default_model must name a configured model')
