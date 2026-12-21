@@ -93,6 +93,8 @@ def installation(binary):
         # link out of a checkout-local virtual environment: keep its parent.
         if words and os.path.isabs(interpreter := os.fsdecode(words[0])) and Path(interpreter).name != "env":
             roots.append(Path(os.path.abspath(interpreter)).parent.parent)
+            target = Path(interpreter).resolve()
+            roots.extend((target, target.parent.parent))
     return tuple(roots)
 
 

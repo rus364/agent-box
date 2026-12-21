@@ -676,6 +676,28 @@ print(pathlib.Path(__file__).parent / "freehand")
         self.assertEqual(caught.exception.category, "denied")
         self.assertEqual(module.read_text(), "original")
 
+    def test_an_interpreter_link_into_the_checkout_protects_the_environment_it_reaches(self):
+        """A shebang outside the tree can still resolve to a checkout environment that runs every MCP call."""
+        environment = self.repo / ".venv"
+        (environment / "bin").mkdir(parents=True)
+        (environment / "lib/freehand").mkdir(parents=True)
+        module = environment / "lib/freehand/cli.py"
+        module.write_text("original")
+        python = environment / "bin/python"
+        python.write_bytes(Path(sys.executable).read_bytes())
+        python.chmod(0o700)
+        tool = self.base / "tool/bin"
+        tool.mkdir(parents=True)
+        (tool / "python").symlink_to(python)
+        binary = tool / "freehand"
+        binary.write_text(f"#!{tool / 'python'}\n" + FAKE)
+        binary.chmod(0o700)
+        with (patch.dict(os.environ, PATH=str(tool) + os.pathsep + os.defpath),
+              self.assertRaises(provider_runner.ProviderFailure) as caught):
+            self.launch("worker", "replace-runtime", route=dict(ROUTE, assignment={"writes": ["."]}))
+        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(module.read_text(), "original")
+
     def test_malformed_incomplete_and_inconsistent_turns_stop_before_any_switch(self):
         """A missing terminal event, tool completion or model binding leaves the effects uncertain."""
         for action in ("malformed", "missing", "incomplete", "wrong-model", "activity", "late", "conflict"):
@@ -836,6 +858,7 @@ for _ in range(500):
                 ("/usr/bin/freehand mcp call scope history '{}'", blocked, 1, True),
                 ("freehand mcp call other read '{\"entry\": \"x", blocked, 1, True),
                 ("echo 'unbalanced", blocked, 1, False),
+                ("freehand mcp call 2026-tools read '{}'", blocked, 1, True),
                 ("freehand mcp tools scope", not_run, 0, False),
                 ("freehand mcp call other read '{}'", blocked, 1, True),
                 ("freehand mcp call scope history '{}'", blocked, 1, True),

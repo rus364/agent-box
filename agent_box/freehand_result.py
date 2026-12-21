@@ -27,7 +27,12 @@ def _rejection(status, exit_code, summary, stderr):
 
 REFUSED = object()
 _NOT_RUN = re.compile(r"bash: timeout_s [^\n]*; the command was not run")
-_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+def _named(word):
+    # Any name counts, digits first included; flags, JSON and redirections do not.
+    return bool(word) and word[0] not in "-{[" and not _REDIRECTION.match(word)
+
+
+_REDIRECTION = re.compile(r"\d*[<>]")
 _OPERATORS = frozenset((";", "&", "&&", "|", "||", "|&", ";;", "(", ")", "\n"))
 
 
@@ -59,11 +64,11 @@ def _misuse(command, allowed):
                       if os.path.basename(segment[i]) == "freehand" and segment[i + 1] == "mcp"), None)
         if start is not None:
             action, server, tool = (segment[start + 2:start + 5] + ["", "", ""])[:3]
-            if _IDENTIFIER.fullmatch(action) and action not in ("tools", "call"):
+            if _named(action) and action not in ("tools", "call"):
                 return True
-            if action in ("tools", "call") and _IDENTIFIER.fullmatch(server) and server != "scope":
+            if action in ("tools", "call") and _named(server) and server != "scope":
                 return True
-            if server == "scope" and _IDENTIFIER.fullmatch(tool) and tool not in allowed:
+            if server == "scope" and _named(tool) and tool not in allowed:
                 return True
         segment = []
     return False
