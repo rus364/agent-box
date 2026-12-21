@@ -55,7 +55,7 @@ def reload_test_paths():
 
 
 def isolate_fixed_paths():
-    from agent_box import links, paths
+    from agent_box import links, paths, sessions
 
     # These defaults deliberately use passwd home in production, not env paths.
     directory = Path(os.environ["AGENT_BOX_STATE_DIR"]).parent
@@ -64,6 +64,11 @@ def isolate_fixed_paths():
     paths.HOST_LOCK_ROOT = directory / "host-locks"
     paths.MCODE_PROFILES_HOME = directory
     paths.CONTAINER_AGY_ROOT = directory / ".gemini"
+    # tmux keeps a socket file per server name after the server exits, and
+    # fixture roots give every run new names: keep them out of the real /tmp/tmux-UID.
+    tmux = directory / "tmux"
+    tmux.mkdir(mode=0o700, exist_ok=True)
+    sessions.HOST_TMUX_TMPDIR = os.environ["TMUX_TMPDIR"] = str(tmux)
     # Fixtures may create a handoff before running the launcher's first admission.
     paths.HOST_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
 
