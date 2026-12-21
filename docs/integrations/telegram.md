@@ -84,8 +84,11 @@ including Herdr Desktop. A detached tmux session keeps its route until that
 session closes. If tmux temporarily fails to answer, the service keeps the route
 for up to a minute while it retries. A confirmed paused box keeps its routes
 until it resumes or closes. A direct launch can deliver notices while its
-launcher is running. The service exits after its last registered session ends and its
-queued notices finish. Standalone host hooks and `agent-box notify test` can
+launcher is running. If the service stops, running launchers restore their
+grants within a few seconds, and the bot waits for a new turn event before
+accepting text. A detached session has no launcher left, so it loses its route
+when the service stops; relaunch it to restore control. The service exits after its last registered session ends and
+its queued notices finish. Standalone host hooks and `agent-box notify test` can
 send from the host configuration.
 
 Launches and the host commands `agent-box notify test` and `agent-box notify menu`
