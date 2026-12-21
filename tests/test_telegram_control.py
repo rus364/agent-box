@@ -459,7 +459,7 @@ class TelegramControlTests(unittest.TestCase):
         with (mock.patch.object(control, "pane_fields", return_value=fields),
               mock.patch.object(control, "_tmux", return_value=raw) as tmux):
             self.handle("/screen", reply=11)
-            tmux.assert_called_once_with(self.one.origin, ("capture-pane", "-p", "-e", "-t", "%7"))
+            tmux.assert_called_once_with(self.one.origin, ("capture-pane", "-p", "-e", "-N", "-t", "%7"))
             self.assertIn("Reply with text", self.assert_photo(raw))
             self.assertIs(self.bot.receipts[71].entry, self.one)
             self.api.return_value = {"result": {"message_id": 72}}
@@ -523,6 +523,25 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("/screen")
         self.api.assert_called_once()
         self.assertEqual(self.api.call_args.args[1], "sendPhoto")
+        self.assertFalse(self.bot.receipts)
+
+    def test_a_frame_outdated_during_a_failed_upload_asks_for_a_new_screen(self):
+        """A stale frame is never sent as text, but a still-authorized chat must not be left without an answer."""
+        self.bot.selected = self.one
+
+        def advance(_token, method, *_args, **_kwargs):
+            if method == "sendPhoto":
+                self.one.generation += 1
+                return None
+            return {"ok": True, "result": {"message_id": 41}}
+
+        self.api.side_effect = advance
+        with mock.patch.object(control, "capture", return_value=(self.screen(), b"private")):
+            self.handle("/screen")
+        self.assertEqual([call.args[1] for call in self.api.call_args_list], ["sendPhoto", "sendMessage"])
+        text = self.api.call_args.args[2]["text"]
+        self.assertIn("Try /screen again", text)
+        self.assertNotIn("private", text)
         self.assertFalse(self.bot.receipts)
 
     def test_screen_refresh_requires_untouched_live_editor(self):

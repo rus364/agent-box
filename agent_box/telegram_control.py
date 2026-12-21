@@ -141,7 +141,8 @@ def capture(entry):
     fields = pane_fields(entry)
     if not fields or int(fields["pane_width"]) * int(fields["pane_height"]) > 100_000:
         return None, b""
-    raw = _tmux(entry.origin, ("capture-pane", "-p", "-e", "-t", fields["pane_id"]))
+    # -N keeps trailing blanks so a colored bar keeps its background to the right edge.
+    raw = _tmux(entry.origin, ("capture-pane", "-p", "-e", "-N", "-t", fields["pane_id"]))
     if raw is not None and pane_fields(entry) == fields:
         return Screen(fields, hashlib.sha256(raw).digest()), raw
     return None, b""
@@ -524,8 +525,13 @@ class Bot:
         if not message_id:
             # The grant or turn can disappear while the upload is in flight.
             with self.service.lock:
-                if not self.current_locked(entry, capture_generation):
-                    return
+                current = self.current_locked(entry, capture_generation)
+                registered = current or self.has_entry_locked(entry)
+            if not current:
+                # A stale frame is never sent, but a still-registered pane deserves an answer.
+                if registered:
+                    self.say("The pane changed while the screen was uploading. Try /screen again.")
+                return
             body = visible_text(raw)
             if len(body) > 3600:
                 body = "…\n" + body[-3600:]

@@ -86,6 +86,19 @@ class ScreenImageTests(unittest.TestCase):
         self.assertEqual(cells[2], cells[3])
         self.assertNotEqual(cells[0], cells[4])
 
+    def test_concealed_text_keeps_its_cells_but_never_its_characters(self):
+        """SGR 8 hides secrets on the terminal; the image and the text fallback must hide them too."""
+        raw = "a\x1b[8msecret\x1b[28mb"
+        self.assertEqual(self.cells(raw, 8), self.cells("a      b", 8))
+        self.assertEqual(screen_image.visible_text(raw.encode()), "a      b")
+
+    def test_background_reaches_the_right_edge_through_trailing_blanks(self):
+        """A colored status bar ends in blanks; capture keeps them, so the image must paint them."""
+        bar = self.cells("\x1b[44mab  \x1b[0m", 4)
+        self.assertEqual(bar[2], bar[3])
+        self.assertNotEqual(bar[3], self.cells("ab  ", 4)[3])
+        self.assertEqual(screen_image.visible_text(b"\x1b[44mab  \x1b[0m"), "ab")
+
     def test_wide_and_combining_characters_keep_following_columns_aligned(self):
         """A missing double-width glyph still needs its second cell, a combining accent needs none."""
         self.assertEqual(self.cells("e\u0301界ZＷ!overflow", 7), self.cells("eא Zא !", 7))

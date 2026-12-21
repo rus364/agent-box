@@ -37,6 +37,8 @@ class _Style(NamedTuple):
     dim: bool = False
     underline: bool = False
     reverse: bool = False
+    # Concealed text (SGR 8) keeps its cells but must never reach Telegram.
+    hidden: bool = False
 
 
 _DEFAULT = _Style()
@@ -46,9 +48,26 @@ def _decode(raw):
     return _CONTROL_STRING.sub("", raw.decode("utf-8", errors="replace"))
 
 
+def _lines(raw, limit=-1):
+    """Yield each line's printable characters with the style tmux applied to them."""
+    style = _DEFAULT
+    for line in _decode(raw).split("\n", limit):
+        cells = []
+        # tmux can carry attributes across line breaks.
+        for index, part in enumerate(_ESCAPE.split(line)):
+            if index % 2:
+                if part is not None:
+                    style = _sgr(style, part)
+                continue
+            cells.extend((char, style) for char in part if unicodedata.category(char) not in {"Cc", "Cf"})
+        yield cells
+
+
 def visible_text(raw: bytes) -> str:
-    body = _ESCAPE.sub("", _decode(raw))
-    return "".join(c for c in body if c == "\n" or not unicodedata.category(c).startswith("C"))
+    # Image capture keeps trailing blanks for their background; text does not need them.
+    return "\n".join("".join(" " if style.hidden else char for char, style in cells
+                             if not unicodedata.category(char).startswith("C")).rstrip()
+                     for cells in _lines(raw))
 
 
 def _extended_color(parts):
@@ -80,6 +99,8 @@ def _sgr(style, params):
             style = style._replace(underline=code == 4 and sub != "0")
         elif code in (7, 27):
             style = style._replace(reverse=code == 7)
+        elif code in (8, 28):
+            style = style._replace(hidden=code == 8)
         elif code in (39, 49):
             style = style._replace(fg=_DEFAULT.fg) if code == 39 else style._replace(bg=_DEFAULT.bg)
         elif 30 <= code <= 37 or 90 <= code <= 97:
@@ -95,24 +116,17 @@ def _sgr(style, params):
 
 
 def _rows(raw, cols, rows):
-    lines = iter(_decode(raw).split("\n", rows))
-    style = _DEFAULT
+    lines = _lines(raw, rows)
     for _ in range(rows):
         cells = []
-        # tmux can carry attributes across line breaks and omit trailing blanks.
-        for index, part in enumerate(_ESCAPE.split(next(lines, ""))):
-            if index % 2:
-                if part is not None:
-                    style = _sgr(style, part)
+        for char, style in next(lines, ()):
+            if len(cells) == cols:
+                break
+            if unicodedata.category(char) in {"Mn", "Mc", "Me"}:
                 continue
-            for char in part:
-                if len(cells) == cols:
-                    break
-                if unicodedata.category(char) in {"Cc", "Cf", "Mn", "Mc", "Me"}:
-                    continue
-                cells.append((char, style))
-                if len(cells) < cols and unicodedata.east_asian_width(char) in ("W", "F"):
-                    cells.append((" ", style))
+            cells.append((" " if style.hidden else char, style))
+            if len(cells) < cols and unicodedata.east_asian_width(char) in ("W", "F"):
+                cells.append((" ", style))
         cells.extend([(" ", _DEFAULT)] * (cols - len(cells)))
         yield cells
 
