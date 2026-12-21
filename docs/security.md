@@ -29,8 +29,12 @@ itself provides no sandbox.
 
 Workspace, extra and browser mounts cannot overlap the Freehand home, even
 before it exists. Keep it outside the project and use a real directory.
-`config apply`, image refresh and uninstall leave this user-owned home alone.
-Purge refuses configuration or state roots that overlap it.
+Host `config apply` can install [skills](integrations/skills.md), a delegation
+grant, the Telegram turn hook, a local notification preference and the isolated
+browser registration. It uses Freehand’s `config.lock` for settings changes.
+Uninstall removes unchanged managed entries and keeps your account, trust
+decisions, custom integrations and conversations. Purge refuses configuration
+or state roots that overlap the Freehand home.
 
 Workspace and browser mounts exclude Herdr Core, private host recovery paths
 and the host coordination locks in `/dev/shm`, including before those paths

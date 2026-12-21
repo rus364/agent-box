@@ -21,6 +21,8 @@ from .paths import PACKAGE_ROOT, STATE_ROOT
 
 IMAGE = "mcr.microsoft.com/playwright/mcp@sha256:690763cbb437ee7233f538a953bb5390bf03791eb5c965b471e59d17a6132fcb"
 LABEL = "io.agent-box.browser"
+SERVER = "agent_box_browser"
+FREEHAND_SOCKET = "AGENT_BOX_FREEHAND_BROWSER_SOCKET"
 CONTAINER_REMOVE_TIMEOUT = 20
 # Allow the opener and Podman to finish, with time for the worker itself to exit.
 SHUTDOWN_TIMEOUT = personal_browser.OPENER_SHUTDOWN_TIMEOUT + CONTAINER_REMOVE_TIMEOUT + 5
@@ -117,6 +119,8 @@ def owner_alive(owner):
         return True
     if owner["session"]:
         from .runtime import tmux_session_exists
+        if root := owner.get("host_root"):
+            return tmux_session_exists(None, owner["session"], host_root=Path(root))
         return tmux_session_exists(owner["container"], owner["session"])
     return False
 
@@ -172,7 +176,8 @@ def box_client(directory):
     return ["/usr/bin/python3", "-I", "-S", str(directory / "client.py"), str(directory / "mcp.sock")]
 
 
-def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", session="", desktop=(), output_dir=None):
+def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", session="", desktop=(), output_dir=None,
+            host_root=None):
     """Prepare one invocation; host stdio naturally follows the agent/tmux lifetime."""
     ensure_image()
     directory = Path(directory)
@@ -185,7 +190,8 @@ def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", s
     # Keep the immutable package visible in argv after the broker changes cwd.
     # The same bundle can be mounted as the box's verified Herdr runtime.
     launcher = [str(Path(sys.executable).resolve()), "-B", "-I", "-S", str(bundle / "__main__.py"), "_browser"]
-    if not container:
+    # Freehand's shared registration needs a session socket in both modes.
+    if not container and host_root is None:
         # The absolute package runner survives an installer replacing its old tree.
         command = [*launcher, "run", json.dumps(argv), json.dumps(desktop)]
     else:
@@ -194,6 +200,8 @@ def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", s
         command = box_client(directory)
         owner = {"pid": os.getpid(), "identity": process_identity(os.getpid()),
                  "container": container, "session": session}
+        if host_root is not None:
+            owner["host_root"] = str(host_root)
         with (directory / "broker.log").open("ab") as log:
             child = subprocess.Popen([*launcher, "serve", str(directory), json.dumps(argv), json.dumps(owner), json.dumps(desktop)],
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -266,6 +274,7 @@ console.log(b.version());}finally {await b.close();clearTimeout(timer);}})()
 def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("freehand")
     direct = sub.add_parser("run")
     direct.add_argument("command")
     direct.add_argument("desktop", nargs="?", default="[]")
@@ -275,6 +284,11 @@ def main(args=None):
     broker.add_argument("owner")
     broker.add_argument("desktop", nargs="?", default="[]")
     options = parser.parse_args(args)
+    if options.action == "freehand":
+        from . import browser_client
+        if os.path.isabs(endpoint := os.environ.get(FREEHAND_SOCKET, "")):
+            return browser_client.connect(Path(endpoint))
+        return browser_client.empty_server()
     if options.action == "run":
         return run(json.loads(options.command), json.loads(options.desktop))
     serve(options.directory, json.loads(options.command), json.loads(options.owner), json.loads(options.desktop))

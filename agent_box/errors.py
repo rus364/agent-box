@@ -14,6 +14,10 @@ class AgyRefreshError(AgentBoxError):
     """The Antigravity profile needs repair before its integration refresh can finish."""
 
 
+class FreehandRefreshError(AgentBoxError):
+    """A Freehand profile problem can defer refresh without blocking other agents."""
+
+
 class HerdrStateUnavailable(AgentBoxError):
     """A Desktop recovery record could not be stored before any provider starts."""
 

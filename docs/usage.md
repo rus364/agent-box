@@ -164,6 +164,9 @@ save active sessions and run `agent-box stop` first.
 agent-box freehand
 agent-box freehand -p "summarize the tests" --json
 agent-box freehand sessions
+agent-box freehand skills
+agent-box freehand status
+agent-box freehand stats
 agent-box freehand -c
 agent-box freehand --resume SESSION_ID
 ```
@@ -171,6 +174,22 @@ agent-box freehand --resume SESSION_ID
 Use `agent-box freehand login` for ChatGPT sign-in. To use a named API key,
 see [Freehand on external providers](integrations/external-providers.md#launch).
 Resume a named conversation with the same `ext NAME freehand` prefix.
+
+**Integrations.** Run `agent-box config apply` on the host after enabling
+the image group or creating a host profile. Both modes use the same
+`~/.freehand/config.json`. Freehand 0.1.6 reads hooks and MCP servers only
+from this file. Agent-box preserves your settings, servers and trust choices.
+
+- Enable tracker or workflow to install [skills](integrations/skills.md).
+  Trust the repository in Freehand to load project `AGENTS.md` and project
+  skills. Check discovery with `agent-box freehand skills`.
+- With the [isolated browser](integrations/browser.md) enabled globally,
+  ask Freehand to run `freehand mcp tools agent_box_browser` in the session
+  and use the browser to visit a test page.
+- Enable [Telegram](integrations/telegram.md) for turn outcomes. Opt into
+  session control separately for `/screen` and text in an idle tmux pane.
+- Use Ctrl+V for [PNG paste](integrations/clipboard.md). Check `status` and
+  `stats` for native account and usage information. The TUI shows context use.
 
 Interactive sessions can detach. Print, JSON, ACP and management commands
 run directly. Use `-p -` to read a task from stdin. After a process exits or
@@ -249,7 +268,7 @@ over the global and project configuration and travel in the session snapshot,
 so nested launches inside the session inherit them; `agent-box config show`
 inside the session names them.
 
-In interactive Claude Code, Codex, MiniMax Code and Antigravity CLI container sessions, press Ctrl+V at
+In interactive Claude Code, Codex, MiniMax Code, Antigravity CLI and Freehand container sessions, press Ctrl+V at
 the prompt to paste a PNG image. The built-in bridge also works with
 `--no-tmux`. See [clipboard images](integrations/clipboard.md) for host
 dependencies and limits.

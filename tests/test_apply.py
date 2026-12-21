@@ -44,6 +44,7 @@ class ApplyConfigTests(unittest.TestCase):
         self.shipped = self.root / "shipped"
         self.state = self.root / "state"
         self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.root / "home/.gemini"))
+        self.enterContext(mock.patch.object(paths, "FREEHAND_HOME", self.root / "home/.freehand"))
         self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", self.root / "host-private"))
         # Podman marks the test runner too. Box cases override this host fixture.
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=False))
@@ -1336,8 +1337,11 @@ class ApplyConfigTests(unittest.TestCase):
         from agent_box import delegation_grant
 
         config = self._enabled()
+        config.box.tools.groups["freehand"] = True
         config.workflow.delegation_grant = True
         runtime.apply_config(config)
+        grant = paths.FREEHAND_HOME / "AGENTS.md"
+        self.assertIn("BEGIN AGENT-BOX delegation", grant.read_text())
         config.workflow.delegation_grant = False
         config_module.save_config(config)
         codex, claude = runtime.CODEX_HOME / "AGENTS.md", self.claude / "CLAUDE.md"
@@ -1359,6 +1363,7 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
             self.assertEqual(codex.read_bytes(), original)
             self.assertEqual(claude.read_bytes(), personal)
+            self.assertEqual(grant.read_bytes(), b"")
             upgrades.reconcile()
         self.assertEqual(codex.read_bytes(), b"")
         self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
@@ -1376,6 +1381,169 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue(any("preserved" in line and str(path) in line for line in report))
         self.assertTrue(path.is_symlink())
         self.assertEqual(target.read_bytes(), b"personal")
+
+    def test_freehand_only_the_saved_host_choice_can_install_the_shared_profile(self):
+        """A fresh host, a project override and a rendered session cannot silently opt in."""
+        home = paths.FREEHAND_HOME
+        config = self._enabled()
+        config.box.browser.enabled = True
+        runtime.apply_config(config)
+        self.assertFalse(home.exists())
+        config.box.tools.groups["freehand"] = True
+        runtime.apply_config(config, session=True)
+        self.assertFalse(home.exists())
+        runtime.apply_config(config)
+        path = home / "config.json"
+        self.assertIn("agent_box_browser", json.loads(path.read_bytes())["mcp_servers"])
+        before = _tree(home)
+        runtime.apply_config(Config(), session=True)
+        overlay = Config()
+        overlay._project_base = config
+        runtime.apply_config(overlay)
+        self.assertEqual(_tree(home), before)
+        runtime.apply_config(Config())
+        self.assertEqual(json.loads(path.read_bytes()), {})
+        self.assertFalse((home / "skills/ab-tracker").exists())
+
+    def test_freehand_preserves_an_unmarked_skill_even_if_its_name_matches_a_shipped_skill(self):
+        """A name collision must neither claim a personal skill on install nor delete it on opt-out."""
+        skill = paths.FREEHAND_HOME / "skills/ab-tracker"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("my local tracker")
+        before = _tree(skill)
+        with contextlib.redirect_stderr(io.StringIO()):
+            runtime.apply_config(self._enabled())
+        self.assertEqual(_tree(skill), before)
+        runtime.apply_config(Config())
+        self.assertEqual(_tree(skill), before)
+
+    def test_freehand_serializes_with_native_trust_edits_before_reading_and_through_publication(self):
+        """A project trusted while apply waits must still be trusted after the atomic replace."""
+        home = paths.FREEHAND_HOME
+        home.mkdir(parents=True)
+        path = home / "config.json"
+        path.write_text("{}")
+        lock = home / "config.lock"
+        lock.touch()
+        saved = self._enabled()
+        saved.box.browser.enabled = True
+        acquire = fcntl.flock
+        publish = agy_settings.write_shared_text
+
+        def trust_before_acquisition(fd, operation):
+            number = fd if isinstance(fd, int) else fd.fileno()
+            if operation == fcntl.LOCK_EX and os.path.samestat(os.fstat(number), lock.stat()):
+                path.write_text('{"projects":{"/new":"trusted"}}')
+            return acquire(fd, operation)
+
+        def check_locked(target, *args, **kwargs):
+            if target == path:
+                with lock.open() as contender, self.assertRaises(BlockingIOError):
+                    acquire(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return publish(target, *args, **kwargs)
+
+        with (mock.patch.object(fcntl, "flock", side_effect=trust_before_acquisition),
+              mock.patch.object(agy_settings, "write_shared_text", side_effect=check_locked)):
+            runtime.apply_config(saved)
+        data = json.loads(path.read_bytes())
+        self.assertEqual(data["projects"], {"/new": "trusted"})
+        self.assertIn("agent_box_browser", data["mcp_servers"])
+
+    def test_freehand_rejects_invalid_profiles_without_repairing_them(self):
+        """An unreadable account or malformed hook list must remain available for the owner to repair."""
+        home = paths.FREEHAND_HOME
+        home.mkdir(parents=True)
+        path = home / "config.json"
+        saved = self._enabled()
+        saved.box.browser.enabled = True
+        for original in (b"", b"[1]", b"{", b"null", b"\xff", b'{"hooks":{"post_turn":{}}}',
+                         b'{"mcp_servers":[]}', b'{"projects":{},"projects":{}}'):
+            with self.subTest(original=original):
+                path.write_bytes(original)
+                with self.assertRaisesRegex(AgentBoxError, "Freehand"):
+                    runtime.apply_config(saved)
+                self.assertEqual(path.read_bytes(), original)
+        path.unlink()
+        path.symlink_to(self.root / "missing")
+        with self.assertRaisesRegex(AgentBoxError, "Freehand"):
+            runtime.apply_config(saved)
+        self.assertTrue(path.is_symlink())
+        self.assertFalse(path.exists())
+
+    def test_freehand_invalid_profile_defers_the_upgrade_without_blocking_other_agents(self):
+        """An unrelated launch can proceed, but the next launch must retry after the owner repairs the file."""
+        saved = self._enabled()
+        saved.box.browser.enabled = True
+        config_module.save_config(saved)
+        home = paths.FREEHAND_HOME
+        home.mkdir(parents=True)
+        path = home / "config.json"
+        path.write_bytes(b"[")
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+            self.assertIn("Freehand configuration refresh pending", log.getvalue())
+            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            self.assertEqual(path.read_bytes(), b"[")
+            path.write_text("{}")
+            upgrades.before_launch()
+        self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+        self.assertIn("agent_box_browser", json.loads(path.read_text())["mcp_servers"])
+
+    def test_freehand_refresh_replaces_only_previously_installed_commands(self):
+        """After a package change, old commands must retire without accumulating a second callback."""
+        from agent_box import freehand_settings
+
+        home = paths.FREEHAND_HOME
+        home.mkdir(parents=True)
+        path = home / "config.json"
+        path.write_text('{"hooks":{"post_turn":["mine"]}}')
+        saved = self._enabled()
+        saved.box.browser.enabled = True
+        saved.host.notifications = config_module.NotificationsConfig(True, "token", "42")
+        with mock.patch.multiple(freehand_settings, NOTIFY_COMMAND="old hook", BROWSER_SERVER={"command": "old"}):
+            runtime.apply_config(saved)
+        runtime.apply_config(saved)
+        data = json.loads(path.read_bytes())
+        self.assertEqual(data["hooks"]["post_turn"], ["mine", freehand_settings.NOTIFY_COMMAND])
+        server = data["mcp_servers"]["agent_box_browser"]
+        self.assertIn("_browser freehand", server["args"][-1])
+        self.assertEqual(server["env"]["AGENT_BOX_FREEHAND_BROWSER_SOCKET"],
+                         "${AGENT_BOX_FREEHAND_BROWSER_SOCKET}")
+        runtime.apply_config(Config())
+        self.assertEqual(json.loads(path.read_bytes()), {"hooks": {"post_turn": ["mine"]}})
+
+    def test_freehand_owned_defaults_yield_to_customized_and_identical_user_entries(self):
+        """A user can take over the local bell, replace the server, or supply an identical hook."""
+        from agent_box import freehand_settings
+
+        home = paths.FREEHAND_HOME
+        home.mkdir(parents=True)
+        path = home / "config.json"
+        saved = self._enabled()
+        saved.box.browser.enabled = True
+        saved.host.notifications = config_module.NotificationsConfig(True, "token", "42")
+        path.write_text('{"hooks":{"post_turn":[]},"mcp_servers":{}}')
+        runtime.apply_config(saved)
+        data = json.loads(path.read_bytes())
+        self.assertEqual(data["notify"], "off")
+        runtime.apply_config(Config())
+        self.assertEqual(json.loads(path.read_bytes()), {"hooks": {"post_turn": []}, "mcp_servers": {}})
+        path.write_text(json.dumps(data))
+        runtime.apply_config(saved)
+        runtime.apply_config(Config())
+        self.assertEqual(json.loads(path.read_bytes()), data)
+        path.write_text("{}")
+        runtime.apply_config(saved)
+        data = json.loads(path.read_bytes())
+        data["notify"] = "bell"
+        data["mcp_servers"]["agent_box_browser"] = {"command": "my-browser"}
+        data["hooks"]["post_turn"] = [{"command": freehand_settings.NOTIFY_COMMAND, "timeout_s": 6}]
+        path.write_text(json.dumps(data))
+        report = runtime.apply_config(saved)
+        self.assertTrue(any("preserved" in line and "agent_box_browser" in line for line in report))
+        runtime.apply_config(Config())
+        self.assertEqual(json.loads(path.read_bytes()), data)
 
     def test_it_installs_the_skills_the_configuration_enables(self):
         runtime.apply_config(self._enabled())

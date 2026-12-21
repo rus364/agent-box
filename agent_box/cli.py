@@ -114,7 +114,7 @@ Other:
   tracker, workflow       Task tracker and workflow; see their --help
   text                    Temporary UTF-8 page delivery; see text --help
   selftest                Fast checks without Podman
-  statusline, notify claude|codex|agy
+  statusline, notify claude|codex|agy|freehand
                           Entry points for agent status lines and notification hooks
 
 Environment:
@@ -216,7 +216,7 @@ def usage_command(args: list[str]) -> None:
 
 def notify_command(args: list[str]) -> None:
     if not args:
-        die("notify action required; expected test, menu, claude, codex, or agy")
+        die("notify action required; expected test, menu, claude, codex, agy, or freehand")
     action, rest = args[0], args[1:]
     if action in {"test", "menu"}:
         if rest:
@@ -263,6 +263,10 @@ def notify_command(args: list[str]) -> None:
         if len(rest) > 1:
             die("agent-box notify codex expects a single hook payload")
         notify_module.notify_codex(rest[0] if rest else sys.stdin.read())
+    elif action == "freehand":
+        if rest:
+            die("agent-box notify freehand takes no arguments")
+        notify_module.notify_freehand()
     elif action == "agy":
         if not rest:
             notify_module.notify_agy()
@@ -274,7 +278,7 @@ def notify_command(args: list[str]) -> None:
         parser.add_argument("--message")
         notify_module.notify_agy(**vars(parser.parse_args(rest)))
     else:
-        die(f"unsupported notify action '{action}'; expected test, menu, claude, codex, or agy")
+        die(f"unsupported notify action '{action}'; expected test, menu, claude, codex, agy, or freehand")
 
 
 # -- config ----------------------------------------------------------------
@@ -1191,7 +1195,7 @@ def main() -> None:
         from . import completion
         completion.main(sys.argv[2:])
         return
-    if sys.argv[1:2] == ["notify"] and sys.argv[2:3] in (["agy"], ["claude"], ["codex"], ["codex-turn"]):
+    if sys.argv[1:2] == ["notify"] and sys.argv[2:3] in (["agy"], ["claude"], ["codex"], ["codex-turn"], ["freehand"]):
         # Native hooks use their payload and rendered credentials even in a project with broken configuration.
         notify_command(sys.argv[2:])
         return

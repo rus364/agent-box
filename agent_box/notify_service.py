@@ -44,7 +44,7 @@ CODEX_TERMINAL = "Respond in the terminal or the ChatGPT app."
 SILENT_EVENTS = {"started", "stopped", "resumed", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
-AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity"}
+AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity", "freehand": "Freehand"}
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,11 @@ class Registration:
     prompt: Prompt | None = field(default=None, repr=False)
     prompt_overlap: bool = False
     codex_endpoint: str = ""
+
+    @property
+    def pane_only(self):
+        # Freehand has no turn-start hook. Even a recent completion cannot prove idleness.
+        return self.origin.agent == "freehand"
 
 
 @dataclass
@@ -372,7 +377,7 @@ class Service:
 
     def advance_locked(self, entry, kind):
         """Record boundaries on receipt. Sending a delayed notice must never rewind a turn."""
-        from .telegram_control import DIALOG
+        from .telegram_control import DIALOG, TURN_CHANGED
 
         if kind == "resumed":
             # A local answer continues the same turn. A delayed report must not undo Stop.
@@ -381,6 +386,13 @@ class Service:
             return
         entry.generation += 1
         bot = self.bots.get(entry.credentials[0])
+        if entry.pane_only:
+            entry.turn = Turn.UNKNOWN
+            if kind in COMPLETIONS:
+                entry.last_completion = entry.generation
+            if bot:
+                bot.drop_locked(entry, TURN_CHANGED)
+            return
         if kind in COMPLETIONS:
             entry.prompt_overlap = False
             entry.last_completion = entry.generation

@@ -18,7 +18,10 @@ def main():
         return event()
     if len(sys.argv) == 3 and sys.argv[1] in {"--mcode-client", "--agy-client"}:
         return client(sys.argv[2], kind=sys.argv[1].removeprefix("--").removesuffix("-client"))
-    endpoint = Path(sys.argv[1])
+    return connect(Path(sys.argv[1]))
+
+
+def connect(endpoint):
     # Relative connect avoids AF_UNIX's short pathname limit for state roots.
     os.chdir(endpoint.parent)
     with socket.socket(socket.AF_UNIX) as connection:

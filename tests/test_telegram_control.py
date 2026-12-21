@@ -587,6 +587,71 @@ class TelegramControlTests(unittest.TestCase):
             capture.assert_not_called()
         self.assertIs(self.bot.selected, self.two)
 
+    def test_freehand_screens_and_text_need_a_live_idle_frame_even_after_completion(self):
+        """No start event can mark a turn busy, so a draft or a working pane must never queue text."""
+        self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
+        self.bot.selected = self.one
+        screen = self.screen(cursor_y="2", cursor_x="2", pane_width="80", pane_height="5")
+        raw = ("╰─ ✓ Worked for 1s\n" + "─" * 76 + "\n› Ask anything · / commands · @ files\n"
+               + "─" * 76 + "\n  deepseek-chat · high   ? for shortcuts   context ━━━ 1%").encode()
+        initial = raw.replace("╰─ ✓ Worked for 1s".encode(), b"")
+        with mock.patch.object(control, "capture", return_value=(screen, initial)) as capture:
+            self.handle("/screen")
+            self.assertIn("Reply with text", self.assert_photo(initial, screen))
+            for turn in ("fresh", "finished", "failed"):
+                if turn != "fresh":
+                    self.advance(turn)
+                    capture.return_value = (screen, raw)
+                with (self.subTest(turn=turn),
+                      mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+                    self.handle("try again")
+                    self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"try again")
+                    self.assertEqual(self.reactions()[-1], (self.message_id, "👍"))
+                    self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
+                    self.assertIsNone(self.one.queued)
+                for changed in (
+                    raw.replace(b"Ask anything", b"\x1b[2mlocal draft\x1b[0m"),
+                    raw.replace("╰─ ✓ Worked for 1s".encode(), b"Working (esc to interrupt)"),
+                    raw.replace(b"? for shortcuts", b"esc to interrupt"),
+                    raw + b"\nAllow once?",
+                ):
+                    with (self.subTest(pane=changed), mock.patch.object(control, "_tmux") as tmux):
+                        capture.return_value = (screen, changed)
+                        self.handle("blocked")
+                        tmux.assert_not_called()
+                        self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
+                        self.assertIsNone(self.one.queued)
+
+    def test_freehand_hook_routes_only_top_level_turn_outcomes_without_private_content(self):
+        """Use the launch grant for both success and failure. Bash events and suppressed turns stay local."""
+        from agent_box import cli
+
+        self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
+        route = self.event_route()
+        base = {"event": "post_turn", "session": "root", "cwd": "/work/demo", "elapsed_s": 0.5,
+                "status": "replied", "text": "private command"}
+
+        def hook(payload, **env):
+            with (mock.patch.dict(os.environ, route | env, clear=True),
+                  mock.patch.object(cli.sys, "argv", ["agent-box", "notify", "freehand"]),
+                  mock.patch.object(cli.sys, "stdin", io.StringIO(json.dumps(payload)))):
+                cli.main()
+
+        for status in ("replied", "done", "error", "context_full", "interrupted", "unexpected"):
+            with self.subTest(status=status):
+                hook(base | {"status": status})
+                entry, agent, kind, detail, *_ = self.service.deliveries.get_nowait()
+                self.assertIs(entry, self.one)
+                self.assertEqual(agent, "freehand")
+                self.assertEqual(kind, "finished" if status in ("replied", "done") else "failed")
+                self.assertNotIn("private", detail)
+                self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
+        for changes in ({"event": "pre_bash"}, {"event": "post_bash"}, {"parent_session": "other"},
+                        {"agent_id": "child"}, {"session": None}, {"status": []}):
+            hook(base | changes)
+        hook(base, AGENT_BOX_NOTIFY_OFF="1")
+        self.assertTrue(self.service.deliveries.empty())
+
     def test_waiting_panes_accept_literal_text_without_a_preview_or_detach(self):
         """A selected pane cannot steal a report reply, even long after completion."""
         value = '  <code>literal & "quoted"</code>\nsecond line  '

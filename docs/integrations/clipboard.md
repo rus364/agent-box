@@ -1,6 +1,6 @@
 # Clipboard images
 
-Paste PNG images into interactive container Codex, Claude Code, MiniMax Code and Antigravity CLI sessions with
+Paste PNG images into interactive container Codex, Claude Code, MiniMax Code, Antigravity CLI and Freehand sessions with
 **Ctrl+V**. The bridge is built in: no setting, enable step, launch flag or
 container rebuild is required. New launches and `agent-box attach` use it
 automatically; an already attached terminal needs reattaching to use updated
@@ -16,7 +16,7 @@ formats need a source application that also offers PNG.
 ## Terminal and remote behavior
 
 - Interactive agent launches, including external API sessions, work
-  with tmux or `--no-tmux`. Reattaching a `codex-*`, `claude-*`, `mcode-*` or `agy-*` session enables
+  with tmux or `--no-tmux`. Reattaching a `codex-*`, `claude-*`, `mcode-*`, `agy-*` or `freehand-*` session enables
   the bridge automatically. Use it while the agent's prompt has focus, rather
   than a shell, editor or tmux scroll mode.
 - Raw Ctrl+V, CSI-u Ctrl+V and xterm modifyOtherKeys Ctrl+V are recognized.
@@ -78,5 +78,9 @@ confirmed the attachment was ready to send. Antigravity CLI 1.5.32 attached a
 68-byte PNG in an offline rootless workspace. Tests cover transfer bounds, private storage,
 the absence of a configuration switch, automatic launch/attach routing and
 native PTY input, resize and cleanup.
+Freehand 0.1.6 reads PNGs with `wl-paste` or `xclip` on the host. The box
+bridge delivers a bracketed PNG path. Check for an attachment before
+submitting because Freehand’s interpretation of the path is unverified.
+
 Desktop clipboard → Podman → provider delivery still needs live acceptance in
 the intended environment; image support also depends on the selected model.

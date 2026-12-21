@@ -44,6 +44,7 @@ class UninstallTestCase(unittest.TestCase):
         self.claude = self.root / "home/.claude"
         self.agy = self.root / "home/.gemini"
         self.enterContext(mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.agy))
+        self.enterContext(mock.patch.object(paths, "FREEHAND_HOME", self.root / "home/.freehand"))
         self.shared = self.root / "home/.agents/skills"
         self.shipped = self.root / "shipped"
         self.state = self.root / "state"
@@ -129,6 +130,54 @@ class UninstallTestCase(unittest.TestCase):
             return runtime.uninstall_main(list(args))
 
 class UninstallTests(UninstallTestCase):
+    def test_freehand_refresh_and_uninstall_leave_user_settings_instructions_and_skills_intact(self):
+        """An existing native account opts in on the host, and only marked additions can be retired."""
+        from agent_box.config import NotificationsConfig
+
+        home = paths.FREEHAND_HOME
+        skill = home / "skills/ab-tracker"
+        personal = home / "skills/my-skill/SKILL.md"
+        personal.parent.mkdir(parents=True)
+        personal.write_text("my skill")
+        instructions = home / "AGENTS.md"
+        instructions.write_bytes(b"my notes\r\n")
+        user = {"hooks": {"post_turn": ["my hook", {"command": "another", "timeout_s": 3}],
+                          "pre_bash": ["check"]},
+                "mcp_servers": {"mine": {"url": "https://private.invalid", "headers": {"token": "mine"}}},
+                "projects": {"/work": "trusted", "/elsewhere": "untrusted"}, "notify": "system",
+                "instruction_fallbacks": ["CUSTOM.md"]}
+        path = home / "config.json"
+        path.write_text(json.dumps(user))
+        saved = Config()
+        saved.tracker.enabled = True
+        saved.workflow.delegation_grant = True
+        saved.host.notifications = NotificationsConfig(True, "bot-secret", "123")
+        saved.box.browser.enabled = True
+        with (mock.patch.multiple(runtime, BUILD_STATE=self.state / "build", XDG_CACHE_HOME=self.root / "cache"),
+              mock.patch.object(runtime.host_podman, "mount_inspector", return_value=None)):
+            runtime.apply_config(saved)
+            current = json.loads(path.read_bytes())
+            turns = current["hooks"]["post_turn"]
+            self.assertEqual(turns[:-1], user["hooks"]["post_turn"])
+            self.assertIn("/usr/local/bin/agent-box notify freehand", turns[-1])
+            self.assertIn("exec agent-box notify freehand", turns[-1])
+            self.assertIn("agent_box_browser", current["mcp_servers"])
+            self.assertNotIn("bot-secret", path.read_text())
+            self.assertEqual(current["notify"], "system")
+            self.assertIn("BEGIN AGENT-BOX delegation", instructions.read_text())
+            self.assertTrue((skill / runtime.MANAGED_SKILL_MARKER).is_file())
+            (self.shipped / "ab-tracker/SKILL.md").write_text("new package")
+            current["projects"]["/new"] = user["projects"]["/new"] = "trusted"
+            path.write_text(json.dumps(current))
+            runtime.apply_config(saved)
+            self.assertEqual((skill / "SKILL.md").read_text(), "new package")
+            self.assertEqual(json.loads(path.read_bytes()), current)
+            self.assertEqual(self._uninstall(), 0)
+        self.assertEqual(json.loads(path.read_bytes()), user)
+        self.assertEqual(instructions.read_bytes(), b"my notes\r\n")
+        self.assertFalse(skill.exists())
+        self.assertEqual(personal.read_text(), "my skill")
+
     def test_uninstall_revokes_only_managed_delegation_in_both_personal_files(self):
         """Revocation must work even when the saved configuration no longer requests a grant."""
         from agent_box.repo_binding import block_text

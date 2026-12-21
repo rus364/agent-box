@@ -124,7 +124,7 @@ def workflow_permission_rules(*, container=False, workflow_box=None, report=None
     )
 
 
-def _read(path, *, allow_empty=False):
+def _read(path, *, allow_empty=False, provider="Antigravity"):
     try:
         original, info = read_shared_file(path)
         value = {} if original is None or (allow_empty and original == b"") else parse_shared_json(original)
@@ -132,7 +132,7 @@ def _read(path, *, allow_empty=False):
             raise ValueError("expected a JSON object")
         return value, original, info
     except (OSError, ValueError) as exc:
-        raise AgentBoxError(f"Cannot read Antigravity configuration {path}: {exc}") from exc
+        raise AgentBoxError(f"Cannot read {provider} configuration {path}: {exc}") from exc
 
 
 def read_mcp_registry(path):
@@ -245,8 +245,8 @@ def _receipt_exists(path):
     return True
 
 
-def _read_ownership(path, validate=_string_list, empty=None):
-    marker, original, info = _read(path)
+def _read_ownership(path, validate=_string_list, empty=None, *, provider="Antigravity"):
+    marker, original, info = _read(path, provider=provider)
     if original is None:
         return [] if empty is None else empty, None, original, info
     added = validate(marker.get("added"), path, "added")
@@ -267,15 +267,15 @@ def _published_ownership(path, added, pending, contents, validate=_string_list):
     return None
 
 
-def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True):
-    added, pending, original, info = _read_ownership(path, validate, empty)
+def _ownership(path, primary, contents, *, validate=_string_list, empty=None, settle=True, provider="Antigravity"):
+    added, pending, original, info = _read_ownership(path, validate, empty, provider=provider)
     if pending is not None:
         added = _published_ownership(path, added, pending, contents, validate)
         if added is None:
-            raise AgentBoxError(f"Interrupted Antigravity update in {path}. Compare ownership with {primary} before retrying.")
+            raise AgentBoxError(f"Interrupted {provider} update in {path}. Compare ownership with {primary} before retrying.")
         if settle:
             _write_marker(path, added, original, info)
-            _, original, info = _read(path)
+            _, original, info = _read(path, provider=provider)
     return added, original, info
 
 
@@ -321,7 +321,7 @@ def verify_workflow_permissions(root, *, workflow_box=None):
 
 
 def _publish(path, data, changed, original, info, marker_path=None, ownership=None, added=None, *,
-             validate=_string_list, temporary=False):
+             validate=_string_list, temporary=False, provider="Antigravity"):
     write_options = {"temporary": True} if temporary else {}
     if ownership is not None:
         owned, marker, marker_info = ownership
@@ -339,9 +339,9 @@ def _publish(path, data, changed, original, info, marker_path=None, ownership=No
                     # Settle a known version and preserve evidence on ambiguity.
                     current, _ = read_shared_file(path)
                     if _digest(current) in (pending["before"], pending["after"]):
-                        _ownership(marker_path, path, current, validate=validate)
+                        _ownership(marker_path, path, current, validate=validate, provider=provider)
                     raise
-                _ownership(marker_path, path, rendered.encode(), validate=validate)
+                _ownership(marker_path, path, rendered.encode(), validate=validate, provider=provider)
                 return True
             _write_marker(marker_path, added, marker, marker_info)
     if changed:

@@ -47,6 +47,15 @@ Workspace boxes retain the skill tree selected when the box was created. Regular
 private Antigravity profile. A linked skills directory works when the box already
 shares the link and its target at their host paths.
 
+Freehand 0.1.6 always reads `~/.freehand/skills/*/SKILL.md` and
+`~/.freehand/AGENTS.md`. Host apply installs the enabled agent-box skills
+there as marked copies when the profile exists or `box.tools.freehand` is on.
+The same copies reach Freehand boxes. Check with `agent-box freehand skills`.
+Only trusted folders contribute repository instructions from the Git root
+down to the current directory and local `.agents/skills` or `.freehand/skills`.
+Freehand looks for `AGENTS.md` first and falls back to `CLAUDE.md` by default.
+Agent-box leaves `instruction_fallbacks` and `projects` unchanged.
+
 | Skill | Installed when |
 | --- | --- |
 | `ab-tracker` | Tracker or workflow enabled |

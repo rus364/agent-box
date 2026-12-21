@@ -445,6 +445,7 @@ class NativeCodexDaemonTests(unittest.TestCase):
         config = Config()
         with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             home = Path(temp) / 'codex'
+            stack.enter_context(mock.patch.object(paths, "FREEHAND_HOME", Path(temp) / ".freehand"))
             stack.enter_context(mock.patch.multiple(
                 runtime, CODEX_HOME=home, CLAUDE_HOME=Path(temp) / 'claude',
                 AGENT_SKILLS_DIR=Path(temp) / 'skills', MANAGED_SKILLS_SOURCE=Path(temp) / 'shipped',

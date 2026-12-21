@@ -24,6 +24,7 @@ running boxes before setting up a separate host poller.
 | Codex | A top-level turn with a transcript path finishes after you trust the native hooks, or Remote Control requests permission or input with session control enabled |
 | MiniMax | The terminal needs permission or a top-level turn finishes |
 | Antigravity | A turn finishes or fails, or the interactive session requests permission, input or sign-in |
+| Freehand | A top-level turn finishes or fails, including an interruption or full context |
 
 Completion notices include sanitized, size-limited assistant text when available.
 An oversized report can be replaced by a short notice. Managed workflow roles,
@@ -75,6 +76,14 @@ terminal status reports also send one notice per blocked episode. Herdr Desktop 
 to Desktop. Both kinds of notice use the launch's host event route.
 A standalone native `agy` session can use the configured host credentials.
 Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
+
+Freehand 0.1.6 runs `agent-box notify freehand` from `hooks.post_turn`
+in the shared `~/.freehand/config.json`. Run `agent-box config apply` on the
+host with notifications configured. `replied` and `done` mean success.
+Other statuses report failure. The event carries no assistant reply.
+If you have no `notify` preference, apply sets it to `off` to avoid a second
+local alert on long turns. Disabling Telegram or uninstalling removes only
+the unchanged entries agent-box added. Keep `agent-box` on the host PATH.
 
 **Delivery and lifetime.** The bot token and chat ID stay in the host
 configuration. The first eligible agent-box launch starts the host
@@ -159,13 +168,19 @@ Older reports can still show the original pane while the bot remembers them.
 
 After a turn finishes or fails, the bot sends text immediately, whether the
 session is attached or detached. There is no preview, confirmation or
-five-minute deadline. The bot needs a turn event from the current session
-before it can accept text. Claude, Codex and MiniMax report a new turn through
+five-minute deadline. Except for Freehand, the bot needs a turn event from
+the current session before it can accept text. Claude, Codex and MiniMax report a new turn through
 `UserPromptSubmit`. Antigravity uses `PreInvocation`. These events send no
 Telegram notice or prompt text. Text starting with `/` or `!` is reserved
 for commands. Send `/help` for the command list.
 
-During a turn the bot queues one message for that session. Tap **Cancel** on
+**Freehand.** Use `/sessions`, `/select` and `/screen` with host or box tmux
+sessions, including before the first turn. Freehand has no turn-start hook.
+Text is sent only when the idle prompt, empty placeholder and shortcuts
+footer are visible and the pane stays unchanged. Busy panes and drafts
+refuse input. Retry when the prompt is ready. Freehand never queues text.
+
+For the other CLIs the bot queues one message during a turn. Tap **Cancel** on
 the acknowledgement to withdraw it. A new accepted message for the same
 session replaces it. When the turn ends, the bot checks the target and tries
 delivery once. A newer local turn, a reported dialog or session exit discards

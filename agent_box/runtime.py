@@ -47,8 +47,8 @@ from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AG
 from .config import environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import (AgentBoxError, AgyRefreshError, HerdrApplyError, HerdrStateUnavailable, ProfileRefreshError,
-                     SharedFileConflict, WorkspaceAppeared)
+from .errors import (AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, HerdrStateUnavailable,
+                     ProfileRefreshError, SharedFileConflict, WorkspaceAppeared)
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
 from .launch_options import LaunchOptions
@@ -125,8 +125,8 @@ KEEPER_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/keeper.sh"
 #: script whose output belongs on the caller's stdout.
 TMUX_AGENTS = frozenset((*LAUNCH_AGENTS, "shell"))
 BOX_COMMANDS = TMUX_AGENTS | {"doctor"}
-BROWSER_AGENTS = frozenset({"claude", "codex", "mcode", "agy"})
-NOTIFICATION_AGENTS = frozenset({"claude", "codex", "mcode", "agy"})
+BROWSER_AGENTS = frozenset({"claude", "codex", "mcode", "agy", "freehand"})
+NOTIFICATION_AGENTS = frozenset({"claude", "codex", "mcode", "agy", "freehand"})
 CONTAINER_RUNTIME_PATH = (
     f"{HOST_HOME}/.local/share/mise/shims:{HOST_HOME}/.cargo/bin:/usr/local/bin:{HOST_HOME}/.local/bin:"
     "/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -691,7 +691,7 @@ def managed_skill_digest(target: Path) -> str | None:
     return digest if isinstance(digest, str) else None
 
 
-def install_managed_skill(name: str) -> None:
+def install_managed_skill(name: str, directory: Path | None = None) -> None:
     """Install or refresh one shipped skill in the shared agent tree.
 
     agent-box installs the skills its integrations need rather than waiting
@@ -710,7 +710,7 @@ def install_managed_skill(name: str) -> None:
     if source is None:
         warn(f"no skill named '{name}' ships with agent-box")
         return
-    target = AGENT_SKILLS_DIR / name
+    target = (directory or AGENT_SKILLS_DIR) / name
     digest = skill_tree_digest(source)
     recorded = None
     if target.exists() or target.is_symlink():
@@ -740,9 +740,9 @@ def install_managed_skill(name: str) -> None:
         os.replace(prepared, target)
 
 
-def remove_managed_skill(name: str) -> None:
+def remove_managed_skill(name: str, directory: Path | None = None) -> None:
     """Remove a skill agent-box installed; never one the user owns."""
-    target = AGENT_SKILLS_DIR / name
+    target = (directory or AGENT_SKILLS_DIR) / name
     recorded = managed_skill_digest(target)
     if recorded is not None and not target.is_symlink() and skill_tree_digest(target) == recorded:
         with tempfile.TemporaryDirectory(prefix=".agent-box-retired-", dir=target.parent) as retired:
@@ -759,15 +759,16 @@ def managed_skills(config: Config) -> set[str]:
     return wanted
 
 
-def sync_managed_skills(config: Config) -> None:
-    """Bring the shared tree in line with what the configuration enables."""
+def sync_managed_skills(config: Config, directory: Path | None = None) -> None:
+    """Bring one skill tree in line with what the configuration enables."""
+    directory = directory or AGENT_SKILLS_DIR
     wanted = managed_skills(config)
     for name in sorted(wanted):
-        install_managed_skill(name)
-    if AGENT_SKILLS_DIR.is_dir():
-        for target in sorted(AGENT_SKILLS_DIR.iterdir()):
-            if target.name not in wanted and managed_skill_digest(target) is not None:
-                remove_managed_skill(target.name)
+        install_managed_skill(name, directory)
+    if directory.is_dir():
+        for target in sorted(directory.iterdir()):
+            if target.name not in wanted and not target.is_symlink():
+                remove_managed_skill(target.name, directory)
 
 
 def claude_skill_links(config: Config) -> None:
@@ -1489,6 +1490,14 @@ def tracker_warnings(config: Config) -> list[str]:
     return problems
 
 
+def browser_invocation(agent, rest):
+    # Freehand can also query the browser directly from a shell, without a turn.
+    if agent == "freehand" and rest[:1] == ["mcp"]:
+        return (rest[1:3] in (["tools", browser.SERVER], ["call", browser.SERVER])
+                and not freehand.invocation(rest).info)
+    return host_interactive_invocation(agent, rest, batch=True)
+
+
 def browser_session_id(agent: str) -> str:
     """Do not reuse stale browser sockets/artifacts when the OS recycles a PID."""
     return f"{agent}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -1499,7 +1508,7 @@ def browser_session_root(runtime_state: WorkspaceRuntimeState) -> Path:
     return runtime_state.root / "browser"
 
 
-BROWSER_MCP_SERVER_NAME = "agent_box_browser"
+BROWSER_MCP_SERVER_NAME = browser.SERVER
 CLAUDE_SKILL_LINKS_ENV = "AGENT_BOX_CLAUDE_SKILL_LINKS"
 IMAGE_TOOLS_ENV = "AGENT_BOX_TOOLS"
 BROWSER_ENABLED_ENV = "AGENT_BOX_BROWSER"
@@ -4098,7 +4107,9 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         forwarded.append(f"--env=HOME={HOST_HOME}")
     if agent == "freehand":
         env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
-        forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "FREEHAND_HOME"]
+        env.pop(browser.FREEHAND_SOCKET, None)
+        forwarded = [item for item in forwarded
+                     if item[6:].partition("=")[0] not in {"FREEHAND_HOME", browser.FREEHAND_SOCKET}]
         forwarded.append("--env=FREEHAND_HOME")
     named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV, *freehand.API_KEY_ENV)
     for index, item in enumerate(forwarded):
@@ -4587,8 +4598,8 @@ def _runtime_main(
         herdr_key = None
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    session_tools = (apply_integrations and host_interactive_invocation(agent, rest, batch=True)
-                     if agent in {"mcode", "agy"} else True)
+    session_tools = (apply_integrations and browser_invocation(agent, rest)
+                     if agent in {"mcode", "agy", "freehand"} else True)
     browser_dir = (browser_session(config, workspace, runtime_state, agent)
                    if session_tools and (agent != "agy" or config.box.browser.active()) else None)
     if browser_dir is not None:
@@ -4601,7 +4612,7 @@ def _runtime_main(
             warn(f"browser unavailable: {exc}; starting without it")
             browser_dir = None
     personal_dir = None
-    if (session_tools and config.host.personal_browser.enabled and agent in BROWSER_AGENTS
+    if (session_tools and config.host.personal_browser.enabled and agent in BROWSER_AGENTS and agent != "freehand"
             and (agent == "mcode" or not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))):
         try:
             desktop, notice = personal_browser.prepare(config.host.personal_browser)
@@ -4779,6 +4790,9 @@ def _runtime_main(
                 invocation = [item for item in invocation if not freehand.provider_key(item.partition("=")[0])]
                 freehand_key = freehand.bind_key(config, freehand_connection, process_env)
                 invocation.append(freehand_key)
+            if agent == "freehand" and browser_dir is not None:
+                process_env[browser.FREEHAND_SOCKET] = str(browser_dir / "mcp.sock")
+                invocation.append(browser.FREEHAND_SOCKET)
             process_env.update(notification_env)
             invocation = [*invocation, *notification_env]
             # The first client seeds the shared server. Only TERM belongs
@@ -5491,13 +5505,23 @@ def agy_box_apply_targets(errors):
     return workspaces
 
 
-def _delegation_grants(enabled, report, *, cleanup_errors=None):
+def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_errors=None):
     from . import delegation_grant
 
-    # A busy editor in one home must not prevent revocation in the other.
+    # A busy editor in one home must not prevent revocation in the others.
     errors = [] if cleanup_errors is None else cleanup_errors
     start = len(report)
-    for path in (CODEX_HOME / "AGENTS.md", CLAUDE_HOME / "CLAUDE.md"):
+    instructions = [CODEX_HOME / "AGENTS.md", CLAUDE_HOME / "CLAUDE.md"]
+    if include_freehand:
+        try:
+            if cleanup_errors is None:
+                freehand.prepare_home()
+            else:
+                freehand.check_home()
+            instructions.append(paths.FREEHAND_HOME / "AGENTS.md")
+        except AgentBoxError as exc:
+            errors.append(str(exc))
+    for path in instructions:
         try:
             delegation_grant.reconcile(path, enabled, report, cleanup_errors=cleanup_errors)
         except (AgentBoxError, OSError) as exc:
@@ -5507,7 +5531,32 @@ def _delegation_grants(enabled, report, *, cleanup_errors=None):
         raise AgentBoxError("\n".join(errors + report[start:]))
 
 
-def _allow_agy_apply(saved_host=False):
+def _freehand_integrations(config, report, *, cleanup_errors=None):
+    from . import freehand_settings
+
+    home = paths.FREEHAND_HOME
+    if home.is_symlink():
+        # The delegation pass already reports redirected homes on uninstall.
+        return
+    errors = [] if cleanup_errors is None else cleanup_errors
+    try:
+        skills = home / "skills"
+        if skills.is_symlink():
+            report.append(f"warning: preserved symlinked Freehand skills directory {skills}")
+        else:
+            sync_managed_skills(config, skills)
+    except (AgentBoxError, OSError, ValueError) as exc:
+        errors.append(f"Cannot reconcile Freehand skills in {home} ({exc})")
+    try:
+        freehand_settings.reconcile(notifications=config.host.notifications.usable,
+                                    isolated_browser=config.box.browser.enabled, report=report)
+    except AgentBoxError as exc:
+        errors.append(str(exc))
+    if cleanup_errors is None and errors:
+        raise FreehandRefreshError("\n".join(errors))
+
+
+def _allow_host_apply(saved_host=False):
     return not inside_box() and (saved_host or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
 
 
@@ -5537,7 +5586,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     """
     report: list[str] = []
     agy_errors: list[str] = []
-    apply_agy = not session and _allow_agy_apply(saved_host)
+    apply_host = not session and _allow_host_apply(saved_host)
     agy_workflow_only = agy_workspace_ready and agy_skills_dir is not None
     if mcode_session is not None:
         return mcode_bridge.reconcile(*mcode_session)
@@ -5588,7 +5637,7 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
                                   + ". Resolve the reported problem and run agent-box config apply")
 
     if agy_workspace is not None:
-        if not apply_agy:
+        if not apply_host:
             return report
         reconcile_agy(agy_workspace, container=True, skills_dir=agy_skills_dir,
                       workflow_box=agy_workflow_box)
@@ -5604,9 +5653,11 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
 
     ensure_state_dirs()
     profiles = {}
+    saved = getattr(config, "_project_base", config)
+    include_freehand = apply_host and (saved.box.tools.groups["freehand"] or os.path.lexists(paths.FREEHAND_HOME))
     if not session:
         if not inside_box():
-            _delegation_grants(getattr(config, "_project_base", config).workflow.delegation_grant, report)
+            _delegation_grants(saved.workflow.delegation_grant, report, include_freehand=include_freehand)
         NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
         report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
@@ -5626,11 +5677,11 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
             f"shared skills linked into {CLAUDE_HOME / 'skills'}: "
             f"{'yes' if config.host.claude_skill_links else 'no'}")
 
-        if apply_agy:
+        if apply_host:
             profiles = agy_box_apply_targets(agy_errors)
         report.extend(apply_desktop_settings(config, saved_host=saved_host, agy_errors=agy_errors, agy_profiles=profiles))
         report.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, config))
-        if apply_agy:
+        if apply_host:
             reconcile_agy(paths.CONTAINER_AGY_ROOT, container=False, skills_dir=AGENT_SKILLS_DIR)
             for root, profile in profiles.items():
                 if profile is None:
@@ -5643,7 +5694,9 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     # Finish unrelated integrations before a profile conflict defers the update.
     # Shared agent homes always use the saved lists, never one project's overlay.
     from . import agent_profiles
-    report.extend(agent_profiles.sync(getattr(config, "_project_base", config), CODEX_HOME, CLAUDE_HOME))
+    report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
+    if include_freehand:
+        _freehand_integrations(saved, report)
     check_agy_errors()
     for root, profile in profiles.items():
         if profile is not None:
@@ -5706,7 +5759,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                               + ("" if statusline is not None else " (status line left untouched)"))
         if manage:
             agy_mount_errors = []
-            if _allow_agy_apply(saved_host):
+            if _allow_host_apply(saved_host):
                 if agy_profiles is None:
                     agy_profiles = agy_box_apply_targets(agy_mount_errors)
                 report.extend(herdr.reconcile_agy_hooks(enabled, paths.CONTAINER_AGY_ROOT, cleanup_errors=agy_errors))
@@ -5961,7 +6014,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     settings = CLAUDE_HOME / "settings.json"
     profile_errors = []
-    _delegation_grants(False, done, cleanup_errors=profile_errors)
+    include_freehand = os.path.lexists(paths.FREEHAND_HOME)
+    _delegation_grants(False, done, include_freehand=include_freehand, cleanup_errors=profile_errors)
     try:
         if claude_settings.reconcile_claude_settings(
                 settings, notifications=False, statusline=False, herdr_desktop=False, report=done):
@@ -5984,6 +6038,8 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     done.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
 
     disabled = Config()
+    if include_freehand:
+        _freehand_integrations(disabled, done, cleanup_errors=profile_errors)
     disabled.host.claude_skill_links = False
     claude_skill_links(disabled)
     done.append(f"removed agent-box's skill links from {CLAUDE_HOME / 'skills'}")
@@ -6279,21 +6335,34 @@ def _host_main(
         browser_output = host_browser_output_root(STATE_ROOT, workspace_id)
         browser_dir = None
         browser_command = None
-        session_tools = (host_interactive_invocation(agent, rest, batch=True) if agent in {"mcode", "agy"} else
+        detachable = tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest)
+        tmux = shutil.which("tmux") if detachable else None
+        session_name = None
+        if agent == "freehand":
+            env.pop(browser.FREEHAND_SOCKET, None)
+        session_tools = (browser_invocation(agent, rest) if agent in {"mcode", "agy", "freehand"} else
                          agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))
         if session_tools and config.box.browser.active():
             browser_dir = browser_root / uuid.uuid4().hex
             try:
+                broker = {}
+                if agent == "freehand":
+                    session_name = tmux_session_name(agent) if tmux else None
+                    broker = {"host_root": browser_root.parent, "session": session_name or ""}
                 browser_command = browser.prepare(browser_dir, workspace.host_root, workspace.cwd,
-                                                  workspace=workspace_id, output_dir=browser_output / browser_dir.name)
+                                                  workspace=workspace_id, output_dir=browser_output / browser_dir.name,
+                                                  **broker)
+                if agent == "freehand":
+                    env[browser.FREEHAND_SOCKET] = str(browser_dir / "mcp.sock")
                 record_workspace_path(workspace_id, str(workspace.host_root.resolve()))
             except (AgentBoxError, OSError) as exc:
                 warn(f"browser unavailable: {exc}; starting without it")
                 browser_dir = None
                 browser_command = None
+                env.pop(browser.FREEHAND_SOCKET, None)
         personal_dir = None
         personal_command = None
-        if session_tools and config.host.personal_browser.enabled:
+        if session_tools and config.host.personal_browser.enabled and agent != "freehand":
             try:
                 desktop, notice = personal_browser.prepare(config.host.personal_browser)
                 print(f"agent-box: personal browser: {notice}", file=sys.stderr)
@@ -6368,8 +6437,6 @@ def _host_main(
                                              codex_no_daemon=codex_no_daemon,
                                              wait_for_connection=options.overrides.get("remote-control") is True)
         provider_remote = remote or native_remote_control_flag(agent, rest)
-        detachable = tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest)
-        tmux = shutil.which("tmux") if detachable else None
         if (agent == "agy" and notifications and interactive_terminal(agent, rest)
                 and not remote and not (herdr_terminal and tmux)):
             command = [*helper(False), "_session", "agy", "--notify-only", *command]
@@ -6406,7 +6473,7 @@ def _host_main(
                 try:
                     return host_tmux_launch(workspace, agent, command, env, tmux, api_provider=api_provider,
                                             notification_credentials=credentials, notification_proxy=notification_proxy,
-                                            provider_remote=provider_remote)
+                                            provider_remote=provider_remote, session_name=session_name)
                 finally:
                     if herdr_terminal:
                         herdr.clear_status()
@@ -6538,7 +6605,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None,
                      on_started=None, api_provider: str | None = None, notification_credentials=None,
-                     notification_proxy: str = "", provider_remote: bool = False) -> int:
+                     notification_proxy: str = "", provider_remote: bool = False, session_name=None) -> int:
     from .paths import private_host_tmux_socket
     shell = shutil.which("bash")
     if shell is None:
@@ -6554,7 +6621,7 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     if existing:
         print(f"agent-box: host sessions already running ({', '.join(existing)}); "
               "return with 'agent-box --host attach'", file=sys.stderr)
-    name = tmux_session_name(agent, herdr_key)
+    name = session_name or tmux_session_name(agent, herdr_key)
     # A writable project may contain the configurable state root. The shell
     # recorder must never follow a directory entry a box can replace.
     private = private_host_launch_root(root.name)

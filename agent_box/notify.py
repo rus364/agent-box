@@ -873,6 +873,20 @@ def notify_codex(payload: str | None = None) -> None:
     emit("codex", project, "finished", obj.get("last_assistant_message"))
 
 
+def notify_freehand() -> None:
+    obj = parse_payload(sys.stdin.read())
+    status = obj.get("status")
+    if (obj.get("event") != "post_turn" or obj.get("parent_session") or obj.get("agent_id")
+            or not isinstance(obj.get("session"), str) or not obj["session"]
+            or not isinstance(status, str) or not status.strip() or os.environ.get(NOTIFY_OFF_ENV)):
+        return
+    project = notify_project(str(obj.get("cwd") or ""))
+    if status in ("replied", "done"):
+        emit("freehand", project, "finished")
+    else:
+        emit("freehand", project, "failed", status[:NOTICE_DETAIL_LIMIT])
+
+
 def _agy_reply(path):
     if not isinstance(path, str) or not path:
         return ""

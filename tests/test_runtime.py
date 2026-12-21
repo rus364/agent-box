@@ -31,6 +31,7 @@ class IsolatedRuntimeTest(unittest.TestCase):
             mock.patch.object(runtime, "existing_workspace_spec", return_value=None),
             mock.patch.object(runtime, "CLAUDE_HOME", state / "claude"),
             mock.patch.object(paths, "CONTAINER_AGY_ROOT", state / ".gemini"),
+            mock.patch.object(paths, "FREEHAND_HOME", state / ".freehand"),
             mock.patch.object(runtime, "CODEX_HOME", state / "codex"),
             mock.patch.object(runtime, "XDG_CACHE_HOME", state / "cache"),
             mock.patch.object(runtime, "AGENT_SKILLS_DIR", state / "agents/skills"),

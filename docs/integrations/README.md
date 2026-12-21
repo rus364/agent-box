@@ -7,13 +7,13 @@ runtime with none of them enabled. Each page describes what you can turn on,
 what it exposes and what it costs. Clipboard image paste is built in and reads
 only after an explicit Ctrl+V.
 
-The [four-CLI capability matrix](antigravity.md) compares Claude Code, Codex
-CLI, MiniMax Code and Antigravity CLI on the host and in rootless boxes. See
+The [capability matrix](antigravity.md#capability-matrix) compares Claude Code, Codex
+CLI, MiniMax Code, Antigravity CLI and Freehand on the host and in rootless boxes. See
 the [MiniMax Code guide](minimax.md) for its profile controls and native scout.
 
 | Integration | Default | What it is |
 | --- | --- | --- |
-| [Shared skills](skills.md) | links on, workflow off | One skill tree for Claude Code, Codex, MiniMax Code and Antigravity CLI |
+| [Shared skills](skills.md) | links on, workflow off | Shared skill tree plus managed copies for Freehand |
 | [Tracker](tracker.md) | off | Task commands for Vikunja, Jira and GitHub Projects |
 | [Workflow](workflow.md) | off | Sequential tasks, model routing, fresh review and parent PRs |
 | [External API providers](external-providers.md) | off | Named API keys, separate CLI endpoints, explicit launches and workflow candidates |

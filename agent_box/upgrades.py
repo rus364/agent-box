@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config, migrations, runtime_bundle
-from .errors import AgentBoxError, AgyRefreshError, HerdrApplyError, ProfileRefreshError
+from .errors import AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, ProfileRefreshError
 from .paths import APPLIED_PACKAGE, PACKAGE_APPLY_LOCK, PACKAGE_ROOT
 
 
@@ -100,6 +100,8 @@ def before_launch():
         report = reconcile()
     except AgyRefreshError as exc:
         report = [f"Antigravity configuration refresh pending. {exc}"]
+    except FreehandRefreshError as exc:
+        report = [f"Freehand configuration refresh pending. {exc}. Resolve the problem and run agent-box config apply"]
     except ProfileRefreshError as exc:
         report = [f"Native profile refresh pending. Use managed roles until the next successful apply. {exc}"]
     except HerdrApplyError as exc:

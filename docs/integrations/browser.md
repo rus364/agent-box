@@ -1,13 +1,14 @@
 # Agent browser
 
-The optional `agent_box_browser` MCP server gives Claude, Codex, MiniMax and Antigravity an isolated
+The optional `agent_box_browser` MCP server gives Claude, Codex, MiniMax, Antigravity and Freehand an isolated
 headless Chromium. Playwright MCP and Chromium come together in one official
 image, pinned by digest. Each agent session gets its own browser container and
 in-memory profile, in both ordinary workspace mode and native `--host` mode.
 
 The host launcher owns Podman. A workspace agent connects over a private Unix
 socket to a fixed MCP server; it receives no Podman socket or general host
-command endpoint. Native host agents use stdio directly. Browser control has no
+command endpoint. Native host agents use stdio directly except for Freehand,
+which also uses a session socket. Browser control has no
 published TCP listener.
 
 ## Enabling it
@@ -24,7 +25,7 @@ agent-box --no-browser codex
 agent-box --host --no-browser claude
 ```
 
-The server is added only to this invocation. User-owned Claude/Codex configuration
+Access is scoped to the current invocation. User-owned Claude/Codex configuration
 and other MCP servers remain intact. `--no-browser` does no browser image/start
 work. If setup fails, the launcher explains the error and starts without browsing.
 
@@ -51,6 +52,21 @@ clean up an abandoned registration. If an intervening edit makes the
 interrupted write ambiguous, agent-box preserves the registry and reports the
 ownership record for inspection. Close edits to the registry before
 restarting integrated sessions.
+
+Freehand 0.1.6 reads `mcp_servers` only from `~/.freehand/config.json`.
+Enable the browser globally and run `agent-box config apply` on the host.
+Apply preserves any existing server named `agent_box_browser` and reports
+a conflict. The shared registration contains no session path. In either mode
+an enabled conversation or direct browser MCP command receives a socket.
+A project can disable access,
+and `--no-browser` withholds the socket even with the registration present.
+Freehand receives only the isolated browser integration.
+
+Check discovery with `agent-box [--host] freehand mcp tools agent_box_browser`.
+Ask Freehand to run `freehand mcp tools agent_box_browser` from its Bash tool,
+then use `freehand mcp call agent_box_browser` with a listed tool and arguments
+to navigate to a local test page. Each new MCP process gets a fresh isolated
+profile. Do not rely on cookies or page state surviving separate calls.
 
 ## What it does and does not touch
 

@@ -257,7 +257,7 @@ See [Telegram notifications](integrations/telegram.md#notifications) and
 
 ## Defaults
 
-**Clipboard images.** Interactive Claude Code, Codex, MiniMax Code and Antigravity CLI terminals in a box support
+**Clipboard images.** Interactive Claude Code, Codex, MiniMax Code, Antigravity CLI and Freehand terminals in a box support
 Ctrl+V PNG paste automatically, including attach and `--no-tmux`. There is no
 configuration switch; only an explicit host key reads an image. See
 [host dependencies, bounds and cleanup](integrations/clipboard.md).

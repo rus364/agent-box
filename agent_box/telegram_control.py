@@ -33,7 +33,8 @@ HELP = (
     "/sessions lists enabled sessions. Use /sessions 2 for the next page if available. "
     "Tap a session or use /select ID. /status checks it. "
     "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
-    "Busy sessions queue one message. Tap Cancel to withdraw it or send new text to replace it. "
+    "Freehand needs an idle pane. Other busy sessions queue one message. "
+    "Tap Cancel to withdraw it or send new text to replace it. "
     "Tap Allow or Deny on a Claude or Codex permission request, or reply /allow or /deny. "
     "Tap an option to answer a Claude question. Use the terminal for other dialogs."
 )
@@ -191,6 +192,32 @@ def _placeholder(style):
     return style.dim or style.hidden or (red == green == blue and 0x40 <= red <= 0xc0)
 
 
+_FREEHAND_RULE = re.compile(r"\s*[-─━╌╍┄┅┈┉]{3,}\s*")
+_FREEHAND_FOOTER = re.compile(r"\s*\S.*? · \S+\s+\? for shortcuts\s+context\s+[\u2500-\u259f]+\s*\d+%\s*")
+
+
+def _freehand_refusal(screen, lines):
+    # Check the complete idle frame against visible text. A dim draft must
+    # never pass as a placeholder, even while the transcript is streaming.
+    row = len(lines) - 3
+    if (row < 1 or int(screen.fields["cursor_y"]) != row
+            or not _FREEHAND_RULE.fullmatch(lines[row - 1]) or not _FREEHAND_RULE.fullmatch(lines[row + 1])
+            or not _FREEHAND_FOOTER.fullmatch(lines[-1])):
+        return UNSURE
+    prompt = lines[row].strip()
+    if not prompt.startswith("›"):
+        return UNSURE
+    if prompt != "› Ask anything · / commands · @ files" or int(screen.fields["cursor_x"]) > lines[row].index("Ask"):
+        return DRAFT
+    status = "\n".join(lines[max(0, row - 4):row - 1]).rstrip()
+    if not re.search(r"╰─\s*✓ Worked for [^\n]+$", status):
+        if _MENU.search(status):
+            return DIALOG
+        if re.search(r"esc (?:to )?(?:interrupt|stop)|\b(?:working|thinking)\b", status, re.I):
+            return UNSURE
+    return ""
+
+
 def input_refusal(agent, screen, raw, value):
     """A prompt in the transcript is insufficient evidence of an empty composer."""
     if not screen or not screen.accepts_text:
@@ -198,6 +225,8 @@ def input_refusal(agent, screen, raw, value):
     if screen.single_line_only and value.splitlines() != [value]:
         return "This pane accepts only one line."
     visible = visible_text(raw).rstrip().split("\n")
+    if agent == "freehand":
+        return _freehand_refusal(screen, visible)
     # Faint or grey text in a composer is a placeholder, not a draft: Codex dims
     # "Ask Codex to do anything", Antigravity and MiniMax draw theirs in grey.
     # Busy Claude greys its own prompt and rules; those still frame the editor.
@@ -739,8 +768,9 @@ class Bot:
         note = "Input is unavailable for this screen. " + TERMINAL
         if entry.origin.provider_remote and not entry.codex_endpoint:
             note = PROVIDER_REMOTE
-        elif (generation == capture_generation and entry.turn in (Turn.BUSY, Turn.WAITING)
-              and (entry.codex_endpoint or screen.accepts_text)):
+        elif (generation == capture_generation and (entry.codex_endpoint or screen.accepts_text)
+              and (entry.turn in (Turn.BUSY, Turn.WAITING)
+                   or entry.pane_only and not input_refusal(entry.origin.agent, screen, raw, "text"))):
             single_line = not entry.codex_endpoint and screen.single_line_only
             note = "Reply with text for this session" + (" (one line only)." if single_line else ".")
         message_id = None
@@ -827,7 +857,7 @@ class Bot:
             return PROVIDER_REMOTE
         if entry.prompt or entry.prompt_overlap or (entry.turn is Turn.DIALOG and not probe_dialog):
             return DIALOG
-        if entry.turn is Turn.UNKNOWN:
+        if entry.turn is Turn.UNKNOWN and not entry.pane_only:
             return "Turn state unknown. Wait for a turn to finish."
         return ""
 
@@ -997,7 +1027,7 @@ class Bot:
         def commit(args):
             nonlocal attempted
             with self.service.lock:
-                if (entry.queued is not pending or entry.turn is not Turn.WAITING
+                if (entry.queued is not pending or (entry.turn is not Turn.WAITING and not entry.pane_only)
                         or self.blocked_locked(entry) or self.service.stopped.is_set()):
                     return None
                 result = _tmux(entry.origin, args)
@@ -1007,7 +1037,7 @@ class Bot:
                 # Only the guard's explicit refusal proves the paste did not run.
                 entry.queued = None
                 entry.generation += 1
-                entry.turn = Turn.BUSY
+                entry.turn = Turn.UNKNOWN if entry.pane_only else Turn.BUSY
                 attempted = True
                 return result
 

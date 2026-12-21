@@ -616,22 +616,23 @@ Host apply maintains one marked block in each personal instruction file.
 Codex auto-review reads `~/.codex/AGENTS.md` for standing authorization.
 Claude Code receives `~/.claude/CLAUDE.md` as your standing instruction in
 context. Whether a Claude permission mode consults it depends on that mode.
-The file locations follow `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set. The
-grant leaves sandbox and permission settings unchanged. Start a fresh session
+These two file locations follow `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set.
+Freehand reads the grant in `~/.freehand/AGENTS.md` in both modes. Host apply
+includes this profile if it exists or `box.tools.freehand` is on.
+The grant leaves sandbox and permission settings unchanged. Start a fresh session
 to pick up changes.
 
 Saving the setting, running `agent-box config apply` on the host or launching
 after a package update refreshes the block. To revoke it, turn off **Delegation
 grant** even if you already disabled the workflow. That change and
-`agent-box uninstall` remove only the managed block. Host apply and uninstall
-visit only the current `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. If you used
-multiple homes, keep the setting off and run `agent-box config apply` on the
+`agent-box uninstall` remove only the managed block. For Codex and Claude, apply and
+uninstall visit only the current homes. If you used multiple homes, keep the setting off and run `agent-box config apply` on the
 host for each combination you used. Apply inside a workspace box leaves
 personal instructions untouched.
 
 If a block was edited or its markers are malformed or duplicated, inspect
 the reported file and reconcile the markers manually before retrying. Check
-both files when revoking access.
+each affected file when revoking access.
 
 For narrower consent, leave the setting off and adapt the text below in your
 personal instructions. Name the projects, roles, providers, fallbacks and

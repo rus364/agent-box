@@ -551,6 +551,99 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         self.assertEqual({path: path.read_text() for path in files}, files)
         self.assertNotIn(self.home, runtime.workspace_state_dirs(spec.workspace_id))
 
+    def test_freehand_tmux_gets_distinct_browser_and_telegram_routes_in_both_modes(self):
+        """A shared profile must neither share session sockets nor hand bot credentials to the provider."""
+        from agent_box import browser, notify_service
+        from test_notify_service import planned_notification_launch
+
+        self.config.host.notifications = config.NotificationsConfig(True, "bot-secret", "42", True, "73")
+        self.config.box.browser.enabled = True
+        self.config.host.personal_browser.enabled = True
+        box_dir = self.root / "workspace-browser"
+        with (mock.patch.object(runtime.sys.stdin, "isatty", return_value=True),
+              mock.patch.object(runtime.sys.stdout, "isatty", return_value=True),
+              mock.patch.object(runtime.TmuxSession, "finish", return_value=0),
+              mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "host-sessions"),
+              mock.patch.object(runtime, "browser_session", return_value=box_dir),
+              mock.patch.object(runtime, "record_workspace_path"),
+              mock.patch.object(runtime.personal_browser, "prepare") as personal,
+              mock.patch.object(browser, "prepare") as prepare):
+            launch = self.plan(["freehand"], LaunchOptions())
+            self.assertTrue(launch.kwargs["clipboard_input"])
+            planned = planned_notification_launch(launch)
+            _, session, pane = planned.kwargs["pane_env"]
+            origin, credentials = notify_service.launch.call_args.args
+            self.assertEqual((origin.agent, origin.target), ("freehand", session.name))
+            self.assertEqual(credentials, ("bot-secret", "42", 73))
+            self.assertIn(notify_service.ROUTE_ENV, pane)
+            self.assertNotIn("bot-secret", str(pane))
+            self.assertEqual(pane[browser.FREEHAND_SOCKET], str(box_dir / "mcp.sock"))
+            self.assertEqual(prepare.call_args.kwargs["session"], session.name)
+            with (mock.patch.object(runtime.shutil, "which", return_value="/fixture/freehand"),
+                  mock.patch.object(runtime, "host_tmux_launch", return_value=0) as tmux):
+                self.assertEqual(runtime.host_main("freehand", []), 0)
+                host = tmux.call_args
+            self.assertEqual(host.kwargs["notification_credentials"], credentials)
+            self.assertNotIn("bot-secret", str(host.args[3]))
+            self.assertEqual(host.args[3][browser.FREEHAND_SOCKET], str(prepare.call_args.args[0] / "mcp.sock"))
+            self.assertTrue(host.kwargs["session_name"].startswith("freehand-"))
+            self.assertEqual(prepare.call_args.kwargs["session"], host.kwargs["session_name"])
+            self.assertNotEqual(host.args[3][browser.FREEHAND_SOCKET], pane[browser.FREEHAND_SOCKET])
+            personal.assert_not_called()
+
+    def test_freehand_browser_probe_uses_the_same_isolated_socket_as_conversations(self):
+        """The MCP helper can run on its own, without opening a TUI or granting Telegram control."""
+        from agent_box import browser
+
+        args = ["mcp", "tools", "agent_box_browser"]
+        self.config.box.browser.enabled = True
+        self.config.host.notifications = config.NotificationsConfig(True, "secret", "42", True, "73")
+        with (mock.patch.object(runtime, "HOST_SESSIONS_ROOT", self.root / "sessions"),
+              mock.patch.object(runtime, "browser_session", return_value=self.root / "box"),
+              mock.patch.object(runtime, "record_workspace_path"),
+              mock.patch.object(browser, "prepare") as prepare,
+              mock.patch.object(runtime.shutil, "which", return_value="/fixture/freehand"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as native):
+            plan = self.plan(["freehand", *args])
+            self.assertIn(browser.FREEHAND_SOCKET, plan.args[3])
+            self.assertEqual(plan.args[4][browser.FREEHAND_SOCKET], str(self.root / "box/mcp.sock"))
+            self.assertNotIn("prepare_notifications", plan.kwargs)
+            self.assertEqual(runtime.host_main("freehand", args), 0)
+            self.assertEqual(native.call_args.kwargs["env"][browser.FREEHAND_SOCKET],
+                             str(prepare.call_args.args[0] / "mcp.sock"))
+            self.assertEqual(prepare.call_count, 2)
+            self.plan(["freehand", "mcp", "tools", "user-server"])
+            self.assertEqual(prepare.call_count, 2)
+
+    def test_freehand_browser_uses_only_the_launch_socket_and_opt_out_withholds_it(self):
+        """A disabled or management launch cannot reuse a parent session's browser through user environment."""
+        from agent_box import browser, browser_client
+
+        key = browser.FREEHAND_SOCKET
+        self.config.box.env.set[key] = "/override"
+        with (mock.patch.dict(os.environ, {key: "/inherited"}),
+              mock.patch.object(browser, "prepare") as prepare,
+              mock.patch.object(runtime.shutil, "which", return_value="/fixture/freehand"),
+              mock.patch.object(runtime.subprocess, "call", return_value=0) as native):
+            for args in ([], ["status"], ["stats"], ["skills"]):
+                with self.subTest(args=args):
+                    self.config.box.browser.enabled = bool(args)
+                    self.assertEqual(runtime.host_main("freehand", args, LaunchOptions(tmux=False)), 0)
+                    self.assertNotIn(key, native.call_args.kwargs["env"])
+                    plan = self.plan(["freehand", *args])
+                    self.assertNotIn(key, plan.args[4])
+                    self.assertFalse(any(item.partition("=")[0] == key for item in plan.args[3]))
+            prepare.assert_not_called()
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(browser_client, "connect") as connect,
+              mock.patch.object(browser_client, "empty_server") as empty):
+            browser.main(["freehand"])
+            empty.assert_called_once_with()
+            connect.assert_not_called()
+            os.environ[key] = "/session/mcp.sock"
+            browser.main(["freehand"])
+            connect.assert_called_once_with(Path("/session/mcp.sock"))
+
     def test_resume_and_continue_use_private_tmux_handoffs_in_both_modes(self):
         """A shared tmux server must not supply a previous pane's home or session ID."""
         self.session(provider="openai", api_key_env="", api_base="")
