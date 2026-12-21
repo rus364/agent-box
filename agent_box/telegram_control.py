@@ -275,19 +275,20 @@ _ALLOW_ONCE = {"yes", "allow", "allow once", "yes, allow once"}
 _DENY = {"no", "deny"}
 
 
-def _take_wrapped(body, text):
+def _take_wrapped(body, text, *, wrap=True):
     """Drop TEXT from the end of BODY when its rows reproduce it exactly.
 
     Claude wraps long commands and descriptions; only the spaces of TEXT
     itself may disappear at a row break, so a changed command never matches.
+    A frame rule is never part of the text.
     """
-    for count in range(1, min(len(body), 64) + 1):
+    for count in range(1, min(len(body), 64 if wrap else 1) + 1):
         position = 0
         for index, row in enumerate(body[-count:]):
             if index:
                 while text.startswith(" ", position):
                     position += 1
-            if not row or not text.startswith(row, position):
+            if not row or _DASHES.fullmatch(row) or not text.startswith(row, position):
                 break
             position += len(row)
         else:
@@ -321,12 +322,19 @@ def _same_permission(detail, lines):
         # A different command's description could repeat the old command.
         # Only accept the request row, with its own optional description
         # above or below it; Claude frames the request with dashed rules.
-        body = [line for line in lines[:-1] if not _DASHES.fullmatch(line)]
+        body = lines[:-1]
         description = args.get("description")
-        if isinstance(description, str) and _take_wrapped(body, description):
-            description = None
-        if not _take_wrapped(body, target):
-            return False
+        if body and _DASHES.fullmatch(body[-1]):
+            # The frame bounds the request exactly, so its rows may wrap
+            # without a description being read as part of the command.
+            body.pop()
+            if not _take_wrapped(body, target) or not body or not _DASHES.fullmatch(body.pop()):
+                return False
+        else:
+            if isinstance(description, str) and _take_wrapped(body, description, wrap=False):
+                description = None
+            if not _take_wrapped(body, target, wrap=False):
+                return False
         if isinstance(description, str):
             _take_wrapped(body, description)
         return not body or body[-1].casefold() in {name, f"{name} command", f"{name} file"}

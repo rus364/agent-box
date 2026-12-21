@@ -2401,6 +2401,27 @@ class TelegramControlTests(unittest.TestCase):
         tmux.assert_called_once()
         self.assertIn("send-keys -t 0 1 ", tmux.call_args.args[1][-2])
 
+    def test_expired_permission_never_reads_a_description_as_part_of_the_framed_command(self):
+        """A description repeating the command's prefix must not complete a shorter command."""
+        self.bot.connected = True
+        route = self.event_route()
+        rule = "╌" * 40
+        detail = '"Bash"\n' + json.dumps({"command": "DRY_RUN=1 make deploy", "description": "DRY_RUN=1"})
+        options = ("Do you want to proceed?\n❯ 1. Yes\n  2. No\ntab to amend · esc to cancel")
+        changed = f"Bash command\n DRY_RUN=1\n{rule}\n make deploy\n{rule}\n{options}".encode()
+        same = f"Bash command\n DRY_RUN=1\n{rule}\n DRY_RUN=1 make deploy\n{rule}\n{options}".encode()
+        client, _ = self.native_prompt(route, detail)
+        self.expire_hook(client)
+        with (mock.patch.object(control, "capture") as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            capture.return_value = self.screen(), changed
+            self.handle("/allow", reply=88)
+            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
+            tmux.assert_not_called()
+            capture.return_value = self.screen(), same
+            self.handle("/allow", reply=88)
+        tmux.assert_called_once()
+
     def test_oversized_claude_permission_retires_the_old_buttons_before_its_companion(self):
         """An omitted tool input can share the old command, so even a matching menu is unsafe."""
         self.bot.connected = True
