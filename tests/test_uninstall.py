@@ -146,6 +146,28 @@ class UninstallTests(UninstallTestCase):
             self.assertIn(str(path), report.getvalue())
             self.assertEqual(path.read_bytes(), before + after)
 
+    def test_purge_ignores_non_utf8_personal_text_only_when_no_grant_may_remain(self):
+        """A possible authorization needs manual cleanup, but unrelated file encodings must not block purge."""
+        from agent_box.repo_binding import block_text
+
+        self._installed_state()
+        path = self.claude / "CLAUDE.md"
+        personal = b"Personal notes: caf\xe9"
+        marked = block_text("Older grant\n", "delegation").encode() + personal
+        path.write_bytes(marked)
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 1)
+        self.assertIn(f"grant unchanged in {path}", report.getvalue())
+        self.assertEqual(path.read_bytes(), marked)
+        self.assertTrue(self.config_root.exists())
+
+        path.write_bytes(personal)
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+        self.assertNotIn(str(path), report.getvalue())
+        self.assertEqual(path.read_bytes(), personal)
+        self.assertFalse(self.config_root.exists())
+
     def test_uninstall_flags_ambiguous_grants_and_still_cleans_independent_files(self):
         """An edited authorization may remain active and needs an explicit warning before purge."""
         from agent_box.repo_binding import block_text

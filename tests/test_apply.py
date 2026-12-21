@@ -1250,6 +1250,40 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertEqual(codex.read_bytes(), b"")
         self.assertEqual(claude.read_bytes(), personal)
 
+    def test_grant_changes_without_file_leases_report_recoverable_personal_files(self):
+        """Late editor saves must remain recoverable without leaving a revoked grant active."""
+        config = self._enabled()
+        path = runtime.CODEX_HOME / "AGENTS.md"
+        path.parent.mkdir(parents=True)
+        personal = b"Personal instructions\r\n"
+        path.write_bytes(personal)
+        with mock.patch("agent_box.atomicio._can_discard_profile", return_value=False):
+            config.workflow.delegation_grant = True
+            installed = runtime.apply_config(config)
+            granted = path.read_bytes()
+            self.assertIn(b"<!-- BEGIN AGENT-BOX delegation ", granted)
+            config.workflow.delegation_grant = False
+            removed = runtime.apply_config(config)
+        self.assertEqual(path.read_bytes(), personal)
+        copies = {copy.read_bytes(): copy for copy in path.parent.glob("*/AGENTS.md.saved")}
+        self.assertIn(str(copies[personal]), "\n".join(installed))
+        self.assertIn(str(copies[granted]), "\n".join(removed))
+
+    def test_non_utf8_instructions_need_a_warning_only_for_possible_grant_changes(self):
+        """An undecodable file is safe to ignore only when cleanup has no marker to check."""
+        config = self._enabled()
+        path = runtime.CODEX_HOME / "AGENTS.md"
+        path.parent.mkdir(parents=True)
+        personal = b"<!-- notes -->\r\nUse agent-box for caf\xe9"
+        for enabled, original, warn in ((False, personal, False), (True, personal, True),
+                                        (False, personal + b"\n<!-- end  agent-box delegation -->", True)):
+            with self.subTest(enabled=enabled, original=original):
+                config.workflow.delegation_grant = enabled
+                path.write_bytes(original)
+                report = runtime.apply_config(config)
+                self.assertEqual(any("grant unchanged" in line and str(path) in line for line in report), warn)
+                self.assertEqual(path.read_bytes(), original)
+
     def test_package_refresh_replaces_only_an_intact_grant_between_user_sections(self):
         """A retired authorization must not survive a package update or consume adjacent line breaks."""
         from agent_box.repo_binding import block_text
@@ -1291,8 +1325,8 @@ class ApplyConfigTests(unittest.TestCase):
                     self.assertTrue(any("grant unchanged" in line and str(path) in line for line in report))
                     self.assertEqual(path.read_text(), damaged)
 
-    def test_failed_revocation_retries_the_package_without_leaving_both_grants_active(self):
-        """One editor conflict must not prevent independent cleanup or advance the package marker."""
+    def test_failed_revocation_preserves_other_home_warnings_and_retries_the_package(self):
+        """A retry cannot repeat the overlap warning for a grant already removed from the other home."""
         from agent_box import delegation_grant
 
         config = self._enabled()
@@ -1302,20 +1336,23 @@ class ApplyConfigTests(unittest.TestCase):
         config_module.save_config(config)
         codex, claude = runtime.CODEX_HOME / "AGENTS.md", self.claude / "CLAUDE.md"
         original = codex.read_bytes()
+        personal = b"I authorize agent-box to delegate reviews for one project.\n"
+        claude.write_bytes(claude.read_bytes() + personal)
         writer = delegation_grant.write_shared_text
 
-        def conflict(path, *args):
+        def conflict(path, *args, **kwargs):
             if path == codex:
                 raise SharedFileConflict("busy editor")
-            writer(path, *args)
+            writer(path, *args, **kwargs)
 
         with mock.patch.object(upgrades, "in_session", return_value=False):
             with mock.patch.object(delegation_grant, "write_shared_text", side_effect=conflict):
-                with self.assertRaisesRegex(AgentBoxError, "AGENTS.md.*busy editor"):
+                with self.assertRaisesRegex(AgentBoxError, "AGENTS.md.*busy editor") as failure:
                     upgrades.reconcile()
+            self.assertIn(f"overlapping hand-written delegation grant in {claude}", str(failure.exception))
             self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
             self.assertEqual(codex.read_bytes(), original)
-            self.assertEqual(claude.read_bytes(), b"")
+            self.assertEqual(claude.read_bytes(), personal)
             upgrades.reconcile()
         self.assertEqual(codex.read_bytes(), b"")
         self.assertTrue(upgrades.APPLIED_PACKAGE.exists())

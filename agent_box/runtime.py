@@ -5400,13 +5400,15 @@ def _delegation_grants(enabled, report, *, cleanup_errors=None):
 
     # A busy editor in one home must not prevent revocation in the other.
     errors = [] if cleanup_errors is None else cleanup_errors
+    start = len(report)
     for path in (CODEX_HOME / "AGENTS.md", CLAUDE_HOME / "CLAUDE.md"):
         try:
             delegation_grant.reconcile(path, enabled, report, cleanup_errors=cleanup_errors)
         except (AgentBoxError, OSError) as exc:
             errors.append(f"Cannot reconcile delegation grant in {path} ({exc})")
     if cleanup_errors is None and errors:
-        raise AgentBoxError("\n".join(errors))
+        # A retry skips revoked grants, so their warnings cannot be recovered later.
+        raise AgentBoxError("\n".join(errors + report[start:]))
 
 
 def _allow_agy_apply(saved_host=False):

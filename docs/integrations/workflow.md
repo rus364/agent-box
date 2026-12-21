@@ -612,10 +612,15 @@ to pick up changes.
 Saving the setting, running `agent-box config apply` on the host or launching
 after a package update refreshes the block. To revoke it, turn off **Delegation
 grant** even if you already disabled the workflow. That change and
-`agent-box uninstall` remove only the managed block. Apply inside a workspace
-box leaves personal instructions untouched. If a block was edited or its
-markers are malformed or duplicated, inspect the reported file and reconcile
-the markers manually before retrying. Check both files when revoking access.
+`agent-box uninstall` remove only the managed block. Host apply and uninstall
+visit only the current `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. If you used
+multiple homes, keep the setting off and run `agent-box config apply` on the
+host for each combination you used. Apply inside a workspace box leaves
+personal instructions untouched.
+
+If a block was edited or its markers are malformed or duplicated, inspect
+the reported file and reconcile the markers manually before retrying. Check
+both files when revoking access.
 
 For narrower consent, leave the setting off and adapt the text below in your
 personal instructions. Name the projects, roles, providers, fallbacks and
@@ -1144,8 +1149,9 @@ for a subtask that just finished.
 | `workflow.review.github_provider` | `auto` | `auto`, `local`, `codex` or `claude` |
 | `workflow.review.wait_seconds` | 3600 | How long to wait for a cloud reviewer |
 
-All workflow settings except `enabled`, `reserve_percent`, `balance`, `text_max_bytes`, `text_retention_days`,
-`review.final_review` and `review.final_reviewer` can be overridden per project in
+All workflow settings except `enabled`, `delegation_grant`, `reserve_percent`,
+`balance`, `text_max_bytes`, `text_retention_days`, `review.final_review` and
+`review.final_reviewer` can be overridden per project in
 `.agent-box.json`. Session options such as `--review`, `--rounds`, `--merge`
 and `--no-push` override them for one session; see
 [session options](../usage.md#session-options).

@@ -35,6 +35,9 @@ def reconcile(path, enabled, report, *, cleanup_errors=None):
     if original is None and info is not None:
         report.append(f"warning: preserved non-regular instructions at {path}. Check for delegation grants")
         return
+    # Unrelated personal files need no particular encoding for cleanup.
+    if not enabled and not re.search(rb"<!--\W*(?:BEGIN|END)\W+AGENT-BOX\b", original or b"", re.I):
+        return
     try:
         source = (original or b"").decode("utf-8")
         bom, text = split_instruction_bom(source)
@@ -52,6 +55,6 @@ def reconcile(path, enabled, report, *, cleanup_errors=None):
                       "Review its scope separately. User text was preserved")
     updated = bom + before + (block_text(GRANT, TAG) if enabled else "") + after
     if updated != source:
-        write_shared_text(path, updated, original, info)
+        write_shared_text(path, updated, original, info, recoveries=report)
         action = "updated" if enabled else "removed"
         report.append(f"{action} managed delegation grant in {path}")
