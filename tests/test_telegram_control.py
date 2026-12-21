@@ -1000,6 +1000,20 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
         self.assertIs(self.one.turn, notify_service.Turn.BUSY)
 
+    def test_fresh_busy_codex_refuses_instead_of_waiting_for_an_unseen_stop(self):
+        """A thread already active before the service saw it promises no Stop to deliver after."""
+        self.codex_session()
+        with (mock.patch.object(control, "capture") as capture,
+              mock.patch.object(control.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout=b"busy\n")) as run):
+            self.handle("first message")
+            self.handle("second message")
+        capture.assert_not_called()
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("not idle yet", self.requests("editMessageText")[-1]["text"])
+        self.assertIsNone(self.one.queued)
+        self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
+
     def test_dialog_draft_and_reserved_text_refuse_with_reasons(self):
         """An empty-looking history line or a permission menu must never authorize input."""
         self.bot.selected = self.one

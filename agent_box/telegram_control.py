@@ -1064,7 +1064,7 @@ class Bot:
                 entry.turn = previous
                 if result == "sent":
                     self.service.advance_locked(entry, "started")
-                elif result == "busy":
+                elif result == "busy" and previous is not Turn.UNKNOWN:
                     entry.turn = Turn.BUSY
             # A Stop during the probe cannot schedule delivery while the queue is
             # claimed, and an active answer may predate it: recheck after that Stop.
@@ -1102,6 +1102,9 @@ class Bot:
             reason = {"busy": TURN_CHANGED, "dialog": DIALOG}.get(result, UNAVAILABLE)
             if result == "busy" and after_stop and changed:
                 reason = "A newer local turn started."
+            elif result == "busy" and previous is Turn.UNKNOWN and not changed:
+                # Nothing promises a Stop for a thread this service never saw start.
+                reason = "Codex is not idle yet. Resend when its turn finishes."
             self.outcome(pending, "Not delivered. " + reason)
 
     def deliver_text(self, entry, pending, screen=None, *, after_stop=False):

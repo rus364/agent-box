@@ -86,7 +86,8 @@ for up to a minute while it retries. A confirmed paused box keeps its routes
 until it resumes or closes. A direct launch can deliver notices while its
 launcher is running. If the service stops, running launchers restore their
 grants within a few seconds. Until the next turn event the bot accepts text
-only when the terminal shows an idle, empty input field. A detached session has no launcher left, so it loses its route
+only when the terminal shows an idle, empty input field, or, under private
+Codex control, when the thread reports idle. A detached session has no launcher left, so it loses its route
 when the service stops; relaunch it to restore control. The service exits after its last registered session ends and
 its queued notices finish. Standalone host hooks and `agent-box notify test` can
 send from the host configuration.

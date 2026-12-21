@@ -416,13 +416,15 @@ notify_service.run(paths.HOST_LOCK_ROOT)
         for token in tokens:
             self.assertIn(notify_service.pane_marker(token)[:12], listing)
 
-        with mock.patch.object(telegram_control, "_codex_turn", return_value="sent") as send:
+        # The restored private endpoint is probed at once; a busy thread refuses
+        # because no Stop of a turn this service never saw is promised.
+        with mock.patch.object(telegram_control, "_codex_turn", side_effect=["busy", "sent"]) as send:
             bot.accept_text(remote, "too soon", 3)
-            send.assert_not_called()
-            self.assertTrue(notify_service.submit(routes[1], "codex", "finished", "ready"))
-            bot.accept_text(remote, "continue", 4)
-            send.assert_called_once()
             self.assertEqual(send.call_args.args[:2], (codex, endpoint))
+            self.assertIn("Codex is not idle yet", json.dumps([c.args for c in bot.request.call_args_list]))
+            self.assertIsNone(remote.queued)
+            bot.accept_text(remote, "continue", 4)
+            self.assertEqual(send.call_count, 2)
             self.assertEqual(send.call_args.args[2].value, "continue")
 
     def test_release_waits_for_registration_already_in_flight(self):
