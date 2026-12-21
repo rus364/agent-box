@@ -174,9 +174,11 @@ Freehand gets an effort only when you request `none`, `low`, `medium`, `high`,
 
 The launch notice identifies the provider, model and connection paying for
 the request. Check whether your key is metered or covered by a plan with
-the issuer. Quota is unknown. **No Freehand plan route has been verified
-live**, including MiniMax M Plan and Token Plan, OpenCode Go, Kimi Code and
-GitHub Copilot. Claude subscriptions cannot pay for the Anthropic API.
+the issuer. Quota is unknown. Verified live with Freehand 0.1.6: a MiniMax
+key on `https://api.minimax.io/v1` through `openai-chat`. OpenCode Go does not
+work: it requires an `x-opencode-session` header that Freehand cannot send.
+Kimi Code and GitHub Copilot are not verified. Claude subscriptions cannot pay
+for the Anthropic API.
 
 Use `agent-box freehand login` and `agent-box freehand` for ChatGPT sign-in
 and subscription usage. Keep metered credentials out of that environment.
@@ -188,7 +190,8 @@ To resume, use the original connection and endpoint. Get an ID from
 Named launches require an ID for `--resume` because the picker opens after
 the account check. Use `-c` only when every session in the current directory
 uses this connection, provider and base URL. If the provider or base URL has
-changed, start a new conversation.
+changed, start a new conversation. A resumed conversation keeps its model
+unless you pass `--model`.
 
 For MiniMax, set `mcode.url` and choose `mcode.api_format` under the named
 connection. Choose `openai-completions` (default), `openai-responses`,
