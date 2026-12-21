@@ -271,21 +271,28 @@ _PERMISSION = re.compile(
     r"(?:claude to )?(?:(run|use|read|write|edit|create|make this edit to) )?(.+?)\??", re.I,
 )
 _DASHES = re.compile(r"[╌┄─━-]{3,}")
+_WRAP_INDENT = 4
 _ALLOW_ONCE = {"yes", "allow", "allow once", "yes, allow once"}
 _DENY = {"no", "deny"}
 
 
-def _take_wrapped(body, text, *, wrap=True):
+def _take_wrapped(body, text, width=0):
     """Drop TEXT from the end of BODY when its rows reproduce it exactly.
 
     Claude wraps long commands and descriptions; only the spaces of TEXT
     itself may disappear at a row break, so a changed command never matches.
-    A frame rule is never part of the text.
+    A break counts as wrapping only when the next word could not have fit on
+    the row; a short row followed by more text is a real newline. A frame
+    rule is never part of the text.
     """
-    for count in range(1, min(len(body), 64 if wrap else 1) + 1):
+    for count in range(1, min(len(body), 64 if width else 1) + 1):
         position = 0
-        for index, row in enumerate(body[-count:]):
+        rows = body[-count:]
+        for index, row in enumerate(rows):
             if index:
+                # Rows are stripped; allow Claude's frame indentation.
+                if len(rows[index - 1]) + 1 + len(row.split(" ", 1)[0]) <= width - _WRAP_INDENT:
+                    break
                 while text.startswith(" ", position):
                     position += 1
             if not row or _DASHES.fullmatch(row) or not text.startswith(row, position):
@@ -298,7 +305,7 @@ def _take_wrapped(body, text, *, wrap=True):
     return False
 
 
-def _same_permission(detail, lines):
+def _same_permission(detail, lines, width=0):
     """Require the specific request in the current dialog, never a match in scrollback."""
     if not lines:
         return False
@@ -328,15 +335,15 @@ def _same_permission(detail, lines):
             # The frame bounds the request exactly, so its rows may wrap
             # without a description being read as part of the command.
             body.pop()
-            if not _take_wrapped(body, target) or not body or not _DASHES.fullmatch(body.pop()):
+            if not _take_wrapped(body, target, width) or not body or not _DASHES.fullmatch(body.pop()):
                 return False
         else:
-            if isinstance(description, str) and _take_wrapped(body, description, wrap=False):
+            if isinstance(description, str) and _take_wrapped(body, description):
                 description = None
-            if not _take_wrapped(body, target, wrap=False):
+            if not _take_wrapped(body, target):
                 return False
         if isinstance(description, str):
-            _take_wrapped(body, description)
+            _take_wrapped(body, description, width)
         return not body or body[-1].casefold() in {name, f"{name} command", f"{name} file"}
     match = _PERMISSION.fullmatch(heading)
     if not match or match[2] != target:
@@ -373,7 +380,8 @@ def menu_keys(prompt, screen, raw):
         return {}
     if prompt.kind == "native-question":
         # Claude can wrap the title and place descriptions below individual options.
-        title = " ".join(prompt.question.split())
+        # The capture is NFC-normalized; compare the prompt the same way.
+        title = " ".join(unicodedata.normalize("NFC", prompt.question).split())
         heading = ""
         for line in reversed(lines[:first]):
             heading = (" ".join(line.split()) + " " + heading).strip()
@@ -383,7 +391,7 @@ def menu_keys(prompt, screen, raw):
             return {}
         keys = {}
         for row, label in zip(rows, prompt.choices.values()):
-            if row[2] != label.strip():
+            if row[2] != unicodedata.normalize("NFC", label).strip():
                 return {}
             if len(row[1]) == 1:
                 keys[label] = row[1]
@@ -392,7 +400,7 @@ def menu_keys(prompt, screen, raw):
     labels = [row[2].casefold() for row in rows]
     if (len(labels) >= 2 and labels[0] in _ALLOW_ONCE and labels[-1] in _DENY
             and not any(label in _ALLOW_ONCE | _DENY for label in labels[1:-1])
-            and _same_permission(prompt.permission_detail, lines[:first])):
+            and _same_permission(prompt.permission_detail, lines[:first], int(screen.fields.get("pane_width") or 0))):
         return {"allow": rows[0][1], "deny": rows[-1][1]}
     return {}
 

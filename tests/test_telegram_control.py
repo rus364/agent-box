@@ -2422,6 +2422,43 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("/allow", reply=88)
         tmux.assert_called_once()
 
+    def test_expired_permission_treats_a_short_row_break_as_a_changed_command(self):
+        """`echo ./release.sh` fits on one row, so the same words on two rows are a new command."""
+        self.bot.connected = True
+        route = self.event_route()
+        rule = "╌" * 40
+        detail = '"Bash"\n' + json.dumps({"command": "echo ./release.sh"})
+        options = "Do you want to proceed?\n❯ 1. Yes\n  2. No\ntab to amend · esc to cancel"
+        split = f"Bash command\n{rule}\n echo\n ./release.sh\n{rule}\n{options}".encode()
+        same = f"Bash command\n{rule}\n echo ./release.sh\n{rule}\n{options}".encode()
+        client, _ = self.native_prompt(route, detail)
+        self.expire_hook(client)
+        wide = self.screen(pane_width="130")
+        with (mock.patch.object(control, "capture") as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            capture.return_value = wide, split
+            self.handle("/allow", reply=88)
+            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
+            tmux.assert_not_called()
+            capture.return_value = wide, same
+            self.handle("/allow", reply=88)
+        tmux.assert_called_once()
+
+    def test_expired_question_matches_a_decomposed_title_against_the_normalized_capture(self):
+        """The pane capture is NFC; the hook's own spelling of the same text must still match."""
+        self.bot.connected = True
+        route = self.event_route()
+        question = {"question": "Cafe\u0301 or tea?", "multiSelect": False,
+                    "options": [{"label": "Cafe\u0301"}, {"label": "Tea"}]}
+        client, _ = self.native_prompt(route, question, kind="native-question")
+        self.expire_hook(client)
+        menu = "Café or tea?\n❯ 1. Café\n  2. Tea\nEnter to select".encode()
+        with (mock.patch.object(control, "capture", return_value=(self.screen(), menu)),
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.press("choice:1", 88)
+        tmux.assert_called_once()
+        self.assertIn("send-keys -t 0 2 ", tmux.call_args.args[1][-2])
+
     def test_oversized_claude_permission_retires_the_old_buttons_before_its_companion(self):
         """An omitted tool input can share the old command, so even a matching menu is unsafe."""
         self.bot.connected = True
