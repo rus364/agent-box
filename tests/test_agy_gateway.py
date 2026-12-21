@@ -104,6 +104,26 @@ class GatewayTests(unittest.TestCase):
         with self.assertRaisesRegex(AgentBoxError, "changed"):
             ext.check_route(config, route)
 
+    def test_gateway_launch_omits_the_catalog_default_effort(self):
+        """agy 1.6.0 rejects --effort for Gateway models, so a discovered default would break every launch."""
+        models = {ROUTER: {"discovered": {"effort": "high", "supported_efforts": ["low", "high", "max"]}}}
+        with tempfile.TemporaryDirectory() as directory:
+            cmd, _ = ext.prepare(["agy"], "lab", "agy", connection(models=models), directory, {})
+        self.assertNotIn("--effort", cmd)
+        gemini = connection(models={"plain": models[ROUTER]}, agy={"url": "https://gemini.invalid"})
+        with tempfile.TemporaryDirectory() as directory:
+            cmd, _ = ext.prepare(["agy", "--model", "plain"], "lab", "agy", gemini, directory, {})
+        self.assertIn("--effort", cmd)
+
+    def test_a_large_catalog_keeps_the_selected_model_within_agys_limit(self):
+        """agy 1.6.0 reads only the first 32 Gateway models; a later selection is rejected as unknown."""
+        config = connection(models={f"vendor/model-{n}": {} for n in range(100)})
+        with tempfile.TemporaryDirectory() as directory:
+            _, env = ext.prepare(["agy", "--model", "vendor/model-99"], "lab", "agy", config, directory, {})
+        models = env["AGY_LLM_GATEWAY_MODELS"].split(",")
+        self.assertEqual(models[0], "vendor/model-99")
+        self.assertEqual(len(models), agy.GATEWAY_MODEL_LIMIT)
+
     def test_session_header_survives_repreparation_and_credentials_stay_local(self):
         """Only a new session snapshot may change the ID, even for a manual model."""
         config = connection(agy={"default_model": GO})
@@ -115,7 +135,7 @@ class GatewayTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 parent = dict(original, AGENT_BOX_RUNTIME_CONFIG=f"/snapshots/{run}/config.json")
                 cmd, env = ext.prepare(["agy", "--model", "org/manual"], "lab", "agy", config, directory, parent)
-                self.assertEqual(env["AGY_LLM_GATEWAY_MODELS"].split(","), [ROUTER, GO, "org/manual"])
+                self.assertEqual(env["AGY_LLM_GATEWAY_MODELS"].split(","), ["org/manual", ROUTER, GO])
                 self.assertEqual(cmd[-1], "org/manual")
                 self.assertFalse(any(name.startswith(("GOOGLE_", "GEMINI_")) for name in env))
                 self.assertNotIn("AGY_LLM_GATEWAY_EXTRA", env)

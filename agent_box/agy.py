@@ -435,6 +435,9 @@ def api_environment_name(name):
                         "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"})
 
 
+GATEWAY_MODEL_LIMIT = 32
+
+
 def gateway_base(agy_url, mcode_url, api_format):
     """Only the native Gateway appends /v1/chat/completions to its base."""
     if agy_url or api_format != "openai-completions" or not mcode_url:
@@ -466,7 +469,9 @@ def external_launch(connection, model, run):
     # Requests and retries in one conversation share an opaque ID. Never
     # disclose snapshot or private profile paths to the endpoint.
     session = hashlib.sha256(os.fsencode(run)).hexdigest()
-    models = dict.fromkeys((*endpoint.models, model))
+    # agy 1.6.0 keeps only the first GATEWAY_MODEL_LIMIT entries and rejects a
+    # selected model past them, so the selected one always leads.
+    models = list(dict.fromkeys((model, *endpoint.models)))[:GATEWAY_MODEL_LIMIT]
     # The Gateway is selected by its environment alone; agy rejects any
     # named provider for it. The empty value overrides a saved "gemini".
     return {"modelProvider": ""}, model, {

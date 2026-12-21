@@ -191,6 +191,11 @@ Every Gateway request carries an `x-opencode-session` header. OpenCode Go
 requires it. Reattaching to a running conversation keeps its ID. A fresh
 launch gets a new ID.
 
+Antigravity 1.6.0 accepts only the first 32 Gateway models and rejects
+`--effort` for all of them. agent-box sends the selected model first and omits
+the catalog's default effort. An explicit `--effort` still reaches the CLI,
+which refuses it.
+
 For **Gemini**, set `agy.url` to a versionless Gemini-compatible HTTP(S)
 base URL such as `https://gateway.example/gemini`. This takes precedence over
 `mcode.url`. Antigravity appends `/v1beta`. Use a plain Gemini ID such as

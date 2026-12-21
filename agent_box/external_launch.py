@@ -402,7 +402,9 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         path = directory / 'agy-settings.json'
         atomic_write_json(path, agy_settings, 0o600)
         flags = ['--settings', str(path), '--model', agy_model]
-        level = default_effort if effort in (None, 'default') else effort
+        # agy 1.6.0 rejects --effort for every Gateway model, so a catalog
+        # default must not break the launch; an explicit one reaches agy.
+        level = (None if not endpoint.url else default_effort) if effort in (None, 'default') else effort
         if level:
             flags.extend(['--effort', level])
         return [*wrapper, command[0], *flags, *agy_args], env

@@ -173,7 +173,8 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     model, effort = route["model"], route["effort"]
     if name:
         spec, endpoint = connection(config, name, "agy")
-        if effort == "default":
+        # agy 1.6.0 rejects --effort for every Gateway model.
+        if effort == "default" and endpoint.url:
             selected = model_settings(endpoint.models, model, endpoint.fallback)
             effort = model_default_effort(endpoint, selected, "agy", model)
         billing, model, overrides = agy.external_launch(spec, model, private)
