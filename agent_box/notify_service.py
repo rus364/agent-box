@@ -492,9 +492,14 @@ class Service:
                             bot = self.bots.get(entry.credentials[0])
                             if (entry.prompt_overlap or not bot or not bot.connected
                                     or not bot.current_locked(entry, entry.generation)):
-                                if not permission:
+                                # Claude's permission and input dialogs have companion notices;
+                                # a question has none, so say it waits in the terminal.
+                                if permission:
+                                    kind, detail = TERMINAL_PROMPTS[kind], CODEX_TERMINAL
+                                elif kind == "native-question":
+                                    kind = "terminal-question"
+                                else:
                                     continue
-                                kind, detail = TERMINAL_PROMPTS[kind], CODEX_TERMINAL
                             elif kind == "native-question" and not choices:
                                 kind = "terminal-question"
                             else:

@@ -931,8 +931,8 @@ class Bot:
             # A Stop during the probe cannot schedule delivery while the queue is
             # claimed, and an active answer may predate it: recheck after that Stop.
             settling = result == "busy" and changed and entry.turn is Turn.WAITING
-            if settling:
-                deadline, generation, after_stop = time.monotonic() + CODEX_RECHECK, entry.generation, True
+            if settling and after_stop:
+                deadline, generation = time.monotonic() + CODEX_RECHECK, entry.generation
             # Only fresh text can queue behind a turn that started during the probe.
             if (result == "busy" and (settling or entry.turn is Turn.BUSY and not (after_stop and changed))
                     and not pending.cancelled and not entry.queued and not self.blocked_locked(entry)

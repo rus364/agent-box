@@ -861,7 +861,7 @@ class TelegramControlTests(unittest.TestCase):
             self.assertIsNone(notify_service.submit_prompt(route, "native-question", question))
             self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
             self.assertIsNone(self.one.prompt)
-            self.assertTrue(self.service.deliveries.empty())
+            self.assertEqual(self.service.deliveries.get_nowait()[2], "terminal-question")
             self.bot.connected = True
             self.advance("finished")
             self.drain()
@@ -1729,6 +1729,21 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIsNone(self.one.queued)
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
 
+    def test_codex_stop_during_the_first_probe_still_offers_cancel(self):
+        """Text kept for a post-Stop recheck can wait; it must stay withdrawable while it does."""
+        self.codex_session()
+        self.completion()
+
+        def stop_while_probing(*_args):
+            self.advance("finished")
+            return "busy"
+
+        with mock.patch.object(control, "_codex_turn", side_effect=stop_while_probing):
+            self.handle("follow-up")
+        self.assertIsNotNone(self.one.queued)
+        self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
+                         control.inline_keyboard(("Cancel", "cancel")))
+
     def test_codex_new_local_turn_during_stop_delivery_discards_the_old_text(self):
         """A busy reply after a new local turn must never resurrect the previous turn's queue."""
         self.codex_session()
@@ -2063,8 +2078,10 @@ class TelegramControlTests(unittest.TestCase):
             worker = Thread(target=self.service.receive_events, args=(listener,), daemon=True)
             worker.start()
             try:
+                # Before polling connects, the question still gets its terminal notice.
                 self.assertIsNone(notify_service.submit_prompt(route, "native-question", {}))
-                self.assertTrue(self.service.deliveries.empty())
+                queued = self.service.deliveries.get(timeout=2)
+                self.assertEqual((queued[2], queued[-1]), ("terminal-question", None))
                 self.bot.connected = True
                 self.assertIsNone(notify_service.submit_prompt(route, "native-question", {}))
                 self.assertIsNone(self.one.prompt)
