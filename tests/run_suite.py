@@ -1,9 +1,11 @@
 """Run unittest discovery with disposable integration paths and pipe-backed stdio."""
+import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import importlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,9 +68,10 @@ def isolate_fixed_paths():
     paths.CONTAINER_AGY_ROOT = directory / ".gemini"
     # tmux keeps a socket file per server name after the server exits, and
     # fixture roots give every run new names: keep them out of the real /tmp/tmux-UID.
-    tmux = directory / "tmux"
-    tmux.mkdir(mode=0o700, exist_ok=True)
-    sessions.HOST_TMUX_TMPDIR = os.environ["TMUX_TMPDIR"] = str(tmux)
+    # A long inherited TMPDIR would push socket paths past the 107-byte limit.
+    tmux = tempfile.mkdtemp(prefix="abt-", dir="/tmp")
+    atexit.register(shutil.rmtree, tmux, ignore_errors=True)
+    sessions.HOST_TMUX_TMPDIR = os.environ["TMUX_TMPDIR"] = tmux
     # Fixtures may create a handoff before running the launcher's first admission.
     paths.HOST_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
 

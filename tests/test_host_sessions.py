@@ -582,3 +582,11 @@ class NativeHostSessionsTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {'TMUX_TMPDIR': str(original)}):
                 subprocess.run(sessions.tmux_argv('kill-server', host_root=self.session_root(project)),
                                capture_output=True, env=sessions.host_tmux_env())
+
+
+class HostTmuxEnvironmentTests(unittest.TestCase):
+    def test_production_clients_ignore_an_inherited_tmux_directory(self):
+        """Every shell must reach the same server; the runner's socket override must not hide a regression here."""
+        with mock.patch.object(sessions, 'HOST_TMUX_TMPDIR', None):
+            env = sessions.host_tmux_env({'TMUX_TMPDIR': '/elsewhere', 'TMUX': '/tmp/x,1,0', 'PATH': '/bin'})
+        self.assertEqual(env, {'PATH': '/bin'})
