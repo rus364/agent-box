@@ -149,7 +149,9 @@ URLs or keys. Cancel leaves the saved configuration unchanged.
 
 For **Freehand 0.1.6**, enable the connection and set its key. Freehand uses
 the first matching row below. The selected endpoint supplies the default
-model. There is no separate Freehand URL or key setting.
+model. There is no separate Freehand URL or key setting. For `openai-chat`,
+include the service's version in `mcode.url`. For example, `/api/paas/v4`
+becomes `/api/paas/v4/chat/completions`.
 
 | Connection settings | Freehand provider | Request path for the example |
 | --- | --- | --- |
@@ -180,9 +182,13 @@ Use `agent-box freehand login` and `agent-box freehand` for ChatGPT sign-in
 and subscription usage. Keep metered credentials out of that environment.
 A named launch removes inherited provider keys and passes only the connection
 key by variable name. A failed request does not switch to another account.
-To resume, use the original connection and endpoint. Run `-c` in the same
-directory or get the ID from `agent-box freehand sessions`. If the provider
-or base URL has changed, start a new conversation.
+
+To resume, use the original connection and endpoint. Get an ID from
+`agent-box freehand sessions` and pass `--resume ID`. A unique prefix works.
+Named launches require an ID for `--resume` because the picker opens after
+the account check. Use `-c` only when every session in the current directory
+uses this connection, provider and base URL. If the provider or base URL has
+changed, start a new conversation.
 
 For MiniMax, set `mcode.url` and choose `mcode.api_format` under the named
 connection. Choose `openai-completions` (default), `openai-responses`,

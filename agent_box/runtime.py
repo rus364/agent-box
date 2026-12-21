@@ -4778,6 +4778,7 @@ def _runtime_main(
             if freehand_connection:
                 invocation = [item for item in invocation if not freehand.provider_key(item.partition("=")[0])]
                 freehand_key = freehand.bind_key(config, freehand_connection, process_env)
+                invocation.append(freehand_key)
             process_env.update(notification_env)
             invocation = [*invocation, *notification_env]
             # The first client seeds the shared server. Only TERM belongs
@@ -4823,6 +4824,8 @@ def _runtime_main(
                     key, sep, val = item.partition("=")
                     if sep or key in process_env:
                         route_env[key] = val if sep else process_env[key]
+                if freehand_connection:
+                    process_env.pop(freehand_key)
                 if agent == "mcode":
                     route_env.update(literals | data)
                 if agent != "shell":
@@ -4854,10 +4857,6 @@ def _runtime_main(
                     command = ["/usr/bin/python3", "-I", "-S", str(runner), *mode, source, *command]
                 command = session.wrap(command, environment=() if herdr_key else pane_workflow)
                 notify_service.mark_pane(command, session.name, credentials, notification_env)
-            if freehand_connection:
-                invocation.append(freehand_key)
-                if session:
-                    command = relay_pane_key(command, runner, freehand_key, container=True)
             return command, invocation, process_env, pane_env
 
         def box_invocation():
@@ -6536,15 +6535,6 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
     return True
 
 
-def relay_pane_key(command, runner, key, *, container):
-    """Only the launching client and its new pane participate in this one-shot handoff."""
-    channel = uuid.uuid4().hex
-    start = command.index(str(runner)) + 1
-    command[start:start] = ["--receive-key", key, channel]
-    python = "/usr/bin/python3" if container else sys.executable
-    return [python, "-I", "-S", str(runner), "--relay-key", key, channel, *command]
-
-
 def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
                      environment: dict[str, str], executable: str, *, herdr_key=None, before_start=None,
                      on_started=None, api_provider: str | None = None, notification_credentials=None,
@@ -6584,11 +6574,6 @@ def host_tmux_launch(workspace: Workspace, agent: str, command: list[str],
     for key in ("LANG", "LC_ALL", "LC_CTYPE"):
         if locale_value := environment.get(key):
             server_env[key] = locale_value
-    if agent == "freehand" and api_provider:
-        key = freehand.key_name(api_provider)
-        environment = dict(environment)
-        server_env[key] = environment.pop(key)
-        wrapped = relay_pane_key(wrapped, HOST_SESSION_RUNNER, key, container=False)
     replacing = herdr_key and herdr.recovering()
     if herdr_key:
         environment = environment | {herdr.HELPERS_ENV: executable}
