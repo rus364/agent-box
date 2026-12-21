@@ -239,6 +239,12 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         self.assertIn("--model", new)
         chosen, _ = self.prepare_named("--model", "other-model", "--resume", SESSION_ID)
         self.assertEqual(chosen[chosen.index("--model") + 1], "other-model")
+        # The default model must not judge an effort meant for the session's own model.
+        with mock.patch.object(ext, "model_effort_error", side_effect=lambda *a: a[-1] and "unsupported") as check:
+            kept, _ = self.prepare_named("--effort", "high", "--resume", SESSION_ID)
+            ext.selected_model(self.config, "team-a", "freehand", ["--effort", "high", "--resume", SESSION_ID])
+        self.assertEqual(kept[kept.index("--effort") + 1], "high")
+        self.assertTrue(all(call.args[-1] is None for call in check.call_args_list))
 
     def test_named_resume_checks_the_saved_route_even_when_the_key_name_matches(self):
         """Freehand ignores launch provider and URL overrides on resume, so stale settings must fail early."""
@@ -387,7 +393,7 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         spawn.assert_called_once()
         native = spawn.call_args.args[0]
         self.assertEqual(spawn.call_args.kwargs["env"][native[native.index("--api-key-env") + 1]], SECRET)
-        for part in ("openai-chat", "connection team-a", MODEL, "metered", "plan key"):
+        for part in ("openai-chat", "connection team-a", MODEL, "API key of connection team-a", "metered or plan"):
             self.assertIn(part, notice.getvalue())
         self.assertNotIn(SECRET, str(native) + notice.getvalue())
 

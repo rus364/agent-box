@@ -176,7 +176,9 @@ def invocation_settings(cli, args, *, managed=False):
         return model, effort, headless
     if cli == 'freehand':
         call = freehand.invocation(args, external=True)
-        return call.model, call.effort, call.batch
+        # A resumed session keeps its own model, so the default cannot judge the effort.
+        kept = call.resume is not None and not call.model and not managed
+        return call.model, None if kept else call.effort, call.batch
     model, effort = None, None
     commands = ({'agents', 'login', 'logout', 'mcp', 'plugin',
                 'app-server', 'remote-control', 'completion', 'update', 'doctor', 'sandbox',
@@ -332,14 +334,19 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         from .agy_bridge import split_command
         wrapper, command = split_command(command)
     managed = model is not None
+    keeps_model = False
     if cli == 'freehand':
         call = freehand.invocation(command[1:], external=True)
         explicit_model, effort = call.model, call.effort
+        # Freehand applies --model to a resumed session, so a default would
+        # silently switch the conversation's model.
+        keeps_model = call.resume is not None and not explicit_model and not managed
     elif cli == 'agy':
         explicit_model, effort, agy_args, headless = agy.external_arguments(command[1:])
     else:
         explicit_model, effort, headless = invocation_settings(cli, command[1:], managed=managed)
-    model = checked_model(endpoint, cli, model or explicit_model, effort)
+    # A kept model is the session's, not the default; Freehand checks the effort against it.
+    model = checked_model(endpoint, cli, model or explicit_model, None if keeps_model else effort)
     original = builtin_environment(environment)
     from .herdr import IDENTITY_ENV
     for key in IDENTITY_ENV:
@@ -350,9 +357,7 @@ def prepare(command, name, cli, config, directory, environment, *, model=None, t
         if private_names is not None:
             private_names.add(variable)
         flags = ['--provider', endpoint.provider, '--api-base', endpoint.url, '--api-key-env', variable]
-        # Freehand applies --model to a resumed session, so a default would
-        # silently switch the conversation's model.
-        if call.resume is None or explicit_model or managed:
+        if not keeps_model:
             flags.extend(['--model', model])
         if effort:
             flags.extend(['--effort', effort])
@@ -530,7 +535,7 @@ def main(args):
             provider = command[command.index('--provider') + 1]
             model = command[command.index('--model') + 1] if '--model' in command else "kept from the session"
             print(f"agent-box: Freehand {provider} · model {model} · "
-                  f"billing: connection {name} (metered or plan key, quota unknown)", file=sys.stderr)
+                  f"billing: API key of connection {name} (the issuer decides metered or plan; quota unknown)", file=sys.stderr)
         if no_daemon and cli == 'codex':
             from .herdr import codex_args
             command = codex_args(command, env=env)

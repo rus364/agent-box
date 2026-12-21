@@ -175,7 +175,8 @@ Freehand gets an effort only when you request `none`, `low`, `medium`, `high`,
 The launch notice identifies the provider, model and connection paying for
 the request. Check whether your key is metered or covered by a plan with
 the issuer. Quota is unknown. Verified live with Freehand 0.1.6: a MiniMax
-key on `https://api.minimax.io/v1` through `openai-chat`. OpenCode Go does not
+plan key on `https://api.minimax.io/v1` through `openai-chat`; MiniMax plans
+allow third-party clients. OpenCode Go does not
 work: it requires an `x-opencode-session` header that Freehand cannot send.
 Kimi Code and GitHub Copilot are not verified. Claude subscriptions cannot pay
 for the Anthropic API.
