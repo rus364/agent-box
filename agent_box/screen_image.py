@@ -45,7 +45,8 @@ _DEFAULT = _Style()
 
 
 def _decode(raw):
-    return _CONTROL_STRING.sub("", raw.decode("utf-8", errors="replace"))
+    # Composing a decomposed é or й reaches the font's precomposed glyph; marks take no cell either way.
+    return unicodedata.normalize("NFC", _CONTROL_STRING.sub("", raw.decode("utf-8", errors="replace")))
 
 
 def _lines(raw, limit=-1):

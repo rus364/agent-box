@@ -101,7 +101,12 @@ class ScreenImageTests(unittest.TestCase):
 
     def test_wide_and_combining_characters_keep_following_columns_aligned(self):
         """A missing double-width glyph still needs its second cell, a combining accent needs none."""
-        self.assertEqual(self.cells("e\u0301界ZＷ!overflow", 7), self.cells("eא Zא !", 7))
+        self.assertEqual(self.cells("e\u0301界ZＷ!overflow", 7), self.cells("éא Zא !", 7))
+
+    def test_decomposed_letters_render_as_their_precomposed_glyphs(self):
+        """macOS-style file names spell é and й with combining marks; dropping the mark changes the word."""
+        self.assertEqual(self.cells("e\u0301\u0438\u0306x", 3), self.cells("\u00e9\u0439x", 3))
+        self.assertNotEqual(self.cells("e\u0301", 1), self.cells("e", 1))
 
     def test_trimmed_rows_keep_positions_and_styles(self):
         """tmux can omit blanks while retaining a color across a physical line break."""
