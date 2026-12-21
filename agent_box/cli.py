@@ -1089,7 +1089,7 @@ def _read_only_launch(args):
             return False
         agent = effective_config().agents.default
     if agent == "freehand":
-        return freehand.invocation(rest).info
+        return freehand.invocation(rest).read_only
     return agent == "agy" and agy.invocation(rest).read_only
 
 

@@ -275,7 +275,8 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
         self.config._freehand_state_mounted = True
         self.config.box.env.forward = ["OPENAI_API_KEY"]
         mounted = f"5 1 1:2 / {self.home} rw - ext4 /dev/fixture rw\n".encode()
-        with (mock.patch.dict(os.environ, ANTHROPIC_API_KEY="inherited", OPENAI_API_KEY="granted"),
+        with (mock.patch.dict(os.environ, ANTHROPIC_API_KEY="inherited", ANTHROPIC_AUTH_TOKEN="inherited",
+                              OPENAI_API_KEY="granted"),
               mock.patch.object(runtime, "inside_box", return_value=True),
               mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"),
               mock.patch.object(image_build, "probe_cli", return_value=(b"0.1.6", 0, {})),
@@ -285,7 +286,25 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(runtime.host_main("freehand", ["-c"]), 0)
         env = native.call_args.kwargs["env"]
         self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
         self.assertEqual(env["OPENAI_API_KEY"], "granted")
+
+    def test_literal_provider_keys_travel_by_name_not_in_podman_argv(self):
+        """A value in argv is readable from /proc by any local process."""
+        # AGENT_BOX_ENV_OPENAI_API_KEY=... reaches the configuration as an explicit assignment.
+        self.config.box.env.set["OPENAI_API_KEY"] = "sk-literal-value"
+        flags, env = runtime.invocation_env(self.config, "freehand")
+        self.assertIn("OPENAI_API_KEY", flags)
+        self.assertNotIn("sk-literal-value", str(flags))
+        self.assertEqual(env["OPENAI_API_KEY"], "sk-literal-value")
+
+    def test_listing_commands_skip_the_package_refresh_but_conversations_do_not(self):
+        """Reading state must not reapply integrations; a conversation may need them."""
+        for args, read_only in ((["freehand", "sessions"], True), (["freehand", "status"], True),
+                                (["freehand", "--version"], True), (["freehand"], False),
+                                (["freehand", "-p", "status"], False), (["freehand", "login"], False)):
+            with self.subTest(args=args):
+                self.assertIs(cli._read_only_launch(args), read_only)
 
     def test_disabled_tool_and_self_updates_fail_before_the_provider_runs(self):
         """Neither launch mode may delegate package management to the CLI."""

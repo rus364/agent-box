@@ -29,10 +29,18 @@ API_KEY_ENV = (
 _VALUE_OPTIONS = {"--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--resume"}
 
 
+# Commands that only report state; like Antigravity's listings they skip the package refresh.
+LISTING_COMMANDS = frozenset({"status", "sessions", "models", "skills", "stats", "trace", "doctor"})
+
+
 class Invocation(NamedTuple):
     command: str | None
     info: bool
     batch: bool
+
+    @property
+    def read_only(self):
+        return self.info or self.command in LISTING_COMMANDS
 
     @property
     def interactive(self):
@@ -81,7 +89,9 @@ def invocation(args):
 def check_command(args):
     call = invocation(args)
     if call.command == "update" and not call.info:
-        raise AgentBoxError("The workspace image owns the Freehand version. Use agent-box build and restart the box.")
+        raise AgentBoxError("agent-box does not run Freehand updates. In a box the image pins the version: "
+                            "use agent-box build and restart the box. On the host, update Freehand with "
+                            "the tool that installed it, outside agent-box.")
     return call
 
 

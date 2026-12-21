@@ -4092,7 +4092,7 @@ def invocation_env(config: Config, agent: str, *, proxy: dict[str, str] | None =
         env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
         forwarded = [item for item in forwarded if item[6:].partition("=")[0] != "FREEHAND_HOME"]
         forwarded.append("--env=FREEHAND_HOME")
-    named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV)
+    named_assignments = (*AGENT_PROXY_VARIABLES, *PROVIDER_API_KEY_ENV, *freehand.API_KEY_ENV)
     for index, item in enumerate(forwarded):
         name, sep, value = item[6:].partition("=")
         if sep and (name in named_assignments or agy.api_environment_name(name)):
@@ -6172,7 +6172,7 @@ def _host_main(
             strip_unforwarded_agy_credentials(config, env)
         elif managed and agent == "freehand":
             # A key inherited from a shell box would silently choose Freehand's billing source.
-            strip_unforwarded_agy_credentials(config, env, freehand.API_KEY_ENV)
+            strip_unforwarded_agy_credentials(config, env, (*PROVIDER_API_KEY_ENV, *freehand.API_KEY_ENV))
         env.update(config.box.env.set)
         if agent == "freehand":
             env["FREEHAND_HOME"] = str(paths.FREEHAND_HOME)
