@@ -50,8 +50,11 @@ def _misuse(command, allowed):
         if word not in _OPERATORS and not set(word) <= set(";&|()\n"):
             segment.append(word)
             continue
-        if segment[:2] == ["freehand", "mcp"]:
-            action, server, tool = (segment[2:5] + ["", "", ""])[:3]
+        # A wrapper such as env or timeout may precede the call; quoted prose
+        # stays one word, so a mention inside it never matches.
+        start = next((i for i in range(len(segment) - 1) if segment[i:i + 2] == ["freehand", "mcp"]), None)
+        if start is not None:
+            action, server, tool = (segment[start + 2:start + 5] + ["", "", ""])[:3]
             if _IDENTIFIER.fullmatch(action) and action not in ("tools", "call"):
                 return True
             if action in ("tools", "call") and _IDENTIFIER.fullmatch(server) and server != "scope":

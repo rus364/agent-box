@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 
 from . import agy, freehand, paths, role_tools
 from .atomicio import atomic_write_json
@@ -71,7 +72,11 @@ def role_environment(private, original, *, connection=None, config=None):
 
 
 def installation(binary):
-    """The entry point, its prefix and the interpreter environment it starts."""
+    """The entry point, its prefix and the interpreter environment it starts.
+
+    Freehand starts the gate and the scope server again for every Bash call,
+    so the interpreter running them shares the boundary as well.
+    """
     resolved = Path(binary).resolve()
     roots = [resolved, resolved.parent.parent]
     try:
@@ -107,7 +112,7 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     # Each MCP invocation launches the CLI again. A project-wide grant
     # must never allow changing any code of the installation that handles it.
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config,
-                                       protected_paths=installation(binary))
+                                       protected_paths=(*installation(binary), *installation(sys.executable)))
     server.pop("type")
     server["env"] = {}
     allowed = {name.removeprefix("mcp__scope__") for name in role_tools.names(role)}

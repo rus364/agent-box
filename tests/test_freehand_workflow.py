@@ -186,6 +186,8 @@ elif action in ("write", "outside") or action.startswith("blocked "):
         assert bash(f"touch {action.split(' ', 1)[1]}").startswith("bash: blocked by hook:")
 elif action == "replace-cli":
     call("save_file", entry="freehand", text="replacement")
+elif action == "replace-interpreter":
+    call("save_file", entry=".venv/bin/python", text="replacement")
 elif action == "replace-runtime":
     call("save_file", entry=".venv/lib/freehand/cli.py", text="replacement")
 elif action in ("read", "late", "lost-read", "missing-read-result"):
@@ -606,6 +608,19 @@ print(pathlib.Path(__file__).parent / "freehand")
         self.assertEqual(caught.exception.category, "denied")
         self.assertEqual(binary.read_bytes(), self.binary.read_bytes())
 
+    def test_project_wide_worker_cannot_replace_the_interpreter_running_the_gate(self):
+        """Freehand restarts the gate and scope server per call, so their interpreter is part of the boundary."""
+        environment = self.repo / ".venv"
+        (environment / "bin").mkdir(parents=True)
+        python = environment / "bin/python"
+        python.write_bytes(Path(sys.executable).read_bytes())
+        python.chmod(0o700)
+        with (patch.object(sys, "executable", str(python)),
+              self.assertRaises(provider_runner.ProviderFailure) as caught):
+            self.launch("worker", "replace-interpreter", route=dict(ROUTE, assignment={"writes": ["."]}))
+        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(python.read_bytes(), Path(sys.executable).read_bytes())
+
     def test_project_wide_worker_cannot_change_a_checkout_local_freehand_environment(self):
         """The entry point re-runs its environment's modules on every MCP call, so they share its boundary."""
         environment = self.repo / ".venv"
@@ -779,6 +794,7 @@ for _ in range(500):
                 ("freehand mcp tools scope history | head", blocked, 1, True),
                 ("echo \"run freehand mcp call scope history '{}'\" > notes.md", blocked, 1, False),
                 ("freehand mcp tools scope\nfreehand mcp call other read", blocked, 1, True),
+                ("env timeout 5 freehand mcp call other read", blocked, 1, True),
                 ("freehand mcp tools scope", not_run, 0, False),
                 ("freehand mcp call other read '{}'", blocked, 1, True),
                 ("freehand mcp call scope history '{}'", blocked, 1, True),
