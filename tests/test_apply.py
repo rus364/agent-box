@@ -1223,6 +1223,122 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
         self.assertIn(f"read_file({state})", paths.agy_settings_path().read_text())
 
+    def test_host_opt_in_installs_one_documented_grant_and_disable_restores_personal_text(self):
+        """All projects share a grant only by choice. Removing it must leave independent consent intact."""
+        config = self._enabled()
+        config.workflow.enabled = True
+        codex, claude = runtime.CODEX_HOME / "AGENTS.md", self.claude / "CLAUDE.md"
+        runtime.apply_config(config)
+        self.assertFalse(codex.exists())
+        self.assertFalse(claude.exists())
+        personal = "\ufeff# Café\r\nI authorize agent-box to delegate reviews for one project.".encode()
+        claude.write_bytes(personal)
+        claude.chmod(0o640)
+        config.workflow.delegation_grant = True
+        config_module.save_config(config)
+        report = upgrades.reconcile(force=True)
+        self.assertTrue(any("hand-written" in line and str(claude) in line for line in report))
+        block = codex.read_bytes()
+        self.assertEqual(block.count(b"<!-- BEGIN AGENT-BOX delegation "), 1)
+        guide = (Path(__file__).resolve().parents[1] / "docs/integrations/workflow.md").read_text()
+        example = guide.split("### Delegation approvals\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(block.decode().splitlines()[1:-1],
+                         [line[2:] for line in example.splitlines() if line.startswith("> ")])
+        self.assertEqual(claude.read_bytes(), personal[:3] + block + personal[3:])
+        self.assertEqual(claude.stat().st_mode & 0o777, 0o640)
+        again = runtime.apply_config(config)
+        self.assertFalse(any("hand-written" in line and str(codex) in line for line in again))
+        self.assertEqual(codex.read_bytes(), block)
+        self.assertEqual(claude.read_bytes(), personal[:3] + block + personal[3:])
+        config.workflow.delegation_grant = False
+        runtime.apply_config(config)
+        self.assertEqual(codex.read_bytes(), b"")
+        self.assertEqual(claude.read_bytes(), personal)
+
+    def test_package_refresh_replaces_only_an_intact_grant_between_user_sections(self):
+        """A retired authorization must not survive a package update or consume adjacent line breaks."""
+        from agent_box.repo_binding import block_text
+
+        config = self._enabled()
+        config.workflow.delegation_grant = True
+        config_module.save_config(config)
+        path = runtime.CODEX_HOME / "AGENTS.md"
+        path.parent.mkdir(parents=True)
+        before, after = b"before\r\n\r\n", b"\nlocal rules\r\nno trailing newline"
+        path.write_bytes(before + block_text("Old grant\n", "delegation").encode() + after)
+        with mock.patch.object(upgrades, "in_session", return_value=False):
+            upgrades.reconcile()
+            self.assertEqual(upgrades.reconcile(), [])
+        block = (self.claude / "CLAUDE.md").read_bytes()
+        self.assertIn(b"I authorize agent-box", block)
+        self.assertEqual(path.read_bytes(), before + block + after)
+        config.workflow.delegation_grant = False
+        runtime.apply_config(config)
+        self.assertEqual(path.read_bytes(), before + after)
+
+    def test_unverifiable_delegation_markers_never_authorize_replacement_or_removal(self):
+        """Both enabling and disabling must surface ambiguous ownership without guessing a range."""
+        from agent_box.repo_binding import block_text
+
+        config = self._enabled()
+        path = runtime.CODEX_HOME / "AGENTS.md"
+        path.parent.mkdir(parents=True)
+        block = block_text("Old grant\n", "delegation")
+        first, _, last = block.splitlines(keepends=True)
+        for damaged in (first, last, block + block, first + block, block + last,
+                        block.replace("sha256=", "wrong="), block.replace("Old", "Edited"),
+                        block.rstrip() + "user suffix\n", "prefix " + block):
+            with self.subTest(damaged=damaged):
+                path.write_text(damaged)
+                for enabled in (True, False):
+                    config.workflow.delegation_grant = enabled
+                    report = runtime.apply_config(config)
+                    self.assertTrue(any("grant unchanged" in line and str(path) in line for line in report))
+                    self.assertEqual(path.read_text(), damaged)
+
+    def test_failed_revocation_retries_the_package_without_leaving_both_grants_active(self):
+        """One editor conflict must not prevent independent cleanup or advance the package marker."""
+        from agent_box import delegation_grant
+
+        config = self._enabled()
+        config.workflow.delegation_grant = True
+        runtime.apply_config(config)
+        config.workflow.delegation_grant = False
+        config_module.save_config(config)
+        codex, claude = runtime.CODEX_HOME / "AGENTS.md", self.claude / "CLAUDE.md"
+        original = codex.read_bytes()
+        writer = delegation_grant.write_shared_text
+
+        def conflict(path, *args):
+            if path == codex:
+                raise SharedFileConflict("busy editor")
+            writer(path, *args)
+
+        with mock.patch.object(upgrades, "in_session", return_value=False):
+            with mock.patch.object(delegation_grant, "write_shared_text", side_effect=conflict):
+                with self.assertRaisesRegex(AgentBoxError, "AGENTS.md.*busy editor"):
+                    upgrades.reconcile()
+            self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+            self.assertEqual(codex.read_bytes(), original)
+            self.assertEqual(claude.read_bytes(), b"")
+            upgrades.reconcile()
+        self.assertEqual(codex.read_bytes(), b"")
+        self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
+
+    def test_symlinked_personal_instructions_do_not_redirect_the_grant(self):
+        """A link to shared instructions cannot authorize changing their target."""
+        config = self._enabled()
+        config.workflow.delegation_grant = True
+        self.claude.mkdir(parents=True)
+        path = self.claude / "CLAUDE.md"
+        target = self.root / "shared.md"
+        target.write_bytes(b"personal")
+        path.symlink_to(target)
+        report = runtime.apply_config(config)
+        self.assertTrue(any("preserved" in line and str(path) in line for line in report))
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(target.read_bytes(), b"personal")
+
     def test_it_installs_the_skills_the_configuration_enables(self):
         runtime.apply_config(self._enabled())
         self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
@@ -1362,8 +1478,11 @@ class ApplyConfigTests(unittest.TestCase):
     def test_config_apply_in_a_session_refreshes_skills_and_leaves_host_sections_alone(self):
         """The 2026-09-13 incident: applying from a box must not remove host integrations."""
         config = self._fully_enabled()
+        config.workflow.delegation_grant = True
         with contextlib.redirect_stderr(io.StringIO()):
             runtime.apply_config(config)
+        self.assertTrue((runtime.CODEX_HOME / "AGENTS.md").is_file())
+        self.assertTrue((self.claude / "CLAUDE.md").is_file())
         # Every kind of artifact the incident lost, present before the session apply.
         self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
         self.assertTrue((self.shared / "ab-tracker/.agent-box-managed.json").is_file())
@@ -1375,7 +1494,9 @@ class ApplyConfigTests(unittest.TestCase):
         (self.shipped / "ab-tracker/SKILL.md").write_text("# vikunja v2\n")
         snapshot = self.root / "session/config.json"
         snapshot.parent.mkdir(parents=True)
-        snapshot.write_text(json.dumps(config.to_dict()))
+        rendered = json.loads((runtime.TRACKER_RUNTIME_DIR / "config.json").read_bytes())
+        self.assertNotIn("delegation_grant", rendered["workflow"])
+        snapshot.write_text(json.dumps(rendered))
         before = _tree(self.root)
         saved = self.root / "host/config.json"  # never mounted inside a session box
         output = io.StringIO()
@@ -1449,7 +1570,9 @@ class ApplyConfigTests(unittest.TestCase):
     def test_rendered_box_with_visible_saved_config_cannot_apply_desktop_settings(self):
         """An explicit bind of the global config does not turn a workspace into the host."""
         saved, snapshot = self.root / "saved.json", self.root / "rendered.json"
-        saved.write_text(json.dumps(self._enabled().to_dict()))
+        config = self._enabled()
+        config.workflow.delegation_grant = True
+        saved.write_text(json.dumps(config.to_dict()))
         snapshot.write_text(saved.read_text())
         with (mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
               mock.patch.object(config_module, "CONFIG_FILE", saved),
@@ -1457,6 +1580,8 @@ class ApplyConfigTests(unittest.TestCase):
               mock.patch.object(runtime, "apply_desktop_settings", side_effect=AssertionError("host settings writer")),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             cli.config_apply()
+        self.assertFalse((runtime.CODEX_HOME / "AGENTS.md").exists())
+        self.assertFalse((self.claude / "CLAUDE.md").exists())
 
     def test_box_without_rendered_snapshot_refuses_to_apply_a_mounted_host_config(self):
         """Clearing the snapshot variable inside a real workspace must never enable host writers."""

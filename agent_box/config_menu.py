@@ -161,6 +161,11 @@ HELP = {
     "box.links.coder_workspace": "Coder workspace name used in workstation port-forward instructions. Empty uses CODER_WORKSPACE_NAME when available.",
     "workflow": "Opt-in tracked-work orchestration, role models, review, publication, and cleanup policy.",
     "workflow.enabled": "Enable agent-box's tracked-task workflow. Enabling it does not itself expose provider or tracker credentials.",
+    "workflow.delegation_grant": (
+        "Add a standing grant to personal Codex and Claude Code instructions for all projects. Authorize sharing "
+        "relevant task text, code, diffs and evidence with current and future reviewer, worker, scout and sync "
+        "providers and fallbacks, including scout summaries and sync tracker edits. Excludes credentials. "
+        "Off removes only the managed grant. Global only."),
     "workflow.worktrees": "Use begin or resume with --worktree for an isolated task checkout. Turning this off stops creating or recreating task worktrees. Existing task worktrees keep working. A project may override it.",
     "workflow.use_tiers": "Let a task's tier 1-3 select worker, reviewer and sync models by tier. Off runs each role's own Models; tier lists and task tiers are kept. A project or --[no-]tiers may override it.",
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
@@ -384,7 +389,7 @@ MENU_GROUPS = {
         ("Delivery", ("merge_mode", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches")),
         ("Project text", ("language", "tracker_language")),
         ("Roles", ("use_tiers", "reserve_percent", "balance", "worker", "scout", "review", "sync")),
-        ("Delegation", ("timeout_seconds", "text_max_bytes", "text_retention_days")),
+        ("Delegation", ("delegation_grant", "timeout_seconds", "text_max_bytes", "text_retention_days")),
     ),
     ("agents", "agy"): (
         ("Remote access", ("remote_control",)),

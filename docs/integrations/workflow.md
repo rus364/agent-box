@@ -276,10 +276,10 @@ and moved-scout notes under `.agent-box-scout-recovery`. Inspect the
 reported path manually, restore or move the surviving files, remove the
 note, and run `agent-box config apply` on the same account.
 
-A brief is a compact English file outside the working tree: the goal, scope
-and relevant paths, decisions and limitations. Every assignment gets a fresh
-agent with no conversation history. The coordinator checks the answer against
-the code and commits only what it accepts.
+Write the agent's brief in English outside the working tree. Keep it compact
+and include the goal, scope, relevant paths, decisions and limitations. Every
+assignment gets a fresh agent with no conversation history. The coordinator
+checks the answer against the code and commits only what it accepts.
 
 When a managed MiniMax or Antigravity worker is on the list, including as a
 fallback, add `--write-path PATH` for each writable file or subtree to the delegate
@@ -592,9 +592,38 @@ existing controls. A local fallback gets the same handoff storage. Connected
 Remote Control, resumed, relocated and independent sessions keep their own
 permissions.
 
-If you authorize all four roles, you can put this example in your personal
-agent instructions, such as `~/.codex/AGENTS.md`. Limit the projects, roles,
-providers or materials as needed.
+**Standing delegation grant.** In `agent-box config`, open **Workflow → Delegation**
+and enable **Delegation grant** (`workflow.delegation_grant`, off by default).
+This global setting covers all projects and the current and future providers
+selected by the effective workflow, including configured fallbacks. Review
+project overrides and session pins before opting in. The grant includes scout
+summaries and scoped tracker updates by the sync agent. It excludes credentials,
+unrelated material and other destinations. Check GitHub and the PR audience
+separately before a cloud review.
+
+Host apply maintains one marked block in each personal instruction file.
+Codex auto-review reads `~/.codex/AGENTS.md` for standing authorization.
+Claude Code receives `~/.claude/CLAUDE.md` as your standing instruction in
+context. Whether a Claude permission mode consults it depends on that mode.
+The file locations follow `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set. The
+grant leaves sandbox and permission settings unchanged. Start a fresh session
+to pick up changes.
+
+Saving the setting, running `agent-box config apply` on the host or launching
+after a package update refreshes the block. To revoke it, turn off **Delegation
+grant** even if you already disabled the workflow. That change and
+`agent-box uninstall` remove only the managed block. Apply inside a workspace
+box leaves personal instructions untouched. If a block was edited or its
+markers are malformed or duplicated, inspect the reported file and reconcile
+the markers manually before retrying. Check both files when revoking access.
+
+For narrower consent, leave the setting off and adapt the text below in your
+personal instructions. Name the projects, roles, providers, fallbacks and
+materials you authorize. Apply warns about possible overlapping hand-written
+grants and leaves them intact. Disabling the managed grant cannot revoke those
+permissions.
+
+The managed block contains the following authorization.
 
 > I authorize agent-box to share relevant task requirements, repository
 > instructions, code, diffs, assignment notes and validation evidence with
@@ -1087,6 +1116,7 @@ for a subtask that just finished.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
+| `workflow.delegation_grant` | off | Maintain the [standing delegation grant](#delegation-approvals) in personal Codex and Claude Code instructions for all projects (global only) |
 | `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |

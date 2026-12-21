@@ -5,7 +5,7 @@ description: Configure agent-box for this project with the user through guided q
 
 # ab-config
 
-Speak the user's language, and relay command output in it. Configure agent-box together with the user; never assume consent.
+Use the user's language for all messages, including explanations of command output. Configure agent-box together with the user; never assume consent.
 
 1. Learn the current state first: run `agent-box config describe` (or `agent-box config describe PATH` for one section) and read the repository: languages, layout, tests, CI, and sensitive areas such as auth, migrations, infrastructure and secret handling. In the JSON, `source` says where each effective value comes from, `host-only` means the value is unknown in this session, and `project_allowed` says whether `.agent-box.json` may override the setting.
 2. Ask briefly about goals and constraints (review strictness, cost and speed, delivery route, tooling, browser use), one question at a time, offering only viable options and a recommendation; never add filler options to reach a count. When only one choice fits the facts, propose it in the summary instead of asking.

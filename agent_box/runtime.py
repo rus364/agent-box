@@ -1449,6 +1449,7 @@ def rendered_workflow(config: Config, external: dict) -> dict:
     weight the session has nothing to balance and runs list order.
     """
     workflow = config.workflow.to_dict()
+    workflow.pop("delegation_grant")  # A session cannot grant or revoke host authorization.
     balance = workflow["balance"]
     reachable = set(vendor_names(external))
     balance["weights"] = {name: weight for name, weight in balance["weights"].items() if name in reachable}
@@ -5394,6 +5395,20 @@ def agy_box_apply_targets(errors):
     return workspaces
 
 
+def _delegation_grants(enabled, report, *, cleanup_errors=None):
+    from . import delegation_grant
+
+    # A busy editor in one home must not prevent revocation in the other.
+    errors = [] if cleanup_errors is None else cleanup_errors
+    for path in (CODEX_HOME / "AGENTS.md", CLAUDE_HOME / "CLAUDE.md"):
+        try:
+            delegation_grant.reconcile(path, enabled, report, cleanup_errors=cleanup_errors)
+        except (AgentBoxError, OSError) as exc:
+            errors.append(f"Cannot reconcile delegation grant in {path} ({exc})")
+    if cleanup_errors is None and errors:
+        raise AgentBoxError("\n".join(errors))
+
+
 def _allow_agy_apply(saved_host=False):
     return not inside_box() and (saved_host or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
 
@@ -5492,6 +5507,8 @@ def apply_config(config: Config, *, session=False, saved_host=False, desktop_fir
     ensure_state_dirs()
     profiles = {}
     if not session:
+        if not inside_box():
+            _delegation_grants(getattr(config, "_project_base", config).workflow.delegation_grant, report)
         NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
         report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
@@ -5845,6 +5862,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
 
     settings = CLAUDE_HOME / "settings.json"
     profile_errors = []
+    _delegation_grants(False, done, cleanup_errors=profile_errors)
     try:
         if claude_settings.reconcile_claude_settings(
                 settings, notifications=False, statusline=False, herdr_desktop=False, report=done):

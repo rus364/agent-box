@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import config_menu, delegation, project_config, runtime, workflow
+from agent_box import config_menu, delegation, project_config, runtime, workflow, workflow_behavior
 from agent_box.config import Config, effective_config
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import AGENT_RULES, block_text
@@ -287,16 +287,36 @@ class ShippedRuleTests(unittest.TestCase):
 
         These assertions protect instruction delivery, not live model compliance.
         """
-        self.assertIn("Use the user's language for all coordinator messages to them: "
-                      "progress updates, questions, option explanations and final answers.", AGENT_RULES)
-        self.assertIn("Agent-to-agent handoffs and reports stay English", AGENT_RULES)
-        self.assertNotIn("Agent handoffs and reports stay English", AGENT_RULES)
+        for guidance in (AGENT_RULES, workflow_behavior.instructions("coordinator")):
+            self.assertEqual(guidance.count("Use the user's language for every message to them"), 1)
+            for subject in ("after context compaction", "progress updates", "review status", "summaries",
+                            "questions", "option explanations", "labels", "final answers",
+                            "Agent-to-agent handoffs and reports stay English", "agent briefs", "CLI output"):
+                self.assertIn(subject, guidance)
+            self.assertNotIn("Agent handoffs and reports stay English", guidance)
+        for role in ("worker", "reviewer", "scout", "sync"):
+            self.assertNotIn("Use the user's language for every message", workflow_behavior.instructions(role))
         self.assertIn(block_text(AGENT_RULES, "workflow"),
                       (SKILLS.parents[1] / "AGENTS.md").read_text())
         interview = (SKILLS / "ab-interview/SKILL.md").read_text()
         self.assertIn("Use the user's language for question text, option explanations and recommendations", interview)
         work = (SKILLS / "ab-work/SKILL.md").read_text()
         self.assertIn("Record tracker progress in the tracker language", work)
+
+    def test_review_updates_localize_labels_and_keep_english_briefs_agent_facing(self):
+        """A user-facing status template must not pull the whole conversation into English."""
+        skills = {path.parent.name: path.read_text() for path in SKILLS.glob("*/SKILL.md")}
+        for name, text in skills.items():
+            with self.subTest(name=name):
+                self.assertNotIn("Review #N, round X/Y", text)
+                self.assertNotIn("`Next:`", text)
+        status = next(line for line in skills["ab-review"].splitlines() if "status block" in line)
+        self.assertIn("user's language, including all labels", status)
+        for subject in ("round number and limit", "verdict", "reviewer", "severity", "next action"):
+            self.assertIn(subject, status)
+        self.assertIn("English note for the reviewer", skills["ab-review"])
+        self.assertIn("scout's English brief", skills["ab-plan"])
+        self.assertIn("English brief for the worker or scout", skills["ab-work"])
 
     def test_skills_and_the_block_name_where_the_value_is_reported(self):
         """A global skill cannot hold a per-repository word, so it must say which command reports it."""

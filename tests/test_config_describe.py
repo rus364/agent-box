@@ -290,7 +290,13 @@ class ConfigDescribeTests(unittest.TestCase):
         config = Config()
         config.tracker.enabled = True
         config.agents.claude.statusline.enabled = False
+        config.workflow.delegation_grant = True
         _, fields = self.in_session(config)
+        grant = fields["workflow.delegation_grant"]
+        self.assertEqual(grant["source"], "host-only")
+        self.assertFalse(grant["project_allowed"])
+        self.assertNotIn("global", grant)
+        self.assertNotIn("effective", grant)
         statusline = fields["agents.claude.statusline.enabled"]
         self.assertEqual(statusline["source"], "host-only")
         self.assertNotIn("global", statusline)
