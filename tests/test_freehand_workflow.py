@@ -629,6 +629,36 @@ print(pathlib.Path(__file__).parent / "freehand")
                 self.assertEqual(caught.exception.category, "denied")
                 self.assertEqual((environment / "pyvenv.cfg").read_text(), "original")
 
+    def test_a_checkout_bin_freehand_still_leaves_ordinary_project_files_writable(self):
+        """Protecting the runtime must never treat the checkout itself as its installation prefix."""
+        (self.repo / "bin").mkdir()
+        binary = self.repo / "bin/freehand"
+        binary.write_bytes(self.binary.read_bytes())
+        binary.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.repo / "bin") + os.pathsep + os.defpath):
+            self.assertEqual(self.launch("worker", "write", route=dict(ROUTE, assignment={"writes": ["."]})),
+                             "complete <redacted credential>")
+        self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
+
+    def test_a_tool_event_other_than_bash_is_not_a_freehand_stream(self):
+        """Freehand has one tool, so any other tool identity cannot be paired with a bash result."""
+        cwd = self.base / "work"
+        cwd.mkdir()
+        path = str(self.base / "profile/sessions/turn")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        usage = dict(input_tokens=1, output_tokens=1, cached_tokens=0, cache_write_tokens=0, tool_calls=1, model_calls=2)
+        events = [session, dict(type="model_call", turn=1),
+                  dict(type="tool_start", name="read", args=dict(command="pwd")),
+                  dict(type="tool_end", name="bash", result="bash: blocked by hook: only the scope forms"),
+                  dict(type="model_call", turn=2),
+                  dict(type="result", session=path, model=ROUTE["model"], status="done", summary="answer", usage=usage)]
+        (self.base / "tool-called").touch()
+        (self.base / "tool-refused").write_text("1\n")
+        stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd, {"inspect_path"}, {})
+        self.assertEqual(caught.exception.category, "invalid-report")
+
     def test_project_wide_worker_cannot_change_a_checkout_local_freehand_environment(self):
         """The entry point re-runs its environment's modules on every MCP call, so they share its boundary."""
         environment = self.repo / ".venv"
@@ -804,6 +834,8 @@ for _ in range(500):
                 ("freehand mcp tools scope\nfreehand mcp call other read", blocked, 1, True),
                 ("env timeout 5 freehand mcp call other read", blocked, 1, True),
                 ("/usr/bin/freehand mcp call scope history '{}'", blocked, 1, True),
+                ("freehand mcp call other read '{\"entry\": \"x", blocked, 1, True),
+                ("echo 'unbalanced", blocked, 1, False),
                 ("freehand mcp tools scope", not_run, 0, False),
                 ("freehand mcp call other read '{}'", blocked, 1, True),
                 ("freehand mcp call scope history '{}'", blocked, 1, True),

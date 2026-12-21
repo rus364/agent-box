@@ -45,7 +45,9 @@ def _misuse(command, allowed):
     try:
         words = list(lexer)
     except ValueError:
-        return False
+        # Bash never ran it either; still judge the destination it names.
+        words = re.split(r"([;&|()\n]+)|[ \t]+", command)
+        words = [word for word in words if word]
     segment = []
     for word in [*words, ";"]:
         if word not in _OPERATORS and not set(word) <= set(";&|()\n"):
@@ -135,9 +137,10 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                     invalid("stream", "unmatched Freehand tool start")
                 tools += 1
                 args = event.get("args")
+                # Freehand's only tool is bash; anything else is not its stream.
+                if event.get("name") != "bash" or not isinstance(args, dict):
+                    invalid("stream", "unexpected Freehand tool")
                 try:
-                    if event.get("name") != "bash" or not isinstance(args, dict):
-                        raise ValueError
                     active = parse_command(args.get("command"), allowed)
                 except (ValueError, RecursionError):
                     command = args.get("command") if isinstance(args, dict) else None

@@ -96,6 +96,17 @@ def installation(binary):
     return tuple(roots)
 
 
+def runtime_paths(root, binary):
+    """Freehand and the interpreter of its gate, minus any prefix holding the project.
+
+    A tool kept in <checkout>/bin would otherwise make the checkout itself
+    its prefix and forbid every project file to the worker.
+    """
+    project = Path(root).resolve()
+    return tuple(path for path in (*installation(binary), *installation(sys.executable))
+                 if not project.is_relative_to(path))
+
+
 def managed(route, role, config, private, original, root, read_paths, *, redactions, stack):
     name = route.get("api_provider")
     binary, env, cwd = role_environment(private, original, connection=name, config=config)
@@ -115,7 +126,7 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     # Each MCP invocation launches the CLI again. A project-wide grant
     # must never allow changing any code of the installation that handles it.
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config,
-                                       protected_paths=(*installation(binary), *installation(sys.executable)))
+                                       protected_paths=runtime_paths(root, binary))
     server.pop("type")
     server["env"] = {}
     allowed = {name.removeprefix("mcp__scope__") for name in role_tools.names(role)}
