@@ -472,6 +472,8 @@ A MiniMax or Antigravity coordinator needs a configured managed reviewer.
   such as `:free` remain part of the ID for Claude, Codex and MiniMax.
   Antigravity model IDs cannot contain colons, so any suffix after the
   model must be a supported effort for the selected connection.
+  Antigravity Gateway connections run every pin at the model's own level:
+  agy 1.6.0 rejects `--effort` there, so a pinned effort is not passed.
 - **One delegate launch** can select its own model with
   `workflow delegate TASK --role worker|scout --brief FILE --model PROVIDER[@API]:MODEL[:EFFORT]`.
   For example, `agent-box workflow delegate TASK --role worker --brief brief.md --model codex:gpt-6.1-sol:high`.
