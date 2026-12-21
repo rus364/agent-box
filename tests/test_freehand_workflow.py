@@ -175,10 +175,10 @@ if action in ("refresh", "cancel", "logout", "switch"):
         assert status == 200 and 3500 <= token.pop("expires_in") <= 3600
         assert token == dict(access_token="renewed-access", refresh_token=secret, scope="read write", token_type="Bearer")
         summary += " first-access first-id shared-refresh renewed-access renewed-id rotated-refresh"
-elif action in ("write", "outside", "blocked"):
+elif action in ("write", "outside") or action.startswith("blocked "):
     call("save_file", entry="outside.txt" if action == "outside" else "ok.txt", text="saved")
-    if action == "blocked":
-        bash("echo forbidden")
+    if action.startswith("blocked "):
+        assert bash(f"touch {action.split(' ', 1)[1]}").startswith("bash: blocked by hook:")
 elif action == "replace-cli":
     call("save_file", entry="freehand", text="replacement")
 elif action in ("read", "late"):
@@ -486,18 +486,27 @@ print(pathlib.Path(__file__).parent / "freehand")
             self.assertEqual(self.launch("scout", "read"), "complete <redacted credential>")
         self.assertEqual(spec.api_key, "")
 
-    def test_scope_denial_or_hook_block_invalidates_exit_zero_even_after_a_real_write(self):
-        """A plausible answer cannot erase either an out-of-grant write or an attempted shell escape."""
+    def test_scope_denial_invalidates_exit_zero_even_after_a_real_write(self):
+        """A plausible answer cannot erase an out-of-grant write."""
         self.assertEqual(self.launch("worker", "write"), "complete <redacted credential>")
         self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
-        for action in ("blocked", "outside"):
-            with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
-                self.launch("worker", action)
-            self.assertEqual(caught.exception.category, "denied")
-            self.assertEqual(caught.exception.diagnostic["exit_code"], 0)
-            self.assertTrue(caught.exception.diagnostic["provider_tool_issues"])
-            self.assertNotIn(SECRET, str(caught.exception.diagnostic))
-            self.assertFalse((self.repo / "outside.txt").exists())
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            self.launch("worker", "outside")
+        self.assertEqual(caught.exception.category, "denied")
+        self.assertEqual(caught.exception.diagnostic["exit_code"], 0)
+        self.assertTrue(caught.exception.diagnostic["provider_tool_issues"])
+        self.assertNotIn(SECRET, str(caught.exception.diagnostic))
+        self.assertFalse((self.repo / "outside.txt").exists())
+
+    def test_a_refused_shell_command_never_runs_and_does_not_fail_the_role(self):
+        """Models with only a shell try plain commands first; the gate refusal alone changed nothing."""
+        marker = self.base / "shell-ran"
+        diagnostics = {}
+        self.assertEqual(self.launch("worker", f"blocked {marker}", diagnostics=diagnostics),
+                         "complete <redacted credential>")
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
+        self.assertEqual(diagnostics["refused_commands"], 1)
 
     def test_project_wide_worker_cannot_replace_the_verified_mcp_client(self):
         """Even a project-local executable is part of the permission boundary across Bash calls."""
@@ -545,7 +554,7 @@ print(pathlib.Path(__file__).parent / "freehand")
                 self.assertEqual(launch.call_count, 2)
         for role in ("worker", "scout", "reviewer", "sync"):
             selected = dict(ROUTE, fallbacks=[FALLBACK])
-            for failure in ("late", "malformed", "blocked"):
+            for failure in ("late", "malformed"):
                 with (self.subTest(role=role, failure=failure),
                       patch.object(workflow, "run", wraps=provider_runner.run) as launch,
                       self.assertRaises(workflow.ProviderFailures)):

@@ -57,9 +57,17 @@ def main(private, allowed):
         event = json_object(sys.stdin.buffer.read().decode("utf-8"))
         if event.get("event") != "pre_bash":
             raise ValueError
-        parse_command(event.get("command"), allowed)
     except (ValueError, RecursionError):
         (private / "tool-failed").touch()
+        print(INSTRUCTIONS, file=sys.stderr)
+        return 1
+    try:
+        parse_command(event.get("command"), allowed)
+    except (ValueError, RecursionError):
+        # A refused command never runs. Count it so the reader can match
+        # every refusal it reports with one this gate actually made.
+        with open(private / "tool-refused", "a") as refused:
+            refused.write("1\n")
         print(INSTRUCTIONS, file=sys.stderr)
         return 1
     return 0

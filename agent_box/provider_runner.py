@@ -2051,6 +2051,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     diagnostics["repair_usage" if repair else "usage"] = metadata["usage"]
                     if issues := metadata.get("provider_tool_issues"):
                         diagnostics["provider_tool_issues"] = issues
+                    if refused := metadata.get("refused_commands"):
+                        diagnostics["refused_commands"] = refused
                     if scoped and role != "sync" and (entries := metadata.get("tool_diagnostics")):
                         diagnostics["tool_diagnostics"] = entries
                 if reviewer:

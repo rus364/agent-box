@@ -23,6 +23,9 @@ def _rejection(status, exit_code, summary, stderr):
     return None
 
 
+REFUSED = object()
+
+
 def _event(line):
     try:
         return json_object(line.decode("utf-8"))
@@ -60,7 +63,7 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
 
 def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipts, on_denied_report, diagnostics_only):
     session = active = result = None
-    calls = tools = 0
+    calls = tools = refused = 0
     activity = False
     try:
         for event in json_events(stream, 6 * RESPONSE_LIMIT + 65536, decode=_event):
@@ -93,12 +96,25 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                         raise ValueError
                     active = parse_command(args.get("command"), allowed)
                 except (ValueError, RecursionError):
-                    note_tool_issue(metadata, "out_of_scope", "bash")
-                    active = (None, None)
+                    command = args.get("command") if isinstance(args, dict) else None
+                    if isinstance(command, str) and command.lstrip().startswith("freehand"):
+                        # A Freehand command outside the grant aims at another
+                        # server or a tool this role must not use.
+                        note_tool_issue(metadata, "out_of_scope", "bash")
+                    # Only the gate's refusal may answer a command outside the grammar.
+                    active = REFUSED
             elif kind == "tool_end":
                 output = event.get("result")
                 if active is None or event.get("name") != "bash" or not isinstance(output, str):
                     invalid("stream", "unmatched Freehand tool result")
+                if active is REFUSED:
+                    # Models with a shell try shell commands first. The gate
+                    # stopped this one before it ran, so it changed nothing.
+                    if not output.startswith("bash: blocked by hook:"):
+                        note_tool_issue(metadata, "out_of_scope", "bash")
+                    refused += 1
+                    active = None
+                    continue
                 name, args = active
                 if output.startswith("bash: blocked by hook:"):
                     note_tool_issue(metadata, "permission_denied", name)
@@ -115,7 +131,7 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                 activity = True
     finally:
         if active is not None:
-            note_tool_issue(metadata, "operation_incomplete", active[0])
+            note_tool_issue(metadata, "operation_incomplete", "bash" if active is REFUSED else active[0])
     if diagnostics_only:
         return
     if result is None or result.get("session") != session or result.get("model") != model:
@@ -130,7 +146,14 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
         "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
         "cached_input_tokens": usage["cached_tokens"], "cache_write_input_tokens": usage["cache_write_tokens"],
     }}))
-    if (private / "tool-failed").exists() or receipts.read(1) or bool(tools) != (private / "tool-called").exists():
+    try:
+        gate_refusals = len((private / "tool-refused").read_text().splitlines())
+    except FileNotFoundError:
+        gate_refusals = 0
+    if refused:
+        metadata["refused_commands"] = refused
+    if ((private / "tool-failed").exists() or receipts.read(1) or bool(tools) != (private / "tool-called").exists()
+            or gate_refusals != refused):
         note_tool_issue(metadata, "operation_failed")
     if metadata.get("provider_tool_issues"):
         if on_denied_report and not exit_code:

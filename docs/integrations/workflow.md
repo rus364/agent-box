@@ -593,8 +593,8 @@ Speed must be `inherit`.
   and the client ID, runs `freehand models --provider openai-responses`
   against the shared login so Freehand obtains a current access token, and
   returns it for the same account. Freehand alone rotates the shared refresh
-  token under its own lock; cancelling a role never interrupts a refresh. Agent-box has no
-  Freehand quota data for subscription reserve.
+  token under its own lock; cancelling a role never interrupts a refresh.
+  Agent-box has no Freehand quota data for subscription reserve.
 - **Named connection.** `freehand@NAME` bills the
   [connection](external-providers.md#launch) using its key and
   `openai-completions` MiniMax endpoint, otherwise its Claude endpoint.
@@ -618,7 +618,11 @@ required evidence through the read-only tools. The runner checks tool
 receipts against the live JSON Lines stream, model, final result and exit
 status. The editable transcript cannot prove delivery.
 
-A denied command fails the run even at exit zero. A list containing Freehand
+The hook refuses any other shell command before it runs. Such a refusal does
+not fail the run, because models with only a shell often try plain commands
+first; the delegate diagnostics count it as `refused_commands`. A Freehand
+command aimed at another server or a tool outside the role, and any scope tool
+denial, fail the run even at exit zero. A list containing Freehand
 can switch candidates only on confirmed unavailability or rejection before
 work. Ambiguous activity, invalid evidence and malformed streams stop the
 chain. Cancellation stops Bash, MCP and tracker descendants and closes the
