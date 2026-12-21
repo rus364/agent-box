@@ -14,9 +14,9 @@ _HTTP = re.compile(r"^(?:error:\s*)?(?:HTTP(?: error)?|API error|error code|stat
 
 def _rejection(status, exit_code, summary, stderr):
     codes = {int(match[1]) for line in [summary, *stderr.splitlines()] if (match := _HTTP.match(line))}
-    if status == "error" and exit_code == 2 and codes <= {401, 403}:
+    if status == "error" and exit_code == 2 and codes and codes <= {401, 403}:
         return "authentication"
-    if status == "stopped_usage_limit" and exit_code == 1 and codes <= {429}:
+    if status == "stopped_usage_limit" and exit_code == 1 and codes == {429}:
         return "quota"
     if status == "error" and exit_code == 1 and len(codes) == 1:
         return HTTP_REJECTIONS.get(codes.pop())
@@ -25,7 +25,8 @@ def _rejection(status, exit_code, summary, stderr):
 
 REFUSED = object()
 _NOT_RUN = re.compile(r"bash: timeout_s [^\n]*; the command was not run")
-_TARGET = re.compile(r"freehand\s+mcp\s+(\S+)(?:\s+(\S+)(?:\s+(\S+))?)?")
+_TARGET = re.compile(r"\bfreehand[ \t]+mcp[ \t]+([^\s;&|<>]+)(?:[ \t]+([^\s;&|<>]+)(?:[ \t]+([^\s;&|<>]+))?)?")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
 
 def _misuse(command, allowed):
@@ -33,10 +34,12 @@ def _misuse(command, allowed):
     if not isinstance(command, str):
         return True
     for action, server, tool in _TARGET.findall(command):
-        if action not in ("tools", "call") or server.strip("'\"") != "scope":
+        action, server, tool = (token.strip("'\"") for token in (action, server, tool))
+        if _IDENTIFIER.fullmatch(action) and action not in ("tools", "call"):
             return True
-        tool = tool.strip("'\"")
-        if tool and not tool.startswith(("-", "{")) and tool not in allowed:
+        if _IDENTIFIER.fullmatch(server) and server != "scope":
+            return True
+        if server == "scope" and _IDENTIFIER.fullmatch(tool) and tool not in allowed:
             return True
     return False
 
@@ -53,6 +56,8 @@ def _confirmed(receipts, name, args, output):
         digest, evidence = json.loads(receipts.readline())
         if digest != role_tools.call_digest(name, args):
             return False
+        if not output.strip():
+            return evidence is not None and not evidence.strip()
         if evidence is None:
             return True
         # Freehand can render MCP text directly or inside a JSON envelope.
@@ -77,7 +82,7 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
 
 
 def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipts, on_denied_report, diagnostics_only):
-    session = active = result = None
+    session = active = result = turn = None
     calls = tools = refused = not_run = 0
     activity = False
     try:
@@ -100,6 +105,7 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
             elif kind == "model_call":
                 if type(event.get("turn")) is not int or event["turn"] < 0 or active is not None:
                     invalid("stream", "invalid Freehand model call")
+                turn = event["turn"]
                 calls += 1
             elif kind == "tool_start":
                 if active is not None or not calls:
@@ -136,8 +142,8 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                 name, args = active
                 if output.startswith("bash: blocked by hook:"):
                     note_tool_issue(metadata, "permission_denied", name)
-                elif (not output.strip() or output.startswith("bash: ")
-                      or name and not diagnostics_only and not _confirmed(receipts, name, args, output)):
+                elif (output.startswith("bash: ") or name is None and not output.strip()
+                      or name is not None and not diagnostics_only and not _confirmed(receipts, name, args, output)):
                     note_tool_issue(metadata, "operation_failed", name)
                 active = None
             elif kind in ("error", "fatal") or kind.startswith("tool") or (
@@ -183,7 +189,10 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
     if exit_code or status != "done":
         if exit_code in (129, 130, 137, 143):
             raise ProviderFailure("Freehand was interrupted", "interrupted")
-        initial = not tools and not activity and calls <= 1 and not any(usage[key] for key in counters)
+        # Fallback needs a clean rejection even when cost is only an estimate.
+        cost = usage.get("cost_usd", 0)
+        initial = (not tools and not activity and calls <= 1 and turn in (None, 1)
+                   and not any(usage[key] for key in counters) and type(cost) in (int, float) and cost == 0)
         category = _rejection(status, exit_code, summary, stderr)
         if initial and category:
             raise ProviderFailure(f"Freehand rejected the initial request ({category})", category,

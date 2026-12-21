@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from agent_box import (agy, config, config_menu, external_config, external_launch, freehand, freehand_gate,
                        freehand_launch, freehand_result, launch_options, paths, provider_runner, routing, runtime,
-                       text_delivery, workflow)
+                       review_navigation, text_delivery, workflow)
 from agent_box.errors import AgentBoxError
 from test_freehand import SECRET, named_settings
 
@@ -136,10 +136,10 @@ def emit(kind, **fields):
     print(json.dumps(dict(type=kind, **fields)), flush=True)
 
 emit("session", schema=1, id=session.name, path=str(session), version="0.1.6", resumed=False)
-emit("model_call", turn=1)
+emit("model_call", turn=2 if action == "reject-turn" else 1)
 count = 0
 
-def bash(command):
+def bash(command, *, truncate=False):
     global count
     count += 1
     emit("tool_start", name="bash", args={"command": command})
@@ -153,11 +153,16 @@ def bash(command):
         child = subprocess.run(["bash", "-lc", command], start_new_session=True, text=True,
                                env=dict(os.environ, FREEHAND_SESSION=session.name), stdout=subprocess.PIPE, check=True)
         output = child.stdout
-    emit("tool_end", name="bash", result="truncated" if action.startswith("truncate ") else output)
+    if action != "missing-read-result":
+        if action.startswith("truncate ") or truncate:
+            output_for_model = "truncated"
+        else:
+            output_for_model = "" if action == "lost-read" else output
+        emit("tool_end", name="bash", result=output_for_model)
     return output
 
-def call(tool, **args):
-    return bash("freehand mcp call scope " + tool + " '" + json.dumps(args) + "'")
+def call(tool, *, truncate=False, **args):
+    return bash("freehand mcp call scope " + tool + " '" + json.dumps(args) + "'", truncate=truncate)
 
 summary = "complete " + secret
 if action in ("refresh", "cancel", "logout", "switch"):
@@ -181,8 +186,25 @@ elif action in ("write", "outside") or action.startswith("blocked "):
         assert bash(f"touch {action.split(' ', 1)[1]}").startswith("bash: blocked by hook:")
 elif action == "replace-cli":
     call("save_file", entry="freehand", text="replacement")
-elif action in ("read", "late"):
+elif action in ("read", "late", "lost-read", "missing-read-result"):
     assert "fixture content" in call("inspect_path", entry="input.txt")
+elif action == "empty":
+    for entry in ("empty.txt", "empty-dir"):
+        assert not call("inspect_path", entry=entry).strip()
+elif action.startswith(("patch ", "truncate-patch ")):
+    kind, directory, view = action.split(" ", 2)
+    evidence = Path(directory)
+    assert "evidence text" in call("inspect_path", entry=str(evidence / "page-000001.txt"))
+    assert "input.txt" in call("inspect_path", entry=str(evidence / "changed-paths.txt"))
+    if view == "navigation":
+        first, second, *_ = sorted((evidence / "nav").glob("f*-p*.txt"))
+        assert "change marker" in call("inspect_path", entry=str(first))
+        assert "change marker" in call("inspect_path", entry=str(second), truncate=kind == "truncate-patch")
+    else:
+        patch = str(evidence / "full.diff")
+        assert "change marker" in call("inspect_path", entry=patch, limit=6)
+        assert "change marker" in call("inspect_path", entry=patch, start=7, truncate=kind == "truncate-patch")
+    summary = "Verdict: PASS"
 elif action.startswith(("review ", "truncate ", "alter ")):
     assert set(json.loads(bash("freehand mcp tools scope"))) == {"inspect_path", "history"}
     entry = action.split(" ", 1)[1]
@@ -214,13 +236,36 @@ elif action == "activity":
 elif action == "wrong-model":
     model = "other"
 
-failed = action in ("reject", "late", "activity", "auth", "conflict")
-usage = dict(model_calls=1, tool_calls=count, input_tokens=0 if failed else 42,
+failed = action in ("reject", "reject-cost", "reject-turn", "reject-extra-call", "late", "activity", "auth", "conflict")
+extra_call = action == "reject-extra-call"
+if extra_call:
+    emit("model_call", turn=2)
+usage = dict(model_calls=2 if extra_call else 1, tool_calls=count, input_tokens=0 if failed else 42,
              cached_tokens=0 if failed else 3, cache_write_tokens=0 if failed else 1,
-             output_tokens=0 if failed else 7, cost_usd=0.4)
+             output_tokens=0 if failed else 7, cost_usd=0.4 if not failed or action == "reject-cost" else 0)
 emit("result", status="error" if failed else "done", summary="HTTP 401" if action == "auth" else "HTTP 429" if failed else summary,
      session=str(session), model=model, usage=usage)
 sys.exit(2 if action == "auth" else 1 if failed else 0)
+'''
+
+
+FAKE_CLAUDE = r'''
+import json, os, sys
+
+assert os.environ["ANTHROPIC_API_KEY"] == "fixture-named-key"
+assert os.environ["ANTHROPIC_BASE_URL"] == "https://messages.invalid/tenant/v1/"
+assert not any(name.startswith("AGENT_BOX_FREEHAND_KEY_") for name in os.environ)
+assert not os.environ.get("OPENAI_API_KEY")
+args = sys.argv[1:]
+assert args[args.index("--model") + 1] == "first"
+assert set(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]) == {"scope"}
+assert args[args.index("--tools") + 1] == "" and "--bare" in args
+if sys.stdin.read().strip().endswith("write"):
+    print(json.dumps(dict(type="result", is_error=True, terminal_reason="api_error", api_error_status=429,
+                          num_turns=1, modelUsage={}, result="API Error: 429", usage=dict(
+                              input_tokens=0, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0))))
+    sys.exit(1)
+print(json.dumps(dict(type="result", result="Claude fallback")))
 '''
 
 
@@ -486,6 +531,35 @@ print(pathlib.Path(__file__).parent / "freehand")
             self.assertEqual(self.launch("scout", "read"), "complete <redacted credential>")
         self.assertEqual(spec.api_key, "")
 
+    def test_mixed_named_routes_can_switch_either_way_from_a_freehand_snapshot(self):
+        """Every harness can bind the active connection while receiving only its own credential variable."""
+        claude = self.base / "claude"
+        claude.write_text(f"#!{sys.executable}\n" + FAKE_CLAUDE)
+        claude.chmod(0o700)
+        claude_route = dict(provider="claude", api_provider="team-a", model="first", effort="high")
+        directory = self.base / "rendered"
+        snapshot = directory / "config.json"
+        for first, second in ((ROUTE, claude_route), (claude_route, ROUTE)):
+            with self.subTest(opener=first["provider"]):
+                self.settings.workflow.worker.models = [first, second]
+                runtime.sync_tracker_runtime(self.settings, directory, policy=True, container=False,
+                                             freehand_connection="team-a")
+                self.assertNotIn(SECRET, snapshot.read_text())
+                rendered = config.Config.from_dict(json.loads(snapshot.read_text()))
+                with (patch.object(config, "effective_config", return_value=rendered),
+                      patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot),
+                                              freehand.key_name("team-a"): SECRET})):
+                    selected = workflow.candidates(rendered, "worker", None)
+                    self.assertEqual([selected["provider"], selected["fallbacks"][0]["provider"]],
+                                     [first["provider"], second["provider"]])
+                    reply = workflow.execute(rendered.workflow, selected, "worker", self.repo,
+                                             "reject" if first is ROUTE else "write", assignment=self.route["assignment"])
+                self.assertEqual(reply["route"]["provider"], second["provider"])
+                self.assertEqual(reply["route"]["api_provider"], "team-a")
+                self.assertEqual(reply["failures"][0]["category"], "quota")
+                self.assertEqual(rendered.agents.external_apis["team-a"].api_key, "")
+        self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
+
     def test_scope_denial_invalidates_exit_zero_even_after_a_real_write(self):
         """A plausible answer cannot erase an out-of-grant write."""
         self.assertEqual(self.launch("worker", "write"), "complete <redacted credential>")
@@ -507,6 +581,17 @@ print(pathlib.Path(__file__).parent / "freehand")
         self.assertFalse(marker.exists())
         self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
         self.assertEqual(diagnostics["refused_commands"], 1)
+
+    def test_empty_scoped_reads_require_a_confirmed_tool_result(self):
+        """An empty read is valid when the scope server confirms it, while a lost reply remains fatal."""
+        (self.repo / "empty.txt").touch()
+        (self.repo / "empty-dir").mkdir()
+        self.assertEqual(self.launch("scout", "empty"), "complete <redacted credential>")
+        for action in ("lost-read", "missing-read-result"):
+            with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                self.launch("scout", action)
+            self.assertEqual(caught.exception.category, "denied")
+            self.assertFalse(caught.exception.before_work)
 
     def test_project_wide_worker_cannot_replace_the_verified_mcp_client(self):
         """Even a project-local executable is part of the permission boundary across Bash calls."""
@@ -552,11 +637,15 @@ print(pathlib.Path(__file__).parent / "freehand")
                 self.assertEqual(result["route"]["provider"], second["provider"])
                 self.assertEqual(result["failures"][0]["category"], "quota")
                 self.assertEqual(launch.call_count, 2)
+        def run_only_freehand(candidate, *args, **kwargs):
+            self.assertEqual(candidate["provider"], "freehand", "ambiguous work attempted a fallback")
+            return provider_runner.run(candidate, *args, **kwargs)
+
         for role in ("worker", "scout", "reviewer", "sync"):
             selected = dict(ROUTE, fallbacks=[FALLBACK])
-            for failure in ("late", "malformed"):
+            for failure in ("late", "malformed", "reject-cost", "reject-turn", "reject-extra-call"):
                 with (self.subTest(role=role, failure=failure),
-                      patch.object(workflow, "run", wraps=provider_runner.run) as launch,
+                      patch.object(workflow, "run", side_effect=run_only_freehand) as launch,
                       self.assertRaises(workflow.ProviderFailures)):
                     workflow.execute(policy, selected, role, self.repo, failure, assignment=self.route["assignment"])
                 self.assertEqual(launch.call_count, 1)
@@ -583,6 +672,34 @@ print(pathlib.Path(__file__).parent / "freehand")
             self.assertFalse(caught.exception.before_work)
             self.assertEqual(caught.exception.category, "invalid-report" if action == "forged" else "denied")
             self.assertEqual(page.read_bytes(), data)
+
+    def test_every_patch_reply_needs_delivery_after_the_first_patch_receipt(self):
+        """The aggregate patch marker cannot establish delivery of a later truncated patch slice."""
+        evidence = self.base / "evidence"
+        evidence.mkdir()
+        pages = list(text_delivery.page_files(evidence, b"evidence text", 4096))
+        for name, data in pages:
+            (evidence / name).write_bytes(data)
+        paths = b"M\tinput.txt\n"
+        (evidence / "changed-paths.txt").write_bytes(paths)
+        patch = evidence / "full.diff"
+        patch.write_bytes(b"diff --git a/input.txt b/input.txt\n--- a/input.txt\n+++ b/input.txt\n"
+                          b"@@ -1,200 +1,200 @@\n" + b"-old change marker\n" * 200 + b"+new change marker\n" * 200)
+        boundaries = {"base_commit": "a" * 40, "head_commit": "b" * 40}
+        _, nav = review_navigation.build_review_navigation(evidence, patch, paths, boundaries)
+        reading = text_delivery.required_reads(pages, changes=True)
+        reading.update(nav_checksums_sha256=nav["checksums_sha256"],
+                       nav_scope=f"{boundaries['base_commit']}...{boundaries['head_commit']}")
+        route = dict(ROUTE, assignment={"required_reads": reading})
+        for view in ("raw", "navigation"):
+            with self.subTest(view=view):
+                prompt = str(evidence) + " " + view
+                options = dict(route=route, read_paths=[evidence])
+                self.assertEqual(self.launch("reviewer", "patch " + prompt, **options)["verdict"], "PASS")
+                with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                    self.launch("reviewer", "truncate-patch " + prompt, **options)
+                self.assertEqual(caught.exception.category, "denied")
+                self.assertEqual(caught.exception.diagnostic["exit_code"], 0)
 
     def test_only_the_sync_server_can_read_the_bound_tracker(self):
         """Tracker subprocesses must use their own environment even when Freehand has a connection key."""
@@ -633,6 +750,14 @@ for _ in range(500):
         for command, output, refused, fails in (
                 ("freehand mcp tools scope inspect_path && freehand mcp tools scope save_file", blocked, 1, False),
                 ("pwd; rg -n gate agent_box", blocked, 1, False),
+                ("freehand mcp tools scope | head", blocked, 1, False),
+                ("freehand mcp tools scope ; echo", blocked, 1, False),
+                ("freehand mcp tools scope > file", blocked, 1, False),
+                ("freehand mcp tools scope 2>&1", blocked, 1, False),
+                ("freehand mcp tools scope '{}'", blocked, 1, False),
+                ("freehand mcp tools scope --help", blocked, 1, False),
+                ("freehand mcp tools other > file", blocked, 1, True),
+                ("freehand mcp tools scope history | head", blocked, 1, True),
                 ("freehand mcp tools scope", not_run, 0, False),
                 ("freehand mcp call other read '{}'", blocked, 1, True),
                 ("freehand mcp call scope history '{}'", blocked, 1, True),
@@ -671,6 +796,20 @@ for _ in range(500):
         session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
         usage = dict(input_tokens=0, output_tokens=0, cached_tokens=0, cache_write_tokens=0, tool_calls=0, model_calls=0)
         result = dict(type="result", session=path, model=ROUTE["model"], status="error", summary="", usage=usage)
+        for status, exit_code in (("error", 2), ("stopped_usage_limit", 1)):
+            events = [session, dict(result, status=status)]
+            stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+            with self.subTest(status=status, exit_code=exit_code), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                freehand_result.final_message(stream, exit_code, "", ROUTE["model"], cwd, set(), {})
+            self.assertFalse(caught.exception.before_work)
+
+        quota = dict(result, status="stopped_usage_limit")
+        stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in (session, quota)))
+        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+            freehand_result.final_message(stream, 1, "HTTP 429", ROUTE["model"], cwd, set(), {})
+        self.assertEqual((caught.exception.category, caught.exception.stage), ("quota", "initial-rejection"))
+
+        result["summary"] = "HTTP 401"
         for events in ([result], [session, session, result], [session, result, result],
                        [dict(session, schema=True), result], [dict(session, resumed=True), result],
                        [dict(session, path=str(self.previous)), result], [session, dict(result, session="elsewhere")],

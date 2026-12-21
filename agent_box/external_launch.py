@@ -121,8 +121,9 @@ def connection(config, name, cli):
     spec = config.agents.external_apis.get(name)
     if spec is None or not spec.enabled:
         raise AgentBoxError(f'External provider {name} is missing or disabled; configure External API providers')
+    # A Freehand coordinator's snapshot omits the active connection key for every harness.
+    spec = freehand.keyed_connection(config, name)
     if cli == "freehand":
-        spec = freehand.keyed_connection(config, name)
         endpoint = freehand.external_route(spec)
     else:
         endpoint = getattr(spec, cli)

@@ -60,6 +60,22 @@ class DelegateCommandTests(WorkflowCase):
                             self.assertIn("managed", result["warnings"][0])
                         run.reset_mock()
 
+    def test_delegate_reports_shell_refusals_from_a_completed_freehand_run(self):
+        """The successful delegate response carries the gate count when the runner reports it."""
+        for count in (None, 0, 2):
+            def run(route, *args, diagnostics, **kwargs):
+                self.assertEqual(route["provider"], "freehand")
+                if count is not None:
+                    diagnostics["refused_commands"] = count
+                return ANSWER
+
+            with (self.subTest(count=count), routing_session("claude"),
+                  patch.object(workflow, "run", side_effect=run)):
+                result = self.delegate("scout", "--managed", "--model", "freehand:role-model:high")
+                self.assertEqual(result["response"], ANSWER)
+                self.assertEqual("refused_commands" in result, count is not None)
+                self.assertEqual(result.get("refused_commands"), count)
+
     def test_foreign_task_never_reaches_a_delegate_or_its_summary_scout(self):
         """A readable canonical ID alone does not place that task inside the bound project."""
         self.task.project = "unrelated"
@@ -1337,6 +1353,17 @@ class DelegateContractTests(unittest.TestCase):
         for role in ("worker", "scout", "reviewer"):
             with self.subTest(role=role):
                 self.assertNotIn("pgrep", delegation.profile_instructions(role))
+
+    def test_coordinator_skills_cover_freehand_grants_and_fallback(self):
+        """A Freehand fallback still needs file grants and proof that no work began."""
+        skills = Path(workflow.__file__).parent / "skills"
+        work = (skills / "ab-work/SKILL.md").read_text()
+        review = (skills / "ab-review/SKILL.md").read_text()
+        worker_rule = work.partition("For worker assignments")[2].partition(". ")[0]
+        self.assertIn("Freehand candidate", worker_rule)
+        self.assertIn("--write-path", worker_rule)
+        fallback_rule = review.partition("Lists with Freehand")[2].partition(". ")[0]
+        self.assertIn("only on confirmed unavailability or rejection before work", fallback_rule)
 
     def test_no_execution_backend_carries_a_private_tracker_restriction(self):
         """Symmetry is the point: an env-gated guard would apply to one path only."""

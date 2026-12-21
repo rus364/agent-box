@@ -3675,12 +3675,13 @@ def _delegate(args, root, binding, adapter, config, task):
         except (AgentBoxError, OSError) as exc:
             raise AgentBoxError(f"{exc}\nDo not rerun the {args.role}. Read the archived answer with "
                                 f"less -- {shlex.quote(response_path)}") from exc
+    diagnostics = output["diagnostics"]
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
-            "usage": output["diagnostics"]["usage"], "response_path": response_path,
-            **{key: output["diagnostics"][key] for key in ("provider_tool_issues", "tool_diagnostics")
-               if output["diagnostics"].get(key)},
+            "usage": diagnostics["usage"], "response_path": response_path,
+            **{key: diagnostics[key] for key in ("provider_tool_issues", "tool_diagnostics") if diagnostics.get(key)},
+            **({"refused_commands": diagnostics["refused_commands"]} if "refused_commands" in diagnostics else {}),
             **({"summary": report_summary} if report_summary else {}),
             **({"assignment_summary": brief_summary} if brief_summary else {})}
 

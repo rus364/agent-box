@@ -1709,6 +1709,7 @@ def serve(config, work_fds=()):
     # Decode complete JSON frames from bytes, independently of stdio's locale.
     for line in getattr(sys.stdin, "buffer", sys.stdin):
         delivered = None
+        evidence_read = False
         request = json.loads(line)
         if "id" not in request:
             continue
@@ -1765,6 +1766,7 @@ def serve(config, work_fds=()):
                     track = (name == "inspect_path" and reading is not None and (
                         role == "reviewer" and evidence and target.parent in (paths[0], paths[0] / NAV_DIR)
                         or role == "scout" and config["assignment"].get("pages_only") and target.parent == root))
+                    evidence_read = evidence or track
                     private = Path(config["failed"]).parent
                     with worker_write(failed, root, name, args) if name != "inspect_path" else contextlib.nullcontext():
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
@@ -1811,9 +1813,10 @@ def serve(config, work_fds=()):
             if delivered:
                 record_delivery(*delivered)
             if config.get("freehand") and method == "tools/call":
-                # The CLI's Bash result can truncate the inner MCP response.
-                # Verify the outer delivery of required evidence before acceptance.
-                receipt = [call_digest(name, args), delivered[3] if delivered else None]
+                # The aggregate read marker can already exist even when the CLI truncates this reply.
+                # Empty replies also need evidence to distinguish them from lost output.
+                text = result["content"][0]["text"]
+                receipt = [call_digest(name, args), text if evidence_read or not text.strip() else None]
                 with open_private_file(failed.with_name("freehand-replies"), append=True) as stream:
                     stream.write(json.dumps(receipt).encode() + b"\n")
 
