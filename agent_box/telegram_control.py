@@ -186,6 +186,7 @@ class PendingText:
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
 _RULE = re.compile(r"\s*[─━]{3,}\s*")
 _AGY_LOWER_RULE = re.compile(r"\s*[─━]{3,}(?:\s+ctx \d+%\s+[─━]{2,})?\s*")
+_AGY_TASK = re.compile(r"\s*\S \[\d\d:\d\d:\d\d\] .*")
 _AGY_BUSY_FOOTER = re.compile(r"^\s*esc to cancel\b", re.I)
 _MENU_FOOTER = re.compile(r"enter (?:to )?(?:select|confirm|submit)|esc to (?:cancel|go back)", re.I)
 _ACTIVE_TURN = re.compile(r"\besc(?:ape)?\s+to\s+(?:interrupt|stop)\b|^\s*[✢✳✶✻✽]\s+.+…", re.I | re.M)
@@ -265,7 +266,15 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False):
                 start = upper + 1
         elif int(screen.fields["cursor_y"]) == row:
             start = row
-    area = visible[start:][-8:]
+    area = visible[start:]
+    if agent == "agy" and start is not None:
+        # Running background commands get their own block between the input and the footer.
+        end = 2
+        while end < len(area) and _AGY_TASK.fullmatch(area[end]):
+            end += 1
+        if 2 < end < len(area) and _RULE.fullmatch(area[end]):
+            del area[2:end + 1]
+    area = area[-8:]
     busy_footer = (agent == "agy" and start is not None and upper == row - 1
                    and len(area) in (3, 4) and _AGY_LOWER_RULE.fullmatch(area[1])
                    and _AGY_BUSY_FOOTER.match(area[2]))

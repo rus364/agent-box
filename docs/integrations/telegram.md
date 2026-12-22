@@ -27,7 +27,7 @@ and to a current screen follow the same rules as text to the selected session.
 | Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Queue / send | Permission, question and input notices. Terminal text needs an empty editor between two rules. |
 | Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Queue / send | Local panes need an empty editor. Private Remote Control reports permission and input requests and checks the thread, leaving terminal drafts intact. |
 | MiniMax | `UserPromptSubmit` → top-level `Stop` | Queue / send | Permission notices. Answer dialogs in the terminal and clear drafts before sending. |
-| Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. |
+| Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. A list of running background commands may follow the input. |
 | Freehand | No start hook. `post_turn` reports success or failure, including interruption or full context. | Refuse / send | No dialog notices. The idle prompt, empty placeholder and shortcuts footer must all be visible. |
 
 Only the Claude and Antigravity hooks tell agent-box when background work

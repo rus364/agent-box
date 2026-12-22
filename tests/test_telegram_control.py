@@ -1366,6 +1366,18 @@ class TelegramControlTests(unittest.TestCase):
         """A menu can end with the same shortcut. Only the busy editor may take a queued reply."""
         screen = self.screen(cursor_y="3", cursor_x="2")
         self.assertEqual(control.input_refusal("agy", screen, AGY_BUSY, "hello"), "")
+        # A live pane lists running background commands, whose text is arbitrary.
+        rule = "────────────────────\n"
+        tasks = ("  ● [14:05:51] agent-box workflow delegate 13 --role worker\n"
+                 "  ● [14:06:02] ./allow once.sh\n" + rule)
+        waiting = AGY_BUSY.decode().replace("esc to cancel", tasks + "esc to cancel")
+        for footer in ("esc to cancel", "? for shortcuts"):
+            self.assertEqual(control.input_refusal(
+                "agy", screen, waiting.replace("esc to cancel", footer).encode(), "hello"), "")
+        self.assertEqual(control.input_refusal(
+            "agy", screen, waiting.replace(tasks, "  Permission required\n" + rule).encode(), "hello"), control.DIALOG)
+        self.assertEqual(control.input_refusal(
+            "agy", screen, waiting.replace("> ", "> draft").encode(), "hello"), control.DRAFT)
         for raw, reason in (
             (b"  Continue\n  Exit\n\n>\nesc to cancel", control.DIALOG),
             (AGY_BUSY.replace(b"esc to cancel", b"Enter to select   esc to cancel"), control.DIALOG),
