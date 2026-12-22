@@ -1,4 +1,4 @@
-<!-- BEGIN AGENT-BOX workflow sha256=54e7d90f03492a0c2006388392ae25ae4e21a2d991542055bda291d0a3a9bba3 -->
+<!-- BEGIN AGENT-BOX workflow sha256=97a5559b406956b4ce4c624c19460e742ab65c213df889252dc92acb8454ff77 -->
 Read the tracked task before work; .agent-box.json binds this repository to its tracker project.
 Coordinators: before engineering recommendations, planning, implementation or opening a review round, read `agent-box workflow behavior --role coordinator` and follow its instructions and startup guidance notice. Delegates follow their own role's behavior supplied in the assignment; never load coordinator behavior.
 Use agent-box tracker for task state, progress and dependencies; read related history when context is missing.
