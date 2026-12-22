@@ -15,6 +15,12 @@
   sessions and their workspace boxes to load the updated host service and
   hook handlers. [Agent comparison](docs/integrations/telegram.md#notifications)
 
+- Tracker `ready` and `next` skip closed candidates and share dependency reads.
+  Failed creates and batches report completed work. Jira checks transitions
+  before comments or assignments. Vikunja enforces repository scope, refuses
+  global label deletion and checks imports before writing. Inspect interrupted
+  imports first. Checkpoints without a server are no longer reused.
+
 - With Git worktrees enabled, coordinators now work on unblocked tasks in
   parallel by default. **Workflow → Parallel tasks** (`workflow.parallel_tasks`,
   default 3) sets how many. It is advice and never blocks a command. Inspecting

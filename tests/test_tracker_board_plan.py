@@ -22,6 +22,21 @@ class BoardPlanTests(unittest.TestCase):
         self.instance, self.client = adapter(boards={1: data}, tasks={5: task(5, 1, 10, 102, description="Keep me")})
         self.mapping = dict(zip(STATES, range(100, 105)))
 
+    def test_only_unbound_setup_can_apply_a_plan_outside_the_binding(self):
+        """A saved board plan confirms the changes without granting access to a different project."""
+        plan = self.build()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "board.json"
+            path.write_text(json.dumps(plan))
+            command = ["board", "init", "1", "--plan", str(path), "--apply"]
+            self.instance.binding.project = "9"
+            with self.assertRaisesRegex(TrackerError, "binding"):
+                extensions.run(self.instance, command)
+            self.assertFalse(self.client.writes)
+            self.instance.binding = None
+            extensions.run(self.instance, command)
+            self.assertTrue(self.client.writes)
+
     def build(self):
         return plans.build(self.instance, "1", self.mapping)
 

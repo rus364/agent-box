@@ -26,8 +26,9 @@ class TransportTests(unittest.TestCase):
                 reply.status = status
                 opener = Mock(return_value=reply)
                 client = VikunjaClient("https://tracker.example", "synthetic", opener=opener)
-                tracker = VikunjaAdapter(client.url, client.token, client=client)
-                error = self.diagnostic(cli, lambda: tracker.comment("21", "verified"))
+                tracker = VikunjaAdapter(client.url, client.token, Binding("vikunja", client.url, "1"), client)
+                with patch.object(tracker, "get", return_value=cli.Task("21", "1", "Work")):
+                    error = self.diagnostic(cli, lambda: tracker.comment("21", "verified"))
                 self.assertEqual((error["category"], error["retryable"]), ("unknown-outcome", False))
                 opener.assert_called_once()
 
@@ -69,7 +70,8 @@ class TransportTests(unittest.TestCase):
                 try:
                     client = VikunjaClient(f'http://127.0.0.1:{server.server_port}', 'fixture-secret', timeout=0.1)
                     adapter = VikunjaAdapter(client.url, client.token, Binding('vikunja', client.url, '1'), client)
-                    result = self.diagnostic(cli, lambda: adapter.create('1', 'fixture'))
+                    with patch.object(adapter, "board"):
+                        result = self.diagnostic(cli, lambda: adapter.create('1', 'fixture'))
                     self.assertEqual(received, [{'title': 'fixture', 'description': '', 'priority': 0}])
                     self.assertEqual((result['category'], result['retryable']), ('unknown-outcome', False))
                     self.assertIn('reread', result['error'])

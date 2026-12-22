@@ -119,6 +119,9 @@ An unresolved or ambiguous root still fails the command. The traversal follows
 one hop.
 For unlinked decisions, search by a relevant term with `--include-done`.
 
+- **Ready and next** search open tasks and reuse parent and dependency reads
+  within the command. A transport failure during these checks or a claim
+  stops the command.
 - **Claiming** checks state, dependencies and assignees, then assigns you and
   moves the task to In progress. Outside staging, `state 123 "In progress"`
   runs the same checks and reports `action: claim`. Coordinate when several
@@ -135,6 +138,10 @@ For unlinked decisions, search by a relevant term with `--include-done`.
 - **Priority** is a field, not text: `create --priority N` or
   `update ID --priority N`, with 0 unset, 1 low, 2 medium, 3 high, 4 urgent,
   5 immediate.
+- **Tiers** with conflicting or invalid labels appear as `tier: null` with a
+  `tier_error` on that task. Audit and workflow routing still reject the labels.
+  Use `tier ID N` to repair them. GitHub and Vikunja confirm the new label before
+  removing old tiers and verify the final labels.
 - **Relations** are `parent`, `child`, `blocks`, `blocked-by`, `related` and
   `duplicate`. Only blockers gate work: a blocked task cannot be claimed.
 - **Search** matches one case-insensitive substring of the title or
@@ -152,6 +159,13 @@ There are no automatic retries. Every error carries a `category` and a
 - `conflict`: the task changed since it was read, for example a checklist
   revision that moved because someone commented. Read again, then write.
 
+If `create` returns an error naming a newly created task, inspect that ID
+and finish the missing steps, including any requested tier. Do not create it
+again. For a failed batch, `batch.changed` lists completed changes,
+`batch.unchanged` lists any completed no-ops and `batch.untouched` lists
+IDs still waiting. Inspect `batch.failed` before continuing. It can already
+have a reason comment, an assignment or a write whose reply was lost.
+
 ## Vikunja
 
 **Connection:** the server URL and an API token. A loopback URL is reached
@@ -160,8 +174,9 @@ from the box through `host.containers.internal`.
 **Projects and boards.** A binding names a project ID and may be
 `--recursive`, covering every project under it. A new binding is root only;
 rerunning `setup` without `--recursive` or `--no-recursive` keeps the saved
-scope. With `--recursive` the projects are searched
-together and each resolves its own board. Projects outside the subtree stay
+scope. With `--recursive` the projects are searched together and each resolves
+its own board. `audit --recursive` also checks children of a root-only binding
+without changing write access. Projects outside the subtree stay
 readable and are never changed. Each project needs exactly one Kanban view with
 manually managed buckets named after the five states; the view's done bucket is
 Done. Prepare columns through `ab-setup` or `ab-adopt`: the agent first reads
@@ -215,8 +230,21 @@ subproject of the binding, never the root or a project that still holds tasks.
 and label management, board views and buckets, raw task fields, bulk updates,
 and structured imports of a CSV or JSON plan. Imports, bulk updates and board
 init preview by default and write with `--apply`; the other commands act
-directly. An import only creates tasks; afterwards
-they are maintained in the tracker, not by editing and re-importing the plan.
+directly.
+
+Task writes and provider edits require a binding. Before setup you can create
+projects, prepare boards and use `import plan --create-root` for a new tree.
+With a binding, create projects only under a recursively bound parent.
+Even `projects delete --force` refuses the bound root. Labels are shared
+across projects, so use `labels remove LABEL --task ID` to detach one.
+Global label deletion is refused.
+
+Import checks each project, existing task reference, assignee and bucket before
+writing. Prepare projects and manual boards first for rows naming a bucket.
+A checkpoint belongs to the server, plan and optional `--project` target.
+Older checkpoints without a server are left untouched. Inspect existing tasks
+before continuing an interrupted import. Maintain imported tasks directly
+in the tracker.
 
 **Adopting an existing project.** `ab-adopt` brings a project that already
 holds tasks into the workflow without touching the original: it copies the tree
@@ -294,7 +322,8 @@ above, ignoring case, with one status ID per name shared across issue types.
 Additional statuses read as `Unknown`. Setup reports missing/ambiguous statuses;
 configure workflows in Jira administration before applying the binding. State
 changes require exactly one currently available transition to the requested
-status. Jira permissions, screens and validators still apply. Automatic workflow
+status. Before posting a reason or assigning a claim, the command checks the
+transition for every target. Jira permissions, screens and validators still apply. Automatic workflow
 creation, status renaming and board provisioning are unsupported.
 
 Task creation selects the native `Task` type (or the sole non-subtask type).
@@ -356,7 +385,9 @@ recursive.
   planned.
 - **Relations are GitHub's own:** sub-issues for parent and child,
   issue dependencies for blockers, *relates to*, and *duplicate of* — which
-  closes the issue as a duplicate.
+  closes the issue as a duplicate. This runs the same branch check as
+  `state ... Done --reason`. Both endpoints of `relation` accept the local
+  issue number or `owner/repo#N`, including when removing a link.
 - **Priority** is the board's Priority field with the options Immediate,
   Urgent, High, Medium and Low, highest first. Tier and normalization markers
   are repository labels (`ab:tier:N`, `ab:normalized`).

@@ -67,6 +67,9 @@ the contract is kept and why.
 - **Checklist revisions** are that same task revision, compared client-side
   before `check` writes every named item at once. The revision belongs to the
   whole task, so a journal comment moves it too.
+- **Readiness** uses open search results as a per-call index. Missing links
+  (including closed blockers) need a detail read. Claims reread independently
+  because the readiness snapshot cannot authorize a later write.
 - **Claims** check status, dependencies and assignees, assign the user, move to
   In progress and reread. A local file lock serializes local claims;
   assignment plus column movement is not an atomic distributed lock.
@@ -108,9 +111,11 @@ the contract is kept and why.
   checks it is still empty, and only then deletes it; a refusal unarchives it.
   It takes the move lock so it cannot interleave with a move or a cutover.
 - **Import.** Rows are linked to created tasks only by a local checkpoint,
-  separated by server and target ID; nothing is written into task bodies, and a
-  title already in the target project is refused rather than reused. Plan IDs
-  link rows within one file; existing tasks are referenced by tracker ID.
+  separated by server and optional target ID. A matching title cannot establish
+  identity. Plan IDs link rows within one file. Checkpoint tasks and existing
+  relation endpoints must be in scope. User IDs and manual buckets are resolved
+  before project creation or checkpoint writes, so a named bucket requires
+  an existing board.
 - **Container URLs.** Loopback addresses become `host.containers.internal`. A
   DNS name resolving to the host keeps its URL for TLS and virtual hosting and
   gets a Podman host mapping. Remote URLs stay unchanged.
@@ -179,7 +184,8 @@ the contract is kept and why.
   and overwrite it, so writes are reread with short pauses and a transition a
   late workflow overwrote is written once more.
 - **Duplicates** are a closing reason, so marking one closes the task as Done
-  and moves its card; removing the mark leaves it closed.
+  and moves its card. The CLI checks for unintegrated work before marking a
+  duplicate. Removing the mark leaves the issue closed.
 - Fields and options are read once per process and never persisted: an option
   ID kept in the repository would outlive the option.
 

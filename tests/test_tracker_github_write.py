@@ -102,6 +102,21 @@ class LifecycleWriteTests(unittest.TestCase):
         with self.assertRaisesRegex(TrackerError, "not confirmed"):
             tracker.set_state(tracker.get("1"), "In review")
 
+    def test_claim_does_not_repeat_a_state_write_after_a_transport_failure(self):
+        """A lost confirmation cannot establish a late board workflow overwrote the claim."""
+        tracker, client = writable([issue(1, status="Ready")])
+        confirm = tracker.confirm
+
+        def interrupted(task_id, check, message):
+            if "State transition" in message:
+                raise TrackerError("offline", "transport", True)
+            return confirm(task_id, check, message)
+
+        with patch.object(tracker, "confirm", side_effect=interrupted), self.assertRaises(TrackerError) as caught:
+            claim(tracker, "1")
+        self.assertEqual(caught.exception.category, "transport")
+        self.assertEqual(client.writes.count("SetField"), 1)
+
     def test_claim_assigns_the_token_user_and_starts_work(self):
         tracker, client = writable([issue(1, status="Ready")])
         task, started = claim(tracker, "1")
@@ -203,11 +218,44 @@ class FieldWriteTests(unittest.TestCase):
             tracker.create("octo/2", "Lost")
         self.assertEqual(raised.exception.category, "unknown-outcome")
 
+    def test_create_with_no_returned_issue_number_is_an_unknown_outcome(self):
+        """A successful mutation with an unreadable issue cannot authorize a second creation."""
+        tracker, client = writable([])
+        with patch.object(client, "op_CreateIssue", return_value={"createIssue": None}), \
+                self.assertRaises(TrackerError) as caught:
+            tracker.create("octo/2", "New")
+        self.assertEqual((caught.exception.category, caught.exception.retryable), ("unknown-outcome", False))
+        self.assertEqual(client.writes, ["CreateIssue"])
+
     def test_create_with_an_unwritable_parent_creates_nothing(self):
         tracker, client = writable([issue(1, repo="other/lib", status="Ready")])
         with self.assertRaises(TrackerError):
             tracker.create("octo/2", "Child", parent="other/lib#1")
         self.assertEqual(client.writes, [])
+
+    def test_failed_tier_attachment_preserves_the_previous_label(self):
+        """A failed or silently ignored add must not leave the task untiered."""
+        for failed in (True, False):
+            tracker, client = writable([issue(1, status="Ready", labels=["ab:tier:1"])],
+                                       labels=["ab:tier:1"], fail=["AddLabels"] if failed else [])
+            with self.subTest(failed=failed), patch.object(client, "op_AddLabels", return_value={}), \
+                    self.assertRaises(TrackerError):
+                tracker.set_tier("1", 2)
+            self.assertEqual(tracker.get("1").labels, ["ab:tier:1"])
+            self.assertNotIn("RemoveLabels", client.writes)
+
+    def test_tier_verification_detects_another_concurrent_tier(self):
+        """Checking only the removed label misses a third tier attached during the change."""
+        tracker, client = writable([issue(1, status="Ready", labels=["ab:tier:1"])], labels=["ab:tier:1"])
+        remove = client.op_RemoveLabels
+
+        def race(**values):
+            result = remove(**values)
+            raw(client, 1)["labels"].append("ab:tier:3")
+            return result
+
+        with patch.object(client, "op_RemoveLabels", side_effect=race), self.assertRaises(TrackerError):
+            tracker.set_tier("1", 2)
 
     def test_tier_and_normalized_labels_replace_only_their_own(self):
         tracker, client = writable([issue(1, status="Ready", labels=["bug", "ab:tier:1"])], labels=["bug", "ab:tier:1"])
@@ -219,6 +267,34 @@ class FieldWriteTests(unittest.TestCase):
 class RelationWriteTests(unittest.TestCase):
     def setUp(self):
         self.tracker, self.client = writable([issue(n, status="Ready") for n in range(1, 5)])
+
+    def test_local_issue_spellings_share_one_relation_and_cannot_link_to_self(self):
+        """Both endpoints must compare as canonical IDs for removal, confirmation and cycle checks."""
+        for kind in ("parent", "child", "blocks", "blocked-by", "related", "duplicate"):
+            with self.subTest(kind=kind):
+                self.tracker.relate(" 001 ", kind, "OCTO/App#02")
+                self.assertTrue(self.tracker.related_to("1", kind, "2"))
+                self.tracker.relate("octo/app#1", kind, " 002 ", remove=True)
+                self.assertFalse(self.tracker.related_to("1", kind, "2"))
+        before = list(self.client.writes)
+        with self.assertRaisesRegex(TrackerError, "Invalid relation"):
+            self.tracker.relate("3", "related", "octo/app#03")
+        self.assertEqual(self.client.writes, before)
+
+    def test_duplicate_closure_checks_unintegrated_work_before_writing(self):
+        """The GitHub closing reason must obey the same branch check as Done."""
+        from agent_box.tracker import cli
+
+        args = cli.parser().parse_args(["relation", "1", "duplicate", "2"])
+        with patch.object(cli, "context", return_value=(self.tracker, self.tracker.binding, "/repo")), \
+                patch.object(cli, "unintegrated", return_value="unmerged commits") as check:
+            with self.assertRaisesRegex(TrackerError, "unmerged commits"):
+                cli.dispatch(args)
+            self.assertEqual(self.client.writes, [])
+            self.tracker.relate("1", "duplicate", "2")
+            args.remove = True
+            cli.dispatch(args)
+            check.assert_called_once()
 
     def test_every_kind_is_added_and_removed_natively(self):
         cases = [("parent", lambda: self.tracker.get("1").parent == "2"),

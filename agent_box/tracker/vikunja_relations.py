@@ -65,8 +65,8 @@ def preserve(adapter, relations, apply=False):
                 if not reason and apply:
                     try:
                         if kind == "blocked":
-                            # The regular adapter owns dependency cycle checks.
-                            adapter.relate(target, "blocked-by", other)
+                            # The receipt authorizes this staging edge across the normal binding boundary.
+                            adapter._relate(current, "blocked-by", other)
                         else:
                             client.post(f"/tasks/{target}/relations",
                                         {"other_task_id": int(other), "relation_kind": kind})
@@ -86,7 +86,7 @@ def preserve(adapter, relations, apply=False):
                        f"{resolution_options(kind)}")
             try:
                 if not any((comment.get("comment") or "").strip() == message for comment in adapter.comments(target)):
-                    adapter.comment(target, message)
+                    adapter._post_comment(target, message)
             except TrackerError as exc:
                 row["comment_warning"] = str(exc)
                 client.get(f"/tasks/{target}")

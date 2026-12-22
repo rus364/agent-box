@@ -5,7 +5,8 @@ import re
 from urllib.parse import urlsplit
 
 from .core import (NORMALIZED_LABEL, AmbiguousReference, InvalidTaskReference, Task, TrackerError, STATES,
-                   check_journal_task, confirmed_comment, neighbor_lifecycle, root_task, write_preflight)
+                   after_write, check_journal_task, confirmed_comment, neighbor_lifecycle, root_task, write_batch,
+                   write_preflight)
 from . import vikunja_api as api
 
 
@@ -33,12 +34,31 @@ class VikunjaAdapter:
         if self._scope is None:
             if not self.binding:
                 self._scope = frozenset()
+            elif not str(self.binding.project).isdigit() or int(self.binding.project) <= 0:
+                raise TrackerError("A Vikunja binding needs a positive project ID", "configuration")
             elif self.binding.recursive:
                 self._scope = frozenset(str(ident) for ident in
                                         api.descendants(self.projects(), int(self.binding.project)))
             else:
                 self._scope = frozenset({str(self.binding.project)})
         return self._scope
+
+    def require_project(self, project):
+        if not self.binding:
+            raise TrackerError("This write needs a repository binding. Run ab-setup first", "configuration")
+        if str(project) not in self.projects_in_scope():
+            raise TrackerError(f"Project {project} is outside the repository binding", "conflict")
+
+    def require_subproject(self, project):
+        self.require_project(project)
+        if int(project) == int(self.binding.project):
+            raise TrackerError(f"Project {project} is the root of the binding. Only a subproject can be deleted",
+                               "conflict")
+
+    def writable(self, task_id):
+        raw = self.client.get(f"/tasks/{int(task_id)}")
+        self.require_project(raw["project_id"])
+        return raw
 
     def lifecycle(self, project, view=None):
         """The project's own board, its columns, and what they mean.
@@ -171,11 +191,7 @@ class VikunjaAdapter:
         """
         target = self.project(project)
         ident = str(target["id"])
-        if ident not in self.projects_in_scope():
-            raise TrackerError(f"Project {ident} is outside the repository binding", "conflict")
-        if ident == str(self.binding.project):
-            raise TrackerError(f"Project {ident} is the root of the binding; only a subproject can be deleted",
-                               "conflict")
+        self.require_subproject(ident)
 
         def check_empty():
             children = [p["id"] for p in self.projects() if p["parent"] == ident]
@@ -398,6 +414,7 @@ class VikunjaAdapter:
     def update(self, task, fields):
         with write_preflight():
             current = self.get(task.id)
+            self.require_project(current.project)
             if current != task:
                 raise TrackerError("Task changed; reread before updating", "conflict")
             fields = dict(fields)
@@ -411,6 +428,7 @@ class VikunjaAdapter:
         if assignments is not None:
             # Assignments have their own endpoint; never mistake a task PATCH for a claim.
             current = self.get(task.id)
+            self.require_project(current.project)
             if current.assignees != task.assignees:
                 raise TrackerError("Assignment changed; reread before updating", "conflict")
             self.client.put(f"/tasks/{task.id}/assignees/bulk",
@@ -423,6 +441,8 @@ class VikunjaAdapter:
             raise TrackerError(f"Unknown lifecycle state: {state}")
         if task.project not in self.projects_in_scope():
             raise TrackerError("Changing state requires a task inside the bound project subtree")
+        if str(self.writable(task.id)["project_id"]) != task.project:
+            raise TrackerError(f"Task {task.id} changed projects before the move", "conflict")
         resolved = self.board(task.project)
         bucket = api.resolve_bucket(resolved["buckets"], resolved["states"][state])
         api.place_in_bucket(self.client, task.project, resolved["view"], bucket, task.id)
@@ -493,20 +513,18 @@ class VikunjaAdapter:
         if len(order) != len(found):
             raise TrackerError("Parent relation cycle", "conflict")
         before = {task.id: self._move_fingerprint(task) for task in moving}
-        moved = []
-        for task in order:
+
+        def move_one(task):
             if task.project == target:
-                if task.id not in pending:
-                    continue
                 recorded = pending[task.id]
                 after = self.set_state(task, recorded["state"])
                 del pending[task.id]
                 checkpoint(pending)
                 self._check_moved(after, recorded["fingerprint"])
-                moved.append({**after.to_dict(full=False), "previous_number": recorded["number"]})
-                continue
+                return {**after.to_dict(full=False), "previous_number": recorded["number"]}
             current = self.get(task.id)
-            if self._move_fingerprint(current) != before[task.id] or current.state != task.state:
+            if (current.project != task.project or current.state != task.state
+                    or self._move_fingerprint(current) != before[task.id]):
                 raise TrackerError(f"Task {task.id} changed while moving; reread and rerun", "conflict")
             pending[task.id] = {"state": task.state, "number": task.number, "fingerprint": before[task.id]}
             checkpoint(pending)
@@ -520,8 +538,9 @@ class VikunjaAdapter:
             del pending[task.id]
             checkpoint(pending)
             self._check_moved(after, before[task.id])
-            moved.append({**after.to_dict(full=False), "previous_number": task.number})
-        return moved
+            return {**after.to_dict(full=False), "previous_number": task.number}
+
+        return write_batch({task.id: task for task in order if task.project != target or task.id in pending}, move_one)
 
     def _move_fingerprint(self, task):
         """What a move must leave untouched; the visible number and column may change.
@@ -542,6 +561,8 @@ class VikunjaAdapter:
                                "assignees while moving; inspect it in the tracker", "conflict")
 
     def create(self, project, title, description="", parent=None, priority=0):
+        self.require_project(project)
+        self.board(project)
         if parent:
             parent_task = self.get(parent)
             if parent_task.project != str(project):
@@ -549,10 +570,17 @@ class VikunjaAdapter:
             root_task(parent_task, self.get)
         raw = self.client.post(f"/projects/{int(project)}/tasks?format=markdown",
                                {"title": title, "description": description, "priority": priority})
-        task = self.get(str(raw["id"]))
-        if parent:
-            self.relate(task.id, "parent", parent)
-        return self.set_state(self.get(task.id), "Backlog") if task.project in self.projects_in_scope() else self.get(task.id)
+        ident = raw.get("id") if isinstance(raw, dict) else None
+        if type(ident) is not int or ident <= 0:
+            raise TrackerError("Create returned no valid task ID. Search by title with --include-done "
+                               "before repeating the write", "unknown-outcome")
+        with after_write(f"Created Vikunja task {ident}. Do not create it again. Check its parent and state."):
+            task = self.get(str(ident))
+            if task.project != str(project):
+                raise TrackerError("New task is outside the selected project", "conflict")
+            if parent:
+                task = self.relate(task.id, "parent", parent_task.id)
+            return self.set_state(task, "Backlog")
 
     def comments(self, task_id):
         return self.client.paginate(f"/tasks/{int(task_id)}/comments", {"format": "markdown"})
@@ -561,16 +589,26 @@ class VikunjaAdapter:
         with write_preflight():
             if not text.strip():
                 raise TrackerError("Comment must not be empty")
-            hints = check_journal_task(self.get(task_id), expected) if expected is not None else {}
+            task = self.get(task_id)
+            self.require_project(task.project)
+            hints = check_journal_task(task, expected)
+        return {**self._post_comment(task.id, text), **hints}
+
+    def _post_comment(self, task_id, text):
         result = self.client.post(f"/tasks/{int(task_id)}/comments?format=markdown", {"comment": text})
-        return {**confirmed_comment(result), **hints}
+        return confirmed_comment(result)
 
     def relate(self, task_id, kind, other, remove=False):
+        self.writable(other)
+        raw = self.writable(task_id)
+        return self._relate(raw, kind, str(int(other)), remove)
+
+    def _relate(self, raw, kind, other, remove=False):
+        task_id = str(raw["id"])
         mapping = api.TASK_RELATION_KINDS
         if kind not in mapping or str(task_id) == str(other):
             raise TrackerError("Invalid relation")
         relation = mapping[kind]
-        raw = self.client.get(f"/tasks/{int(task_id)}")
         present = str(other) in {str(t["id"]) for t in (raw.get("related_tasks") or {}).get(relation, [])}
         if present == (not remove):
             return self.get(task_id)
@@ -605,24 +643,29 @@ class VikunjaAdapter:
     def set_tier(self, task_id, tier):
         if tier not in (1, 2, 3):
             raise TrackerError("Task tier must be 1, 2, or 3")
-        raw = self.client.get(f"/tasks/{int(task_id)}")
+        raw = self.writable(task_id)
         title = f"ab:tier:{tier}"
         labels = self.client.paginate("/labels", {"q": title})
         exact = [label for label in labels if label["title"] == title]
         if len(exact) > 1:
             raise TrackerError(f"Ambiguous label: {title}", "conflict")
-        for label in raw.get("labels") or []:
-            if label["title"].startswith("ab:tier:") and label["title"] != title:
-                self.client.delete(f"/tasks/{int(task_id)}/labels/{label['id']}")
+        attached = raw.get("labels") or []
+        obsolete = [label for label in attached if label["title"].startswith("ab:tier:") and label["title"] != title]
         label = exact[0] if exact else self.client.post("/labels", {"title": title})
-        if not any(old["id"] == label["id"] for old in raw.get("labels") or []):
+        if not any(old["id"] == label["id"] for old in attached):
             api.attach_label(self.client, task_id, label["id"])
-        return self.get(task_id)
-
+            if obsolete and not any(row["id"] == label["id"] for row in self.writable(task_id).get("labels") or []):
+                raise TrackerError("Tier attachment was not confirmed", "conflict")
+        for old in obsolete:
+            self.client.delete(f"/tasks/{int(task_id)}/labels/{old['id']}")
+        task = self.get(task_id)
+        if [name for name in task.labels if name.startswith("ab:tier:")] != [title]:
+            raise TrackerError("Tier change was not confirmed", "conflict")
+        return task
 
     def set_normalized(self, task_id, normalized=True):
         """The marker records completed processing, independently of task readiness."""
-        raw = self.client.get(f"/tasks/{int(task_id)}")
+        raw = self.writable(task_id)
         attached = [label for label in raw.get("labels") or [] if label["title"] == NORMALIZED_LABEL]
         if normalized and not attached:
             labels = self.client.paginate("/labels", {"q": NORMALIZED_LABEL})

@@ -167,6 +167,22 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual((raised.exception.category, raised.exception.retryable), ("transport", True))
         self.assertEqual(self.client.writes, [])
 
+    def test_reason_already_recorded_counts_as_a_change_even_when_state_was_done(self):
+        """A reason can be the only change on a closed card and must not be posted again."""
+        self.client.tasks[5]["done"] = True
+        comment = self.adapter.comment
+
+        def interrupt(ident, message):
+            if ident == "8":
+                raise TrackerError("lost reply", "unknown-outcome")
+            return comment(ident, message)
+
+        with patch.object(self.adapter, "comment", side_effect=interrupt), \
+                patch.object(cli, "unintegrated", return_value=None), self.assertRaises(TrackerError) as caught:
+            self.run_cli("state", "5", "8", "Done", "--reason", "Cancelled")
+        self.assertEqual(cli.error_detail(caught.exception)["batch"]["changed"], ["5"])
+        self.assertEqual(len(self.client.journal[5]), 1)
+
     def test_the_reason_reaches_the_journal_before_the_task_closes(self):
         """A task closed without the reason it was closed for defeats the whole command."""
         with self.assertRaisesRegex(TrackerError, "must say something"):
@@ -273,6 +289,91 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(TrackerError, "inside the repository binding"):
             self.run_cli("create", "--project", "9", "--title", "Outside", "--description-file", "/dev/null")
         self.assertEqual(self.client.writes, [])
+
+    def test_vikunja_adapter_checks_both_endpoints_and_requires_a_binding_for_writes(self):
+        """Canonical IDs read outside the binding cannot authorize edits via an adapter caller."""
+        for binding, ident in ((None, "5"), (self.binding, "7")):
+            adapter = VikunjaAdapter(self.client.url, "token", binding, self.client)
+            found = adapter.get(ident)
+            for write in (lambda: adapter.update(found, {"title": "Changed"}),
+                          lambda: adapter.comment(ident, "Comment"),
+                          lambda: adapter.create(found.project, "New task"),
+                          lambda: adapter.set_normalized(ident),
+                          lambda: adapter.set_tier(ident, 2),
+                          lambda: adapter.relate("8", "related", ident),
+                          lambda: adapter.relate(ident, "related", "8")):
+                with self.subTest(ident=ident, line=write.__code__.co_firstlineno):
+                    with self.assertRaisesRegex(TrackerError, "binding"):
+                        write()
+                    self.assertFalse(self.client.writes)
+
+    def test_a_moved_task_cannot_be_written_using_a_stale_project(self):
+        """A card that left the project since selection is no longer writable."""
+        selected = self.adapter.get("5")
+        self.client.tasks[5]["project_id"] = 9
+        with self.assertRaisesRegex(TrackerError, "binding"):
+            self.adapter.set_state(selected, "Ready")
+        self.assertFalse(self.client.writes)
+
+    def test_zero_is_not_a_recursive_project_binding(self):
+        """The parent ID for every root must never grant access to every project."""
+        self.binding.project = "0"
+        with self.assertRaisesRegex(TrackerError, "binding"):
+            extensions.run(self.adapter, ["projects", "delete", "9", "--force"])
+        self.assertFalse(self.client.writes)
+
+    def test_provider_writes_cannot_bypass_the_binding_or_delete_its_root(self):
+        """Neither a raw task field nor a destructive provider flag expands repository scope."""
+        fields = self.root / "fields.json"
+        fields.write_text('{"percent_done": 0.5}')
+        for command in (["projects", "delete", "Root", "--force"],
+                        ["projects", "delete", "9", "--force"],
+                        ["projects", "update", "Outside", "--title", "New"],
+                        ["projects", "create", "--parent", "9", "--title", "New"],
+                        ["projects", "create", "--title", "New root"],
+                        ["board", "move", "9", "--task", "7", "--bucket", "901"],
+                        ["labels", "add", "keep", "--task", "7"],
+                        ["labels", "remove", "keep", "--task", "7"],
+                        ["labels", "delete", "keep", "--force"],
+                        ["task-fields", "7", "--file", str(fields)],
+                        ["delete-task", "7", "--force"]):
+            with self.subTest(command=command), self.assertRaisesRegex(TrackerError, "binding"):
+                extensions.run(self.adapter, command)
+        self.assertFalse(self.client.writes)
+        self.assertEqual(extensions.run(self.adapter, ["task-fields", "8", "--file", str(fields)])["id"], "8")
+
+    def test_unbound_provider_allows_setup_but_not_existing_task_edits(self):
+        """Board preparation and project creation have to work before setup can save a binding."""
+        adapter = VikunjaAdapter(self.client.url, "token", client=self.client)
+        with self.assertRaisesRegex(TrackerError, "binding"):
+            extensions.run(adapter, ["labels", "add", "keep", "--task", "5"])
+        self.assertFalse(self.client.writes)
+        with patch.object(self.client, "post", return_value={"id": 21}):
+            self.assertEqual(extensions.run(adapter, ["projects", "create", "--title", "New"])["id"], 21)
+        self.assertEqual(extensions.run(adapter, ["board", "init", "1"])[0]["project"], "1")
+
+    def test_provider_bulk_failure_reports_completed_and_pending_patches(self):
+        """A failed PATCH leaves later targets untouched even if its own outcome is uncertain."""
+        client = NativeClient()
+        client.tasks[8] = task(8, 2, 20, 200)
+        adapter = VikunjaAdapter(client.url, "token", self.binding, client)
+        path = self.root / "bulk.json"
+        path.write_text(json.dumps([{"task": key, "changes": {"priority": 4}} for key in (5, 6, 8)]))
+        with patch.object(client, "patch", side_effect=[{}, TrackerError("lost", "unknown-outcome")]), \
+                self.assertRaises(TrackerError) as caught:
+            extensions.run(adapter, ["bulk-update", str(path), "--apply"])
+        self.assertEqual(cli.error_detail(caught.exception)["batch"],
+                         {"changed": ["5"], "failed": "6", "untouched": ["8"]})
+
+    def test_bulk_update_checks_every_project_before_first_patch(self):
+        """A late outside row cannot leave earlier rows edited."""
+        client = NativeClient()
+        adapter = VikunjaAdapter(client.url, "token", self.binding, client)
+        path = self.root / "bulk.json"
+        path.write_text(json.dumps([{"task": key, "changes": {"priority": 4}} for key in (5, 7)]))
+        with self.assertRaisesRegex(TrackerError, "binding"):
+            extensions.run(adapter, ["bulk-update", str(path), "--apply"])
+        self.assertFalse(client.writes)
 
     def test_completed_tasks_are_marked_processed_in_one_call(self):
         """A Done task has nothing left to normalize, so a pass should not read each one."""
@@ -393,8 +494,10 @@ class MoveTests(unittest.TestCase):
                 raise TrackerError('lost connection', 'transport', retryable=True)
             return original(path, body, markdown)
 
-        with patch.object(self.client, 'patch', interrupted), self.assertRaises(TrackerError):
+        with patch.object(self.client, 'patch', interrupted), self.assertRaises(TrackerError) as caught:
             self.run_cli('move', '21', '--project', '2')
+        self.assertEqual(cli.error_detail(caught.exception)["batch"],
+                         {"changed": ["21", "22"], "failed": "24", "untouched": ["23"]})
         self.client.writes.clear()
         moved = self.run_cli('move', '21', '--project', '2')
         self.assertEqual([(row['id'], row['state']) for row in moved], [('24', 'In review'), ('23', 'Done')])

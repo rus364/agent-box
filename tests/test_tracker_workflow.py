@@ -72,6 +72,37 @@ class TrackerWorkflowTests(unittest.TestCase):
             self.assertEqual((row["action"], row["state"], row["assignees"]), ("claim", "In progress", ["7"]))
             adapter.update.assert_called_once_with(ready, {"assignees": ["7"]})
 
+    def test_partial_batches_distinguish_completed_failed_and_untouched_tasks(self):
+        """A failed confirmation can follow a comment or assignment on the failed task itself."""
+        from agent_box import workflow_state
+        from agent_box.tracker import cli
+
+        tasks = {key: cli.Task(key, BINDING.project, "Work", state="Ready") for key in ("1", "2", "3")}
+        for command, effect in ((["state", "1", "2", "3", "Done", "--reason", "Cancelled"], "comment"),
+                                (["state", "1", "2", "3", "In progress"], "assigned"),
+                                (["normalized", "1", "2", "3"], "")):
+            adapter = Mock()
+            adapter.get.side_effect = tasks.__getitem__
+            adapter.identity.return_value = {"id": 7}
+            adapter.subtree.return_value = [BINDING.project]
+            adapter.update.side_effect = lambda current, fields: replace(current, **fields)
+            failure = cli.TrackerError("lost reply", "unknown-outcome")
+            if effect:
+                adapter.set_state.side_effect = [replace(tasks["1"], state=command[4], assignees=["7"]), failure]
+            adapter.set_normalized.side_effect = [replace(tasks["1"], labels=["ab:normalized"]), failure]
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(cli, "context", return_value=(adapter, BINDING, Path(tmp))), \
+                    patch.object(cli, "unintegrated", return_value=None), \
+                    patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"):
+                with self.assertRaises(cli.TrackerError) as caught:
+                    cli.dispatch(cli.parser().parse_args(command))
+                detail = cli.error_detail(caught.exception)
+                self.assertEqual(detail["category"], "unknown-outcome")
+                self.assertFalse(detail["retryable"])
+                self.assertEqual(detail["batch"], {"changed": ["1"], "failed": "2", "untouched": ["3"]})
+                if effect:
+                    self.assertIn(effect, detail["error"].lower())
+
     def test_active_work_without_sole_ownership_never_suggests_resume(self):
         """Resuming cannot take over an unassigned task or another user's work."""
         core = self.core()
@@ -392,6 +423,43 @@ class TrackerWorkflowTests(unittest.TestCase):
         self.assertTrue(c.blocking_reasons(tasks["5"], tasks.__getitem__))
         tasks["1"].state = "Done"
         self.assertEqual(c.blocking_reasons(tasks["5"], tasks.__getitem__), [])
+
+    def test_parent_and_blocker_outages_are_transport_failures_for_ready_next_and_claim(self):
+        """An unreachable dependency says nothing about eligibility or ownership."""
+        from agent_box import workflow_state
+        from agent_box.tracker import cli
+
+        for links in ({"parent": "2"}, {"blockers": ["2"]}):
+            task = cli.Task("1", BINDING.project, "Work", state="Ready", **links)
+            adapter = Mock()
+            adapter.identity.return_value = {"id": 7}
+            adapter.subtree.return_value = [BINDING.project]
+            adapter.search.return_value = [task]
+
+            def read(ident):
+                if ident == "1":
+                    return task
+                raise cli.TrackerError("offline", "transport", True)
+
+            adapter.get.side_effect = read
+            with tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(cli, "context", return_value=(adapter, BINDING, Path(tmp))), \
+                    patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"):
+                for command in (["ready"], ["next"], ["claim", "1"]):
+                    with self.subTest(command=command, links=links), self.assertRaises(cli.TrackerError) as caught:
+                        cli.dispatch(cli.parser().parse_args(command))
+                    self.assertEqual((caught.exception.category, caught.exception.retryable), ("transport", True))
+            adapter.update.assert_not_called()
+
+    def test_missing_parent_and_blocker_are_read_once_per_selection(self):
+        """Unavailable links still block every sibling without repeated requests."""
+        c = self.core()
+        tasks = [c.Task(str(index), "p", "Work", state="Ready", **links)
+                 for index, links in enumerate(({"parent": "p"}, {"parent": "p"},
+                                                {"blockers": ["b"]}, {"blockers": ["b"]}))]
+        get = Mock(side_effect=c.TrackerError("gone", "not-found"))
+        self.assertEqual(c.ready_tasks(tasks, get), [])
+        self.assertEqual([call.args[0] for call in get.call_args_list], ["p", "b"])
 
     def test_unknown_dependency_and_cycles_are_not_ready(self):
         c = self.core()

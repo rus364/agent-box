@@ -19,6 +19,7 @@ from pathlib import Path
 
 
 from ..paths import WORKFLOW_STATE
+from ..repo_binding import server_identity
 from .core import TrackerError
 
 API_PREFIX = "/api/v2"
@@ -857,13 +858,17 @@ def resolve_bucket(buckets, reference, missing=NotFound):
     return matches[0]
 
 
-def place_in_bucket(client, project_id, view, bucket, task_id):
-    """PUT the task into the bucket. Idempotent server-side; callers skip no-op moves."""
+def require_manual_buckets(view):
     if view.get("bucket_configuration_mode") == "filter":
         raise VikunjaError(
             f"kanban view {_view_label(view)} builds its buckets from filters; "
             f"a card moves there by changing the task fields the filters match, not by hand"
         )
+
+
+def place_in_bucket(client, project_id, view, bucket, task_id):
+    """PUT the task into the bucket. Idempotent server-side; callers skip no-op moves."""
+    require_manual_buckets(view)
     return client.put(
         f"/projects/{int(project_id)}/views/{int(view['id'])}"
         f"/buckets/{int(bucket['id'])}/tasks",
@@ -1094,16 +1099,16 @@ def _state_path(plan, state_dir):
 
 
 class Importer:
-    def __init__(self, client, plan, state_dir=DEFAULT_STATE_DIR, allow_create_root=False, project=None):
+    def __init__(self, client, plan, state_dir=DEFAULT_STATE_DIR, allow_create_root=False, project=None, *, server=None):
         self.client = client
         self.plan = plan
         self.project = str(ProjectIndex(projects_from_client(client)).resolve(project)["id"]) if project is not None else None
-        if self.project is not None:
-            if allow_create_root:
-                raise ImportConflict("--project selects an existing root; do not combine it with --create-root")
-            scope = hashlib.sha256((client.url + "|" + self.project).encode()).hexdigest()
-            state_dir = Path(state_dir) / scope
-        self.state = ImportState(_state_path(plan, state_dir), plan.digest)
+        if self.project is not None and allow_create_root:
+            raise ImportConflict("--project selects an existing root; do not combine it with --create-root")
+        # Transport can use a container alias. The binding identifies the same instance on both sides.
+        identity = server_identity(server or client.url) + "|" + (self.project or "")
+        scope = hashlib.sha256(identity.encode()).hexdigest()
+        self.state = ImportState(_state_path(plan, Path(state_dir) / scope), plan.digest)
         self.allow_create_root = allow_create_root
         self._kanban_cache = {}
 
@@ -1113,21 +1118,47 @@ class Importer:
             for plan_id, value in self.state.data["tasks"].items()
         }
 
-    def dry_run(self):
+    def _prepare(self, scope=None, recursive=False):
         inventory = import_inventory(self.client, self.plan, self.project)
-        state_task_ids = self._state_task_ids()
-        return summarize_actions(build_import_actions(
-            self.plan, inventory, not self.allow_create_root, state_task_ids=state_task_ids,
-        ))
-
-    def apply(self):
-        inventory = import_inventory(self.client, self.plan, self.project)
-        state_task_ids = self._state_task_ids()
+        if scope is not None:
+            # Both checkpoint rows and native dependency IDs can become write targets.
+            inventory.tasks = [task for task in inventory.tasks if str(task["project_id"]) in scope]
         actions = build_import_actions(
-            self.plan, inventory, not self.allow_create_root, state_task_ids=state_task_ids,
+            self.plan, inventory, not self.allow_create_root, state_task_ids=self._state_task_ids(),
         )
-        projects = ProjectIndex(inventory.projects)
-        path_to_id = {projects.path_for(p): int(p["id"]) for p in inventory.projects}
+        path_to_id = {}
+        for action in actions:
+            if action.entity != "project":
+                continue
+            if action.kind == "reuse":
+                ident = int(action.details["id"])
+                if scope is not None and str(ident) not in scope:
+                    raise ImportConflict(f"Project {ident} is outside the repository binding", "conflict")
+                path_to_id[action.key] = ident
+            elif scope and (not recursive or not action.details["parent_path"]):
+                raise ImportConflict("New projects must be children inside a recursive binding", "conflict")
+
+        users, placements = {}, {}
+        self._kanban_cache.clear()
+        for task in self.plan.tasks:
+            for name in task.assignees or ():
+                if name not in users:
+                    users[name] = self._resolve_user(name)
+            if task.bucket:
+                project_id = path_to_id.get(task.project_path)
+                if project_id is None:
+                    raise ImportConflict(f"Prepare project {task.project_path!r} before importing into a named bucket")
+                view, buckets = self._kanban(project_id)
+                require_manual_buckets(view)
+                bucket = resolve_bucket(buckets, task.bucket, missing=ImportConflict)
+                placements[task.plan_id] = (project_id, view, bucket)
+        return inventory, actions, path_to_id, users, placements
+
+    def dry_run(self):
+        return summarize_actions(self._prepare()[1])
+
+    def apply(self, *, scope=None, recursive=False):
+        inventory, actions, path_to_id, users, placements = self._prepare(scope, recursive)
         report = {"projects_created": 0, "projects_reused": 0, "tasks_created": 0,
                   "tasks_reused": 0, "labels_created": 0,
                   "labels_reused": 0, "relations_created": 0, "relations_reused": 0,
@@ -1139,7 +1170,8 @@ class Importer:
                 project_id = int(action.details["id"])
                 report["projects_reused"] += 1
             else:
-                parent_id = path_to_id.get(action.details["parent_path"], 0)
+                parent = action.details["parent_path"]
+                parent_id = path_to_id[parent] if parent else 0
                 title = _normalize_path(action.key)[-1]
                 created = self.client.post("/projects?format=markdown", {
                     "title": title, "parent_project_id": parent_id,
@@ -1194,19 +1226,15 @@ class Importer:
             if action.kind == "reuse":
                 report["assignees_reused"] += 1
                 continue
-            users = [self._resolve_user(name) for name in action.details["usernames"]]
-            self.client.put(f"/tasks/{task_ids[action.key]}/assignees/bulk",
-                            {"assignees": [{"id": user_id} for user_id in users]})
+            assignees = [{"id": users[name]} for name in action.details["usernames"]]
+            self.client.put(f"/tasks/{task_ids[action.key]}/assignees/bulk", {"assignees": assignees})
             report["assignees_set"] += 1
 
         for action in [a for a in actions if a.entity == "bucket"]:
             if action.kind == "reuse":
                 report["buckets_reused"] += 1
                 continue
-            task = plan_by_id[action.key]
-            self._move_to_bucket(
-                task_ids[action.key], path_to_id[task.project_path], action.details["title"]
-            )
+            place_in_bucket(self.client, *placements[action.key], task_ids[action.key])
             report["buckets_set"] += 1
 
         refreshed = import_inventory(self.client, self.plan, self.project)
@@ -1245,11 +1273,6 @@ class Importer:
             cached = (view, view_buckets(self.client, project_id, view["id"]))
             self._kanban_cache[int(project_id)] = cached
         return cached
-
-    def _move_to_bucket(self, task_id, project_id, bucket_title):
-        view, buckets = self._kanban(project_id)
-        bucket = resolve_bucket(buckets, bucket_title, missing=ImportConflict)
-        return place_in_bucket(self.client, project_id, view, bucket, task_id)
 
 
 def existing_relation_keys(tasks):

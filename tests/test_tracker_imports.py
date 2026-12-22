@@ -429,6 +429,8 @@ class StateAndPlanningTests(unittest.TestCase):
 
 
 class _MemoryVikunja:
+    url = "https://tracker.example"
+
     def __init__(self):
         self.projects = [{"id": 1, "title": "Root", "parent_project_id": 0}]
         self.tasks = []
@@ -786,21 +788,41 @@ class RichFieldImportTests(unittest.TestCase):
             self.assertFalse([w for w in service.writes
                               if w[0] == "PUT" and "/buckets/" in w[1]][1:])
 
-    def test_unknown_assignee_fails_closed_before_a_partial_assignment(self):
+    def test_unresolvable_bucket_on_new_or_filtered_board_leaves_no_checkpoint(self):
+        """A bucket move cannot be promised before the project has a writable board."""
+        for project in ("Root", "Root / New"):
+            with self.subTest(project=project), tempfile.TemporaryDirectory() as directory:
+                service = _MemoryVikunja()
+                service.views[1][0]["bucket_configuration_mode"] = "filter"
+                plan = self._plan(directory, [
+                    {"id": "A", "title": "First", "project": "Root", "description": "D"},
+                    {"id": "B", "title": "Later", "project": project, "description": "D", "bucket": "In progress"},
+                ])
+                importer = vikunja.Importer(service, plan, directory)
+                with self.assertRaises(vikunja.TrackerError):
+                    importer.apply()
+                self.assertFalse(service.writes)
+                self.assertFalse(importer.state.path.exists())
+
+    def test_unknown_assignee_prevents_all_import_writes(self):
+        """Unknown users must be found before the first task or checkpoint is created."""
         with tempfile.TemporaryDirectory() as directory:
             plan = self._plan(directory, [{"id": "A", "title": "T", "project": "Root",
                                            "description": "D", "assignees": ["ghost"]}])
             service = _MemoryVikunja()
             with self.assertRaisesRegex(vikunja.ImportConflict, "ghost"):
                 vikunja.Importer(service, plan, Path(directory)).apply()
-            self.assertFalse([w for w in service.writes if w[0] == "PUT"])
+            self.assertEqual(service.writes, [])
 
-    def test_missing_bucket_names_the_available_buckets(self):
+    def test_missing_bucket_names_the_available_buckets_before_any_write(self):
+        """An invalid placement must not leave a task behind in the default column."""
         with tempfile.TemporaryDirectory() as directory:
             plan = self._plan(directory, [{"id": "A", "title": "T", "project": "Root",
                                            "description": "D", "bucket": "Nowhere"}])
+            service = _MemoryVikunja()
             with self.assertRaisesRegex(vikunja.ImportConflict, "In progress"):
-                vikunja.Importer(_MemoryVikunja(), plan, Path(directory)).apply()
+                vikunja.Importer(service, plan, Path(directory)).apply()
+            self.assertEqual(service.writes, [])
 
 
 
@@ -816,6 +838,55 @@ class BucketInViewTests(unittest.TestCase):
 
 
 class ScopedImportTests(unittest.TestCase):
+    def test_checkpoint_for_implicit_root_isolated_by_server(self):
+        """The same plan and numeric task IDs on different instances have no shared history."""
+        plan = vikunja.Plan((vikunja.PlanTask.from_row(row(project="Root")),), Path("plan.csv"), "same")
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = _MemoryVikunja(), _MemoryVikunja()
+            second.url = "https://elsewhere.example"
+            vikunja.Importer(first, plan, tmp).apply()
+            other = vikunja.Importer(second, plan, tmp)
+            self.assertEqual(other.state.data["tasks"], {})
+            self.assertEqual(other.apply()["tasks_created"], 1)
+
+    def test_unbound_import_can_create_a_new_tree_but_cannot_reuse_an_existing_one(self):
+        """The bootstrap flag cannot grant write access to an existing project."""
+        from agent_box.tracker import extensions
+        from agent_box.tracker.vikunja import VikunjaAdapter
+
+        service = _MemoryVikunja()
+        adapter = VikunjaAdapter(service.url, "token", client=service)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.csv"
+            write_plan(path, [row()])
+            args = ["import", "plan", str(path), "--state-dir", tmp, "--apply", "--create-root"]
+            with self.assertRaisesRegex(vikunja.TrackerError, "binding"):
+                extensions.run(adapter, args)
+            self.assertFalse(service.writes)
+            service.projects.clear()
+            self.assertEqual(extensions.run(adapter, args)["projects_created"], 2)
+
+    def test_provider_import_checks_existing_and_new_projects_and_relation_endpoints(self):
+        """A root-only binding cannot authorize a child or write a blocking link on an outside task."""
+        from agent_box.repo_binding import Binding
+        from agent_box.tracker import extensions
+        from agent_box.tracker.vikunja import VikunjaAdapter
+
+        for project, dependency, options in (("Root / Child", "", []), ("Outside", "", []),
+                                             ("Root", "", ["--project", "2"]), ("Root", "99", [])):
+            with self.subTest(project=project, dependency=dependency, options=options), tempfile.TemporaryDirectory() as tmp:
+                service = _MemoryVikunja()
+                service.projects.append({"id": 2, "title": "Outside", "parent_project_id": 0})
+                service.tasks.append({"id": 99, "title": "External", "project_id": 2})
+                binding = Binding("vikunja", service.url, "1")
+                adapter = VikunjaAdapter(service.url, "token", binding, service)
+                path = Path(tmp) / "plan.csv"
+                write_plan(path, [row(project=project, depends=dependency)])
+                with self.assertRaises(vikunja.TrackerError):
+                    extensions.run(adapter, ["import", "plan", str(path), "--state-dir", tmp, "--apply", *options])
+                self.assertFalse(service.writes)
+                self.assertFalse(list(Path(tmp).rglob("*.json")))
+
     def test_a_targeted_import_writes_and_checkpoints_only_inside_its_tree(self):
         """A backup with the same tasks cannot receive the import or share its checkpoint."""
         import re

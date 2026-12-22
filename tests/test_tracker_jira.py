@@ -309,6 +309,38 @@ class JiraContractTests(unittest.TestCase):
         self.assertEqual(tracker.client.username, "me@example.com")
         self.assertEqual(TrackerConnection("old", "secret").to_dict(), {"url": "old", "token": "secret"})
 
+    def test_missing_transition_refuses_before_journaling_or_assigning(self):
+        """One unavailable transition must leave even earlier issues in a batch untouched."""
+        from agent_box import workflow_state
+
+        for command in (["state", "TEST-1", "TEST-2", "Done", "--reason", "Cancelled"],
+                        ["state", "TEST-1", "TEST-2", "In progress"], ["claim", "TEST-2"]):
+            tracker, fixture = adapter()
+            request = fixture.request
+
+            def unavailable(method, path, *args, **kwargs):
+                if method == "GET" and path == "/issue/TEST-2/transitions":
+                    return {"transitions": []}
+                return request(method, path, *args, **kwargs)
+
+            with self.subTest(command=command), TemporaryDirectory() as tmp, \
+                    patch.object(fixture, "request", side_effect=unavailable), \
+                    patch.object(cli, "context", return_value=(tracker, tracker.binding, Path(tmp))), \
+                    patch.object(workflow_state, "WORKFLOW_STATE", Path(tmp) / "state"), \
+                    patch.object(cli, "unintegrated", return_value=None):
+                with self.assertRaisesRegex(TrackerError, "available Jira transition"):
+                    cli.dispatch(cli.parser().parse_args(command))
+                self.assertEqual(fixture.writes, [])
+
+    def test_ready_excludes_the_mapped_done_status_in_jql(self):
+        """Cloud must not hydrate every completed issue to find the open ones."""
+        tracker, fixture = adapter(cloud=True)
+        fixture.statuses[-1]["id"] = "104"
+        with patch.object(cli, "context", return_value=(tracker, tracker.binding, None)), \
+                patch.object(fixture, "search", return_value=[{"key": "TEST-1"}]) as search:
+            self.assertEqual(cli.dispatch(cli.parser().parse_args(["next"]))["id"], "TEST-1")
+        self.assertIn('status != "104"', search.call_args.args[0])
+
     def test_close_with_reason_rereads_after_its_own_journal_write(self):
         """A command's own reason changes the revision, but must not make its following transition stale."""
         from agent_box.tracker import cli

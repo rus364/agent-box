@@ -20,6 +20,38 @@ class PriorityClient(NativeClient):
 
 
 class PriorityTests(unittest.TestCase):
+    def test_invalid_board_prevents_creation(self):
+        """A missing lifecycle column is knowable before a task exists."""
+        client = PriorityClient()
+        client.boards[1]["buckets"][10].pop(1)
+        adapter = VikunjaAdapter(client.url, "token", Binding("vikunja", client.url, "1"), client)
+        with self.assertRaisesRegex(cli.TrackerError, "Ready"):
+            adapter.create("1", "Work")
+        self.assertEqual(client.writes, [])
+
+    def test_create_identifies_the_task_after_initialization_or_tier_failure(self):
+        """Even the first failed reread must give the operator a way back to the new task."""
+        for method in ("get", "relate", "set_state", "set_tier"):
+            client = PriorityClient()
+            adapter = VikunjaAdapter(client.url, "token", Binding("vikunja", client.url, "1"), client)
+            args = ["create", "--title", "Work", "--description-file", "/dev/null", "--tier", "2"]
+            if method == "relate":
+                args.extend(["--parent", "5"])
+            with self.subTest(method=method), patch.object(cli, "context", return_value=(adapter, adapter.binding, None)), \
+                    patch.object(adapter, method, side_effect=cli.TrackerError("offline", "transport", True)):
+                with self.assertRaisesRegex(cli.TrackerError, "8.*Do not create it again") as caught:
+                    cli.dispatch(cli.parser().parse_args(args))
+                self.assertEqual(caught.exception.category, "transport")
+                self.assertIn(8, client.tasks)
+
+    def test_create_without_a_task_id_reports_an_unknown_outcome(self):
+        """A malformed success must never direct another write to an arbitrary task."""
+        client = PriorityClient()
+        adapter = VikunjaAdapter(client.url, "token", Binding("vikunja", client.url, "1"), client)
+        with patch.object(client, "post", return_value={}), self.assertRaises(cli.TrackerError) as caught:
+            adapter.create("1", "Work")
+        self.assertEqual((caught.exception.category, caught.exception.retryable), ("unknown-outcome", False))
+
     def test_created_priority_is_visible_and_drives_ready_order_after_update(self):
         """CLI creation must not discard urgency already supported by the adapter."""
         client = PriorityClient()

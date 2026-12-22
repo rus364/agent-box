@@ -19,8 +19,9 @@ from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_setup
 from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
-                   InvalidTaskReference, Task, TrackerError, check_claim, checkboxes, claim, error_detail, evidence_fields,
-                   ready_tasks, root_task, set_checkboxes, sync_progress, task_context)
+                   InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_transition, checkboxes,
+                   claim, error_detail, evidence_fields, ready_tasks, root_task, set_checkboxes, sync_progress,
+                   task_context, write_batch)
 from .registry import make_adapter
 
 
@@ -393,7 +394,8 @@ def claim_tasks(root, adapter, tasks, *, resume=False):
             user = str(adapter.identity()["id"])
             for task in by_id.values():
                 check_claim(task, user, adapter.get, resume)
-        return [claim(adapter, task_id, resume)[0] for task_id in by_id]
+                check_transition(adapter, task, "In progress")
+        return write_batch(by_id, lambda task: claim(adapter, task.id, resume)[0])
 
 
 def dispatch(args):
@@ -469,9 +471,10 @@ def dispatch(args):
                 "configuration")
         return {"written": write_setup(root, binding), "binding": asdict(binding),
                 "lifecycle": report}
-    adapter, binding, root = context(args.provider, args.command in ("ready", "next", "claim", "state", "move", "delete-project"),
-                                    args.adoption)
+    task_writes = {"update", "tier", "relation", "comment", "check", "state", "normalized", "claim", "move"}
+    needs_binding = args.command in task_writes or args.command in {"ready", "next", "create", "delete-project"}
     sync = "AGENT_BOX_SYNC_PARENT" in os.environ
+    adapter, binding, root = context(args.provider, needs_binding and not sync, args.adoption)
     if sync and not binding:
         raise SyncScopeError("Plan sync requires a repository binding", "conflict")
     if sync and "AGENT_BOX_SYNC_SCOPE" in os.environ:
@@ -503,7 +506,8 @@ def dispatch(args):
             adapter, binding = make_adapter(selected, provider), selected
         if binding is None:
             raise TrackerError("Pass --project to audit a project, or run ab-setup")
-        return audit_project(adapter, binding.project, binding.recursive, effective_config().workflow.languages().tracker)
+        return audit_project(adapter, binding.project, binding.recursive or args.recursive,
+                             effective_config().workflow.languages().tracker)
     if args.command == "projects":
         return [{"id": str(p["id"]), "title": p["title"], "parent": str(p.get("parent_project_id") or "")}
                 for p in adapter.projects() if args.query.casefold() in p["title"].casefold()]
@@ -541,10 +545,12 @@ def dispatch(args):
                                    "stays readable and could not be maintained from here")
             task = adapter.create(project, args.title,
                                   text_file(args.description_file), args.parent, priority=args.priority)
-            return adapter.set_tier(task.id, args.tier) if args.tier else task
-        options = {"open_only": not args.include_done} if args.command == "search" else {}
+            if args.tier:
+                with after_write(f"Created task {task.id}. Do not create it again. Check its tier."):
+                    return adapter.set_tier(task.id, args.tier)
+            return task
         tasks = adapter.search(project, getattr(args, "query", ""), args.recursive or bool(binding and binding.recursive),
-                               **options)
+                               open_only=not getattr(args, "include_done", False))
         if sync:
             projects = set(adapter.subtree(binding.project, binding.recursive))
             get_ancestor = cache(adapter.get)
@@ -592,8 +598,7 @@ def dispatch(args):
     task = tasks[0] if tasks else None
     # One boundary for every task write: a project outside the binding stays
     # readable, and naming a task by ID is not a way past that.
-    if binding and args.command in {"update", "tier", "relation", "comment", "check", "state", "normalized",
-                                    "claim", "move"}:
+    if binding and args.command in task_writes:
         scope = set(adapter.subtree(binding.project, binding.recursive or bool(args.adoption)))
         outside = [found.id for found in tasks if found.project not in scope]
         if outside:
@@ -697,16 +702,21 @@ def dispatch(args):
                                    "or pass --reason TEXT to close a task that was never implemented")
             elif reason := unintegrated(root, adapter, found):
                 raise TrackerError(reason, "conflict")
-        changed = []
-        for found in tasks:
-            # The journal entry goes first: a task closed without the reason it
-            # was closed for is exactly what this command exists to avoid.
-            if args.reason:
-                adapter.comment(found.id, args.reason)
-                found = adapter.get(found.id)
-            # Compact rows: a batch answers with what moved, not with every body it read.
-            changed.append(adapter.set_state(found, args.state, unimplemented=bool(args.reason)).to_dict(full=False))
-        return changed
+        by_id = {found.id: found for found in tasks}
+        if args.reason or len(by_id) > 1:
+            for found in by_id.values():
+                check_transition(adapter, found, args.state)
+
+        def transition(found):
+            if not args.reason:
+                return adapter.set_state(found, args.state)
+            # A task closed without its reason would defeat the purpose of this command.
+            adapter.comment(found.id, args.reason)
+            with after_write(f"Task {found.id} already has the reason comment. Check its state."):
+                return adapter.set_state(adapter.get(found.id), args.state, unimplemented=True)
+
+        changed = write_batch(by_id, transition, journaled=bool(args.reason))
+        return [row.to_dict(full=False) for row in changed]
     if args.command == "move":
         if "move" not in adapter.capabilities:
             raise TrackerError("This provider cannot move tasks between projects", "configuration")
@@ -727,13 +737,18 @@ def dispatch(args):
             return {**result, "hint": DESCRIPTION_CHANGED_HINT}
         return result
     if args.command == "normalized":
-        return [adapter.set_normalized(found.id, not args.undo).to_dict(full=False) for found in tasks]
+        changed = write_batch({found.id: found for found in tasks},
+                              lambda found: adapter.set_normalized(found.id, not args.undo))
+        return [row.to_dict(full=False) for row in changed]
     if args.command == "tier":
         return adapter.set_tier(task.id, args.tier)
     if args.command == "relation":
         if args.adoption:
             from . import adoption
             return adoption.relate(root, args.adoption, adapter, task, args.kind, args.other, args.remove)
+        if binding and binding.provider == "github" and args.kind == "duplicate" and not args.remove:
+            if reason := unintegrated(root, adapter, task):
+                raise TrackerError(reason, "conflict")
         return adapter.relate(task.id, args.kind, args.other, args.remove)
     raise TrackerError("Unsupported tracker operation")
 

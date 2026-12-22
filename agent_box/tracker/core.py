@@ -21,6 +21,7 @@ STATES = ("Backlog", "Ready", "In progress", "In review", "Done")
 
 class TrackerError(AgentBoxError):
     write_refused = False
+    batch = None
 
     def __init__(self, message, category="invalid", retryable=False):
         super().__init__(message)
@@ -77,7 +78,45 @@ class AmbiguousReference(TrackerError):
 
 
 def error_detail(exc: TrackerError) -> dict:
-    return {"error": str(exc), "category": exc.category, "retryable": exc.retryable}
+    detail = {"error": str(exc), "category": exc.category, "retryable": exc.retryable}
+    if exc.batch is not None:
+        detail["batch"] = exc.batch
+    return detail
+
+
+@contextmanager
+def after_write(message):
+    """A later request can fail independently of a confirmed write."""
+    try:
+        yield
+    except TrackerError as exc:
+        raise TrackerError(f"{message} {exc}", exc.category, exc.retryable) from exc
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OSError) as exc:
+        # A malformed follow-up response must not hide the receipt or expose raw provider data.
+        raise TrackerError(f"{message} Follow-up failed ({type(exc).__name__})", "provider") from exc
+
+
+def write_batch(items, write, *, journaled=False):
+    """Only later IDs are untouched. The failing request may itself have committed."""
+    results = []
+    for ident, item in items.items():
+        try:
+            results.append(write(item))
+        except TrackerError as exc:
+            if len(items) > 1:
+                ids = list(items)
+                changed, unchanged = [], []
+                for (key, before), result in zip(items.items(), results):
+                    # The journal is separate from the task snapshot on some providers.
+                    if not journaled and result == before:
+                        unchanged.append(key)
+                    else:
+                        changed.append(key)
+                exc.batch = {"changed": changed, "failed": ident, "untouched": ids[len(results) + 1:]}
+                if unchanged:
+                    exc.batch["unchanged"] = unchanged
+            raise
+    return results
 
 
 def relation_key(task_id, kind, other):
@@ -128,7 +167,11 @@ class Task:
         data = asdict(self)
         if self.state != "Unknown" or not self.open_confirmed:
             data.pop("open_confirmed")
-        data["tier"] = self.tier
+        # Keep routing and audit strict without losing a completed write receipt.
+        try:
+            data["tier"] = self.tier
+        except TrackerError as exc:
+            data.update(tier=None, tier_error=str(exc))
         if not full:
             data.pop("description")
             data.pop("revision")
@@ -288,22 +331,40 @@ def blocking_reasons(task: Task, get: Callable[[str], Task]) -> list[str]:
                 break
             current = get(current.parent)
     except (KeyError, TrackerError) as exc:
+        if isinstance(exc, TrackerError) and exc.category == "transport":
+            raise
         reasons.append(f"Dependency cannot be verified: {exc}")
     return list(dict.fromkeys(reasons))
 
 
 def ready_tasks(tasks: list[Task], get: Callable[[str], Task], user: str | None = None):
+    # Reuse the search snapshot, including open parents. Only missing links need a detail read.
+    known = {task.id: task for task in tasks}
+
+    def lookup(ident):
+        if ident not in known:
+            try:
+                known[ident] = get(ident)
+            except (KeyError, TrackerError):
+                known[ident] = None
+                raise
+        if known[ident] is None:
+            raise KeyError(ident)
+        return known[ident]
+
     ready = []
     for task in tasks:
         if task.state != "Ready" or (task.assignees and task.assignees != [user]):
             continue
         try:
-            parent = root_task(task, get)
+            parent = root_task(task, lookup)
             if parent.assignees and parent.assignees != [user]:
                 continue
-            if not blocking_reasons(task, get):
+            if not blocking_reasons(task, lookup):
                 ready.append(task)
-        except (KeyError, TrackerError):
+        except (KeyError, TrackerError) as exc:
+            if isinstance(exc, TrackerError) and exc.category == "transport":
+                raise
             continue
     return sorted(ready, key=lambda t: (-t.priority, t.project, t.id))
 
@@ -551,6 +612,13 @@ def fresh_start(task: Task, resume, allow_claimed):
     return allow_claimed and not resume and task.state == "In progress"
 
 
+def check_transition(adapter, task, state):
+    """Some providers restrict transitions per issue even on a valid board."""
+    check = getattr(adapter, "check_transition", None)
+    if check:
+        check(task, state)
+
+
 def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="tracker claim",
           allow_claimed=False) -> tuple[Task, bool]:
     """Return the confirmed task and whether this claim observed a new start."""
@@ -560,10 +628,12 @@ def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="track
     if task.state != "Ready":
         return ((adapter.set_state(task, "In progress") if task.state == "In review" else task),
                 fresh_start(task, resume, allow_claimed))
+    check_transition(adapter, task, "In progress")
     task = adapter.update(task, {"assignees": [user]})
-    task = adapter.set_state(task, "In progress")
-    if task.assignees != [user] or task.state != "In progress":
-        raise TrackerError("Claim was not confirmed; inspect the task before continuing", "conflict")
+    with after_write(f"Task {task.id} was assigned. Check its state before continuing."):
+        task = adapter.set_state(task, "In progress")
+        if task.assignees != [user] or task.state != "In progress":
+            raise TrackerError("Claim was not confirmed", "conflict")
     return task, True
 
 

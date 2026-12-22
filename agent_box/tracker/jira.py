@@ -7,7 +7,7 @@ import re
 from urllib.parse import quote, urlsplit
 
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, InvalidTaskReference, Task, TrackerError,
-                   check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
+                   after_write, check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
 from .jira_api import JiraClient
 
 KEY = re.compile(r"[A-Z][A-Z0-9_]*-[1-9][0-9]*")
@@ -46,6 +46,8 @@ class JiraAdapter:
         return [self.project(project)["id"]]
 
     def lifecycle(self, project):
+        if project in self._boards:
+            return self._boards[project]
         project = self.project(project)["id"]
         if project not in self._boards:
             types = self.client.request("GET", f"/project/{project}/statuses")
@@ -224,7 +226,13 @@ class JiraAdapter:
 
     def search(self, project, query="", recursive=False, *, open_only=False):
         project = self.subtree(project, recursive)[0]
-        rows = self.client.search(f'project = "{project}" ORDER BY key ASC')
+        jql = f'project = "{project}"'
+        if open_only:
+            board = self.lifecycle(project)
+            # A broken workflow reads as Unknown, including issues in a status named Done.
+            if not board["problems"]:
+                jql += ' AND status != ' + json.dumps(board["states"]["Done"])
+        rows = self.client.search(jql + " ORDER BY key ASC")
         # Enhanced Cloud search can return ADF even under /api/2; hydrate through
         # the issue text endpoint so checklists never depend on a lossy conversion.
         tasks = [self.get(raw["key"]) if self.client.cloud else self.normalize(raw) for raw in rows]
@@ -279,18 +287,25 @@ class JiraAdapter:
             raise TrackerError("Jira field update was not confirmed; reread before continuing", "conflict")
         return result
 
-    def set_state(self, task, state, unimplemented=False):
-        self.fresh(task)
+    def check_transition(self, task, state):
         if state not in STATES:
             raise TrackerError("Unknown lifecycle state")
         board = self.board(task.project)
         if task.state == state:
-            return task
+            return None
         rows = self.client.request("GET", f"/issue/{task.id}/transitions")["transitions"]
         matches = [r for r in rows if str(r["to"]["id"]) == board["states"][state]]
         if len(matches) != 1:
             raise TrackerError(f"Expected one available Jira transition to {state}; found {len(matches)}", "configuration")
-        self.client.request("POST", f"/issue/{task.id}/transitions", {"transition": {"id": matches[0]["id"]}})
+        return matches[0]["id"]
+
+    def set_state(self, task, state, unimplemented=False):
+        self.fresh(task)
+        # Assignment and comments can themselves change the available transitions.
+        transition = self.check_transition(task, state)
+        if transition is None:
+            return task
+        self.client.request("POST", f"/issue/{task.id}/transitions", {"transition": {"id": transition}})
         result = self.get(task.id)
         if result.state != state:
             raise TrackerError("Jira transition was not confirmed; reread before continuing", "conflict")
@@ -320,12 +335,8 @@ class JiraAdapter:
         if not isinstance(created, dict) or not KEY.fullmatch(str(created.get("key", ""))):
             raise TrackerError("Jira create reply contains no issue key; write outcome unknown. "
                                "Search the project before creating another issue", "unknown-outcome")
-        # A failed subsequent transition must leave the created key discoverable.
-        try:
+        with after_write(f"Created Jira issue {created['key']}. Do not create it again."):
             return self.set_state(self.get(created["key"]), "Backlog")
-        except TrackerError as exc:
-            raise TrackerError(f"Created Jira issue {created['key']}; initialization failed: {exc}. "
-                               "Inspect this issue before creating another", exc.category, False) from None
 
     def comments(self, task_id):
         rows = self.client.pages(f"/issue/{self.task_key(task_id)}/comment", "comments")

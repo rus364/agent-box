@@ -451,6 +451,22 @@ class CommandTests(unittest.TestCase):
         with patch.object(GitHubAdapter, "get", side_effect=TrackerError("board forbidden")):
             self.assertIsInstance(self.run_command("comments", "1"), list)
 
+    def test_ready_and_next_share_open_rows_and_fetch_each_missing_dependency_once(self):
+        """Closed dependencies still gate work, but siblings must share the same read."""
+        tracker, client = adapter([issue(1, status="In progress"),
+                                   issue(2, status="Ready", parent=1, blocked_by=[4]),
+                                   issue(3, status="Ready", parent=1, blocked_by=[4]),
+                                   issue(4, status="Done", state="CLOSED")], page=2)
+        with patch.object(cli, "context", return_value=(tracker, tracker.binding, None)):
+            for command in ("ready", "next"):
+                client.operations.clear()
+                result = cli.dispatch(cli.parser().parse_args([command]))
+                self.assertEqual(result["id"] if command == "next" else [r["id"] for r in result],
+                                 "2" if command == "next" else ["2", "3"])
+                self.assertEqual([v["query"] for op, v in client.operations if op == "Items"],
+                                 ["is:open", "is:open"])
+                self.assertEqual([v["number"] for op, v in client.operations if op == "Issue"], [4])
+
     def test_get_ready_and_next_work_through_the_portable_commands(self):
         self.assertEqual(self.run_command("get", "#1", "--no-comments")["title"], "One")
         self.assertEqual([row["id"] for row in self.run_command("ready")], ["1"])

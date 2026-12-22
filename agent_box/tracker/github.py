@@ -8,7 +8,7 @@ import time
 from urllib.parse import urlsplit
 
 from .core import (NORMALIZED_LABEL, STATES, AmbiguousReference, InvalidTaskReference, Task, TrackerError,
-                   check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
+                   after_write, check_journal_task, confirmed_comment, neighbor_lifecycle, write_preflight)
 from . import github_api as api
 
 #: Priority options, highest first, as the board lists them: the board sorts and
@@ -637,8 +637,8 @@ class GitHubAdapter:
                     self.sleep(SETTLE)
                     found = self.confirm(task.id, landed, f"State transition not confirmed: expected {state}")
                 return found
-            except TrackerError:
-                if attempt:
+            except TrackerError as exc:
+                if attempt or exc.category != "conflict":
                     raise
 
     def update(self, task, fields):
@@ -674,10 +674,17 @@ class GitHubAdapter:
         if parent:
             self.writable(parent)
         repository = api.repository(self.client, self.repository())
-        created = api.mutate(self.client, "CreateIssue", repositoryId=repository["id"], title=title,
-                             body=description)["createIssue"]["issue"]
-        task_id = str(created["number"])
-        try:
+        created = api.mutate(self.client, "CreateIssue", repositoryId=repository["id"], title=title, body=description)
+        for key in ("createIssue", "issue"):
+            created = created.get(key) if isinstance(created, dict) else None
+        number = created.get("number") if isinstance(created, dict) else None
+        if type(number) is not int or number <= 0:
+            raise TrackerError("GitHub returned no issue number. Check the repository for the new issue "
+                               "before repeating the write", "unknown-outcome")
+        task_id = str(number)
+        # The issue can still be off the board, where search would miss it.
+        with after_write(f"Issue #{task_id} ({self.repository()}) was created. Do not create it again. "
+                         f"Check project {bound['id']} and its Backlog column on GitHub."):
             try:
                 added = api.mutate(self.client, "AddItem", projectId=bound["node"], contentId=created["id"])
                 item = added["addProjectV2ItemById"]["item"]
@@ -695,12 +702,6 @@ class GitHubAdapter:
             return self.confirm(task_id, lambda task, column: task.state == "Backlog" and column == backlog
                                 and task.priority == priority,
                                 "New task's Backlog column was not confirmed")
-        except TrackerError as exc:
-            # The issue exists from here on and may be off the board, where search
-            # cannot find it; a second create would only add a duplicate.
-            raise TrackerError(f"Issue #{task_id} ({self.repository()}) was created, but finishing it failed: {exc}. "
-                               f"Do not create it again: put it on project {bound['id']} in Backlog on GitHub, "
-                               f"then continue with tracker commands on {task_id}", exc.category, exc.retryable) from exc
 
     def option_name(self, bound, state):
         resolved = self.board(bound["id"])
@@ -740,7 +741,8 @@ class GitHubAdapter:
         as Done, and only an open issue can be marked. Removing the mark leaves
         the issue closed, as GitHub does; reopening is a state change.
         """
-        task_id, other = str(task_id), str(other)
+        task_id = self.task_id(self.issue_ref(task_id))
+        other = self.task_id(self.issue_ref(other))
         if kind not in RELATIONS or task_id == other:
             raise TrackerError("Invalid relation")
         raw, item, bound = self.writable(task_id)
@@ -801,26 +803,26 @@ class GitHubAdapter:
     def set_labels(self, task_id, add, remove):
         """Attach and detach this repository's labels by name; other labels stay."""
         raw, _, _ = self.writable(task_id)
-        detach = [self.label(name, False) for name in raw["labels"] if name in remove]
-        if any(detach):
-            api.mutate(self.client, "RemoveLabels", labelableId=raw["id"], labelIds=[i for i in detach if i])
+        detach = [ident for name in raw["labels"] if remove(name) and (ident := self.label(name, False))]
         if add and add not in raw["labels"]:
             api.mutate(self.client, "AddLabels", labelableId=raw["id"], labelIds=[self.label(add)])
+            if detach:
+                self.confirm(task_id, lambda task, _: add in task.labels, "Label attachment was not confirmed")
+        if detach:
+            api.mutate(self.client, "RemoveLabels", labelableId=raw["id"], labelIds=detach)
         return self.confirm(task_id, lambda task, _: (not add or add in task.labels)
-                            and not set(remove) & set(task.labels), "Label change was not confirmed")
+                            and not any(map(remove, task.labels)), "Label change was not confirmed")
 
     def set_tier(self, task_id, tier):
         if tier not in (1, 2, 3):
             raise TrackerError("Task tier must be 1, 2, or 3")
         title = f"ab:tier:{tier}"
-        current = self.get(task_id)
-        return self.set_labels(task_id, title, [name for name in current.labels
-                                                if name.startswith("ab:tier:") and name != title])
+        return self.set_labels(task_id, title, lambda name: name.startswith("ab:tier:") and name != title)
 
     def set_normalized(self, task_id, normalized=True):
         """The marker records completed processing, independently of task readiness."""
         return self.set_labels(task_id, NORMALIZED_LABEL if normalized else None,
-                               [] if normalized else [NORMALIZED_LABEL])
+                               lambda name: not normalized and name == NORMALIZED_LABEL)
 
     def drafts(self, project):
         return api.drafts(self.client, self.project(project)["node"])
