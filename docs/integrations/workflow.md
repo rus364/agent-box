@@ -139,7 +139,8 @@ implement and test in one go. Small work stays one task with a checklist.
 2. **Plan** creates subtasks with acceptance criteria and dependencies and
    moves them to Ready.
 3. **Work** claims the parent and creates its branch `ab/<id>-…` from origin's
-   default branch, then takes subtasks one at a time by default, each on a branch
+   default branch, then takes subtasks one at a time, or
+   [in parallel](#git-worktrees) with worktrees enabled, each on a branch
    from the parent. For each subtask the coordinator implements or delegates,
    commits, starts validation and any required review together, then finishes
    the subtask. Finish integrates it into the parent branch and marks it Done.
@@ -148,9 +149,14 @@ implement and test in one go. Small work stays one task with a checklist.
 5. **Landing** merges the parent into the base, by a local fast-forward or a
    GitHub pull request, and marks it Done.
 
-With `workflow.worktrees` enabled, unblocked siblings and independent parents
-can run in parallel. Start each with `workflow begin TASK --worktree`, and run
-one implementation worker at a time in each checkout. Treat path overlap as an
+With `workflow.worktrees` enabled, the coordinator works on unblocked siblings
+and independent parents in parallel by default, within the work you requested.
+It starts each with `workflow begin TASK --worktree`, keeps up to
+`workflow.parallel_tasks` in progress and runs one implementation worker at a
+time in each checkout. The limit is advice: no command refuses because of it,
+and you can ask for more. Set it to 1 to work on one task at a time.
+Inspecting a parent and finishing a subtask report `parallel`: the limit,
+subtasks in progress and subtasks that can start now. Treat path overlap as an
 optional warning. Integrations into the same branch share a target lock.
 A conflict stays in its task worktree, so tasks with other targets can continue
 through integration.
@@ -1236,6 +1242,7 @@ for a subtask that just finished.
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
 | `workflow.delegation_grant` | off | Maintain the [standing delegation grant](#delegation-approvals) in personal Codex, Claude Code and Freehand instructions for all projects (global only) |
 | `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
+| `workflow.parallel_tasks` | 3 | Tasks a coordinator works on at once with worktrees on, 1 through 16; advice, never a refusal |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
 | `workflow.pause_push` | off | Publish and verify unfinished task branches on an explicit pause |

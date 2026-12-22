@@ -1090,8 +1090,12 @@ class WorkflowConfig:
     mode publishes the accepted base using available Git transport credentials;
     it neither enables credentials nor publishes task branches.
     """
+    MAX_PARALLEL_TASKS = 16
     enabled: bool = False
     worktrees: bool = False
+    #: Advice for coordinators, never a refusal: an enforced cap would block an explicit user
+    #: request or new work beside an abandoned task. Without worktrees tasks share one checkout.
+    parallel_tasks: int = 3
     #: Host-only opt-in because the grant authorizes sharing project data with current and future providers.
     delegation_grant: bool = False
     merge_mode: str = "github"
@@ -1183,6 +1187,9 @@ class WorkflowConfig:
         value = self.reserve_percent
         if type(value) is not int or not 0 <= value <= 99:
             errors.append("workflow.reserve_percent must be a whole number from 0 through 99")
+        value = self.parallel_tasks
+        if type(value) is not int or not 1 <= value <= self.MAX_PARALLEL_TASKS:
+            errors.append(f"workflow.parallel_tasks must be a whole number from 1 through {self.MAX_PARALLEL_TASKS}")
         for name in ("language", "tracker_language"):
             errors += language_problems(getattr(self, name), f"workflow.{name}")
         value = self.timeout_seconds
@@ -1284,7 +1291,7 @@ class WorkflowConfig:
         result = cls()
         result.enabled = _bool(data, "enabled", False)
         result.merge_mode = _str(data, "merge_mode") or result.merge_mode
-        for name in ("text_max_bytes", "text_retention_days", "reserve_percent"):
+        for name in ("text_max_bytes", "text_retention_days", "reserve_percent", "parallel_tasks"):
             setattr(result, name, data.get(name, getattr(result, name)))
         for key in ("worktrees", "delegation_grant", "use_tiers", "auto_push", "pause_push",
                     "cleanup_local_branches", "cleanup_remote_branches"):

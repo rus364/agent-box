@@ -45,6 +45,18 @@ class ScoutLimitValidationTests(unittest.TestCase):
         self.assertEqual(Config.from_dict({"workflow": {"scout": {"limit": 16}}}).workflow.validate(), [])
 
 
+class ParallelTasksValidationTests(unittest.TestCase):
+    def test_parallel_tasks_accepts_only_whole_numbers_within_range(self):
+        """A coordinator compares the number with a task count, so anything else must be reported, not replaced."""
+        for value in (0, 17, 2.5, True, "3", None):
+            with self.subTest(value=value):
+                errors = Config.from_dict({"workflow": {"parallel_tasks": value}}).workflow.validate()
+                self.assertIn("workflow.parallel_tasks must be a whole number from 1 through 16", errors)
+        for value in (1, 16):
+            self.assertEqual(Config.from_dict({"workflow": {"parallel_tasks": value}}).workflow.validate(), [])
+        self.assertEqual(Config.from_dict({}).workflow.parallel_tasks, 3)
+
+
 class FinalReviewerConfigTests(unittest.TestCase):
     def test_disabled_final_api_cannot_block_a_project_with_review_off(self):
         """A saved candidate needs credentials only when review actually launches it."""

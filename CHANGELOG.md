@@ -1,5 +1,12 @@
 # Release notes
 
+## Unreleased
+
+- With Git worktrees enabled, coordinators now work on unblocked tasks in
+  parallel by default. **Workflow → Parallel tasks** (`workflow.parallel_tasks`,
+  default 3) sets how many. It is advice and never blocks a command. Inspecting
+  a parent and finishing a subtask list the subtasks that can start now.
+
 ## 0.5.1
 
 - Freehand is available as an agent on the host and in workspace boxes

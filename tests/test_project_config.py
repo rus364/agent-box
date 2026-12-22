@@ -63,6 +63,13 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(project_config.apply(self.config, data).workflow.scout.limit, 2)
         self.assertEqual(self.config.workflow.scout.limit, 3)
 
+    def test_project_parallel_tasks_override_leaves_the_global_number(self):
+        """A repository whose tasks often conflict may ask for less parallel work than the host default."""
+        data = {'workflow': {'parallel_tasks': 1}}
+        project_config.validate(data, self.path)
+        self.assertEqual(project_config.apply(self.config, data).workflow.parallel_tasks, 1)
+        self.assertEqual(self.config.workflow.parallel_tasks, 3)
+
     def test_project_switches_delegation_off_while_keeping_the_global_models(self):
         """One repository may keep its coordinator working in-session without emptying anyone's lists."""
         self.config.workflow.worker.models = [{"provider": "claude", "model": "global", "effort": "high", "speed": "inherit", "api_provider": ""}]

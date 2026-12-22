@@ -173,6 +173,7 @@ HELP = {
         "Off removes only the managed grant. Global only."),
     "workflow.worktrees": "Use begin or resume with --worktree for an isolated task checkout. Turning this off stops creating or recreating task worktrees. Existing task worktrees keep working. A project may override it.",
     "workflow.use_tiers": "Let a task's tier 1-3 select worker, reviewer and sync models by tier. Off runs each role's own Models; tier lists and task tiers are kept. A project or --[no-]tiers may override it.",
+    "workflow.parallel_tasks": "Tasks a coordinator works on at once while Git worktrees are on, from 1 through 16. 1 means one at a time. This is advice and never blocks a command. No effect with Git worktrees off. A project may override it.",
     "workflow.reserve_percent": "Skip subscription candidates when any applicable usage window has this percentage or less remaining and a future reset. Whole number from 0 through 99, default 5; 0 skips only exhausted windows. Session pins and external API candidates bypass it. Global only.",
     "workflow.balance": "Global vendor shares for workflow launches. Off keeps list order; weighted uses smooth round-robin among available vendors, with counters per role and effective tier. Session pins bypass balancing.",
     "workflow.balance.mode": "Off (default) runs the first available candidate. Weighted opens with a usable vendor that has a positive weight, rotating among two or more; without one, list order stands. After selection, eligible matches use the session's native profile. Other routes use a managed process.",
@@ -251,6 +252,7 @@ LABELS = {
 #: Labels a bare key cannot carry because the same key means something else elsewhere.
 PATH_LABELS = {
     "workflow.worktrees": "Git worktrees",
+    "workflow.parallel_tasks": "Parallel tasks",
     "agents.agy": "Antigravity CLI",
     "agents.agy.remote_control": "Remote Control",
     "agents.agy.bypass_permissions": "Bypass permissions (container)",
@@ -391,7 +393,7 @@ MENU_GROUPS = {
         ("", ("notifications", "personal_browser", "claude_skill_links")),
     ),
     ("workflow",): (
-        ("Workflow", ("enabled", "worktrees")),
+        ("Workflow", ("enabled", "worktrees", "parallel_tasks")),
         ("Delivery", ("merge_mode", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches")),
         ("Project text", ("language", "tracker_language")),
         ("Roles", ("use_tiers", "reserve_percent", "balance", "worker", "scout", "review", "sync")),

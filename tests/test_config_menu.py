@@ -72,7 +72,7 @@ class ConfigMenuTests(unittest.TestCase):
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'claude_skill_links'],
-            ('workflow',): ['enabled', 'worktrees', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
+            ('workflow',): ['enabled', 'worktrees', 'parallel_tasks', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
                            'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync',
                            'delegation_grant', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
             ('workflow', 'worker'): ['delegate', 'models', 'tiers'],
@@ -229,7 +229,7 @@ class ConfigMenuTests(unittest.TestCase):
         """A heading sits above its group; Down from the last field of one group lands on the next group's first field."""
         import curses
         keys = config_menu.menu_keys(Config().to_dict()["workflow"], ("workflow",))
-        result, screen = self.edit(Config(), [*select("workflow"), "\n", curses.KEY_HOME, curses.KEY_DOWN, curses.KEY_DOWN,
+        result, screen = self.edit(Config(), [*select("workflow"), "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * 3,
                                               " ", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
         frame = next(frame for frame in screen.frames if "Merge mode" in frame)
         lines = [line.split("|")[0].strip() for line in frame.splitlines()]
@@ -237,7 +237,7 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertIn(f"1/{len(keys)}", frame)
         self.assertEqual(result.config.workflow.merge_mode, "local")
         # At the supported minimum the list holds one row; its group's heading stays above it.
-        screen = Screen([*select("workflow"), "\n", curses.KEY_HOME, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_END, "\x1b", "\x1b"],
+        screen = Screen([*select("workflow"), "\n", curses.KEY_HOME, *[curses.KEY_DOWN] * 3, curses.KEY_END, "\x1b", "\x1b"],
                         sizes=[(8, 40)])
         self.edit(Config(), [], screen=screen)
         for row, heading in (("Merge mode", "Delivery"), ("Text retention days", "Delegation")):

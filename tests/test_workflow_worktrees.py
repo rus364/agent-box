@@ -1670,6 +1670,53 @@ class ManagedWorktreeTests(unittest.TestCase):
         finally:
             holding.__exit__(None, None, None)
 
+    def test_parent_inspection_lists_startable_subtasks_up_to_an_advisory_limit(self):
+        """A coordinator must see which subtasks can run now, and the limit must never stop an explicit start."""
+        first, second = self.child(), self.child("9", "Second")
+        blocked = self.child("10", "Blocked")
+        blocked.blockers = [first.id]
+        self.begin(first.id)
+        self.config.workflow.parallel_tasks = 2
+        result = self.dispatch("inspect", self.parent.id)
+        self.assertEqual(result["configuration"]["parallel_tasks"], 2)
+        step = result["parallel"].pop("next_step")
+        self.assertIn("up to 1 more", step)
+        self.assertEqual(result["parallel"], {"limit": 2, "in_progress": ["8"], "can_start": ["9"]})
+
+        self.config.workflow.parallel_tasks = 1
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"],
+                         {"limit": 1, "in_progress": ["8"], "can_start": ["9"]})
+        self.assertTrue(Path(self.begin(second.id)["worktree"]["path"]).is_dir())
+        self.assertNotIn("parallel", self.dispatch("inspect", second.id))
+
+        self.config.workflow.worktrees = False
+        result = self.dispatch("inspect", self.parent.id)
+        self.assertNotIn("parallel", result)
+        self.assertEqual(result["configuration"]["parallel_tasks"], 1)
+
+    def finish_child_with_blocked_sibling(self):
+        child, sibling = self.child(), self.child("9", "Sibling")
+        sibling.blockers = [child.id]
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, "child.py", "value = 1\n")
+        self.validate(child, target)
+        return child
+
+    def test_finish_reports_the_sibling_it_unblocked(self):
+        """The moment a blocker closes is when the coordinator should start the next task."""
+        child = self.finish_child_with_blocked_sibling()
+        result = self.dispatch("finish", child.id)
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual((result["parallel"]["in_progress"], result["parallel"]["can_start"]), ([], ["9"]))
+
+    def test_failed_parallel_lookup_keeps_a_completed_finish_successful(self):
+        """The work is already integrated, so a tracker outage in the advice must not look like a failed finish."""
+        child = self.finish_child_with_blocked_sibling()
+        with patch.object(workflow, "ready_tasks", side_effect=workflow.TrackerError("offline", "network")):
+            result = self.dispatch("finish", child.id)
+        self.assertEqual((result["state"], child.state), ("Done", "Done"))
+        self.assertIn("offline", result["parallel"]["error"])
+
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""
         self.config.workflow.merge_mode = "local"

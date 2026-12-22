@@ -41,11 +41,13 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   default would keep receiving work at its old name. The local ref is the
   offline answer.
 - The coordinator creates the parent branch from the base and each subtask
-  branch from the parent. By default the coordinator integrates each subtask
-  before starting the next. `workflow.worktrees` allows unblocked siblings
-  and independent parents to run in parallel with `workflow begin ID --worktree`.
-  Use the checkout shown by inspect for direct edits and delegate sequentially
-  within each checkout. Branch creation stays with the coordinator.
+  branch from the parent. Without worktrees the coordinator integrates each
+  subtask before starting the next. With `workflow.worktrees` it runs unblocked
+  siblings and independent parents in parallel by default, each started with
+  `workflow begin ID --worktree`, up to `workflow.parallel_tasks`. That limit is
+  advice. A refusal would block an explicit user request or new work beside an
+  abandoned task. Use the checkout shown by inspect for direct edits and run one
+  implementation worker at a time in each checkout. Branch creation stays with the coordinator.
 - Begin remembers the root ID for a newly created standalone or implicit parent
   branch. A child's existing creation record also identifies its root. A changed
   root blocks resume only when the selected parent branch exists and Git shows

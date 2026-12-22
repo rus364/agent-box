@@ -15,7 +15,7 @@ the [MiniMax Code guide](minimax.md) for its profile controls and native scout.
 | --- | --- | --- |
 | [Shared skills](skills.md) | links on, workflow off | Shared skill tree plus managed copies for Freehand |
 | [Tracker](tracker.md) | off | Task commands for Vikunja, Jira and GitHub Projects |
-| [Workflow](workflow.md) | off | Sequential tasks, model routing, fresh review and parent PRs |
+| [Workflow](workflow.md) | off | Sequential or parallel tasks, model routing, fresh review and parent PRs |
 | [External API providers](external-providers.md) | off | Named API keys, separate CLI endpoints, explicit launches and workflow candidates |
 | [Agent browser](browser.md) | off | An isolated browser container per agent session, including host mode |
 | [Web links and CLI callbacks](links.md) | host access off | Display CLI links and optionally route localhost callbacks, including Antigravity sign-in |

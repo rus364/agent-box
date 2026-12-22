@@ -52,7 +52,7 @@ from .review_navigation import (
 )
 from .routing import SCOPED_PROVIDERS, eligible_weights, reserve_excluded, select
 from .sessions import SESSION_MARKERS
-from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons
+from .tracker.core import TrackerError, claim, checkboxes, root_task, completion_reasons, blocking_reasons, ready_tasks
 from .tracker.registry import make_adapter
 from .usage import PROVIDERS as USAGE_PROVIDERS, usage_snapshot
 from .workflow_state import (HANDOFF_DIR_ENV, BusyWorkflowLock, balance_vendor, checkout_context,
@@ -313,6 +313,32 @@ def tree(adapter, task):
         tasks.append(current)
         pending.extend(adapter.get(child) for child in current.children)
     return sorted(tasks, key=lambda task: task.id)
+
+
+def parallel_work(config, adapter, parent, tasks=None):
+    """Subtasks in progress and ready to start beside them, as advice for the coordinator.
+
+    Callers have already done their own work, so a tracker failure is reported
+    instead of raised.
+    """
+    limit = config.workflow.parallel_tasks
+    try:
+        get = cache(adapter.get)
+        known = {task.id: task for task in (tasks if tasks is not None else tree(adapter, get(parent)))}
+
+        def lookup(ident):
+            return known[ident] if ident in known else get(ident)
+
+        leaves = [task for task in known.values() if task.id != parent and not task.children]
+        active = [task.id for task in leaves if task.state == "In progress"]
+        startable = [task.id for task in ready_tasks(leaves, lookup, str(adapter.identity()["id"]))]
+    except (AgentBoxError, OSError) as exc:
+        return {"limit": limit, "error": f"Cannot list parallel subtasks: {exc}"}
+    result = {"limit": limit, "in_progress": active, "can_start": startable}
+    if startable and (free := limit - len(active)) > 0:
+        result["next_step"] = (f"Start up to {min(free, len(startable))} more of can_start now with "
+                               "agent-box workflow begin ID --worktree")
+    return result
 
 
 def unchecked(body):
@@ -1247,6 +1273,7 @@ def configuration_summary(config):
     return {"source": effective_config_source(), "merge_mode": config.workflow.merge_mode,
             "auto_push": config.workflow.auto_push, "pause_push": config.workflow.pause_push,
             "worktrees": config.workflow.worktrees,
+            "parallel_tasks": config.workflow.parallel_tasks if config.workflow.worktrees else 1,
             "use_tiers": config.workflow.use_tiers,
             "native_agent_wait": config.agents.codex.native_agent_wait.to_dict(),
             **scout_diagnostics(config),
@@ -1741,6 +1768,8 @@ def _inspect(root, binding, adapter, task, config, authors):
     result["plan_sync"] = describe(root, task, tracker_scope(root, binding, adapter), config)
     from .external_config import model_warnings
     result["warnings"] = model_warnings(config)
+    if config.workflow.worktrees and task.children and task.state != "Done":
+        result["parallel"] = parallel_work(config, adapter, task.id, tasks)
     if advisory:
         result["warnings"].append(advisory)
     if change and not task_base_blocks(config, task, parent):
@@ -3126,6 +3155,8 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             _schedule_after(root, binding, adapter, config, task, result)
             result["cleanup"] = release_branch(root, config, task, current["branch"], info["branch"],
                                                expected_head=result["integrated_head"], held_checkout=root)
+            if config.workflow.worktrees:
+                result["parallel"] = parallel_work(config, adapter, task.parent)
             return result
         if gw.current_branch(root) != info["branch"]:
             raise AgentBoxError(f"{gw.task_branch_hint(root, info['branch'])} before finishing parent work")
