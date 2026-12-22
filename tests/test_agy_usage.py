@@ -283,8 +283,8 @@ class AgyUsageTests(unittest.TestCase):
         """A timeout is not a logout. Dropping the quota would bring back dashes after one slow check."""
         self.token.unlink()
         first, timeout = self.native_account("first"), subprocess.TimeoutExpired("agy", 5)
-        killed = subprocess.CompletedProcess([], -9, b"", b"")
-        for responses in ([timeout], [killed], [first, self.quota_result(), timeout]):
+        killed, missing = (subprocess.CompletedProcess([], code, b"", b"") for code in (-9, 127))
+        for responses in ([timeout], [killed], [missing], [first, self.quota_result(), timeout]):
             with self.subTest(responses=responses):
                 with mock.patch.object(subprocess, "run", side_effect=[first, self.quota_result(), first]):
                     self.assertTrue(usage.usage_snapshot("agy", no_cache=True)["fresh"])
