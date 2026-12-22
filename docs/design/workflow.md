@@ -710,6 +710,14 @@ records the verdict without provider usage or reviewer wall time.
 
 ## Local landing
 
+- A host launch in a local base checkout refreshes tracked `AGENTS.md` from
+  its committed version. An isolated index builds the owned change with the
+  user's Git identity and a guarded ref transaction advances the local base.
+  With `auto_push`, the candidate commit is pushed with a lease on the old base
+  and confirmed on origin before advancing the local base. An unreachable or
+  different live base defers the refresh. The checkout update preserves unstaged
+  project text and leaves other index entries alone. A race after publication
+  is reported with the commit to reconcile.
 - `land merge` runs in the parent's checkout, which it finds from any checkout
   of the repository. Under the base's family target
   lock it verifies that the local base can fast-forward to the exact accepted

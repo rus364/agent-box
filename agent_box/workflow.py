@@ -30,7 +30,7 @@ import subprocess
 import sys
 import time
 from contextvars import ContextVar
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1162,6 +1162,16 @@ def diff_stats(root, base, review, span=None):
         raw_names = [path] if path else fields[index + 1:index + 3]
         names = [os.fsdecode(name) for name in raw_names]
         index += 1 if path else 3
+        if names == ["AGENTS.md"]:
+            from .plan_sync import managed_workflow_only
+
+            left, dots, right = span.partition("...")
+            if dots:
+                left = gw._merge_base(root, left, right)
+            else:
+                left, _, right = span.partition("..")
+            if left and right and managed_workflow_only(root, left, right):
+                continue
         sensitive = [name for name in names if any(path_matches(name, pattern) for pattern in review.sensitive_paths)]
         if not sensitive and all(any(path_matches(name, pattern) for pattern in review.ignored_paths) for name in names):
             continue
@@ -3329,9 +3339,14 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, config, p
         user = str(adapter.identity()["id"])
         if parent.state != "In progress" or parent.assignees != [user]:
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
+    prepare_source = None
+    if config is not None and config.workflow.enabled and config.workflow.merge_mode == "github":
+        from .project_commit import guidance_start
+
+        prepare_source = partial(guidance_start, root)
     parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
                                     verified_head=verified_heads.get(branch), worktree=parent_worktree,
-                                    preserve_checkout=keep_parent)
+                                    preserve_checkout=keep_parent, prepare_source=prepare_source)
     if parent_start:
         parent_saved = read_evidence(root, parent)
         parent_saved["branch_root"] = parent.id

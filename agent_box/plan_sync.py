@@ -192,18 +192,19 @@ def clear_queued(root, task, scope):
 
 def managed_workflow_only(root, base, head):
     """Normalize verified owned blocks, preserving surrounding bytes and uncertain changes."""
-    from .git_workflow import git
+    from .project_commit import tree_content, tree_entry
     from .repo_binding import update_block
-    versions = []
-    for revision in (base, head):
-        try:
-            original = git(root, "cat-file", "blob", f"{revision}:AGENTS.md", raw=True).decode("utf-8")
-            if "<!-- BEGIN AGENT-BOX workflow" not in original:
-                return False
-            versions.append(update_block(original, "", "workflow", root / "AGENTS.md"))
-        except (AgentBoxError, OSError, UnicodeError):
+    try:
+        old, new = (tree_entry(root, revision, "AGENTS.md") for revision in (base, head))
+        if not old or not new or old[0] != new[0]:
             return False
-    return versions[0] == versions[1]
+        prior, current = (tree_content(root, entry).decode() for entry in (old, new))
+        if "<!-- BEGIN AGENT-BOX workflow" not in current:
+            return False
+        path = root / "AGENTS.md"
+        return update_block(prior, "", "workflow", path) == update_block(current, "", "workflow", path)
+    except (AgentBoxError, OSError, UnicodeError):
+        return False
 
 
 def _disabled_event_reason(settings, event):

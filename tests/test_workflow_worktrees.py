@@ -70,6 +70,28 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.config.workflow.worktrees = True
         return self.dispatch("begin", task, "--worktree", cwd=cwd)
 
+    def test_github_begin_commits_guidance_first_in_the_parent_worktree(self):
+        """The new parent carries the refresh and its child inherits it, with the base untouched."""
+        self.assertEqual(self.config.workflow.merge_mode, "github")
+        base = self.commit(self.root, "AGENTS.md", "Project rules\n")
+        gw.git(self.root, "push", "origin", "main")
+        child = self.child()
+
+        result = self.begin(child.id)
+
+        self.assertEqual(gw.head_sha(self.root), base)
+        self.assertEqual((self.root / "AGENTS.md").read_text(), "Project rules\n")
+        self.assertEqual(result["parent_branch_start"]["commit"], result["task_branch_head"])
+        target = Path(result["worktree"]["path"])
+        self.assertEqual(gw.git(target, "rev-parse", "HEAD^"), base)
+        self.assertEqual(gw.git(target, "show", "-s", "--format=%s"), "docs: sync agent-box workflow instructions")
+        self.assertEqual(gw.changed_paths(target, base, "HEAD"), ["AGENTS.md"])
+        self.assertTrue((target / "AGENTS.md").read_text().endswith("Project rules\n"))
+        self.config.workflow.review.sensitive_paths = ["AGENTS.md"]
+        self.assertEqual(workflow.diff_stats(target, "main", self.config.workflow.review), ([], 0))
+        self.commit(target, "AGENTS.md", (target / "AGENTS.md").read_text() + "Human edit\n")
+        self.assertEqual(workflow.diff_stats(target, "main", self.config.workflow.review)[0], ["AGENTS.md"])
+
     def child(self, ident="8", title="Child", *, parent=None):
         parent = self.parent if parent is None else parent
         child = Task(ident, "1", title, state="Ready", parent=parent.id)

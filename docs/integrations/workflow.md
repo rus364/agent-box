@@ -1625,22 +1625,24 @@ review brief. A narrow change can use one focused check. The existing review
 policy and budgets still govern when a round opens. Polling a posted request or
 reconciling a saved result uses the original round.
 
-After a package update, the first host launch applies shared integrations. Each
-bound repository adopts changed workflow guidance when next opened with workflow
-enabled, in either host or container mode. The launcher checks the managed
-`AGENTS.md` block's hash, refreshes an intact outdated block or restores a missing
-one, and preserves surrounding text. A current block is not rewritten. The block
-itself records its revision; no separate per-repository package registry is needed.
-This can leave an intentional `AGENTS.md` change in Git for the coordinator to
-inspect and commit alongside project work.
+After a package update, the first host launch applies shared integrations. In
+local merge mode, a host launch with the base checked out compares the managed
+block of tracked `AGENTS.md` in `HEAD` with the installed guidance. It commits
+only the block update and preserves surrounding edits and unrelated staged
+changes. With `auto_push`, it publishes only when origin's live base equals the
+pre-refresh local base. With publication off or no origin, the commit stays local.
 
-Edited, malformed, duplicated or symlinked guidance is preserved with a diagnostic;
-reconcile it explicitly before using `ab-setup`. A failed write is also reported.
-The launch snapshot carries the result, exposed as `startup_guidance` by
-`workflow behavior --role coordinator`, so the coordinator knows why instructions changed or could not
-be refreshed. Help, diagnostics, shell launches and read-only workflow commands do
-not repair files. Existing rendered sessions never replace host guidance using
-their older immutable runtime; stop/relaunch to adopt a new runtime.
+The launch snapshot carries any commit or deferral under `startup_guidance` in
+`workflow behavior --role coordinator`. Resolve the reported condition and
+relaunch to retry. Staged `AGENTS.md` edits or malformed, edited or symlinked
+guidance defer the refresh. A host launch can start a host or box session. Help,
+diagnostics, shell launches and already-running sessions skip the refresh.
+
+In GitHub merge mode, `workflow begin` includes a needed refresh as the first
+commit of a new parent branch. A verified managed-block change alone adds no
+path or line review trigger. `tracker setup --apply` commits setup files locally
+in local mode. In GitHub mode, `ab-setup` requires committing the reported setup
+changes on a branch for a pull request.
 
 Instruction-delivery tests verify which rules are supplied. They do not establish
 that every model always follows them; bounded scenario checks provide separate

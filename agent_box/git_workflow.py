@@ -418,10 +418,11 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
     return {**change, "status": "diverged", "preview": preview, "message": message}
 
 
-def git(root, *args, timeout=30, raw=False, stdout=subprocess.PIPE, environ=None):
+def git(root, *args, timeout=30, raw=False, stdout=subprocess.PIPE, environ=None, input=None):
     try:
         options = {} if environ is None else {"environ": environ}
-        result = _run(["git", *map(str, args)], cwd=root, timeout=timeout, text=not raw, stdout=stdout, **options)
+        result = _run(["git", *map(str, args)], cwd=root, timeout=timeout, text=not raw, stdout=stdout,
+                      input=input, **options)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AgentBoxError(f"Git operation failed: {type(exc).__name__}") from None
     if result.returncode:
@@ -1133,7 +1134,7 @@ def check_switch_files(root, target):
 
 
 def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None, preserve_checkout=False,
-                  verified_head=None):
+                  verified_head=None, prepare_source=None):
     git(root, "check-ref-format", "--branch", base)
     local, remote = check_branch_start(root, branch, resume=resume, existing_only=existing_only or preserve_checkout,
                                        verified_head=verified_head)
@@ -1149,6 +1150,8 @@ def switch_branch(root, branch, base, *, resume=False, existing_only=False, work
         # A remote's default can supply the commit without becoming the task's upstream.
         if source.startswith("refs/remotes/"):
             source = git(root, "rev-parse", source)
+        if prepare_source is not None:
+            source = prepare_source(git(root, "rev-parse", source))
     if worktree is not None:
         _add_task_worktree(root, worktree, branch, source, tracking=remote and not local)
     elif source is None:
@@ -1337,10 +1340,11 @@ def _tracking_snapshot(root, base, url, *, existing_only=False):
         return {"status": "skipped", "reason": "Cannot inspect local remote-tracking ref"}
 
 
-def _update_direct_ref(root, target, head, old, *, reflog=None):
+def _update_direct_ref(root, target, head, old, *, reflog=None, checkout=None, before_commit=None, hooks=True):
     """Inspect symrefs under Git's ref lock: OID CAS alone resolves symbolic refs."""
     log_args = ["--create-reflog", "-m", reflog] if reflog else []
-    with subprocess.Popen(["git", "update-ref", "--no-deref", "--stdin", *log_args], cwd=root,
+    hook_args = [] if hooks else ["-c", "core.hooksPath=/dev/null"]
+    with subprocess.Popen(["git", *hook_args, "update-ref", "--no-deref", "--stdin", *log_args], cwd=root,
                           env={**os.environ, **ORIGINAL_OBJECTS}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, bufsize=0) as process:
         try:
@@ -1361,8 +1365,12 @@ def _update_direct_ref(root, target, head, old, *, reflog=None):
                 occupant, operation = branch_occupant(root, branch, *worktree_inventory(root))
                 if operation:
                     raise busy_worktree(occupant, operation)
-                if occupant is not None:
+                if occupant is not None and occupant != checkout:
                     raise AgentBoxError(f"Local base is checked out in another worktree at {occupant}")
+                if checkout is not None and occupant != checkout:
+                    raise AgentBoxError("Git checkout changed while preparing the ref update")
+            if before_commit is not None:
+                before_commit()
             process.communicate(b"commit\n", timeout=10)
             if process.returncode:
                 raise AgentBoxError("Git ref transaction failed")
@@ -1446,14 +1454,14 @@ def verified_local_integration(root, base, head, old):
     return False
 
 
-def _sync_tracking(root, base, url, head, snapshot):
+def _sync_tracking(root, base, url, head, snapshot, *, hooks=True):
     if "status" in snapshot:
         return snapshot
     try:
         if _tracking_target(root, base, url) != snapshot["ref"]:
             raise AgentBoxError("Fetch mapping changed during the remote operation")
         target = snapshot["ref"]
-        _update_direct_ref(root, target, head, snapshot["old"])
+        _update_direct_ref(root, target, head, snapshot["old"], hooks=hooks)
         if head is None:
             return {"status": "deleted", "ref": target}
         return {"status": "updated", "ref": target, "head": head}

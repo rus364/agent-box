@@ -16,7 +16,8 @@ from ..config import effective_config, session_check_note
 from .. import migrations
 from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
-from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_binding, write_setup
+from ..repo_binding import (BINDING_FILE, Binding, NoWorktree, commit_setup, repository_root, server_identity,
+                            write_binding, write_setup)
 from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
                    InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness,
@@ -470,13 +471,17 @@ def dispatch(args):
             raise TrackerError("Fix the board lifecycle first: " + "; ".join(
                 f"project {entry['project']}: {', '.join(entry['problems'])}" for entry in broken),
                 "configuration")
-        if config.workflow.enabled:
+        if config.workflow.merge_mode == "local":
+            written, outcome = commit_setup(root, binding, workflow_enabled=config.workflow.enabled)
+        elif config.workflow.enabled:
             written = write_setup(root, binding)
+            outcome = {"commit_on_branch": written}
         else:
             write_binding(root, binding)
             written = [str(root / BINDING_FILE)]
+            outcome = {"commit_on_branch": written}
         note = session_check_note()
-        return {"written": written, "binding": asdict(binding), "lifecycle": report,
+        return {"written": written, **outcome, "binding": asdict(binding), "lifecycle": report,
                 **({"note": note} if note else {})}
     task_writes = {"update", "tier", "relation", "comment", "check", "state", "normalized", "claim", "move"}
     needs_binding = args.command in task_writes or args.command in {"ready", "next", "create", "delete-project"}

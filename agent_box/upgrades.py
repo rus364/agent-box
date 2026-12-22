@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -120,17 +121,18 @@ def repository_guidance(settings, root):
     that fact and miss projects restored from older branches. Rendered sessions
     must not replace newer host guidance with their immutable older package.
     """
-    if not settings.workflow.enabled or in_session():
+    if (not settings.workflow.enabled or settings.workflow.merge_mode != "local"
+            or in_session() or not (root / ".git").exists()):
         return None
-    from .repo_binding import Binding, refresh_guidance
+    from .project_commit import ignored
+    from .repo_binding import BINDING_FILE, Binding, refresh_guidance
     try:
-        if Binding.session(root) is None:
+        if not os.path.lexists(root / BINDING_FILE) or ignored(root, BINDING_FILE) or Binding.session(root) is None:
             return None
-        return refresh_guidance(root)
-    except (AgentBoxError, OSError, UnicodeError) as exc:
+        return refresh_guidance(root, auto_push=settings.workflow.auto_push)
+    except (AgentBoxError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
         return {"status": "warning", "path": str(root / "AGENTS.md"),
-                "message": f"Workflow guidance was preserved: {exc}. Reconcile the file and run ab-setup; "
-                           "do not overwrite user edits or assume the managed instructions are current."}
+                "message": f"Workflow guidance update needs attention: {exc}."}
 
 
 def forget():

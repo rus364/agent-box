@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .atomicio import atomic_write_text
+from .atomicio import atomic_write_text, json_bytes
 from .errors import AgentBoxError
 from .workflow_behavior import COORDINATOR_LANGUAGE
 
@@ -105,11 +105,12 @@ class Binding:
         return result
 
 
-def binding_document(root, binding):
+def binding_document(root, binding, *, data=None):
     from .project_config import effective_path, load
     from .migrations import PROJECT_CONFIG
     # The first file of a managed worktree hides the inherited one, so it starts as its copy.
-    data = load(effective_path(root))
+    if data is None:
+        data = load(effective_path(root))
     tracker = data.setdefault("tracker", {})
     tracker.update(provider=binding.provider, project=binding.project, recursive=binding.recursive)
     tracker.setdefault("connections", {}).setdefault(binding.provider, {})["url"] = binding.server
@@ -250,26 +251,51 @@ Complete subtasks only after validation and integration into the parent branch; 
 """
 
 
-def refresh_guidance(root: Path):
-    """Refresh only hash-verified owned guidance; project text is not a package asset."""
-    path = root / "AGENTS.md"
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise AgentBoxError(f"Refusing to replace {path}; reconcile the workflow guidance explicitly")
-    original = path.read_bytes() if path.exists() else None
-    text = original.decode("utf-8") if original is not None else ""
-    updated = update_block(text, AGENT_RULES, "workflow", path)
-    if original == updated.encode("utf-8"):
+def refresh_guidance(root: Path, *, auto_push):
+    """Compare with committed guidance so worktree-only refreshes can be recovered."""
+    from . import git_workflow as gw
+    from . import project_commit as owned
+
+    name = "AGENTS.md"
+    path = root / name
+    branch = gw.current_branch(root)
+    head = gw.head_sha(root)
+    if not head:
+        raise AgentBoxError("Workflow guidance requires a committed Git HEAD")
+    entry = owned.tree_entry(root, head, name)
+    if not entry:
+        return None
+    original = owned.tree_content(root, entry).decode()
+    updated = update_block(original, AGENT_RULES, "workflow", path)
+    if original == updated:
         return {"status": "current", "path": str(path)}
-    mode = path.stat().st_mode & 0o777 if original is not None else 0o644
-    if path.is_symlink() or (path.read_bytes() if path.exists() else None) != original:
-        raise AgentBoxError(f"{path} changed during guidance refresh; retry after reconciling edits")
-    atomic_write_text(path, updated, mode)
-    restored = "<!-- BEGIN AGENT-BOX workflow" not in text
-    return {"status": "restored" if restored else "updated", "path": str(path),
-            "message": ("agent-box restored missing workflow guidance" if restored else
-                        "agent-box updated outdated workflow guidance to the installed package")
-                       + "; only its owned AGENTS.md block changed. Preserve this refresh alongside project work; "
-                         "it is a launcher integration update, not a user edit."}
+    if operation := gw.worktree_operation(root):
+        raise gw.busy_worktree(root, operation)
+    if branch is None:
+        raise AgentBoxError("HEAD is detached; check out the local base checkout to refresh guidance")
+    if branch.startswith("ab/"):
+        raise AgentBoxError(f"{branch} is a task branch; switch to the local base checkout to refresh guidance")
+    origin = gw.has_origin(root)
+    base = gw.tracking_base(root, allow_missing=True)
+    if base is None and origin:
+        base = gw.local_base(root)
+    if base is None:
+        branches = gw.git(root, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/").splitlines()
+        if [name for name in branches if not name.startswith("ab/")] == [branch]:
+            base = branch
+    if branch != base:
+        raise AgentBoxError(f"Check out the local base ({base or 'ambiguous without origin'}) to refresh guidance")
+    before = owned.snapshot(path)
+    if before[0] is None:
+        raise AgentBoxError(f"{path} is missing from the checkout; restore it before retrying")
+    working = update_block(before[0].decode(), AGENT_RULES, "workflow", path).encode()
+    report = owned.commit_project_files(root, branch, head, {name: updated.encode()}, {name: (before, working)},
+                                       owned.GUIDANCE_MESSAGE, publish=auto_push and origin)
+    restored = verified_block(split_instruction_bom(original)[1], "workflow", path) is None
+    destination = " and published it to origin" if report["published"] else " locally"
+    message = f"agent-box committed workflow guidance from the installed package ({report['commit'][:12]}){destination}."
+    return {"status": "restored" if restored else "updated", "path": str(path), **report,
+            "message": " ".join([message, *report["notices"]])}
 
 
 def setup_content(root: Path, binding: Binding):
@@ -336,3 +362,47 @@ def write_setup(root: Path, binding: Binding, *, instructions_only=False):
                 atomic_write_text(path, old[0].decode(), old[1])
         raise
     return [str(p) for p in content]
+
+
+def commit_setup(root: Path, binding: Binding, *, workflow_enabled):
+    """Apply explicit local setup while keeping unstaged instruction text and overrides out of Git."""
+    from . import git_workflow as gw
+    from . import project_commit as owned
+    from .config import effective_config
+    from .migrations import PROJECT_CONFIG
+    from .project_config import validate
+
+    branch, head = gw.current_branch(root), gw.head_sha(root)
+    if not branch or branch.startswith("ab/") or not head:
+        raise AgentBoxError("Local setup requires a checked-out non-task branch with a committed HEAD")
+    names = (BINDING_FILE, "AGENTS.md", "CLAUDE.md") if workflow_enabled else (BINDING_FILE,)
+    originals = {name: owned.snapshot(root / name) for name in names}
+    if workflow_enabled:
+        plan = setup_content(root, binding)
+    else:
+        binding.validate()
+        plan = {root / BINDING_FILE: json_bytes(binding_document(root, binding)).decode()}
+    baseline = effective_config(include_project=False)
+    content, worktree = {}, {}
+    for path, text in plan.items():
+        name = path.name
+        entry = owned.tree_entry(root, head, name)
+        committed = owned.tree_content(root, entry)
+        if name == BINDING_FILE:
+            document = json.loads(text)
+            validate(document, path, baseline=baseline)
+            # An untracked configuration is explicitly included by setup. For a tracked
+            # one, apply only the binding change to the committed project settings.
+            base = binding_document(root, binding, data=PROJECT_CONFIG.prepare(json.loads(committed))) if entry else document
+            validate(base, path, baseline=baseline)
+            desired, working = json_bytes(base), json_bytes(document)
+        else:
+            body, tag = (AGENT_RULES, "workflow") if name == "AGENTS.md" else ("@AGENTS.md\n", "instructions")
+            desired = update_block(committed.decode(), body, tag, path).encode()
+            working = text.encode()
+        if desired != committed or working != originals[name][0]:
+            content[name] = desired
+            worktree[name] = originals[name], working
+    report = (owned.commit_project_files(root, branch, head, content, worktree, owned.SETUP_MESSAGE)
+              if content else {"commit": None, "published": False, "notices": []})
+    return [str(path) for path in plan], report

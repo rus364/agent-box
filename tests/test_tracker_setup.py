@@ -2,21 +2,22 @@
 import json
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_box import completion, project_config
+from agent_box import completion, git_workflow as gw, project_config
 from agent_box.config import Config, TrackerConnection
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding, block_text, write_setup
 from agent_box.tracker import cli
+from workflow_fixtures import origin_path, repository
 
 
 class SetupScopeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.directory = temp.name
+        self.root = repository(self.directory)
         self.path = self.root / ".agent-box.json"
         self.config = Config()
         self.config.tracker.enabled = True
@@ -48,6 +49,52 @@ class SetupScopeTests(unittest.TestCase):
         self.assertEqual(Binding.load(self.root).project, "12")
         self.assertFalse((self.root / "AGENTS.md").exists())
         self.assertEqual(claude.read_bytes(), b"Project rules\r\n")
+
+    def test_local_setup_commits_only_binding_and_managed_blocks_and_leaves_origin_alone(self):
+        """Explicit setup can start tracking the binding while preserving project and staged edits."""
+        self.config.workflow.merge_mode = "local"
+        agents = self.root / "AGENTS.md"
+        claude = self.root / "CLAUDE.md"
+        agents.write_bytes(b"Committed agent rules\n")
+        claude.write_bytes(b"Committed Claude rules\n")
+        gw.git(self.root, "add", "AGENTS.md", "CLAUDE.md")
+        gw.git(self.root, "commit", "-m", "Project rules")
+        gw.git(self.root, "push", "origin", "main")
+        base = gw.head_sha(self.root)
+        agents.write_bytes(b"Unstaged agent edits\r\n")
+        (self.root / "unrelated").write_text("Staged\n")
+        gw.git(self.root, "add", "unrelated")
+
+        result = self.setup("--apply")
+
+        self.assertEqual(result["commit"], gw.head_sha(self.root))
+        self.assertFalse(result["published"])
+        self.assertEqual(gw.git(self.root, "rev-parse", "HEAD^"), base)
+        self.assertEqual(gw.git(self.root, "show", "-s", "--format=%s"), "chore: bind the project to agent-box")
+        self.assertEqual(gw.changed_paths(self.root, base, "HEAD"), [".agent-box.json", "AGENTS.md", "CLAUDE.md"])
+        self.assertEqual(gw.head_sha(origin_path(self.directory)), base)
+        self.assertTrue(gw.git(self.root, "show", "HEAD:AGENTS.md", raw=True).endswith(b"Committed agent rules\n"))
+        self.assertTrue(agents.read_bytes().endswith(b"Unstaged agent edits\r\n"))
+        self.assertEqual(gw.git(self.root, "diff", "--cached", "--name-only"), "unrelated")
+        self.assertIsNone(self.setup("--apply")["commit"])
+        self.assertEqual(gw.head_sha(self.root), result["commit"])
+
+    def test_github_setup_names_the_files_to_commit_on_a_branch(self):
+        """Setup in GitHub mode leaves integration into the base to the project's PR workflow."""
+        base = gw.head_sha(self.root)
+        result = self.setup("--apply")
+        self.assertEqual(result["commit_on_branch"], [str(self.path), str(self.root / "AGENTS.md")])
+        self.assertEqual(gw.head_sha(self.root), base)
+
+    def test_new_local_setup_leaves_a_clean_checkout(self):
+        """New generated project files are tracked together without a separate staging step."""
+        self.config.workflow.merge_mode = "local"
+        base = gw.head_sha(self.root)
+        result = self.setup("--apply")
+        self.assertEqual(result["commit"], gw.head_sha(self.root))
+        self.assertEqual(gw.changed_paths(self.root, base, "HEAD"), [".agent-box.json", "AGENTS.md"])
+        self.assertEqual(gw.git(self.root, "status", "--porcelain"), "")
+        self.assertEqual(gw.head_sha(origin_path(self.directory)), base)
 
     def test_setup_inside_a_session_names_the_settings_it_was_checked_against(self):
         """The host may use another tracker by now, so its next launch can reject this binding."""
