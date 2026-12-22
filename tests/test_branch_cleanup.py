@@ -629,11 +629,16 @@ class CleanupTests(unittest.TestCase):
                     for kind in ('local', 'remote'):
                         self.assertEqual(result[kind], {'status': 'deleted', 'head': self.head})
                     github.view.assert_called_with(self.root, 'o/r', 9)
-        # The last copy can survive only on origin, without any ref here.
-        gw.git(self.origin, 'update-ref', self.ref, self.head)
-        with patch.object(github, 'gh', return_value=[pr_page([older, merged])]):
-            result = self.dispatch_land('cleanup')['cleanup']
-        self.assertEqual([result[kind]['status'] for kind in ('local', 'remote')], ['absent', 'deleted'], result)
+        # The last copy can survive only on origin, with a tracking ref that is missing or names an older merge.
+        tracking = 'refs/remotes/origin/' + self.branch
+        for stale in (None, gw.head_sha(self.root)):
+            gw.git(self.origin, 'update-ref', self.ref, self.head)
+            gw.git(self.root, 'update-ref', *(['-d', tracking] if stale is None else [tracking, stale]))
+            rows = [{**older, 'headRefOid': stale or older['headRefOid']}, merged]
+            with self.subTest(stale=stale), patch.object(github, 'gh', return_value=[pr_page(rows)]):
+                result = self.dispatch_land('cleanup')['cleanup']
+                self.assertEqual([result[kind]['status'] for kind in ('local', 'remote')], ['absent', 'deleted'], result)
+                github.view.assert_called_with(self.root, 'o/r', 9)
 
     def test_github_absent_parent_recovers_pr_proof_for_descendant_retry(self):
         """A merged PR supplies integration evidence even after every parent ref is gone."""

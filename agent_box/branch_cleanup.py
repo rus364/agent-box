@@ -125,10 +125,9 @@ def _merged_head(root, url, branch, base, *, prefix=None):
     if (len(relevant) > 1 and all(row["state"] == "MERGED" for row in relevant)
             and len({row["headRefName"] for row in relevant}) == 1):
         # A reused branch keeps its history; its surviving tip names the merge that landed it.
-        # A narrow fetch can leave the last copy on origin without a tracking ref.
+        # Without a local copy ask origin: its tracking ref can be missing or stale.
         name = relevant[0]["headRefName"]
-        ref = gw.base_ref(root, name, required=False)
-        head = gw.git(root, "rev-parse", ref) if ref else gw.remote_branch_head(root, name)
+        head = gw.local_branch_head(root, name, required=False) or gw.remote_branch_head(root, name)
         relevant = [row for row in relevant if head and row.get("headRefOid") == head]
     if len(relevant) != 1 or relevant[0]["state"] != "MERGED":
         raise AgentBoxError("Merged PR is missing or ambiguous; preserving the branch")
