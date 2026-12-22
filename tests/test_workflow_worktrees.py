@@ -1704,8 +1704,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.parent.state = "Ready"
         self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [child.id])
 
-    def test_parallel_report_covers_every_depth_once(self):
-        """A nested subtask and its running parent are one piece of work, and both levels can be started."""
+    def test_parallel_report_covers_every_depth(self):
+        """Begin claims only the root, so a running middle task and its nested subtask were each started."""
         middle = self.child()
         nested = self.child("9", "Nested", parent=middle)
         self.begin(middle.id)
@@ -1713,7 +1713,19 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id], [nested.id]))
         self.begin(nested.id)
         report = self.dispatch("inspect", self.parent.id)["parallel"]
-        self.assertEqual((report["in_progress"], report["can_start"]), ([nested.id], []))
+        self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], []))
+
+    def test_ready_subtask_with_earlier_work_is_offered_for_resume(self):
+        """Begin refuses the branch deferred work left behind, so the report must name the command that continues it."""
+        child = self.child()
+        self.begin(child.id)
+        child.state = "Ready"
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual((report["can_start"], report["can_resume"]), ([], [child.id]))
+        self.assertIn("workflow resume ID --worktree", report["next_step"])
+        self.assertNotIn("workflow begin", report["next_step"])
+        self.dispatch("resume", child.id, "--worktree")
+        self.assertEqual(child.state, "In progress")
 
     def finish_child_with_blocked_sibling(self):
         child, sibling = self.child(), self.child("9", "Sibling")
