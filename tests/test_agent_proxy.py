@@ -617,6 +617,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'inspect_workspace_container', return_value={'State': {'Status': 'stopped'}}),
               mock.patch.object(runtime, 'remove_workspace_container_then_confirm_absent') as remove,
               mock.patch.object(runtime, 'remove_browser_sessions', side_effect=AgentBoxError('browser busy')),
+              mock.patch.object(runtime, 'remove_nested_podman_volume', return_value=False),
               mock.patch.object(runtime.host_k3s, 'refuse_owners'), mock.patch.object(runtime.host_k3s, 'load', return_value=None),
               mock.patch.object(runtime.links, 'stop') as links,
               mock.patch.object(runtime, 'warn') as warn):
