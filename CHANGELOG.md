@@ -7,10 +7,11 @@
   before running checks, in both merge modes. Finishing a subtask also pushes
   its parent. A failed push is only a warning, except that in GitHub mode with
   GitHub integration and `auto_push` on, finish still requires the parent push
-  to succeed. Branches become visible to everyone who can read the repository, and a push can start
-  CI configured for every branch. Turn `auto_push` off globally or in a project
-  to keep them local. Turn `workflow.cleanup_remote_branches` on to delete them
-  after integration. [Settings](docs/integrations/workflow.md#settings)
+  to succeed. Branches become visible to everyone who can read the repository,
+  and a push can start CI configured for every branch. Turn `auto_push` off
+  globally or in a project to disable these backups. Turn
+  `workflow.cleanup_remote_branches` on to delete them after integration.
+  [Settings](docs/integrations/workflow.md#settings)
 
 - `workflow.pause_push` is removed. Pause follows `workflow.auto_push`, and
   `--push` or `--no-push` still decides for one pause. Global settings that
@@ -19,8 +20,8 @@
 
 - With `workflow.cleanup_remote_branches` on (off by default), cleanup deletes
   a finished subtask's branch once the published parent or base contains it.
-  It also removes the local `refs/remotes/origin/` ref that made a deleted
-  branch look alive.
+  When origin fetches from where it pushes, cleanup also removes the local
+  `refs/remotes/origin/` ref that made a deleted branch look alive.
 
 - Subtask commands warn when the parent branch has drifted from the base and
   name the conflicting files.
@@ -38,9 +39,9 @@
 - Text selected in agents under tmux reaches the desktop clipboard when the
   terminal accepts OSC 52 writes. [Clipboard](docs/integrations/clipboard.md)
 
-- Worker launches no longer ask for `--write-path` because the list contains
-  MiniMax, Antigravity or Freehand. Without grants those candidates are skipped
-  and named in the result, and Codex and Claude Code keep their usual tools.
+- Worker lists that mix Codex or Claude Code with MiniMax, Antigravity or
+  Freehand launch without `--write-path`. The candidates that need grants are
+  skipped and named in the result, and the others keep their usual tools.
   Workers and scouts also run natively when the selected candidate can.
 
 - When implementation is delegated to workers, the coordinator makes only small,
