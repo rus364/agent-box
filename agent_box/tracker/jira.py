@@ -72,6 +72,10 @@ class JiraAdapter:
             raise TrackerError("Configure Jira workflow statuses: " + "; ".join(result["problems"]), "configuration")
         return result
 
+    def check_readiness(self, project):
+        # Without the full lifecycle search cannot exclude Done and would hydrate the whole archive.
+        self.board(project)
+
     def lifecycle_report(self, projects=None):
         if projects is None:
             projects = self.subtree(self.binding.project, self.binding.recursive) if self.binding else []

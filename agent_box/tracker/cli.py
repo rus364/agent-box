@@ -19,9 +19,9 @@ from ..paths import WORKFLOW_STATE
 from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_setup
 from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
-                   InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_transition, checkboxes,
-                   claim, error_detail, evidence_fields, ready_tasks, root_task, set_checkboxes, sync_progress,
-                   task_context, write_batch)
+                   InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness,
+                   check_transition, checkboxes, claim, error_detail, evidence_fields, ready_tasks, root_task,
+                   set_checkboxes, sync_progress, task_context, write_batch)
 from .registry import make_adapter
 
 
@@ -549,6 +549,8 @@ def dispatch(args):
                 with after_write(f"Created task {task.id}. Do not create it again. Check its tier."):
                     return adapter.set_tier(task.id, args.tier)
             return task
+        if args.command in ("ready", "next"):
+            check_readiness(adapter, project)
         tasks = adapter.search(project, getattr(args, "query", ""), args.recursive or bool(binding and binding.recursive),
                                open_only=not getattr(args, "include_done", False))
         if sync:

@@ -341,6 +341,18 @@ class JiraContractTests(unittest.TestCase):
             self.assertEqual(cli.dispatch(cli.parser().parse_args(["next"]))["id"], "TEST-1")
         self.assertIn('status != "104"', search.call_args.args[0])
 
+    def test_ready_reports_a_broken_workflow_before_reading_any_issue(self):
+        """Without Ready every issue is Unknown: reading the archive only to answer with an empty queue helps nobody."""
+        tracker, fixture = adapter(cloud=True)
+        fixture.statuses = [row for row in fixture.statuses if row["name"] != "Ready"]
+        for command in ("ready", "next"):
+            with self.subTest(command=command), \
+                    patch.object(cli, "context", return_value=(tracker, tracker.binding, None)), \
+                    patch.object(fixture, "search") as search:
+                with self.assertRaisesRegex(TrackerError, "Configure Jira workflow statuses.*Ready"):
+                    cli.dispatch(cli.parser().parse_args([command]))
+                search.assert_not_called()
+
     def test_close_with_reason_rereads_after_its_own_journal_write(self):
         """A command's own reason changes the revision, but must not make its following transition stale."""
         from agent_box.tracker import cli

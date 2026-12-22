@@ -319,7 +319,7 @@ does not prove that an uncertain create failed.
 Lifecycle comes from **native workflow statuses**, rather than an agile board's
 columns. Every issue type in the project must expose the five lifecycle names
 above, ignoring case, with one status ID per name shared across issue types.
-Additional statuses read as `Unknown`. Setup reports missing/ambiguous statuses;
+Additional statuses read as `Unknown`. Setup reports missing/ambiguous statuses, and `ready` and `next` refuse until they are fixed;
 configure workflows in Jira administration before applying the binding. State
 changes require exactly one currently available transition to the requested
 status. Before posting a reason or assigning a claim, the command checks the

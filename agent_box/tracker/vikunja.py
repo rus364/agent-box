@@ -520,12 +520,20 @@ class VikunjaAdapter:
             raise TrackerError("Parent relation cycle", "conflict")
         before = {task.id: self._move_fingerprint(task) for task in moving}
 
+        def restore(task, state):
+            moved = f"Task {task.id} is already in project {target}"
+            with after_write(f"{moved}, but its {state} state is not confirmed. Rerun the same move to finish it."):
+                after = self.set_state(task, state)
+            with after_write(f"{moved} in {state}. Only the local move journal was not updated. "
+                             "Rerun the same move to clear it."):
+                del pending[task.id]
+                checkpoint(pending)
+            return after
+
         def move_one(task):
             if task.project == target:
                 recorded = pending[task.id]
-                after = self.set_state(task, recorded["state"])
-                del pending[task.id]
-                checkpoint(pending)
+                after = restore(task, recorded["state"])
                 self._check_moved(after, recorded["fingerprint"])
                 return {**after.to_dict(full=False), "previous_number": recorded["number"]}
             current = self.get(task.id)
@@ -540,9 +548,7 @@ class VikunjaAdapter:
                 raise TrackerError(f"Task {task.id} move was not confirmed", "conflict")
             # Unconditional: Done is read from the task's flag, not its card, so a
             # done card left in the default column would still read as Done.
-            after = self.set_state(after, task.state)
-            del pending[task.id]
-            checkpoint(pending)
+            after = restore(after, task.state)
             self._check_moved(after, before[task.id])
             return {**after.to_dict(full=False), "previous_number": task.number}
 

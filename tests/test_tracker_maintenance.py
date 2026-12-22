@@ -498,6 +498,23 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(self.adapter.get('21').project, '2')
         self.assertEqual(self.adapter.get('22').project, '1')
 
+    def test_a_failed_journal_cleanup_names_the_move_that_already_happened(self):
+        """The provider confirmed the move; a full disk afterwards must not read as an unknown write."""
+        def cleanup_fails(pending):
+            if not pending:
+                raise OSError("disk full")
+
+        saved = {}
+        for step in ("move", "resume"):
+            with self.subTest(step=step):
+                with self.assertRaisesRegex(TrackerError, "Task 40 is already in project 1 in Backlog.*Rerun") as caught:
+                    self.adapter.move([self.adapter.get('40')], '1', saved, cleanup_fails)
+                self.assertNotEqual(caught.exception.category, "unknown-outcome")
+                self.assertEqual((self.adapter.get('40').project, self.adapter.get('40').state), ('1', 'Backlog'))
+                # The file on disk still holds the entry its failed cleanup meant to drop.
+                saved = {'40': {'state': 'Backlog', 'number': 1,
+                                'fingerprint': self.adapter._move_fingerprint(self.adapter.get('40'))}}
+
     def test_a_rerun_finishes_an_interrupted_move_without_touching_what_already_moved(self):
         """An interruption must be recoverable by repeating the same command."""
         original = self.client.patch

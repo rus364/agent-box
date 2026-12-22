@@ -632,6 +632,13 @@ def check_transition(adapter, task, state):
         check(task, state)
 
 
+def check_readiness(adapter, project):
+    """A lifecycle that reads every task as Unknown is a setup error, not an empty queue."""
+    check = getattr(adapter, "check_readiness", None)
+    if check:
+        check(project)
+
+
 def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="tracker claim",
           allow_claimed=False) -> tuple[Task, bool]:
     """Return the confirmed task and whether this claim observed a new start."""
