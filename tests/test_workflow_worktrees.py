@@ -253,6 +253,57 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.current_branch(source), gw.branch_name(first))
         self.assertEqual((source / "draft").read_text(), "keep")
 
+    def test_branch_refusals_leave_both_ready_claims_and_checkouts_untouched(self):
+        """A child or parent ref that cannot be used must fail before either tracker write."""
+        self.config.workflow.worktrees = True
+        child = self.child()
+        start = gw.head_sha(self.root)
+        later = self.commit(self.root, "later", "remote work")
+        branch = gw.branch_name(child)
+        gw.git(self.root, "branch", branch, start)
+        for case in ("exists", "behind", "diverged", "parent behind"):
+            remote = f"refs/remotes/origin/{branch}"
+            if case == "behind":
+                gw.git(self.root, "update-ref", remote, later)
+            if case == "diverged":
+                tip = gw.git(self.root, "commit-tree", "HEAD^{tree}", "-p", start, "-m", "local work")
+                gw.git(self.root, "branch", "-f", branch, tip)
+            if case == "parent behind":
+                gw.git(self.root, "branch", "-D", branch)
+                gw.git(self.root, "update-ref", "-d", remote)
+                branch = gw.branch_name(self.parent)
+                gw.git(self.root, "branch", branch, start)
+                gw.git(self.root, "update-ref", f"refs/remotes/origin/{branch}", later)
+            for flags in ([], ["--worktree"]):
+                with self.subTest(case=case, flags=flags):
+                    before = gw.worktree_inventory(self.root)
+                    with self.assertRaisesRegex(AgentBoxError, "already exists" if case == "exists" else "diverged"):
+                        self.dispatch("begin", child.id, *flags, *([] if case == "exists" else ["--resume"]))
+                    self.adapter.update.assert_not_called()
+                    self.adapter.set_state.assert_not_called()
+                    for task in (self.parent, child):
+                        self.assertEqual((task.state, task.assignees), ("Ready", []))
+                    self.assertEqual(gw.worktree_inventory(self.root), before)
+                    if case != "parent behind":
+                        self.assertIsNone(gw.task_branch(self.root, self.parent))
+
+    def test_unclaimable_child_never_starts_its_ready_parent(self):
+        """A blocked, deferred or foreign task cannot justify starting the deliverable."""
+        self.config.workflow.worktrees = True
+        child = self.child()
+        self.tasks["9"] = Task("9", "1", "Dependency", state="Ready")
+        for state, owners, blockers in (("Ready", [], ["9"]), ("Backlog", [], []), ("Ready", ["2"], [])):
+            child.state, child.assignees, child.blockers = state, owners, blockers
+            for flags in ([], ["--worktree"]):
+                with self.subTest(state=state, owners=owners, blockers=blockers, flags=flags):
+                    with self.assertRaises(TrackerError):
+                        self.dispatch("begin", child.id, *flags)
+                    self.adapter.update.assert_not_called()
+                    self.adapter.set_state.assert_not_called()
+                    self.assertEqual((self.parent.state, self.parent.assignees), ("Ready", []))
+                    self.assertIsNone(gw.task_branch(self.root, self.parent))
+                    self.assertEqual(gw.current_branch(self.root), "main")
+
     def test_plain_begin_after_tracker_claim_starts_parent_and_child_once(self):
         """A separate claim still allows first branch creation and records the child's original tip."""
         child = self.child()
@@ -909,6 +960,20 @@ class ManagedWorktreeTests(unittest.TestCase):
         gw.git(parent_root, "rebase", "--abort")
         self.assertEqual(self.dispatch("finish", child.id)["integrated_head"], child_head)
         self.assertEqual(gw.head_sha(parent_root), child_head)
+
+    def test_finish_names_resume_for_a_missing_managed_parent_checkout(self):
+        """The child cannot advance the parent until its registered checkout is restored."""
+        child = self.child()
+        target = Path(self.begin(child.id)["worktree"]["path"])
+        self.commit(target, "change", "child work")
+        self.validate(child, target)
+        parent = Path(self.dispatch("inspect", "7")["worktree"]["path"])
+        shutil.rmtree(parent)
+        with self.assertRaisesRegex(AgentBoxError, "workflow resume 7"):
+            self.dispatch("finish", child.id)
+        self.assertEqual(child.state, "In progress")
+        self.dispatch("resume", "7")
+        self.assertEqual(self.dispatch("finish", child.id)["state"], "Done")
 
     def test_finish_names_an_unreachable_parent_checkout_for_retry(self):
         """A registered parent whose files are unavailable must keep its original ref until the checkout is reachable."""
@@ -1594,6 +1659,45 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertEqual(workflow.read_evidence(target, self.parent), evidence)
                 self.assertIn(user_tree, gw.worktree_inventory(self.root)[1])
 
+    def test_done_worktree_does_not_redirect_inspection_to_released_work(self):
+        """A busy checkout may survive cleanup, but the coordinator should still move on."""
+        child = self.child()
+        self.begin(child.id)
+        child.state = "Done"
+        self.assertIn("workflow inspect 7", self.dispatch("inspect", "8")["next_step"])
+        self.parent.state = "Done"
+        self.assertIn("tracker ready", self.dispatch("inspect", "7")["next_step"])
+
+    def test_missing_active_checkout_requires_recovery_before_finish_or_merge(self):
+        """Only Done cleanup can fall back to the caller when the registered directory disappeared."""
+        self.config.workflow.merge_mode = "local"
+        target = Path(self.begin()["worktree"]["path"])
+        self.commit(target, "work", "accepted")
+        self.validate(self.parent, target)
+        self.dispatch("finish", "7")
+        shutil.rmtree(target)
+        for args in (("finish", "7"), ("land", "7", "merge")):
+            with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "workflow resume 7"):
+                self.dispatch(*args)
+        self.assertEqual(self.parent.state, "In review")
+        self.assertEqual(self.dispatch("resume", "7")["checkout"], str(target))
+
+    def test_parent_inspection_follows_open_child_and_reopens_review_for_its_start(self):
+        """A new child needs a resumed parent before paying for the parent review."""
+        self.config.workflow.review.policy = "always"
+        parent = Path(self.begin()["worktree"]["path"])
+        self.parent.state = "In review"
+        child = self.child()
+        for cwd in (self.root, parent):
+            step = self.dispatch("inspect", "7", cwd=cwd)["next_step"]
+            self.assertIn("workflow inspect 8", step)
+            self.assertNotIn("workflow review 7", step)
+            self.assertNotIn("workflow validate 7", step)
+        step = self.dispatch("inspect", child.id)["next_step"]
+        self.assertIn("workflow begin 8 --resume", step)
+        self.dispatch("begin", child.id, "--resume", "--worktree")
+        self.assertEqual((self.parent.state, child.state), ("In progress", "In progress"))
+
     def test_missing_worktree_of_a_done_task_points_to_cleanup_not_resume(self):
         """A Done task cannot resume, so the hint must name the registration cleanup instead."""
         target = Path(self.begin()["worktree"]["path"])
@@ -1781,6 +1885,17 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.begin(nested.id)
         report = self.dispatch("inspect", self.parent.id)["parallel"]
         self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], []))
+
+    def test_unassigned_ready_worktree_names_a_claim_that_reuses_its_checkout(self):
+        """Resume alone needs an owner, and plain begin from main would collide with the occupied branch."""
+        child = self.child()
+        checkout = self.begin(child.id)["worktree"]["path"]
+        child.state, child.assignees = "Ready", []
+        hint = self.dispatch("inspect", child.id)["next_step"]
+        self.assertIn("workflow begin 8 --resume --worktree", hint)
+        result = self.dispatch("begin", "8", "--resume", "--worktree")
+        self.assertEqual(result["worktree"]["path"], checkout)
+        self.assertEqual(child.assignees, ["1"])
 
     def test_ready_subtask_with_earlier_work_is_offered_for_inspection_not_a_fresh_start(self):
         """Existing work, local or only on origin, needs inspection before it continues, not a fresh start."""

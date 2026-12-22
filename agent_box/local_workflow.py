@@ -20,15 +20,15 @@ def _constraints(adapter, task):
     return reasons, tasks
 
 
-def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=None, unadvanced_base=None):
+def _publish(root, task, base, task_head, reviewed_fork, url, *, task_branch=None, expected_base=None, unchanged=False):
     if url is None:
         return {"status": "disabled", "pushed": False}
     try:
         return {"status": "published", **gw.push_local_base(
             root, base, task_head, reviewed_fork=reviewed_fork, expected_url=url,
-            task_branch=task_branch, expected_base_head=unadvanced_base)}
+            task_branch=task_branch, expected_base_head=expected_base)}
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
-        progress = "Local base was left unchanged" if unadvanced_base else "Local merge succeeded"
+        progress = "Local base was left unchanged" if unchanged else "Local merge succeeded"
         raise AgentBoxError(
             f"{progress}, but base publication failed: {exc}. "
             f"Task remains In review; preserve its branch and run workflow land {task.id} merge "
@@ -121,13 +121,13 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
             raise
         reasons.append(str(exc))
         statistics = {"files": None, "lines": None, "reasons": [str(exc)], "verdict": None, "delta": None}
-    if diverged and not publish_diverged:
+    if diverged and (reasons or args.action == "inspect"):
         reasons.insert(0, change["message"])
     if args.action == "inspect":
         warning = gw.tracking_base_warning(root, base)
         warnings = [warning] if warning else []
         if publish_diverged:
-            warnings.append(f"Local base {base} has diverged. Landing will check whether origin still points to "
+            warnings.append("Publication alone can still land this head if live origin points to "
                             f"the reviewed fork {fork[:12]} or contains the accepted head {task_head[:12]}.")
         return {"task": task.id, "branch": branch, "base": base,
                 "head": task_head, "base_head": base_head,
@@ -140,8 +140,13 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     reviewed_fork = saved.get("base_head") if staged or publish_diverged else None
     url = published_head = tracking = None
     if config.workflow.auto_push:
-        url, published_head, tracking = gw.preflight_local_publication(
-            root, base, task_head, reviewed_fork=reviewed_fork, integrated=integrated)
+        try:
+            url, published_head, tracking = gw.preflight_local_publication(
+                root, base, task_head, reviewed_fork=reviewed_fork, integrated=integrated)
+        except AgentBoxError as exc:
+            if publish_diverged:
+                raise AgentBoxError(f"{exc} {change['message']}") from None
+            raise
     main, worktrees = gw.worktree_inventory(root)
     if not integrated and (publish_diverged or published_head is not None):
         occupant, _ = gw.task_worktree(base, main, worktrees)
@@ -186,7 +191,7 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
     else:
         publication = _publish(root, task, base, task_head, reviewed_fork, url,
                                task_branch=branch if stay_on_task else None,
-                               unadvanced_base=base_head if warning else None)
+                               expected_base=base_head if integrated or warning else None, unchanged=bool(warning))
     adapter.set_state(task, "Done")
     result = {"task": task.id, "state": "Done", "integrated_head": task_head,
               "merge": {"base": base, "head": task_head}, "publication": publication}

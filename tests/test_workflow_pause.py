@@ -51,6 +51,12 @@ class PauseTests(WorkflowCase):
         self.adapter.update.assert_not_called()
         self.adapter.relate.assert_not_called()
 
+    def test_inspect_after_pause_names_resume_from_the_base(self):
+        """The checkpoint stays on its branch while the ordinary checkout returns to main."""
+        self.stop('--no-push')
+        self.assertIn('workflow resume 1', self.run_workflow('inspect', '1')['next_step'])
+        self.assertEqual(self.run_workflow('resume', '1')['branch'], self.branch)
+
     def test_explicit_checkpoint_publishes_even_in_local_delivery_mode(self):
         """Checkpoint opt-in is independent of landed-base publication and ignores ambient mirror/tag pushes."""
         self.config.workflow.merge_mode = 'local'

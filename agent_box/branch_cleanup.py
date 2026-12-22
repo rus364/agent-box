@@ -119,13 +119,10 @@ def merged_identity(pr, branch, base, expected=None):
 def _merged_head(root, url, branch, base, *, prefix=None):
     from . import github_workflow as github
     repo = gw.github_repository(url)
-    head_filter = ("--head", branch) if branch else ()
-    rows = github.gh(root, "pr", "list", "--repo", repo, *head_filter,
-                     "--base", base, "--state", "all", "--limit", "1000",
-                     "--json", "number,state,headRefName", json_output=True)
-    relevant = [row for row in rows if row["state"] in ("OPEN", "MERGED")
-                and (branch or row["headRefName"].startswith(prefix))]
-    if len(rows) >= 1000 or len(relevant) != 1 or relevant[0]["state"] != "MERGED":
+    rows = github.pr_history(root, repo, branch, base)
+    relevant = [row for row in rows if (row["headRefName"] == branch if branch
+                                       else row["headRefName"].startswith(prefix))]
+    if len(relevant) != 1 or relevant[0]["state"] != "MERGED":
         raise AgentBoxError("Merged PR is missing or ambiguous; preserving the branch")
     return merged_identity(github.view(root, repo, relevant[0]["number"]),
                            branch or relevant[0]["headRefName"], base)

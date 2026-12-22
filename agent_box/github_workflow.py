@@ -48,16 +48,51 @@ def find_pr(root, repo, branch, base):
     asking GitHub cannot go stale, and an ambiguous answer stops the operation
     rather than picking one.
     """
+    match = matching_pr(root, repo, branch, base)
+    return match["number"] if match else None
+
+
+def pr_history(root, repo, branch, base, *, include_body=False):
+    """Namespace cleanup and full head listings need proof beyond a bounded CLI result."""
+    owner, name = repo.split("/")
+    query = """query($owner:String!,$name:String!,$base:String!,$head:String,$body:Boolean!,$endCursor:String) {
+      repository(owner:$owner,name:$name) {
+        pullRequests(first:100,after:$endCursor,baseRefName:$base,headRefName:$head,states:[OPEN,MERGED]) {
+          nodes { number state headRefName url @include(if:$body) body @include(if:$body) }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }"""
+    head_filter = ("-f", "head=" + branch) if branch else ()
+    pages = gh(root, "api", "graphql", "--paginate", "--slurp", "-f", "query=" + query,
+               "-f", "owner=" + owner, "-f", "name=" + name, "-f", "base=" + base,
+               "-F", "body=true" if include_body else "body=false", *head_filter, json_output=True)
+    if not pages:
+        raise AgentBoxError("GitHub returned no PR history pages")
+    rows = []
+    for index, page in enumerate(pages):
+        if page.get("errors"):
+            raise AgentBoxError("GitHub could not read the complete PR history")
+        connection = page["data"]["repository"]["pullRequests"]
+        if connection["pageInfo"]["hasNextPage"] != (index + 1 < len(pages)):
+            raise AgentBoxError("GitHub returned incomplete PR history")
+        rows.extend(connection["nodes"])
+    return rows
+
+
+def matching_pr(root, repo, branch, base, *, include_body=False):
+    fields = "number,state,url,body" if include_body else "number,state"
+    limit = 100
     rows = gh(root, "pr", "list", "--repo", repo, "--head", branch, "--base", base,
-              "--state", "all", "--json", "number,state", json_output=True)
-    open_prs = [row for row in rows if row["state"] == "OPEN"]
-    merged = [row for row in rows if row["state"] == "MERGED"]
-    if len(open_prs) == 1:
-        return open_prs[0]["number"]
-    if not open_prs and len(merged) == 1:
-        return merged[0]["number"]
-    if open_prs or merged:
-        raise AgentBoxError(f"Several pull requests match {branch}; select the intended PR explicitly")
+              "--state", "all", "--limit", str(limit), "--json", fields, json_output=True)
+    if len(rows) >= limit:
+        rows = pr_history(root, repo, branch, base, include_body=include_body)
+    for state in ("OPEN", "MERGED"):
+        matches = [row for row in rows if row["state"] == state]
+        if len(matches) > 1:
+            raise AgentBoxError(f"Several pull requests match {branch}; select the intended PR explicitly")
+        if matches:
+            return matches[0]
     return None
 
 
@@ -140,7 +175,7 @@ def acceptance_blockers(root, config, tasks, pr, saved, base, *, approved, integ
     if not github_approval_matches(pr, saved, approved):
         span = None
         head, fork = saved.get("head"), saved.get("base_head")
-        if review.final_review and review.policy != "off" and head and fork:
+        if head and fork and (review.final_review and review.policy != "off" or pr["state"] == "MERGED"):
             span = f"{fork}..{head}"
             integrated = fork == head
         files, lines = diff_stats(root, base, review, span=span)
@@ -216,26 +251,40 @@ def staged_fork_blockers(root, repo, pr, review, saved):
     return []
 
 
-def completed_pr_fork(root, info, head):
-    repo = gw.github_origin(root)
+def completed_pr_fork(root, info, head, *, required=True, saved=None):
+    try:
+        repo = gw.github_origin(root)
+    except AgentBoxError:
+        if required:
+            raise
+        # Local acceptance is available even outside a GitHub repository.
+        return None
     number = find_pr(root, repo, info["branch"], info["base"])
     if number:
         pr = view(root, repo, number)
         if pr["state"] == "MERGED" and pr["headRefOid"] == head:
             merged_identity(pr, info["branch"], info["base"], head)
-            return pr_fork(root, repo, pr)
+            fork = pr_fork(root, repo, pr)
+            approved = bool(saved and saved.get("base_head") == fork and saved.get("github_approval")
+                            and github_approval_matches(pr, saved, human_approval(root, repo, pr)))
+            return fork, approved
     return None
 
 
-def merged_review_evidence(root, task, review, current, repo, pr):
+def merged_review_evidence(root, task, review, current, repo, pr, *, retry=False):
     from .workflow import evidence, read_evidence, scope_fingerprint
 
-    if not review.final_review or review.policy == "off":
+    staged = review.final_review and review.policy != "off"
+    if not staged and (not retry or current.get("validation", {}).get("exit") == 0):
         return current, []
-    head, fork = pr["headRefOid"], pr_fork(root, repo, pr)
-    fingerprint = scope_fingerprint(head, fork)
-    saved = evidence(root, task, fingerprint)
     previous = read_evidence(root, task)
+    head = pr["headRefOid"]
+    if not staged and (previous.get("head") != head or previous.get("base_head") == head
+                       or current["scope"] == previous.get("scope")):
+        return current, []
+    fork = pr_fork(root, repo, pr)
+    fingerprint = scope_fingerprint(head, fork)
+    saved = evidence(root, task, fingerprint, previous=previous)
     reasons = ([fork_mismatch(pr)] if previous.get("head") == head and previous.get("scope") != fingerprint
                and previous.get("validation", {}).get("exit") == 0 else [])
     return {**saved, "head": head, "base_head": fork}, reasons
@@ -311,35 +360,37 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
         raise AgentBoxError(f"{gw.task_branch_hint(root, info['branch'])} before PR operations")
     repo = gw.github_origin(root)
     if args.command == "pr":
-        if task.state != "In review" or not saved.get("validation"):
+        existing = matching_pr(root, repo, info["branch"], info["base"], include_body=True)
+        if existing and existing["state"] == "MERGED":
+            pr = view(root, repo, existing["number"])
+            merged_identity(pr, info["branch"], info["base"])
+            _current_head(root, pr)
+            return {**pr, "next_step": f"Already merged. Reconcile with agent-box workflow land {task.id} merge"}
+        if task.state != "In review" or saved.get("validation", {}).get("exit") != 0:
             raise AgentBoxError("Finish parent acceptance and validation before opening a PR")
-        body, changes = prepare_body(adapter, lambda: Path(args.body_file).read_bytes().decode("utf-8"))
         if any(child.state != "Done" for child in tasks if child.id != task.id):
             raise AgentBoxError("All subtasks must be integrated before opening the parent PR")
-        accepted_head = None
+        # A reused PR keeps its own body, so that is the body a merge would act on.
+        if existing:
+            _, refused = prepare_body(adapter, existing.get("body"))
+            if refused:
+                edit = shlex.join(["gh", "pr", "edit", str(existing["number"]), "--repo", repo, "--body-file", "-"])
+                fixes = ", ".join(f"{item['from']} → {item['to']}" for item in refused)
+                raise AgentBoxError(f"PR {existing['url']} would close issues on merge ({fixes}). "
+                                    f"Pipe the complete corrected body to {edit}")
+        else:
+            body, changes = prepare_body(adapter, lambda: Path(args.body_file).read_bytes().decode("utf-8"))
+        accepted_head = saved.get("head")
+        if accepted_head and (gw.current_branch(root) != info["branch"] or gw.head_sha(root) != accepted_head):
+            raise AgentBoxError("Parent checkout changed during PR lookup; inspect it again")
         if managed_storage_key(root) is not None:
-            accepted_head = saved.get("head")
             if not accepted_head:
                 raise AgentBoxError("Validation does not name the accepted head; validate again before opening a PR")
             gw.push_parent(root, info["branch"], info["base"], accepted_head=accepted_head)
         else:
             gw.push_parent(root, info["branch"], info["base"])
-        existing = gh(root, "pr", "list", "--repo", repo, "--head", info["branch"], "--base", info["base"],
-                      "--state", "open", "--json", "number,url,body", json_output=True)
-        if len(existing) > 1:
-            raise AgentBoxError("Multiple matching PRs; select the intended PR explicitly")
-        # A reused PR keeps its own body, so that is the body a merge would act on.
-        if existing:
-            pr = existing[0]
-            _, refused = prepare_body(adapter, pr.get("body"))
-            if refused:
-                edit = shlex.join(["gh", "pr", "edit", str(pr["number"]), "--repo", repo, "--body-file", "-"])
-                fixes = ", ".join(f"{item['from']} → {item['to']}" for item in refused)
-                raise AgentBoxError(f"PR {pr['url']} would close issues on merge ({fixes}). "
-                                    f"Pipe the complete corrected body to {edit}")
-        if accepted_head is not None and (gw.current_branch(root) != info["branch"]
-                                          or gw.head_sha(root) != accepted_head):
-            raise AgentBoxError("Parent checkout changed during PR lookup; inspect it again")
+        if accepted_head and (gw.current_branch(root) != info["branch"] or gw.head_sha(root) != accepted_head):
+            raise AgentBoxError("Parent checkout changed during publication; inspect it again")
         if not existing:
             command = ["pr", "create", "--repo", repo, "--base", info["base"], "--head", info["branch"],
                        "--title", args.title, "--body-file", "-" if body is not None else str(Path(args.body_file).resolve())]
@@ -386,7 +437,8 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
         if task.state != "Done":
             # A merged PR proves integration, not acceptance of the merged head.
             saved = evidence(root, task, scope(root, info["base"]), info["base"])
-            saved, fork_reasons = merged_review_evidence(root, task, config.workflow.review, saved, repo, pr)
+            saved, fork_reasons = merged_review_evidence(root, task, config.workflow.review, saved, repo, pr,
+                                                          retry=True)
             changes = review_changes(root, config, task, tasks, saved)
             approved = not staged and human_approval(root, repo, pr)
             reasons += acceptance_blockers(

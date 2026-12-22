@@ -20,6 +20,11 @@ from agent_box.tracker.core import Task
 from workflow_fixtures import BINDING, accepted_evidence, origin_path, repository
 
 
+def pr_page(rows, *, more=False):
+    return {'data': {'repository': {'pullRequests': {
+        'nodes': rows, 'pageInfo': {'hasNextPage': more, 'endCursor': 'next' if more else None}}}}}
+
+
 class CleanupTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -83,8 +88,8 @@ class CleanupTests(unittest.TestCase):
               'baseRefName': 'main', 'mergedAt': '2026-09-08T12:00:00Z',
               'mergeCommit': {'oid': gw.head_sha(self.root)}, 'state': 'MERGED'}
         for target in (patch.object(gw, 'github_repository', return_value='o/r'),
-                       patch.object(github, 'gh', return_value=[{'number': 9, 'state': 'MERGED',
-                                                               'headRefName': self.branch}]),
+                       patch.object(github, 'gh', return_value=[pr_page([
+                           {'number': 9, 'state': 'MERGED', 'headRefName': self.branch}])]),
                        patch.object(github, 'view', return_value=pr)):
             target.start()
             self.addCleanup(target.stop)
@@ -584,6 +589,31 @@ class CleanupTests(unittest.TestCase):
         """Replaying the parent changes its OID without invalidating exact PR proof."""
         self.rewritten_parent_cleanup('rebase')
 
+    def test_cleanup_checks_every_pr_page_before_deleting_a_branch(self):
+        """The task's unique match or a conflicting second PR can fall beyond the first thousand."""
+        merged = self.github_proof()
+        other = [{'number': n, 'state': 'MERGED', 'headRefName': f'ab/99-other-{n}'} for n in range(1000)]
+        pages = [pr_page(other[i:i + 100], more=True) for i in range(0, 1000, 100)]
+        reopened = {**merged, 'state': 'OPEN', 'number': 1002}
+        for tail, reason in (([pr_page([merged], more=True)], 'incomplete'),
+                             ([pr_page([merged], more=True), pr_page([reopened])], 'ambiguous'),
+                             ([pr_page([merged])], None)):
+            def listing(root, *args, **options):
+                if args[:2] == ('pr', 'list'):
+                    return other
+                self.assertIn('--paginate', args)
+                self.assertIn('--slurp', args)
+                return pages + tail
+
+            with self.subTest(reason=reason), patch.object(github, 'gh', side_effect=listing):
+                result = self.dispatch_land('cleanup')['cleanup']
+                if reason:
+                    self.assertIn(reason, result['local']['reason'])
+                    self.assertTrue(self.exists(remote=True))
+                else:
+                    for kind in ('local', 'remote'):
+                        self.assertEqual(result[kind]['status'], 'deleted')
+
     def test_github_absent_parent_recovers_pr_proof_for_descendant_retry(self):
         """A merged PR supplies integration evidence even after every parent ref is gone."""
         self.github_proof()
@@ -611,7 +641,7 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(result['local']['status'], 'absent')
         for item in (result, child):
             self.assertEqual(item['remote'], {'status': 'error', 'reason': 'origin unavailable'})
-        self.assertNotIn('--head', github.gh.call_args.args)
+        self.assertFalse(any(str(arg).startswith('head=') for arg in github.gh.call_args.args))
         github.view.assert_called_with(self.root, 'o/r', 9)
         self.assertEqual(gw.local_branch_head(self.origin, branch), self.head)
         self.assertNotEqual(gw._run(['git', 'show-ref', '--verify', '--quiet',
@@ -627,7 +657,7 @@ class CleanupTests(unittest.TestCase):
         for response, reason in (([], 'missing or ambiguous'), (rows, 'missing or ambiguous'),
                                  (AgentBoxError('GitHub unavailable'), 'GitHub unavailable')):
             with self.subTest(reason=reason, response=response):
-                options = {'side_effect': response} if isinstance(response, Exception) else {'return_value': response}
+                options = {'side_effect': response} if isinstance(response, Exception) else {'return_value': [pr_page(response)]}
                 with patch.object(cleanup, '_remote_refs', side_effect=AgentBoxError('origin unavailable')), \
                      patch.object(github, 'gh', **options):
                     child = self.descendant_outcomes(self.dispatch_land('cleanup')['cleanup'])['8']
@@ -644,7 +674,7 @@ class CleanupTests(unittest.TestCase):
         gw.git(self.root, 'update-ref', '-d', 'refs/remotes/origin/' + self.branch)
         _, branch = self.descendant('8')
         rows = [{'number': number, 'state': 'MERGED', 'headRefName': self.branch} for number in (9, 10)]
-        with patch.object(github, 'gh', return_value=rows):
+        with patch.object(github, 'gh', return_value=[pr_page(rows)]):
             result = self.descendant_outcomes(self.run_cleanup())['8']
         self.assertIn('ambiguous', result['local']['reason'])
         self.assertEqual(gw.local_branch_head(self.root, branch), self.head)
@@ -1014,8 +1044,9 @@ class CleanupTests(unittest.TestCase):
 
     def test_github_ambiguous_prs_or_disabled_integration_preserve_branches(self):
         self.github_proof()
-        with patch.object(github, 'gh', return_value=[{'number': 9, 'state': 'MERGED', 'headRefName': self.branch},
-                                                    {'number': 10, 'state': 'OPEN', 'headRefName': self.branch}]):
+        rows = [{'number': 9, 'state': 'MERGED', 'headRefName': self.branch},
+                {'number': 10, 'state': 'OPEN', 'headRefName': self.branch}]
+        with patch.object(github, 'gh', return_value=[pr_page(rows)]):
             self.assertIn('ambiguous', self.run_cleanup()['local']['reason'])
         self.config.credentials.github.token = False
         with patch.object(github, 'gh') as gh:

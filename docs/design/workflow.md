@@ -48,6 +48,9 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   advice. A refusal would block an explicit user request or new work beside an
   abandoned task. Use the checkout shown by inspect for direct edits and run one
   implementation worker at a time in each checkout. Branch creation stays with the coordinator.
+- Begin checks existing branch refs and the child's claim and transition
+  before starting the parent. Claim and switch repeat their checks at the
+  write boundary because tracker state and Git refs can change independently.
 - Begin remembers the root ID for a newly created standalone or implicit parent
   branch. A child's existing creation record also identifies its root. A changed
   root blocks resume only when the selected parent branch exists and Git shows
@@ -461,7 +464,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
   recorded for the head and base commits, and the pair is stored with them: it
   still names the original diff after the base fast-forwards past the head,
   where Git can no longer derive the fork point. Validation always needs the
-  exact pair. Task edits retire nothing. Evidence is a disposable local cache.
+  exact pair. Starting a rerun withdraws that pair's successful validation
+  under the acceptance lock. A failed or interrupted run leaves the review
+  intact. Task edits retire nothing. Evidence is a disposable local cache.
   Another machine may need to validate and review again.
 - **Carrying acceptance.** Re-keying evidence keeps the latest round ID and
   fork, the head accepted by a threshold, or a project-bound approval source.
@@ -679,8 +684,9 @@ records the verdict without provider usage or reviewer wall time.
   base that diverged after acceptance may also land by publication when live
   origin is still at the reviewed fork; the local ref and its checkout stay
   unchanged and the result asks for reconciliation. With publication off,
-  both block landing, and diverged history requires integration and fresh
-  acceptance on the task branch.
+  both block landing. Inspection reports the local divergence even when
+  publication might succeed. Integrate a moved base on the task branch,
+  validate and follow the carry or review decision.
 - Publication pushes only the accepted base head to the unique effective
   origin, after checking the live default branch and fast-forward ancestry,
   with force, mirror, tag and submodule side pushes disabled. Unknown or
@@ -698,6 +704,11 @@ records the verdict without provider usage or reviewer wall time.
   the tracking ref to the verified live tip using the same mapping and
   compare-and-swap guards. A retry proves acceptance from the two recorded
   commits, so the current policy still applies to the original diff.
+  A guarded fast-forward records the fork in the target reflog for both
+  parent and child integrations. While that acceptance still holds,
+  validation, review and approval direct the caller to retry completion.
+  A publication retry checks the current local tip for movement and pushes
+  only the accepted head, even when later commits also exist locally.
   When acceptance has to be reconstructed after integration, it requires an
   independent PASS or explicit human acceptance of the complete implementation.
   Unclear scope is INCONCLUSIVE. If Done was recorded before an after-sync
@@ -711,7 +722,9 @@ records the verdict without provider usage or reviewer wall time.
   only the parent branch. One PR represents the complete parent. Commands
   find it by head branch and base without storing its number. An existing open
   PR is reused, a single merged one answers a repeated merge, and several
-  matches stop the command. If publication succeeded before PR creation failed,
+  matches stop the command. PR creation checks this history before pushing
+  so a retry cannot recreate a branch removed on merge.
+  If publication succeeded before PR creation failed,
   retry to complete PR creation from the verified parent head.
 - Completion from a merged PR requires its merged head to equal the branch's
   current head, since squash and rebase merges rewrite commits and head
@@ -759,7 +772,8 @@ records the verdict without provider usage or reviewer wall time.
 - **Proof.** GitHub mode needs one exact merged PR with merge timestamp and
   commit; the parent tip must equal the merged head and descendant heads must be
   its ancestors, so squashing the parent does not erase their proof. A missing
-  parent ref can recover proof from a unique merged PR in its namespace. Local
+  parent ref can recover proof from a unique merged PR in its namespace.
+  Cleanup checks every page of open and merged PRs into the base. Local
   mode needs every head to be an ancestor of the local base. Remote deletion
   also needs the head in the live published base; an unpublished merge or
   missing object preserves the remote branch. Done alone is never merge

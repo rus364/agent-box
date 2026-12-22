@@ -8,6 +8,12 @@
   `config apply` names invalid settings before changing integrations.
   Tracker-only setup leaves repository instructions untouched.
 
+- Workflow checks branches and subtask eligibility before starting a parent.
+  Inspect points to unfinished subtasks and interrupted integrations.
+  Retry finish or landing without losing acceptance. A failed validation
+  now withdraws the earlier success. GitHub retries leave merged branches
+  deleted and cleanup can check more than 1,000 pull requests.
+
 - `workflow inspect` and `review` point to a saved verdict before another
   paid round. Stopping a managed run stops fallback. Refused private reads
   keep the completed answer with a diagnostic. Plan sync recovery names

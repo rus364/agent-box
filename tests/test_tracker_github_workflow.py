@@ -58,7 +58,7 @@ class ClosingKeywordTests(unittest.TestCase):
 
     def test_a_reused_pull_request_is_checked_by_its_own_body(self):
         """Existing text belongs to the author, who needs the exact command to correct it."""
-        existing = [{"number": 5, "url": "https://github.com/octo/app/pull/5", "body": "Closes #1"}]
+        existing = [{"number": 5, "state": "OPEN", "url": "https://github.com/octo/app/pull/5", "body": "Closes #1"}]
         path = self.body("Fixes #2.")
         with self.assertRaisesRegex(AgentBoxError, "pull/5 would close issues.*gh pr edit 5 --repo octo/app --body-file -"):
             self.open_pr(path, existing)

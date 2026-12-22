@@ -1025,22 +1025,29 @@ def _add_task_worktree(root, path, branch, source, *, tracking=False):
     verify_task_worktree(root, path, branch)
 
 
-def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None, preserve_checkout=False):
+def check_branch_start(root, branch, *, resume, existing_only=False):
+    """Check both refs before claiming work and again when switching to it."""
     git(root, "check-ref-format", "--branch", branch)
-    git(root, "check-ref-format", "--branch", base)
     local = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
     remote = _run(["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], root).returncode == 0
-    source = None
-    start = not (local or remote)
     if local:
         if not resume:
             raise AgentBoxError(f"Branch {branch} already exists; inspect it and use --resume")
-        if remote and not _is_ancestor(root, f"refs/remotes/origin/{branch}", branch):
+        if remote and not _is_ancestor(root, f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
             raise AgentBoxError(f"Branch {branch} and origin/{branch} have diverged; reconcile them before continuing")
+    elif existing_only:
+        raise AgentBoxError(f"Existing task branch {branch} disappeared; recover it before resuming")
+    return local, remote
+
+
+def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None, preserve_checkout=False):
+    git(root, "check-ref-format", "--branch", base)
+    local, remote = check_branch_start(root, branch, resume=resume, existing_only=existing_only or preserve_checkout)
+    source = None
+    start = not (local or remote)
+    if local:
         if preserve_checkout:
             return None
-    elif existing_only or preserve_checkout:
-        raise AgentBoxError(f"Existing task branch {branch} disappeared; recover it before resuming")
     elif remote:
         source = f"refs/remotes/origin/{branch}"
     else:

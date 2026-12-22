@@ -210,6 +210,12 @@ branch, including one adopted from an origin tracking ref, `branch_start` is
 null and `task_branch_head` gives its commit. These observations use the
 checkout's local and tracking refs.
 
+Inspect a parent with open subtasks to see which to finish first. To start
+a new Ready child while its parent is In review, check ownership and use
+`agent-box workflow begin CHILD --resume` to reopen the parent. For existing
+work, follow the resume guidance. Ask the user before moving a deferred
+task from Backlog to Ready.
+
 After `tracker claim TASK`, use ordinary `workflow begin TASK` if the task
 is In progress, assigned only to you and has no branch or workflow evidence.
 For interrupted work, check ownership and existing work before using
@@ -234,7 +240,8 @@ Editing the task description changes no code evidence. Put every
 decision that matters into the task description, because that is what the
 reviewer reads — never comments or conversation.
 
-Start validation in a clean checkout. An exit code of zero records success
+Start validation in a clean checkout. A rerun withdraws the previous
+successful check for that scope until the rerun passes. An exit code of zero records success
 if tracked files, the task head and the base fingerprint stay unchanged.
 Validation lists up to ten untracked outputs in a warning. Inspect and move
 or remove those outputs before the next clean-tree check.
@@ -1196,7 +1203,10 @@ bypassed. GitHub identifies the pull request by head and base. With a GitHub
 Projects tracker, `workflow pr` replaces closing keywords with `Refs` in new
 bodies and lists the changes in `body_rewrites`. An existing body with closing
 keywords requires the owner's edit. With `workflow.auto_push` on (default),
-the parent branch is pushed after each finished subtask.
+the parent branch is pushed after integrating each subtask and before
+marking it Done. If publication fails, keep both branches and rerun
+`agent-box workflow finish CHILD` after resolving the failure.
+`workflow pr` checks for a merged pull request before pushing the branch.
 Parent resume, return from a child and `workflow inspect PARENT` report
 known default-branch drift as advice. The pull request's mergeability,
 branch protection and reviewed scope still determine whether it can land.
@@ -1239,6 +1249,8 @@ retrying. If Git reports a missing object, materialize it while online or use
 a complete clone, then inspect again. Statistics remain unavailable until Git
 can read the full diff and any incremental review range.
 
+Local landing inspection lists divergence as a blocker for the local
+fast-forward even when publication alone might still succeed.
 A diverged base can have a clean integration preview or conflicts reported by
 path. The preview can be unavailable when Git reports external attributes,
 custom merge settings, or missing objects. Integrate the current base on the
@@ -1260,8 +1272,12 @@ If the default changed, verify the new default, refresh the recorded
 `refs/remotes/origin/HEAD` (for a fetch origin that matches the push destination,
 use `git fetch origin` and `git remote set-head origin --auto`), then inspect
 again. If local refs moved, inspect the local branches. If the live base tip
-changed, fetch and inspect it before retrying. A retry checks the exact accepted
-head before it continues. If live origin already contains that head, the retry
+changed, fetch and inspect it before retrying. After integration, if publication or the Done write fails, keep the
+task branch and retry `agent-box workflow land PARENT merge` or
+`agent-box workflow finish CHILD` as shown by inspect. Valid acceptance
+of the original diff stays in place. A local publication retry pushes
+only the accepted head even if the local base has advanced further.
+If live origin already contains that head, the retry
 reconciles the tracking ref to the verified live tip without another push.
 `publication.tracking` reports the outcome.
 

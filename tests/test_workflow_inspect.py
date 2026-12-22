@@ -280,6 +280,27 @@ class InspectTests(unittest.TestCase):
             "scope": workflow.scope(self.root, "main"), "validation": {"exit": 0}, "review": {"verdict": "PASS"}})
         self.assertNotIn("workflow review 1", self.inspect_readonly()["next_step"])
 
+    def test_deferred_branch_needs_user_decision_or_resume_even_with_acceptance(self):
+        """An existing branch and a PASS cannot override the tracker lifecycle."""
+        for state in ("Backlog", "Ready"):
+            self.task.state = state
+            step = self.inspect_readonly()["next_step"]
+            self.assertNotIn("workflow finish", step)
+            self.assertNotIn("workflow validate", step)
+            self.assertIn("user" if state == "Backlog" else "workflow resume 1", step)
+
+    def test_done_parent_without_branch_never_suggests_begin(self):
+        """A normal cleanup must not turn completion into an instruction to restart."""
+        self.task.state = "Done"
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "branch", "-D", "ab/1-task")
+        for args in (("land", "1", "inspect"), ("finish", "1"), ("validate", "1", "--", "true"),
+                     ("approve", "1", "--reason", "Already closed")):
+            with self.subTest(args=args), self.assertRaises(AgentBoxError) as refusal:
+                self.dispatch(*args)
+            self.assertIn("Done", str(refusal.exception))
+            self.assertNotIn("workflow begin", str(refusal.exception))
+
     def test_a_parent_branch_that_never_left_the_base_asks_for_work(self):
         """Git shows the same two commits for an unmoved branch and a base that absorbed the head."""
         gw.git(self.root, "switch", "-C", "ab/1-task", "main")

@@ -170,6 +170,19 @@ class MergeAcceptanceTests(unittest.TestCase):
                     github._operate(args, Path("/tmp"), config, adapter, parent, parent, info, {}, [parent])
             adapter.set_state.assert_not_called()
 
+    def test_full_head_listing_checks_older_history_before_deciding_no_pr_exists(self):
+        """Closed attempts must not hide a merged PR and cause a deleted branch to be pushed again."""
+        from pathlib import Path
+        from unittest.mock import patch
+        from agent_box import github_workflow as github
+        closed = [{"number": n, "state": "CLOSED"} for n in range(100)]
+        merged = {"number": 101, "state": "MERGED", "headRefName": "ab/task"}
+        page = {"data": {"repository": {"pullRequests": {"nodes": [merged], "pageInfo": {"hasNextPage": False}}}}}
+        with patch.object(github, "gh", side_effect=[closed, [page]]) as gh:
+            self.assertEqual(github.find_pr(Path("/tmp"), "o/r", "ab/task", "main"), 101)
+        self.assertIn("head=ab/task", gh.call_args.args)
+        self.assertIn("--paginate", gh.call_args.args)
+
     def test_a_new_open_pr_wins_over_the_branch_history_and_several_do_not(self):
         from unittest.mock import patch
         from pathlib import Path
@@ -258,6 +271,27 @@ class LandingFreshnessTests(LandingCase):
         self.merged = {**self.pr, "state": "MERGED", "mergedAt": "2026-01-01T00:00:00Z",
                        "mergeCommit": {"oid": "merged"}}
 
+    def test_pr_retry_recognizes_a_merged_head_before_restoring_its_remote_branch(self):
+        """GitHub may delete the merged head, so even an idempotent-looking push can undo cleanup."""
+        from unittest.mock import patch
+        from agent_box import github_workflow as github
+        from agent_box.errors import AgentBoxError
+
+        args = ["pr", "7", "--title", "Parent", "--body-file", "/unused"]
+        with (patch.object(github.gw, "github_origin", return_value="o/r"),
+              patch.object(github.gw, "push_parent") as push,
+              patch.object(github, "gh", return_value=[self.merged]) as gh,
+              patch.object(github, "view", return_value=self.merged)):
+            result = self.dispatch(args)
+            self.assertEqual(result["state"], "MERGED")
+            self.assertIn("workflow land 7 merge", result["next_step"])
+            self.assertIn("all", gh.call_args.args)
+            self.merged["headRefOid"] = "f" * 40
+            with self.assertRaisesRegex(AgentBoxError, "not merged"):
+                self.dispatch(args)
+            push.assert_not_called()
+            self.adapter.set_state.assert_not_called()
+
     def test_linked_worktree_cannot_open_a_second_pr_during_the_first_lookup(self):
         """Publishing a task reserves its PR lookup and create as one operation across worktrees."""
         from pathlib import Path
@@ -289,7 +323,7 @@ class LandingFreshnessTests(LandingCase):
         self.assertEqual(commands, [("pr", "list"), ("pr", "create")])
 
     def test_managed_parent_pr_retries_publication_and_reuses_the_open_pr(self):
-        """A lookup outage after a push cannot duplicate the push or the parent PR."""
+        """A lookup outage before publication must leave the remote untouched for a clean retry."""
         from pathlib import Path
         from unittest.mock import patch
         from agent_box import github_workflow, git_workflow as gw
@@ -307,7 +341,7 @@ class LandingFreshnessTests(LandingCase):
             commands.append(command[:2])
             if command[:2] == ("pr", "list"):
                 if len(commands) == 1:
-                    raise AgentBoxError("GitHub unavailable after push")
+                    raise AgentBoxError("GitHub unavailable before push")
                 return open_prs
             self.assertEqual(command[:2], ("pr", "create"))
             open_prs.append(self.pr)
@@ -316,8 +350,9 @@ class LandingFreshnessTests(LandingCase):
                 patch.object(gw, "git", wraps=gw.git) as git, \
                 patch.object(github_workflow, "gh", side_effect=gh), \
                 patch.object(github_workflow, "view", return_value=self.pr):
-            with self.assertRaisesRegex(AgentBoxError, "GitHub unavailable after push"):
+            with self.assertRaisesRegex(AgentBoxError, "GitHub unavailable before push"):
                 self.dispatch(args)
+            self.assertIsNone(gw.remote_branch_head(self.root, self.info["branch"]))
             self.assertEqual(self.dispatch(args), self.pr)
             self.assertEqual(self.dispatch(args), self.pr)
 
@@ -975,6 +1010,25 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
                 self.run_land(merged=True)
         self.adapter.set_state.assert_not_called()
 
+    def test_merged_parent_inspection_preserves_validation_after_done_outage(self):
+        """Fetching a merged PR before retrying Done must not turn its accepted diff into an empty one."""
+        from agent_box import git_workflow as gw
+        from agent_box.errors import AgentBoxError
+        self.config.workflow.review.policy = "always"
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.run_land()
+        self.adapter.set_state.side_effect = None
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        inspected = self.dispatch_with_pr(["inspect", "7"], self.merged)
+        self.assertEqual(inspected["scope"], self.saved["scope"])
+        self.assertIn("workflow land 7 merge", inspected["next_step"])
+        for args in (["validate", "7", "--", "false"], ["review", "7"], ["approve", "7", "--reason", "New"]):
+            with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "workflow land 7 merge"):
+                self.dispatch_with_pr(args, self.merged)
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), self.saved)
+        self.assertEqual(self.run_land(merged=True)["state"], "Done")
+
     def test_same_scope_done_outage_retry_uses_current_acceptance_without_remerge(self):
         """A failed lifecycle write does not invalidate surviving exact-scope acceptance."""
         from agent_box.errors import AgentBoxError
@@ -992,6 +1046,26 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
     def approve_github(self):
         self.reviews = [approval(self.pr["headRefOid"])]
         workflow.save_evidence(self.root, self.parent, {**self.saved, "review": {"verdict": "SKIPPED"}})
+
+    def test_interrupted_merge_preserves_a_live_premerge_github_approval(self):
+        """A matching human approval can complete the retry without a new local round."""
+        from unittest.mock import patch
+        from agent_box import github_review
+        from agent_box.errors import AgentBoxError
+
+        self.config.workflow.review.policy = "always"
+        self.approve_github()
+        self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+        with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+            self.run_land()
+        self.adapter.set_state.side_effect = None
+        with patch.object(github_review, "paginate", return_value=self.reviews):
+            self.assertIn("workflow land 7 merge", self.dispatch_with_pr(["inspect", "7"], self.merged)["next_step"])
+            with self.assertRaisesRegex(AgentBoxError, "workflow land 7 merge"):
+                self.dispatch_with_pr(["validate", "7", "--", "false"], self.merged)
+        with patch.object(github_review, "paginate", return_value=[]):
+            self.assertIn("workflow review 7", self.dispatch_with_pr(["inspect", "7"], self.merged)["next_step"])
+        self.assertEqual(self.run_land(merged=True)["state"], "Done")
 
     def test_github_approval_is_saved_before_merge_and_recovers_same_scope_tracker_failure(self):
         """The observed cloud approval must survive a failed Done write without remerging."""

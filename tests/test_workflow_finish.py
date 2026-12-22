@@ -259,14 +259,20 @@ class ChildFinishTests(LandingCase):
             self.dispatch(["finish", "8"])
         self.adapter.set_state.assert_not_called()
 
-    def test_revalidating_an_integrated_child_cannot_accept_its_empty_diff(self):
-        """Validation of a diff that is already empty proves nothing about the original work."""
+    def test_integrated_child_directs_retry_without_replacing_accepted_work(self):
+        """An empty post-merge diff cannot stand in for the accepted child while Done is pending."""
         self.interrupted_finish()
+        saved = workflow.read_evidence(self.root, self.child)
+        self.assertIn("workflow finish 8", self.dispatch(["inspect", "8"])["next_step"])
         gw.git(self.root, "switch", "ab/8-child")
-        self.dispatch(["validate", "8", "--", "true"])
-        with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
-            self.dispatch(["finish", "8"])
-        self.adapter.set_state.assert_not_called()
+        result = self.dispatch(["inspect", "8"])
+        self.assertEqual(result["scope"], saved["scope"])
+        self.assertIn("workflow finish 8", result["next_step"])
+        for command in (["validate", "8", "--", "true"], ["review", "8"], ["approve", "8", "--reason", "New"]):
+            with self.subTest(command=command), self.assertRaisesRegex(AgentBoxError, "workflow finish 8"):
+                self.dispatch(command)
+            self.assertEqual(workflow.read_evidence(self.root, self.child), saved)
+        self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
 
     def test_retry_applies_current_review_policy_to_original_changed_paths(self):
         """A stricter policy must see the original files after the parent advances."""
@@ -302,8 +308,10 @@ class ChildFinishTests(LandingCase):
         self.config.workflow.auto_push = True
         self.config.credentials.github.token = True
         with patch.object(gw, "push_parent", side_effect=AgentBoxError("publication unavailable")):
-            with self.assertRaisesRegex(AgentBoxError, "publication unavailable"):
+            with self.assertRaisesRegex(AgentBoxError, "ab/7-parent.*publication unavailable.*workflow finish 8"):
                 self.dispatch(["finish", "8"])
+        self.assertEqual(gw.local_branch_head(self.root, "ab/7-parent"), self.head)
+        self.assertIn("workflow finish 8", self.dispatch(["inspect", "8"])["next_step"])
         self.adapter.set_state.assert_not_called()
         with patch.object(gw, "push_parent", return_value={"pushed": True}) as push:
             self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
@@ -450,16 +458,16 @@ class ChildFinishTests(LandingCase):
     def test_acceptance_names_the_child_head_before_git_integration(self):
         """A failure immediately after Git still leaves the accepted head recoverable."""
         saved = workflow.read_evidence(self.root, self.child)
-        original_git = gw.git
+        advance = gw.advance_local_base
 
         def observe(root, *args, **kwargs):
-            if args[0] == "merge":
-                recorded = workflow.read_evidence(root, self.child)
-                self.assertEqual((recorded["head"], recorded["scope"]), (self.head, saved["scope"]))
-            return original_git(root, *args, **kwargs)
+            recorded = workflow.read_evidence(root, self.child)
+            self.assertEqual((recorded["head"], recorded["scope"]), (self.head, saved["scope"]))
+            return advance(root, *args, **kwargs)
 
-        with patch.object(gw, "git", side_effect=observe):
+        with patch.object(gw, "advance_local_base", side_effect=observe) as integrate:
             self.dispatch(["finish", "8"])
+        integrate.assert_called_once()
         self.assertEqual(workflow.read_evidence(self.root, self.child)["head"], self.head)
 
 
@@ -708,6 +716,10 @@ class NoCodeChildFinishTests(LandingCase):
         """An unchanged child needs the same reliable Done retry as one with code."""
         self.dispatch(["validate", "8", "--", "true"])
         self.interrupted_finish()
+        self.assertIn("workflow finish 8", self.dispatch(["inspect", "8"])["next_step"])
+        gw.git(self.root, "switch", "ab/8-child")
+        self.assertIn("workflow finish 8", self.dispatch(["inspect", "8"])["next_step"])
+        gw.git(self.root, "switch", "ab/7-parent")
         with patch.object(workflow, "scope", wraps=workflow.scope) as scope:
             self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
         scope.assert_not_called()
@@ -785,17 +797,16 @@ class NoCodeChildFinishTests(LandingCase):
         push.assert_called_once_with(self.root, "ab/7-parent", "main")
         self.adapter.set_state.assert_called_once_with(self.child, "Done")
 
-    def test_resume_after_real_integration_cannot_reset_start_to_current_head(self):
-        """Revalidation after resume cannot disguise lost acceptance of committed work."""
+    def test_resume_after_real_integration_keeps_original_acceptance(self):
+        """Resuming the accepted branch must not turn finished work into an empty validation scope."""
         self.commit("child.py")
         self.head = gw.head_sha(self.root)
         self.dispatch(["validate", "8", "--", "true"])
         self.interrupted_finish()
         self.dispatch(["begin", "8", "--resume"])
-        self.dispatch(["validate", "8", "--", "true"])
-        with self.assertRaisesRegex(AgentBoxError, "original work is unproven"):
-            self.dispatch(["finish", "8"])
-        self.adapter.set_state.assert_not_called()
+        with self.assertRaisesRegex(AgentBoxError, "workflow finish 8"):
+            self.dispatch(["validate", "8", "--", "true"])
+        self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
 
     def returned_origin(self, *, remote=False, retirement="scope", integrate=True):
         origin = self.head
@@ -811,7 +822,11 @@ class NoCodeChildFinishTests(LandingCase):
         if retirement == "scope":
             self.child.description += "\nNew requirement"
             self.dispatch(["begin", "8", "--resume"])
-            self.dispatch(["validate", "8", "--", "true"])
+            if integrate:
+                with self.assertRaisesRegex(AgentBoxError, "workflow finish 8"):
+                    self.dispatch(["validate", "8", "--", "true"])
+            else:
+                self.dispatch(["validate", "8", "--", "true"])
             gw.git(self.root, "switch", "ab/7-parent")
         elif retirement == "review":
             saved = workflow.read_evidence(self.root, self.child)
@@ -842,18 +857,18 @@ class NoCodeChildFinishTests(LandingCase):
         saved = {**workflow.evidence(self.root, self.child, workflow.scope(self.root, "ab/7-parent"), "ab/7-parent"),
                  "validation": {"command": ["true"], "exit": 0}}
         workflow.save_evidence(self.root, self.child, saved)
-        original_git = gw.git
+        advance = gw.advance_local_base
 
         def observe(root, *args, **kwargs):
-            if args[0] == "merge":
-                before_merge = workflow.read_evidence(root, self.child)
-                self.assertEqual(before_merge["child_start"],
-                                 {"head": origin, "parent": self.parent.id, "work_observed": True})
-                self.assertEqual(before_merge["head"], self.head)
-            return original_git(root, *args, **kwargs)
+            before_merge = workflow.read_evidence(root, self.child)
+            self.assertEqual(before_merge["child_start"],
+                             {"head": origin, "parent": self.parent.id, "work_observed": True})
+            self.assertEqual(before_merge["head"], self.head)
+            return advance(root, *args, **kwargs)
 
-        with patch.object(gw, "git", side_effect=observe):
+        with patch.object(gw, "advance_local_base", side_effect=observe) as integrate:
             self.interrupted_finish()
+        integrate.assert_called_once()
         with patch.object(gw, "git", wraps=gw.git) as git, \
              patch.object(workflow, "scope", wraps=workflow.scope) as scope:
             self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
@@ -1022,8 +1037,9 @@ class TransitionReadTests(LandingCase):
         head = gw.head_sha(self.root)
         merged = {"number": 9, "state": "MERGED", "headRefOid": head, "headRefName": "ab/7-parent",
                   "baseRefName": "main", "mergedAt": "2026-01-01T00:00:00Z", "mergeCommit": {"oid": "merged"}}
+        page = {"data": {"repository": {"pullRequests": {"nodes": [merged], "pageInfo": {"hasNextPage": False}}}}}
         with patch.object(gw, "effective_push_url", return_value="https://github.com/o/r.git"), \
-             patch.object(github, "gh", side_effect=[AgentBoxError("GitHub unavailable"), [merged], merged]) as gh:
+             patch.object(github, "gh", side_effect=[AgentBoxError("GitHub unavailable"), [page], merged]) as gh:
             skipped = self.dispatch(["land", "7", "merge"])
             self.assertEqual(skipped["plan_sync"]["status"], "SKIPPED")
             self.assertIn("integration target's head", skipped["plan_sync"]["reason"])
@@ -1034,7 +1050,7 @@ class TransitionReadTests(LandingCase):
             result = self.dispatch(["land", "7", "merge"])
         self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", head))
         self.assertEqual([result["cleanup"][kind]["status"] for kind in ("local", "remote")], ["disabled", "disabled"])
-        self.assertEqual([call.args[1:3] for call in gh.call_args_list], [("pr", "list"), ("pr", "list"), ("pr", "view")])
+        self.assertEqual([call.args[1:3] for call in gh.call_args_list], [("pr", "list"), ("api", "graphql"), ("pr", "view")])
         self.adapter.get.assert_called_once_with("7")
         self.adapter.set_state.assert_not_called()
 
@@ -1221,6 +1237,8 @@ class TransitionReadTests(LandingCase):
         with self.assertRaisesRegex(AgentBoxError, "changed tracked files.*module"):
             self.dispatch([*validate, "git", "-C", "module", "-c", "user.name=Test", "-c",
                            "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Advance module"])
+        # A failed rerun withdraws the earlier success and nothing else.
+        del saved["validation"]
         self.assertEqual(workflow.read_evidence(self.root, self.parent), saved)
 
     def test_validation_reports_nonzero_exit_separately_from_tracked_changes(self):

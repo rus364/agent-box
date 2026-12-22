@@ -181,6 +181,35 @@ class LocalLandTests(LandingCase):
             self.assertEqual(gw.local_branch_head(self.root, "main"), base_head)
             self.adapter.set_state.assert_not_called()
 
+    def test_integrated_parent_retains_acceptance_until_landing_retries_done(self):
+        """The base checkout and the task checkout must both direct recovery to the same merge."""
+        accepted = self.failed_tracker_merge()
+        self.assertIn("workflow land 7 merge", self.dispatch(["inspect", "7"])["next_step"])
+        gw.git(self.root, "switch", self.info["branch"])
+        inspected = self.dispatch(["inspect", "7"])
+        self.assertEqual(inspected["scope"], accepted["scope"])
+        self.assertIn("workflow land 7 merge", inspected["next_step"])
+        for args in (["validate", "7", "--", "false"], ["review", "7"], ["approve", "7", "--reason", "New"]):
+            with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "workflow land 7 merge"):
+                self.dispatch(args)
+            self.assertEqual(workflow.read_evidence(self.root, self.parent), accepted)
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+
+    def test_failed_revalidation_withdraws_success_but_keeps_review(self):
+        """A failing rerun on the same commit must close the gate even if a PASS is still current."""
+        self.saved["review"] = {"verdict": "PASS"}
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        with self.assertRaisesRegex(AgentBoxError, "Validation failed"):
+            self.dispatch(["validate", "7", "--", "false"])
+        inspected = self.dispatch(["inspect", "7"])
+        self.assertIsNone(inspected["validation"])
+        self.assertEqual(inspected["review"]["independent_verdict"], "PASS")
+        self.assertIn("workflow validate 7", inspected["next_step"])
+        with self.assertRaisesRegex(AgentBoxError, "validation"):
+            self.dispatch(["land", "7", "merge"])
+        self.dispatch(["validate", "7", "--", "true"])
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+
     def test_validation_does_not_restore_pass_retired_while_checks_run(self):
         """Validation adds its result to current evidence, never its cached acceptance."""
         self.saved["review"] = {"verdict": "PASS"}
@@ -1176,6 +1205,45 @@ class LocalPushTests(LandingCase):
         gw.git(checkout, "commit", "-m", "independent local base work")
         return gw.head_sha(checkout)
 
+    def test_other_landing_explains_divergence_and_carries_clean_acceptance(self):
+        """A published sibling needs integration, but its disjoint files need no second paid review."""
+        main = self.move_parent_to_managed_worktree()
+        self.config.workflow.auto_push = True
+        self.config.workflow.review.policy = "always"
+        approval = self.dispatch(["approve", "7", "--reason", "Accepted the original change"])["human_acceptance"]
+        (main / "other").write_text("independent")
+        gw.git(main, "add", "other")
+        gw.git(main, "commit", "-m", "other task")
+        gw.git(main, "push", "origin", "main")
+        before = self.dispatch(["land", "7", "inspect"])
+        self.assertEqual(before["base_change"]["status"], "diverged")
+        with self.assertRaises(AgentBoxError) as refused:
+            self.dispatch(["land", "7", "merge"])
+        for message in (" ".join(before["blockers"]), str(refused.exception),
+                        self.dispatch(["inspect", "7"])["next_step"]):
+            for detail in ("integrate main", "workflow inspect 7", "validate", "reported review requirement"):
+                self.assertIn(detail, message)
+        gw.git(self.root, "merge", "--no-edit", "main")
+        for command in (["inspect", "7"], ["land", "7", "inspect"]):
+            self.assertEqual(self.dispatch(command)["review"]["carried"]["approval"], approval["scope"])
+        self.dispatch(["validate", "7", "--", "true"])
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+
+    def test_retry_publishes_only_the_accepted_head_from_an_advanced_worktree_base(self):
+        """A later local landing can remain unpublished while the first task retries from its checkout."""
+        main = self.move_parent_to_managed_worktree()
+        self.config.workflow.auto_push = True
+        hook = self.reject_push()
+        with self.assertRaisesRegex(AgentBoxError, "publication failed"):
+            self.dispatch(["land", "7", "merge"])
+        hook.unlink()
+        gw.git(main, "commit", "--allow-empty", "-m", "later local landing")
+        later = gw.head_sha(main)
+        self.assertIn("workflow land 7 merge", self.dispatch(["inspect", "7"])["next_step"])
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+        self.assertEqual(self.remote_head(), self.saved["head"])
+        self.assertEqual(gw.head_sha(main), later)
+
     def test_managed_land_publishes_the_accepted_head_with_a_diverged_user_base(self):
         """Local user commits stay in place while publication lands the original reviewed scope."""
         user_checkout = self.move_parent_to_managed_worktree()
@@ -1187,7 +1255,8 @@ class LocalPushTests(LandingCase):
 
         with patch.object(gw, "_query_origin", side_effect=AssertionError("inspection queried origin")):
             inspected = self.dispatch(["land", "7", "inspect"])
-        self.assertEqual(inspected["blockers"], [])
+        self.assertIn("diverged", inspected["blockers"][0])
+        self.assertIn("Publication alone", inspected["warnings"][-1])
         self.assertEqual(inspected["scope"], self.saved["scope"])
         self.assertEqual(inspected["base_change"]["status"], "diverged")
 
@@ -1841,11 +1910,11 @@ class LocalPushTests(LandingCase):
             self.operate("merge")
         hook.unlink()
         gw.git(self.root, "commit", "--allow-empty", "-m", "unvalidated base work")
-        before = self.remote_head()
-        with self.assertRaisesRegex(AgentBoxError, "exact accepted head"):
-            self.operate("merge", saved=workflow.read_evidence(self.root, self.parent))
-        self.assertEqual(self.remote_head(), before)
-        self.adapter.set_state.assert_not_called()
+        later = gw.head_sha(self.root)
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+        self.assertEqual(self.remote_head(), self.saved["head"])
+        self.assertEqual(gw.head_sha(self.root), later)
+        self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
     def test_tracker_failure_after_publication_retries_already_published_head(self):
         """A successful push followed by a failed tracker write is idempotent."""
