@@ -1369,7 +1369,7 @@ class TelegramControlTests(unittest.TestCase):
         # A live pane lists running background commands, whose text is arbitrary.
         rule = "────────────────────\n"
         tasks = ("  ● [14:05:51] agent-box workflow delegate 13 --role worker\n"
-                 "  ● [14:06:02] ./allow once.sh\n" + rule)
+                 "  ● [14:06:02] ./allow once.sh\n" * 6 + rule)
         waiting = AGY_BUSY.decode().replace("esc to cancel", tasks + "esc to cancel")
         for footer in ("esc to cancel", "? for shortcuts"):
             self.assertEqual(control.input_refusal(
@@ -1382,7 +1382,7 @@ class TelegramControlTests(unittest.TestCase):
             (b"  Continue\n  Exit\n\n>\nesc to cancel", control.DIALOG),
             (AGY_BUSY.replace(b"esc to cancel", b"Enter to select   esc to cancel"), control.DIALOG),
             (AGY_BUSY + b"\nPermission required", control.DIALOG),
-            (AGY_BUSY.replace(b"Validate, review and land", b"Allow once"), control.DIALOG),
+            (AGY_BUSY.replace(b"Validate, review and land", b"No permission required"), ""),
             (AGY_BUSY.replace(b"> ", b"> draft"), control.DRAFT),
             (AGY_BUSY.replace(b"> ", b"> \x1b[2mdraft\x1b[0m"), control.DRAFT),
             (AGY_BUSY.replace("────────────────────".encode(), b""), control.DIALOG),

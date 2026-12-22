@@ -246,6 +246,14 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False):
     # Busy Claude greys its own prompt and rules; those still frame the editor.
     lines = "\n".join("".join(" " if _placeholder(style) and char not in _FRAME else char for char, style in cells).rstrip()
                       for cells in styled_lines(raw)).rstrip().split("\n")
+    if agent == "agy":
+        # Running background commands get their own block between the input and the footer.
+        # Any number of them would push the input out of the search below.
+        first = end = int(screen.fields["cursor_y"]) + 2
+        while end < len(visible) and _AGY_TASK.fullmatch(visible[end]):
+            end += 1
+        if first < end < len(visible) and _RULE.fullmatch(visible[end]) and _AGY_LOWER_RULE.fullmatch(visible[first - 1]):
+            del visible[first:end + 1], lines[first:end + 1]
     markers = tuple(_PROMPTS.get(agent, ""))
     # Claude draws its prompt and rules from the first column and indents draft
     # lines, so a prompt frame typed into a draft cannot pose as the editor.
@@ -266,15 +274,7 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False):
                 start = upper + 1
         elif int(screen.fields["cursor_y"]) == row:
             start = row
-    area = visible[start:]
-    if agent == "agy" and start is not None:
-        # Running background commands get their own block between the input and the footer.
-        end = 2
-        while end < len(area) and _AGY_TASK.fullmatch(area[end]):
-            end += 1
-        if 2 < end < len(area) and _RULE.fullmatch(area[end]):
-            del area[2:end + 1]
-    area = area[-8:]
+    area = visible[start:][-8:]
     busy_footer = (agent == "agy" and start is not None and upper == row - 1
                    and len(area) in (3, 4) and _AGY_LOWER_RULE.fullmatch(area[1])
                    and _AGY_BUSY_FOOTER.match(area[2]))
@@ -282,7 +282,6 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False):
         # Menus share this shortcut. Ignore only the shortcut itself and
         # check the visible input so a dim draft cannot pass as a placeholder.
         area[2] = area[2][busy_footer.end():]
-        area = visible[max(0, upper - 3):upper] + area
     if _MENU.search("\n".join(area)):
         return DIALOG
     if row is None:
