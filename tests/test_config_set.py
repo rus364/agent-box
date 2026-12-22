@@ -185,7 +185,8 @@ class ConfigSetTests(unittest.TestCase):
             "models": {"example": {"codex": {"env": {"SITE": "old-private"}}}},
         }}}})
         prefix = "agents.external_apis.demo."
-        protected = ("codex.provider_options.http_headers.X-Site", "codex.env.SITE",
+        # The menu keeps all native Codex options: any of them may start a command or carry a header.
+        protected = ("codex.provider_options.http_headers.X-Site", "codex.env.SITE", "codex.config.web_search",
                      "models.example.codex.env.SITE")
         with (patch.object(cli, "effective_config", return_value=config),
               patch.object(cli, "effective_config_source", return_value={"kind": "host"}),
@@ -198,10 +199,6 @@ class ConfigSetTests(unittest.TestCase):
                         with self.assertRaisesRegex(AgentBoxError, "is a credential, environment"):
                             cli.config_command(["set", "--global", *args])
                         self.assertEqual(output.getvalue(), "")
-            path = prefix + "codex.config.web_search"
-            output = self.run_set("--global", "--dry-run", f'{path}="cached"')
-            self.assertIn(f'- {path} = "live"', output)
-            self.assertIn(f'+ {path} = "cached"', output)
         save.assert_not_called()
 
     def test_global_change_lines_redact_protected_descendants(self):

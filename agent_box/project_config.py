@@ -159,7 +159,9 @@ def validate(data, path, *, baseline=None):
     errors = merged.workflow.validate(merged.agents.external_apis) + merged.box.validate()
     if baseline is not None and not errors:
         from .external_config import validate_candidates
+        from .kubeconfigs import validate as check_kubeconfigs
         errors = validate_candidates(merged)
+        check_kubeconfigs(merged)
         if merged.tracker.enabled:
             provider = merged.tracker.provider
             # A temporary --tracker account is not the host's saved server.

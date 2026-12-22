@@ -228,6 +228,12 @@ class NotificationsConfig:
             return telegram_id(self.telegram_user_id)
         return None
 
+    def validate(self):
+        # An empty ID is an unfinished setup; a username would silently leave control off.
+        if self.telegram_control and self.telegram_user_id and not telegram_id(self.telegram_user_id):
+            return ["host.notifications.telegram_user_id must be a positive numeric Telegram user ID"]
+        return []
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
@@ -1753,6 +1759,7 @@ def validate(config):
     from .repo_binding import server_identity
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
               + config.agents.proxy.validate(editing=True) + config.host.personal_browser.validate()
+              + config.host.notifications.validate()
               + validate_connections(config))
     for provider, connection in config.tracker.connections.items():
         if connection.url:

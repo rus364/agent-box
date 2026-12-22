@@ -88,24 +88,28 @@ class ConfigProposalTests(unittest.TestCase):
         self.apply.assert_not_called()
 
     def test_values_replaced_at_launch_can_be_proposed_to_the_host(self):
-        """A session flag or the running box's policy must not pass for what the host has saved."""
+        """A session flag or the running cluster must not pass for what the host has saved."""
         config = load_config()
         config.workflow.enabled = config.tracker.enabled = True
+        self.assertFalse(config.box.k3s.enabled)
         save_config(config)
         self.assertEqual(config.box.network.mode, "default")
         options = LaunchOptions(overrides={"workflow": False}, network="host")
         launched = runtime.launch_config(options)
         directory = self.root / "rendered"
         runtime.sync_tracker_runtime(launched, directory, policy=True)
-        rendered = json.loads((directory / "config.json").read_text())
+        snapshot = directory / "config.json"
+        rendered = json.loads(snapshot.read_text())
         self.assertEqual((rendered["workflow"]["enabled"], rendered["box"]["network"]["mode"]), (False, "host"))
+        rendered["cluster_policy"] = {**rendered["box"]["k3s"], "enabled": True}
+        snapshot.write_text(json.dumps(rendered))
         with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}):
-            for path, value in (("workflow.enabled", False), ("box.network.mode", "host")):
+            for path, value in (("workflow.enabled", False), ("box.network.mode", "host"), ("box.k3s.enabled", True)):
                 with self.subTest(path=path):
                     self.assertIn(f"- {path} = <unknown>",
                                   self.command("set", "--global", f"{path}={json.dumps(value)}"))
             self.assertEqual(config_proposal.load(self.proposal)["set"],
-                             {"workflow.enabled": False, "box.network.mode": "host"})
+                             {"workflow.enabled": False, "box.network.mode": "host", "box.k3s.enabled": True})
 
     def test_a_box_can_propose_both_revoking_and_enabling_the_host_delegation_grant(self):
         """A missing opt-in would make revocation look like a no-op before the host can confirm it."""
@@ -198,7 +202,8 @@ class ConfigProposalTests(unittest.TestCase):
         config = load_config().to_dict()
         config["agents"]["proxy"] = {"url": "http://proxy.example"}
         config["agents"]["external_apis"] = {"lab": {
-            "api_key": "private-marker", "codex": {"url": "https://api.example"}}}
+            "api_key": "private-marker", "codex": {
+                "url": "https://api.example", "config": {"mcp_servers": {"x": {"command": "tool"}}}}}}
         config["tracker"]["connections"] = {"vikunja": {"url": "https://tasks.example", "token": "private-marker"}}
         save_config(Config.from_dict(config))
         for path, value in (
@@ -218,6 +223,7 @@ class ConfigProposalTests(unittest.TestCase):
             ("agents.external_apis.lab.enabled", True),
             ("agents.external_apis.lab.codex.url", "https://other.example"),
             ("agents.external_apis.lab.codex.config", {"mcp_servers": {"x": {"command": "private-marker"}}}),
+            ("agents.external_apis.lab.codex.config.mcp_servers.x.command", "private-marker"),
             ("agents.external_apis.lab.codex.provider_options", {"http_headers": {"X-Key": "private-marker"}}),
         ):
             for args in ([f"{path}={json.dumps(value)}"], ["--reset", path]):

@@ -106,9 +106,10 @@ class Binding:
 
 
 def binding_document(root, binding):
-    from .project_config import load
+    from .project_config import effective_path, load
     from .migrations import PROJECT_CONFIG
-    data = load(root / BINDING_FILE)
+    # The first file of a managed worktree hides the inherited one, so it starts as its copy.
+    data = load(effective_path(root))
     tracker = data.setdefault("tracker", {})
     tracker.update(provider=binding.provider, project=binding.project, recursive=binding.recursive)
     tracker.setdefault("connections", {}).setdefault(binding.provider, {})["url"] = binding.server

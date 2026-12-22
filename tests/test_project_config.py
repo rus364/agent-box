@@ -73,6 +73,16 @@ class ProjectConfigTests(unittest.TestCase):
             data["tracker"]["connections"]["github"]["url"] = "https://api.github.com"
             project_config.save(self.path, data)
 
+    def test_project_save_refuses_k3s_beside_a_forwarded_kubeconfig_of_the_same_name(self):
+        """The next launch would refuse the shared path, so the save has to say it first."""
+        self.config.credentials.kubernetes.enabled = True
+        self.config.credentials.kubernetes.files = ["k3s.yaml"]
+        with patch("agent_box.config.CONFIG_FILE", self.root / "config.json"):
+            save_config(self.config)
+            with self.assertRaisesRegex(AgentBoxError, "k3s.yaml"):
+                project_config.save(self.path, {"box": {"k3s": {"enabled": True}}})
+        self.assertFalse(self.path.exists())
+
     def test_a_project_brings_its_own_registry_mirrors(self):
         """Registry names are free-form keys, so the field rule must accept any of them."""
         mirrors = {'docker.io': ['https://mirror.example'], 'quay.io': ['https://quay-mirror.example']}

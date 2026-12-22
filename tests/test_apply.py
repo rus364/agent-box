@@ -1860,6 +1860,7 @@ class ApplyConfigTests(unittest.TestCase):
             ("agents.default", "private-marker"),
             ("host.personal_browser.browser", "private-marker"),
             ("host.personal_browser.profile", "Profiles/private-marker"),
+            ("host.notifications", {"telegram_control": True, "telegram_user_id": "@private-marker"}),
             ("tracker.provider", "private-marker"),
             ("tracker.connections.vikunja.token", False),
             ("tracker.connections.vikunja.url", "https://me:private-marker@tasks.example"),

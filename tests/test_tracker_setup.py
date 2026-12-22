@@ -49,6 +49,19 @@ class SetupScopeTests(unittest.TestCase):
         self.assertFalse((self.root / "AGENTS.md").exists())
         self.assertEqual(claude.read_bytes(), b"Project rules\r\n")
 
+    def test_setup_in_a_worktree_starts_from_the_inherited_project_file(self):
+        """The new local file hides the main checkout's, so losing its scope or overrides would go unnoticed."""
+        self.bind()
+        data = project_config.load(self.path)
+        data["workflow"] = {"sync": {"events": ["after"]}}
+        project_config.save(self.path, data)
+        task = self.root / "task"
+        task.mkdir()
+        with (patch.object(cli, "repository_root", return_value=task),
+              patch("agent_box.workflow_state.managed_main_checkout", return_value=self.root)):
+            self.setup("--apply")
+        self.assertEqual(project_config.load(task / ".agent-box.json"), data)
+
     def test_refresh_preserves_recursive_scope_and_overrides_in_preview_and_apply(self):
         """Refreshing an old AGENTS block must keep access to child projects and their tasks."""
         self.bind()

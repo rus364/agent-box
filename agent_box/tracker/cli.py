@@ -446,16 +446,17 @@ def dispatch(args):
         adapter, _, _ = context(args.provider)
         return run(adapter, args.arguments)
     if args.command == "setup":
-        from ..project_config import load
+        from ..project_config import effective_path, load
         root = repository_root(fallback=not args.apply)
+        source = effective_path(root)
         config = effective_config()
         project = make_adapter(provider=args.provider).project(args.project)
         binding = Binding(args.provider or config.tracker.provider,
                           config.tracker.connection(args.provider).url,
                           str(project["id"]), args.recursive if args.recursive is not None else False)
         binding.validate()
-        if args.recursive is None and "project" in load(root / BINDING_FILE).get("tracker", {}):
-            previous = Binding.load(root)
+        if args.recursive is None and "project" in load(source).get("tracker", {}):
+            previous = Binding.load(source.parent)
             if (previous.provider == binding.provider and previous.project == binding.project
                     and server_identity(previous.server) == server_identity(binding.server)):
                 binding.recursive = previous.recursive

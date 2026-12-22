@@ -693,7 +693,8 @@ def _checked_global(baseline: dict, proposal: dict):
                     ("agents", "host_env"), ("agents", "proxy"), ("tracker", "enabled"), ("tracker", "connections")}
                 # Native Codex options can hold literal headers and commands started with the key in their environment.
                 or rel and (rel[1:] == ("enabled",)
-                            or len(rel) == 3 and rel[-1] in ("url", "provider_options", "config"))):
+                            or len(rel) > 2 and rel[1] in config_menu.EXTERNAL_ENDPOINTS
+                            and rel[2] in ("url", "provider_options", "config"))):
             raise AgentBoxError(f"config set --global: {dotted} is a credential, environment, installation or execution "
                                 "setting; change it in 'agent-box config'")
         if (current is _MISSING or isinstance(current, dict) and not config_menu.json_field(path)
@@ -725,27 +726,22 @@ def _checked_global(baseline: dict, proposal: dict):
     return config
 
 
-def _saved_in_snapshot(source) -> dict:
-    """The snapshot without values that a launch flag or the running box may have replaced."""
-    from .launch_options import session_overrides
-    rendered = _snapshot_sections(source)
-    policy = rendered.get("box_policy") or {}
-    replaced = {"network", *policy.get("box", {})}
-    rendered["box"] = {key: value for key, value in rendered.get("box", {}).items() if key not in replaced}
-    if "workflow" in session_overrides():
-        rendered["workflow"] = {key: value for key, value in rendered.get("workflow", {}).items() if key != "enabled"}
-    return rendered
-
-
 def _change_lines(before: dict, after: dict, proposal: dict) -> list[str]:
-    """Only the proposed settings: a whole-file diff of config.json would print its credentials."""
+    """Only the proposed settings: a whole-file diff of config.json would print its credentials.
+
+    Launch flags, the project and the running box replace values in a session's
+    snapshot, so only the host can tell that a proposed value is already saved.
+    """
     from . import config_proposal
     source = effective_config_source()
-    known = _rendered_only(before, _saved_in_snapshot(source)) if source["kind"] == "runtime" else before
+    session = source["kind"] == "runtime"
+    known = _rendered_only(before, _snapshot_sections(source)) if session else before
     lines = []
     for dotted in [*proposal["reset"], *proposal["set"]]:
         path = config_proposal.setting_path(before, dotted)
         old, new = _lookup(known, path), _lookup(after, path)
+        if session and old == new:
+            old = _MISSING
         if old != new:
             previous = "<unknown>" if old is _MISSING else json.dumps(_masked(old, path), ensure_ascii=False)
             lines += [f"- {dotted} = {previous}",

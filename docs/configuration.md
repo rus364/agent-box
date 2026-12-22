@@ -456,9 +456,9 @@ agent-box config proposal [apply | discard]
 
 Project changes are validated as a whole `.agent-box.json` and saved with a
 diff. An agent never writes global settings: `config set --global` saves a
-proposal in the checkout's `.git/agent-box/`. For settings absent from the
-session snapshot, the preview shows `<unknown>` as the old value and keeps
-the proposal even if you choose the default. You review it with
+proposal in the checkout's `.git/agent-box/`. A session cannot see every saved
+value, so when the old value is not in its snapshot or equals the proposed one,
+the preview shows `<unknown>` and keeps the proposal. You review it with
 `agent-box config proposal apply` in your own host terminal, which rechecks it
 against the saved configuration, shows the changes and applies them only after
 you answer yes. `config ai` offers a pending proposal before the session and
