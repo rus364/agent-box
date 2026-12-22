@@ -1845,7 +1845,11 @@ class ManagedWorktreeTests(unittest.TestCase):
         with self.assertRaises(AgentBoxError):
             self.begin(free.id)
         self.parent.assignees = [str(self.adapter.identity()["id"])]
-        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [free.id])
+        self.config.workflow.parallel_tasks = 1
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual(report["can_start"], [free.id])
+        # Nobody claimed the foreign subtask, so it takes no room from the coordinator either.
+        self.assertIn("next_step", report)
 
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""
