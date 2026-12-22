@@ -335,13 +335,16 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
         subtasks = [task for task in known.values() if task.id != root_id and task.project in bound]
         active = [task.id for task in subtasks if task.state == "In progress"]
         startable, resumable = [], []
-        # Begin also enters the root task, which must have left Backlog and not be Done.
+        # Begin also enters the root task. Only continuing earlier work reopens one In review.
         top = root_task(known[root_id], lookup)
-        if top.project in bound and top.state in ("Ready", "In progress"):
+        if top.project in bound and top.state in ("Ready", "In progress", "In review"):
             for task in ready_tasks(subtasks, lookup, str(adapter.identity()["id"])):
                 # Deferred work left a branch. Its state decides how to continue, so the hint
                 # sends the coordinator to inspect instead of naming a command that may refuse.
-                (resumable if gw.task_branch(root, task) else startable).append(task.id)
+                if gw.task_branch(root, task):
+                    resumable.append(task.id)
+                elif top.state != "In review":
+                    startable.append(task.id)
     except Exception as exc:
         # Finish has already integrated the work and still has to clean up, so nothing
         # an optional hint runs into, malformed tracker data included, may escape.
@@ -3121,8 +3124,13 @@ def _land_in_checkout(args, root, config, adapter, task, *, binding, reserved, h
 def finish(root, config, adapter, task_id, *, binding=None):
     with task_lock(root, task_id, "finish"):
         checkout = task_checkout(root, SimpleNamespace(id=task_id), allow_missing=True)
+        # Finish may remove the task's checkout, while the main one keeps every branch readable.
+        main, _ = gw.worktree_inventory(checkout)
         with checkout_context(checkout):
             result = _finish(checkout, config, adapter, task_id, binding=binding)
+        if config.workflow.worktrees and "parent" in result:
+            # The integration lock is released: slow tracker reads must not refuse a sibling's finish.
+            result["parallel"] = parallel_work(main or checkout, binding, config, adapter, result["parent"])
         return report_checkout(result, checkout, root)
 
 
@@ -3143,11 +3151,8 @@ def _finish(root, config, adapter, task_id, *, binding=None):
         if task.parent and task.state == "Done":
             # Integration has already completed, so checkout contention only affects cleanup.
             parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
-            result = {"task": task.id, "state": "Done", "parent_branch": info["branch"]}
+            result = {"task": task.id, "state": "Done", "parent": parent.id, "parent_branch": info["branch"]}
             _schedule_after(root, binding, adapter, config, task, result, retry=True)
-            if config.workflow.worktrees:
-                # Cleanup may remove this checkout, and the report reads its branches.
-                result["parallel"] = parallel_work(root, binding, config, adapter, parent.id)
             result["cleanup"] = release_branch(root, config, task, current.get("branch"), info["branch"],
                                                held_checkout=held_checkout)
             return result
@@ -3174,9 +3179,6 @@ def _finish(root, config, adapter, task_id, *, binding=None):
                 if warning := gw.tracking_base_warning(root, info["base"]):
                     result["warnings"] = [warning]
             _schedule_after(root, binding, adapter, config, task, result)
-            if config.workflow.worktrees:
-                # Cleanup may remove this checkout, and the report reads its branches.
-                result["parallel"] = parallel_work(root, binding, config, adapter, parent.id)
             result["cleanup"] = release_branch(root, config, task, current["branch"], info["branch"],
                                                expected_head=result["integrated_head"], held_checkout=root)
             return result
@@ -3272,7 +3274,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     if (gw.local_branch_head(root, branch) != head
             or gw.local_branch_head(root, base) != (base_head if integrated else head)):
         raise AgentBoxError("Child or parent head changed during integration; reconcile before completion")
-    result = {"task": task.id, "state": "Done", "parent_branch": base, "integrated_head": head}
+    result = {"task": task.id, "state": "Done", "parent": parent.id, "parent_branch": base, "integrated_head": head}
     if (config.workflow.merge_mode == "github" and config.workflow.auto_push
             and (config.credentials.github.token or config.credentials.github.config)):
         parent_head = base_head if integrated else head

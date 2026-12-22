@@ -1704,8 +1704,9 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.begin(child.id)
         self.parent.state = "Ready"
         self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [child.id])
-        self.parent.state = "Done"
-        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
+        for state in ("In review", "Done"):
+            self.parent.state = state
+            self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
 
     def test_parallel_report_covers_every_depth(self):
         """Begin claims only the root, so a running middle task and its nested subtask were each started."""
@@ -1719,7 +1720,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], []))
 
     def test_ready_subtask_with_earlier_work_is_offered_for_inspection_not_a_fresh_start(self):
-        """Plain begin refuses a leftover branch, so local and origin-only work must stay out of can_start."""
+        """Existing work, local or only on origin, needs inspection before it continues, not a fresh start."""
         cases = {"8": "assigned", "9": "unassigned", "10": "origin only"}
         for ident, case in cases.items():
             with self.subTest(case=case):
@@ -1738,6 +1739,9 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertEqual((report["can_start"], report["can_resume"]), ([], [child.id]))
                 self.assertIn("after agent-box workflow inspect ID", report["next_step"])
                 self.assertNotIn("workflow begin", report["next_step"])
+                self.parent.state = "In review"
+                self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_resume"], [child.id])
+                self.parent.state = "In progress"
                 self.dispatch("begin", child.id, "--worktree", "--resume")
                 self.assertEqual((child.state, child.assignees), ("In progress", ["1"]))
 
@@ -1762,7 +1766,15 @@ class ManagedWorktreeTests(unittest.TestCase):
     def test_finish_reports_the_sibling_it_unblocked(self):
         """The moment a blocker closes is when the coordinator should start the next task."""
         child = self.finish_child_with_blocked_sibling()
-        result = self.dispatch("finish", child.id)
+
+        def ready(*args):
+            # A sibling's finish needs the same integration target while this report is read.
+            with workflow_state.target_lock(self.root, gw.task_branch(self.root, self.parent), "9", "finish"):
+                return original(*args)
+
+        original = workflow.ready_tasks
+        with patch.object(workflow, "ready_tasks", side_effect=ready):
+            result = self.dispatch("finish", child.id)
         self.assertEqual(result["state"], "Done")
         self.assertEqual((result["parallel"]["in_progress"], result["parallel"]["can_start"]), ([], ["9"]))
         self.assertEqual(self.dispatch("finish", child.id)["parallel"], result["parallel"])
