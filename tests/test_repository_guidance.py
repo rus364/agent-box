@@ -470,6 +470,16 @@ class RepositoryGuidanceTests(unittest.TestCase):
         self.assertEqual(index.read_bytes(), staged)
         self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "current")
 
+    def test_launch_finishes_an_interrupted_first_block_insertion(self):
+        """A file that never had the block must not stay dirty after its commit succeeded without it."""
+        self.path.write_text("Project rules\n")
+        self.commit_instructions()
+        with patch.object(project_commit, "write_shared_text", side_effect=OSError("Checkout write failed")):
+            upgrades.repository_guidance(self.settings, self.root)
+        self.assertEqual(self.path.read_text(), "Project rules\n")
+        self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "reconciled")
+        self.assertEqual(gw.git(self.root, "status", "--porcelain", "--", "AGENTS.md"), "")
+
     def test_detached_task_busy_and_github_launches_leave_guidance_unchanged(self):
         """Only an idle, checked-out local base receives launch-time commits."""
         self.path.write_bytes(b"Original\n")

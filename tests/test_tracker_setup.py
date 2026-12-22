@@ -109,6 +109,26 @@ class SetupScopeTests(unittest.TestCase):
         self.assertEqual(agents.read_bytes(), b"Agent rules\r\n")
         self.assertFalse(self.path.exists())
 
+    def test_setup_rollback_keeps_an_editor_save_made_after_the_write(self):
+        """Undoing setup must not undo the user's later edit of a file that setup already wrote."""
+        self.config.workflow.merge_mode = "github"
+        agents = self.root / "AGENTS.md"
+        agents.write_text("Agent rules\n")
+        (self.root / "CLAUDE.md").write_text("Claude rules\n")
+        write = repo_binding.atomic_write_text
+
+        def fail_on_claude(path, *args):
+            if path.name == "CLAUDE.md":
+                agents.write_text("Saved after setup\n")
+                raise OSError("No space left on device")
+            write(path, *args)
+
+        with patch.object(repo_binding, "atomic_write_text", side_effect=fail_on_claude):
+            with self.assertRaisesRegex(OSError, "No space left"):
+                self.setup("--apply")
+        self.assertEqual(agents.read_text(), "Saved after setup\n")
+        self.assertFalse(self.path.exists())
+
     def test_new_local_setup_leaves_a_clean_checkout(self):
         """New generated project files are tracked together without a separate staging step."""
         self.config.workflow.merge_mode = "local"

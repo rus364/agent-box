@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .atomicio import atomic_write_text, json_bytes, write_shared_text
+from .atomicio import atomic_write_text, json_bytes
 from .errors import AgentBoxError
 from .workflow_behavior import COORDINATOR_LANGUAGE
 
@@ -304,7 +304,7 @@ def refresh_guidance(root: Path, *, auto_push):
         except (AgentBoxError, OSError, UnicodeError):
             return current
         block = block_text(AGENT_RULES, "workflow")
-        if match is None or match[0] == block:
+        if match and match[0] == block:
             return current
         repaired = bom + _replace_block(text, match, block)
     if operation := gw.worktree_operation(root):
@@ -397,17 +397,20 @@ def write_setup(root: Path, binding: Binding, *, instructions_only=False):
     try:
         for path, text in content.items():
             original, info = originals[path]
-            if original is not None and original == text.encode():
-                owned._check_snapshot(path, originals[path])
+            owned._check_snapshot(path, originals[path])
+            if original == text.encode():
                 continue
             if path.name == BINDING_FILE:
-                text = json_bytes(json.loads(text)).decode()
-            write_shared_text(path, text, original, info, 0o644)
-            if original != text.encode():
-                written.append(path)
+                from .project_config import save
+                save(path, json.loads(text))
+            else:
+                atomic_write_text(path, text, info.st_mode & 0o777 if info else 0o644)
+            written.append((path, path.read_bytes()))
     except (AgentBoxError, OSError):
-        for path in reversed(written):
+        for path, ours in reversed(written):
             original, info = originals[path]
+            if owned.snapshot(path)[0] != ours:
+                continue  # An editor saved after setup wrote the file.
             if original is None:
                 path.unlink()
             else:
