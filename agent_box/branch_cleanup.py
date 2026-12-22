@@ -215,7 +215,8 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
         _unoccupied(root, branch, base)
         merged_head = merged() if merged is not None else None
         # Local deletion removes the reflog that identifies a superseded backup after a rebase.
-        own_tracking = "old" in tracking and branch in local and gw.branch_had_tip(root, branch, tracking["old"])
+        own_tracking = ("old" in tracking and branch in local and tracking["old"] != local[branch][0]
+                        and gw.branch_had_tip(root, branch, tracking["old"]))
         for kind in enabled:
             tracking_only = kind == "remote" and stale_tracking
             if not tracking_only and result[kind]["status"] != "pending":
@@ -262,7 +263,7 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
                     result[kind]["tracking"] = gw._sync_tracking(root, branch, url, None, tracking)
                 else:
                     result[kind]["tracking"] = {"status": "preserved", "ref": tracking["ref"], "reason":
-                                                "Its commits are not part of the deleted branch"}
+                                                "Cannot prove that its commits belong to the deleted branch"}
     except Exception as exc:
         # Cleanup cannot undo a successful merge and tracker write, even if an
         # unexpected transport response prevents us from constructing proof.

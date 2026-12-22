@@ -865,9 +865,11 @@ class CleanupTests(unittest.TestCase):
         self.integrated()
         for name, earlier in (('ancestor', base), ('rebased', replaced)):
             with self.subTest(name):
-                if not self.exists():
-                    gw.git(self.root, 'branch', self.branch, replaced)
-                    gw.git(self.root, 'branch', '-f', self.branch, self.head)
+                # Ancestry must suffice without a local branch and its reflog.
+                gw.git(self.root, 'branch', '-f', self.branch, replaced)
+                gw.git(self.root, 'branch', '-f', self.branch, self.head)
+                if name == 'ancestor':
+                    gw.git(self.root, 'branch', '-D', self.branch)
                 gw.git(self.origin, 'update-ref', self.ref, self.head)
                 gw.git(self.root, 'update-ref', tracking, earlier)
                 self.assertEqual(self.run_cleanup()['remote'], {
@@ -882,6 +884,13 @@ class CleanupTests(unittest.TestCase):
         gw.git(self.root, 'update-ref', tracking, foreign)
         remote = self.run_cleanup()['remote']
         self.assertEqual((remote['status'], remote['tracking']['status']), ('deleted', 'preserved'))
+        self.assertEqual(gw.git(self.root, 'rev-parse', tracking), foreign)
+
+        # A local branch started from that work records it in its reflog, but nothing superseded it.
+        gw.git(self.root, 'branch', '-f', self.branch, foreign)
+        gw.git(self.origin, 'update-ref', self.ref, self.head)
+        result = self.run_cleanup()
+        self.assertEqual(result['remote']['tracking']['status'], 'preserved')
         self.assertEqual(gw.git(self.root, 'rev-parse', tracking), foreign)
 
     def test_already_absent_remote_prunes_tracking_only_with_integration_proof(self):
