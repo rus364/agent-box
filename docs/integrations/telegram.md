@@ -159,8 +159,12 @@ send `/select 7e28d91c052a` using its ID. Use `/status` to check the selection.
 Send `/usage` to see what is left of every enabled subscription limit, with a
 bar and the time until reset. It needs no selected session. The bot reads the
 same sources as `agent-box usage all`, including your scripts, so the answer can
-take several seconds. Limits kept from an earlier read after a failed request
-show their age. Choose what appears in **agent-box config → Usage**.
+take several seconds. For built-in providers, `/usage` uses the saved
+**Agents → HTTP proxy** settings. The service does not inherit your shell's
+`HTTPS_PROXY`. Limits kept after a failed request show their age. A leading
+`~` marks a script value kept from an earlier run. Choose what appears in
+**agent-box config → Usage**. In a group chat, everyone can see the bot's
+`/usage` replies.
 
 Tap **Screen** or send `/screen` to see the selected session's visible pane.
 Agent-box renders a PNG with the terminal's columns, colors and bold text,

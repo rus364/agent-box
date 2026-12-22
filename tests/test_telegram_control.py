@@ -286,10 +286,10 @@ class TelegramControlTests(unittest.TestCase):
     def test_usage_answers_without_a_selection_and_once_while_running(self):
         """Limits belong to the account, and a repeated command must not start more provider requests."""
         thread = self.usage_threads()
-        with mock.patch.object(control.usage_message, "message", return_value="<b>Claude</b>") as message:
+        with mock.patch.object(control.usage_message, "messages", return_value=["<b>Claude</b>"]) as messages:
             self.handle("/usage")
             self.handle("/usage", reply=11)
-            message.assert_not_called()
+            messages.assert_not_called()
             thread.assert_called_once()
             thread.call_args.kwargs["target"]()
             sent, = self.requests("sendMessage")
@@ -300,18 +300,64 @@ class TelegramControlTests(unittest.TestCase):
     def test_usage_is_sent_only_to_the_identity_that_asked(self):
         """Account limits must not reach strangers or a chat configured while providers were answering."""
         thread = self.usage_threads()
-        with mock.patch.object(control.usage_message, "message", return_value="limits"):
+        with mock.patch.object(control.usage_message, "messages", return_value=["limits"]):
             self.handle("/usage", user=999)
             thread.assert_not_called()
             self.handle("/usage")
             self.one.control_user = 303
             thread.call_args.kwargs["target"]()
+        self.api.assert_not_called()
+
+    def test_usage_stops_when_the_last_grant_expires_during_lookup(self):
+        """A matching chat alone cannot authorize account data once every control session has closed."""
+        thread = self.usage_threads()
+
+        def lookup():
+            self.service.registrations.clear()
+            return ["limits"]
+
+        with mock.patch.object(control.usage_message, "messages", side_effect=lookup):
+            self.handle("/usage")
+            thread.call_args.kwargs["target"]()
+            self.handle("/usage")
+        thread.assert_called_once()
         self.assertEqual(self.requests("sendMessage"), [])
+
+    def test_usage_rechecks_access_between_parts(self):
+        """A slow upload can outlive the last control grant, so later parts must stop."""
+        thread = self.usage_threads()
+
+        def revoke(_token, method, body, **_kwargs):
+            if method == "sendMessage" and body["text"] == "second":
+                self.service.registrations.clear()
+            return mock.DEFAULT
+
+        self.api.side_effect = revoke
+        with mock.patch.object(control.usage_message, "messages", return_value=["first", "second", "third"]):
+            self.handle("/usage")
+            thread.call_args.kwargs["target"]()
+        self.assertEqual([body["text"] for body in self.requests("sendMessage")], ["first", "second"])
+
+    def test_usage_cannot_follow_a_chat_change_after_the_grant_check(self):
+        """The poller can switch chats as soon as the worker releases the registration lock."""
+        thread = self.usage_threads()
+        say = self.bot.say
+
+        def switch_chat(*args, **kwargs):
+            self.bot.chat = -102
+            return say(*args, **kwargs)
+
+        with (mock.patch.object(control.usage_message, "messages", return_value=["limits"]),
+              mock.patch.object(self.bot, "say", side_effect=switch_chat)):
+            self.handle("/usage")
+            thread.call_args.kwargs["target"]()
+        sent, = self.requests("sendMessage")
+        self.assertEqual(sent["chat_id"], -101)
 
     def test_failed_usage_reports_once_and_allows_a_retry(self):
         """An unexpected failure must neither stay silent nor block the command until a restart."""
         thread = self.usage_threads()
-        with mock.patch.object(control.usage_message, "message", side_effect=RuntimeError("private detail")):
+        with mock.patch.object(control.usage_message, "messages", side_effect=RuntimeError("private detail")):
             self.handle("/usage")
             thread.call_args.kwargs["target"]()
         self.assertEqual([body["text"] for body in self.requests("sendMessage")], [control.USAGE_FAILED])

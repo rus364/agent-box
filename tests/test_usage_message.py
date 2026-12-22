@@ -1,8 +1,8 @@
-import re
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
-from agent_box import usage_message
+from agent_box import notify, usage_message
 from agent_box.usage_config import Layout
 
 NOW = 1_800_000_000
@@ -18,11 +18,14 @@ def snapshot(provider, *windows, fresh=True, age=0):
 
 class UsageMessageTests(unittest.TestCase):
     def lines(self, text):
-        return re.sub(r"<[^>]+>", "", text).splitlines()
+        root = ElementTree.fromstring(f"<message>{text}</message>")
+        visible = "".join(root.itertext())
+        self.assertLessEqual(len(visible), notify.TELEGRAM_TEXT_LIMIT)
+        return visible.splitlines()
 
     def test_rows_align_and_fit_a_narrow_phone(self):
         """A wrapped or shifted row is unreadable on a phone, so the longest values must stay short and aligned."""
-        text = usage_message.render([
+        text, = usage_message.render([
             snapshot("claude", window(604800, 7, 6 * 86400 + 23 * 3600), window(18000, 100, 4 * 3600 + 59 * 60),
                      window(604800, 50, 86400, ["opus_extended"])),
             snapshot("agy", window(18000, 3), window(604800, 0, models=["3p"])),
@@ -42,16 +45,17 @@ class UsageMessageTests(unittest.TestCase):
 
     def test_missing_expired_and_retained_limits_are_told_apart(self):
         """A provider without data must stay visible, and limits kept after a failure must not look current."""
-        text = "\n".join(self.lines(usage_message.render([
+        part, = usage_message.render([
             snapshot("codex"),
             snapshot("claude", window(18000, 40, -1), fresh=False, age=60),
             snapshot("mcode", window(18000, 40), window(604800, 9, unlimited=True), fresh=False, age=7200),
-        ], [("<Script>", "")], NOW)))
+        ], [("<Script>", "")], NOW)
+        text = "\n".join(self.lines(part))
         self.assertIn(f"Codex\n{usage_message.UNAVAILABLE}", text)
         self.assertIn(f"Claude\n{usage_message.UNAVAILABLE}", text)
         self.assertIn("MiniMax · 2h0m old\n5h     40%", text)
         self.assertIn("∞", text)
-        self.assertIn("&lt;Script&gt;", text)
+        self.assertIn("<Script>", text)
 
     def test_one_failing_provider_or_script_keeps_the_rest(self):
         """The message collects independent sources, so one crash must not cost the user every limit."""
@@ -68,18 +72,81 @@ class UsageMessageTests(unittest.TestCase):
             mock.patch.object(usage_message.usage, "_command_blocks", side_effect=RuntimeError("broken")),
             mock.patch.object(usage_message.time, "time", return_value=NOW),
         ):
-            text = "\n".join(self.lines(usage_message.message()))
+            part, = usage_message.messages()
+        text = "\n".join(self.lines(part))
         self.assertIn("Claude\n5h", text)
         self.assertIn(f"Codex\n{usage_message.UNAVAILABLE}", text)
         self.assertIn("Antigravity Gemini", text)
         self.assertNotIn("MiniMax", text)
         self.assertNotIn("third-party", text)
 
+    def test_failed_multi_value_script_keeps_its_name(self):
+        """An empty rotating block must still tell the user which lookup failed."""
+        layout = Layout({"commands": {
+            "command:balance": {"name": "Balance", "command": "fixture", "enabled": True, "output": "multi"},
+        }})
+        with (
+            mock.patch.object(usage_message.usage, "configured_usage_layout", return_value=layout),
+            mock.patch.object(usage_message.usage, "_command_usage", return_value=(None, False)),
+        ):
+            part, = usage_message.messages()
+        self.assertEqual(self.lines(part)[-2:], ["Balance", usage_message.UNAVAILABLE])
+
     def test_script_text_is_shown_literally_unless_it_uses_the_shared_shape(self):
         """A balance or a ratio is not a percentage and must not get a bar."""
         for text in ("73.06", "120/98 · 1h/2h", "5/6", "80 · 1h/2h"):
             self.assertEqual(usage_message._script_rows(text), [text])
-        self.assertEqual(len(usage_message._script_rows("80/— · 1h2m/—")), 1)
+
+    def test_script_bars_preserve_window_positions_and_age(self):
+        """Skipped windows must not shift later bars or make a retained reading look current."""
+        for value, labels in (
+            ("83/— · 3h24m/—", ["5h"]),
+            ("—/83 · —/3h24m", ["week"]),
+            ("~95/98 · 3h29m/5d14h", ["~5h", "~week"]),
+            ("95/—/19 · 3h29m/—/4d0h", ["#1", "#3"]),
+            ("~80 · 2h", ["~#1"]),
+        ):
+            with self.subTest(value=value):
+                rows = usage_message._script_rows(value)
+                self.assertEqual([row.split()[0] for row in rows], labels)
+                self.assertTrue(all(row.index("%") == 9 and len(row) <= 28 for row in rows))
+
+    def test_wide_script_headings_and_values_wrap_without_losing_text(self):
+        """A wide glyph needs two cells and an accent must stay with the last base character."""
+        title = "界" * 13 + "&e\u0301"
+        value = "<" * 27
+        part, = usage_message.render([], [(title + "終", value + "終>")], NOW)
+        self.assertEqual(self.lines(part)[2:], [title, "終", value, "終>"])
+
+    def test_many_scripts_split_only_between_complete_sections(self):
+        """Each Telegram message must parse independently and keep every script with its value."""
+        commands = [(f"script-{i:02d}" + "x" * 19, "<&>" * 13) for i in range(81)]
+        parts = usage_message.render([], commands, NOW)
+        self.assertGreater(len(parts), 1)
+        sections = []
+        for part in parts:
+            header, *blocks = "\n".join(self.lines(part)).split("\n\n")
+            self.assertEqual(header, usage_message.HEADER)
+            self.assertTrue(blocks)
+            for block in blocks:
+                label, *rows = block.splitlines()
+                sections.append((label, "".join(rows)))
+        self.assertEqual(sections, commands)
+
+    def test_oversized_provider_repeats_its_heading_and_keeps_whole_rows(self):
+        """A large set of model limits must keep every row identifiable across message boundaries."""
+        models = [f"M&{i:03d}" for i in range(200)]
+        windows = [window(604800, 43, models=[model]) for model in models]
+        parts = usage_message.render([snapshot("claude", *windows)], [], NOW)
+        self.assertGreater(len(parts), 1)
+        rows = []
+        for part in parts:
+            header, blank, provider, *limits = self.lines(part)
+            self.assertEqual((header, blank, provider), (usage_message.HEADER, "", "Claude"))
+            self.assertTrue(limits)
+            rows.extend(limits)
+        self.assertEqual([row.split()[0] for row in rows], models)
+        self.assertTrue(all("43%" in row and row.endswith("1h0m") for row in rows))
 
 
 if __name__ == "__main__":

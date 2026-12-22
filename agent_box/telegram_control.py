@@ -610,7 +610,7 @@ class Bot:
             self.service.text_jobs.put(partial(self.request, self.token, "editMessageText", body,
                                                proxy=self.proxy, timeout=5))
 
-    def say(self, text, *, screen=False, reply_to=None, reply_markup=None):
+    def say(self, text, *, screen=False, reply_to=None, reply_markup=None, chat=None):
         body = {"text": text, "link_preview_options": {"is_disabled": True}}
         if screen:
             body["parse_mode"] = "HTML"
@@ -618,10 +618,11 @@ class Bot:
             body["reply_parameters"] = {"message_id": reply_to}
         if reply_markup:
             body["reply_markup"] = reply_markup
-        return self._send("sendMessage", body)
+        return self._send("sendMessage", body, chat=chat)
 
-    def _send(self, method, body, *, timeout=5):
-        payload = self.request(self.token, method, {**body, "chat_id": self.chat}, proxy=self.proxy, timeout=timeout)
+    def _send(self, method, body, *, timeout=5, chat=None):
+        chat = self.chat if chat is None else chat
+        payload = self.request(self.token, method, {**body, "chat_id": chat}, proxy=self.proxy, timeout=timeout)
         result = payload.get("result") if payload else None
         message_id = result.get("message_id") if isinstance(result, dict) else None
         return message_id if type(message_id) is int and message_id > 0 else None
@@ -765,7 +766,8 @@ class Bot:
             return
         # Limits belong to the account, so a reply to some session notice changes nothing.
         if command == "/usage" and not arg:
-            self.show_usage()
+            if entries:
+                self.show_usage()
             return
         # Telegram can include a reply to another chat or forum. It can
         # never turn into a message for the selected local session.
@@ -818,20 +820,27 @@ class Bot:
         """Providers can take seconds to answer, so neither polling nor queued texts wait for them."""
         if not self.usage_running.acquire(blocking=False):
             return  # The answer already on its way covers a repeated command.
-        identity = self.chat, self.user
+        chat, user = self.chat, self.user
+
+        def still_authorized():
+            # Grants can change while the worker waits for providers or Telegram.
+            with self.service.lock:
+                return (self.chat, self.user) == (chat, user) and bool(self.entries_locked())
 
         def answer():
             try:
-                self.request(self.token, "sendChatAction", {"chat_id": identity[0], "action": "typing"},
+                if not still_authorized():
+                    return
+                self.request(self.token, "sendChatAction", {"chat_id": chat, "action": "typing"},
                              proxy=self.proxy, timeout=5)
                 try:
-                    text = usage_message.message()
+                    parts = usage_message.messages()
                 except Exception:
-                    text = USAGE_FAILED
-                with self.service.lock:
-                    current = (self.chat, self.user) == identity and self.identity_matches(self.registrations_locked())
-                if current:
-                    self.say(text, screen=True)
+                    parts = [USAGE_FAILED]
+                for text in parts:
+                    if not still_authorized():
+                        return
+                    self.say(text, screen=True, chat=chat)
             finally:
                 self.usage_running.release()
 
