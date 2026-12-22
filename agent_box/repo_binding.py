@@ -304,7 +304,8 @@ def refresh_guidance(root: Path, *, auto_push):
         except (AgentBoxError, OSError, UnicodeError):
             return current
         block = block_text(AGENT_RULES, "workflow")
-        if match and match[0] == block:
+        # An interrupted refresh leaves the index at HEAD. Staged edits are the user's.
+        if match and match[0] == block or gw.git(root, "diff", "--cached", "--name-only", "--", name):
             return current
         repaired = bom + _replace_block(text, match, block)
     if operation := gw.worktree_operation(root):
@@ -397,15 +398,16 @@ def write_setup(root: Path, binding: Binding, *, instructions_only=False):
     try:
         for path, text in content.items():
             original, info = originals[path]
+            data = json_bytes(json.loads(text)) if path.name == BINDING_FILE else text.encode()
             owned._check_snapshot(path, originals[path])
-            if original == text.encode():
+            if original == data:
                 continue
             if path.name == BINDING_FILE:
                 from .project_config import save
                 save(path, json.loads(text))
             else:
                 atomic_write_text(path, text, info.st_mode & 0o777 if info else 0o644)
-            written.append((path, path.read_bytes()))
+            written.append((path, data))
     except (AgentBoxError, OSError):
         for path, ours in reversed(written):
             original, info = originals[path]

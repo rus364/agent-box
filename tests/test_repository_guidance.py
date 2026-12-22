@@ -480,6 +480,11 @@ class RepositoryGuidanceTests(unittest.TestCase):
         self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "reconciled")
         self.assertEqual(gw.git(self.root, "status", "--porcelain", "--", "AGENTS.md"), "")
 
+        self.path.write_text("Project rules\n")
+        gw.git(self.root, "add", "AGENTS.md")
+        self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "current")
+        self.assertEqual(self.path.read_text(), "Project rules\n", "a staged removal belongs to the user")
+
     def test_detached_task_busy_and_github_launches_leave_guidance_unchanged(self):
         """Only an idle, checked-out local base receives launch-time commits."""
         self.path.write_bytes(b"Original\n")
