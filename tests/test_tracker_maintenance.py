@@ -10,7 +10,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_box import git_workflow as gw, workflow_state
 from agent_box.errors import AgentBoxError
@@ -514,6 +514,23 @@ class MoveTests(unittest.TestCase):
                 # The file on disk still holds the entry its failed cleanup meant to drop.
                 saved = {'40': {'state': 'Backlog', 'number': 1,
                                 'fingerprint': self.adapter._move_fingerprint(self.adapter.get('40'))}}
+
+    def test_a_move_that_could_not_be_verified_stays_recoverable(self):
+        """Clearing the journal before the comparison would make the rerun skip the unchecked card."""
+        original, pending = self.adapter._move_fingerprint, {}
+
+        def unreadable(task):
+            if task.project == '1':
+                raise TrackerError('lost connection', 'transport', retryable=True)
+            return original(task)
+
+        for step in ("move", "resume"):
+            with self.subTest(step=step), patch.object(self.adapter, '_move_fingerprint', unreadable):
+                with self.assertRaisesRegex(TrackerError, "Task 40 is already in project 1 in Backlog.*not verified"):
+                    self.adapter.move([self.adapter.get('40')], '1', pending, Mock())
+                self.assertEqual(list(pending), ['40'])
+        self.assertEqual([row['id'] for row in self.adapter.move([self.adapter.get('40')], '1', pending, Mock())], ['40'])
+        self.assertEqual(pending, {})
 
     def test_a_rerun_finishes_an_interrupted_move_without_touching_what_already_moved(self):
         """An interruption must be recoverable by repeating the same command."""

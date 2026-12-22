@@ -520,21 +520,27 @@ class VikunjaAdapter:
             raise TrackerError("Parent relation cycle", "conflict")
         before = {task.id: self._move_fingerprint(task) for task in moving}
 
-        def restore(task, state):
+        def restore(task, state, fingerprint):
             moved = f"Task {task.id} is already in project {target}"
             with after_write(f"{moved}, but its {state} state is not confirmed. Rerun the same move to finish it."):
                 after = self.set_state(task, state)
+            with after_write(f"{moved} in {state}, but its other fields were not verified. "
+                             "Rerun the same move to finish it."):
+                found = self._move_fingerprint(after)
+            # A confirmed loss is reported once. Its journal entry would refuse every later move.
             with after_write(f"{moved} in {state}. Only the local move journal was not updated. "
                              "Rerun the same move to clear it."):
                 del pending[task.id]
                 checkpoint(pending)
+            if found != fingerprint:
+                raise TrackerError(f"Task {task.id} lost relations, labels, comments, priority or "
+                                   "assignees while moving; inspect it in the tracker", "conflict")
             return after
 
         def move_one(task):
             if task.project == target:
                 recorded = pending[task.id]
-                after = restore(task, recorded["state"])
-                self._check_moved(after, recorded["fingerprint"])
+                after = restore(task, recorded["state"], recorded["fingerprint"])
                 return {**after.to_dict(full=False), "previous_number": recorded["number"]}
             current = self.get(task.id)
             if (current.project != task.project or current.state != task.state
@@ -548,8 +554,7 @@ class VikunjaAdapter:
                 raise TrackerError(f"Task {task.id} move was not confirmed", "conflict")
             # Unconditional: Done is read from the task's flag, not its card, so a
             # done card left in the default column would still read as Done.
-            after = restore(after, task.state)
-            self._check_moved(after, before[task.id])
+            after = restore(after, task.state, before[task.id])
             return {**after.to_dict(full=False), "previous_number": task.number}
 
         return write_batch({task.id: task for task in order if task.project != target or task.id in pending}, move_one)
@@ -566,11 +571,6 @@ class VikunjaAdapter:
         relations = sorted([kind, sorted(str(other["id"]) for other in others)]
                            for kind, others in related.items() if others)
         return [relations, sorted(task.labels), task.priority, sorted(task.assignees), len(self.comments(task.id))]
-
-    def _check_moved(self, task, fingerprint):
-        if self._move_fingerprint(task) != fingerprint:
-            raise TrackerError(f"Task {task.id} lost relations, labels, comments, priority or "
-                               "assignees while moving; inspect it in the tracker", "conflict")
 
     def create(self, project, title, description="", parent=None, priority=0):
         self.require_project(project)
