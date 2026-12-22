@@ -58,7 +58,7 @@ def pr_history(root, repo, branch, base, *, include_body=False):
     query = """query($owner:String!,$name:String!,$base:String!,$head:String,$body:Boolean!,$endCursor:String) {
       repository(owner:$owner,name:$name) {
         pullRequests(first:100,after:$endCursor,baseRefName:$base,headRefName:$head,states:[OPEN,MERGED]) {
-          nodes { number state headRefName url @include(if:$body) body @include(if:$body) }
+          nodes { number state headRefName headRefOid url @include(if:$body) body @include(if:$body) }
           pageInfo { hasNextPage endCursor }
         }
       }
@@ -81,7 +81,7 @@ def pr_history(root, repo, branch, base, *, include_body=False):
 
 
 def matching_pr(root, repo, branch, base, *, include_body=False):
-    fields = "number,state,url,body" if include_body else "number,state"
+    fields = "number,state,headRefOid,url,body" if include_body else "number,state,headRefOid"
     limit = 100
     rows = gh(root, "pr", "list", "--repo", repo, "--head", branch, "--base", base,
               "--state", "all", "--limit", str(limit), "--json", fields, json_output=True)
@@ -89,6 +89,11 @@ def matching_pr(root, repo, branch, base, *, include_body=False):
         rows = pr_history(root, repo, branch, base, include_body=include_body)
     for state in ("OPEN", "MERGED"):
         matches = [row for row in rows if row["state"] == state]
+        if state == "MERGED" and len(matches) > 1 and (head := gw.local_branch_head(root, branch, required=False)):
+            # A reused branch keeps its history. Only the merge of this head can complete it;
+            # without one the latest merge explains what landed.
+            matches = ([row for row in matches if row["headRefOid"] == head]
+                       or [max(matches, key=lambda row: row["number"])])
         if len(matches) > 1:
             raise AgentBoxError(f"Several pull requests match {branch}; select the intended PR explicitly")
         if matches:

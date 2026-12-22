@@ -1042,10 +1042,12 @@ def check_branch_start(root, branch, *, resume, existing_only=False):
 
 def check_switch_files(root, target):
     """Name files, ignored ones included, that git switch would refuse to overwrite, before anything is claimed."""
-    added = git(root, "diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", "HEAD", target).split("\0")
-    tracked = set(git(root, "ls-files", "-z").split("\0"))
+    def names(*args):
+        return [os.fsdecode(name) for name in git(root, *args, raw=True).split(b"\0") if name]
+
+    tracked = set(names("ls-files", "-z"))
     blocked = set()
-    for name in filter(None, added):
+    for name in names("diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", "HEAD", target):
         for path in (*list(PurePosixPath(name).parents)[-2::-1], PurePosixPath(name)):
             local = root / path
             if not os.path.lexists(local):
@@ -1054,9 +1056,12 @@ def check_switch_files(root, target):
                 if str(path) not in tracked:
                     blocked.add(str(path))
                 break
+            if str(path) == name:
+                # Git keeps every untracked file in a directory that the target replaces with a file.
+                blocked.update(names("ls-files", "--others", "-z", "--", f":(literal){name}")[:1])
     if blocked:
-        names = ", ".join(sorted(blocked)[:5]) + (f" and {len(blocked) - 5} more" if len(blocked) > 5 else "")
-        raise AgentBoxError(f"Files in this checkout would be overwritten by the task branch: {names}. "
+        shown = ", ".join(map(ascii, sorted(blocked)[:5])) + (f" and {len(blocked) - 5} more" if len(blocked) > 5 else "")
+        raise AgentBoxError(f"Files in this checkout would be overwritten by the task branch: {shown}. "
                             "Move them away and retry")
 
 

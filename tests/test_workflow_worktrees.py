@@ -312,8 +312,27 @@ class ManagedWorktreeTests(unittest.TestCase):
                 path.parent.rmdir()
         (self.root / "folder").mkdir()
         (self.root / "folder/draft").write_text("keep")
+        # Filenames are bytes: one that is not UTF-8 must neither block nor break the check.
+        raw = os.fsdecode(b"caf\xe9")
+        self.commit(self.root, raw, "tracked")
         self.assertEqual(self.dispatch("begin", child.id, "--resume")["branch"], gw.branch_name(child))
         self.assertEqual((self.root / "folder/draft").read_text(), "keep")
+
+    def test_untracked_directory_replaced_by_a_task_file_refuses_before_the_claim(self):
+        """Git keeps the directory's untracked files, so the switch would fail after the claim."""
+        gw.git(self.root, "switch", "-c", gw.branch_name(self.parent))
+        self.commit(self.root, "folder", "a file here")
+        gw.git(self.root, "switch", "main")
+        (self.root / "folder").mkdir()
+        draft = self.root / "folder/draft"
+        draft.write_text("mine")
+        child = self.child()
+        with self.assertRaisesRegex(AgentBoxError, "overwritten.*folder/draft"):
+            self.dispatch("begin", child.id, "--resume")
+        self.adapter.update.assert_not_called()
+        self.assertEqual((self.parent.state, draft.read_text()), ("Ready", "mine"))
+        draft.unlink()
+        self.assertEqual(self.dispatch("begin", child.id, "--resume")["branch"], gw.branch_name(child))
 
     def test_unclaimable_child_never_starts_its_ready_parent(self):
         """A blocked, deferred or foreign task cannot justify starting the deliverable."""
@@ -1927,6 +1946,9 @@ class ManagedWorktreeTests(unittest.TestCase):
         # The same claim restores a checkout that disappeared; resume would refuse the missing owner.
         child.state, child.assignees = "Ready", []
         shutil.rmtree(checkout)
+        self.config.workflow.worktrees = False
+        self.assertRegex(self.dispatch("inspect", child.id)["next_step"], "Enable.*Git worktrees.*begin 8 --resume")
+        self.config.workflow.worktrees = True
         self.assertIn("workflow begin 8 --resume --worktree", self.dispatch("inspect", child.id)["next_step"])
         self.assertEqual(self.dispatch("begin", "8", "--resume", "--worktree")["worktree"]["path"], checkout)
         self.assertTrue(Path(checkout).is_dir())

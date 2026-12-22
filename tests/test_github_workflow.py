@@ -192,9 +192,16 @@ class MergeAcceptanceTests(unittest.TestCase):
                    {"number": 5, "state": "CLOSED"}]
         with patch.object(github, "gh", return_value=history):
             self.assertEqual(github.find_pr(Path("/tmp"), "o/r", "ab/task", "main"), 9)
-        with patch.object(github, "gh", return_value=[{"number": 4, "state": "MERGED"},
-                                                      {"number": 6, "state": "MERGED"}]):
-            with self.assertRaisesRegex(AgentBoxError, "Several pull requests"):
+        merged = [{"number": 4, "state": "MERGED", "headRefOid": "a"}, {"number": 6, "state": "MERGED", "headRefOid": "b"}]
+        # Each landing of a reused branch is told apart by its head; the latest one explains unmerged work.
+        for head, expected in (("a", 4), ("b", 6), ("c", 6)):
+            with (self.subTest(head=head), patch.object(github, "gh", return_value=merged),
+                  patch.object(github.gw, "local_branch_head", return_value=head)):
+                self.assertEqual(github.find_pr(Path("/tmp"), "o/r", "ab/task", "main"), expected)
+        for head, rows in ((None, merged), ("a", [*merged, {**merged[1], "headRefOid": "a"}])):
+            with (self.subTest(head=head), patch.object(github, "gh", return_value=rows),
+                  patch.object(github.gw, "local_branch_head", return_value=head),
+                  self.assertRaisesRegex(AgentBoxError, "Several pull requests")):
                 github.find_pr(Path("/tmp"), "o/r", "ab/task", "main")
 
     def test_pending_checks_block_merge_and_an_unapproved_head_is_not_acceptance(self):
