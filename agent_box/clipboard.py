@@ -1,7 +1,7 @@
 """Built-in terminal paste bridges PNG bytes only after an explicit host key.
 
-This needs no access opt-in because container code gains no clipboard endpoint;
-the user's Ctrl+V is the only authority to read and transfer an image.
+The user's Ctrl+V authorizes each PNG transfer. Container programs cannot
+use this bridge to request an image from the host clipboard.
 """
 from __future__ import annotations
 

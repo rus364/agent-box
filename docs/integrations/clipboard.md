@@ -32,21 +32,33 @@ formats need a source application that also offers PNG.
   bridge. Redirected stderr keeps its destination while the bridge remains active.
   Nested launches inside a box do not add a bridge. `--host` uses each CLI's
   native clipboard support.
-- The clipboard belongs to the desktop running the host launcher. SSH sessions
-  are refused even with forwarded display variables; headless hosts have no
-  desktop clipboard. A browser, phone or Remote Control client cannot invoke
+- Image paste uses the desktop running the host launcher. The image bridge
+  requires a local desktop terminal and refuses SSH sessions even with forwarded
+  display variables. A browser, phone or Remote Control client cannot invoke
   this bridge. A local terminal connected to a remote-controlled session can
   still paste into its local container CLI. Files are not copied to another
   machine or to a remote backend's filesystem.
+
+### Copy selected text
+
+Programs in tmux sessions can write text to the desktop clipboard as they can
+in a terminal without tmux. The attached terminal must accept OSC 52 writes.
+Programs cannot read the desktop clipboard through this path because tmux
+blocks their OSC 52 read queries.
+
+Stop and relaunch an existing session to pick up the setting. If other
+agent-box sessions share its tmux server, close those sessions too so the
+server exits before relaunch.
 
 ## Limits, storage and cleanup
 
 A gesture reads at most **16 MiB**, with a **3-second** reader timeout and a
 **5-second** transfer timeout. PNG dimensions are limited to 16,384 per side and
-67,108,864 pixels. Only the explicit PNG selection is read; there is no text
-selection query, clipboard polling, background broker or container-callable
-clipboard endpoint. A Wayland failure never falls back to a different X11
-selection. No host display socket or clipboard tool is mounted into the box.
+67,108,864 pixels. The image bridge reads only the explicit PNG selection and
+provides no text query, clipboard polling, background broker or
+container-callable image paste endpoint. A Wayland failure never falls back
+to a different X11 selection. No host display socket or clipboard tool is
+mounted into the box.
 The host reader and sender keep image bytes in memory and pipes; neither creates
 a host temporary image file.
 

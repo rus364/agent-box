@@ -3,6 +3,7 @@ import io
 import os
 import pty
 import re
+import select
 import shutil
 import socket
 import stat
@@ -853,6 +854,33 @@ class TmuxScrollbackTests(unittest.TestCase):
                         time.sleep(0.01)
                 self.assertEqual(bytes.fromhex(received.read_text()), expected)
 
+    def test_osc52_writes_reach_the_terminal_without_forwarding_reads(self):
+        """Mouse-driven copies need plain OSC 52 writes without desktop read access."""
+        write = b"\x1b]52;c;YWdlbnQtYm94\a"
+        query = b"\x1b]52;c;?\a"
+        command = [
+            "/bin/sh", "-c",
+            "read -r start\nprintf '%s%sCLIPBOARD_DONE\\n' \"$1\" \"$2\"\nread -r hold",
+            "clipboard-probe", write.decode("ascii"), query.decode("ascii"),
+        ]
+        with self._server() as tmux:
+            self._tmux(tmux, "new-session", "-d", "-s", "scrollback", "-x", "80", "-y", "24", "--", *command)
+            with self._attached(tmux, term="xterm-256color", drain=False) as master:
+                self._tmux(tmux, "send-keys", "-t", "scrollback", "Enter")
+                output = bytearray()
+                deadline = time.monotonic() + 3
+                # The visible marker follows both sequences in the pane's output.
+                while b"CLIPBOARD_DONE" not in output:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                        self.fail(f"Timed out waiting for pane output: {output!r}")
+                    chunk = os.read(master, 4096)
+                    self.assertTrue(chunk, "tmux client closed before the pane finished writing")
+                    output.extend(chunk)
+
+        self.assertIn(write, output)
+        self.assertNotRegex(output, rb"\x1b\]52;[^;]*;\?(?:\a|\x1b\\)")
+
     @staticmethod
     def _pane_command(count, app=""):
         return ["/bin/sh", "-c", f"seq 1 {count}\n{app}\nprintf 'READY\\n'\nread -r hold"]
@@ -869,7 +897,7 @@ class TmuxScrollbackTests(unittest.TestCase):
         return int(lines[0]), int(lines[lines.index("READY") - 1])
 
     @contextlib.contextmanager
-    def _attached(self, tmux):
+    def _attached(self, tmux, *, term="xterm", drain=True):
         with contextlib.ExitStack() as cleanup:
             master, slave = pty.openpty()
             cleanup.callback(os.close, master)
@@ -877,7 +905,7 @@ class TmuxScrollbackTests(unittest.TestCase):
                 termios.tcsetwinsize(slave, (24, 80))
                 client = subprocess.Popen([*tmux, "attach-session", "-d", "-t", "scrollback"],
                                           stdin=slave, stdout=slave, stderr=slave,
-                                          env={**sessions.host_tmux_env(), "TERM": "xterm"})
+                                          env={**sessions.host_tmux_env(), "TERM": term})
             finally:
                 os.close(slave)
 
@@ -889,9 +917,10 @@ class TmuxScrollbackTests(unittest.TestCase):
             with client:
                 try:
                     # A full PTY can stall tmux during attach or detach.
-                    drain = threading.Thread(target=drain_output, daemon=True)
-                    drain.start()
-                    cleanup.callback(drain.join)
+                    if drain:
+                        reader = threading.Thread(target=drain_output, daemon=True)
+                        reader.start()
+                        cleanup.callback(reader.join)
                     self._wait_for(tmux, "1", "display-message", "-p", "-t", "scrollback", "#{session_attached}")
                     yield master
                     self._tmux(tmux, "detach-client", "-s", "scrollback")
