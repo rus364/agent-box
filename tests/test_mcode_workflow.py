@@ -3756,10 +3756,6 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
                 for suffix in ([], ["--write-path", "../other"], ["--write-path", ".agent-box.json"]):
                     with self.assertRaisesRegex(AgentBoxError, "write-path"):
                         self.run_workflow(*args, *suffix)
-                self.config.workflow.worker.models = [candidate("codex", "first", "high"),
-                                                      parse_spec("--model", args[-1])[0]]
-                with self.assertRaisesRegex(AgentBoxError, "write-path"):
-                    self.run_workflow(*args[:-2])
             run.assert_not_called()
             (self.root / "docs").mkdir(exist_ok=True)
             self.run_workflow(*args, "--write-path", "docs", "--write-path", "README.md")

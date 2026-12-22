@@ -38,7 +38,7 @@ from .agent_profiles import (PROFILE_SUFFIXES, PROJECT_REVIEWER_PROFILE, PROJECT
                              UNPINNED_DELEGATE_PROFILES, UNPINNED_TIER)
 from .atomicio import atomic_write_bytes, atomic_write_file, atomic_write_text
 from . import migrations
-from .config import AGENT_PROVIDERS, effective_config, effective_config_source, vendor, vendor_names
+from .config import AGENT_PROVIDERS, candidate_label, effective_config, effective_config_source, vendor, vendor_names
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
@@ -2321,9 +2321,12 @@ def authors_missing(config, authors):
             and "reviewer" not in config.workflow.pins)
 
 
-def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None):
+def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None, model_source=None):
     """Consume one launch choice, with ordered fallbacks bound to their APIs."""
-    models = ([final_reviewer] if final_reviewer is not None else config.workflow.models_for(role, tier, authors)[1])
+    if model_source is not None:
+        _, models = model_source
+    else:
+        models = ([final_reviewer] if final_reviewer is not None else config.workflow.models_for(role, tier, authors)[1])
     # Named APIs and Freehand's ChatGPT plan have no usage adapter.
     subscribed = {spec["provider"] for spec in models
                   if not spec.get("api_provider") and spec["provider"] in USAGE_PROVIDERS}
@@ -2333,7 +2336,7 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailab
     from .freehand_launch import binary_name as freehand_binary
     search = coordinator_path(builtin_environment(os.environ))
     binaries = {"agy": agy_binary(), "freehand": freehand_binary()}
-    result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor,
+    result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor, model_source=model_source,
                     available=[p for p in AGENT_PROVIDERS
                                if shutil.which(binaries.get(p, mcode.managed_binary(p)), path=search)],
                     **({"unavailable_reviewer": unavailable_reviewer} if unavailable_reviewer is not None else {}),
@@ -3473,9 +3476,9 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Grant a file or directory to workers (forces managed execution even with --native). "
-                                  "End new directories with /. Repeat or use . for project-wide work. Required on "
-                                  "managed runs with MiniMax, Antigravity or Freehand in the list")
+                             help="Grant a file or directory to workers. Forces managed file tools and disables "
+                                  "command execution for every candidate. MiniMax, Antigravity and Freehand are "
+                                  "skipped without grants. End new directories with /. Repeat or use . for project-wide work.")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when an installed profile of this session's CLI can run it; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -3912,18 +3915,30 @@ def balance_changes_opener(settings, path, models):
     return len(weights) > 1 or bool(weights) and vendor(models[0]) not in weights
 
 
-def scoped_worker_providers(role, models):
-    """Managed grants cover the original list even after reserve and availability filtering."""
-    return SCOPED_PROVIDERS.intersection(spec["provider"] for spec in models) if role == "worker" else set()
+WORKER_GRANT_HELP = "Supply --write-path PATH for each file or subtree assigned to a scoped worker"
 
 
-def native_list_limitation(role, models, *, balanced=False):
-    """Refusing a managed worker for missing grants must never spend a balance turn."""
-    if role == "worker":
-        if balanced and (scoped := scoped_worker_providers(role, models)):
-            return f"Worker lists containing {' or '.join(sorted(scoped))} require managed --write-path grants"
-        return None
-    if managed := {"agy", "freehand"}.intersection(spec["provider"] for spec in models):
+def grantless_candidates(role, models):
+    """Filter before selecting so scope and balance both follow the runnable worker list."""
+    if role != "worker":
+        return models, []
+    eligible, skipped = [], []
+    for spec in models:
+        if spec["provider"] in SCOPED_PROVIDERS:
+            skipped.append({"candidate": candidate_label(spec), "reason": "Requires --write-path PATH"})
+        else:
+            eligible.append(spec)
+    return eligible, skipped
+
+
+def delegate_command(task_id, role, brief, *, model=None, managed=False, output="reference"):
+    return shlex.join(["agent-box", "workflow", "delegate", task_id, "--role", role, "--brief", brief,
+                       *(["--model", model] if model is not None else []), *(["--managed"] if managed else []),
+                       "--output", output])
+
+
+def native_list_limitation(role, models):
+    if role != "worker" and (managed := {"agy", "freehand"}.intersection(spec["provider"] for spec in models)):
         return f"Candidate lists containing {' or '.join(sorted(managed))} require managed scope tools"
     return None
 
@@ -3969,9 +3984,14 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None, brief
             return {"mode": "authors-required", "models": path,
                     "next": f"Rerun agent-box workflow inspect {task_id} {AUTHOR_FORM}"}
         named = " --author " + (" ".join(authors) or "unknown")
+    models, skipped = grantless_candidates(role, models)
+    if skipped and not models:
+        return {"mode": "delegate", "models": path, "native": {}, "for_this_session": "managed",
+                "native_limitation": WORKER_GRANT_HELP, "skipped_candidates": skipped,
+                "managed": delegate_command(task_id, role, brief or "FILE") + " --write-path PATH"}
     first, native = models[0], {}
     balanced = balance_changes_opener(config.workflow, path, models)
-    list_limitation = native_list_limitation(role, models, balanced=balanced)
+    list_limitation = native_list_limitation(role, models)
     launch_decides = balanced and not list_limitation
     limitation = list_limitation or (None if launch_decides else native_candidate_limitation(first, role))
     # All project model/effort pairs share one unpinned reviewer profile.
@@ -3985,14 +4005,8 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None, brief
                            if spec["provider"] == "codex"
                            and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
     session_route = "balanced" if launch_decides else "native" if provider in native else "managed"
-    # A grant forces managed execution. Keep the plain command usable when reserve
-    # filtering can still hand a later worker to this session.
-    grants = ""
-    if session_route == "managed" and scoped_worker_providers(role, models):
-        if list_limitation or not any(spec["provider"] == provider and native_profile(config, role, tier, spec)
-                                      for spec in models[1:]):
-            grants = " --write-path PATH"
     return {"mode": "delegate", "models": path, "native": native,
+            **({"skipped_candidates": skipped} if skipped else {}),
             **({"project_spawn_options": project_options} if project_options else {}),
             **({"balanced": True} if balanced else {}),
             **({"native_limitation": limitation} if limitation else {}),
@@ -4000,8 +4014,7 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None, brief
             "managed": (f"agent-box workflow review {task_id}{named}" if role == "reviewer" else
                         f"agent-box workflow sync {task_id} --output reference"
                         + (f" --event {event}" if event != "manual" else "") if role == "sync" else
-                        f"agent-box workflow delegate {task_id} --role {role} --brief {shlex.quote(brief or 'FILE')} "
-                        "--output reference" + grants)}
+                        delegate_command(task_id, role, brief or "FILE"))}
 
 
 SESSION_PROVIDER_HELP = ("Session CLI for --native (auto-detected when omitted). "
@@ -4073,8 +4086,8 @@ def launch_native_route(config, role, tier, task_id, selected, authors=None, *, 
     """
     if session_provider() != selected["provider"]:
         return None
-    path, models = config.workflow.models_for(role, tier, authors or ())
-    if native_list_limitation(role, models, balanced=balance_changes_opener(config.workflow, path, models)):
+    _, models = config.workflow.models_for(role, tier, authors or ())
+    if native_list_limitation(role, models):
         return None
     profile = native_profile(config, role, tier, selected)
     if not profile:
@@ -4176,24 +4189,18 @@ def _delegate(args, root, slots, adapter, config, task):
     if args.model is None and not models:
         raise AgentBoxError(f"{path} is empty, so the coordinator does this {args.role} work itself in its own "
                             f"session; configure candidates there to delegate it")
+    if args.model is not None:
+        path, models = "--model", parse_spec("--model", args.model)
+    managed = delegate_command(args.task, args.role, args.brief, model=args.model, managed=True, output=args.output)
+    models, skipped = (models, []) if writes else grantless_candidates(args.role, models)
+    if skipped and not models:
+        raise AgentBoxError(f"{WORKER_GRANT_HELP}\n{managed} --write-path PATH")
     if args.role == "scout":
         slot = scout_slot(root, config.workflow.scout.limit)
     else:
         slot = lock(root, "work", handoff=True, operation="delegate worker", work_task=task.id)
     work_fds = slots.enter_context(slot)
     scout_fds = work_fds if args.role == "scout" else ()
-    if args.model is not None:
-        path, models = "--model", parse_spec("--model", args.model)
-    needs_grants = not writes and bool(scoped_worker_providers(args.role, models))
-    grant_error = "Supply --write-path PATH for each file or subtree assigned to a scoped worker"
-    if (needs_grants and not native and (args.managed or session_provider() not in PROFILE_SUFFIXES
-                                         or balance_changes_opener(config.workflow, path, models))):
-        raise AgentBoxError(grant_error)
-    managed = shlex.join(["agent-box", "workflow", "delegate", args.task, "--role", args.role,
-                          "--brief", args.brief, *(["--model", args.model] if args.model is not None else []),
-                          "--managed", "--output", args.output])
-    if needs_grants:
-        managed += " --write-path PATH"
     if args.model is not None:
         # Keep this pin out of subsequent launches and the configured text-summary scout route.
         launch_config = copy.deepcopy(config)
@@ -4228,14 +4235,12 @@ def _delegate(args, root, slots, adapter, config, task):
         selected = models[0]
         require_native_reserve(config.workflow, route, selected)
     elif args.model is None:
-        selected = candidates(config, args.role, tier)
+        selected = candidates(config, args.role, tier, **({"model_source": (path, models)} if skipped else {}))
         route = None if args.managed or writes else launch_native_route(
             config, args.role, tier, task.id, selected, brief=args.brief)
     assignment = {"writes": writes}
     overhead = 0
     if not route:
-        if needs_grants:
-            raise AgentBoxError(grant_error)
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
         overhead = prompt_overhead([selected, *selected["fallbacks"]])
     budget = config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead
@@ -4310,6 +4315,7 @@ def _delegate(args, root, slots, adapter, config, task):
     diagnostics = output["diagnostics"]
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
+            **({"skipped_candidates": skipped} if skipped else {}),
             "failures": [diagnostic_path(item) for item in output["failures"]],
             "usage": diagnostics["usage"], "response_path": response_path,
             **{key: diagnostics[key] for key in ("provider_tool_issues", "tool_diagnostics") if diagnostics.get(key)},

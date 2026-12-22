@@ -520,131 +520,177 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual((forced["route"]["model"], forced["response"]), ("opus", ANSWER))
             run.assert_called_once()
 
-    def test_native_worker_opens_a_mixed_list_but_managed_retries_scope_every_candidate(self):
-        """A possible fallback must neither force managed tools on a native worker nor lose grants on retry."""
+    def test_native_worker_handoff_from_mixed_list_retries_as_printed(self):
+        """A native handoff and its managed retry both work without grants for scoped backups."""
         for scoped in (candidate("mcode", "minimax/MiniMax-M3", "default"),
                        candidate("agy", "claude-sonnet-5-5-low", "default"),
                        candidate("freehand", "role-model", "high")):
             self.config.workflow.worker.models = [candidate("codex", "opener", "high"), scoped]
             install_profiles(self.config)
             with (self.subTest(provider=scoped["provider"]), routing_session("codex"),
-                  patch.object(workflow, "run") as run):
+                  patch.object(workflow, "run", return_value=ANSWER) as run):
                 route = self.run_workflow("inspect", "1")["execution"]["worker"]
                 self.assertEqual((route["for_this_session"], route["native"]), ("native", {"codex": "ab-worker"}))
                 self.assertNotIn("--write-path", route["managed"])
                 for flags in ((), ("--native",)):
                     opened = self.delegate("worker", *flags)
                     self.assertEqual((opened["launch"], opened["profile"]), ("native", "ab-worker"))
+                    run.assert_not_called()
                     retry = shlex.split(opened["managed_retry"])
                     self.assertIn("--managed", retry)
-                    self.assertEqual(retry[-2:], ["--write-path", "PATH"])
-                    with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
-                        self.run_workflow(*retry[2:-2])
-                run.assert_not_called()
+                    self.assertNotIn("--write-path", retry)
+                    result = self.run_workflow(*retry[2:])
+                    self.assertEqual(result["response"], ANSWER)
+                    self.assertEqual(result["skipped_candidates"][0]["candidate"], workflow.candidate_label(scoped))
+                    selected = run.call_args.args[0]
+                    self.assertEqual(selected["fallbacks"], [])
+                    self.assertNotIn("scope_required", selected)
+                    run.reset_mock()
+
+    def test_inspected_worker_command_keeps_normal_tools_and_rotation_with_scoped_backups(self):
+        """The printed command reaches the same CLIs, tools and weighted turns with or without scoped backups."""
+        ordinary = [dict(candidate("codex", "opener", "high"), speed="standard"),
+                    dict(candidate("claude", "second", "high"), speed="standard")]
+        external = dict(candidate("codex", "external-small", "high"), api_provider="deepseek")
+        self.config.agents.external_apis = external_config().agents.external_apis
+        scoped = [candidate("mcode", "minimax/MiniMax-M3", "default"),
+                  candidate("agy", "claude-sonnet-5-5-low", "default"),
+                  candidate("freehand", "role-model", "high")]
+        # A tier must keep its own ordering and balance key after removing its backups.
+        self.config.workflow.worker.tiers["1"] = [*ordinary, *scoped, external]
+        for weighted in (False, True):
+            self.config.workflow.balance = (BalanceConfig("weighted", {"codex": 1, "claude": 1,
+                                                                      "mcode": 8, "agy": 8, "freehand": 8})
+                                            if weighted else BalanceConfig())
+            for session in (None, "claude", "codex", "mcode", "agy", "freehand"):
+                self.run_as(session)
+                with (self.subTest(weighted=weighted, session=session),
+                      patch.object(workflow, "balance_vendor", wraps=workflow.balance_vendor) as turn,
+                      patch.object(workflow, "usage_snapshot", return_value={}) as usage,
+                      patch.object(workflow, "run", return_value=ANSWER) as run):
+                    route = self.run_workflow("inspect", "1")["execution"]["worker"]
+                    turn.assert_not_called()
+                    usage.assert_not_called()
+                    command = shlex.split(route["managed"])
+                    self.assertNotIn("--write-path", command)
+                    command[command.index("--brief") + 1] = str(self.review_brief)
+                    for winner in (ordinary if weighted else ordinary[:1]):
+                        provider = winner["provider"]
+                        with contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                             contextlib.redirect_stderr(io.StringIO()) as stderr:
+                            self.assertEqual(workflow.main(command[2:]), 0, stdout.getvalue())
+                        result = json.loads(stderr.getvalue())
+                        self.assertEqual((result["route"]["provider"], stdout.getvalue()), (provider, ANSWER + "\n"))
+                        skipped = result["skipped_candidates"]
+                        self.assertEqual([item["candidate"] for item in skipped],
+                                         [workflow.candidate_label(item) for item in scoped])
+                        self.assertTrue(all("--write-path PATH" in item["reason"] for item in skipped))
+                        selected = run.call_args.args[0]
+                        backup = next(item for item in ordinary if item != winner)
+                        self.assertEqual([(item["model"], item.get("api_provider")) for item in selected["fallbacks"]],
+                                         [(backup["model"], None), ("external-small", "deepseek")])
+                        self.assertNotIn("prework_only", selected)
+                        args = ("worker", self.root, None)
+                        self.assertEqual(provider_runner.build_command(selected, *args),
+                                         provider_runner.build_command(winner, *args))
+                    self.assertEqual([call.args[0] for call in usage.call_args_list],
+                                     ["claude", "codex"] * (2 if weighted else 1))
+                    self.assertEqual([call.args for call in turn.call_args_list],
+                                     [("worker", 1, {"codex": 1, "claude": 1})] * (2 if weighted else 0))
+
+    def test_scoped_only_worker_refusal_names_a_runnable_grant_command_before_selection(self):
+        """A configured list, session pin or explicit --model cannot run scoped workers without grants."""
+        self.config.workflow.worker.models = [candidate("mcode", "minimax/MiniMax-M3", "default"),
+                                              candidate("freehand", "role-model", "high")]
+        self.config.workflow.balance = BalanceConfig("weighted", {"mcode": 1, "freehand": 1})
+        brief = self.review_brief.with_name("worker's brief.md")
+        brief.write_text(self.review_brief.read_text())
+        route = self.run_workflow("inspect", "1")["execution"]["worker"]
+        self.assertIn("--write-path PATH", route["managed"])
+        for source in ("list", "pin", "explicit model"):
+            flags = ("--model", "freehand:role-model:high") if source == "explicit model" else ()
+            if source == "pin":
+                self.config.workflow.pins["worker"] = self.config.workflow.worker.models[:1]
+            else:
+                self.config.workflow.pins.pop("worker", None)
+            if source == "explicit model":
+                self.config.workflow.worker.models.append(candidate("claude", "ordinary", "high"))
+            for mode in ((), ("--native",), ("--managed",)):
+                with (self.subTest(source=source, mode=mode),
+                      patch.object(workflow, "candidates") as select,
+                      patch.object(workflow, "run") as run):
+                    with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH") as caught:
+                        self.delegate("worker", *mode, *flags, brief=brief)
+                    select.assert_not_called()
+                    run.assert_not_called()
+                command = shlex.split(str(caught.exception).partition("\n")[2])
+                self.assertEqual(command[:3], ["agent-box", "workflow", "delegate"])
+                self.assertEqual(command[command.index("--brief") + 1], str(brief))
+                self.assertEqual(command[-2:], ["--write-path", "PATH"])
+                self.assertEqual("--model" in command, bool(flags))
+                with patch.object(workflow, "run", return_value=ANSWER) as run:
+                    self.assertEqual(self.run_workflow(*command[2:-1], "change.py")["response"], ANSWER)
+                    selected = run.call_args.args[0]
+                    self.assertIn(selected["provider"], {"mcode", "freehand"})
+                    self.assertEqual(selected["assignment"], {"writes": ["change.py"]})
+
+    def test_grantless_worker_preserves_reserve_selection_after_skipping_a_scoped_opener(self):
+        """Removing the scoped opener must preserve the reserve check on the next candidate."""
+        scoped = candidate("mcode", "minimax/MiniMax-M3", "default")
+        self.config.workflow.worker.models = [scoped, candidate("codex", "reserved", "high"),
+                                              candidate("claude", "worker-model", "high")]
+        install_profiles(self.config)
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        with (routing_session("claude"), patch.object(workflow, "run", return_value=ANSWER) as run,
+              patch.object(workflow, "usage_snapshot",
+                           side_effect=lambda provider, **_: exhausted if provider == "codex" else {}) as usage):
+            opened = self.delegate("worker")
+            self.assertEqual((opened["launch"], opened["profile"], opened["route"]["provider"]),
+                             ("native", "ab-worker", "claude"))
+            self.assertEqual([call.args[0] for call in usage.call_args_list], ["claude", "codex"])
+            run.assert_not_called()
+            result = self.run_workflow(*shlex.split(opened["managed_retry"])[2:])
+            self.assertEqual((result["route"]["provider"], result["response"]), ("claude", ANSWER))
+            self.assertEqual(run.call_args.args[0]["fallbacks"], [])
+
+    def test_explicit_worker_grants_apply_to_the_weighted_pick_and_any_fallback(self):
+        """Every candidate in a granted run receives the same scoped tools across a provider rejection."""
+        opener = candidate("claude", "worker-model", "high")
+        for scoped in (candidate("mcode", "minimax/MiniMax-M3", "default"),
+                       candidate("agy", "claude-sonnet-5-5-low", "default"),
+                       candidate("freehand", "role-model", "high")):
+            provider = scoped["provider"]
+            self.config.workflow.worker.models = [opener, scoped]
+            self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, provider: 1})
+            install_profiles(self.config)
+            with (self.subTest(provider=provider), routing_session("claude"),
+                  patch.object(workflow, "balance_vendor", return_value="claude") as turn,
+                  patch.object(workflow, "run") as run):
                 failure = provider_runner.ProviderFailure("CLI unavailable", "unavailable", stage="launch")
                 run.side_effect = [failure, ANSWER]
-                self.assertEqual(self.run_workflow(*retry[2:-1], "change.py")["response"], ANSWER)
+                result = self.delegate("worker", "--write-path", "change.py", "--native")
+                self.assertEqual((result["route"]["provider"], result["response"]), (provider, ANSWER))
+                self.assertNotIn("skipped_candidates", result)
+                turn.assert_called_once_with("worker", 1, {"claude": 1, provider: 1})
                 attempts = [call.args[0] for call in run.call_args_list]
-                self.assertEqual([item["provider"] for item in attempts], ["codex", scoped["provider"]])
+                self.assertEqual([item["provider"] for item in attempts], ["claude", provider])
                 for item in attempts:
                     self.assertTrue(item["scope_required"])
                     self.assertEqual(item["assignment"], {"writes": ["change.py"]})
 
-    def test_managed_worker_grants_precede_selection_only_when_native_is_ruled_out(self):
-        """Missing grants cannot spend a turn, but a native-capable session must see the actual pick first."""
-        self.config.workflow.worker.models = [candidate("claude", "worker-model", "high"),
-                                              candidate("freehand", "role-model", "high")]
-        install_profiles(self.config)
-        for session in (None, "mcode", "agy", "freehand"):
-            self.run_as(session)
-            with self.subTest(session=session), patch.object(workflow, "candidates") as select:
-                route = self.run_workflow("inspect", "1")["execution"]["worker"]
-                self.assertIn("--write-path PATH", route["managed"])
-                with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
-                    self.delegate("worker")
-                select.assert_not_called()
-
-        with (routing_session("claude"), patch.object(workflow, "run") as run,
-              patch.object(workflow, "usage_snapshot", return_value={
-                  "windows": [{"remaining": 0, "reset_at": 4102444800}]}) as usage):
-            with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
-                self.delegate("worker")
-            usage.assert_called_once_with("claude", no_cache=True)
-            run.assert_not_called()
-
-        self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, "freehand": 1})
-        with routing_session("claude"), patch.object(workflow, "candidates") as select:
-            route = self.run_workflow("inspect", "1")["execution"]["worker"]
-            self.assertIn("--write-path PATH", route["managed"])
-            with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
-                self.delegate("worker")
-            select.assert_not_called()
-
-    def test_scoped_worker_list_keeps_grants_after_the_reserve_skips_its_opener(self):
-        """A Claude fallback can run natively, but filtering a scoped opener must never weaken a managed retry."""
-        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800},
-                                 {"remaining": 0, "reset_at": 4102444800, "models": ["3p"]}]}
-        variants = (candidate("mcode", "minimax/MiniMax-M3", "default"),
-                    candidate("agy", "claude-sonnet-5-5-low", "default"))
-        for opener in variants:
-            with self.subTest(provider=opener["provider"]), routing_session("claude"), \
-                    patch.object(workflow, "usage_snapshot", side_effect=lambda provider, **_: (
-                        exhausted if provider == opener["provider"] else {})), \
-                    patch.object(workflow, "run", return_value=ANSWER) as run:
-                self.config.workflow.worker.models = [opener, candidate("claude", "worker-model", "high")]
-                install_profiles(self.config)
-                route = self.run_workflow("inspect", "1")["execution"]["worker"]
-                self.assertEqual(route["for_this_session"], "managed")
-                self.assertNotIn("--write-path", route["managed"])
-                opened = self.delegate("worker")
-                self.assertEqual((opened["launch"], opened["profile"], opened["route"]["provider"]),
-                                 ("native", "ab-worker", "claude"))
-                self.assertNotIn("--write-path", opened["route"]["managed"])
-                self.assertIn("--write-path PATH", opened["managed_retry"])
-                with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
-                    self.delegate("worker", "--managed")
-                with self.assertRaisesRegex(AgentBoxError, "requires? managed"):
-                    self.delegate("worker", "--native")
-                run.assert_not_called()
-                self.assertEqual(self.delegate("worker", "--managed", "--write-path", "change.py")["response"], ANSWER)
-                selected = run.call_args.args[0]
-                self.assertEqual((selected["provider"], selected["fallbacks"]), ("claude", []))
-                self.assertTrue(selected["scope_required"])
-                self.assertEqual(selected["assignment"], {"writes": ["change.py"]})
-                # A one-call model pin replaces the scoped list entirely.
-                result = self.delegate("worker", "--model", "claude:worker-model:high")
-                self.assertEqual(result["launch"], "native")
-                self.assertNotIn("--write-path", result["managed_retry"])
-                run.assert_called_once()
-
-    def test_balanced_scoped_worker_stays_managed_for_every_pick(self):
-        """Weighting changes the vendor while both picks still need the same explicit grant."""
-        for scoped in (candidate("mcode", "minimax/MiniMax-M3", "default"),
-                       candidate("agy", "claude-sonnet-5-5-low", "default")):
-            provider = scoped["provider"]
-            self.config.workflow.worker.models = [candidate("claude", "worker-model", "high"), scoped]
-            self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, provider: 1})
-            install_profiles(self.config)
-            with self.subTest(provider=provider), routing_session("claude"), \
-                    patch.object(workflow, "balance_vendor", side_effect=["claude", provider]) as turn, \
-                    patch.object(workflow, "run", return_value=ANSWER) as run:
-                route = self.run_workflow("inspect", "1")["execution"]["worker"]
-                self.assertEqual((route["balanced"], route["for_this_session"], route["native"]), (True, "managed", {}))
-                self.assertIn("--write-path", route["native_limitation"])
-                with self.assertRaisesRegex(AgentBoxError, "route is managed.*--write-path"):
-                    self.delegate("worker", "--native")
-                with patch.object(workflow, "candidates", side_effect=AssertionError("selection consumed")):
-                    with self.assertRaisesRegex(AgentBoxError, "Supply --write-path"):
-                        self.delegate("worker", "--managed")
-                    with self.assertRaisesRegex(AgentBoxError, "Supply --write-path"):
-                        self.delegate("worker", "--managed", "--model", "mcode@fixture:org/model:high")
-                turn.assert_not_called()
-                run.assert_not_called()
-                for winner in ("claude", provider):
-                    result = self.delegate("worker", "--write-path", "change.py")
-                    self.assertEqual((result["route"]["provider"], result["response"]), (winner, ANSWER))
-                    self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["change.py"]})
-                self.assertEqual(turn.call_count, 2)
+    def test_explicit_worker_grants_remain_after_reserve_removes_the_scoped_opener(self):
+        """A worker's granted file scope survives the reserve filter."""
+        scoped = candidate("mcode", "minimax/MiniMax-M3", "default")
+        self.config.workflow.worker.models = [scoped, candidate("claude", "worker-model", "high")]
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        with (routing_session("claude"), patch.object(workflow, "run", return_value=ANSWER) as run,
+              patch.object(workflow, "usage_snapshot",
+                           side_effect=lambda provider, **_: exhausted if provider == "mcode" else {})):
+            self.assertEqual(self.delegate("worker", "--write-path", "change.py")["response"], ANSWER)
+            selected = run.call_args.args[0]
+            self.assertEqual((selected["provider"], selected["fallbacks"]), ("claude", []))
+            self.assertTrue(selected["scope_required"])
+            self.assertEqual(selected["assignment"], {"writes": ["change.py"]})
 
     def test_antigravity_and_freehand_backups_keep_non_worker_lists_managed(self):
         """Only workers can opt into grants at launch, so other roles retain their list-wide scope checks."""
@@ -1530,15 +1576,15 @@ class DelegateContractTests(unittest.TestCase):
                 self.assertNotIn("pgrep", delegation.profile_instructions(role))
 
     def test_coordinator_skills_cover_freehand_grants_and_fallback(self):
-        """A Freehand fallback still needs file grants and proof that no work began."""
+        """Workers need grants to include Freehand, and a Freehand review fallback needs proof of no work."""
         skills = Path(workflow.__file__).parent / "skills"
         work = (skills / "ab-work/SKILL.md").read_text()
         review = (skills / "ab-review/SKILL.md").read_text()
-        worker_rule = work.partition("For worker assignments")[2].partition(". ")[0]
-        self.assertIn("Freehand candidate", worker_rule)
-        self.assertIn("--write-path", worker_rule)
-        self.assertIn("managed runs", worker_rule)
-        self.assertIn("Omit grants for a possible native handoff", work)
+        worker_rule = work.partition("For worker assignments")[2].partition("Write the compact English brief")[0]
+        self.assertIn("pass `--write-path PATH` to include MiniMax, Antigravity or Freehand", worker_rule)
+        self.assertIn("Without grants those providers are skipped before selection", worker_rule)
+        self.assertIn("disable project commands for every candidate", worker_rule)
+        self.assertIn("run `managed_retry` as printed", work)
         for token in ("spawn_options", "reasoning_effort", "managed_retry"):
             self.assertIn(token, work)
         fallback_rule = review.partition("Lists with Freehand")[2].partition(". ")[0]

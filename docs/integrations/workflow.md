@@ -308,20 +308,21 @@ and include the goal, scope, relevant paths, decisions and limitations. Every
 assignment gets a fresh agent with no conversation history. The coordinator
 checks the answer against the code and commits only what it accepts.
 
-A native worker follows the assignment's boundaries even when its list
-includes MiniMax, Antigravity or Freehand. Leave off `--write-path` to allow
-a native handoff. A **managed** run from such a list requires grants for
-every candidate, including on retry and after filtering. When the command
-or a refusal asks for `--write-path PATH`, supply one per writable file or
-subtree relative to the checkout. For example, `--write-path docs --write-path README.md` permits
+Run the printed worker command with your brief path. Without `--write-path`,
+the command skips MiniMax, Antigravity and Freehand before selection and
+lists each skip in `skipped_candidates`. Codex and Claude Code keep their
+usual tools, including project commands, and can still run natively.
+If all candidates need grants, the command refuses and shows how to add them.
+Pass `--write-path PATH` to include those providers or enforce file scope.
+Supply one grant per writable file or subtree relative to the checkout.
+For example, `--write-path docs --write-path README.md` permits
 documentation edits when `docs` is a directory. End a new directory
 with `/`, for example `--write-path docs/`. Other new paths and existing
 files grant only the exact file, even after a move or deletion.
 Use `--write-path .` only for project-wide work.
-Explicit write paths select managed execution even with `--native`.
-Every candidate uses the same file tools, including
-fallbacks. Without a path grant, ordinary Codex and Claude Code worker
-launches retain their existing tools.
+Explicit write paths select managed execution even with `--native`. Every
+candidate and fallback uses the same scoped file tools, with command
+execution disabled.
 
 Within the write grants, prefer `edit_file(entry, old, new)` for small
 changes to an existing UTF-8 file. The non-empty `old` string must match
@@ -437,11 +438,10 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   In fresh context, give the returned profile only the generated `message`.
   When `spawn_options` is present, pass both `model` and `reasoning_effort`
   explicitly. If the tool lacks either argument or the spawn fails before
-  work starts, run the handoff's `managed_retry`, replacing any
-  `--write-path PATH` placeholder with the [worker grants](#roles).
-  Every native delegate supplies this command. It uses `--managed` to
-  select again and preserves a one-launch `--model` choice. For review
-  and Plan sync, follow their failure-budget and reconciliation rules.
+  work starts, run the handoff's `managed_retry` as printed. Every native
+  delegate supplies this command. It uses `--managed` to select again and
+  preserves a one-launch `--model` choice. For review and Plan sync, follow
+  their failure-budget and reconciliation rules.
 
   A project-specific Codex reviewer can also use the installed
   `ab-reviewer-project` profile when the shared profile pins a different
@@ -475,11 +475,9 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   choice and weights. Inspection consumes no turn and reports `balanced: true`
   when weights can change the opener. For a detected CLI,
   `for_this_session: balanced` means candidate selection waits until launch.
-  Run the command shown in `managed` without `--native`. When weights can
-  change the opener and the worker list includes `agy`, `freehand` or
-  `mcode`, the route stays managed for every pick. The command requires
-  `--write-path PATH` before selection so a refusal spends no turn.
-  Otherwise a worker's native eligibility follows the selected candidate.
+  Run the command shown in `managed` without `--native`. Worker candidates
+  skipped for missing grants never enter the rotation. With grants, selection
+  considers the full configured list and every pick runs managed.
   Scout, reviewer and sync lists containing `agy` or `freehand` always run
   managed. These managed lists show `for_this_session: managed` even with
   `balanced: true`.

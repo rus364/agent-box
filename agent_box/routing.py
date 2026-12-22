@@ -36,7 +36,7 @@ def eligible_weights(config, models):
 
 
 def select(config, role, tier, usage=None, *, now=None, available=None, authors=(), balance=balance_vendor,
-           final_reviewer=None, unavailable_reviewer=None):
+           final_reviewer=None, unavailable_reviewer=None, model_source=None):
     """Choose a usable opener, retaining list order for all remaining fallbacks.
 
     Static vendor weights describe subscriptions, independently of how many
@@ -44,7 +44,8 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     argmax herding on lagging data. Off keeps the first available candidate.
     ``tier`` is effective (scouts have none); CLI and reserve filters run before
     balancing. Pins bypass balancing, and reviewer authors stay last as
-    ``models_for`` describes. Only launch selection consumes a turn;
+    ``models_for`` describes. ``model_source`` carries the configured path and
+    candidates when the launch narrows the list. Only launch selection consumes a turn;
     ``balance`` may supply an in-memory allocator for tests.
     """
     errors = config.validate()
@@ -52,7 +53,9 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
         raise AgentBoxError("; ".join(errors))
     if tier is not None and (role not in TIERED_ROLES or tier not in TIERS):
         raise AgentBoxError(f"A {role} has no tier {tier}; task tiers 1-3 select worker and reviewer lists")
-    if final_reviewer is None:
+    if model_source is not None:
+        path, models = model_source
+    elif final_reviewer is None:
         path, models = config.models_for(role, tier, authors)
     else:
         path, models = "workflow.review.final_reviewer", [final_reviewer]

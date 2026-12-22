@@ -51,12 +51,12 @@ An unauthorized tool step or unconfirmed write still invalidates the answer. For
 billing, model IDs, effort and fallback rules, see
 [managed Antigravity roles](workflow.md#managed-antigravity-roles).
 
-A worker list containing `agy` can still return a native Codex or Claude
-handoff when weights cannot change the opener. Omit `--write-path` to
-allow that choice. Every managed attempt from this list, including a retry,
-uses the same [worker grants](workflow.md#roles). When weights can change
-the opener, the list requires grants before selection. Scout, reviewer and
-sync lists containing `agy` always run managed.
+To include `agy` in worker selection, pass `--write-path PATH` for each
+assigned file or subtree. All candidates and fallbacks then use the same
+[worker grants](workflow.md#roles) and cannot run project commands. Without
+grants, selection skips `agy`, including on managed retries, and Codex and
+Claude can still run natively. Scout, reviewer and sync lists containing
+`agy` always run managed.
 
 ### Why workflow roles use managed execution
 

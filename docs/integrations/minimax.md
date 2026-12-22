@@ -285,13 +285,12 @@ limitation and return `INCONCLUSIVE`.
 Only workers can edit, save, move or remove regular files. Prefer
 `edit_file(entry, old, new)` for small changes with one exact match.
 `save_file` cannot replace a non-empty file with empty text.
-A worker list that includes MiniMax can return a native Codex or Claude
-handoff when weights cannot change the opener. Leave off `--write-path`
-to allow that choice. For every managed run from the list, including a
-[managed retry](workflow.md#models-and-routing), pass one `workflow delegate`
-option `--write-path PATH` per assigned file or subtree relative to the
-checkout. End a new directory with `/`. Other new paths
-grant one file. Both sides of a move need permission. The tools verify
+A managed MiniMax worker needs `--write-path PATH` for each assigned file
+or subtree relative to the checkout. Without grants, MiniMax worker
+candidates are skipped before selection, including on a
+[managed retry](workflow.md#models-and-routing). Codex and Claude retain
+their usual tools and native routing. End a new directory with `/`. Other
+new paths grant one file. Both sides of a move need permission. The tools verify
 parent locations before and after reversible renames. If another writer
 prevents rollback, inspect both paths and any `.agent-box-move-*`,
 `.agent-box-edit-*` or `.agent-box-retire-*` recovery files before retrying.
@@ -314,10 +313,10 @@ session stores and the launch lock stay private. Project files under
 In-project workflow storage is private. Reviewers can read
 their assigned evidence directory and summary scouts receive only the
 supplied pages. Workers also cannot edit `.agent-box.json`.
-Managed lists containing MiniMax use the same scoped tools on Codex and
-Claude Code, including after availability checks remove MiniMax. Reviewers
-retain the recorded head and evidence directory. Ordinary scouts can
-inspect project files. Summary scouts can only read their supplied pages.
+Granted workers use the same scoped tools on Codex and Claude Code and
+cannot run project commands, even if availability checks remove MiniMax.
+Reviewers retain the recorded head and evidence directory. Ordinary scouts
+can inspect project files. Summary scouts can only read their supplied pages.
 
 Only sync can use the tracker tool for reads, revision-checked description
 updates and journal comments. Writes require an open task in the bound

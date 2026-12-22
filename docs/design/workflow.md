@@ -114,9 +114,8 @@ while existing managed worktrees remain usable.
 
 - Native delegation inherits the coordinator's workspace, `.git` and
   credentials. The worker and scout contract also applies to managed
-  delegation. Managed runs with MiniMax, Antigravity or Freehand in the
-  list use private scope tools across provider fallbacks. Workers and scouts
-  are only launched, never tracked.
+  delegation. Scoped managed runs carry private scope tools across provider
+  fallbacks. Workers and scouts are only launched, never tracked.
 - The scoped server returns guidance for a bad selector, missing file or
   unmet tracker prerequisite. In workflow storage, a missing entry directly
   in a granted reading directory or one of its ancestors gets a hint naming
@@ -159,20 +158,18 @@ while existing managed worktrees remain usable.
   Each holds a per-checkout slot through the CLI and any scoped reader,
   including while waiting for the first model response. The coordinator
   counts its native scouts itself.
-- A native worker follows its assignment even when the list contains
-  `agy`, `freehand` or `mcode`. A managed run from that list requires
-  `--write-path PATH` for each writable file or subtree. Every candidate gets
-  the same grants even if filtering removes the scoped provider. Explicit
-  grants force managed execution even with `--native`, so a plain command
-  that can still return a native handoff omits them. Without grants, a
-  managed pick is refused before dispatch.
+- Without `--write-path`, inspection and launch drop `agy`, `freehand` and
+  `mcode` from the effective worker list, including a pin or `--model`.
+  They report each skip in `skipped_candidates`. If the list becomes empty,
+  launch refuses before selection and shows the command with a grant
+  placeholder. Explicit grants force managed execution even with `--native`.
+  Each candidate gets the same scoped tools and cannot run project commands,
+  even if availability or reserve checks remove the scoped provider.
 - When weights can change the opener, inspection reports `balanced: true`
-  without consuming a turn. A worker list with a scoped provider then stays
-  managed and checks grants before selection so refusal spends no turn.
-  Scout, reviewer and sync lists containing `agy` or `freehand` always run
-  managed. For other balanced lists, `for_this_session: balanced` defers the
-  native decision to launch. Run the command shown in `managed` without
-  `--native`.
+  without consuming a turn. Scout, reviewer and sync lists containing
+  `agy` or `freehand` always run managed. For other balanced lists,
+  `for_this_session: balanced` defers the native decision to launch. Run the
+  command shown in `managed` without `--native`.
 - The plain `managed` command (no `--native`, no `--managed`) of a delegate,
   review or plan sync selects once after reserve filtering and any balancing.
   A `launch: native` handoff requires a list that allows native execution and
@@ -188,11 +185,10 @@ while existing managed worktrees remain usable.
   therefore run natively although static inspection reported `managed`. The
   handoff names `profile`, `message` and `result_command`. MiniMax scouts require
   the complete foreground `task_call` to identify and verify the child result.
-  Every worker or scout handoff supplies `managed_retry` with `--managed`,
-  the original `--model` if given and any required `--write-path PATH`
-  placeholder. Use it if the spawn tool lacks the requested arguments or
-  spawning fails before work starts. If a native reviewer starts
-  and then becomes unavailable, the coordinator runs `fallback_command`
+  Every worker or scout handoff supplies `managed_retry` with `--managed`
+  and the original `--model` if given. Run it as printed if the spawn tool
+  lacks the requested arguments or spawning fails before work starts. If a
+  native reviewer starts and then becomes unavailable, the coordinator runs `fallback_command`
   (`--managed --round=ROUND`) to skip that candidate. The command checks
   the pending native scope and retains list order after filtering without
   spending another balancing turn. A pinned final stage has no other candidate.
@@ -597,6 +593,9 @@ records the verdict without provider usage or reviewer wall time.
 
 ## Model routing
 
+- Worker candidates that need write grants are excluded before usage probes,
+  reserve checks or weighted selection when no grants are supplied. The
+  remaining list retains its path, tier, pin status and fallback order.
 - Global `workflow.balance.mode` is `off` by default; ordered selection stays
   unchanged. `weighted` uses static vendor shares in `workflow.balance.weights`:
   `codex`, `claude`, `mcode`, `agy`, `freehand` or a configured external API name, each a nonnegative whole
@@ -635,8 +634,7 @@ records the verdict without provider usage or reviewer wall time.
   reports `balanced: true` for multiple positive vendor shares or a sole
   weighted vendor behind the opener. The
   [role's launch route](#roles-and-delegation) determines whether that
-  selection can return a native handoff. If weights can change the opener,
-  even a scoped worker fallback requires grants before selection.
+  selection can return a native handoff.
 - Every managed role can advance on a recognized initial API rejection. Claude
   must report an unsuccessful first API turn with zero usage and no model activity.
   Codex must end its first turn with a recognized provider error and no agent

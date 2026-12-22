@@ -125,9 +125,9 @@ def selected_route(_config, role, tier, authors=()):
             "fallbacks": []}
 
 
-def reviewer_route(config, role, tier, authors=(), candidates=workflow.candidates):
+def reviewer_route(config, role, tier, authors=(), candidates=workflow.candidates, **selection):
     """A fixed reviewer route; delegates still select from their configured lists."""
-    return selected_route(config, role, tier) if role == "reviewer" else candidates(config, role, tier)
+    return selected_route(config, role, tier) if role == "reviewer" else candidates(config, role, tier, **selection)
 
 
 def answer(text="Verdict: PASS\n\nReviewed.\n"):
