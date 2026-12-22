@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.5.2
 
 - With Git worktrees enabled, coordinators now work on unblocked tasks in
   parallel by default. **Workflow → Parallel tasks** (`workflow.parallel_tasks`,
