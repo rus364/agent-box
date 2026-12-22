@@ -1703,6 +1703,8 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.begin(child.id)
         self.parent.state = "Ready"
         self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [child.id])
+        self.parent.state = "Done"
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
 
     def test_parallel_report_covers_every_depth(self):
         """Begin claims only the root, so a running middle task and its nested subtask were each started."""
@@ -1715,8 +1717,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         report = self.dispatch("inspect", self.parent.id)["parallel"]
         self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], []))
 
-    def test_ready_subtask_with_earlier_work_is_offered_with_a_command_that_continues_it(self):
-        """Plain begin refuses a leftover branch, and resume needs an assignee, so one command must cover every case."""
+    def test_ready_subtask_with_earlier_work_is_offered_for_inspection_not_a_fresh_start(self):
+        """Plain begin refuses a leftover branch, so local and origin-only work must stay out of can_start."""
         cases = {"8": "assigned", "9": "unassigned", "10": "origin only"}
         for ident, case in cases.items():
             with self.subTest(case=case):
@@ -1733,7 +1735,8 @@ class ManagedWorktreeTests(unittest.TestCase):
                     gw.git(self.root, "branch", "-D", branch)
                 report = self.dispatch("inspect", self.parent.id)["parallel"]
                 self.assertEqual((report["can_start"], report["can_resume"]), ([], [child.id]))
-                self.assertIn("begin ID --worktree --resume", report["next_step"])
+                self.assertIn("after agent-box workflow inspect ID", report["next_step"])
+                self.assertNotIn("workflow begin", report["next_step"])
                 self.dispatch("begin", child.id, "--worktree", "--resume")
                 self.assertEqual((child.state, child.assignees), ("In progress", ["1"]))
 
@@ -1762,14 +1765,14 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.dispatch("finish", child.id)["parallel"], result["parallel"])
 
     def test_failed_parallel_lookup_keeps_a_completed_finish_successful(self):
-        """The work is already integrated, so a tracker outage in the advice must not look like a failed finish."""
+        """The work is already integrated, so malformed tracker data in the hint must not stop cleanup."""
         child = self.finish_child_with_blocked_sibling()
-        undecodable = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-        for error in (workflow.TrackerError("offline", "network"), undecodable):
-            with self.subTest(error=type(error).__name__), patch.object(workflow, "ready_tasks", side_effect=error):
-                result = self.dispatch("finish", child.id)
-                self.assertEqual((result["state"], child.state), ("Done", "Done"))
-                self.assertIn(str(error), result["parallel"]["error"])
+        target = Path(self.dispatch("inspect", child.id)["worktree"]["path"])
+        with patch.object(workflow, "ready_tasks", side_effect=KeyError("id")):
+            result = self.dispatch("finish", child.id)
+        self.assertEqual((result["state"], child.state), ("Done", "Done"))
+        self.assertIn("KeyError", result["parallel"]["error"])
+        self.assertFalse(target.exists())
 
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""

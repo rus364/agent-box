@@ -337,19 +337,20 @@ def parallel_work(root, config, adapter, root_id, tasks=None):
         # Begin also enters the root task, which must have left Backlog and not be Done.
         if root_task(known[root_id], lookup).state in ("Ready", "In progress"):
             for task in ready_tasks(subtasks, lookup, str(adapter.identity()["id"])):
-                # Plain begin refuses a local branch left by deferred work. With --resume it also
-                # accepts an origin-only branch or a task without an assignee; workflow resume does not.
+                # Deferred work left a branch. Its state decides how to continue, so the hint
+                # sends the coordinator to inspect instead of naming a command that may refuse.
                 (resumable if gw.task_branch(root, task) else startable).append(task.id)
-    except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        # ValueError covers undecodable ref names; finish has already integrated the work.
-        return {"limit": limit, "error": f"Cannot list parallel subtasks: {exc}"}
+    except Exception as exc:
+        # Finish has already integrated the work and still has to clean up, so nothing
+        # an optional hint runs into, malformed tracker data included, may escape.
+        return {"limit": limit, "error": f"Cannot list parallel subtasks: {type(exc).__name__}: {exc}"}
     result = {"limit": limit, "in_progress": active, "can_start": startable}
     commands = []
     if startable:
         commands.append("start can_start tasks with agent-box workflow begin ID --worktree")
     if resumable:
         result["can_resume"] = resumable
-        commands.append("continue can_resume tasks with agent-box workflow begin ID --worktree --resume")
+        commands.append("continue the existing branches of can_resume tasks after agent-box workflow inspect ID")
     if commands and len(active) < limit:
         result["next_step"] = (f"While fewer than {limit} tasks are in progress across all your work, "
                                + " and ".join(commands))
@@ -1783,7 +1784,7 @@ def _inspect(root, binding, adapter, task, config, authors):
     result["plan_sync"] = describe(root, task, tracker_scope(root, binding, adapter), config)
     from .external_config import model_warnings
     result["warnings"] = model_warnings(config)
-    if config.workflow.worktrees and task.children and task.state != "Done":
+    if config.workflow.worktrees and task.children:
         result["parallel"] = parallel_work(root, config, adapter, task.id, tasks)
     if advisory:
         result["warnings"].append(advisory)
