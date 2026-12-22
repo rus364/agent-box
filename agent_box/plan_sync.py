@@ -190,7 +190,7 @@ def clear_queued(root, task, scope):
     queued_path(root, task, scope).unlink(missing_ok=True)
 
 
-def managed_workflow_only(root, base, head):
+def managed_workflow_only(root, base, head, *, required_block=None):
     """Normalize verified owned blocks, preserving surrounding bytes and uncertain changes."""
     from .project_commit import tree_content, tree_entry
     from .repo_binding import update_block
@@ -199,7 +199,7 @@ def managed_workflow_only(root, base, head):
         if not old or not new or old[0] != new[0]:
             return False
         prior, current = (tree_content(root, entry).decode() for entry in (old, new))
-        if "<!-- BEGIN AGENT-BOX workflow" not in current:
+        if (required_block or "<!-- BEGIN AGENT-BOX workflow") not in current:
             return False
         path = root / "AGENTS.md"
         return update_block(prior, "", "workflow", path) == update_block(current, "", "workflow", path)

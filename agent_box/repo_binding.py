@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .atomicio import atomic_write_text, json_bytes
+from .atomicio import atomic_write_text, json_bytes, write_shared_text
 from .errors import AgentBoxError
 from .workflow_behavior import COORDINATOR_LANGUAGE
 
@@ -290,9 +290,26 @@ def refresh_guidance(root: Path, *, auto_push):
         return None
     original = owned.tree_content(root, entry).decode()
     updated, restored = guidance_update(root, head, original, path)
+    current = None
     if original == updated:
-        return {"status": "current", "path": str(path)}
+        current = {"status": "current", "path": str(path)}
+        if branch is None or branch.startswith("ab/"):
+            return current
+        try:
+            before = owned.snapshot(path)
+            if before[0] is None or before[0] == original.encode():
+                return current
+            bom, text = split_instruction_bom(before[0].decode())
+            match = verified_block(text, "workflow", path)
+        except (AgentBoxError, OSError, UnicodeError):
+            return current
+        block = block_text(AGENT_RULES, "workflow")
+        if match is None or match[0] == block:
+            return current
+        repaired = bom + _replace_block(text, match, block)
     if operation := gw.worktree_operation(root):
+        if current:
+            return current
         raise gw.busy_worktree(root, operation)
     if branch is None:
         raise AgentBoxError("HEAD is detached; check out the local base checkout to refresh guidance")
@@ -307,7 +324,18 @@ def refresh_guidance(root: Path, *, auto_push):
         if [name for name in branches if not name.startswith("ab/")] == [branch]:
             base = branch
     if branch != base:
+        if current:
+            return current
         raise AgentBoxError(f"Check out the local base ({base or 'ambiguous without origin'}) to refresh guidance")
+    if current:
+        notices = []
+        try:
+            owned._check_checkout(root, branch, head)
+            owned.write_shared_text(path, repaired, *before, recoveries=notices)
+        except (AgentBoxError, OSError) as exc:
+            raise AgentBoxError(f"Checkout guidance reconciliation deferred: {exc}") from exc
+        return {"status": "reconciled", "path": str(path), "message": " ".join([
+            "agent-box reconciled the checkout's workflow guidance with HEAD.", *notices])}
     before = owned.snapshot(path)
     if before[0] is None:
         raise AgentBoxError(f"{path} is missing from the checkout; restore it before retrying")
@@ -358,30 +386,32 @@ def write_binding(root: Path, binding: Binding):
 
 
 def write_setup(root: Path, binding: Binding, *, instructions_only=False):
+    from . import project_commit as owned
+
+    names = ("AGENTS.md", "CLAUDE.md") if instructions_only else (BINDING_FILE, "AGENTS.md", "CLAUDE.md")
+    originals = {root / name: owned.snapshot(root / name) for name in names}
     content = setup_content(root, binding)
     if instructions_only:
         content.pop(root / BINDING_FILE)
-    originals = {}
-    for path in content:
-        originals[path] = (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
     written = []
     try:
         for path, text in content.items():
-            if originals[path] and originals[path][0] == text.encode():
+            original, info = originals[path]
+            if original is not None and original == text.encode():
+                owned._check_snapshot(path, originals[path])
                 continue
             if path.name == BINDING_FILE:
-                from .project_config import save
-                save(path, json.loads(text))
-            else:
-                atomic_write_text(path, text, originals[path][1] if originals[path] else 0o644)
-            written.append(path)
-    except OSError:
+                text = json_bytes(json.loads(text)).decode()
+            write_shared_text(path, text, original, info, 0o644)
+            if original != text.encode():
+                written.append(path)
+    except (AgentBoxError, OSError):
         for path in reversed(written):
-            old = originals[path]
-            if old is None:
+            original, info = originals[path]
+            if original is None:
                 path.unlink()
             else:
-                atomic_write_text(path, old[0].decode(), old[1])
+                atomic_write_text(path, original.decode(), info.st_mode & 0o777)
         raise
     return [str(p) for p in content]
 

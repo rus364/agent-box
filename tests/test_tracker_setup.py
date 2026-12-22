@@ -87,6 +87,28 @@ class SetupScopeTests(unittest.TestCase):
         self.assertEqual(result["commit_on_branch"], [str(self.path), str(self.root / "AGENTS.md")])
         self.assertEqual(gw.head_sha(self.root), base)
 
+    def test_setup_preserves_an_editor_save_after_planning_and_rolls_back(self):
+        """An edit after setup reads instructions must survive, with earlier setup writes rolled back."""
+        self.config.workflow.merge_mode = "github"
+        agents = self.root / "AGENTS.md"
+        agents.write_bytes(b"Agent rules\r\n")
+        claude = self.root / "CLAUDE.md"
+        claude.write_bytes(b"Claude rules\n")
+        plan = repo_binding.setup_content
+
+        def save_after_planning(*args):
+            content = plan(*args)
+            claude.write_bytes(b"Concurrent editor save\r\n")
+            return content
+
+        with patch.object(repo_binding, "setup_content", side_effect=save_after_planning):
+            with self.assertRaisesRegex(AgentBoxError, r"CLAUDE\.md changed.*retry"):
+                self.setup("--apply")
+
+        self.assertEqual(claude.read_bytes(), b"Concurrent editor save\r\n")
+        self.assertEqual(agents.read_bytes(), b"Agent rules\r\n")
+        self.assertFalse(self.path.exists())
+
     def test_new_local_setup_leaves_a_clean_checkout(self):
         """New generated project files are tracked together without a separate staging step."""
         self.config.workflow.merge_mode = "local"

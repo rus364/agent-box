@@ -92,6 +92,20 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.commit(target, "AGENTS.md", (target / "AGENTS.md").read_text() + "Human edit\n")
         self.assertEqual(workflow.diff_stats(target, "main", self.config.workflow.review)[0], ["AGENTS.md"])
 
+    def test_review_counts_a_self_checksummed_workflow_block(self):
+        """A valid checksum alone cannot exempt custom task instructions from review triggers."""
+        self.commit(self.root, "AGENTS.md", "Project rules\n")
+        gw.git(self.root, "push", "origin", "main")
+        target = Path(self.begin()["worktree"]["path"])
+        agents = target / "AGENTS.md"
+        self.commit(target, "AGENTS.md", repo_binding.update_block(agents.read_text(), "Custom guidance\n",
+                                                                   "workflow", agents))
+
+        paths, lines = workflow.diff_stats(target, "main", self.config.workflow.review)
+
+        self.assertEqual(paths, ["AGENTS.md"])
+        self.assertGreater(lines, 0)
+
     def test_github_begin_uses_original_source_when_committed_guidance_is_unusable(self):
         """Content that cannot be safely refreshed must still be usable as the parent branch source."""
         agents = self.root / "AGENTS.md"

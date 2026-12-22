@@ -429,6 +429,47 @@ class RepositoryGuidanceTests(unittest.TestCase):
         self.assertEqual(gw.git(self.root, "rev-parse", "HEAD^"), base)
         self.assertEqual(gw.git(self.root, "diff", "--cached", "--name-only"), "")
 
+    def test_launch_retries_checkout_reconciliation_after_the_guidance_commit(self):
+        """A failed checkout write can be retried without repeating the commit or losing user edits."""
+        old = repo_binding.block_text("Old guidance\n", "workflow").encode()
+        current = repo_binding.block_text(repo_binding.AGENT_RULES, "workflow").encode()
+        self.path.write_bytes(old + b"Project rules\n")
+        base = self.commit_instructions()
+        self.settings.workflow.auto_push = True
+        tail = b"Edited project rules\r\n"
+        self.path.write_bytes(old + tail)
+        with patch.object(project_commit, "write_shared_text", side_effect=OSError("Checkout write failed")):
+            failure = upgrades.repository_guidance(self.settings, self.root)
+        self.assertIn("checkout reconciliation failed", failure["message"])
+        head = gw.head_sha(self.root)
+        origin = origin_path(self.tmp.name)
+        self.assertNotEqual(head, base)
+        self.assertEqual(gw.head_sha(origin), head)
+        self.assertEqual(self.path.read_bytes(), old + tail)
+        index = self.root / ".git/index"
+        staged = index.read_bytes()
+
+        marker = self.root / ".git/MERGE_HEAD"
+        marker.write_text(head + "\n")
+        self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "current")
+        self.assertEqual(self.path.read_bytes(), old + tail)
+        marker.unlink()
+        with patch.object(project_commit, "write_shared_text", side_effect=OSError("Checkout write failed")):
+            failure = upgrades.repository_guidance(self.settings, self.root)
+        self.assertIn("reconciliation deferred: Checkout write failed", failure["message"])
+        with patch.object(gw, "_query_origin") as query:
+            runtime.prepare_repository_guidance(self.settings, Workspace(self.root, self.root), "codex", [])
+        query.assert_not_called()
+
+        report = workflow_behavior.describe(self.settings, "coordinator")["startup_guidance"]
+        self.assertEqual(report["status"], "reconciled")
+        self.assertIn("reconciled", report["message"])
+        self.assertEqual(self.path.read_bytes(), current + tail)
+        self.assertEqual(gw.head_sha(self.root), head)
+        self.assertEqual(gw.head_sha(origin), head)
+        self.assertEqual(index.read_bytes(), staged)
+        self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "current")
+
     def test_detached_task_busy_and_github_launches_leave_guidance_unchanged(self):
         """Only an idle, checked-out local base receives launch-time commits."""
         self.path.write_bytes(b"Original\n")

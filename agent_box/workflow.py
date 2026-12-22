@@ -1164,13 +1164,15 @@ def diff_stats(root, base, review, span=None):
         index += 1 if path else 3
         if names == ["AGENTS.md"]:
             from .plan_sync import managed_workflow_only
+            from .repo_binding import AGENT_RULES, block_text
 
             left, dots, right = span.partition("...")
             if dots:
                 left = gw._merge_base(root, left, right)
             else:
                 left, _, right = span.partition("..")
-            if left and right and managed_workflow_only(root, left, right):
+            if left and right and managed_workflow_only(root, left, right,
+                                                        required_block=block_text(AGENT_RULES, "workflow")):
                 continue
         sensitive = [name for name in names if any(path_matches(name, pattern) for pattern in review.sensitive_paths)]
         if not sensitive and all(any(path_matches(name, pattern) for pattern in review.ignored_paths) for name in names):
