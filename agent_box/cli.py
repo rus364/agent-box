@@ -691,7 +691,9 @@ def _checked_global(baseline: dict, proposal: dict):
         if (path == ("version",) or _hidden(path) or _hidden_parent(path)
                 or path[0] == "credentials" or path[:2] in {
                     ("agents", "host_env"), ("agents", "proxy"), ("tracker", "enabled"), ("tracker", "connections")}
-                or rel and (rel[1:] == ("enabled",) or len(rel) == 3 and rel[-1] == "url")):
+                # Native Codex options can hold literal headers and commands started with the key in their environment.
+                or rel and (rel[1:] == ("enabled",)
+                            or len(rel) == 3 and rel[-1] in ("url", "provider_options", "config"))):
             raise AgentBoxError(f"config set --global: {dotted} is a credential, environment, installation or execution "
                                 "setting; change it in 'agent-box config'")
         if (current is _MISSING or isinstance(current, dict) and not config_menu.json_field(path)
@@ -723,11 +725,23 @@ def _checked_global(baseline: dict, proposal: dict):
     return config
 
 
+def _saved_in_snapshot(source) -> dict:
+    """The snapshot without values that a launch flag or the running box may have replaced."""
+    from .launch_options import session_overrides
+    rendered = _snapshot_sections(source)
+    policy = rendered.get("box_policy") or {}
+    replaced = {"network", *policy.get("box", {})}
+    rendered["box"] = {key: value for key, value in rendered.get("box", {}).items() if key not in replaced}
+    if "workflow" in session_overrides():
+        rendered["workflow"] = {key: value for key, value in rendered.get("workflow", {}).items() if key != "enabled"}
+    return rendered
+
+
 def _change_lines(before: dict, after: dict, proposal: dict) -> list[str]:
     """Only the proposed settings: a whole-file diff of config.json would print its credentials."""
     from . import config_proposal
     source = effective_config_source()
-    known = _rendered_only(before, _snapshot_sections(source)) if source["kind"] == "runtime" else before
+    known = _rendered_only(before, _saved_in_snapshot(source)) if source["kind"] == "runtime" else before
     lines = []
     for dotted in [*proposal["reset"], *proposal["set"]]:
         path = config_proposal.setting_path(before, dotted)

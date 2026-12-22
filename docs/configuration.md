@@ -465,7 +465,7 @@ you answer yes. `config ai` offers a pending proposal before the session and
 again when it ends or detaches. Credentials, tokens, API keys, environment and
 installation settings are never proposed this way. This includes credential
 forwarding switches and selections, tracker connections, agent proxy settings
-and the switches and URLs of external API connections. Use `agent-box config`
+and the switches, URLs and native Codex options of external API connections. Use `agent-box config`
 for these settings and for changes to the Usage layout and shell commands.
 `config describe` reports the Usage layout as one redacted field.
 

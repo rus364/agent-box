@@ -1636,6 +1636,11 @@ class PersonalBrowserConfig:
     def from_dict(cls, data):
         return cls(_bool(data, "enabled", False), (_str(data, "browser") or "auto"), _str(data, "profile"))
 
+    def validate(self):
+        if self.profile in (".", "..") or any(char in self.profile for char in "/\\\0\n\r"):
+            return ["host.personal_browser.profile must be a directory name such as Default or Profile 2"]
+        return []
+
 
 @dataclass
 class HostConfig:
@@ -1747,7 +1752,8 @@ def validate(config):
     from .external_config import validate_connections
     from .repo_binding import server_identity
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
-              + config.agents.proxy.validate(editing=True) + validate_connections(config))
+              + config.agents.proxy.validate(editing=True) + config.host.personal_browser.validate()
+              + validate_connections(config))
     for provider, connection in config.tracker.connections.items():
         if connection.url:
             try:

@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from agent_box import cli, completion, config as config_module, config_proposal, runtime
 from agent_box.config import Config, load_config, save_config
 from agent_box.errors import AgentBoxError
+from agent_box.launch_options import LaunchOptions
 
 REAL_PROPOSAL_PATH = config_proposal.proposal_path
 
@@ -85,6 +86,26 @@ class ConfigProposalTests(unittest.TestCase):
         self.assertIn(f"- {path} = false", self.command("proposal"))
         self.assertFalse(load_config().agents.claude.statusline.enabled)
         self.apply.assert_not_called()
+
+    def test_values_replaced_at_launch_can_be_proposed_to_the_host(self):
+        """A session flag or the running box's policy must not pass for what the host has saved."""
+        config = load_config()
+        config.workflow.enabled = config.tracker.enabled = True
+        save_config(config)
+        self.assertEqual(config.box.network.mode, "default")
+        options = LaunchOptions(overrides={"workflow": False}, network="host")
+        launched = runtime.launch_config(options)
+        directory = self.root / "rendered"
+        runtime.sync_tracker_runtime(launched, directory, policy=True)
+        rendered = json.loads((directory / "config.json").read_text())
+        self.assertEqual((rendered["workflow"]["enabled"], rendered["box"]["network"]["mode"]), (False, "host"))
+        with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}):
+            for path, value in (("workflow.enabled", False), ("box.network.mode", "host")):
+                with self.subTest(path=path):
+                    self.assertIn(f"- {path} = <unknown>",
+                                  self.command("set", "--global", f"{path}={json.dumps(value)}"))
+            self.assertEqual(config_proposal.load(self.proposal)["set"],
+                             {"workflow.enabled": False, "box.network.mode": "host"})
 
     def test_a_box_can_propose_both_revoking_and_enabling_the_host_delegation_grant(self):
         """A missing opt-in would make revocation look like a no-op before the host can confirm it."""
@@ -196,6 +217,8 @@ class ConfigProposalTests(unittest.TestCase):
             ("tracker.connections.vikunja.url", "https://other.example"),
             ("agents.external_apis.lab.enabled", True),
             ("agents.external_apis.lab.codex.url", "https://other.example"),
+            ("agents.external_apis.lab.codex.config", {"mcp_servers": {"x": {"command": "private-marker"}}}),
+            ("agents.external_apis.lab.codex.provider_options", {"http_headers": {"X-Key": "private-marker"}}),
         ):
             for args in ([f"{path}={json.dumps(value)}"], ["--reset", path]):
                 with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "credential"):

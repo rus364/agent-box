@@ -61,6 +61,18 @@ class ProjectConfigTests(unittest.TestCase):
             self.path.write_text(json.dumps({"version": 2, **data}))
             self.assertEqual(project_config.load(self.path), data)
 
+    def test_project_save_compares_an_omitted_github_url_with_the_address_launches_use(self):
+        """Without a saved URL the global account is github.com, so an Enterprise project could never launch."""
+        self.config.tracker.provider = "github"
+        self.config.tracker.connections["github"] = TrackerConnection("", "global-token")
+        data = {"tracker": {"connections": {"github": {"url": "https://ghe.example/api/v3"}}}}
+        with patch("agent_box.config.CONFIG_FILE", self.root / "config.json"):
+            save_config(self.config)
+            with self.assertRaisesRegex(AgentBoxError, "different tracker server"):
+                project_config.save(self.path, data)
+            data["tracker"]["connections"]["github"]["url"] = "https://api.github.com"
+            project_config.save(self.path, data)
+
     def test_a_project_brings_its_own_registry_mirrors(self):
         """Registry names are free-form keys, so the field rule must accept any of them."""
         mirrors = {'docker.io': ['https://mirror.example'], 'quay.io': ['https://quay-mirror.example']}

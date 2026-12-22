@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from . import migrations
-from .config import Config, MODEL_ENTRY, TRACKER_PROVIDERS, candidate_list
+from .config import Config, MODEL_ENTRY, TRACKER_PROVIDERS, TrackerConfig, TrackerConnection, candidate_list
 from .errors import AgentBoxError
 from .repo_binding import BINDING_FILE, repository_root, server_identity
 
@@ -163,7 +163,11 @@ def validate(data, path, *, baseline=None):
         if merged.tracker.enabled:
             provider = merged.tracker.provider
             # A temporary --tracker account is not the host's saved server.
-            url = getattr(baseline, "_global_tracker_urls", {}).get(provider, baseline.tracker.connection(provider).url)
+            account = baseline.tracker
+            if hasattr(baseline, "_global_tracker_urls"):
+                url = baseline._global_tracker_urls.get(provider, "")
+                account = TrackerConfig(connections={provider: TrackerConnection(url)})
+            url = account.connection(provider).url  # the address a launch resolves for an omitted URL
             check_tracker_server(url, tracker.get("connections", {}).get(provider, {}).get("url"))
     if errors:
         raise AgentBoxError(f"Invalid project configuration: {path}: {errors[0]}")

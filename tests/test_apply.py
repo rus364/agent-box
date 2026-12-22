@@ -1859,6 +1859,7 @@ class ApplyConfigTests(unittest.TestCase):
             ("workflow.merge_mode", ""),
             ("agents.default", "private-marker"),
             ("host.personal_browser.browser", "private-marker"),
+            ("host.personal_browser.profile", "Profiles/private-marker"),
             ("tracker.provider", "private-marker"),
             ("tracker.connections.vikunja.token", False),
             ("tracker.connections.vikunja.url", "https://me:private-marker@tasks.example"),

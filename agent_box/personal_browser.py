@@ -52,9 +52,8 @@ def command(config):
     path = Path(executable).resolve()
     if any(part in {"snap", "flatpak"} for part in path.parts):
         raise AgentBoxError("Snap/Flatpak browsers are unsupported; select a native Chrome/Chromium installation")
-    if config.profile and (config.profile in {".", ".."} or
-                           any(c in config.profile for c in "/\\\0\n\r")):
-        raise AgentBoxError("personal browser profile must be a directory name such as Default or Profile 2")
+    if problems := config.validate():
+        raise AgentBoxError(problems[0])
     return [str(path), *([f"--profile-directory={config.profile}"] if config.profile else [])]
 
 
