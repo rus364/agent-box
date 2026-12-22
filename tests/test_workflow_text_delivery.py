@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 from unittest.mock import patch
 
 from agent_box import plan_sync, provider_runner, text_delivery, text_summary, workflow, workflow_state
@@ -842,6 +843,17 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         with patch.object(workflow, "run") as run:
             self.assertEqual(self.run_workflow("inspect", "1")["plan_sync"]["last_result"]["report"], result["report"])
         run.assert_not_called()
+
+    def test_a_stop_during_the_recovery_probe_starts_no_summary_scout(self):
+        """A background shell ignores SIGINT, so recovery would otherwise go on to pay the scout."""
+        with patch.object(workflow, "run", side_effect=[answer("Verdict: PASS\n" + "x" * 70000), "Verdict: NEEDS_WORK"]), \
+                self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
+            self.run_workflow("review", "1", "--managed")
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        with patch.object(workflow, "run", side_effect=lambda *args, **kwargs: signal.raise_signal(signal.SIGINT)), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_workflow("review-result", "1", "--reconcile")
 
     def test_oversized_review_summary_preserves_coverage_disclosure(self):
         """A scout summary preserves standalone Coverage: disclosures while ignoring fenced logs and surfacing missing coverage."""

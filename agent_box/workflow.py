@@ -4678,8 +4678,8 @@ TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "v
 
 
 def dispatch(args):
-    # From the first provider probe on, a stop must prevent the paid launch.
-    with cancellable() if args.command in ("delegate", "review", "sync") else contextlib.nullcontext():
+    # From the first provider probe on, a stop must prevent the paid launch, a summary scout included.
+    with cancellable() if args.command in ("delegate", "review", "review-result", "sync") else contextlib.nullcontext():
         try:
             result = _dispatch(args)
         except _TaskAlias as alias:
