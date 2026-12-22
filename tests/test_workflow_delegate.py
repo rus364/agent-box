@@ -298,6 +298,7 @@ class DelegateCommandTests(WorkflowCase):
     def test_one_launch_scout_override_does_not_change_the_text_summary_route(self):
         """Summarizing an oversized brief is separate work and retains the configured scout candidates."""
         self.config.workflow.text_max_bytes = 20000
+        self.config.workflow.scout.limit = 1
         self.review_brief.write_text("large supplemental note\n" * 1000)
         with patch.object(workflow, "run", side_effect=["Compact assignment notes.", ANSWER]) as run:
             result = self.run_workflow("delegate", "1", "--role", "scout", "--brief", str(self.review_brief),
@@ -332,6 +333,7 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual(opened["profile"], "ab-worker-1" if role == "worker" else "ab-scout")
             self.assertEqual((opened["route"]["provider"], opened["route"]["model"]), ("codex", "second"))
             self.assertNotIn("native_limitation", opened["route"])
+            self.assertIn(str(self.review_brief), shlex.split(opened["route"]["managed"]))
             self.assertIn(opened["input"]["path"], opened["message"])
 
     def test_managed_retry_runs_the_sole_weighted_native_delegate_and_its_fallbacks(self):
@@ -502,6 +504,11 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertIn("--write-path", route["native_limitation"])
                 with self.assertRaisesRegex(AgentBoxError, "route is managed.*--write-path"):
                     self.delegate("worker", "--native")
+                with patch.object(workflow, "candidates", side_effect=AssertionError("selection consumed")):
+                    with self.assertRaisesRegex(AgentBoxError, "Supply --write-path"):
+                        self.delegate("worker", "--managed")
+                    with self.assertRaisesRegex(AgentBoxError, "Supply --write-path"):
+                        self.delegate("worker", "--managed", "--model", "mcode@fixture:org/model:high")
                 turn.assert_not_called()
                 run.assert_not_called()
                 for winner in ("claude", provider):
@@ -634,7 +641,7 @@ class DelegateCommandTests(WorkflowCase):
             with self.subTest(role=role), routing_session(None), \
                     patch.object(workflow, "candidates", side_effect=AssertionError("selection consumed")):
                 with self.assertRaisesRegex(AgentBoxError, f"run agent-box workflow delegate 1 --role {role} "
-                                                          "--brief FILE --output reference$"):
+                                                          f"--brief {self.review_brief} --output reference$"):
                     self.run_workflow("delegate", "1", "--role", role, "--brief", str(self.review_brief), "--native")
 
     def test_unavailable_native_route_does_not_send_oversized_notes_to_a_scout(self):
@@ -669,7 +676,7 @@ class DelegateCommandTests(WorkflowCase):
                             patch.object(text_delivery, "publish", wraps=text_delivery.publish) as publish:
                         if remaining <= 12:
                             with self.assertRaisesRegex(AgentBoxError, f"12% usage reserve; run agent-box workflow "
-                                    f"delegate 1 --role {role} --brief FILE --output reference$"):
+                                    f"delegate 1 --role {role} --brief {self.review_brief} --output reference$"):
                                 self.run_workflow(*command, "--native")
                             publish.assert_not_called()
                         else:
@@ -824,9 +831,10 @@ class DelegateCommandTests(WorkflowCase):
         def launch(command, **kwargs):
             server = json.loads(command[command.index("--mcp-config") + 1])["mcpServers"]["scope"]
             scope = json.loads(Path(server["args"][-1]).read_bytes())
-            request = dict(id=1, method="tools/call", params=dict(
-                name="inspect_path", arguments={"entry": "../unassigned-name"}))
-            with patch.object(sys, "stdin", io.StringIO(json.dumps(request))), contextlib.redirect_stdout(io.StringIO()):
+            requests = [dict(id=i, method="tools/call", params=dict(name="inspect_path", arguments={"entry": entry}))
+                        for i, entry in enumerate(("../unassigned-name", ".git/config"))]
+            with (patch.object(sys, "stdin", io.StringIO("\n".join(map(json.dumps, requests)))),
+                  contextlib.redirect_stdout(io.StringIO())):
                 role_tools.serve(scope)
             kwargs["stdout"].write(json.dumps({"result": ANSWER}))
             return unittest.mock.Mock(pid=None, returncode=0)
@@ -843,7 +851,8 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(stdout.getvalue(), ANSWER + "\n")
                 self.assertEqual(json.loads(stderr.getvalue())["tool_diagnostics"], [
-                    {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
+                    {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"},
+                    {"tool": "inspect_path", "code": "path_outside_scope", "path": "protected path"}])
                 self.assertNotIn("unassigned-name", stderr.getvalue())
 
     def test_prompt_carries_the_brief_rules_and_repository_instructions(self):
@@ -856,6 +865,20 @@ class DelegateCommandTests(WorkflowCase):
         self.assertIn("Never add a compatibility shim.", prompt)
         self.assertIn("Read-only: change nothing", prompt)
         self.assertIn("## Done, ## Evidence, ## Limitations", prompt)
+
+    def test_busy_assignment_neither_selects_a_candidate_nor_summarizes_the_brief(self):
+        """A worker or scout without a slot cannot use a paid summary or its balance turn."""
+        self.config.workflow.scout.limit = 1
+        self.config.workflow.text_max_bytes = 20000
+        self.review_brief.write_text("large notes " * 3000)
+        for role, slot in (("worker", workflow_state.lock(self.root, "work")),
+                           ("scout", workflow_state.scout_slot(self.root, 1))):
+            with self.subTest(role=role), slot, patch.object(workflow, "candidates") as select, \
+                    patch("agent_box.text_summary.compact") as compact:
+                with self.assertRaisesRegex(AgentBoxError, "Another local work|slots are busy"):
+                    self.delegate(role, "--managed")
+                select.assert_not_called()
+                compact.assert_not_called()
 
     def test_managed_scouts_beyond_the_limit_are_refused_before_launch(self):
         """Live managed scouts hold repository slot locks; one more than the limit does not start."""

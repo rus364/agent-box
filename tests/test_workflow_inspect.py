@@ -202,7 +202,10 @@ class InspectTests(unittest.TestCase):
             with (self.subTest(state=state["pending_scope"], backend=state["pending_backend"]),
                   patch.object(workflow, "read_review_state", return_value=state),
                   patch.object(workflow, "managed_round_status", return_value=status)):
-                self.assertIn("concurrently on this committed head", self.inspect_readonly()["next_step"])
+                inspected = self.inspect_readonly()
+                self.assertIn("concurrently on this committed head", inspected["next_step"])
+                if state["pending_scope"] != self.scope:
+                    self.assertEqual(inspected["review"]["pending_round"]["status"], "outdated")
 
         validation_only = f"Validate this head with {validate}"
         self.config.workflow.review.policy = "off"
@@ -237,6 +240,43 @@ class InspectTests(unittest.TestCase):
         self.task.state = "In progress"
         workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
         self.assertIn("workflow finish 1", self.inspect_readonly()["next_step"])
+
+    def test_findings_and_budget_stops_do_not_prompt_an_automatic_repeat(self):
+        """A new round on unchanged work needs a deliberate decision."""
+        for verdict in ("NEEDS_WORK", "INCONCLUSIVE"):
+            workflow.save_evidence(self.root, self.task, {
+                "scope": self.scope, "validation": {"exit": 0}, "review": {"verdict": verdict}})
+            step = self.inspect_readonly()["next_step"]
+            self.assertIn("Fix or answer", step)
+            self.assertNotIn("workflow review 1", step)
+        self.config.workflow.review.policy = "auto"
+        self.assertIn("Fix or answer", self.inspect_readonly()["next_step"])
+        self.config.workflow.review.policy = "always"
+        for state in ({"used": self.config.workflow.review.max_rounds}, {"used": 1, "failures": 2}):
+            workflow.save_review_state(self.root, BINDING, self.task, state)
+            step = self.inspect_readonly()["next_step"]
+            self.assertIn("Ask the user", step)
+            self.assertIn("workflow review-budget 1", step)
+
+    def test_cloud_route_does_not_suggest_skipped_review_or_hide_required_approval(self):
+        """The PR route cannot turn a policy exemption into a review or approve absorbed work."""
+        self.config.workflow.merge_mode = "github"
+        self.config.workflow.review.github_provider = "codex"
+        self.task.state = "In review"
+        workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
+        for policy in ("off", "auto"):
+            self.config.workflow.review.policy = policy
+            self.assertNotIn("workflow review 1", self.inspect_readonly()["next_step"])
+        self.config.workflow.review.policy = "off"
+        self.config.workflow.merge_mode = "local"
+        gw.git(self.root, "branch", "-f", "main", "HEAD")
+        workflow.save_evidence(self.root, self.task, {
+            "scope": workflow.scope(self.root, "main"), "validation": {"exit": 0}})
+        self.assertIn("workflow approve 1 --reason", self.inspect_readonly()["next_step"])
+        self.config.workflow.merge_mode = "github"
+        workflow.save_evidence(self.root, self.task, {
+            "scope": workflow.scope(self.root, "main"), "validation": {"exit": 0}, "review": {"verdict": "PASS"}})
+        self.assertNotIn("workflow review 1", self.inspect_readonly()["next_step"])
 
     def test_a_parent_branch_that_never_left_the_base_asks_for_work(self):
         """Git shows the same two commits for an unmoved branch and a base that absorbed the head."""

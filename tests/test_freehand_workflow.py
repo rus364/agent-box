@@ -891,7 +891,8 @@ print(pathlib.Path(__file__).parent / "freehand")
             with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
                 self.launch("reviewer", action, **options)
             self.assertFalse(caught.exception.before_work)
-            self.assertEqual(caught.exception.category, "invalid-report" if action == "forged" else "denied")
+            # A protected read reveals nothing and cannot satisfy required reading.
+            self.assertEqual(caught.exception.category, "invalid-report" if action in ("forged", "old") else "denied")
             self.assertEqual(page.read_bytes(), data)
 
     def test_every_patch_reply_needs_delivery_after_the_first_patch_receipt(self):

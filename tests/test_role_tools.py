@@ -185,8 +185,8 @@ class RecordedSourceTests(unittest.TestCase):
             self.assertIn(str(current), reply["content"][0]["text"])
             self.assertFalse(failed.exists())
 
-    def test_workflow_hint_cannot_excuse_protected_entries_or_other_rounds(self):
-        """Existing siblings, links and private names must deny even beside a granted round."""
+    def test_protected_workflow_reads_give_no_evidence_or_private_data(self):
+        """Refused reads can leave the run intact only if they reveal nothing about other grants."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "repo"
             root.mkdir()
@@ -212,16 +212,16 @@ class RecordedSourceTests(unittest.TestCase):
             *denials, history, hint = self.serve(scope, calls)
             for entry, reply in zip(entries, denials, strict=True):
                 with self.subTest(entry=entry):
-                    self.assertTrue(reply.get("isError"))
-                    self.assertNotIn(str(current), str(reply))
-            self.assertTrue(history.get("isError"))
+                    self.assertFalse(reply.get("isError"))
+                    self.assertEqual(reply["content"][0]["text"], "File operation is outside the assigned scope")
+            self.assertFalse(history.get("isError"))
             self.assertFalse(hint.get("isError"))
-            self.assertTrue(failed.exists())
+            self.assertFalse(failed.exists())
             self.assertEqual([row["path"] for row in role_tools.read_diagnostics(failed.parent)],
                              ["protected path"] * (len(entries) + 1))
 
-    def test_outside_hint_cannot_clear_a_protected_history_denial(self):
-        """An absolute history selector must not disguise a private entry as a harmless mistake."""
+    def test_history_distinguishes_private_refusals_from_ordinary_outside_reads(self):
+        """An absolute selector must not leak the private path in its diagnostic."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "repo"
             root.mkdir()
@@ -229,9 +229,9 @@ class RecordedSourceTests(unittest.TestCase):
             denied, hint = self.calls(root, failed, "reviewer", [
                 ("history", {"entry": str(root / ".git/config")}),
                 ("history", {"entry": str(root.parent / "other")})], review_head="a" * 40)
-            self.assertTrue(denied.get("isError"))
+            self.assertFalse(denied.get("isError"))
             self.assertFalse(hint.get("isError"))
-            self.assertTrue(failed.exists())
+            self.assertFalse(failed.exists())
             self.assertEqual([row["path"] for row in role_tools.read_diagnostics(failed.parent)],
                              ["protected path", "outside the checkout"])
 
@@ -356,7 +356,7 @@ class RecordedSourceTests(unittest.TestCase):
                 ("edit_file", dict(entry="docs/../outside", old="kept", new="no")),
                 ("inspect_path", dict(entry="docs/../.git/config", limit=0)),
                 ("history", {})], writes=["docs/"])
-            self.assertTrue(all(reply.get("isError") for reply in rejected))
+            self.assertEqual([bool(reply.get("isError")) for reply in rejected], [True, True, True, False, True])
             self.assertTrue(failed.exists())
             self.assertEqual((root / "docs/moved").read_text(), "kept")
             self.assertFalse((root / "outside").exists())
@@ -435,11 +435,10 @@ class RecordedSourceTests(unittest.TestCase):
                 for index, (label, _, expected) in enumerate(cases):
                     with self.subTest(role=role, case=label):
                         result = results[index]
-                        if expected is None:
-                            self.assertTrue(result["isError"])
-                        else:
-                            self.assertFalse(result.get("isError", False))
-                            self.assertEqual(result["content"][0]["text"], expected)
+                        self.assertFalse(result.get("isError", False))
+                        self.assertEqual(result["content"][0]["text"],
+                                         expected or "File operation is outside the assigned scope")
+                self.assertFalse(failed.exists())
 
             # History entries read the same recorded tree, including a directory listing.
             self.assertEqual(role_tools.history(root, {"entry": "src"}, review_head=head, protected=[str(private)],

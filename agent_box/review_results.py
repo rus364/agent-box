@@ -20,15 +20,23 @@ MAX_TOTAL_BYTES = 32 * 1024 * 1024
 OWNER = "agent-box-review-result"
 
 
-def directory(state, root):
+class InvalidReceipt(AgentBoxError):
+    """A missing or damaged receipt cannot be reconciled even after access returns."""
+
+
+def directory(state, root, *, create=True):
     family = state / family_directory(root)
     target = family / "review-results"
     for path in (state, family.parent, family, target):
         if path.is_symlink():
             raise AgentBoxError("Review result directory is a symlink; leaving it untouched")
-        if not path.exists():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if not create:
+                return None
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = path.lstat()
+            info = path.lstat()
         restricted = 0o077 if path == target else 0o022
         if path == state:
             restricted = 0
@@ -54,8 +62,10 @@ def read_file(path):
         seal = {"sha256": hashlib.sha256(raw).hexdigest(), "inode": info.st_ino,
                 "device": info.st_dev, "ctime_ns": info.st_ctime_ns}
         return value, seal
-    except (OSError, ValueError, AttributeError) as exc:
-        raise AgentBoxError("Review result is missing, replaced or invalid; no acceptance recorded") from exc
+    except (FileNotFoundError, ValueError, AttributeError) as exc:
+        raise InvalidReceipt("Review result is missing, replaced or invalid; no acceptance recorded") from exc
+    except OSError as exc:
+        raise AgentBoxError("Cannot read review result. Restore access before reconciliation") from exc
 
 
 def result_id(binding, task, round_id):
@@ -143,11 +153,15 @@ def save(state, root, value):
 
 def find(state, root, binding, task, round_id=None):
     """Recover a receipt whose first index write failed; never guess a budget or route."""
-    target = directory(state, root)
+    target = directory(state, root, create=False)
+    if target is None:
+        return None
     paths = ([target / (result_id(binding, task, round_id) + ".json")] if round_id else
              sorted(target.glob("*.json"), key=lambda path: path.lstat().st_mtime, reverse=True))
     for path in paths:
-        if not path.exists() and not path.is_symlink():
+        try:
+            path.lstat()
+        except FileNotFoundError:
             continue
         try:
             sealed, _ = read_file(path.with_suffix(".seal"))
@@ -169,12 +183,15 @@ def read(state, root, receipt):
     ident = receipt.get("id", "")
     if len(ident) != 64 or any(c not in "0123456789abcdef" for c in ident):
         raise AgentBoxError("Invalid review result reference")
-    path = directory(state, root) / (ident + ".json")
+    target = directory(state, root, create=False)
+    if target is None:
+        raise InvalidReceipt("Review result is missing; no acceptance recorded")
+    path = target / (ident + ".json")
     record, seal = read_file(path)
     if any(receipt.get(key) != value for key, value in seal.items()):
-        raise AgentBoxError("Review result was replaced or modified; no acceptance recorded")
+        raise InvalidReceipt("Review result was replaced or modified; no acceptance recorded")
     if time.time() - record["created_at"] > MAX_AGE:
-        raise AgentBoxError("Review result expired; no acceptance recorded")
+        raise InvalidReceipt("Review result expired; no acceptance recorded")
     return record, path
 
 
@@ -253,11 +270,14 @@ def stream_run(state, root, task_id, round_id):
                 raise AgentBoxError("Review stream directory is a symlink; leaving it untouched")
             path.mkdir(mode=0o700, exist_ok=True)
         runs = sorted(_completed_runs(target), key=lambda path: path.lstat().st_mtime, reverse=True)
-        now, total = time.time(), 0
-        for index, run in enumerate(runs):
-            total += sum(path.lstat().st_size for path in run.iterdir())
-            if index >= MAX_FILES - 1 or total > MAX_TOTAL_BYTES or now - run.lstat().st_mtime > MAX_AGE:
+        now, total, kept = time.time(), 0, 0
+        for run in runs:
+            size = sum(path.lstat().st_size for path in run.iterdir())
+            if kept >= MAX_FILES - 1 or total + size > MAX_TOTAL_BYTES or now - run.lstat().st_mtime > MAX_AGE:
                 remove_tree(run)
+            else:
+                kept += 1
+                total += size
         number = 1 + max((int(path.name) for path in target.iterdir() if path.name.isdigit()), default=0)
         run = target / str(number)
         run.mkdir(mode=0o700)

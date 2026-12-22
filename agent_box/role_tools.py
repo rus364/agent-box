@@ -490,7 +490,8 @@ OUTSIDE_CHECKOUT = "outside the checkout"
 
 
 def read_scope_hint(tool, code, path, arguments=None):
-    return code == "path_outside_scope" and path == OUTSIDE_CHECKOUT and read_only_call(tool, arguments)
+    return (code == "path_outside_scope" and path in (OUTSIDE_CHECKOUT, "protected path")
+            and read_only_call(tool, arguments))
 
 
 class ScopeRejection(ValueError):
@@ -1737,7 +1738,7 @@ def serve(config, work_fds=()):
     """Request mistakes and unmet prerequisites are hints. A confirmed
     refusal to read an unassigned path or tracker task delivers no data.
     Record it as a hint without granting evidence or clearing a failure.
-    Protected or private entries, unauthorized tools or commits, unresolved
+    Protected paths stay hidden. Unauthorized tools or commits, unresolved
     tracker reads, out-of-scope or uncertain writes, untrusted evidence and
     unexpected Git or I/O errors fail closed.
     Unreadable review evidence permits only an INCONCLUSIVE verdict.

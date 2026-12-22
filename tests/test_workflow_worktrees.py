@@ -1028,6 +1028,20 @@ class ManagedWorktreeTests(unittest.TestCase):
                     assignment = Path(result["input"]["path"]).with_name("source.txt").read_text(encoding="utf-8")
                     self.assertIn(f"{instruction} `{target}`.", assignment)
 
+    def test_native_review_from_main_names_the_task_checkout_in_the_assignment(self):
+        """The reviewer's session may inherit a different working directory from the coordinator."""
+        target = Path(self.begin()["worktree"]["path"])
+        self.commit(target, "task-only.txt", "task implementation")
+        self.config._session_container = False
+        self.config.workflow.review.policy = "always"
+        self.config.workflow.review.models = [candidate("codex", "task-model", "high")]
+        patch_agent_homes(self, self.directory)
+        install_profiles(self.config)
+        with routing_session("codex"), patch.object(text_delivery, "WORKFLOW_TEXTS", self.state / "texts"):
+            result = self.dispatch("review", "7", "--native", cwd=self.root)
+        assignment = Path(result["input"]["path"]).with_name("source.txt").read_text(encoding="utf-8")
+        self.assertIn(f"Read the task checkout at `{target}`.", assignment)
+
     def test_delegates_from_main_launch_and_archive_in_the_managed_checkout(self):
         """Both managed roles use the task checkout instead of the coordinator's files and storage."""
         target = Path(self.begin()["worktree"]["path"])

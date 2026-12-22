@@ -383,7 +383,7 @@ def pending_round(root, task, state, fingerprint, provider):
 
 
 def review(root, binding, adapter, config, task, parent, tasks, base, fingerprint, identity,
-           brief, review_context, *, whole_diff=False):
+           brief, review_context, *, whole_diff=False, retry):
     """Publish one request per head, then read that head's verdict back.
 
     A timeout returns control to the coordinator, which knows the user's
@@ -403,7 +403,7 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
         # The scope was fingerprinted before this command reached GitHub. Asking about
         # a head that has already moved spends a paid answer on a stale question.
         raise AgentBoxError(f"The head or base moved while this command was starting; "
-                            f"run agent-box workflow review {task.id} again")
+                            f"run {retry} again")
     branch = gw.current_branch(root)
     number = find_pr(root, repo, branch, base)
     if not number:
@@ -435,7 +435,7 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
             return {**review_result(root, binding, adapter, task, config, saved["review"]["round"]),
                     "outcome": "this head already has a recorded verdict; no request published, no round started"}
         return _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity,
-                      brief, review_context, repo, number, pr, head, base_head, settings, whole_diff)
+                      brief, review_context, repo, number, pr, head, base_head, settings, whole_diff, retry)
 
 
 def post_comment(root, repo, number, body):
@@ -447,13 +447,13 @@ def post_comment(root, repo, number, body):
 
 
 def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity, brief,
-           review_context, repo, number, pr, head, base_head, settings, whole_diff):
+           review_context, repo, number, pr, head, base_head, settings, whole_diff, retry):
     """Open or continue the one round this scope's published request belongs to."""
-    from .github_workflow import fork_mismatch, pr_fork
+    from .github_workflow import GitHubTimeout, fork_mismatch, pr_fork
     from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, end_unanswered_review, evidence,
                            final_review_status, read_review_budget, read_review_state, reserve_review_repair,
                            review_descriptions, review_descriptor, review_evidence_path, review_result, review_update_lock,
-                           start_review, store_review_result)
+                           save_review_state, start_review, store_review_result, unanswered_review_state)
 
     comments = paginate(root, repo, f"issues/{number}/comments?per_page=100")
     provider = settings.github_provider
@@ -481,7 +481,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
         raise AgentBoxError(
             f"{head[:12]} was already asked about another base, and Codex names only the commit it "
             f"read, so an answer for {base_head[:12]} cannot be told from an answer to that older "
-            f"question. Commit this work again, or review this head with workflow review {task.id} --native")
+            f"question. Commit this work again, or review this head with {retry} --native")
     # Wait for a concurrent validation of this head to record its result instead of failing.
     with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
@@ -516,7 +516,17 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                     report, url, note = read_answer(root, repo, number, provider, comments, head, base_head, asked)
                 else:
                     if reserve_review_repair(root, binding, task, round_id):
-                        post_comment(root, repo, number, repair)
+                        try:
+                            post_comment(root, repo, number, repair)
+                        except GitHubTimeout:
+                            # The accepted comment may not yet be visible in the thread.
+                            raise
+                        except (AgentBoxError, OSError):
+                            with review_update_lock(root, task):
+                                current = unanswered_review_state(root, binding, task, round_id)
+                                current.pop("pending_repair", None)
+                                save_review_state(root, binding, task, current)
+                            raise
                         asked = datetime.datetime.now(datetime.timezone.utc)
                     else:
                         repair_started = state["pending_repair"]
@@ -557,7 +567,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                   "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
         if waited <= settings.wait_seconds:
             return {**result, "outcome": note or "no answer for this head yet; silence is not approval",
-                    "next": f"Run agent-box workflow review {task.id} again to read the answer"}
+                    "next": f"Run {retry} again to read the answer"}
         end_unanswered_review(root, binding, task, round_id, invalid_answer=False)
         return {**result, "fallback": "local",
                 "outcome": f"{provider} timed out after {settings.wait_seconds}s. "
@@ -576,7 +586,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     if request is None and len(body) > COMMENT_LIMIT:
         raise AgentBoxError(
             f"The request for {head[:12]} is {len(body)} characters and GitHub accepts {COMMENT_LIMIT}; "
-            f"shorten the task descriptions or review this head with workflow review {task.id} --native")
+            f"shorten the task descriptions or review this head with {retry} --native")
     round_id = secrets.token_urlsafe(18)
     final = final_review_status(settings, evidence(root, task, fingerprint))
     if request and previous_focus != focus:
@@ -604,7 +614,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             "pull_request": pr["url"], "requested_head": head, "wait_seconds": settings.wait_seconds,
             "outcome": ("request published; the reviewer answers in the pull request" if request is None
                         else "this head already carries a request; reading its answer"),
-            "next": f"Run agent-box workflow review {task.id} again to read the verdict",
+            "next": f"Run {retry} again to read the verdict",
             "review_budget": budget}
 
 

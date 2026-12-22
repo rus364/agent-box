@@ -67,7 +67,7 @@ REVIEW_HANDOFF_MAX_BYTES = 32768
 # This fixed bound only stops a round whose mandatory reading alone would crowd out the review.
 REVIEW_READING_MAX_BYTES = 262144
 REVIEW_FAILURE_LIMIT = 2
-REVIEW_UNAVAILABLE = {"unavailable", "model-unavailable", "quota", "limit", "timeout", "interrupted"}
+REVIEW_UNAVAILABLE = {"unavailable", "model-unavailable", "quota", "limit", "timeout"}
 REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "task.md", "parent.md", "full.diff",
                          "changed-paths.txt", "author-report.md", "recorded-validation.json",
                          *INSTRUCTION_FILES)
@@ -515,6 +515,8 @@ def read_review_state(root, binding, task):
                 or (value.get("pending") is not None
                     and (not isinstance(value["pending"], str) or not value["pending"]))
                 or ("pending_backend" in value and value["pending_backend"] not in ("native", "managed", "cloud"))
+                or ("abandoned_round" in value and (not isinstance(value["abandoned_round"], str)
+                                                   or not value["abandoned_round"] or value.get("pending")))
                 or (("ceiling" in value or "ceiling_reason" in value)
                     and (type(value.get("ceiling")) is not int or value["ceiling"] < 0
                          or not isinstance(value.get("ceiling_reason"), str)
@@ -570,17 +572,22 @@ def save_review_state(root, binding, task, value):
     migrations.write(path, value, migrations.REVIEW_BUDGET)
 
 
+def review_budget_stop(task, budget):
+    if budget["remaining"] == 0:
+        return (
+            f"Review attempt budget exhausted: used={budget['used']}, limit={budget['limit']}, remaining=0. "
+            f"Ask the user before running workflow review-budget {task.id} --limit TOTAL --reason TEXT")
+    if budget["failures"] >= REVIEW_FAILURE_LIMIT:
+        return (
+            f"Review stopped: {budget['failures']} rounds in a row returned invalid answers; the user must decide. "
+            f"Inspect retained streams with workflow review-result {task.id}. Ask the user before running "
+            f"workflow review-budget {task.id} --reason TEXT")
+
+
 def require_review_budget(task, budget):
     """Reject before paid preparation, then check again under the round reservation lock."""
-    if budget["remaining"] == 0:
-        raise AgentBoxError(
-            f"Review attempt budget exhausted: used={budget['used']}, limit={budget['limit']}, remaining=0. "
-            f"Ask the user; after their decision run workflow review-budget {task.id} --limit TOTAL --reason TEXT")
-    if budget["failures"] >= REVIEW_FAILURE_LIMIT:
-        raise AgentBoxError(
-            f"Review stopped: {budget['failures']} rounds in a row returned invalid answers; the user must decide. "
-            f"Inspect retained streams, if any, with workflow review-result {task.id}; after the user's decision run "
-            f"workflow review-budget {task.id} --reason TEXT")
+    if message := review_budget_stop(task, budget):
+        raise AgentBoxError(message)
 
 
 def retire_abandoned_review_inputs(root, binding, task, state):
@@ -625,6 +632,7 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
     """Reserve a round without charging for an answer that might never arrive."""
     with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
+        require_no_saved_response(root, binding, task, state, fingerprint)
         budget = review_budget_summary(state, limit)
         require_review_budget(task, budget)
         previous_evidence = read_evidence(root, task)
@@ -664,6 +672,7 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
             # The scope lets inspect tell an open round for this head from one left by an earlier commit.
             state.update(pending=round_id, pending_backend=backend, pending_scope=fingerprint,
                          failures=budget["failures"])
+            state.pop("abandoned_round", None)
             state.pop("pending_repair", None)
             state.pop("pending_input", None)
             if pending_input is not None:
@@ -704,7 +713,8 @@ def reserve_review_repair(root, binding, task, round_id):
         return True
 
 
-def end_unanswered_review(root, binding, task, round_id, *, invalid_answer, rejected_cloud_answer=None):
+def end_unanswered_review(root, binding, task, round_id, *, invalid_answer, rejected_cloud_answer=None,
+                          abandoned=False):
     """Count a failed answer once per round, preserving managed stream lookup after exit."""
     with lock(root, "review-budget", task=task.id, blocking=True):
         state = unanswered_review_state(root, binding, task, round_id)
@@ -712,7 +722,9 @@ def end_unanswered_review(root, binding, task, round_id, *, invalid_answer, reje
             state["failures"] = state.get("failures", 0) + 1
             if rejected_cloud_answer is not None:
                 state.setdefault("rejected_cloud_answers", []).append(rejected_cloud_answer)
-        if state["pending_backend"] != "managed":
+        if abandoned:
+            state["abandoned_round"] = round_id
+        if abandoned or state["pending_backend"] != "managed":
             for key in ("pending", "pending_backend", "pending_input", "pending_repair", "pending_scope"):
                 state.pop(key, None)
         save_review_state(root, binding, task, state)
@@ -732,15 +744,13 @@ def store_review_result(root, binding, task, descriptor, output, backend):
             state = read_review_state(root, binding, task)
         except (AgentBoxError, OSError, ValueError):
             return round_id
-        records = state.setdefault("results", [])
-        previous = next((item for item in records if item["round"] == round_id), None)
-        if previous:
-            raise AgentBoxError("Review round is stale or already reported; use workflow review-result --reconcile")
-        records.append(result_record(descriptor, receipt))
-        state["results"] = records[-review_results.MAX_FILES:]
-        # A received verdict is what a round costs, and it ends a failure streak.
-        state["used"] += 1
-        state["failures"] = 0
+        for item in state.get("results", []):
+            if item["round"] == round_id:
+                # Recovery can index this exact seal between publication and the budget lock.
+                if item["receipt"] == receipt:
+                    return round_id
+                raise AgentBoxError("Review round is stale or already reported; use workflow review-result --reconcile")
+        index_review_result(state, result_record(descriptor, receipt))
         try:
             save_review_state(root, binding, task, state)
         except (AgentBoxError, OSError, ValueError):
@@ -752,6 +762,49 @@ def result_record(descriptor, receipt):
     return {"round": descriptor["delegation"], "receipt": receipt, "status": "saved",
             **({"focused": descriptor["focused"]} if "focused" in descriptor else {}),
             "changes": [], "reason": "Provider response saved; applicability not checked"}
+
+
+def index_review_result(state, record):
+    """A received verdict costs one attempt even when reconciliation has to wait."""
+    state["results"] = [*state.get("results", []), record][-review_results.MAX_FILES:]
+    state["used"] += 1
+    state["failures"] = 0
+
+
+def reconcile_command(task, round_id):
+    return f"agent-box workflow review-result {task.id} --round={round_id} --reconcile"
+
+
+def pending_response(root, binding, task, state, *, persist=False):
+    """Check the seal too: the launcher may have lost the first index write."""
+    pending = state.get("pending")
+    if not pending:
+        return None
+    for record in state.get("results", []):
+        if record["round"] == pending:
+            if record["status"] in ("saved", "blocked", "error"):
+                try:
+                    review_results.read(WORKFLOW_STATE, root, record["receipt"])
+                except review_results.InvalidReceipt:
+                    # A pruned or damaged receipt can no longer be applied.
+                    return None
+                return record
+            return None
+    found = review_results.find(WORKFLOW_STATE, root, review_binding(binding), task.id, pending)
+    if found:
+        receipt, value, _ = found
+        record = result_record(value["descriptor"], receipt)
+        index_review_result(state, record)
+        if persist:
+            save_review_state(root, binding, task, state)
+        return record
+
+
+def require_no_saved_response(root, binding, task, state, fingerprint):
+    record = pending_response(root, binding, task, state, persist=True)
+    if record and state.get("pending_scope") == fingerprint:
+        raise AgentBoxError(f"Review answer already saved for this scope. Restore any blocked conditions and run "
+                            f"{reconcile_command(task, record['round'])}")
 
 
 def managed_round_status(root, task, state, round_id=None):
@@ -779,6 +832,12 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
             state = read_review_state(root, binding, task)
         except (AgentBoxError, OSError, ValueError):
             state = None
+        abandoned = state.get("abandoned_round") if state else None
+        if abandoned and round_id in (None, abandoned):
+            streams = review_results.stream_path(WORKFLOW_STATE, root, task.id, abandoned)
+            detail = f" Raw streams: {streams}." if streams.is_dir() else ""
+            raise AgentBoxError(f"Review round {abandoned} was abandoned. No attempt or failure charged.{detail} "
+                                f"Run agent-box workflow inspect {task.id}")
         records = state.get("results", []) if state is not None else []
         record = next((item for item in reversed(records)
                        if round_id is None or item["round"] == round_id), None)
@@ -792,11 +851,6 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
         if found:
             receipt, value, path = found
             record = result_record(value["descriptor"], receipt)
-            if state is not None:
-                state["results"] = [*records, record][-review_results.MAX_FILES:]
-                # The index write that would have counted this verdict failed; count it once now.
-                state["used"] += 1
-                state["failures"] = 0
         elif status := managed_round_status(root, task, state, round_id):
             if status == "running":
                 raise AgentBoxError(f"Review round {pending} is still running managed execution; "
@@ -814,44 +868,56 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
         descriptor, output = value["descriptor"], value["output"]
         if not matches_round(root, binding, task, record["round"], descriptor):
             raise AgentBoxError("Review result identity differs from its reserved round")
+        if found and state is not None:
+            index_review_result(state, record)
+            try:
+                save_review_state(root, binding, task, state)
+            except (AgentBoxError, OSError, ValueError):
+                state = None
+                record.update(status="error", reason="Review budget write failed. Restore access before reconciliation")
         report_pages = None
         if value.get("backend") == "managed":
             from . import text_delivery
             report = output["report"]["text"]
             raw = report.encode("utf-8")
             if len(raw) > config.workflow.text_max_bytes:
-                cached = record.get("report_delivery", {}).get("text", report)
-                needs_delivery = len(cached.encode("utf-8")) > config.workflow.text_max_bytes
-                can_reconcile = needs_delivery and reconcile and state is not None
-                if can_reconcile:
-                    binding.require_task_projects(adapter, [adapter.get(task.id)])
-                if needs_delivery:
-                    report_pages = text_delivery.full_report_pages(raw, config, protected=True)
-                if can_reconcile and not report_pages:
-                    from .text_summary import compact
-                    from .provider_runner import FINDING, VERDICT_LINE, coverage_lines
-                    orig_coverage = coverage_lines(report)
-                    protected = [line for line in report.splitlines() if VERDICT_LINE.match(line) or FINDING.match(line)]
-                    protected.extend(orig_coverage)
-                    text, summary = compact(report, config, root, label="reviewer report", protected=protected)
-                    parsed = review_report(text)
-                    original = output["report"]
-                    if ((parsed["verdict"], parsed["findings"]) != (original["verdict"], original["findings"])
-                            or parsed.get("notes") != original.get("notes")
-                            or coverage_lines(text) != orig_coverage):
-                        raise AgentBoxError("TEXT_SUMMARY_FAILED: reviewer summary changed the verdict, findings or coverage; original retained")
-                    record["report_delivery"] = {"text": text, "summary": summary}
-                    save_review_state(root, binding, task, state)
-                report = record.get("report_delivery", {}).get("text", report)
-            if not report_pages:
-                text_delivery.check_size(len(report.encode("utf-8")), config.workflow, "reviewer report (original saved)")
+                try:
+                    cached = record.get("report_delivery", {}).get("text", report)
+                    needs_delivery = len(cached.encode("utf-8")) > config.workflow.text_max_bytes
+                    can_reconcile = needs_delivery and reconcile and state is not None
+                    if can_reconcile:
+                        binding.require_task_projects(adapter, [adapter.get(task.id)])
+                    if needs_delivery:
+                        report_pages = text_delivery.full_report_pages(raw, config, protected=True)
+                    if can_reconcile and not report_pages:
+                        from .text_summary import compact
+                        from .provider_runner import FINDING, VERDICT_LINE, coverage_lines
+                        orig_coverage = coverage_lines(report)
+                        protected = [line for line in report.splitlines() if VERDICT_LINE.match(line) or FINDING.match(line)]
+                        protected.extend(orig_coverage)
+                        text, summary = compact(report, config, root, label="reviewer report", protected=protected)
+                        parsed = review_report(text)
+                        original = output["report"]
+                        if ((parsed["verdict"], parsed["findings"]) != (original["verdict"], original["findings"])
+                                or parsed.get("notes") != original.get("notes")
+                                or coverage_lines(text) != orig_coverage):
+                            raise AgentBoxError("TEXT_SUMMARY_FAILED: reviewer summary changed the verdict, findings or coverage; original retained")
+                        record["report_delivery"] = {"text": text, "summary": summary}
+                        save_review_state(root, binding, task, state)
+                    report = record.get("report_delivery", {}).get("text", report)
+                    if not report_pages:
+                        text_delivery.check_size(len(report.encode("utf-8")), config.workflow, "reviewer report (original saved)")
+                except (AgentBoxError, OSError, ValueError) as exc:
+                    raise AgentBoxError(f"{exc}\nRound {record['round']} saved at {path}. "
+                                        f"Run {reconcile_command(task, record['round'])}") from exc
 
         def summary_result(current_final=None):
             return review_result_summary(task, config, state, record, value, path, root,
                                          current_final=current_final, report_pages=report_pages)
 
         if state is None:
-            record.update(status="error", reason="Review budget read failed; restore access before reconciliation")
+            if record["status"] != "error":
+                record.update(status="error", reason="Review budget read failed. Restore access before reconciliation")
             return summary_result()
         current_final = None
         if reconcile and record["status"] not in ("stale", "superseded", "applied", "invalid_input"):
@@ -1032,6 +1098,8 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
         result["repair_usage"] = output["diagnostics"]["repair_usage"]
     if issues := tool_issue_fields(output.get("diagnostics", {}).get("provider_tool_issues")):
         result["provider_tool_issues"] = issues
+    if entries := output.get("diagnostics", {}).get("tool_diagnostics"):
+        result["tool_diagnostics"] = entries
     if final := descriptor.get("final_reviewer"):
         result["final_review"] = {"candidate_at_launch": final, "round_stage": round_stage(descriptor, output["route"])}
     if current_final and record["status"] == "applied":
@@ -1051,7 +1119,7 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
         elif "summary" in result:
             result["report"] = report
     if record["status"] in ("saved", "error", "blocked"):
-        result["next_step"] = f"agent-box workflow review-result {task.id} --round={record['round']} --reconcile"
+        result["next_step"] = reconcile_command(task, record["round"])
     return result
 
 
@@ -1678,14 +1746,17 @@ def completed_step(task, parent):
 
 
 def open_round_for_scope(review, state, fingerprint):
-    """Return the backend of a live round opened for this exact head, which makes another launch redundant."""
+    """Only a round for this scope can supply an answer for it."""
     pending = review.get("pending_round")
-    if pending and pending["status"] != "ended_without_response" and state.get("pending_scope") == fingerprint:
-        return pending["backend"]
+    if pending and pending["status"] != "ended_without_response":
+        if state.get("pending_scope") == fingerprint:
+            return pending["backend"]
+        pending["status"] = "outdated"
+        pending.pop("repair", None)
     return None
 
 
-def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_recovery=False, pending_round=None):
+def recorded_step(task, parent, config, saved, blockers, review, *, no_work, merged_recovery=False, pending_round=None):
     """The one step this head's own record calls for, rather than the whole cycle every time.
 
     A hint that always named validation and review survived the evidence it
@@ -1700,11 +1771,15 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
     if "Done" in (task.state, parent.state):
         return completed_step(task, parent)
     validate = f"agent-box workflow validate {task.id} -- COMMAND ARGS"
-    if no_work:
-        return f"Commit the implementation with ab-work, then validate it with {validate}"
     needs_validation = saved.get("validation", {}).get("exit") != 0
+    if no_work and ("child_start" in saved or needs_validation and not saved.get("review_round")):
+        return f"Commit the implementation with ab-work, then validate it with {validate}"
+    if blockers and config.workflow.review.policy == "off":
+        if needs_validation:
+            return f"Validate this head with {validate}"
+        return f"Ask the user to accept this integrated head before agent-box workflow approve {task.id} --reason TEXT"
     final = final_review_status(config.workflow.review, saved)
-    cloud = (not merged_recovery and not saved.get("carried") and not (final and human_accepted(saved))
+    cloud = (review["required"] and config.workflow.review.policy != "off" and not merged_recovery
              and cloud_opening_round(config, task, parent, final))
     if blockers and pending_round:
         # Relaunching review on any route, including a cloud request after a native
@@ -1715,15 +1790,20 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
             # A cloud round changes state only when polled.
             return f"Poll the open pull request review with agent-box workflow review {task.id}"
         return "Wait for the open review round of this head and record its answer; see review.pending_round"
+    findings = review["independent_verdict"] in ("NEEDS_WORK", "INCONCLUSIVE") and not review["human_accepted"]
+    if blockers or findings:
+        if stop := review_budget_stop(task, review["budget"]):
+            return stop
+        if findings:
+            return (f"Fix or answer the {review['independent_verdict']} findings before another round. "
+                    f"Read agent-box workflow review-result {task.id}")
     if blockers and not cloud:
-        review = f"agent-box workflow review {task.id} [--native]"
+        review_command = f"agent-box workflow review {task.id} [--native]"
         route = "choose the backend from execution.reviewer, for_this_session when present"
-        if needs_validation and config.workflow.review.policy != "off":
-            return (f"Run {validate} and {review} concurrently on this committed head. "
-                    f"Use ab-review to {route}")
         if needs_validation:
-            return f"Validate this head with {validate}"
-        return f"Obtain acceptance for this head with ab-review: {review}; {route}"
+            return (f"Run {validate} and {review_command} concurrently on this committed head. "
+                    f"Use ab-review to {route}")
+        return f"Obtain acceptance for this head with ab-review: {review_command}; {route}"
     if needs_validation:
         return f"Validate this head with {validate}"
     if task.id != parent.id:
@@ -1924,6 +2004,8 @@ def _inspect(root, binding, adapter, task, config, authors):
     if diff_problem:
         unavailable.append(diff_problem)
     review_state = read_review_state(root, binding, task)
+    response = pending_response(root, binding, task, review_state)
+    recovery = reconcile_command(task, response["round"]) if response else None
     review = {"policy": config.workflow.review.policy,
               "route": review_route(config, task, parent),
               "budget": review_budget_summary(review_state, config.workflow.review.max_rounds),
@@ -1931,12 +2013,14 @@ def _inspect(root, binding, adapter, task, config, authors):
               "incremental": config.workflow.review.incremental,
               "files": None, "lines": None, "required": None, "reasons": [],
               "independent_verdict": None, "human_accepted": None, "delta": None}
+    if review_state.get("abandoned_round"):
+        review["abandoned_round"] = review_state["abandoned_round"]
     if review_state.get("results"):
         latest = review_state["results"][-1]
         review["last_result"] = {key: latest[key] for key in ("round", "status", "changes", "reason")}
         if latest.get("focused"):
             review["last_result"]["focused"] = latest["focused"]
-        review["result_command"] = f"agent-box workflow review-result {task.id} --round={latest['round']}"
+        review["result_command"] = recovery or f"agent-box workflow review-result {task.id} --round={latest['round']}"
     if status := managed_round_status(root, task, review_state):
         review["pending_round"] = {"round": review_state["pending"], "backend": "managed", "status": status}
     elif review_state.get("pending_backend") in ("native", "cloud") and not any(
@@ -1987,7 +2071,15 @@ def _inspect(root, binding, adapter, task, config, authors):
               else not isolates_start(root, task, config) and any(not line.startswith("?? ") for line in changes)):
             # Begin carries untracked files into a new branch and leaves a sibling's managed
             # checkout untouched; only tracked edits in a checkout it would switch block a start.
-            next_step = f"Commit intended changes or preserve unrelated work outside the working tree, then rerun agent-box workflow inspect {task.id}"
+            if expected == branch and expected and (recovery or review.get("pending_round")):
+                committed = committed_scope(root, review_base(root, config, task, parent, info, base))
+                open_round_for_scope(review, review_state, committed)
+            else:
+                committed = None
+            if recovery and committed and review_state.get("pending_scope") == committed:
+                next_step = f"Preserve working tree changes outside this checkout, then run {recovery}"
+            else:
+                next_step = f"Commit intended changes or preserve unrelated work outside the working tree, then rerun agent-box workflow inspect {task.id}"
         elif not info["branch"] or not expected:
             if "Backlog" in (task.state, parent.state):
                 next_step = f"Use ab-plan or ab-interview to prepare any Backlog task or parent and mark it Ready before agent-box workflow begin {task.id}"
@@ -2045,9 +2137,11 @@ def _inspect(root, binding, adapter, task, config, authors):
                saved.get("base_head") == head and task.state not in ("In review", "Done") and not observed_work)
     result.update(scope=fingerprint, validation=saved.get("validation"),
                   next_step=recorded_step(
-                      task, parent, config, saved, blockers,
+                      task, parent, config, saved, blockers, review,
                       merged_recovery=merged_recovery, no_work=no_work,
                       pending_round=open_round_for_scope(review, review_state, fingerprint)))
+    if recovery and review_state.get("pending_scope") == fingerprint and "Done" not in (task.state, parent.state):
+        result["next_step"] = recovery
     if "next_step" in result["plan_sync"]:
         result["next_step"] = result["plan_sync"]["next_step"]
     if mismatch and "Done" not in (task.state, parent.state):
@@ -2216,7 +2310,17 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             failures.append({"provider": candidate["provider"],
                              **({"api_provider": candidate["api_provider"]} if candidate.get("api_provider") else {}),
                              "category": exc.category, **exc.diagnostic})
-            if prework_only and not exc.before_work and exc.category != "interrupted":
+            if role == "sync" and (artifact := failures[-1].pop("artifact", None)):
+                failures[-1]["diagnostic"] = str(private_path(artifact))
+            if exc.category == "interrupted":
+                failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
+                raise failure(
+                    f"Managed {role} was interrupted by a signal; no provider fallback runs"
+                    + ("; reconcile files and task progress before retrying" if role == "worker" else ""),
+                    failures) from None
+            if role == "reviewer" and exc.category == "invalid-report":
+                failures[-1]["stage"] = exc.stage
+            if prework_only and not exc.before_work:
                 # Even read-only retries need positive evidence of rejection
                 # before a Freehand assignment can change providers.
                 failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
@@ -2227,14 +2331,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if exc.category in REVIEW_UNAVAILABLE:
                     continue
                 if exc.category == "invalid-report" and exc.stage == "verdict":
-                    failures[-1]["stage"] = exc.stage
                     continue
-            if exc.category == "interrupted":
-                failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
-                raise failure(
-                    f"Managed {role} was interrupted by a signal; no provider fallback runs"
-                    + ("; reconcile files and task progress before retrying" if role == "worker" else ""),
-                    failures) from None
             # Scope applies to the assignment, even when only a backup needs the tool server.
             retryable = exc.category in ("unavailable", "model-unavailable", "authentication", "quota")
             before_work = exc.before_work
@@ -2864,6 +2961,7 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         else:
             originals += "The delta shows the base changes in overlapping files. Check the combined code at head."
     prompt = (
+        f"Read the task checkout at `{root}`. "
         "If mcp__scope__inspect_path is available, your ONLY tools are mcp__scope__inspect_path and "
         "mcp__scope__history. Do not use built-ins. After a request hint or CLI refusal, correct the scoped read. "
         "Ignore the CLI working directory. List the project with inspect_path(entry='.'). "
@@ -3294,7 +3392,15 @@ def _recover_integrated_head(root, config, task, result):
     try:
         if task.parent:
             target = result["parent_branch"]
-        elif config.workflow.merge_mode == "local":
+            parent = gw.local_branch_head(root, target, required=False) if target else None
+            saved = read_evidence(root, task)
+            head = saved.get("head")
+            if (parent and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
+                    and saved.get("validation", {}).get("exit") == 0
+                    and gw._has_commit(root, head) and gw._is_ancestor(root, head, parent)):
+                return head
+            return parent
+        if config.workflow.merge_mode == "local":
             target = gw.tracking_base(root, allow_missing=True)
             local = gw.local_branch_head(root, target, required=False) if target else None
             branches = gw.task_branches(root, task.id) if target else []
@@ -3319,7 +3425,7 @@ def _recover_integrated_head(root, config, task, result):
                 return None
             from .github_workflow import merged_task_head
             return merged_task_head(root, task)
-        return gw.local_branch_head(root, target, required=False) if target else None
+
     except (AgentBoxError, OSError, subprocess.TimeoutExpired):
         return None
 
@@ -3474,15 +3580,14 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             raise AgentBoxError(f"Run agent-box workflow validate {shlex.quote(task.id)} -- COMMAND ARGS before completion")
         saved.update(review_changes(root, config, task, tasks, saved))
         final = final_review_status(config.workflow.review, saved)
-        route = (base == info["base"] and not saved.get("carried") and not (final and human_accepted(saved))
+        files, lines = diff_stats(root, base, config.workflow.review)
+        reasons = review_blockers(config.workflow.review, tasks, files, lines, saved,
+                                  integrated=integrated_parent(root, task, parent, base))
+        route = (bool(reasons) and config.workflow.review.policy != "off" and base == info["base"]
                  and cloud_opening_round(config, task, parent, final))
         # The opening bot needs a PR. A local final round can gate this transition.
-        if not route:
-            files, lines = diff_stats(root, base, config.workflow.review)
-            reasons = review_blockers(config.workflow.review, tasks, files, lines, saved,
-                                      integrated=integrated_parent(root, task, parent, base))
-            if reasons:
-                raise AgentBoxError("; ".join(reasons))
+        if reasons and not route:
+            raise AgentBoxError("; ".join(reasons))
         adapter.set_state(task, "In review")
         return {"task": task.id, "state": "In review", "next": landing_step(config, task, route)}
 
@@ -3658,7 +3763,7 @@ def native_list_limitation(role, models):
     return None
 
 
-def execution(config, role, tier, task_id, authors=None, *, provider=None):
+def execution(config, role, tier, task_id, authors=None, *, provider=None, brief=None, event="manual"):
     """How the coordinator launches a configured role.
 
     An empty reviewer list requires an independent native reviewer; other
@@ -3729,8 +3834,10 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None):
             **({"for_this_session": "balanced" if launch_decides else "native" if provider in native else "managed"}
                if provider else {}),
             "managed": (f"agent-box workflow review {task_id}{named}" if role == "reviewer" else
-                        f"agent-box workflow sync {task_id} --output reference" if role == "sync" else
-                        f"agent-box workflow delegate {task_id} --role {role} --brief FILE --output reference")}
+                        f"agent-box workflow sync {task_id} --output reference"
+                        + (f" --event {event}" if event != "manual" else "") if role == "sync" else
+                        f"agent-box workflow delegate {task_id} --role {role} --brief {shlex.quote(brief or 'FILE')} "
+                        "--output reference")}
 
 
 SESSION_PROVIDER_HELP = ("Session CLI for --native (auto-detected when omitted). "
@@ -3795,7 +3902,7 @@ def require_native_reserve(config, route, candidate):
                             f"{config.reserve_percent}% usage reserve; run {route['managed']}")
 
 
-def launch_native_route(config, role, tier, task_id, selected, authors=None):
+def launch_native_route(config, role, tier, task_id, selected, authors=None, *, brief=None, event="manual"):
     """Hand the launch-time pick to the session's profile when it runs exactly that candidate.
 
     Balancing and reserve filtering both choose at launch, so a pick of the
@@ -3813,7 +3920,7 @@ def launch_native_route(config, role, tier, task_id, selected, authors=None):
     profile = native_profile(config, role, tier, selected)
     if not profile:
         return None
-    route = execution(config, role, tier, task_id, authors)
+    route = execution(config, role, tier, task_id, authors, brief=brief, event=event)
     route.pop("native_limitation", None)
     return {**route, **selected, "native": {selected["provider"]: profile}, "for_this_session": "native"}
 
@@ -3877,12 +3984,12 @@ def delegate(args, root, binding, adapter, config):
     task = adapter.get(args.task)
     binding.require_task_projects(adapter, [task])
     checkout = task_checkout(root, task)
-    with checkout_context(checkout):
-        result = _delegate(args, checkout, binding, adapter, config, task)
+    with checkout_context(checkout), contextlib.ExitStack() as slots:
+        result = _delegate(args, checkout, slots, adapter, config, task)
     return report_checkout(result, checkout, root)
 
 
-def _delegate(args, root, binding, adapter, config, task):
+def _delegate(args, root, slots, adapter, config, task):
     tier = config.workflow.effective_tier(task.tier) if args.role == "worker" else None
     path, models = config.workflow.models_for(args.role, tier)
     if args.model is None and delegation_off(config.workflow, args.role, path):
@@ -3907,10 +4014,23 @@ def _delegate(args, root, binding, adapter, config, task):
         branch = current.get("branch") or info["branch"]
         if gw.current_branch(root) != branch:
             raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before delegating a worker")
+    if args.model is None and not models:
+        raise AgentBoxError(f"{path} is empty, so the coordinator does this {args.role} work itself in its own "
+                            f"session; configure candidates there to delegate it")
+    if args.role == "scout":
+        slot = scout_slot(root, config.workflow.scout.limit)
+    else:
+        slot = lock(root, "work", handoff=True, operation="delegate worker", work_task=task.id)
+    work_fds = slots.enter_context(slot)
+    scout_fds = work_fds if args.role == "scout" else ()
+    if args.model is not None:
+        models = parse_spec("--model", args.model)
+    if not native and args.role == "worker" and not writes and native_list_limitation("worker", models):
+        raise AgentBoxError("Supply --write-path PATH for each file or subtree assigned to a scoped worker")
     if args.model is not None:
         # Keep this pin out of subsequent launches and the configured text-summary scout route.
         launch_config = copy.deepcopy(config)
-        launch_config.workflow.pins[args.role] = parse_spec("--model", args.model)
+        launch_config.workflow.pins[args.role] = models
         managed = shlex.join(["agent-box", "workflow", "delegate", args.task, "--role", args.role,
                               "--brief", args.brief, "--model", args.model, "--managed", "--output", args.output,
                               *(f"--write-path={p}" for p in writes)])
@@ -3921,9 +4041,7 @@ def _delegate(args, root, binding, adapter, config, task):
         if native and not route:
             raise AgentBoxError(f"--model {args.model} matches no installed native profile of this session "
                                 f"for the {args.role}; run {managed}")
-    elif not models:
-        raise AgentBoxError(f"{path} is empty, so the coordinator does this {args.role} work itself in its own "
-                            f"session; configure candidates there to delegate it")
+
     guidance = repository_instructions(root, config.workflow, config=config)
     checkout = str(root) if managed_storage_key(root) is not None else None
     assignment_scope = ""
@@ -3935,16 +4053,15 @@ def _delegate(args, root, binding, adapter, config, task):
     fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + assignment_scope
     from . import text_delivery
     text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
+    text_delivery.prepare(config)
     if native and args.model is None:
-        route = execution(config, args.role, tier, task.id)
+        route = execution(config, args.role, tier, task.id, brief=args.brief)
         native_provider(route, args.provider)
         require_native_reserve(config.workflow, route, models[0])
     elif args.model is None:
         selected = candidates(config, args.role, tier)
-        route = None if args.managed or writes else launch_native_route(config, args.role, tier, task.id, selected)
-    if not route and args.role == "worker" and not writes and (selected.get("scope_required") or any(
-            item["provider"] in SCOPED_PROVIDERS for item in [selected, *selected["fallbacks"]])):
-        raise AgentBoxError("Supply --write-path PATH for each file or subtree assigned to a scoped worker")
+        route = None if args.managed or writes else launch_native_route(
+            config, args.role, tier, task.id, selected, brief=args.brief)
     assignment = {"writes": writes}
     overhead = 0
     if not route:
@@ -3952,24 +4069,17 @@ def _delegate(args, root, binding, adapter, config, task):
         overhead = prompt_overhead([selected, *selected["fallbacks"]])
     from .text_summary import compact
     brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
+                                   scout_fds=scout_fds,
                                    budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead)
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
     prompt += assignment_scope
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment", suggest_cut=True)
-    text_delivery.prepare(config)
-    if args.role == "scout":
-        slot = scout_slot(root, config.workflow.scout.limit)
-    else:
-        slot = lock(root, "work", handoff=True, operation="delegate worker", work_task=task.id)
     if route:
         issuer = None
         if "mcode" in route["native"]:
             from . import mcode_scout
             issuer = mcode_scout.handoff_issuer(config, root)
-        # Refuse issuance while the managed slot is busy. The coordinator
-        # controls native lifetime, including whether a child starts at all.
-        with slot:
-            artifact = text_delivery.publish(prompt, config, issuer=issuer)
+        artifact = text_delivery.publish(prompt, config, issuer=issuer)
         handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
                    "launch": "native", "profile": next(iter(route["native"].values())),
                    "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result"}
@@ -3987,11 +4097,11 @@ def _delegate(args, root, binding, adapter, config, task):
     from .role_tools import worker_runtime
     with contextlib.ExitStack() as delivery:
         try:
-            with slot as work_fds:
-                if args.role == "worker":
-                    delivery.enter_context(worker_runtime(root))
-                output = execute(config.workflow, selected, args.role, root, prompt, assignment=assignment,
-                                 work_fds=work_fds)
+            if args.role == "worker":
+                delivery.enter_context(worker_runtime(root))
+            output = execute(config.workflow, selected, args.role, root, prompt, assignment=assignment,
+                             work_fds=work_fds)
+            slots.close()
         except ProviderFailures as exc:
             exc.failures = [diagnostic_path(item) for item in exc.failures]
             raise
@@ -4125,15 +4235,23 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             review_results.require_writable_receipts(WORKFLOW_STATE, root)
         return current
 
+    retry_options = ["--brief", args.brief] if args.brief else []
+    if args.whole_diff:
+        retry_options.append("--whole-diff")
+
+    def retry_route(route):
+        if retry_options and "managed" in route:
+            return {**route, "managed": route["managed"] + " " + shlex.join(retry_options)}
+        return route
+
     def open_native(route, expected, unpinned_profile=None):
-        retry_options = ["--brief", args.brief] if args.brief else []
-        if args.whole_diff:
-            retry_options.append("--whole-diff")
-        managed_retry = route["managed"] + " " + shlex.join([*retry_options, "--managed"]) if expected else None
-        with lock(root, "review", task=task.id):
+        managed_retry = retry_route(route)["managed"] + " --managed" if expected else None
+        # Launch-time selection already holds the execution lock.
+        with lock(root, "review", task=task.id) if args.native else contextlib.nullcontext():
             saved = round_evidence()
             require_review_budget(task, read_review_budget(root, binding, task, limit))
-            prepare(config)
+            if args.native:
+                prepare(config)
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
             prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
             try:
@@ -4191,21 +4309,24 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 raise AgentBoxError(limitation)
             return open_native(route, None, route.get("native", {}).get(provider))
 
-        provider = native_provider(route, args.provider)
+        retry = retry_route(route)
+        provider = native_provider(retry, args.provider)
         profile = route["native"][provider]
         first = final_reviewer or config.workflow.models_for("reviewer", tier, authors or ())[1][0]
         if profile == PROJECT_REVIEWER_PROFILE and (first["model"], first["effort"]) not in supported_spawns:
             raise AgentBoxError("Pass --project-native MODEL EFFORT for the opening candidate only if "
-                                f"the Codex tool supports the pair; otherwise run {route['managed']} --managed")
-        require_native_reserve(config.workflow, route, first)
+                                f"the Codex tool supports the pair; otherwise run {retry['managed']} --managed")
+        require_native_reserve(config.workflow, retry, first)
         expected = {"provider": provider, "model": first["model"], "effort": first["effort"],
                     "profile": profile}
         return open_native(route, expected)
     if not args.managed and cloud_opening_round(config, task, parent, final) and base == gw.default_base(root):
         prepare(config)
         from .github_review import review as in_pull_request
+        retry = shlex.join(["agent-box", "workflow", "review", task.id, *retry_options,
+                            *(["--author", *args.author] if args.author else [])])
         result = in_pull_request(root, binding, adapter, config, task, parent, tasks, base, fingerprint,
-                                 identity, brief, review_context, whole_diff=args.whole_diff)
+                                 identity, brief, review_context, whole_diff=args.whole_diff, retry=retry)
         if result.get("fallback") == "local":
             # Approval belongs to the coordinator. Explicit local flags prevent another bot poll.
             _, models = config.workflow.models_for("reviewer", tier)
@@ -4217,7 +4338,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             if models and args.author:
                 command.extend(["--author", *args.author])
             elif models and authors_missing(config, None):
-                result["next"] += f" Append {AUTHOR_FORM}."
+                command.extend(["--author", "unknown"])
+                result["next"] += " Replace --author unknown with the code authors' vendors when known."
             result["local_command"] = shlex.join(command)
         return result
     path, models = config.workflow.models_for("reviewer", tier)
@@ -4225,13 +4347,13 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         if (session := session_provider()) in SCOPED_PROVIDERS:
             cli = MANAGED_SESSION_LABELS[session]
             raise AgentBoxError(f"Configure a managed reviewer in {path} for {cli} sessions")
-        raise AgentBoxError(f"No reviewer candidates in {path}; configure them, or review natively with "
-                            f"workflow review {task.id} --native")
+        retry = shlex.join(["workflow", "review", task.id, "--native", *retry_options])
+        raise AgentBoxError(f"No reviewer candidates in {path}; configure them, or review natively with {retry}")
     authors = author_vendors(config, getattr(args, "author", None))
     if not final_reviewer and authors_missing(config, authors):
-        mode = " --managed" if args.managed else ""
+        retry = shlex.join(["workflow", "review", task.id, *(["--managed"] if args.managed else []), *retry_options])
         raise AgentBoxError(f"workflow.review.other_vendor_first orders reviewers by the code's authors; "
-                            f"rerun workflow review {task.id}{mode} {AUTHOR_FORM}")
+                            f"rerun {retry} {AUTHOR_FORM}")
     require_review_budget(task, read_review_budget(root, binding, task, limit))
     selection = {"final_reviewer": final_reviewer} if final_reviewer else {}
     if args.round is not None:
@@ -4239,19 +4361,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         if not unavailable:
             raise AgentBoxError("The native reviewer list changed. Inspect the current review route")
         selection["unavailable_reviewer"] = unavailable
-    selected = candidates(config, "reviewer", tier, authors=authors or (), **selection)
-    route = None
-    if not args.managed:
-        route = (final_execution(config, task, final_reviewer) if final_reviewer else
-                 launch_native_route(config, "reviewer", tier, task.id, selected, authors))
-    profile = route["native"].get(selected["provider"]) if route else None
-    if profile and (profile != PROJECT_REVIEWER_PROFILE or (selected["model"], selected["effort"]) in supported_spawns):
-        expected = {key: selected[key] for key in ("provider", "model", "effort")}
-        expected["profile"] = profile
-        return open_native(route, expected)
     from .runtime import agent_proxy_environment
-    agent_proxy_environment(config, os.environ)
-    selected, preflight_failures = managed_review_route(selected)
     output = None
     manifest_sha256 = None
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
@@ -4267,8 +4377,24 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
 
     try:
         with lock(root, "review", task=task.id) as review_fds:
-            saved = round_evidence()
+            round_evidence()
             prepare(config)
+            if args.managed:
+                agent_proxy_environment(config, os.environ)
+            selected = candidates(config, "reviewer", tier, authors=authors or (), **selection)
+            route = None
+            if not args.managed:
+                route = (final_execution(config, task, final_reviewer) if final_reviewer else
+                         launch_native_route(config, "reviewer", tier, task.id, selected, authors))
+            profile = route["native"].get(selected["provider"]) if route else None
+            if profile and (profile != PROJECT_REVIEWER_PROFILE or (selected["model"], selected["effort"]) in supported_spawns):
+                expected = {key: selected[key] for key in ("provider", "model", "effort")}
+                expected["profile"] = profile
+                return open_native(route, expected)
+            if not args.managed:
+                agent_proxy_environment(config, os.environ)
+            selected, preflight_failures = managed_review_route(selected)
+            saved = round_evidence()
             prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
             required_reads = {}
             assignment = {"review_head": saved["head"], "required_reads": required_reads}
@@ -4289,10 +4415,17 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                         assignment=assignment, work_fds=review_fds,
                         read_paths=[package_path], on_completed=completed,
                         streams=lambda: review_results.stream_run(WORKFLOW_STATE, root, task.id, round_id)))
+            except KeyboardInterrupt:
+                if output is None:
+                    end_unanswered_review(root, binding, task, round_id, invalid_answer=False, abandoned=True)
+                raise
             except ProviderFailures as exc:
-                invalid_answer = any(item["category"] == "invalid-report" and item.get("stage") == "verdict"
-                                     for item in exc.failures)
-                failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=invalid_answer)
+                interrupted = any(item["category"] == "interrupted" for item in exc.failures)
+                invalid_answer = not interrupted and any(
+                    item["category"] == "invalid-report" and item.get("stage") in ("verdict", "evidence")
+                    for item in exc.failures)
+                failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=invalid_answer,
+                                                 abandoned=interrupted)
                 status = (f"failure {failures} of {REVIEW_FAILURE_LIMIT} in a row" if invalid_answer else
                           f"invalid answer streak unchanged at {failures} of {REVIEW_FAILURE_LIMIT}")
                 raw = review_results.stream_path(WORKFLOW_STATE, root, task.id, round_id)
@@ -4648,7 +4781,13 @@ def _task_command(args, root, binding, config, adapter, task):
     require_current_task_base(root, config, task, parent, info, current)
     tasks = tree(adapter, task)
     base = review_base(root, config, task, parent, info, base)
-    fingerprint = scope(root, base)
+    if args.command == "review":
+        fingerprint = committed_scope(root, base)
+        with review_update_lock(root, task):
+            require_no_saved_response(root, binding, task, read_review_state(root, binding, task), fingerprint)
+        gw.require_clean(root)
+    else:
+        fingerprint = scope(root, base)
     # Refuse an unsupported evidence record before running validation or opening a round.
     evidence(root, task, fingerprint, base)
     if args.command == "validate":

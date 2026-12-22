@@ -92,7 +92,11 @@ class ReviewResultTests(unittest.TestCase):
         offline = self.run_workflow("review-result", "1")
         self.assertEqual(offline["result_path"], result["result_path"])
         self.adapter.get.side_effect = None
+        self.assertEqual(self.run_workflow("inspect", "1")["next_step"], offline["next_step"])
         with patch.object(workflow, "run") as run, patch.object(workflow, "start_review") as reserve:
+            with self.assertRaises(AgentBoxError) as stopped:
+                self.review()
+            self.assertIn(offline["next_step"], str(stopped.exception))
             repeated = self.retry(offline)
             with patch.object(workflow, "save_evidence") as save:
                 self.retry(repeated)
@@ -104,6 +108,18 @@ class ReviewResultTests(unittest.TestCase):
         self.assertNotIn("private tracker error", json.dumps(result))
         self.assertNotIn("private-completed-marker", json.dumps(result))
         self.assertNotIn("private-completed-marker", json.dumps(workflow.read_evidence(self.root, self.task)))
+
+    def test_unavailable_receipt_storage_cannot_trigger_another_review(self):
+        """Losing temporary access to a saved answer does not prove it was pruned."""
+        self.native_round()
+        self.adapter.get.side_effect = [self.task, AgentBoxError("offline")]
+        result = self.native()
+        self.adapter.get.side_effect = None
+        with patch.object(review_results, "read", side_effect=AgentBoxError("storage offline")), \
+             patch.object(workflow, "start_review") as reserve, self.assertRaises(AgentBoxError):
+            self.native_round()
+        reserve.assert_not_called()
+        self.assertEqual(self.retry(result)["review_budget"]["used"], 1)
 
     def test_evidence_write_failure_preserves_all_verdicts_and_recovers_once(self):
         """Failure to accept PASS, findings or uncertainty must not lose the actual response."""
@@ -141,7 +157,7 @@ class ReviewResultTests(unittest.TestCase):
 
     def test_a_native_round_retires_managed_input_after_the_execution_lock_is_released(self):
         """The next round cleans up after a kill, once it can acquire the execution lock."""
-        with patch.object(workflow, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(workflow, "run", side_effect=SystemExit), self.assertRaises(SystemExit):
             with patch.object(workflow, "cleanup_delegation_input"):
                 self.review()
         state = workflow.read_review_state(self.root, BINDING, self.task)
@@ -186,6 +202,24 @@ class ReviewResultTests(unittest.TestCase):
             return report
         with patch.object(workflow, "run", side_effect=provider):
             self.assertEqual(self.review()["reconciliation"]["status"], "applied")
+
+    def test_receipt_recovery_racing_the_writer_counts_the_answer_once(self):
+        """A receipt becomes visible before its writer can take the budget lock."""
+        save = review_results.save
+
+        def publish(*args):
+            receipt = save(*args)
+            recovered = self.run_workflow("review-result", "1")
+            self.assertEqual(recovered["reconciliation"]["status"], "saved")
+            self.assertEqual(recovered["review_budget"]["used"], 1)
+            return receipt
+
+        with patch.object(review_results, "save", side_effect=publish), \
+             patch.object(workflow, "run", return_value=self.response()) as run:
+            result = self.review()
+        run.assert_called_once()
+        self.assertEqual(result["reconciliation"]["status"], "applied")
+        self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task)["used"], 1)
 
     def test_tampered_input_retains_response_without_accepting_or_deleting_replacement(self):
         """Canonical-input corruption is distinct from provider failure and scope drift."""
@@ -260,6 +294,19 @@ class ReviewResultTests(unittest.TestCase):
         with patch.object(review_results, "MAX_TOTAL_BYTES", 30):
             review_results.stream_run(workflow.WORKFLOW_STATE, self.root, "1", "round")
         self.assertEqual((old.exists(), newer.exists()), (False, True))
+
+    def test_discarded_run_does_not_evict_a_smaller_older_capture(self):
+        """An oversize capture costs no retention space once deleted."""
+        state = workflow.WORKFLOW_STATE
+        old = review_results.stream_run(state, self.root, "1", "small")
+        (old / "stdout").write_bytes(b"x")
+        os.utime(old, (old.stat().st_mtime - 60,) * 2)
+        large = review_results.stream_run(state, self.root, "1", "big")
+        (large / "stdout").write_bytes(b"x" * 31)
+        with patch.object(review_results, "MAX_TOTAL_BYTES", 30):
+            review_results.stream_run(state, self.root, "1", "new")
+        self.assertFalse(large.exists())
+        self.assertTrue(old.exists())
 
     def test_pending_state_and_active_lock_each_protect_expired_streams(self):
         """An interrupted pending round and a locked execution each survive expiry independently."""
@@ -346,7 +393,12 @@ class ReviewResultTests(unittest.TestCase):
         result = self.native()
         self.assertEqual(result["reconciliation"]["status"], "blocked")
         self.assertEqual(result["reconciliation"]["changes"], ["working_tree"])
+        self.assertIn(result["next_step"], self.run_workflow("inspect", "1")["next_step"])
+        with self.assertRaises(AgentBoxError) as stopped:
+            self.native_round()
+        self.assertIn(result["next_step"], str(stopped.exception))
         untracked.unlink()
+        self.assertEqual(self.run_workflow("inspect", "1")["next_step"], result["next_step"])
         with patch.object(workflow, "run") as run, patch.object(workflow, "start_review") as reserve:
             recovered = self.retry(result)
         self.assertEqual(recovered["reconciliation"]["status"], "applied")
@@ -378,8 +430,12 @@ class ReviewResultTests(unittest.TestCase):
                     self.assertIsNone(result["review_budget"])
                 state = workflow.read_review_state(self.root, BINDING, self.task)
                 self.assertFalse(any(item["round"] == result["round"] for item in state.get("results", [])))
+                inspected = self.run_workflow("inspect", "1")
+                self.assertEqual(inspected["next_step"], result["next_step"])
+                self.assertNotIn("pending_round", inspected["review"])
                 discovered = self.run_workflow("review-result", "1")
                 self.assertEqual(discovered["round"], result["round"])
+                self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task)["used"], state["used"] + 1)
                 with patch.object(workflow, "run") as run, patch.object(workflow, "start_review") as reserve:
                     recovered = self.retry(discovered)
                 self.assertEqual(recovered["reconciliation"]["status"], "applied")

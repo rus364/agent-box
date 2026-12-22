@@ -87,9 +87,9 @@ def _managed_signals():
 
     try:
         if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-                if signum == signal.SIGINT and signal.getsignal(signum) == signal.SIG_IGN:
-                    continue
+            # A background shell may have ignored SIGINT. The detached provider
+            # must still stop when its launcher receives a cancellation signal.
+            for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGTSTP):
                 handlers[signum] = signal.signal(signum, interrupt)
         yield communicate
     except (Interrupted, KeyboardInterrupt):
@@ -1901,11 +1901,11 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             except OSError:
                                 raise ProviderFailure(f"Cannot start {route['provider']} CLI", "unavailable",
                                                       stage="launch") from None
-                            if role == "worker" and work_fds:
-                                note_work_child(process.pid)
                             with _managed_group(process, supervised=freehand), _monitor_provider(
                                     process, stdout, stderr, result, listener, work_fds,
                                     check_stdout=check_stdout, checkpoint=checkpoint, supervised=freehand):
+                                if role == "worker" and work_fds:
+                                    note_work_child(process.pid)
                                 communicate(process, prompt, timeout)
                                 if scoped and reading is not None and not process.returncode:
                                     _finish_delivery(private)
@@ -1949,9 +1949,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         return tracker_attempts is None or key is None or key in tracker_attempts
                     return False
 
-                if reviewer and process.returncode in (
+                if process.returncode in (
                         -signal.SIGHUP, -signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL, 129, 130, 143, 137):
-                    raise ProviderFailure("Reviewer process was interrupted", "interrupted")
+                    raise ProviderFailure(f"Managed {role} process was interrupted", "interrupted")
                 if route["provider"] == "codex":
                     counters = codex_usage(stdout.buffer, scope_tools=scope_tools, write_possible=write_possible)
                     metadata["usage"] = counters["usage"]

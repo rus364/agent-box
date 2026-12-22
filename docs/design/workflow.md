@@ -119,11 +119,11 @@ while existing managed worktrees remain usable.
   the matching directories. The reviewer can retry without losing the run.
   The hint earns no reading credit. Other rounds, existing ungranted entries
   (including dangling links) and private names remain protected.
-  For ordinary paths and tracker tasks outside the read assignment, the
-  server records the refusal and returns its text as a hint. The read delivers
-  no data or evidence credit, so a completed report, verdict or sync outcome
-  stands. A CLI permission refusal can also appear in the diagnostics of a
-  complete answer. Protected or private entries, unauthorized tools or commits,
+  For unassigned paths, including private locations, and tracker tasks
+  outside the read assignment, the server records the refusal and returns
+  only a hint. The read delivers no data or evidence credit, so a completed
+  report, verdict or sync outcome stands. A CLI permission refusal can also appear in the diagnostics of a
+  complete answer. Unauthorized tools or commits,
   damaged evidence, unresolved tracker reads, unexpected Git or I/O errors
   and out-of-scope or unconfirmed writes still prevent acceptance.
   Reviewers can report INCONCLUSIVE when they cannot read required evidence.
@@ -527,6 +527,7 @@ verify the affected tracker text and record recovery with `--reconcile`.
 - **Budget and failures.** `max_rounds` counts received verdicts. Opening a
   round retires prior acceptance without charging either counter. Only a
   round that fails with an invalid review answer increments the streak.
+  A managed verdict without required evidence counts unless it is INCONCLUSIVE.
   A received verdict clears it. Launch errors, unavailability, quota, timeout,
   interruptions and abandoned rounds leave it unchanged. Two invalid rounds
   or exhaustion of the verdict budget require a user decision. Budget state
@@ -631,7 +632,9 @@ records the verdict without provider usage or reviewer wall time.
   or quota failure allows a retry only with a clean tree. Other failures stop
   for reconciliation.
 - A managed reviewer advances immediately within the round on unavailability,
-  quota, timeout or interruption, including after read-only work begins.
+  quota or timeout, including after read-only work begins. Cancellation
+  stops the provider group and the candidate chain. A handled review stop
+  clears the reservation and leaves the abandoned round available for diagnosis.
   Each fallback starts with the original assignment and evidence grants.
   An invalid answer also permits fallback after any eligible repair.
   Authentication keeps the route's existing retry checks. Unknown errors,
@@ -796,7 +799,9 @@ records the verdict without provider usage or reviewer wall time.
   Progress checklist lines are not findings. Missing base evidence fails
   the answer. Zero or multiple verdict lines trigger one follow-up referencing
   the original answer and both commits. The reservation prevents duplicate
-  posts while the comment is absent from the listing. A repair must answer
+  posts while the comment is absent from the listing. A failed post releases
+  the reservation for retry. A timeout keeps it because publication is uncertain.
+  A repair must answer
   the same scope after that follow-up.
 - **Codex's answer**: a COMMENTED review bound to the commit with priority
   badges (P0 → CRITICAL … P3 → LOW), otherwise a comment naming the reviewed
@@ -824,8 +829,11 @@ records the verdict without provider usage or reviewer wall time.
   current limit. Applied rounds never apply twice;
   changed code, a moved base or a newer round keep the answer but cannot accept
   work, even after old refs are restored. A missing first budget-index write is
-  recovered by task and round identity after checking the receipt's `.seal`; an
-  unavailable budget stays unknown and blocks application. A receipt is
+  recovered by task and round identity after checking the receipt's `.seal`.
+  Inspection previews that recovery. A result lookup persists the index and
+  counts the verdict once. A new review of the same scope points to
+  reconciliation until application completes. An unavailable budget stays
+  unknown and blocks application. A receipt is
   operational evidence, not an unforgeable credential.
 - Receipts live in `WORKFLOW_STATE/families/<family>/review-results`
   (directories 0700, files 0400), at most 20 per family, 32 MiB total,

@@ -340,9 +340,10 @@ def describe(root, task, scope, config):
               "execution": execution(config, "sync", config.workflow.effective_tier(task.tier), task.id),
               "command": f"agent-box workflow sync {task.id}", "last_result": prior}
     prior = prior or {}
-    if prior.get("status") == "REQUIRED":
+    event = prior.get("event", "manual")
+    if prior.get("status") == "REQUIRED" and not _disabled_event_reason(config.workflow.sync, event):
         result["next_step"] = (f"Run plan sync through ab-sync: agent-box workflow sync {task.id} "
-                               f"--event {prior.get('event', 'manual')}; do this before starting affected work")
+                               f"--event {event}; do this before starting affected work")
     elif prior.get("status") in PENDING:
         result["next_step"] = (f"Reconcile plan sync through ab-sync: stop or await the sync agent, reread live tasks, "
                                f"then agent-box workflow sync {task.id} --reconcile FILE; "
@@ -428,7 +429,7 @@ def schedule(root, binding, adapter, config, task, event, *, head=None, recover_
             head = workflow.gw.head_sha(root)
         result = {"status": "REQUIRED", "task": task.id, "head": head, "event": event,
                   "command": f"agent-box workflow sync {task.id} --event {event}",
-                  "execution": workflow.execution(config, "sync", config.workflow.effective_tier(task.tier), task.id)}
+                  "execution": workflow.execution(config, "sync", config.workflow.effective_tier(task.tier), task.id, event=event)}
         replaces_queue = _can_replace_request(root, head, queued)
         # Do not hide an interrupted run behind a new automatic request. Queue it
         # instead: the running sync started before this event and may not cover it.
@@ -631,7 +632,10 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if not result or result.get("status") != "NATIVE":
             raise AgentBoxError("No pending native sync assignment")
         if workflow.gw.head_sha(root) not in (result["head"], result.get("checkout_head", result["head"])):
-            raise AgentBoxError("Repository head changed during plan sync; inspect tasks before retrying")
+            raise AgentBoxError(
+                f"Repository head changed during plan sync. Submit --result from the dispatch checkout at "
+                f"{result.get('checkout_head', result['head'])} or the recorded commit {result['head']}. "
+                f"Otherwise verify affected tasks and journals, then run agent-box workflow sync {task.id} --reconcile FILE")
         result["backend"] = "native"
         complete(root, task, scope, config, result, Path(result_file).read_text())
         return checked_result(result, config)
@@ -690,12 +694,12 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                             f"then workflow sync {task.id} --reconcile FILE before retrying")
     # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
     if native:
-        route = workflow.execution(config, "sync", tier, task.id)
+        route = workflow.execution(config, "sync", tier, task.id, event=event)
         workflow.native_provider(route, provider)
         workflow.require_native_reserve(config.workflow, route, models[0])
     else:
         selected = workflow.candidates(config, "sync", tier)
-        route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected)
+        route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected, event=event)
     result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
               "backend": "native" if route else "managed"}
     assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
@@ -776,7 +780,11 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             result.update(status="REQUIRED", reason=exc.message)
             if exc.failures:
                 result["failures"] = exc.failures
-            finish_delivery(root, task, scope, config, result)
+            if any(item["category"] == "interrupted" for item in exc.failures):
+                # Keep a last capture, but cancellation also rules out a paid summary.
+                _save_required(root, task, scope, result)
+            else:
+                finish_delivery(root, task, scope, config, result)
             raise
         result.update(status="ERROR", reason=str(exc))
         # Even a rejected outcome can contain evidence of writes to reconcile.

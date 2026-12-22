@@ -850,6 +850,8 @@ class ReviewWorkflowTests(WorkflowCase):
         with routing_session(None), patch.object(workflow, "candidates", side_effect=AssertionError("selection consumed")):
             with self.assertRaisesRegex(AgentBoxError, "run agent-box workflow review 1$"):
                 self.native_round()
+            with self.assertRaisesRegex(AgentBoxError, f"run agent-box workflow review 1 --brief {self.review_brief}$"):
+                self.native_round("--brief", str(self.review_brief))
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
         self.assertEqual(self.budget()["used"], 0)
 
@@ -2007,6 +2009,9 @@ class ReviewWorkflowTests(WorkflowCase):
         reconcile = workflow.review_result
 
         def after_execution(*args, **kwargs):
+            with self.assertRaisesRegex(AgentBoxError, "review-result .*--reconcile"):
+                self.native_round()
+            gw.git(self.root, "commit", "--allow-empty", "-m", "new scope")
             self.native_round()
             return reconcile(*args, **kwargs)
 
@@ -2089,6 +2094,18 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertFalse((workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs").exists())
         self.assertFalse((workflow.WORKFLOW_STATE / "texts").exists())
 
+    def test_managed_selection_cannot_review_an_obsolete_head(self):
+        """Preflight before selection does not replace the check after a slow usage refresh."""
+        def select(*args, **kwargs):
+            gw.git(self.root, "commit", "--allow-empty", "-m", "Move during selection")
+            return selected_route(None, "reviewer", 1)
+
+        with patch.object(workflow, "candidates", side_effect=select), patch.object(workflow, "run") as run, \
+             self.assertRaisesRegex(AgentBoxError, "Code or base changed before review"):
+            self.run_workflow("review", "1", "--managed")
+        run.assert_not_called()
+        self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
+
     def test_known_managed_launch_refusals_precede_the_round(self):
         """Local constraints observed before launch neither open a round nor count as failures."""
         for cause in ("unavailable", "unsupported", "busy"):
@@ -2103,6 +2120,7 @@ class ReviewWorkflowTests(WorkflowCase):
                         self.run_workflow("review", "1", "--managed")
                 elif cause == "busy":
                     with workflow_state.lock(self.root, "review", task=self.task.id), \
+                         patch.object(workflow, "candidates", side_effect=AssertionError("selection consumed")), \
                          self.assertRaisesRegex(AgentBoxError, "Another local review"):
                         self.run_workflow("review", "1", "--managed")
                 else:
@@ -2170,7 +2188,7 @@ class ReviewWorkflowTests(WorkflowCase):
         """Launcher loss leaves no evidence of a reviewer error and cannot spend the budget."""
         with patch.object(workflow, "run", return_value=answer()):
             self.run_workflow("review", "1", "--managed")
-        with patch.object(workflow, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(workflow, "run", side_effect=SystemExit), self.assertRaises(SystemExit):
             self.run_workflow("review", "1", "--managed")
         state = workflow.read_review_state(self.root, BINDING, self.task)
         self.assertEqual((state["used"], state["failures"]), (1, 0))
@@ -2181,6 +2199,46 @@ class ReviewWorkflowTests(WorkflowCase):
         with workflow_state.lock(self.root, "review", task=self.task.id):
             with self.assertRaisesRegex(AgentBoxError, "still running"):
                 self.run_workflow("review-result", "1", "--round=" + state["pending"])
+
+    def test_interrupted_review_abandons_the_round_without_trying_a_backup(self):
+        """A user stop overrides fallback even after an earlier candidate returned an invalid answer."""
+        selected = selected_route(None, "reviewer", 1)
+        selected["fallbacks"] = [candidate("codex", "other", "high"), candidate("claude", "last", "high")]
+        errors = [provider_runner.VerdictCountError(True),
+                  provider_runner.ProviderFailure("stopped", "interrupted"), answer()]
+        with patch.object(workflow, "candidates", return_value=selected), \
+                patch.object(workflow, "run", side_effect=errors) as run, \
+                self.assertRaisesRegex(workflow.ProviderFailures, "interrupted"):
+            self.run_workflow("review", "1", "--managed")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 0))
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+        self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+        with self.assertRaisesRegex(AgentBoxError, "abandoned"):
+            self.run_workflow("review-result", "1")
+
+    def test_interrupt_between_launches_also_abandons_the_round(self):
+        """Ctrl+C outside the provider's signal guard still ends a live dispatch."""
+        with patch.object(workflow, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_workflow("review", "1", "--managed")
+        self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+        with self.assertRaisesRegex(AgentBoxError, "abandoned"):
+            self.run_workflow("review-result", "1")
+
+    def test_skipping_required_reading_counts_once_without_a_fallback(self):
+        """A verdict without its evidence is an invalid answer, even when it looks well formed."""
+        selected = selected_route(None, "reviewer", 1)
+        selected["fallbacks"] = [candidate("codex", "other", "high")]
+        failure = provider_runner.ProviderFailure("missing pages", "invalid-report", stage="evidence")
+        with patch.object(workflow, "candidates", return_value=selected), \
+                patch.object(workflow, "run", side_effect=failure) as run:
+            for count in (1, 2):
+                with self.assertRaisesRegex(workflow.ProviderFailures, f"failure {count} of 2"):
+                    self.run_workflow("review", "1", "--managed")
+            with self.assertRaisesRegex(AgentBoxError, "review-budget"):
+                self.run_workflow("review", "1", "--managed")
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 2))
 
     def test_provider_fallbacks_run_within_one_round(self):
         """An unavailable first candidate hands the same round to the next one."""

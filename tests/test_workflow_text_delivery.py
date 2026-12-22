@@ -795,8 +795,11 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         commented = f"Verdict: NEEDS_WORK\n{finding}\n<!--\n{coverage}\n-->\nConfirmed."
         kept = f"Verdict: NEEDS_WORK\n{finding}\n{coverage}\nConfirmed."
         with patch.object(workflow, "run", side_effect=[answer(report), omitted]):
-            with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED") as failed:
                 self.run_workflow("review", "1", "--managed")
+        receipt = workflow.read_review_state(self.root, BINDING, self.task)["results"][-1]
+        self.assertIn(receipt["receipt"]["id"] + ".json", str(failed.exception))
+        self.assertIn(f"workflow review-result 1 --round={receipt['round']} --reconcile", str(failed.exception))
         with patch.object(workflow, "run", return_value=commented):
             with self.assertRaisesRegex(AgentBoxError, "TEXT_SUMMARY_FAILED"):
                 self.run_workflow("review-result", "1", "--reconcile")

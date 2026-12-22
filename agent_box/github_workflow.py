@@ -14,12 +14,18 @@ from . import git_workflow as gw
 from .branch_cleanup import _merged_head, after_done, merged_identity
 
 
+class GitHubTimeout(AgentBoxError):
+    """An interrupted wait cannot establish whether GitHub accepted a write."""
+
+
 def gh(root, *args, json_output=False, stdin=None):
     try:
         result = subprocess.run(["gh", *map(str, args)], cwd=root, capture_output=True,
                                 input=stdin, encoding="utf-8", timeout=90)
-    except (OSError, subprocess.TimeoutExpired):
-        raise AgentBoxError("GitHub CLI unavailable or timed out") from None
+    except subprocess.TimeoutExpired:
+        raise GitHubTimeout("GitHub CLI timed out") from None
+    except OSError:
+        raise AgentBoxError("GitHub CLI unavailable") from None
     if result.returncode:
         raise AgentBoxError("GitHub command failed: " + result.stderr.strip()[:1500])
     if json_output:

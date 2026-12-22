@@ -403,6 +403,22 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(result["route"]["provider"], "claude")
         self.assertEqual(workflow.read_evidence(self.root, self.parent)["review"]["verdict"], "PASS")
 
+    def test_unapplied_cloud_answer_offers_reconciliation_instead_of_another_post(self):
+        """A failed evidence write must not turn the same bot answer into a second paid round."""
+        opened = self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_PASS)
+        with patch.object(workflow, "save_evidence", side_effect=OSError("disk full")):
+            saved = self.review()
+        command = f"agent-box workflow review-result 7 --round={opened['round']} --reconcile"
+        self.assertEqual(saved["next_step"], command)
+        self.assertEqual(self.dispatch(["inspect", "7"])["next_step"], command)
+        with self.assertRaises(AgentBoxError) as stopped:
+            self.review()
+        self.assertIn(command, str(stopped.exception))
+        self.assertIsNone(self.published())
+        self.assertEqual(self.dispatch(shlex.split(command)[2:])["review_budget"]["used"], 1)
+
     def test_claude_findings_keep_their_own_severities(self):
         """The reviewer's checklist lines are not findings, and its one finding is."""
         self.review()
@@ -533,6 +549,32 @@ class CloudReviewTests(LandingCase):
         result = self.review()
         self.assertEqual((result["round"], result["verdict"]), (opened["round"], "PASS"))
         self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
+        self.assertIsNone(self.published())
+
+    def test_failed_repair_post_can_be_retried_in_the_same_round(self):
+        """A refused follow-up cannot have started the reviewer's repair turn."""
+        opened = self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."))
+        self.post_error = "comment send failed"
+        with self.assertRaisesRegex(AgentBoxError, "send failed"):
+            self.review()
+        self.post_error = None
+        self.assertEqual(self.review()["round"], opened["round"])
+        self.assertIn("exactly one Verdict:", self.published())
+        self.review()
+        self.assertIsNone(self.published())
+
+    def test_repair_post_timeout_waits_for_a_possibly_accepted_comment(self):
+        """A lost acknowledgement is insufficient evidence to republish a paid request."""
+        from agent_box import github_workflow
+        self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."))
+        with patch.object(github_review, "post_comment", side_effect=github_workflow.GitHubTimeout("timeout")), \
+                self.assertRaisesRegex(AgentBoxError, "timeout"):
+            self.review()
+        self.review()
         self.assertIsNone(self.published())
 
     def test_a_missing_repair_comment_has_its_own_bounded_wait_and_no_second_post(self):
@@ -869,6 +911,21 @@ class CloudReviewTests(LandingCase):
         self.assertEqual((result["route"]["model"], result["verdict"]), ("local-model", "PASS"))
         self.assertEqual((result["review_budget"]["used"], result["review_budget"]["failures"]), (1, 0))
 
+    def test_timeout_command_runs_with_unknown_authors_when_none_were_supplied(self):
+        """A bot poll needs no authors, but an ordered local list does."""
+        settings = self.config.workflow.review
+        settings.wait_seconds = 1
+        settings.models = [candidate("codex", "local-model", "high")]
+        settings.other_vendor_first = True
+        self.review()
+        self.comments.append(self.request_comment(created=when(3600)))
+        command = shlex.split(self.review()["local_command"])
+        with routing_session("claude"), patch.object(workflow.shutil, "which", return_value="/fixture/codex"), \
+                patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())):
+            result = self.review(*command[4:])
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(command[-2:], ["--author", "unknown"])
+
     def test_timeout_with_an_empty_local_list_names_the_independent_native_route(self):
         """An empty list cannot run a managed reviewer and silence cannot become acceptance."""
         self.config.workflow.review.wait_seconds = 1
@@ -957,8 +1014,11 @@ class CloudReviewTests(LandingCase):
     def test_a_request_longer_than_a_comment_is_refused_before_publishing(self):
         """A truncated requirement is a requirement nobody read, so nothing is published."""
         self.parent.description = "x" * github_review.COMMENT_LIMIT
-        with self.assertRaisesRegex(AgentBoxError, "GitHub accepts"):
-            self.review()
+        brief = Path(self.temporary.name) / "reviewer's notes.md"
+        brief.write_text("Check the boundary.")
+        with self.assertRaisesRegex(AgentBoxError, "GitHub accepts") as refused:
+            self.review("--brief", str(brief))
+        self.assertIn(shlex.join(["--brief", str(brief)]), str(refused.exception))
         self.assertIsNone(self.published())
         self.assertIsNone(workflow.read_review_state(self.root, BINDING, self.parent).get("pending"))
 
@@ -1124,6 +1184,12 @@ class CloudRouteTests(LandingCase):
         self.assertEqual(result["state"], "In review")
         self.assertIn("workflow review 7", result["next"])
         self.adapter.set_state.assert_called_once_with(self.parent, "In review")
+
+    def test_cloud_finish_omits_a_review_disabled_by_policy(self):
+        """The landing hint must not send an exempt parent to a skipped bot round."""
+        self.parent.state = "In progress"
+        self.config.workflow.review.policy = "off"
+        self.assertNotIn("workflow review 7", self.dispatch(["finish", "7"])["next"])
 
     def test_a_local_route_still_requires_the_local_verdict_before_review(self):
         """Only a cloud provider moves the parent's final review out of the local round."""

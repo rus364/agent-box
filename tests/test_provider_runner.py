@@ -59,7 +59,8 @@ while size <= target:
     size += tool(index, results[0], "source.txt")
     index += 1
 if mode == "denied":
-    assert results[1]["isError"]
+    assert not results[1].get("isError")
+    assert results[1]["content"][0]["text"] == "File operation is outside the assigned scope"
     tool(index, results[1], "../.git/private-path")
 if mode == "rejection":
     emit(dict(type="turn.failed", error=dict(message="unexpected status 429")))
@@ -93,21 +94,13 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                              "# Worker report\n\nDone.")
             self.assertEqual(diagnostics["usage"]["input_tokens"], 123)
             mode = "denied"
-            with patch.object(runner, "CAPTURE_LIMIT", 8192), self.assertRaises(runner.ProviderFailure) as caught:
-                runner.run(route, "worker", root, "brief", timeout=5)
-            failure = caught.exception
-            self.assertEqual(failure.category, "denied")
-            self.assertEqual(failure.reason, "File operation is outside the assigned scope")
-            self.assertEqual(failure.diagnostic["reason"], failure.reason)
-            self.assertEqual(failure.diagnostic["exit_code"], 0)
-            self.assertFalse(failure.before_work)
-            self.assertEqual(failure.diagnostic["provider_tool_issues"],
-                             [{"category": "operation_failed", "tool": "inspect_path"}])
-            self.assertEqual(failure.diagnostic["tool_diagnostics"],
+            with patch.object(runner, "CAPTURE_LIMIT", 8192):
+                diagnostics = {}
+                self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics, timeout=5),
+                                 "# Worker report\n\nDone.")
+            self.assertEqual(diagnostics["tool_diagnostics"],
                              [{"tool": "inspect_path", "code": "path_outside_scope", "path": "protected path"}])
-            self.assertLess(failure.diagnostic["stdout_bytes"], 8192)
-            self.assertNotIn("private-path", json.dumps(failure.diagnostic))
-            self.assertNotIn("private-path", str(failure))
+            self.assertNotIn("private-path", json.dumps(diagnostics))
             with patch.object(runner, "CAPTURE_LIMIT", 8192):
                 mode = "rejection"
                 with self.assertRaises(runner.ProviderFailure) as rejected:
@@ -423,7 +416,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     checkpoint.assert_not_called()
 
     def test_scoped_worker_keeps_a_finished_report_after_a_refused_read(self):
-        """An outside read is diagnostic only. Protected reads, ungranted tools and writes still deny the run."""
+        """A refused read leaves a diagnostic. Unauthorized tools and refused writes still deny the run."""
         import tomllib
         from agent_box import config, provider_runner as runner, role_tools, workflow
 
@@ -486,7 +479,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             hint = {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}
             for rejection in (
                     None,
-                    ("inspect_path", {"entry": ".git/config"}, "protected path"),
+                    ("save_file", {"entry": ".git/config", "text": "private argument"}, "protected path"),
                     ("history", {}, None),
                     ("save_file", {"entry": outside, "text": "private argument"}, "outside the checkout"),
                     ("edit_file", dict(entry="source.txt", old="source", new="private argument"), "source.txt"),
@@ -1828,7 +1821,7 @@ print(json.dumps(dict(type="turn.completed")))
         completed.assert_called_once_with(self.report)
 
     def test_scoped_codex_reviewer_can_correct_the_required_page_directory(self):
-        """A corrected typo preserves the verdict, but reading another round still denies it."""
+        """A corrected typo or a refused read of another round preserves the verdict and names the refusal."""
         import tomllib
         from agent_box import config, role_tools, text_delivery, workflow_state
 
@@ -1871,9 +1864,10 @@ print(json.dumps(dict(type="turn.completed")))
             sibling.parent.mkdir()
             sibling.write_bytes(data)
             entries[0] = sibling
-            with self.assertRaises(self.r.ProviderFailure) as denied:
-                self.r.run(route, "reviewer", root, "Read the page", read_paths=[current])
-            self.assertEqual(denied.exception.category, "denied")
+            diagnostics = {}
+            self.assertEqual(self.r.run(route, "reviewer", root, "Read the page", read_paths=[current],
+                                        diagnostics=diagnostics), self.report)
+            self.assertEqual([item["code"] for item in diagnostics["tool_diagnostics"]], ["path_outside_scope"])
 
     def test_outage_during_a_scoped_read_stays_a_fallback_reason(self):
         """A provider outage that interrupts a read must let the next reviewer candidate run."""
@@ -2552,7 +2546,9 @@ print(json.dumps(dict(type="turn.completed")))
                 self.assertEqual((failure.category, failure.before_work), (category, False))
                 worker = self.fail_response(response, code=1, route=route, role="worker")
                 self.assertEqual(worker.category, "provider-error")
-        self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM).category, "interrupted")
+        for role in ("worker", "scout", "reviewer", "sync"):
+            with self.subTest(role=role):
+                self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM, role=role).category, "interrupted")
         # An earlier scope refusal outranks the interruption, so the chain stops instead of falling back.
         from agent_box import role_tools
         (self.root / "failed").write_text("")
@@ -2870,8 +2866,10 @@ print(json.dumps(dict(result="Verdict: PASS")))
         """An interrupt at Popen return must not release the worker lock with a live CLI."""
         real_popen = self.r.subprocess.Popen
         command = [sys.executable, "-c", "import time; time.sleep(15)"]
-        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
-        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        # A background shell can leave cancellation signals ignored at exec.
+        for signum in (signal.SIGINT, signal.SIGTSTP):
+            self.addCleanup(signal.signal, signum, signal.signal(signum, signal.SIG_IGN))
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGTSTP):
             started = []
             previous = signal.getsignal(signum)
 

@@ -234,6 +234,7 @@ class PlanSyncTests(WorkflowCase):
         with routing_session("codex"), patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
             opened = self.run_workflow(*command)
             self.assertEqual(opened["launch"], "native")
+            self.assertIn("--event plan", opened["route"]["managed"])
             with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
                 self.run_workflow(*command, "--managed")
             run.assert_not_called()
@@ -262,6 +263,10 @@ class PlanSyncTests(WorkflowCase):
         with routing_session(None), patch.object(workflow, "candidates", side_effect=AssertionError("selection consumed")):
             with self.assertRaisesRegex(AgentBoxError, "run agent-box workflow sync 1 --output reference$"):
                 self.run_workflow("sync", "1", "--native")
+            self.config.workflow.sync.policy = "always"
+            self.config.workflow.sync.events = ["plan"]
+            with self.assertRaisesRegex(AgentBoxError, "run agent-box workflow sync 1 .*--event plan"):
+                self.run_workflow("sync", "1", "--native", "--event", "plan")
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_explicit_native_sync_checks_the_reserve_before_creating_a_record(self):
@@ -409,6 +414,9 @@ class PlanSyncTests(WorkflowCase):
                                           "reason": "automatic event disabled"})
                 select.assert_not_called()
                 self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), request)
+                inspected = self.run_workflow("inspect", "1")
+                self.assertNotIn("next_step", inspected["plan_sync"])
+                self.assertNotIn("workflow sync 1", inspected["next_step"])
 
     def test_sync_refuses_another_checkout_board_or_github_repository_before_reading(self):
         """Two repositories on the same board can both have an issue numbered 1."""
@@ -559,6 +567,7 @@ class PlanSyncTests(WorkflowCase):
 
     def test_reconciliation_can_require_a_fresh_run_after_interrupted_executor_stops(self):
         """Recovery may verify partial writes without claiming synchronization is complete."""
+        self.config.workflow.sync.policy, self.config.workflow.sync.events = "auto", ["plan"]
         prior = {"status": "ERROR", "head": workflow.gw.head_sha(self.root), "event": "plan",
                  "reason": "response lost"}
         plan_sync.save(self.root, self.task, self.sync_scope, prior)
@@ -1391,6 +1400,18 @@ class PlanSyncTests(WorkflowCase):
                 self.run_workflow("sync", "1", "--native")
             execute.assert_not_called()
 
+    def test_sync_failure_names_the_private_diagnostic_from_any_checkout(self):
+        """A relative artifact reference is unusable from the coordinator's working directory."""
+        failure = ProviderFailure("rejected", "quota", stage="initial-rejection")
+        failure.diagnostic = {"artifact": "provider-failures/fixture.json", "role": "sync"}
+        with patch.object(workflow, "run", side_effect=failure), self.assertRaises(workflow.NoSyncProvider) as caught:
+            self.run_workflow("sync", "1", "--managed")
+        expected = str(provider_runner.WORKFLOW_STATE / failure.diagnostic["artifact"])
+        self.assertEqual(caught.exception.failures[0]["diagnostic"], expected)
+        self.assertIn(expected, str(caught.exception))
+        saved = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
+        self.assertEqual(saved["failures"][0]["diagnostic"], expected)
+
     def test_failed_run_is_visible_and_never_reinterpreted_as_no_drift(self):
         with patch.object(workflow, "candidates", return_value={"provider": "codex", "fallbacks": []}), \
                 patch.object(workflow, "execute", side_effect=AgentBoxError("lost response")):
@@ -1399,11 +1420,14 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "ERROR")
 
     def test_stale_native_result_cannot_close_a_changed_source(self):
-        self.run_workflow("sync", "1", "--native")
+        """After a commit, direct the coordinator to verify the original work instead of rerunning it."""
+        opened = self.run_workflow("sync", "1", "--native")
         workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "new source")
         self.report.write_text("Sync: UNCHANGED\n")
-        with self.assertRaisesRegex(AgentBoxError, "head changed"):
+        with self.assertRaisesRegex(AgentBoxError, "head changed") as refused:
             self.run_workflow("sync", "1", "--result", str(self.report))
+        self.assertIn(opened["head"], str(refused.exception))
+        self.assertIn("workflow sync 1 --reconcile FILE", str(refused.exception))
 
     def test_begin_requests_the_configured_before_event_without_launching_sync(self):
         """Begin hands off a configured event for the coordinator to run."""
@@ -1798,6 +1822,7 @@ sys.exit(fixture["exit_code"])
         base = Path(self.directory.name) / "outside-read"
         calls = [("tracker", dict(action="get", task="1")),
                  ("inspect_path", {"entry": str(base / "private-location")}),
+                 ("inspect_path", {"entry": ".git/private-location"}),
                  ("tracker", dict(action="get", task="unrelated")),
                  ("tracker", dict(action="comments", task="unrelated"))]
         report = "Checked the current task.\nSync: UNCHANGED"
@@ -1809,6 +1834,8 @@ sys.exit(fixture["exit_code"])
         self.assertEqual(result["tool_diagnostics"], [
             {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout",
              "message": "File operation is outside the assigned scope"},
+            {"tool": "inspect_path", "code": "path_outside_scope", "path": "protected path",
+             "message": "File operation is outside the assigned scope"},
             {"tool": "tracker", "action": "get", "code": "tracker_read_outside_scope",
              "message": "Tracker read is outside the assigned scope"},
             {"tool": "tracker", "action": "comments", "code": "tracker_read_outside_scope",
@@ -1817,22 +1844,23 @@ sys.exit(fixture["exit_code"])
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
 
     def test_inspect_names_sync_refusals_without_saving_provider_streams(self):
-        """A protected read still denies sync and remains diagnosable after capture cleanup."""
+        """Unauthorized tools still deny sync after a harmless read refusal."""
         base = Path(self.directory.name) / "scope-refusal"
         protected = str(self.root / ".git/private-location")
-        calls = [("inspect_path", {"entry": protected})]
+        calls = [("inspect_path", {"entry": protected}), ("save_file", {"entry": "private-location"})]
         denials = [
             {"tool_name": "unknown.tool", "tool_input": {"text": "private tracker contents"}},
             {"tool_name": "secret\nargument"},
         ]
-        with self.claude_sync_fixture(base, calls, "Sync: UNCHANGED", denied=(0,),
+        with self.claude_sync_fixture(base, calls, "Sync: UNCHANGED", denied=(1,),
                                       result_fields={"permission_denials": denials}):
             with self.assertRaises(AgentBoxError) as caught:
                 self.run_workflow("sync", "1", "--managed")
             inspected = self.run_workflow("inspect", "1")["plan_sync"]["last_result"]
         self.assertEqual(inspected["status"], "ERROR")
         paths = [{"tool": "inspect_path", "code": "path_outside_scope",
-                  "message": "File operation is outside the assigned scope", "path": "protected path"}]
+                  "message": "File operation is outside the assigned scope", "path": "protected path"},
+                 {"tool": "save_file", "code": "tool_outside_scope", "message": "Operation is outside the role"}]
         issues = [{"category": "out_of_scope", "tool": "unknown.tool"}, {"category": "out_of_scope"}]
         self.assertEqual(inspected["tool_diagnostics"], paths)
         self.assertEqual(inspected["provider_tool_issues"], issues)
@@ -2136,6 +2164,16 @@ sys.exit(fixture["exit_code"])
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual((saved["status"], saved["report"]), ("REQUIRED", report))
         self.assertNotIn("recovery", saved)
+
+    def test_interrupted_sync_never_launches_a_summary_scout(self):
+        """A captured report can outlive cancellation without starting a new paid command."""
+        self.config.workflow.scout.models = [candidate("claude", "scout", "high")]
+        self.config.workflow.text_max_bytes = 65536
+        report = "x" * 70000 + "\nSync: UNCHANGED\n"
+        with patch("agent_box.text_summary.compact", side_effect=AssertionError("paid summary after stop")):
+            self._interrupt_claude_sync(report)
+        saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+        self.assertEqual((saved["status"], saved["report"]), ("REQUIRED", report))
 
     def test_handled_signal_keeps_redacted_report_from_anonymous_capture(self):
         """A credential-bearing Claude route must keep safe recovery evidence after SIGTERM."""

@@ -73,8 +73,8 @@ class ChildFinishTests(LandingCase):
                 self.assertEqual(result["plan_sync"]["status"], status)
                 self.assertEqual((receipt.read_bytes(), queued.read_bytes() if queued.exists() else None), before)
 
-    def test_done_finish_recovers_a_missing_request_at_the_parent_head(self):
-        """Done proves integration even when the retry is on an unrelated commit without validation."""
+    def test_done_finish_recovers_the_validated_child_from_another_checkout(self):
+        """An advanced parent can include unrelated changes that must not replace the child's source."""
         linked = Path(self.temporary.name) / "linked"
         gw.git(self.root, "worktree", "add", "--detach", str(linked), "main")
         self.dispatch(["finish", "8"])
@@ -84,7 +84,7 @@ class ChildFinishTests(LandingCase):
         self.assertNotEqual(parent_head, self.head)
         self.config.workflow.sync.policy = "always"
         result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
-        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", parent_head))
+        self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", self.head))
 
     def begin_ready_child(self, *, snapshot_state=None, resume=False):
         initial = replace(self.child, state=snapshot_state or self.child.state)

@@ -192,8 +192,14 @@ agent-box workflow land TASK merge       # land the parent and mark it Done
 
 `workflow inspect` accepts the same references as `tracker get` and always
 derives `next_step` from the current head's evidence. When validation and a
-required local review are both outstanding, it names both commands. Inspect
-is read-only and works before `begin`, on another branch or with uncommitted files.
+required local review are both outstanding, it names both commands. A saved
+answer awaiting application takes precedence over a new round. Reconcile it
+with the command shown. An unanswered round for an earlier scope is
+`outdated`. After NEEDS_WORK or INCONCLUSIVE, fix or answer the findings
+before deliberately requesting another review. With review disabled, an
+integrated head that still needs acceptance calls for explicit user approval
+after validation. Inspect is read-only and works before `begin`, on another
+branch or with uncommitted files.
 
 `base` is the default branch. `integration_target` is the branch that will
 receive the work. Inspect previews a new branch in `branch_start` with its
@@ -324,9 +330,12 @@ Any role can correct a mistyped path, invalid page or malformed history
 request in the same run. The reader returns a hint without recording a tool
 issue or granting reading credit. Relative paths such as `docs/../README.md`
 are simplified before checking the assignment, private paths and write grants.
-A complete answer can include `provider_tool_issues` when the CLI refused a
-call before dispatch. Scope violations, failed integrity checks and uncertain
-writes still prevent acceptance. Worker failures include bounded tool names
+A refused read of an unassigned or private path returns only a hint. It
+earns no reading credit. The completed answer includes the refusal under
+`tool_diagnostics` without exposing the private path. A complete answer can
+also include `provider_tool_issues` when the CLI refused a call before dispatch.
+Unauthorized tools, refused or uncertain file writes and failed integrity
+checks still prevent acceptance. Worker failures include bounded tool names
 and refusal codes under `tool_diagnostics` when available. Check the working
 tree and reconcile any effects before retrying.
 
@@ -377,10 +386,12 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   needs evidence of unavailability or rejection before work to switch.
   This rule also applies to scoped workers and scouts, including scouts
   summarizing supplied pages. On lists without Freehand, read-only reviewers
-  can also switch after quota, timeout, interruption, unavailability or an
-  invalid review answer. [Plan sync](#plan-sync) on those lists can switch
-  after a verified read-only failure. Permission and evidence checks still
-  apply to every candidate.
+  can also switch after quota, timeout, unavailability or an invalid verdict.
+  Stopping a managed run ends its provider group and stops fallback. An
+  interrupted review is abandoned without charging either counter.
+  [Plan sync](#plan-sync) on those lists can switch after a verified
+  read-only failure. Permission and evidence checks still apply to every
+  candidate.
   CLI, reserve and version filtering preserve these rules. Managed candidates
   share the assigned scope across fallbacks. Workers retain the
   same write paths and exclusive worker lock. Reviewers retain the evidence
@@ -681,8 +692,8 @@ not fail the run, because models with only a shell often try plain or
 compound commands first; the delegate diagnostics count it as
 `refused_commands`. A command Freehand itself declines to run, such as one
 with an invalid timeout, is ignored. A refused command that names another MCP
-server or a tool outside the role, and any scope tool denial, fail the run
-even at exit zero. A list containing Freehand
+server or a tool outside the role fails the run even at exit zero.
+A refused path read alone leaves a diagnostic and no reading credit. A list containing Freehand
 can switch candidates only on confirmed unavailability or rejection before
 work. Ambiguous activity, invalid evidence and malformed streams stop the
 chain. Cancellation stops Bash, MCP and tracker descendants and closes the
@@ -919,7 +930,8 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   to another candidate. The repair spends no attempt.
 - **Budget.** `workflow.review.max_rounds` (default 3) counts received
   verdicts per task. Only rounds ending with a bad answer count toward the
-  two-failure stop. A verdict clears the streak. Quota, timeouts, interruptions,
+  two-failure stop. This includes a managed PASS or NEEDS_WORK without
+  required reading. A verdict clears the streak. Quota, timeouts, interruptions,
   unavailability and abandoned rounds leave both counters unchanged.
   When a native reviewer becomes unavailable after starting, run the launch's
   `fallback_command` if present. It skips that candidate. A spawn failure
@@ -952,9 +964,12 @@ enabled, the bot's PASS starts the local final stage. Subtasks keep their
 local rounds. Antigravity can coordinate either PR review path or act as a
 local managed reviewer. The cloud bot options are Codex and Claude.
 Claude gets one follow-up comment for missing or repeated verdict lines.
+Poll again after a failed post. A timed-out post may already have reached
+GitHub, so polling waits for it to appear.
 Codex uses its commit and priority badges.
 After `wait_seconds` (default 3600) without an answer, the poll returns
-`fallback: local` with a `local_command`. The coordinator reports the switch
+`fallback: local` with a `local_command`. If the command includes
+`--author unknown`, supply the authors’ vendors when known. The coordinator reports the switch
 and runs it immediately if the [approval scope](#delegation-approvals) covers
 the local route and fallbacks. Uncovered transfers need consent first.
 A timeout spends no attempt and adds no failure. With `auto` or `local`,
@@ -983,7 +998,13 @@ checkout's HEAD lacks the recorded source, sync reads the recorded commit
 if it is available locally. Every run takes repository instructions and
 their imports from its selected commit. Local changes, deletions and ignored
 files have no effect. A missing import in the commit still blocks dispatch.
-Sync can run alongside work on a different task, even in the same checkout. A run reports
+Sync can run alongside work on another task in the same checkout. A managed
+run keeps reading its recorded commit even if another commit lands. For
+native sync, submit `--result FILE` from a checkout at the dispatch head or
+the recorded commit. If the checkout moved, verify the affected tasks and
+journals and use `workflow sync TASK --reconcile FILE` to record recovery.
+A disabled automatic event leaves its request on file without blocking work.
+A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.
 The report contains exactly one standalone `Sync: STATUS` line, anywhere in
 its text. Plain text, whole-line bold (`**Sync: UPDATED**`) or inline code
@@ -1646,7 +1667,9 @@ which records nothing.
 - **A review answer could not be applied** (dirty tree, wrong branch, tracker
   error): restore a clean checkout of the task branch and run
   `workflow review-result TASK --round=ROUND --reconcile` to reuse the saved
-  verdict without spending an attempt. An oversized managed report can invoke
+  verdict without spending an attempt. Both `inspect` and `review` name the
+  recovery command for that scope. If delivery fails, the error names the
+  round and the private result file. An oversized managed report can invoke
   a scout if its summary is missing or exceeds the current limit. Follow the
   [delegation approval rule](#delegation-approvals).
 - **Plan sync ended BLOCKED or ERROR:** it may have written part of its

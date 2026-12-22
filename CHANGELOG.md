@@ -8,6 +8,11 @@
   `config apply` names invalid settings before changing integrations.
   Tracker-only setup leaves repository instructions untouched.
 
+- `workflow inspect` and `review` point to a saved verdict before another
+  paid round. Stopping a managed run stops fallback. Refused private reads
+  keep the completed answer with a diagnostic. Plan sync recovery names
+  the relevant commit and command.
+
 - Review acceptance can carry over a proven clean merge or rebase onto a newer
   base. Validate the new head and follow `workflow inspect`. Overlapping files
   and small fixes after findings get focused reviews, including final review.

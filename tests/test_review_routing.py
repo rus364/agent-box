@@ -77,12 +77,12 @@ class ReviewRoutingTests(unittest.TestCase):
     def test_review_infrastructure_failures_advance_without_replaying_unknown_errors(self):
         """An infrastructure failure can switch providers while an unclassified response still stops."""
         config = reviewer_config()
-        allowed = ("unavailable", "model-unavailable", "authentication", "quota", "timeout", "interrupted", "limit")
+        allowed = ("unavailable", "model-unavailable", "authentication", "quota", "timeout", "limit")
         for first, second in (("codex", "claude"), ("claude", "codex")):
             config.review.tiers["2"] = [model_entry({"provider": p, "model": p + "-reviewer"}) for p in (first, second)]
             selected = select(config, "reviewer", 2, {})
             primary = selected["provider"]
-            for category in (*allowed, "invalid-report", "provider-error", "unsupported"):
+            for category in (*allowed, "interrupted", "invalid-report", "provider-error", "unsupported"):
                 for fallback in (False, True):
                     route = {**selected, "fallbacks": selected["fallbacks"] if fallback else []}
                     with self.subTest(first=first, category=category, fallback=fallback), \

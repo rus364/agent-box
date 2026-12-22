@@ -409,7 +409,8 @@ class MiniMaxTests(unittest.TestCase):
             replies = io.StringIO()
             with patch.multiple(role_tools.sys, stdin=io.StringIO(requests), stdout=replies):
                 role_tools.serve(scope)
-            self.assertTrue(all(json.loads(line)["result"]["isError"] for line in replies.getvalue().splitlines()))
+            self.assertEqual([bool(json.loads(line)["result"].get("isError")) for line in replies.getvalue().splitlines()],
+                             [name != "inspect_path" for name, _, _ in calls])
             self.assertEqual(source.read_text(), "source contents")
             rows = role_tools.read_diagnostics(base)
             self.assertEqual([(row["tool"], row["code"], row["path"]) for row in rows],
@@ -1241,8 +1242,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         self.assertIn("malformed URL", error)
         self.assertEqual(provider["mcode"]["url"], "https://[")
 
-    def test_optional_and_outside_reads_allow_completion_until_a_protected_probe(self):
-        """A parent component alone cannot turn an ordinary outside read into a protected one."""
+    def test_optional_outside_and_protected_reads_allow_completion_without_disclosure(self):
+        """A protected path gets the same fixed refusal as an ordinary outside read."""
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1274,8 +1275,8 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
             self.assertFalse(hint.get("isError"))
             self.assertEqual(hint["content"][0]["text"], "File operation is outside the assigned scope")
             self.assertFalse(failed.exists())
-            self.assertTrue(invoke(request("inspect_path", "../.git/config"))[0]["isError"])
-            self.assertTrue(failed.exists())
+            self.assertEqual(invoke(request("inspect_path", "../.git/config"))[0], hint)
+            self.assertFalse(failed.exists())
 
     def test_editable_worker_cannot_change_lazy_imports_of_its_own_file_server(self):
         """Editing the checked-out atomic writer must not change the code executing a later move."""
@@ -2128,7 +2129,7 @@ class MixedWorkflowTests(WorkflowCase):
                 patch.object(mcode_launch, "managed", side_effect=inspect), self.assertRaisesRegex(RuntimeError, "scope verified"):
             text_summary.compact("supplied" * 10000, self.config, self.root, label="notes", budget=4096)
 
-    def test_external_credentials_and_other_review_pages_still_deny_the_run(self):
+    def test_external_credentials_and_other_review_pages_are_refused_without_failing_the_run(self):
         """Only the assigned page grant may cross the private workflow storage boundary."""
         import subprocess
         from agent_box import workflow_state
@@ -2154,8 +2155,10 @@ class MixedWorkflowTests(WorkflowCase):
                         name=tool, arguments=dict(entry=entry)))) + "\n" for i, entry in enumerate(entries))
                     output = subprocess.check_output([server["command"], *server["args"]], input=payload, text=True)
                     replies = [json.loads(line)["result"] for line in output.splitlines()]
-                    self.assertEqual([reply.get("isError") for reply in replies], [True, True])
-                    self.assertTrue(failed.exists())
+                    for reply in replies:
+                        self.assertFalse(reply.get("isError"))
+                        self.assertEqual(reply["content"][0]["text"], "File operation is outside the assigned scope")
+                    self.assertFalse(failed.exists())
                     self.assertEqual([row["path"] for row in role_tools.read_diagnostics(private)],
                                      ["protected path", "protected path"])
 
@@ -2188,8 +2191,10 @@ class MixedWorkflowTests(WorkflowCase):
                     if role == "reviewer":
                         self.assertIn("current", reply["content"][0]["text"])
                     else:
-                        self.assertTrue(reply.get("isError"))
-                self.assertTrue(all(reply.get("isError") for reply in replies[4:]))
+                        self.assertEqual(reply["content"][0]["text"], "File operation is outside the assigned scope")
+                for reply in replies[4:]:
+                    self.assertFalse(reply.get("isError"))
+                    self.assertEqual(reply["content"][0]["text"], "File operation is outside the assigned scope")
 
     def test_worker_cannot_swap_the_coordinators_in_tree_work_lock(self):
         """Another worker must still be excluded after the first tries to remove its lock."""
@@ -2319,14 +2324,13 @@ open('consumed', 'w').close()
                                            dict(entry="recorded/later", start=0),
                                            dict(entry="local-state/private"), dict(entry="local-state/absent")])
                 if role == "reviewer":
-                    self.assertEqual([bool(reply.get("isError")) for reply in rejected],
-                                     [False, False, False, False, False, True, True])
-                    for reply in rejected[2:4]:
+                    self.assertFalse(any(reply.get("isError") for reply in rejected))
+                    for reply in rejected[2:4] + rejected[-2:]:
                         self.assertEqual(reply["content"][0]["text"], "File operation is outside the assigned scope")
                 else:
                     self.assertTrue(all(reply.get("isError") for reply in rejected))
                 self.assertEqual(rejected[-2], rejected[-1])
-                self.assertTrue(failed.exists())
+                self.assertEqual(failed.exists(), role != "reviewer")
 
     def test_overridden_workflow_root_does_not_publish_old_reviews_to_another_role(self):
         """Switching stores must not grant a fresh reviewer or a project-wide worker access to old reports."""
@@ -2524,9 +2528,9 @@ open('consumed', 'w').close()
             route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
             server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
 
-            def inspect(entry, *, error=False, **options):
+            def inspect(entry, **options):
                 reply = self.inspect_reply(server, entry, **options)
-                self.assertIs(reply.get("isError", False), error, reply)
+                self.assertFalse(reply.get("isError"), reply)
                 text = reply["content"][0]["text"]
                 data = text.encode()
                 lines = data.splitlines(keepends=True)
@@ -2559,7 +2563,8 @@ open('consumed', 'w').close()
                 (page.with_name(nav.NAV_CHECKSUMS), "path_outside_scope"),
             ):
                 with self.subTest(entry=entry):
-                    self.assertEqual(inspect(entry, error=True), diagnostics[code])
+                    self.assertEqual(inspect(entry), diagnostics[code])
+                    self.assertFalse(failed.exists())
 
     def test_invalid_navigation_recovery_slice_allows_corrected_read(self):
         """A malformed cursor must leave the reviewer able to read and earn patch credit."""
@@ -2734,7 +2739,9 @@ open('consumed', 'w').close()
 
             self.assertFalse(self.inspect_reply(server, index.parent).get("isError"))
             self.assertFalse(failed.exists())
-            self.assertTrue(self.inspect_reply(server, index.with_name(nav.NAV_CHECKSUMS))["isError"])
+            refused = self.inspect_reply(server, index.with_name(nav.NAV_CHECKSUMS))
+            self.assertEqual(refused["content"][0]["text"], "File operation is outside the assigned scope")
+            self.assertFalse(failed.exists())
 
     def test_dispatch_binding_rejects_coordinated_navigation_replacement(self):
         """A matching page, ledger and manifest cannot change the dispatched evidence."""
@@ -2932,7 +2939,7 @@ open('consumed', 'w').close()
                     role_tools.file_tool(self.root, [], "inspect_path", dict(path="AGENTS.md"), protected=protected)
 
     def test_only_authorized_review_reads_can_report_permission_denied_as_inconclusive(self):
-        """Unverified paths and other roles must still produce a failed operation."""
+        """Protected names receive only a refusal. Unverified reads remain failures."""
         nested = self.root / "nested"
         nested.mkdir()
         source = nested / "AGENTS.md"
@@ -2966,11 +2973,12 @@ open('consumed', 'w').close()
                 server, failed = role_tools.server({}, role, Path(tmp), self.root, [])
                 with patch.object(os, "open", deny):
                     reply = self.inspect_reply(server, entry)
-                self.assertEqual(reply.get("isError", False), not allowed)
+                protected = ".git" in Path(entry).parts
+                self.assertEqual(reply.get("isError", False), not (allowed or protected))
                 self.assertNotIn("instructions", reply["content"][0]["text"])
                 self.assertEqual("INCONCLUSIVE" in reply["content"][0]["text"], allowed)
                 self.assertEqual(failed.with_name("unreadable-source").exists(), allowed)
-                self.assertEqual(failed.exists(), not allowed)
+                self.assertEqual(failed.exists(), not (allowed or protected))
 
     def test_live_and_recorded_text_preserve_endings_and_report_invalid_utf8(self):
         """An immutable source page must not silently normalize bytes under review."""
@@ -3908,6 +3916,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
             with self.assertRaisesRegex(workflow.ProviderFailures, "invalid-report"):
                 self.run_workflow("review", "1", "--managed", "--author", "claude")
             self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
+            self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["failures"], 1)
             reader = r"""
 import json, os, subprocess
 from pathlib import Path
@@ -3948,7 +3957,7 @@ for entry in extra:
             with self.assertRaisesRegex(workflow.ProviderFailures, "unreadable source"):
                 self.run_workflow("review", "1", "--managed", "--author", "claude")
             outside = str(self.root.parent / "unassigned-source")
-            complete = f"extra = {[outside]!r}\n" + reader
+            complete = f"extra = {[outside, '.git/config']!r}\n" + reader
             (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + complete + answer)
             with patch.object(role_tools, "server", wraps=role_tools.server) as server:
                 result = self.run_workflow("review", "1", "--managed", "--author", "claude")
@@ -3956,8 +3965,10 @@ for entry in extra:
             self.assertEqual(result["reconciliation"]["status"], "applied")
             self.assertEqual(result["usage"]["total_tokens"], 16)
             receipt = json.loads(Path(result["result_path"]).read_text())
-            self.assertEqual(receipt["output"]["diagnostics"]["tool_diagnostics"], [
-                {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"}])
+            self.assertEqual(result["tool_diagnostics"], [
+                {"tool": "inspect_path", "code": "path_outside_scope", "path": "outside the checkout"},
+                {"tool": "inspect_path", "code": "path_outside_scope", "path": "protected path"}])
+            self.assertEqual(receipt["output"]["diagnostics"]["tool_diagnostics"], result["tool_diagnostics"])
             saved = workflow.read_evidence(self.root, self.task)["review"]
             self.assertEqual(saved["verdict"], "PASS")
             self.assertEqual(saved["route"]["provider"], "mcode")

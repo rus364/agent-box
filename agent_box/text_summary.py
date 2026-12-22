@@ -1,4 +1,5 @@
 """One configured scout may reduce supplemental text; authoritative inputs stay exact."""
+from contextlib import nullcontext
 import hashlib
 from pathlib import Path
 import tempfile
@@ -10,7 +11,7 @@ from .workflow_behavior import instructions
 from .workflow_state import managed_storage_key, scout_slot, scratch
 
 
-def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut=False):
+def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut=False, scout_fds=()):
     """Keep originals with their owning caller; return a labelled summary and provenance.
 
     Only the scout reads oversized source pages. Its short assignment and the
@@ -65,8 +66,10 @@ def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut
                   + text_delivery.message({"id": path.name, "bytes": len(raw), "pages": len(pages),
                                            "path": str(path / pages[0][0])}))
         try:
-            selected = workflow.candidates(config, "scout", None)
-            with scout_slot(root, config.workflow.scout.limit) as work_fds:
+            # A scout's assignment summary runs serially in its already reserved slot.
+            slot = nullcontext(scout_fds) if scout_fds else scout_slot(root, config.workflow.scout.limit)
+            with slot as work_fds:
+                selected = workflow.candidates(config, "scout", None)
                 output = workflow.execute(config.workflow, selected, "scout", root, prompt, read_paths=(path,),
                                           work_fds=work_fds,
                                           assignment={"pages_only": True,
