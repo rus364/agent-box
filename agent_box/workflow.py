@@ -4755,8 +4755,8 @@ def _start(args, root, binding, config, adapter, task):
         if worktree and not config.workflow.worktrees:
             existing = task_checkout(root, task, allow_missing=True)
             if not managed_storage_key(existing) or not (gw.current_branch(existing) or "").startswith(gw.branch_prefix(task.id)):
-                raise AgentBoxError("Enable Workflow → Git worktrees in agent-box config to create a managed checkout. "
-                                    "A project override of workflow.worktrees takes precedence")
+                raise AgentBoxError("Enable Workflow → Git worktrees to create a managed checkout: in agent-box config, "
+                                    "or in agent-box config --project when the project sets workflow.worktrees")
             root, worktree = existing, False
         if not worktree:
             require_plain_start_ownership(root, task)
