@@ -1,5 +1,56 @@
 # Release notes
 
+## 0.5.3
+
+- Unfinished task branches are now backed up to origin. With
+  `workflow.auto_push` on (default), `workflow validate` pushes the task branch
+  before running checks, in both merge modes. Finishing a subtask also pushes
+  its parent. A failed push is only a warning, except that in GitHub mode with
+  GitHub integration and `auto_push` on, finish still requires the parent push
+  to succeed. Branches become visible to everyone who can read the repository, and a push can start
+  CI configured for every branch. Turn `auto_push` off globally or in a project
+  to keep them local. Turn `workflow.cleanup_remote_branches` on to delete them
+  after integration. [Settings](docs/integrations/workflow.md#settings)
+
+- `workflow.pause_push` is removed. Pause follows `workflow.auto_push`, and
+  `--push` or `--no-push` still decides for one pause. Global settings that
+  contain the old option still load without it. Remove it from a repository's
+  `.agent-box.json`, where it is now refused.
+
+- With `workflow.cleanup_remote_branches` on (off by default), cleanup deletes
+  a finished subtask's branch once the published parent or base contains it.
+  It also removes the local `refs/remotes/origin/` ref that made a deleted
+  branch look alive.
+
+- Subtask commands warn when the parent branch has drifted from the base and
+  name the conflicting files.
+
+- agent-box commits its own `AGENTS.md` updates. In local merge mode, a host
+  launch on the base branch commits only the managed block. With `auto_push` it
+  also publishes the commit, and waits for a later launch if origin differs from
+  the local base or cannot be reached. In GitHub mode, the update is the first
+  commit of a new parent branch. Your own edits and staged files stay as they
+  are. An older agent-box leaves newer guidance alone when its own version is
+  already in the history of `AGENTS.md`. `tracker setup --apply` in local mode
+  commits its files when Git allows it and otherwise lists them to commit.
+  [Engineering guidance](docs/integrations/workflow.md#engineering-guidance)
+
+- Text selected in agents under tmux reaches the desktop clipboard when the
+  terminal accepts OSC 52 writes. [Clipboard](docs/integrations/clipboard.md)
+
+- Worker launches no longer ask for `--write-path` because the list contains
+  MiniMax, Antigravity or Freehand. Without grants those candidates are skipped
+  and named in the result, and Codex and Claude Code keep their usual tools.
+  Workers and scouts also run natively when the selected candidate can.
+
+- When implementation is delegated to workers, the coordinator makes only small,
+  understood changes itself. When `workflow inspect` reports the worker route as
+  `self`, it implements everything, including review fixes.
+
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes. Close
+  all host sessions that share a tmux server before reopening them, or the
+  clipboard setting stays old.
+
 ## 0.5.2
 
 - Project edits in task worktrees keep the inherited tracker binding and
