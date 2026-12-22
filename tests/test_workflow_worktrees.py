@@ -1816,6 +1816,24 @@ class ManagedWorktreeTests(unittest.TestCase):
         taken.assignees = [str(self.adapter.identity()["id"])]
         self.assertNotIn("next_step", self.dispatch("inspect", self.parent.id)["parallel"])
 
+    def test_a_task_waiting_for_its_subtasks_leaves_room_for_them(self):
+        """With a limit of 1 a running middle task hid the start of the subtask it was waiting for."""
+        middle = self.child("8")
+        nested = self.child("9", parent=middle)
+        user = str(self.adapter.identity()["id"])
+        self.config.workflow.worktrees = True
+        self.config.workflow.parallel_tasks = 1
+        self.parent.state = middle.state = "In progress"
+        self.parent.assignees = middle.assignees = [user]
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id], [nested.id]))
+        self.assertIn("next_step", report)
+        sibling = self.child("10")
+        nested.state, nested.assignees = "In progress", [user]
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual(report["can_start"], [sibling.id])
+        self.assertNotIn("next_step", report)
+
     def test_parallel_report_offers_only_what_begin_accepts_but_shows_all_running_work(self):
         """Begin refuses under a running parent nobody owns, and a subtask outside the binding still runs."""
         foreign, free = self.child("8"), self.child("9")

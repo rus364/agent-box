@@ -336,8 +336,10 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
         running = [task for task in known.values() if task.id != root_id and task.state == "In progress"]
         active = [task.id for task in running]
         user = str(adapter.identity()["id"])
-        # The limit is this coordinator's. Work claimed by someone else takes none of it.
-        others = sum(bool(task.assignees) and task.assignees != [user] for task in running)
+        # The limit is this coordinator's own work. A task claimed by someone else takes none of it, nor
+        # does one waiting for its subtasks: it cannot finish first, so a limit of 1 would stop the work.
+        occupied = sum(not (task.assignees and task.assignees != [user])
+                       and all(lookup(child).state == "Done" for child in task.children) for task in running)
         startable, resumable = [], []
         # Begin also enters the root task. Only continuing earlier work reopens one In review.
         top = root_task(known[root_id], lookup)
@@ -360,7 +362,7 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
     if resumable:
         result["can_resume"] = resumable
         commands.append("continue the existing branches of can_resume tasks after agent-box workflow inspect ID")
-    if commands and len(active) - others < limit:
+    if commands and occupied < limit:
         result["next_step"] = (f"While fewer than {limit} tasks are in progress across all your work, "
                                + " and ".join(commands))
     return result
