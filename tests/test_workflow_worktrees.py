@@ -1764,10 +1764,12 @@ class ManagedWorktreeTests(unittest.TestCase):
     def test_failed_parallel_lookup_keeps_a_completed_finish_successful(self):
         """The work is already integrated, so a tracker outage in the advice must not look like a failed finish."""
         child = self.finish_child_with_blocked_sibling()
-        with patch.object(workflow, "ready_tasks", side_effect=workflow.TrackerError("offline", "network")):
-            result = self.dispatch("finish", child.id)
-        self.assertEqual((result["state"], child.state), ("Done", "Done"))
-        self.assertIn("offline", result["parallel"]["error"])
+        undecodable = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        for error in (workflow.TrackerError("offline", "network"), undecodable):
+            with self.subTest(error=type(error).__name__), patch.object(workflow, "ready_tasks", side_effect=error):
+                result = self.dispatch("finish", child.id)
+                self.assertEqual((result["state"], child.state), ("Done", "Done"))
+                self.assertIn(str(error), result["parallel"]["error"])
 
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""

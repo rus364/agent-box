@@ -340,7 +340,8 @@ def parallel_work(root, config, adapter, root_id, tasks=None):
                 # Plain begin refuses a local branch left by deferred work. With --resume it also
                 # accepts an origin-only branch or a task without an assignee; workflow resume does not.
                 (resumable if gw.task_branch(root, task) else startable).append(task.id)
-    except (AgentBoxError, OSError) as exc:
+    except (AgentBoxError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        # ValueError covers undecodable ref names; finish has already integrated the work.
         return {"limit": limit, "error": f"Cannot list parallel subtasks: {exc}"}
     result = {"limit": limit, "in_progress": active, "can_start": startable}
     commands = []
