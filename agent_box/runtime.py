@@ -1382,13 +1382,10 @@ def launch_config(options=None, *, box_policy=None):
             policy = policy.overlay([(off, "")], environ={})
     config.box.env = policy
     if config.tracker.enabled:
-        from .project_config import load
-        from .repo_binding import server_identity
+        from .project_config import check_tracker_server, load
         provider = config.tracker.provider
         project_url = overrides.get("tracker") or load().get("tracker", {}).get("connections", {}).get(provider, {}).get("url")
-        account = session_account(config).connection(provider)
-        if account.url and project_url and server_identity(account.url) != server_identity(project_url):
-            raise AgentBoxError("Repository binding targets a different tracker server; pass --tracker or update the project binding")
+        check_tracker_server(session_account(config).connection(provider).url, project_url)
     return config
 
 

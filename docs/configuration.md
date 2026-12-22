@@ -72,9 +72,12 @@ map. Agent-box performs no generic variable expansion in these fields.
 **Cancel** writes nothing. **Save and apply** saves the file and performs the
 selected changes, including installing the skills your integrations need, linking them for Claude,
 rendering credential files and reconciling Claude's `settings.json`.
-`agent-box config apply` does the same from the saved file, which is what you
-want after editing `config.json` by hand. Package upgrades through uv/pipx apply
-on the next host launch; PATH and package updates belong to that installer.
+After editing `config.json` by hand, run `agent-box config apply`. Before
+changing integrations, it checks the types and values of saved settings and
+names the first problem. For example, `workflow.auto_push` takes the JSON
+boolean `false`. Quoting it as `"false"` makes it a string and stops apply.
+Package upgrades through uv/pipx apply on the next host launch. That installer
+manages PATH and package updates.
 
 **Usage.** Open **Usage** to see your display order, enabled and disabled
 indicators, and the members of each rotation group. Select a group to edit
@@ -328,8 +331,10 @@ worktree root; commands from subdirectories use that root too. Outside Git the
 current directory is used for launch settings. Tracker and workflow commands
 need a complete tracker binding. When a managed task worktree has no
 `.agent-box.json`, agent-box reads the main checkout's file for effective
-settings and the tracker binding. A task checkout's own file takes precedence
-when present.
+settings and the tracker binding. `config describe` names the file it read.
+The project menu and `config set --project` start with those same settings.
+Saving creates or updates the task checkout's own file, which takes precedence
+on subsequent reads. The main checkout stays unchanged.
 
 The global `agent-box config` menu also has **Project settings**. It opens the
 project menu with saved global values. If the global draft has changes, choose
@@ -378,7 +383,10 @@ In the project menu values are labelled **Inherited** or **Overridden**.
 global setting again; **G: Copy current global** pins the current global value
 as a project override. Credentials, environment, integration switches and host
 installation settings are **Global only** there. **Save project** writes only
-explicit project values and applies nothing immediately. Image tool changes trigger
+explicit project values and applies nothing immediately. Both the menu and
+`config set --project` check the result against this host's global settings
+or the session snapshot. For example, publishing workspace ports conflicts
+with an inherited host network. Image tool changes trigger
 a cached build before the next new workspace; stop/relaunch existing workspaces
 explicitly, or run `agent-box build` to prepare the image ahead of time.
 
@@ -448,12 +456,16 @@ agent-box config proposal [apply | discard]
 
 Project changes are validated as a whole `.agent-box.json` and saved with a
 diff. An agent never writes global settings: `config set --global` saves a
-proposal in the checkout's `.git/agent-box/`. You review it with
+proposal in the checkout's `.git/agent-box/`. For settings absent from the
+session snapshot, the preview shows `<unknown>` as the old value and keeps
+the proposal even if you choose the default. You review it with
 `agent-box config proposal apply` in your own host terminal, which rechecks it
 against the saved configuration, shows the changes and applies them only after
 you answer yes. `config ai` offers a pending proposal before the session and
 again when it ends or detaches. Credentials, tokens, API keys, environment and
-installation settings are never proposed this way. Use `agent-box config`
+installation settings are never proposed this way. This includes credential
+forwarding switches and selections, tracker connections, agent proxy settings
+and the switches and URLs of external API connections. Use `agent-box config`
 for these settings and for changes to the Usage layout and shell commands.
 `config describe` reports the Usage layout as one redacted field.
 

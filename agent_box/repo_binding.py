@@ -272,9 +272,14 @@ def refresh_guidance(root: Path):
 
 
 def setup_content(root: Path, binding: Binding):
+    from .config import effective_config
+    from .project_config import validate
     binding.validate()
+    document = binding_document(root, binding)
+    # Adoption checks this plan before renaming either project.
+    validate(document, root / BINDING_FILE, baseline=effective_config(include_project=False))
     content = {
-        root / BINDING_FILE: json.dumps(binding_document(root, binding), indent=2, ensure_ascii=False) + "\n",
+        root / BINDING_FILE: json.dumps(document, indent=2, ensure_ascii=False) + "\n",
     }
     for name, body, tag in (("AGENTS.md", AGENT_RULES, "workflow"),
                             ("CLAUDE.md", "@AGENTS.md\n", "instructions")):
@@ -294,7 +299,7 @@ def setup_content(root: Path, binding: Binding):
 
 
 def write_binding(root: Path, binding: Binding):
-    """Cutover writes one file, after repository instruction checks have passed."""
+    """Tracker-only setup and the last step of cutover change just the binding."""
     binding.validate()
     path = root / BINDING_FILE
     if path.is_symlink() or (path.exists() and not path.is_file()):

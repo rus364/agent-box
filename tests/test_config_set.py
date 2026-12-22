@@ -42,6 +42,36 @@ class ConfigSetTests(unittest.TestCase):
     def saved(self):
         return json.loads(self.file.read_text())
 
+    def test_worktree_describes_and_edits_the_inherited_binding_locally(self):
+        """Creating a worktree override must preserve the binding without editing main."""
+        main = self.file
+        local = main.parent / "task" / main.name
+        local.parent.mkdir()
+        original = main.read_bytes()
+        with (patch.object(project_config, "project_path", return_value=local),
+              patch("agent_box.workflow_state.managed_main_checkout", return_value=main.parent)):
+            description = cli.config_description("tracker.project")
+            self.assertEqual(description["project_file"], str(main))
+            field, = description["fields"]
+            self.assertEqual((field["source"], field["project"]), ("project", "12"))
+            self.run_set("--project", "--dry-run", "workflow.auto_push=false")
+            self.assertFalse(local.exists())
+            self.run_set("--project", "workflow.auto_push=false")
+            self.assertEqual(project_config.load(local), {**self.binding, "workflow": {"auto_push": False}})
+            self.assertEqual(cli.config_description()["project_file"], str(local))
+        self.assertEqual(main.read_bytes(), original)
+
+    def test_project_ports_must_fit_the_hosts_network_before_preview_or_save(self):
+        """A valid loopback publication cannot be used with the inherited host network."""
+        config = Config()
+        config.box.network.mode = "host"
+        save_config(config)
+        original = self.file.read_bytes()
+        for flags in (["--dry-run"], []):
+            with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "host network"):
+                self.run_set("--project", *flags, 'box.network.ports=["8080:80"]')
+            self.assertEqual(self.file.read_bytes(), original)
+
     def test_set_writes_nested_values_after_showing_the_diff_and_keeps_the_binding(self):
         """The agent shows the user this diff; the file must then hold exactly that change."""
         with patch.object(runtime, "apply_config", side_effect=AssertionError("apply reached")):
@@ -104,6 +134,29 @@ class ConfigSetTests(unittest.TestCase):
                     # Blaming the file on disk would send the user hunting for a secret that is not there.
                     self.assertIn("proposed change; file unchanged", str(error.exception))
                 self.assertEqual(self.file.read_text(), before)
+
+    def test_project_tracker_cannot_redirect_the_selected_host_account(self):
+        """Saving a new URL should report the same server conflict as the next launch."""
+        config = Config.from_dict({"tracker": {"enabled": True, "connections": {
+            "vikunja": {"url": "https://tracker.example", "token": "private-marker"}}}})
+        save_config(config)
+        before = self.file.read_bytes()
+        with self.assertRaisesRegex(AgentBoxError, "different tracker server"):
+            self.run_set("--project", 'tracker.connections.vikunja.url="https://other.example"')
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_project_models_must_support_the_effort_on_a_known_connection(self):
+        """A valid effort for the CLI can still conflict with this host's model catalog."""
+        config = Config.from_dict({"agents": {"external_apis": {"lab": {
+            "models": {"demo": {"supported_efforts": ["low"]}},
+            "claude": {"url": "https://api.example"},
+        }}}})
+        save_config(config)
+        candidate = dict(provider="claude", api_provider="lab", model="demo", effort="high")
+        before = self.file.read_bytes()
+        with self.assertRaisesRegex(AgentBoxError, "workflow.worker.models.0.*effort"):
+            self.run_set("--project", "workflow.worker.models=" + json.dumps([candidate]))
+        self.assertEqual(self.file.read_bytes(), before)
 
     def test_project_set_rejects_slash_ids_for_known_gemini_but_allows_unresolved_connections(self):
         """A saved project must still load with the current connections while remaining portable to other hosts."""

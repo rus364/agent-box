@@ -19,6 +19,8 @@ class SetupScopeTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.path = self.root / ".agent-box.json"
         self.config = Config()
+        self.config.tracker.enabled = True
+        self.config.workflow.enabled = True
         self.config.tracker.provider = "vikunja"
         self.config.tracker.connections["vikunja"] = TrackerConnection("https://tasks.example", "fixture")
         self.adapter = Mock()
@@ -35,6 +37,17 @@ class SetupScopeTests(unittest.TestCase):
 
     def bind(self, recursive=True, server="https://tasks.example"):
         write_setup(self.root, Binding("vikunja", server, "12", recursive))
+
+    def test_tracker_only_setup_writes_the_binding_without_workflow_instructions(self):
+        """Tracker-only users cannot follow workflow commands or use its uninstalled skills."""
+        self.config.workflow.enabled = False
+        claude = self.root / "CLAUDE.md"
+        claude.write_bytes(b"Project rules\r\n")
+        result = self.setup("--apply")
+        self.assertEqual(result["written"], [str(self.path)])
+        self.assertEqual(Binding.load(self.root).project, "12")
+        self.assertFalse((self.root / "AGENTS.md").exists())
+        self.assertEqual(claude.read_bytes(), b"Project rules\r\n")
 
     def test_refresh_preserves_recursive_scope_and_overrides_in_preview_and_apply(self):
         """Refreshing an old AGENTS block must keep access to child projects and their tasks."""

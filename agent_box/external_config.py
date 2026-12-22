@@ -547,7 +547,13 @@ def validate_connections(config):
     errors = []
     for name, spec in config.agents.external_apis.items():
         if spec.enabled and (not spec.api_key.strip() or not any(getattr(spec, cli).url for cli in CLI_MODEL_DEFAULTS)):
-            errors.append(f"agents.external_apis.{name}: enabled provider requires an API key and a CLI URL")
+            errors.append(f"agents.external_apis.{name}.enabled requires an API key and a CLI URL")
+    return errors + validate_candidates(config)
+
+
+def validate_candidates(config):
+    """Project overrides can select models, but a session need not carry every host credential."""
+    errors = []
     for path, candidate in config.workflow.candidates():
         api, cli = candidate.get('api_provider'), candidate.get('provider')
         # A malformed name is WorkflowConfig.validate's error to report, not a lookup to crash on.

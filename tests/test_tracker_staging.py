@@ -520,6 +520,17 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(instance.get('8').state, 'Backlog')
         self.assertFalse((self.root / BINDING_FILE).exists())
 
+    def test_conflicting_project_settings_stop_cutover_before_renaming_source(self):
+        """The new binding must be writable before either tracker project changes name."""
+        self.clone()
+        cli.effective_config().box.network.mode = "host"
+        path = self.root / BINDING_FILE
+        path.write_text(json.dumps({"version": 2, "box": {"network": {"ports": ["8080:80"]}}}))
+        with self.assertRaisesRegex(AgentBoxError, "host network"):
+            adoption.cutover(self.root, self.receipt, True)
+        self.assertEqual(self.client.get("/projects/1")["title"], "Root")
+        self.assertFalse((self.root / "AGENTS.md").exists())
+
     def test_a_changed_binding_or_edited_instruction_block_stops_before_renaming_source(self):
         self.clone()
         (self.root / 'AGENTS.md').write_text('<!-- BEGIN AGENT-BOX workflow broken -->\n')

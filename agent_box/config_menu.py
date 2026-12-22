@@ -9,7 +9,9 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, EXTERNAL_ENDPOINTS, K3S_LIFETIMES, TOOL_GROUP_HELP, LAUNCH_AGENTS, Config, CredentialsConfig, EnvConfig, REVIEW_INCREMENTAL, REVIEW_PRESETS, TRACKER_PROVIDERS, AgentProxyConfig, TrackerConnection, candidate_label, model_entry, reviewer_list_contains
+from .config import (AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, CHOICES, EXTERNAL_ENDPOINTS, REVIEW_PRESETS,
+                     TOOL_GROUP_HELP, TRACKER_PROVIDERS, AgentProxyConfig, Config, CredentialsConfig, EnvConfig,
+                     TrackerConnection, candidate_label, candidate_list, model_entry, reviewer_list_contains, validate)
 from . import api_models, freehand, speed
 from .errors import AgentBoxError
 from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAULTS, ExternalProvider, agy_endpoint_base, cli_models, cli_settings, draft_agy_gateway, effective_model,
@@ -18,20 +20,6 @@ from .external_config import (API_EFFORTS, MCODE_FORMATS, EFFORTS, SHARED_DEFAUL
 from .model_catalog import load_model_catalogs
 from .usage_config import STORAGE as USAGE_LAYOUT_PATH
 
-CHOICES = {
-    "host.personal_browser.browser": ("auto", "chrome", "chromium"),
-    "box.network.mode": ("default", "host"),
-    "agents.default": LAUNCH_AGENTS,
-    "tracker.provider": ("", *TRACKER_PROVIDERS),
-    "workflow.merge_mode": ("github", "local"),
-    "workflow.balance.mode": ("off", "weighted"),
-    "workflow.sync.policy": ("off", "auto", "always"),
-    "workflow.sync.scope": ("parent", "project"),
-    "workflow.review.policy": ("off", "auto", "always"),
-    "workflow.review.incremental": REVIEW_INCREMENTAL,
-    "workflow.review.github_provider": ("auto", "local", "codex", "claude"),
-    "box.k3s.lifetime": K3S_LIFETIMES,
-}
 HELP = {
     "workflow.text_max_bytes": "Maximum delivered UTF-8 bytes (default 65536). Oversized notes/reports use the configured scout once; requirements stay exact and unresolved overflow stops delivery. Diffs are read on demand. Global only; not a session spending budget.",
     "workflow.text_retention_days": "Keep temporary text pages for this many days (default 7). New entries keep their creation-time expiry; setting changes affect new entries. Writes/preparation silently clean expired owned entries. Reads do not delete files. Global only.",
@@ -632,14 +620,6 @@ def needed_tools(draft):
     return CredentialsConfig.from_dict(draft.get("credentials")).needed_tools()
 
 
-def validate(config):
-    errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
-              + config.agents.proxy.validate(editing=True) + validate_connections(config))
-    if not errors and (problem := config.workflow.review.final_selection_error()):
-        errors.append(problem)
-    return errors
-
-
 @dataclass
 class EditResult:
     """A save, or an explicit navigation that must not save the global draft."""
@@ -704,12 +684,6 @@ def env_entries(name, value):
         raise ValueError("Not saved: " + ", ".join(json.dumps(entry, ensure_ascii=False) for entry in dropped)
                          + "; names use letters, digits and _ and do not start with a digit; values are text")
     return kept
-
-
-def candidate_list(path):
-    """A role's ordered candidate list: ``workflow.ROLE.models`` or ``workflow.ROLE.tiers.N``."""
-    return (len(path) >= 3 and path[0] == "workflow" and path[1] in ("scout", "worker", "review", "sync")
-            and (len(path) == 3 and path[2] == "models" or len(path) == 4 and path[2] == "tiers" and path[1] != "scout"))
 
 
 def effort_choices(model, vocabulary, current):
@@ -1752,24 +1726,18 @@ def edit(config, *, project=None):
                     elif action == "save":
                         try:
                             result = drafted()
-                        except AgentBoxError as exc:
-                            notice = str(exc)
-                            continue
-                        except RecursionError:
-                            notice = "JSON nesting is too deep."
-                            continue
-                        if project_mode:
-                            try:
-                                validate_project(overrides, Path(".agent-box.json"))
-                                errors = result.workflow.validate(result.agents.external_apis)
-                            except AgentBoxError as exc:
-                                errors = [str(exc)]
-                        else:
+                            if project_mode:
+                                validate_project(overrides, Path(".agent-box.json"), baseline=config)
+                                return EditResult(result, project=overrides)
                             errors = validate(result)
+                        except AgentBoxError as exc:
+                            errors = [str(exc)]
+                        except RecursionError:
+                            errors = ["JSON nesting is too deep."]
                         if errors:
                             notice = errors[0]
                         else:
-                            return EditResult(result, project=overrides)
+                            return EditResult(result)
                     continue
                 value = section[name]
                 if model_values:

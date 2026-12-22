@@ -1517,6 +1517,16 @@ class ProjectMenuTests(unittest.TestCase):
         reset, _ = self.edit(Config(), [*identity, 'r', *save], project=project)
         self.assertEqual(reset.project, {'tracker': {'recursive': True}})
 
+    def test_project_save_keeps_the_menu_open_on_inherited_port_conflicts(self):
+        """Saving a project must leave a chance to repair a conflict with this host."""
+        import curses
+        config = Config()
+        config.box.network.mode = "host"
+        project = {"box": {"network": {"ports": ["8080:80"]}}}
+        result, screen = self.edit(config, [curses.KEY_END, curses.KEY_UP, "\n", "\x1b"], project=project)
+        self.assertIsNone(result)
+        self.assertIn("host network", " ".join(screen.drawn))
+
     def test_copy_empty_global_url_requires_correction_before_save(self):
         """A copy action cannot bypass the required project URL validation."""
         import curses

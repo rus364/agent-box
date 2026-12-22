@@ -22,7 +22,8 @@ repository select its own provider in `.agent-box.json`.
    private snapshot; see the provider sections below for what each needs.
 2. Enable the **workflow** if you want the `ab-*` skills; with the tracker
    alone only `ab-tracker` is installed.
-3. Bind each repository to its project with the `ab-setup` skill, or directly:
+3. Bind each repository to its project with `ab-setup` when Workflow is enabled,
+   or use the tracker commands directly.
 
 ```bash
 agent-box tracker status                           # account, binding, lifecycle columns
@@ -32,11 +33,12 @@ agent-box tracker setup --project 12 --apply       # save the binding
 ```
 
 `setup` previews, for every project in scope, the board it resolved and the
-lifecycle columns it recognized; `--apply` writes `.agent-box.json` and a
-managed block at the start of `AGENTS.md` (and an import into an existing
-`CLAUDE.md`, which it never creates). It preserves your other project
-overrides and text, and refuses blocks you edited. Commit the binding: a clone
-on another machine then needs only a matching global connection.
+lifecycle columns it recognized. `--apply` saves the binding in `.agent-box.json`
+and preserves your other overrides. With Workflow off, setup leaves repository
+instructions untouched. With Workflow on, setup also maintains a block at
+the start of `AGENTS.md` and an import in an existing `CLAUDE.md`. It preserves
+your text and refuses to replace edited blocks. Commit the binding so a clone
+on another machine needs only a matching global connection.
 
 The binding stores `tracker.provider`, `tracker.project`, `tracker.recursive`
 and the connection URL; see

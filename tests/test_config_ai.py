@@ -145,6 +145,12 @@ class ConfigAiTests(unittest.TestCase):
         self.run_ai("codex")
         self.assertEqual(self.launch.call_args.args[0][0], "codex")
 
+    def test_skill_names_the_reviewers_editable_model_path(self):
+        """The role name reviewer is not the section name accepted by config set."""
+        text = SKILL.read_text()
+        self.assertIn("workflow.review.models", text)
+        self.assertNotIn("workflow.reviewer.models", text)
+
     def test_the_skill_uses_only_config_commands_that_exist(self):
         """A skill telling the agent to run a missing command would stall the session."""
         text = SKILL.read_text()

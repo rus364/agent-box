@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_box import project_config, runtime
-from agent_box.config import Config, TrackerConnection, effective_config, session_account
+from agent_box.config import Config, TrackerConnection, effective_config, save_config, session_account
 from agent_box.launch_options import LaunchOptions
 from agent_box.errors import AgentBoxError
 from agent_box.paths import HOST_LAUNCHER
@@ -48,6 +48,18 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertTrue(result.box.browser.enabled)
         self.assertTrue(result.box.tools.groups['analysis'])
         self.assertEqual(self.config.to_dict(), original)
+
+    def test_project_save_checks_inherited_ports_without_blocking_portable_reads(self):
+        """Two valid layers may publish the same port once combined on this host."""
+        data = {"box": {"k3s": {"enabled": True, "ports": ["8080:80"]}}}
+        self.config.box.network.ports = ["8080:90"]
+        with patch("agent_box.config.CONFIG_FILE", self.root / "config.json"):
+            save_config(self.config)
+            with self.assertRaisesRegex(AgentBoxError, "overlap"):
+                project_config.save(self.path, data)
+            self.assertFalse(self.path.exists())
+            self.path.write_text(json.dumps({"version": 2, **data}))
+            self.assertEqual(project_config.load(self.path), data)
 
     def test_a_project_brings_its_own_registry_mirrors(self):
         """Registry names are free-form keys, so the field rule must accept any of them."""

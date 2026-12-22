@@ -64,6 +64,28 @@ class ConfigProposalTests(unittest.TestCase):
             self.command("proposal", "apply", answer="y")
         self.apply.assert_not_called()
 
+    def test_unrendered_setting_can_be_proposed_even_at_its_default(self):
+        """Only the host can tell whether an explicit value or reset is a no-op."""
+        directory = self.root / "rendered"
+        config = load_config()
+        config.agents.claude.statusline.enabled = False
+        save_config(config)
+        runtime.sync_tracker_runtime(config, directory, policy=True)
+        path = "agents.claude.statusline.enabled"
+        with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")}):
+            for args in ([f"{path}=true"], ["--reset", path]):
+                with self.subTest(args=args):
+                    preview = self.command("set", "--global", *args)
+                    self.assertIn(f"- {path} = <unknown>", preview)
+                    self.assertIn(f"+ {path} = true", preview)
+                    self.assertIn(f"- {path} = <unknown>", self.command("proposal"))
+            self.assertEqual(config_proposal.load(self.proposal), {"set": {}, "reset": [path]})
+            self.command("set", "--global", "workflow.auto_push=true")
+            self.assertTrue(self.proposal.is_file())
+        self.assertIn(f"- {path} = false", self.command("proposal"))
+        self.assertFalse(load_config().agents.claude.statusline.enabled)
+        self.apply.assert_not_called()
+
     def test_a_box_can_propose_both_revoking_and_enabling_the_host_delegation_grant(self):
         """A missing opt-in would make revocation look like a no-op before the host can confirm it."""
         directory = self.root / "rendered"
@@ -132,6 +154,7 @@ class ConfigProposalTests(unittest.TestCase):
         for args, message in ((('host.notifications.telegram_token="token-secret-value"',), "credential"),
                               (('box.env.forward=["NAME"]',), "environment"),
                               (('workflow.review.max_files="nine"',), "invalid type"),
+                              (('workflow.review.sensitive_paths=["docs/**", 1]',), "must contain strings"),
                               (('workflow.reserve_percent=true',), "invalid type"),
                               (("workflow.reserve_percent=100",), "workflow.reserve_percent"),
                               (("workflow.reserve_percent=7.5",), "whole number"),
@@ -148,6 +171,41 @@ class ConfigProposalTests(unittest.TestCase):
                     self.command("set", "--global", *args)
                 self.assertNotIn("secret-value", str(error.exception))
                 self.assertFalse(self.proposal.exists())
+
+    def test_global_proposals_cannot_grant_or_redirect_credentials(self):
+        """A switch, account list or endpoint can expose an existing secret without naming it."""
+        config = load_config().to_dict()
+        config["agents"]["proxy"] = {"url": "http://proxy.example"}
+        config["agents"]["external_apis"] = {"lab": {
+            "api_key": "private-marker", "codex": {"url": "https://api.example"}}}
+        config["tracker"]["connections"] = {"vikunja": {"url": "https://tasks.example", "token": "private-marker"}}
+        save_config(Config.from_dict(config))
+        for path, value in (
+            ("credentials.github.config", True),
+            ("credentials.gitlab.config", True),
+            ("credentials.git.full_config", True),
+            ("credentials.registries.enabled", True),
+            ("credentials.registries.hosts", ["registry.example"]),
+            ("credentials.kubernetes.files", ["cluster"]),
+            ("credentials.cloud.aws.profiles", ["account"]),
+            ("agents.host_env.api_keys", True),
+            ("agents.host_env.transport", False),
+            ("agents.proxy.enabled", True),
+            ("agents.proxy.url", "http://other.example"),
+            ("tracker.enabled", True),
+            ("tracker.connections.vikunja.url", "https://other.example"),
+            ("agents.external_apis.lab.enabled", True),
+            ("agents.external_apis.lab.codex.url", "https://other.example"),
+        ):
+            for args in ([f"{path}={json.dumps(value)}"], ["--reset", path]):
+                with self.subTest(args=args), self.assertRaisesRegex(AgentBoxError, "credential"):
+                    self.command("set", "--global", *args)
+        self.assertFalse(self.proposal.exists())
+        config_proposal.save(self.proposal, {"set": {"credentials.github.config": True}, "reset": []})
+        with (patch.object(cli, "_inside_session", return_value=False),
+              self.assertRaisesRegex(AgentBoxError, "credential")):
+            self.command("proposal", "apply", answer="yes")
+        self.apply.assert_not_called()
 
     def test_the_host_rechecks_a_hand_edited_or_outdated_proposal_without_writing(self):
         """The file may be edited by hand, and global settings may change after the proposal was made."""

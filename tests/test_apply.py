@@ -1824,6 +1824,68 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn("ab-tracker", report)
         self.assertIn(str(self.claude / "settings.json"), report)
 
+    def test_project_menu_inherits_main_but_saves_only_in_the_task_worktree(self):
+        """Starting with an empty draft would detach the task from its tracker on save."""
+        from agent_box import project_config
+
+        main = self.root / ".agent-box.json"
+        local = self.root / "task" / main.name
+        local.parent.mkdir()
+        inherited = {"tracker": {"project": "12"}, "workflow": {"auto_push": False}}
+        project_config.save(main, inherited)
+        original = main.read_bytes()
+
+        def edit(config, *, project):
+            return EditResult(config, project={**project, "box": {"browser": {"enabled": True}}})
+
+        with (mock.patch.object(project_config, "project_path", return_value=local),
+              mock.patch("agent_box.workflow_state.managed_main_checkout", return_value=self.root),
+              mock.patch("agent_box.config_menu.edit", side_effect=edit)):
+            cli.config_interactive(project=True)
+        self.assertEqual(project_config.load(local), {**inherited, "box": {"browser": {"enabled": True}}})
+        self.assertEqual(main.read_bytes(), original)
+
+    def test_bad_hand_edits_name_the_setting_before_applying_integrations(self):
+        """Neither fallback values nor invalid opt-ins may reach the integration writer."""
+        for path, value in (
+            ("workflow.auto_push", "false"),
+            ("workflow.enabled", 1),
+            ("credentials.github.config", "true"),
+            ("agents.host_env.api_keys", []),
+            ("host.notifications.telegram_token", {"value": "private-marker"}),
+            ("workflow.review.max_files", "5"),
+            ("workflow.review.ignored_paths", ["docs/**", 1]),
+            ("workflow.worker.models", [{"provider": "codex", "model": ["private-marker"], "speed": "fast"}]),
+            ("workflow.merge_mode", ""),
+            ("agents.default", "private-marker"),
+            ("host.personal_browser.browser", "private-marker"),
+            ("tracker.provider", "private-marker"),
+            ("tracker.connections.vikunja.token", False),
+            ("tracker.connections.vikunja.url", "https://me:private-marker@tasks.example"),
+            ("agents.proxy.url", "https://me:private-marker@proxy.example"),
+            ("workflow.review.policy", "private-marker"),
+            ("workflow.reserve_percent", 100),
+            ("agents.codex.native_agent_wait.interval_seconds", 0),
+            ("box.network.mode", "private-marker"),
+            ("box.k3s.ready_timeout", "60"),
+            ("box.env.set", {"NAME": ["private-marker"]}),
+            ("credentials.kubernetes.files", ["../private-marker"]),
+            ("agents.external_apis.lab.enabled", True),
+        ):
+            data = value
+            for key in reversed(path.split(".")):
+                data = {key: data}
+            original = json.dumps({"version": config_module.VERSION, **data})
+            config_module.CONFIG_FILE.write_text(original)
+            with self.subTest(path=path), mock.patch.object(runtime, "apply_config", return_value=[]) as apply:
+                with self.assertRaises(AgentBoxError) as raised:
+                    cli.config_apply()
+                self.assertIn(path, str(raised.exception))
+                self.assertNotIn("private-marker", str(raised.exception))
+                apply.assert_not_called()
+                self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+                self.assertEqual(config_module.CONFIG_FILE.read_text(), original)
+
     def test_config_apply_applies_the_saved_configuration(self):
         """The one command for a config.json somebody edited by hand."""
         config_module.save_config(self._enabled())

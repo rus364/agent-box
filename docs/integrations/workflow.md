@@ -12,7 +12,7 @@ How the guarantees below are implemented is recorded in the
 
 ## Enabling it
 
-1. Set up the [tracker](tracker.md) and bind the repository with `ab-setup`.
+1. Set up a [tracker connection](tracker.md) in `agent-box config`.
 2. Enable **Workflow** in `agent-box config`. Saving installs the skills and
    native agent profiles. After upgrading through uv/pipx, the next host launch
    refreshes them automatically; `config apply` can explicitly retry application.
@@ -21,7 +21,8 @@ How the guarantees below are implemented is recorded in the
    [Git and GitHub](git.md)) to push branches and open pull requests; the
    tracker's own GitHub token does not cover it. Local merge mode needs only
    working Git transport.
-3. Configure model lists for the roles you want to delegate (optional; see
+3. Run `ab-setup` to bind the repository and install workflow instructions.
+4. Configure model lists for the roles you want to delegate (optional, see
    [models and routing](#models-and-routing)). MiniMax, Antigravity and Freehand
    coordinators need a configured managed reviewer for local review.
 

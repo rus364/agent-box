@@ -2,6 +2,12 @@
 
 ## 0.5.2
 
+- Project edits in task worktrees keep the inherited tracker binding and
+  check for conflicts with global settings. Global proposals keep changes
+  to settings missing from a session and refuse credential forwarding.
+  `config apply` names invalid settings before changing integrations.
+  Tracker-only setup leaves repository instructions untouched.
+
 - Review acceptance can carry over a proven clean merge or rebase onto a newer
   base. Validate the new head and follow `workflow inspect`. Overlapping files
   and small fixes after findings get focused reviews, including final review.

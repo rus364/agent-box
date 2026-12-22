@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from . import migrations
-from .config import Config, MODEL_ENTRY, TRACKER_PROVIDERS
+from .config import Config, MODEL_ENTRY, TRACKER_PROVIDERS, candidate_list
 from .errors import AgentBoxError
 from .repo_binding import BINDING_FILE, repository_root, server_identity
 
@@ -15,7 +15,7 @@ def _fields(value, parts=()):
     if isinstance(value, dict) and parts != ("k3s", "registry_mirrors"):
         return {key: _fields(item, (*parts, key)) for key, item in value.items()}
     # A candidate list holds objects; a one-element list carries the entry's own rule.
-    if parts[:1] == ("workflow",) and ("models" in parts or "tiers" in parts):
+    if candidate_list(parts):
         return [MODEL_ENTRY]
     if parts == ("k3s", "registry_mirrors"):
         return dict  # registry names are the user's own; K3sConfig.validate checks entries
@@ -87,7 +87,12 @@ def changed(data, assignments=(), resets=()):
     return result
 
 
-def validate(data, path):
+def check_tracker_server(account_url, project_url):
+    if account_url and project_url and server_identity(account_url) != server_identity(project_url):
+        raise AgentBoxError("Repository binding targets a different tracker server; pass --tracker or update the project binding")
+
+
+def validate(data, path, *, baseline=None):
     if not isinstance(data, dict):
         raise AgentBoxError(f"Invalid project configuration: {path}: expected a JSON object")
     data = migrations.PROJECT_CONFIG.prepare({"version": migrations.PROJECT_CONFIG.version, **data})
@@ -148,8 +153,18 @@ def validate(data, path):
     for key in ("merge_mode",):
         if key in workflow and not workflow[key]:
             raise AgentBoxError(f"Invalid project configuration: {path}: workflow.{key} must be nonempty")
-    merged = Config.from_dict(merge(Config().to_dict(), data))
-    errors = merged.workflow.validate() + merged.box.validate()
+    # A checked-in file must remain readable on another host, including for repair.
+    # Check conflicts with the current host or session only when editing.
+    merged = Config.from_dict(merge((baseline or Config()).to_dict(), data))
+    errors = merged.workflow.validate(merged.agents.external_apis) + merged.box.validate()
+    if baseline is not None and not errors:
+        from .external_config import validate_candidates
+        errors = validate_candidates(merged)
+        if merged.tracker.enabled:
+            provider = merged.tracker.provider
+            # A temporary --tracker account is not the host's saved server.
+            url = getattr(baseline, "_global_tracker_urls", {}).get(provider, baseline.tracker.connection(provider).url)
+            check_tracker_server(url, tracker.get("connections", {}).get(provider, {}).get("url"))
     if errors:
         raise AgentBoxError(f"Invalid project configuration: {path}: {errors[0]}")
 
@@ -194,12 +209,12 @@ def load(path=None):
     return data
 
 
-def save(path, data):
-    validate(data, path)
+def save(path, data, *, baseline=None):
+    from .config import effective_config
     if path.is_symlink():
         raise AgentBoxError(f"Refusing symlink: {path}")
+    validate(data, path, baseline=baseline or effective_config(include_project=False))
     migrations.write(path, data, migrations.PROJECT_CONFIG,
-                     validate=lambda value: validate(value, path),
                      mode=path.stat().st_mode & 0o777 if path.exists() else 0o644)
 
 

@@ -77,7 +77,7 @@ def _read_usage(data, *, saved=False):
     statusline = claude.get("statusline", {})
     try:
         if not isinstance(statusline, dict) or statusline.keys() - {"enabled"}:
-            raise AgentBoxError("Unsupported Claude status-line settings")
+            raise AgentBoxError("agents.claude.statusline: Unsupported Claude status-line settings")
         return checked_layout(data.get("usage", {}))
     except AgentBoxError as exc:
         if saved:
@@ -867,6 +867,25 @@ TIERS = range(1, 4)
 TIERED_ROLES = ("worker", "reviewer", "sync")
 
 
+def candidate_list(path):
+    """A role's ordered candidate list: ``workflow.ROLE.models`` or ``workflow.ROLE.tiers.N``."""
+    return (len(path) >= 3 and path[0] == "workflow" and path[1] in ("scout", "worker", "review", "sync")
+            and (len(path) == 3 and path[2] == "models" or len(path) == 4 and path[2] == "tiers" and path[1] != "scout"))
+
+
+def check_workflow_list(path, value):
+    """Review paths and candidate entries must survive parsing without dropping fields."""
+    dotted = ".".join(path)
+    if candidate_list(path):
+        for index, item in enumerate(value):
+            if not isinstance(item, dict) or any(key not in MODEL_ENTRY or type(field) is not MODEL_ENTRY[key]
+                                                  for key, field in item.items()):
+                raise AgentBoxError(f"{dotted}.{index} must be an object with "
+                                    f"{', '.join(MODEL_ENTRY)} fields of the right types")
+    elif any(not isinstance(item, str) for item in value):
+        raise AgentBoxError(f"{dotted} must contain strings")
+
+
 def model_entry(data):
     """One candidate: the CLI that runs it, and the model it runs.
 
@@ -1347,11 +1366,11 @@ class AgentProxyConfig:
         if (url is None or url.scheme != "http" or not url.hostname or url.username is not None
                 or url.path not in ("", "/") or url.query or url.fragment or port == 0
                 or any(char.isspace() or ord(char) < 32 for char in self.url)):
-            return ["Agent HTTP proxy needs an http://host[:port] URL. Enter credentials separately."]
+            return ["Agent HTTP proxy needs an http://host[:port] URL. Enter credentials separately from agents.proxy.url."]
         if self.password and not self.username:
-            return ["Agent HTTP proxy password requires a username."]
+            return ["agents.proxy.password: Agent HTTP proxy password requires a username."]
         if ":" in self.username or any(char in "\r\n\0" for char in self.username + self.password + self.no_proxy):
-            return ["Agent HTTP proxy credentials or bypass list contain an invalid character."]
+            return ["agents.proxy: Agent HTTP proxy credentials or bypass list contain an invalid character."]
         return []
 
     def environment(self, inherited: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1707,13 +1726,86 @@ class Config:
         )
 
 
-def load_config(path: Path | None = None, *, required=False) -> Config:
+CHOICES = {
+    "host.personal_browser.browser": ("auto", "chrome", "chromium"),
+    "box.network.mode": ("default", "host"),
+    "agents.default": LAUNCH_AGENTS,
+    "tracker.provider": ("", *TRACKER_PROVIDERS),
+    "workflow.merge_mode": ("github", "local"),
+    "workflow.balance.mode": ("off", "weighted"),
+    "workflow.sync.policy": ("off", "auto", "always"),
+    "workflow.sync.scope": ("parent", "project"),
+    "workflow.review.policy": ("off", "auto", "always"),
+    "workflow.review.incremental": REVIEW_INCREMENTAL,
+    "workflow.review.github_provider": ("auto", "local", "codex", "claude"),
+    "box.k3s.lifetime": K3S_LIFETIMES,
+}
+
+
+def validate(config):
+    """Global drafts and hand-edited files must pass the same checks before applying."""
+    from .external_config import validate_connections
+    from .repo_binding import server_identity
+    errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
+              + config.agents.proxy.validate(editing=True) + validate_connections(config))
+    for provider, connection in config.tracker.connections.items():
+        if connection.url:
+            try:
+                server_identity(connection.url)
+            except AgentBoxError as exc:
+                errors.append(f"tracker.connections.{provider}.url: {exc}")
+    if not errors and (problem := config.workflow.review.final_selection_error()):
+        errors.append(problem)
+    return errors
+
+
+def _check_saved_fields(data, config):
+    """A typed Config alone cannot tell an omitted field from a rejected value."""
+    schema = Config().to_dict()
+    schema["tracker"]["connections"] = {
+        name: {**TrackerConnection().to_dict(), "username": ""} for name in TRACKER_PROVIDERS}
+    # These readers discard unsafe names. Compare the selections without echoing them.
+    schema["credentials"] = config.credentials.to_dict()
+    schema["box"]["env"] = config.box.env.to_dict()
+
+    def check(values, expected, path=()):
+        for key, value in values.items():
+            if key not in expected:
+                continue
+            full = (*path, key)
+            dotted = ".".join(full)
+            field = expected[key]
+            if type(value) is not type(field):
+                raise AgentBoxError(f"{dotted} has an invalid type, expected {type(field).__name__}")
+            if dotted in CHOICES and value.strip() not in CHOICES[dotted]:
+                raise AgentBoxError(f"{dotted} must be one of: {', '.join(CHOICES[dotted])}")
+            if dotted in ("box.env.set", "box.env.forward") or full[0] == "credentials" and isinstance(field, list):
+                if len(value) != len(field):
+                    raise AgentBoxError(f"{dotted} contains an invalid or duplicate entry")
+            elif isinstance(field, dict) and field:
+                check(value, field, full)
+            elif isinstance(field, list) and full[0] == "workflow":
+                check_workflow_list(full, value)
+
+    check(data, schema)
+
+
+def _config_for_apply(data):
+    config = Config.from_dict(data, saved=True)
+    _check_saved_fields(data, config)
+    errors = validate(config)
+    if errors:
+        raise AgentBoxError(errors[0])
+    return config
+
+
+def load_config(path: Path | None = None, *, required=False, for_apply=False) -> Config:
     """The saved configuration; only a missing file means all defaults.
 
     A file that exists but cannot be read stops here: read as defaults, it
     would let the menu save them over it and `config apply` unapply integrations.
+    The apply path checks the exact document read under the integration lock.
     """
-    from .errors import AgentBoxError
     path = CONFIG_FILE if path is None else path
     try:
         data = read_json(path)
@@ -1728,7 +1820,8 @@ def load_config(path: Path | None = None, *, required=False) -> Config:
     if not isinstance(data, dict):
         raise AgentBoxError(f"{path} is not a JSON object. Fix the file, or delete it "
                             "to start from defaults")
-    return Config.from_dict(migrations.GLOBAL_CONFIG.prepare(data), saved=True)
+    data = migrations.GLOBAL_CONFIG.prepare(data)
+    return _config_for_apply(data) if for_apply else Config.from_dict(data, saved=True)
 
 
 def save_config(config: Config, path: Path | None = None) -> None:
@@ -1749,14 +1842,8 @@ def save_config(config: Config, path: Path | None = None) -> None:
 
 def migrate_config(path: Path | None = None) -> bool:
     """Persist during explicit apply or the first launch of an updated package."""
-    def validate(data):
-        config = Config.from_dict(data)
-        errors = config.workflow.validate(config.agents.external_apis) + config.box.validate() + config.agents.proxy.validate()
-        if errors:
-            from .errors import AgentBoxError
-            raise AgentBoxError(errors[0])
     return migrations.upgrade(CONFIG_FILE if path is None else path,
-                              migrations.GLOBAL_CONFIG, validate=validate, mode=SECRET_MODE)
+                              migrations.GLOBAL_CONFIG, validate=_config_for_apply, mode=SECRET_MODE)
 
 
 def session_account(config):

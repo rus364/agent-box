@@ -16,7 +16,7 @@ from ..config import effective_config
 from .. import migrations
 from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
-from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_setup
+from ..repo_binding import BINDING_FILE, Binding, NoWorktree, repository_root, server_identity, write_binding, write_setup
 from .audit import audit_project
 from .core import (DESCRIPTION_CHANGED_HINT, NORMALIZED_LABEL, STATES, AmbiguousReference, ContextLinks,
                    InvalidTaskReference, Task, TrackerError, after_write, check_claim, check_readiness,
@@ -150,7 +150,7 @@ def parser():
     cmd.add_argument("--project", required=True)
     cmd.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=None,
                      help="Include child projects; omission preserves the same binding's scope, otherwise root only")
-    cmd.add_argument("--apply", action="store_true", help="Save binding and managed repository instructions")
+    cmd.add_argument("--apply", action="store_true", help="Save binding and, when Workflow is enabled, managed instructions")
     cmd = sub.add_parser("adopt", help="Clone, normalize or activate a staging project tree")
     cmd.add_argument("operation", choices=("clone", "boards", "cutover"))
     cmd.add_argument("--project", help="Source project for clone; for boards, select one staging project ID")
@@ -469,8 +469,12 @@ def dispatch(args):
             raise TrackerError("Fix the board lifecycle first: " + "; ".join(
                 f"project {entry['project']}: {', '.join(entry['problems'])}" for entry in broken),
                 "configuration")
-        return {"written": write_setup(root, binding), "binding": asdict(binding),
-                "lifecycle": report}
+        if config.workflow.enabled:
+            written = write_setup(root, binding)
+        else:
+            write_binding(root, binding)
+            written = [str(root / BINDING_FILE)]
+        return {"written": written, "binding": asdict(binding), "lifecycle": report}
     task_writes = {"update", "tier", "relation", "comment", "check", "state", "normalized", "claim", "move"}
     needs_binding = args.command in task_writes or args.command in {"ready", "next", "create", "delete-project"}
     sync = "AGENT_BOX_SYNC_PARENT" in os.environ

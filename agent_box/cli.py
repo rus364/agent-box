@@ -465,7 +465,7 @@ def config_description(prefix: str = "") -> dict:
     from .model_catalog import BUNDLED_MODELS
     source = effective_config_source()
     baseline = effective_config(include_project=False)
-    project_file = project_config.project_path()
+    project_file = project_config.effective_path()
     project = project_config.load(project_file)
     defaults = Config().to_dict()
     known = baseline.to_dict()
@@ -641,15 +641,16 @@ def config_set(args: list[str]) -> None:
         _propose_global(baseline, assignments, resets, dry_run)
         return
     file = project_config.project_path()
-    before = project_config.load(file)
+    source = project_config.effective_path(file.parent)
+    before = project_config.load(source)
     after = project_config.changed(before, assignments, resets)
     # The refusal is about the proposal; the file on disk was not changed and holds no such value.
-    project_config.validate(after, f"{file} (proposed change; file unchanged)")
-    project_config.apply(effective_config(include_project=False), after)
+    baseline = effective_config(include_project=False)
+    project_config.validate(after, f"{file} (proposed change; file unchanged)", baseline=baseline)
     diff = "".join(difflib.unified_diff(
         (json.dumps(before, indent=2, ensure_ascii=False) + "\n").splitlines(keepends=True),
         (json.dumps(after, indent=2, ensure_ascii=False) + "\n").splitlines(keepends=True),
-        f"{file} (current)", f"{file} (proposed)"))
+        f"{source} (current)", f"{file} (proposed)"))
     if not diff:
         print(f"No changes: {file}")
         return
@@ -657,7 +658,7 @@ def config_set(args: list[str]) -> None:
     if dry_run:
         print("Dry run: nothing written")
         return
-    project_config.save(file, after)
+    project_config.save(file, after, baseline=baseline)
     print(f"Saved project configuration: {file}")
 
 
@@ -680,15 +681,19 @@ def _checked_global(baseline: dict, proposal: dict):
     choices, and the whole result must pass the menu's validation.
     """
     from . import config_menu, config_proposal
-    from .config import Config
+    from .config import Config, check_workflow_list
     defaults = Config().to_dict()
     for dotted in [*proposal["set"], *proposal["reset"]]:
         path = config_proposal.setting_path(baseline, dotted)
         current = _lookup(baseline, path)
-        if path == ("version",) or _hidden(path) or _hidden_parent(path):
+        rel = config_menu.external(path)
+        # A switch can forward a saved secret, and a new endpoint can redirect it.
+        if (path == ("version",) or _hidden(path) or _hidden_parent(path)
+                or path[0] == "credentials" or path[:2] in {
+                    ("agents", "host_env"), ("agents", "proxy"), ("tracker", "enabled"), ("tracker", "connections")}
+                or rel and (rel[1:] == ("enabled",) or len(rel) == 3 and rel[-1] == "url")):
             raise AgentBoxError(f"config set --global: {dotted} is a credential, environment, installation or execution "
                                 "setting; change it in 'agent-box config'")
-        rel = config_menu.external(path)
         if (current is _MISSING or isinstance(current, dict) and not config_menu.json_field(path)
                 or rel and rel[1:2] == ('models',) and rel[3:4] == ('discovered',)):
             raise AgentBoxError(f"config set --global: {dotted} is not a setting; 'agent-box config describe' lists every path")
@@ -703,14 +708,11 @@ def _checked_global(baseline: dict, proposal: dict):
                 current = config_menu.menu_model_values(_lookup(baseline, path[:-1]), path[:-1], baseline)[path[-1]]
             if type(value) is not type(current) and not {type(value), type(current)} <= {int, float}:
                 raise AgentBoxError(f"config set --global: {dotted} has an invalid type")
-            if config_menu.candidate_list(path):
-                # Loading keeps only object entries, so a malformed one would save as a silently shorter list.
-                from .config import MODEL_ENTRY
-                for index, item in enumerate(value):
-                    if not isinstance(item, dict) or any(key not in MODEL_ENTRY or type(field) is not MODEL_ENTRY[key]
-                                                         for key, field in item.items()):
-                        raise AgentBoxError(f"config set --global: {dotted}.{index} must be an object with "
-                                            f"{', '.join(MODEL_ENTRY)} fields of the right types")
+            if path[0] == "workflow" and isinstance(value, list):
+                try:
+                    check_workflow_list(path, value)
+                except AgentBoxError as exc:
+                    raise AgentBoxError(f"config set --global: {exc}") from None
             choices = config_menu.value_choices(path, _lookup(baseline, path[:-1]), baseline)
             if choices and value not in choices:
                 raise AgentBoxError(f"config set --global: {dotted} must be one of: {', '.join(map(str, choices))}")
@@ -724,12 +726,15 @@ def _checked_global(baseline: dict, proposal: dict):
 def _change_lines(before: dict, after: dict, proposal: dict) -> list[str]:
     """Only the proposed settings: a whole-file diff of config.json would print its credentials."""
     from . import config_proposal
+    source = effective_config_source()
+    known = _rendered_only(before, _snapshot_sections(source)) if source["kind"] == "runtime" else before
     lines = []
     for dotted in [*proposal["reset"], *proposal["set"]]:
         path = config_proposal.setting_path(before, dotted)
-        old, new = _lookup(before, path), _lookup(after, path)
+        old, new = _lookup(known, path), _lookup(after, path)
         if old != new:
-            lines += [f"- {dotted} = {json.dumps(_masked(old, path), ensure_ascii=False)}",
+            previous = "<unknown>" if old is _MISSING else json.dumps(_masked(old, path), ensure_ascii=False)
+            lines += [f"- {dotted} = {previous}",
                       f"+ {dotted} = {json.dumps(_masked(new, path), ensure_ascii=False)}"]
     return lines
 
@@ -932,9 +937,12 @@ def config_interactive(project=False, *, baseline=None) -> None:
             "run 'agent-box config' on the host")
     from . import config_menu
     from . import project_config
-    path = project_config.project_path() if project else None
-    result = (config_menu.edit(baseline or effective_config(include_project=False), project=project_config.load(path))
-              if project else config_menu.edit(load_config()))
+    if project:
+        path = project_config.project_path()
+        baseline = baseline or effective_config(include_project=False)
+        result = config_menu.edit(baseline, project=project_config.load(project_config.effective_path(path.parent)))
+    else:
+        result = config_menu.edit(load_config())
     if result is None:
         print("Configuration unchanged.")
         return
@@ -942,7 +950,7 @@ def config_interactive(project=False, *, baseline=None) -> None:
         config_interactive(project=True, baseline=load_config())
         return
     if project:
-        project_config.save(path, result.project)
+        project_config.save(path, result.project, baseline=baseline)
         print(f"Saved project configuration: {path}")
         return
     config = result.config
