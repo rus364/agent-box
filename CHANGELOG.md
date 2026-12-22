@@ -19,6 +19,11 @@
   keep the completed answer with a diagnostic. Plan sync recovery names
   the relevant commit and command.
 
+- Box launches check networking and k3s before building or updating integrations.
+  Failed host checks and image pulls leave the running cluster intact. Purge
+  lists shared volumes, and stop continues after browser cleanup errors.
+  Doctor, agent help and version queries start no session browser and pull no image.
+
 - Review acceptance can carry over a proven clean merge or rebase onto a newer
   base. Validate the new head and follow `workflow inspect`. Overlapping files
   and small fixes after findings get focused reviews, including final review.

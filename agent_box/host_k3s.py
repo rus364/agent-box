@@ -271,6 +271,7 @@ def _reserve(config, options, workspace):
         elif needs_cleanup and config.box.k3s.enabled:
             # A detached box may have ended without a launcher to clean up.
             # Both modes must apply its recorded policy before creating a new one.
+            k3s.check_replacement(root, config.box.k3s, workspace.host_root)
             runtime.release_k3s(workspace, config, state)
         if not data or not data["owners"]:
             if not data:

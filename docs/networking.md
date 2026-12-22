@@ -98,14 +98,16 @@ launch. `--no-publish` and `--no-host-ports` clear the corresponding list.
 Setting and clearing the same list together is an error. Flags never save
 configuration. `--network=default` overrides even a saved host mode.
 
-A running box keeps its network. Matching effective settings can join it;
-different mode/mappings are refused without interrupting any session. The
-launcher verifies actual Podman mode and bindings against the creation policy.
-Changes to enabled k3s publications also require stopping the workspace.
-An ordinary launch after a temporary `--network=host` is refused: repeat the
-flag, or explicitly run `agent-box stop` and relaunch normally. The same rule
-prevents silently inheriting temporary publications or host forwards. A stopped
-box's next creation uses the current saved settings and new launch flags.
+A running box keeps its network. A join checks Podman's actual mode and port
+bindings against the box's creation settings. Explicit changes to the mode,
+publications or forwards require `agent-box stop` and a new launch. Changing
+enabled k3s publications also requires stopping the workspace.
+
+When you omit launch flags, you can join a box with temporary loopback
+publications. If the saved settings do not authorize the box's host network,
+host forwards or publications beyond loopback, the join refuses. Repeat the
+original `--network=host`, `--host-port` or `--publish` options to authorize
+that access, or stop the box and relaunch with the current settings.
 
 For [nested containers](nested-podman.md#network-and-storage-boundaries), publish
 at both layers: inner `-p 0.0.0.0:18080:8080` plus outer

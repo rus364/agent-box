@@ -161,7 +161,7 @@ class InvocationTests(TestCase):
                 else:
                     cli.main()
                     self.assertEqual(container.call_args.args[0], ["agy", "-p", "prompt"])
-                    self.assertEqual(container.call_args.kwargs, {"api_provider": "lab"})
+                    self.assertEqual(container.call_args.kwargs["api_provider"], "lab")
 
     def test_read_only_launches_skip_the_package_refresh(self):
         """A pending package update leaves profiles alone when Antigravity only displays information."""
@@ -180,11 +180,12 @@ class InvocationTests(TestCase):
                         else:
                             cli.main()
             self.assertEqual(boxed.call_count, 4)
+            self.assertTrue(all(call.kwargs["before_launch"] is None for call in boxed.call_args_list))
             self.assertEqual(hosted.call_count, 4)
             refresh.assert_not_called()
             with mock.patch.object(cli.sys, "argv", ["agent-box", "agy", "login"]):
                 cli.main()
-            refresh.assert_called_once()
+            self.assertIs(boxed.call_args.kwargs["before_launch"], refresh)
 
 
 class WorkspaceLaunchTests(IsolatedRuntimeTest):

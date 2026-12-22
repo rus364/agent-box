@@ -127,7 +127,9 @@ Changing anything but `lifetime`, `persistent_data` and `ready_timeout`
 recreates the sidecar container on the same data volume. A recreated sidecar
 publishes a new API port, so the box is recreated with it. While the box is
 running, a launch with changed settings refuses instead: run `agent-box stop`
-first.
+first. When replacing a sidecar, agent-box checks the host and obtains
+the requested image before removing the running container. A failed host
+check or image pull leaves that container running.
 
 **Opening the cluster from your browser.** With `traefik` on and
 `"ports": ["8080:80"]`, an Ingress answers at `http://127.0.0.1:8080`. Ports
@@ -160,6 +162,9 @@ new box settings. A later settings change cannot undo retention.
 
 To start over, first save any data you need and end the project's sessions.
 **`agent-box stop --cluster-data` permanently deletes the cluster and its data.**
+This also removes the managed kubeconfig and cluster state directory.
+If unexpected files prevent directory removal, inspect them and retry.
+With no cluster or data left, the command reports that nothing was found.
 The next launch can create a fresh disposable volume.
 
 Before a box is created, a failed start of a box-lifetime cluster rolls
@@ -181,7 +186,7 @@ readiness check. Both stop commands use its recorded storage policy.
 | `agent-box workspaces rm` / `prune` | removed | deleted after you confirm |
 | `enabled` turned off | stopped when the next box is created | kept |
 | `agent-box uninstall` | removed | kept |
-| `agent-box uninstall --purge` | removed | deleted after you confirm |
+| `agent-box uninstall --purge` | removed | listed by volume name and deleted after confirmation or with `--yes` |
 
 Ordinary `agent-box stop` refuses before changing anything while native host
 sessions remain. End them with `agent-box --host stop` first. Workspace removal,

@@ -18,6 +18,7 @@ from agent_box import cli, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
+from test_k3s import FakePodman
 from test_runtime import IsolatedRuntimeTest
 
 
@@ -82,7 +83,82 @@ class BoxIdentityTests(K3sRuntimeTest):
                          self.spec(k3s_config(lifetime="box", ready_timeout=900)).base_config_hash)
 
 
+class LaunchPreflightTests(K3sRuntimeTest):
+    def test_unsupported_network_or_k3s_refuses_before_build_browser_and_integrations(self):
+        """Exercise CLI dispatch too, since a pending package update can write integrations."""
+        self.enterContext(mock.patch("agent_box.project_config.load", return_value={}))
+        self.enterContext(mock.patch("agent_box.external_launch.selected_model"))
+        self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace))
+        self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=None))
+        for provider in ([], ["ext", "example"]):
+            for cluster in (False, True):
+                config = k3s_config() if cluster else Config()
+                config.box.browser.enabled = True
+                if not cluster:
+                    config.box.network.host_ports = ["5432:15432"]
+                with (self.subTest(provider=provider, cluster=cluster),
+                      mock.patch("sys.argv", ["agent-box", *provider, "codex"]),
+                      mock.patch("agent_box.upgrades.before_launch") as refresh,
+                      mock.patch.object(runtime, "launch_config", return_value=config),
+                      mock.patch.object(runtime.nested_podman, "host_info", return_value={"rootlessNetworkCmd": "other"}),
+                      mock.patch.object(runtime.k3s, "check_host", side_effect=AgentBoxError("missing cgroup")),
+                      mock.patch.object(runtime, "prepare_repository_guidance") as guidance,
+                      mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture") as image,
+                      mock.patch.object(runtime, "desktop_launch", return_value=None) as desktop,
+                      mock.patch.object(runtime, "browser_session", return_value=self.state.parent / "browser") as session,
+                      mock.patch.object(runtime.browser, "prepare") as prepare,
+                      mock.patch.object(runtime.k3s, "_podman", return_value=runtime.subprocess.CompletedProcess(
+                          [], 1, "", "absent")),
+                      redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as status):
+                    cli.main()
+                self.assertEqual(status.exception.code, 1)
+                self.assertIn("missing cgroup" if cluster else "pasta", err.getvalue())
+                for mutation in (refresh, guidance, image, desktop, session, prepare):
+                    mutation.assert_not_called()
+                self.assertFalse(runtime.TOOLS_REFRESH_FILE.exists())
+                self.assertFalse(runtime.CLAUDE_HOME.exists())
+
+    def test_successful_box_checks_run_the_package_hook_once_before_launch(self):
+        """A pending upgrade still runs after both checks and before workspace preparation."""
+        events = []
+        with (mock.patch("sys.argv", ["agent-box", "claude"]),
+              mock.patch("agent_box.project_config.load", return_value={}),
+              mock.patch("agent_box.upgrades.before_launch", side_effect=lambda: events.append("apply")),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=k3s_config()),
+              mock.patch.object(runtime, "prepare_network", side_effect=lambda _: events.append("network")),
+              mock.patch.object(runtime.k3s, "check_host", side_effect=lambda: events.append("k3s")),
+              mock.patch.object(runtime, "prepare_repository_guidance", side_effect=SystemExit(0)),
+              self.assertRaises(SystemExit) as status):
+            cli.main()
+        self.assertEqual(status.exception.code, 0)
+        self.assertEqual(events, ["network", "k3s", "apply"])
+
+    def test_information_commands_do_not_pull_missing_workspace_or_cluster_images(self):
+        """A cold box must not turn a local query into an implicit image download."""
+        for args in (["doctor"], ["codex", "--help"], ["claude", "--version"]):
+            with (self.subTest(args=args),
+                  mock.patch.object(runtime.host_podman, "require"),
+                  mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+                  mock.patch.object(runtime, "launch_config", return_value=k3s_config()),
+                  mock.patch.object(runtime.k3s, "check_host"),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+                  mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture") as image,
+                  mock.patch.object(runtime.k3s, "_podman", return_value=runtime.subprocess.CompletedProcess(
+                      [], 1, "", "absent")) as podman,
+                  self.assertRaisesRegex(AgentBoxError, "agent-box build")):
+                runtime.runtime_main(args, runtime.PACKAGE_ROOT)
+            self.assertFalse(image.call_args.kwargs["allow_pull"])
+            self.assertNotIn("pull", [call.args[0] for call in podman.call_args_list])
+
+
 class PrepareTests(K3sRuntimeTest):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(runtime.k3s, "inspect", return_value=None))
+
     def prepare(self, *, box_running):
         box = {"State": {"Status": "running"}} if box_running else None
         with mock.patch.object(runtime, "workspace_transition_lock", return_value=nullcontext()), \
@@ -267,12 +343,16 @@ class ReleaseTests(K3sRuntimeTest):
 class StopCommandTests(K3sRuntimeTest):
     def setUp(self):
         super().setUp()
+        self.podman = FakePodman()
+        self.podman.owner = self.state.parent.name
         for patch in (
             mock.patch.object(runtime.host_podman, "require"),
             mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace),
             mock.patch.object(runtime, "workspace_transition_lock", return_value=nullcontext()),
             mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
-            mock.patch.multiple(runtime.k3s, stop=mock.Mock(return_value=True), remove=mock.Mock()),
+            mock.patch.object(runtime.k3s, "_podman", side_effect=lambda *args, **kw: self.podman(["podman", *args], **kw)),
+            mock.patch.object(runtime.k3s, "stop", return_value=True),
+            mock.patch.object(runtime.k3s, "remove", wraps=runtime.k3s.remove),
             # stop also deletes disposable nested Podman data; none exists here.
             mock.patch.object(runtime, "_nested_podman_volume_owner", return_value=None),
         ):
@@ -284,6 +364,47 @@ class StopCommandTests(K3sRuntimeTest):
                 redirect_stderr(io.StringIO()) as err:
             self.assertEqual(runtime.stop_main(list(args)), 0)
         return err.getvalue()
+
+    def test_browser_failure_reports_failure_after_box_links_and_cluster_cleanup(self):
+        """An optional browser must not strand the workspace or its other services."""
+        self.state.mkdir(parents=True)
+        browser_dir = self.state.parent / "browser"
+        browser_dir.mkdir()
+        box = {"State": {"Status": "running"}}
+        failures = (AgentBoxError("cannot list browsers"), OSError("browser error"),
+                    runtime.subprocess.TimeoutExpired("podman", 20))
+        for current, error in zip((box, None, box), failures):
+            with (self.subTest(current=current, error=error),
+                  mock.patch.object(runtime, "inspect_workspace_container", side_effect=[current, None]),
+                  mock.patch.object(runtime, "tmux_sessions", return_value=[]),
+                  mock.patch.object(runtime.browser, "stop", side_effect=error),
+                  mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)) as remove,
+                  mock.patch.object(runtime.links, "stop") as links,
+                  mock.patch.object(runtime, "effective_config", return_value=k3s_config()),
+                  redirect_stderr(io.StringIO()) as err):
+                runtime.k3s.stop.reset_mock()
+                self.assertEqual(runtime.stop_main([]), 1)
+                if current:
+                    self.assertIn(["podman", "rm", "-f", runtime.workspace_container_name(self.workspace)],
+                                  [call.args[0] for call in remove.call_args_list])
+                links.assert_called_once_with(self.state.parent.name)
+                runtime.k3s.stop.assert_called_once()
+                self.assertIn("browser", err.getvalue())
+                self.assertTrue(browser_dir.exists(), "a retry must rediscover the browser")
+
+    def test_unconfirmed_box_removal_still_protects_the_cluster(self):
+        """A browser error does not authorize dismantling a box that might be live."""
+        self.state.mkdir(parents=True)
+        (self.state.parent / "browser").mkdir()
+        with (mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "exited"}}),
+              mock.patch.object(runtime.browser, "stop", side_effect=AgentBoxError("cannot list browsers")),
+              mock.patch.object(runtime.subprocess, "run", return_value=mock.Mock(returncode=0)),
+              mock.patch.object(runtime.links, "stop") as links,
+              mock.patch.object(runtime, "effective_config", return_value=k3s_config()),
+              self.assertRaisesRegex(AgentBoxError, "still exists")):
+            runtime.stop_main([])
+        links.assert_not_called()
+        runtime.k3s.stop.assert_not_called()
 
     def test_stop_stops_the_cluster_whatever_its_lifetime_and_keeps_its_data(self):
         self.state.mkdir(parents=True)
@@ -318,11 +439,30 @@ class StopCommandTests(K3sRuntimeTest):
         self.stop()
         runtime.k3s.stop.assert_not_called()
 
+    def test_cluster_data_does_not_claim_a_deletion_when_nothing_existed(self):
+        """Running stop twice should report the deletion only once."""
+        output = self.stop("--cluster-data")
+        self.assertIn("no k3s cluster or data", output)
+        self.assertNotIn("removed", output)
+
+    def test_cluster_data_reports_only_the_resources_left_after_an_interruption(self):
+        """Cleaning up a leftover network cannot imply deletion of a data volume."""
+        name = runtime.k3s.name(self.state.parent.name)
+        for resources, description in ((self.podman.networks, "network"), (self.podman.volumes, "data volume")):
+            with self.subTest(resource=description):
+                resources.add(name)
+                output = self.stop("--cluster-data")
+                self.assertIn(f"removed k3s {description} for {name}", output)
+                self.assertFalse(resources)
+
     def test_cluster_data_deletes_the_cluster_even_without_a_box(self):
+        """An ended workspace can still own a complete, running cluster."""
+        runtime.k3s.ensure(self.podman.owner, k3s_config().box.k3s, self.state, self.workspace.host_root)
         output = self.stop("--cluster-data")
         runtime.k3s.remove.assert_called_once()
         self.assertTrue(runtime.k3s.remove.call_args.kwargs["data"])
-        self.assertIn("and its data", output)
+        self.assertIn("removed k3s container, network, data volume", output)
+        self.assertFalse(self.state.exists())
 
     def test_an_unknown_argument_is_refused(self):
         with self.assertRaisesRegex(AgentBoxError, "--cluster-data"):

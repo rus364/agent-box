@@ -84,9 +84,12 @@ profile. Do not rely on cookies or page state surviving separate calls.
 Workspace outputs live under the workspace runtime's `browser/<session>/output`.
 Host outputs live under `runtime/host-browser-output/<workspace>/<session>` in
 agent-box's configured state directory. Host session metadata stays outside
-the browser mount. Agent exit ends browser
-processes; tmux detach keeps them alive. Explicit workspace stop also cleans up
-owned browser containers left by an interrupted supervisor.
+the browser mount. Agent exit ends browser processes. Detaching from tmux
+keeps them alive. Explicit workspace stop also cleans up owned browser
+containers left by an interrupted supervisor. If browser cleanup fails,
+`agent-box stop` still attempts to remove the box and stop its links and
+cluster. It reports the error and exits with a nonzero status. Retry
+`agent-box stop` to finish cleanup.
 
 A file created only inside the workspace's writable layer or private `/tmp` is
 not automatically visible to the sibling. Put uploads in the project or an
@@ -120,6 +123,8 @@ browser image when browsing is enabled. It uses no network and never pulls a
 missing image. A missing image is diagnosed; enable browsing and start a session
 online once to fetch it. An OK result proves that Chromium starts and renders,
 not that any particular website or authenticated workflow succeeds.
+
+Doctor, agent help and version queries start no session browser.
 
 Claude/Codex should show the `agent_box_browser` server for an enabled session.
 Ask the agent to navigate to a local test page and save a screenshot to verify

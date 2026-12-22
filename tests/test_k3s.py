@@ -405,6 +405,21 @@ class EnsureTests(SidecarTestCase):
         self.assertEqual(len(self.podman.did("start")), 1)
         self.assertEqual(self.podman.did("create"), [])
 
+    def test_refused_replacement_preserves_the_running_sidecar_and_its_credentials(self):
+        """A failed host check or image pull must not interrupt existing deployments."""
+        k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
+        original = self.podman.container
+        credential = k3s.kubeconfig_path(self.state).read_bytes()
+        self.podman.calls.clear()
+        for check in ("check_host", "pull"):
+            with (self.subTest(check=check), mock.patch.object(k3s, check, side_effect=AgentBoxError(check)),
+                  self.assertRaisesRegex(AgentBoxError, check)):
+                k3s.ensure(WID, K3sConfig(enabled=True, traefik=True), self.state, self.root)
+            self.assertIs(self.podman.container, original)
+            self.assertTrue(original["running"])
+            self.assertFalse(self.podman.did("rm") or self.podman.did("stop"))
+            self.assertEqual(k3s.kubeconfig_path(self.state).read_bytes(), credential)
+
     def test_a_changed_definition_recreates_the_container_on_the_same_volume(self):
         """Turning on Traefik must not cost the user their cluster's data."""
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
@@ -600,6 +615,37 @@ class StopAndRemoveTests(SidecarTestCase):
             with self.assertRaisesRegex(AgentBoxError, "retained"):
                 k3s.ensure(WID, config, self.state, self.root)
             self.assertEqual(self.podman.volumes, {NAME})
+
+    def test_remove_clears_interrupted_credential_writes_and_reports_actual_resources(self):
+        """A killed atomic write must not leave credentials or a phantom cluster behind."""
+        k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
+        (self.state / ".agent-box.tmp.abcd1234").write_text("partial credential")
+        self.assertIn("container, network, data volume", k3s.remove(WID, self.state, data=True))
+        self.assertFalse(self.state.exists())
+        self.assertFalse(k3s.remove(WID, self.state, data=True))
+
+    def test_remove_reports_unexpected_state_instead_of_erasing_user_files(self):
+        """A successful cleanup must leave no discovery directory, even on retry."""
+        self.state.mkdir()
+        extra = self.state / "notes"
+        extra.write_text("keep")
+        with self.assertRaisesRegex(AgentBoxError, "k3s.*directory"):
+            k3s.remove(WID, self.state, data=True)
+        self.assertEqual(extra.read_text(), "keep")
+        extra.unlink()
+        self.assertFalse(k3s.remove(WID, self.state, data=True))
+        self.assertFalse(self.state.exists())
+
+    def test_remove_refuses_a_redirected_state_directory_before_deleting_data(self):
+        """A writable parent must not let a box redirect host credential cleanup."""
+        k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
+        moved = self.root / "other"
+        self.state.rename(moved)
+        self.state.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(AgentBoxError, "k3s.*directory"):
+            k3s.remove(WID, self.state, data=True)
+        self.assertTrue(k3s.kubeconfig_path(moved).exists())
+        self.assertEqual(self.podman.volumes, {NAME})
 
     def test_remove_without_data_keeps_the_volume(self):
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)

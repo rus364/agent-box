@@ -619,8 +619,10 @@ subscription and external APIs. Start another `ext` process or use a managed
 workflow candidate to change API identity.
 
 External Codex launches use its ephemeral credential store, so they neither read
-nor delete the saved subscription login. External launches bypass agent-box Remote Control, do not start an RC
-app-server or acquire its slot, and reject explicit Remote Control flags.
+nor delete the saved subscription login. External launches bypass agent-box
+Remote Control without starting an app-server or acquiring its slot.
+`agent-box --remote-control ext NAME` prints a local-only notice in both
+launch modes. Native Remote Control flags passed to the provider are rejected.
 Freehand can resume a conversation on its original connection as described
 under [Launch](#launch).
 Claude's external session settings also disable native RC startup. A normal

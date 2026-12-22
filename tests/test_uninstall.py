@@ -89,7 +89,7 @@ class UninstallTestCase(unittest.TestCase):
         # own clusters must never be in reach of the suite.
         self.remove_cluster = runtime.k3s.remove
         self.clusters = mock.patch.multiple(runtime.k3s, all_workspaces=mock.Mock(return_value=[]),
-                                            remove=mock.Mock())
+                                            remove=mock.Mock(return_value=None), has_volume=mock.Mock(return_value=True))
         self.clusters.start()
         self.addCleanup(self.clusters.stop)
         # The same for nested Podman volumes: purge deletes every one Podman lists.
@@ -2123,6 +2123,50 @@ Path(sys.argv[4]).write_text(str(root))
             self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
         self.assertFalse(paths.cluster_admission_path(workspace).exists())
         self.assertFalse(self.state.exists())
+
+    def test_purge_names_shared_and_unrecorded_volumes_before_confirmation(self):
+        """Podman labels cover every state profile, including projects absent here."""
+        local, other, empty = "a" * 16, "b" * 16, "c" * 16
+        runtime.record_workspace_path(local, str(self.root / "project"))
+        runtime.workspace_state_root(other).mkdir(parents=True, exist_ok=True)
+        runtime.k3s.all_workspaces.return_value = [local, other, empty]
+        runtime.k3s.has_volume.side_effect = lambda workspace: workspace != empty
+        runtime.nested_podman_workspaces.return_value = [local, other]
+        out = io.StringIO()
+
+        def decline(prompt):
+            before = out.getvalue()
+            self.assertIn("AGENT_BOX_STATE_DIR", before)
+            here, elsewhere = before.split("No workspace record in this profile")
+            for name in (runtime.k3s.name, runtime.nested_podman_volume):
+                self.assertIn(name(local), here)
+                self.assertIn(name(other), elsewhere)
+            self.assertNotIn(runtime.k3s.name(empty), before)
+            self.assertFalse(any(call.kwargs["data"] for call in runtime.k3s.remove.call_args_list))
+            runtime.remove_nested_podman_volume.assert_not_called()
+            return "n"
+
+        with (mock.patch.object(runtime, "managed_container_names", return_value=[]),
+              contextlib.redirect_stdout(out), mock.patch("builtins.input", side_effect=decline) as confirm):
+            self.assertEqual(self._uninstall("--purge", podman="/bin/true"), 0)
+        confirm.assert_called_once()
+        self.assertFalse(any(call.kwargs["data"] for call in runtime.k3s.remove.call_args_list))
+        runtime.remove_nested_podman_volume.assert_not_called()
+
+    def test_purge_reports_only_volumes_actually_deleted(self):
+        """An intervening manual removal cannot count as a successful agent-box deletion."""
+        workspace = "a" * 16
+        runtime.k3s.all_workspaces.return_value = [workspace]
+        runtime.k3s.remove.return_value = None
+        runtime.nested_podman_workspaces.return_value = [workspace]
+        runtime.remove_nested_podman_volume.return_value = False
+        with (mock.patch.object(runtime, "managed_container_names", return_value=[]),
+              contextlib.redirect_stdout(io.StringIO()) as out):
+            self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
+        self.assertNotIn("deleted the data of 1 k3s", out.getvalue())
+        self.assertNotIn("deleted the nested Podman data of 1", out.getvalue())
+        self.assertNotIn("removed k3s data volume", out.getvalue())
+        self.assertNotIn("deleted nested Podman data", out.getvalue())
 
     def test_clusters_lose_containers_at_once_but_data_only_after_a_confirmed_purge(self):
         """Cluster data is agent-box state: it goes with --purge and never before the answer."""

@@ -78,16 +78,16 @@ def read_shared_file(path, *, allow_link=False, preserve_special=False):
         raise OSError(exc.errno, exc.strerror, str(path)) from exc
 
 
-def _retire_temporary_writes(directory: Path) -> None:
+def retire_temporary_writes(directory: Path, *, min_age: int = 86400) -> None:
     """A killed writer leaves a file; its kernel lock distinguishes it from a slow live writer."""
-    cutoff = time.time() - 86400
+    cutoff = time.time() - min_age
     for path in directory.glob(".agent-box.tmp.*"):
         if not re.fullmatch(r"\.agent-box\.tmp\.[a-z0-9_]{8}", path.name):
             continue
         fd = None
         try:
             before = path.lstat()
-            if not stat.S_ISREG(before.st_mode) or before.st_mtime >= cutoff:
+            if not stat.S_ISREG(before.st_mode) or (min_age and before.st_mtime >= cutoff):
                 continue
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -121,7 +121,7 @@ def atomic_write_file(path: Path, write: Callable[[BinaryIO], None], mode: int |
     try:
         # Close the creation-to-lock gap without adding a persistent lock file per target.
         fcntl.flock(directory, fcntl.LOCK_EX)
-        _retire_temporary_writes(path.parent)
+        retire_temporary_writes(path.parent)
         fd, name = tempfile.mkstemp(prefix=".agent-box.tmp.", dir=path.parent)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)

@@ -312,7 +312,7 @@ class ExternalProcessTests(unittest.TestCase):
              patch.object(runtime, 'runtime_main') as launch:
             cli_module.main()
         from agent_box.launch_options import LaunchOptions
-        launch.assert_called_once_with([], ANY, LaunchOptions(), api_provider='deepseek')
+        launch.assert_called_once_with([], ANY, LaunchOptions(), api_provider='deepseek', before_launch=ANY)
         for argv in (['ext'], ['ext', 'deepseek', 'shell'], ['--host', 'ext', 'deepseek', 'doctor']):
             with self.subTest(argv=argv), patch.object(cli_module.sys, 'argv', ['agent-box', *argv]), \
                  patch.object(runtime, 'runtime_main') as launch, patch.object(runtime, 'host_main') as host, \
@@ -532,6 +532,29 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                         self.assertEqual(env["PATH"], str(parent))
                         self.assertEqual(os.environ["PATH"], str(outer))
 
+    def test_explicit_external_remote_control_warns_and_stays_local_in_both_modes(self):
+        """An explicit request needs a visible answer even when the provider bypasses pairing."""
+        options = runtime.LaunchOptions(tmux=False, overrides={"remote-control": True})
+        for host in (True, False):
+            with (self.subTest(host=host), patch.object(runtime.host_podman, "require"),
+                  patch.object(runtime.shutil, "which", return_value="/usr/bin/codex"),
+                  patch.object(runtime, "resolved_workspace", return_value=Workspace(Path.cwd(), Path.cwd())),
+                  patch.object(runtime, "launch_config", return_value=external_config()),
+                  patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"),
+                  patch.object(runtime, "interactive_terminal", return_value=True),
+                  patch.object(runtime, "desktop_launch", return_value=None),
+                  patch.object(runtime, "remote_control_command") as remote,
+                  patch.object(runtime, "launch_in_workspace_container", return_value=0),
+                  patch.object(runtime.subprocess, "call", return_value=0),
+                  patch.object(runtime, "warn") as warn):
+                if host:
+                    runtime.host_main("codex", [], options, api_provider="deepseek")
+                else:
+                    with self.assertRaises(SystemExit):
+                        runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, options, api_provider="deepseek")
+                self.assertTrue(any("local only" in call.args[0] for call in warn.call_args_list))
+                remote.assert_not_called()
+
     def test_ext_host_and_container_bypass_rc_while_builtin_launch_keeps_it(self):
         """An occupied RC slot must never be inspected by the external launcher."""
         config = external_config()
@@ -544,7 +567,8 @@ class ExternalRuntimeTests(IsolatedRuntimeTest):
                      patch.object(runtime, 'resolve_workspace', return_value=Workspace(Path.cwd(), Path.cwd())), \
                      patch.object(runtime, 'launch_config', return_value=config), \
                      patch.object(runtime, 'tmux_enabled', return_value=False), \
-                     patch.object(runtime, 'remote_control_invocation', return_value=True), \
+                     patch.object(runtime, 'interactive_terminal', return_value=True), \
+                     patch.object(runtime, 'desktop_launch', return_value=None), \
                      patch.object(runtime, 'remote_control_command') as rc, \
                      patch.object(runtime, 'ensure_state_dirs'), patch.object(runtime, 'ensure_refresh_token'), \
                      patch.object(runtime, 'ensure_workspace_image', return_value='sha256:test-image'), \

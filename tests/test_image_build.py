@@ -87,6 +87,15 @@ class ImageInputsTests(IsolatedRuntimeTest):
                 self.assertEqual(runtime.ensure_workspace_image(self.source, self.config), 'selected')
                 self.assertEqual(build.call_count, count)
 
+    def test_information_commands_cannot_pull_a_missing_base_image(self):
+        """Even a stale workspace build must respect the diagnostic's no-pull policy."""
+        with (patch.object(runtime, 'detect_host_identity', return_value=self.identity),
+              patch.object(image_build, 'current', return_value=None),
+              patch.object(image_build.subprocess, 'call', return_value=1) as call,
+              self.assertRaisesRegex(AgentBoxError, 'agent-box build')):
+            runtime.ensure_workspace_image(self.source, self.config, allow_pull=False)
+        self.assertIn('--pull=never', call.call_args.args[0])
+
     def test_automatic_build_output_cannot_prefix_the_agent_protocol(self):
         """A first-use image build must keep stdout available for JSON or native RPC."""
         import sys
@@ -100,7 +109,7 @@ class ImageInputsTests(IsolatedRuntimeTest):
     def test_concurrent_launches_recheck_after_lock_and_build_once(self):
         """Two first launches must not spend time rebuilding the same inputs twice."""
         stored = None
-        def build(_image, _directory, fingerprint, *_args):
+        def build(_image, _directory, fingerprint, *_args, **_kwargs):
             nonlocal stored
             time.sleep(.05)
             stored = ('selected', fingerprint)

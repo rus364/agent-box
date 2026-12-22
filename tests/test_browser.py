@@ -363,6 +363,46 @@ class DoctorBrowserDiagnosticsTests(IsolatedRuntimeTest):
         self.assertIn("--pull=never", args)
         self.assertIn(browser.IMAGE, args)
 
+    def test_information_commands_do_not_prepare_session_tools_in_either_mode(self):
+        """Even the first help or version query must not download Playwright or open a desktop."""
+        root = Path(self._state_tmp.name) / "project"
+        root.mkdir()
+        config = browser_config()
+        config.host.personal_browser.enabled = True
+        for args in (["doctor"], ["claude", "--help"], ["claude", "--version"],
+                     ["codex", "--version"], ["codex", "--help"]):
+            for host in (False, True):
+                if host and args == ["doctor"]:
+                    continue
+                with (self.subTest(host=host, args=args),
+                      mock.patch.object(runtime.host_podman, "require"),
+                      mock.patch.object(runtime, "resolved_workspace", return_value=Workspace(root, root)),
+                      mock.patch.object(runtime, "load_config", return_value=config),
+                      mock.patch.object(runtime, "tmux_enabled", return_value=False),
+                      mock.patch.object(runtime.shutil, "which", return_value="/fixture/agent"),
+                      mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture-image"),
+                      mock.patch.object(runtime, "launch_in_workspace_container", return_value=0),
+                      mock.patch.object(runtime.subprocess, "call", return_value=0),
+                      mock.patch.object(runtime, "browser_session", return_value=root / "session") as session,
+                      mock.patch.object(browser, "diagnose", return_value="browser image missing"),
+                      mock.patch.object(browser, "prepare", return_value=["test"]) as prepare,
+                      mock.patch.object(runtime.personal_browser, "prepare", return_value=([], "test")) as personal):
+                    if host:
+                        self.assertEqual(runtime.host_main(args[0], args[1:]), 0)
+                    else:
+                        with self.assertRaises(SystemExit) as result:
+                            runtime.runtime_main(args, runtime.PACKAGE_ROOT)
+                        self.assertEqual(result.exception.code, 0)
+                    session.assert_not_called()
+                    prepare.assert_not_called()
+                    personal.assert_not_called()
+
+    def test_prompt_looking_like_help_preserves_session_tools(self):
+        """Arguments after -- are literal session input in both launch modes."""
+        for agent in ("claude", "codex"):
+            with self.subTest(agent=agent):
+                self.assertTrue(runtime.browser_invocation(agent, ["--", "--help"]))
+
     def _doctor_env(self, config: Config) -> list[str]:
         captured = {}
 
@@ -377,8 +417,7 @@ class DoctorBrowserDiagnosticsTests(IsolatedRuntimeTest):
                  mock.patch.object(runtime, "resolve_workspace", return_value=Workspace(root, root)), \
                  mock.patch.object(runtime, "load_config", return_value=config), \
                  mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"), \
-                 mock.patch.object(runtime, "sync_managed_skills"), \
-                 mock.patch.object(runtime, "claude_skill_links"), \
+                 mock.patch.object(browser, "diagnose", return_value="browser image missing"), \
                  mock.patch.object(runtime, "workspace_container_spec"), \
                  mock.patch.object(runtime, "launch_in_workspace_container", side_effect=fake_launch), \
                  self.assertRaises(SystemExit):

@@ -89,10 +89,10 @@ def current(image):
     return inspect(image)
 
 
-def build(image, directory, fingerprint, iidfile, arguments, no_cache, stdout=None):
+def build(image, directory, fingerprint, iidfile, arguments, no_cache, stdout=None, *, allow_pull=True):
     """Only a complete, verified build may replace the last usable tag."""
     argv = ["podman", "build", "--format=oci", "--layers",
-            "--pull=always" if no_cache else "--pull=missing",
+            "--pull=never" if not allow_pull else "--pull=always" if no_cache else "--pull=missing",
             *arguments, "--label", f"{LABEL}={fingerprint}",
             "--iidfile", str(iidfile), "--file", str(directory / "Containerfile")]
     if no_cache:

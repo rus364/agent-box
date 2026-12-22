@@ -136,9 +136,11 @@ The Python package includes the build inputs; no checkout is needed. Installer
 upgrades do not run Podman. The next new workspace launch handles changed inputs.
 Running workspaces keep their original image; stop and launch explicitly to adopt
 an updated runtime or image. Native `--host` sessions do not build workspace images.
-`config show` can report tool-group drift without building. `doctor` runs in a
-workspace: joining an admitted running box does not build, but creating a new one
-performs the same image reconciliation as an ordinary workspace launch.
+`config show` can report tool-group drift without building. `doctor` and
+the agents' `--help` and `--version` commands run in a workspace. Joining a
+running box skips the build. For a new box these commands can build with
+a cached base image but never pull images. If the base image or an enabled
+k3s image is missing, run `agent-box build` first.
 
 Automatic reconciliation does not poll registries for a newer base or refresh
 unpinned tool versions when the recipe is unchanged. Use `update` for fresh tools

@@ -237,6 +237,20 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "expected host"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host"))
 
+    def test_join_refuses_unrequested_lan_publications_and_host_forwards(self):
+        """Only an omitted loopback publication can be inherited without fresh authorization."""
+        for setting, mapping, flag in (("ports", "0.0.0.0:8080:80", "--publish"),
+                                       ("host_ports", "5432:15432", "--host-port")):
+            config = runtime.Config()
+            setattr(config.box.network, setting, [mapping])
+            container, _ = self._live_box(config)
+            with (self.subTest(setting=setting),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=container),
+                  mock.patch.object(runtime, "runtime_config_base", return_value=runtime.Config()),
+                  mock.patch.object(project_config, "load", return_value={}),
+                  self.assertRaisesRegex(AgentBoxError, flag)):
+                runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+
     def test_join_reuses_an_omitted_loopback_publication_and_names_explicit_conflicts(self):
         """An existing local listener is reusable, while changing ports needs a new box."""
         config = runtime.Config()
@@ -252,7 +266,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertEqual(omitted.creation_config.box.network.ports, ["8080:80"])
             with self.assertRaisesRegex(AgentBoxError, "--no-publish conflicts"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions(publish=[]))
-            with self.assertRaisesRegex(AgentBoxError, "Run plain ab"):
+            with self.assertRaisesRegex(AgentBoxError, "Run plain agent-box"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host"), plain_launch=True)
 
     def test_saved_host_network_authorizes_join_but_explicit_default_requires_restart(self):
@@ -458,7 +472,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertIsNotNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions(mounts=[str(child)])))
             with self.assertRaisesRegex(AgentBoxError, "--mount.*read-only.*writable") as failure:
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions(mounts=[f"{child}:ro"]), plain_launch=True)
-            self.assertNotIn("plain ab", str(failure.exception))
+            self.assertNotIn("plain agent-box", str(failure.exception))
             with self.assertRaisesRegex(AgentBoxError, "--mount.*agent-box stop"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions(mounts=[str(extra)]))
             container["HostConfig"]["Devices"] = [{"PathOnHost": "/dev/kvm"}]

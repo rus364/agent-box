@@ -204,7 +204,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime.host_podman, "require"),
               mock.patch.object(runtime, "existing_workspace_spec", return_value=self.existing),
               mock.patch.object(runtime, "protect_mounts"),
-              mock.patch.object(runtime, "remote_control_invocation", return_value=True),
+              mock.patch.object(runtime, "interactive_terminal", return_value=True),
               mock.patch.object(runtime, "tmux_enabled", return_value=False),
               mock.patch("agent_box.external_launch.selected_model"),
               mock.patch.object(runtime, "launch_in_workspace_container", side_effect=launch)):
@@ -618,8 +618,11 @@ class AgentProxyTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, 'remove_workspace_container_then_confirm_absent') as remove,
               mock.patch.object(runtime, 'remove_browser_sessions', side_effect=AgentBoxError('browser busy')),
               mock.patch.object(runtime.host_k3s, 'refuse_owners'), mock.patch.object(runtime.host_k3s, 'load', return_value=None),
-              self.assertRaisesRegex(AgentBoxError, 'browser busy')):
-            runtime.stop_main([])
+              mock.patch.object(runtime.links, 'stop') as links,
+              mock.patch.object(runtime, 'warn') as warn):
+            self.assertEqual(runtime.stop_main([]), 1)
+        self.assertTrue(any("browser busy" in call.args[0] for call in warn.call_args_list))
+        links.assert_called_once()
         remove.assert_called_once()
         self.assertFalse(path.exists())
         self.assertFalse(pending.exists())

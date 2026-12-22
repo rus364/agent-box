@@ -15,7 +15,6 @@ the LAN.
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import re
@@ -26,7 +25,7 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .atomicio import atomic_write_json, atomic_write_text
+from .atomicio import atomic_write_json, atomic_write_text, retire_temporary_writes
 from .config import K3sConfig
 from .errors import AgentBoxError
 from .host_podman import WORKSPACE_PATH_LABEL
@@ -230,10 +229,12 @@ def check_host() -> None:
             "a user@.service drop-in with Delegate=cpu cpuset io memory pids) and log in again")
 
 
-def pull(k3s: K3sConfig) -> None:
+def pull(k3s: K3sConfig, *, allow_pull=True) -> None:
     ref = image_ref(k3s)
-    if _podman("image", "exists", ref).returncode == 0:
+    if _exists("image", ref):
         return
+    if not allow_pull:
+        raise AgentBoxError(f"k3s image {ref} is missing. Run agent-box build with k3s enabled before retrying.")
     _say(f"pulling the k3s image {ref} ({IMAGE_SIZE_HINT})")
     _checked("pull", "--quiet", ref)
 
@@ -297,6 +298,15 @@ def is_outdated(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root
     container = inspect(workspace_id)
     labels = (container or {}).get("Config", {}).get("Labels") or {}
     return container is not None and labels.get(SPEC_LABEL) != spec_hash(workspace_id, k3s, state_dir, project_root)
+
+
+def check_replacement(root: Path, settings: K3sConfig, project: Path, *, allow_pull=True) -> None:
+    """A vanished box may still have a disposable cluster that cleanup would delete before ensure."""
+    state = root / "k3s"
+    if (state.is_dir() and _admission(root.name).lifetime != "persistent"
+            and is_outdated(root.name, settings, state, project)):
+        check_host()
+        pull(settings, allow_pull=allow_pull)
 
 
 def running_instance(workspace_id: str, *, include_stopped=False) -> tuple[str, str] | None:
@@ -410,7 +420,8 @@ def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, pro
     return labels.get(SPEC_LABEL) == spec_hash(workspace_id, settings, state_dir, project_root)
 
 
-def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> PreparedCluster:
+def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path, *,
+           allow_pull=True) -> PreparedCluster:
     """Bring the cluster up and identify the start that passed readiness.
 
     A container whose definition changed (version, components, limits,
@@ -431,16 +442,17 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
     if existing_volume:
         confirm_retention(workspace_id, k3s)
     labels = (container or {}).get("Config", {}).get("Labels") or {}
-    if container is not None and labels.get(SPEC_LABEL) != wanted:
-        _remove_container(resource)
-        container = None
+    if container is None or labels.get(SPEC_LABEL) != wanted:
+        check_host()
+        pull(k3s, allow_pull=allow_pull)
+        if container is not None:
+            _remove_container(resource)
+            container = None
     started = not _running(container)
     instance = None
     created_disposable = created_container = False
     try:
         if container is None:
-            check_host()
-            pull(k3s)
             # The workspace's record that a sidecar may exist: release_k3s asks
             # Podman nothing without it, and a start that fails later still
             # leaves a sidecar to stop.
@@ -460,7 +472,7 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
             registries = registries_yaml(k3s)
             if registries:
                 atomic_write_text(state_dir / REGISTRIES_FILE, registries, 0o644)
-            _checked("create", f"--name={resource}", f"--label={LABEL}={workspace_id}", path_label,
+            _checked("create", "--pull=never", f"--name={resource}", f"--label={LABEL}={workspace_id}", path_label,
                      f"--label={SPEC_LABEL}={wanted}", *container_args(workspace_id, k3s, state_dir, project_root))
             created_container = True
         if started:
@@ -580,26 +592,41 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
     return was_running
 
 
-def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> None:
-    """Delete the sidecar and its network; with ``data`` its volume and kubeconfig too.
-
-    Anything already absent is not an error.
-    """
+def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> str | None:
+    """An interrupted removal can leave any subset of the cluster's Podman resources."""
     record = _admission(workspace_id)
     resource = name(workspace_id)
-    if inspect(workspace_id) is not None:
+    if data and state_dir is not None and state_dir.is_symlink():
+        raise AgentBoxError(f"k3s: refusing redirected state directory {state_dir}")
+    container = inspect(workspace_id)
+    network = _owned_exists("network", workspace_id)
+    has_data = (data or record.disposal is not None) and has_volume(workspace_id)
+    removed = []
+    if container is not None:
         _remove_container(resource)
-    if _owned_exists("network", workspace_id):
+        removed.append("container")
+    if network:
         _checked("network", "rm", resource)
-    if data and has_volume(workspace_id):
+        removed.append("network")
+    if data and has_data:
         _checked("volume", "rm", resource)
+        removed.append("data volume")
     # Ordinary stop uses this directory to discover unfinished cleanup.
-    _Admission(disposal=None if data else record.disposal).save(workspace_id)
+    # A failed disposable stop can leave only its admission, with no volume.
+    disposal = record.disposal if not data and has_data else None
+    _Admission(disposal=disposal).save(workspace_id)
     if data and state_dir is not None:
-        kubeconfig_path(state_dir).unlink(missing_ok=True)
-        (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
+        try:
+            kubeconfig_path(state_dir).unlink(missing_ok=True)
+            (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)
+            # The workspace lock excludes new writers, even for a recent crash.
+            retire_temporary_writes(state_dir, min_age=0)
             state_dir.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise AgentBoxError(f"k3s: could not remove state directory {state_dir}: {exc}") from exc
+    return f"removed k3s {', '.join(removed)} for {resource}" if removed else None
 
 
 def all_workspaces() -> list[str]:

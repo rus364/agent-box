@@ -125,7 +125,8 @@ KEEPER_PATH = CONTAINER_LAUNCHER_ROOT / "agent_box/keeper.sh"
 #: script whose output belongs on the caller's stdout.
 TMUX_AGENTS = frozenset((*LAUNCH_AGENTS, "shell"))
 BOX_COMMANDS = TMUX_AGENTS | {"doctor"}
-BROWSER_AGENTS = frozenset({"claude", "codex", "mcode", "agy", "freehand"})
+BUNDLED_AGENTS = {"mcode": mcode, "agy": agy, "freehand": freehand}
+BROWSER_AGENTS = frozenset({"claude", "codex", *BUNDLED_AGENTS})
 NOTIFICATION_AGENTS = frozenset({"claude", "codex", "mcode", "agy", "freehand"})
 CONTAINER_RUNTIME_PATH = (
     f"{HOST_HOME}/.local/share/mise/shims:{HOST_HOME}/.cargo/bin:/usr/local/bin:{HOST_HOME}/.local/bin:"
@@ -418,7 +419,7 @@ def build_image(script_dir: Path, refresh: bool, no_cache: bool,
     return rc
 
 
-def ensure_workspace_image(script_dir: Path, config: Config) -> str:
+def ensure_workspace_image(script_dir: Path, config: Config, *, allow_pull=True) -> str:
     """Recheck under the build lock; return an ID immune to later tag changes."""
     with image_build.lock(BUILD_STATE):
         ensure_refresh_token()
@@ -430,7 +431,8 @@ def ensure_workspace_image(script_dir: Path, config: Config) -> str:
             reason = "missing" if current is None else "older build inputs or no input label"
             print(f"agent-box: workspace image {reason}; building with layer cache...", file=sys.stderr)
             # Only the launched command owns stdout, including on a cold start.
-            rc, identity = image_build.build(IMAGE, directory, fingerprint, iidfile, arguments, False, sys.stderr)
+            rc, identity = image_build.build(IMAGE, directory, fingerprint, iidfile, arguments, False, sys.stderr,
+                                             allow_pull=allow_pull)
             if rc:
                 raise AgentBoxError("required workspace image build failed; previous image retained; "
                                     "fix the build error and retry the launch or run agent-box build")
@@ -1503,7 +1505,23 @@ def browser_warnings(config: Config, agent: str) -> list[str]:
     return []
 
 
+def information_invocation(agent, rest):
+    """Keep image downloads out of diagnostics, including provider-specific help syntax."""
+    if agent in BUNDLED_AGENTS:
+        return BUNDLED_AGENTS[agent].invocation(rest).info
+    if agent == "claude":
+        flags = rest[:rest.index("--")] if "--" in rest else rest
+        return bool(_CLAUDE_INFORMATION_FLAGS.intersection(flags)) or "-V" in flags
+    if agent == "codex":
+        return any(arg in {"--help", "-h", "--version", "-V"} for arg in codex_launch_tokens(rest))
+    return agent == "doctor"
+
+
 def browser_invocation(agent, rest):
+    if agent not in BROWSER_AGENTS:
+        return False
+    if agent == "claude":
+        return is_claude_session_invocation(rest) and not information_invocation(agent, rest)
     # Freehand can also query the browser directly from a shell, without a turn.
     if agent == "freehand" and rest[:1] == ["mcp"]:
         return (rest[1:3] in (["tools", browser.SERVER], ["call", browser.SERVER])
@@ -1578,11 +1596,11 @@ BROWSER_SESSION_GRACE_SECONDS = 60
 
 
 def remove_browser_sessions(runtime_state: WorkspaceRuntimeState) -> None:
-    """Drop every browser session of one workspace. Callers must know the box
-    is gone, which is what makes this unconditional."""
-    if browser_session_root(runtime_state).exists():
+    """After box removal, catch browsers started during shutdown before deleting their state."""
+    root = browser_session_root(runtime_state)
+    if root.exists():
         browser.stop(runtime_state.root.name, "workspace")
-        shutil.rmtree(browser_session_root(runtime_state), ignore_errors=True)
+        shutil.rmtree(root)
 
 
 def prune_stale_browser_sessions(runtime_state: WorkspaceRuntimeState, keep: str) -> None:
@@ -2192,7 +2210,8 @@ def k3s_box_args(
             f"--env=KUBECONFIG={kubeconfigs.CONTAINER_K3S_KUBECONFIG}"]
 
 
-def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState) -> k3s.PreparedCluster | None:
+def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRuntimeState, *,
+                allow_pull=True) -> k3s.PreparedCluster | None:
     """Bring this workspace's cluster up. Only an admitted box can withdraw access.
 
     Before the box is specified, because the sidecar's published port is
@@ -2214,14 +2233,13 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
             # Recreation will reject unreadable policy. Do so before touching
             # the sidecar and repeat under the later box creation lock.
             last_box_config(runtime_state, config, require_readable=True)
-            # A box-bound cluster whose box ended on its own is noticed
-            # only now, and the new box must not inherit it.
+            k3s.check_replacement(runtime_state.root, config.box.k3s, workspace.host_root, allow_pull=allow_pull)
             retained = host_k3s.load(runtime_state.root)
             if retained and not retained["owners"]:
                 host_k3s.cleanup(runtime_state.root, retained)
             else:
                 release_k3s(workspace, config, runtime_state)
-            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root)
+            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root, allow_pull=allow_pull)
 
 
 def release_k3s(workspace: Workspace, config: Config | None = None,
@@ -2700,7 +2718,7 @@ def workspace_container_spec(
         check_agy=check_agy,
         workflow_seed=box_workflow_seed(binds, workspace, config, scoped_handoffs=scoped_handoffs),
         create_argv=[
-            "podman", "create", "--name", name, "--rm", "--init", *labels, *lifetime,
+            "podman", "create", "--name", name, "--rm", "--init", "--pull=never", *labels, *lifetime,
             image, "bash", str(KEEPER_PATH), str(workspace_lock_path(workspace)),
         ],
         creation_config=config,
@@ -3130,7 +3148,7 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
                          if wanted != actual]
             # Omitting a request for broader access may safely join the more
             # isolated box. Never suggest dropping an isolation requirement.
-            retry = (" Run plain ab to join the existing box." if plain_launch
+            retry = (" Run plain agent-box to join the existing box." if plain_launch
                      and [option.name for option in options.given()] == ["network"]
                      and running[0] == "default" and desired[0] == "host"
                      and saved.agents.default in {"claude", "codex"}
@@ -3240,9 +3258,15 @@ def stop_workspace_browser(workspace_id: str) -> None:
         browser.stop(workspace_id, "workspace")
 
 
-def remove_workspace_container_then_confirm_absent(name: str, *, workspace_id=None) -> None:
+def remove_workspace_container_then_confirm_absent(name: str, *, workspace_id=None, browser_errors=None) -> None:
     """Remove a stale box and establish that its bind mounts are no longer live."""
-    stop_workspace_browser(workspace_id or name.rsplit("-", 1)[-1])
+    try:
+        stop_workspace_browser(workspace_id or name.rsplit("-", 1)[-1])
+    except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+        # Only explicit stop can report a partial failure after independent cleanup.
+        if browser_errors is None:
+            raise
+        browser_errors.append(str(exc))
     command = ["podman", "rm", "-f", name]
     try:
         result = subprocess.run(command, text=True, capture_output=True)
@@ -4268,11 +4292,12 @@ claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 printf "%-20s %s\n" "claude config:" "${claude_home}"
 printf "%-20s %s\n" "codex home:" "${CODEX_HOME:-$HOME/.codex}"
 echo
-if [[ -d "$HOME/.agents/skills" ]]; then
+agent_skills="${AGENT_BOX_AGENTS_DIR:-$HOME/.agents}/skills"
+if [[ -d "${agent_skills}" ]]; then
   broken=0; shared=0
   while IFS= read -r -d "" link; do
     if [[ ! -e "${link}" ]]; then echo "BROKEN agent skill: ${link} -> $(readlink "${link}")"; broken=1; fi
-  done < <(find "$HOME/.agents/skills" -maxdepth 1 -type l -print0)
+  done < <(find "${agent_skills}" -maxdepth 1 -type l -print0)
   # Claude's copies are only expected when the configuration asks for them;
   # an unlinked tree is a deliberate answer, not a fault.
   if [[ "${AGENT_BOX_CLAUDE_SKILL_LINKS:-1}" == "1" ]]; then
@@ -4283,7 +4308,7 @@ if [[ -d "$HOME/.agents/skills" ]]; then
       agent_real="$(readlink -f -- "${skill}")"; claude_real="$(readlink -f -- "${claude_skill}")"
       if [[ "${agent_real}" != "${claude_real}" ]]; then echo "MISMATCH Claude skill: ${claude_skill} -> ${claude_real} (expected ${agent_real})"; broken=1; continue; fi
       shared=$((shared + 1))
-    done < <(find "$HOME/.agents/skills" -mindepth 1 -maxdepth 1 -print0)
+    done < <(find "${agent_skills}" -mindepth 1 -maxdepth 1 -print0)
     [[ "${broken}" -eq 0 ]] && echo "shared agent skills: OK (${shared})"
   else
     [[ "${broken}" -eq 0 ]] && echo "shared agent skills: not linked into Claude (turned off in 'agent-box config')"
@@ -4432,11 +4457,11 @@ def separate_agent_proxy():
 
 
 def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | None = None,
-                 *, api_provider: str = "", apply_integrations: bool = True) -> None:
+                 *, api_provider: str = "", apply_integrations: bool = True, before_launch=None) -> None:
     with separate_agent_proxy() as inherited_proxy:
         try:
             _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
-                          apply_integrations=apply_integrations)
+                          apply_integrations=apply_integrations, before_launch=before_launch)
         except HerdrStateUnavailable as exc:
             if herdr.recovering():
                 raise
@@ -4460,6 +4485,7 @@ def freehand_arguments(config, connection, call, rest, cwd, *, container=False):
 def _runtime_main(
     args: list[str], script_dir: Path, options: LaunchOptions | None = None,
     *, api_provider: str, inherited_proxy: dict[str, str], apply_integrations: bool, desktop_recovery: bool = True,
+    before_launch=None,
 ) -> None:
     from .mounts import MountError, parse_mount_arg, plan_mounts
 
@@ -4479,8 +4505,6 @@ def _runtime_main(
     except MountError as exc:
         raise AgentBoxError(str(exc)) from exc
 
-    ensure_state_dirs()
-    ensure_refresh_token()
     options, requested = nested_launch_options(options)
     existing = existing_workspace_spec(workspace, options, script_dir,
                                        plain_launch=not args and not api_provider)
@@ -4565,6 +4589,14 @@ def _runtime_main(
     errors = config.box.validate()
     if errors:
         raise AgentBoxError(errors[0])
+    if existing is None:
+        prepare_network(config)
+        if config.box.k3s.enabled:
+            k3s.check_host()
+    if before_launch:
+        before_launch()
+    ensure_state_dirs()
+    ensure_refresh_token()
     proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
     if apply_integrations and desktop_recovery:  # A retry already prepared repository guidance.
         prepare_repository_guidance(config, workspace, agent, rest)
@@ -4580,7 +4612,9 @@ def _runtime_main(
         freehand.check_image_mounts(binds)
     protect_mounts(binds, notify_workspace_source=event_directory, freehand_state=has_freehand)
     # Joining a running workspace never consults or replaces its image.
-    selected_image = existing.image if existing is not None else ensure_workspace_image(script_dir, config)
+    allow_pull = not information_invocation(agent, rest)
+    selected_image = (existing.image if existing is not None else
+                      ensure_workspace_image(script_dir, config, allow_pull=allow_pull))
     if (config.box.network.mode != "default" or config.box.network.ports or config.box.network.host_ports
             or config.box.k3s.enabled and config.box.k3s.ports):
         for line in networking.summary(config.box.network, config.box.k3s):
@@ -4590,10 +4624,6 @@ def _runtime_main(
     from .external_config import model_warnings
     for problem in audio_warnings(config) + nested + k3s_warnings(config) + tool_warnings(config) + model_warnings(config):
         warn(problem)
-
-
-    # CLI dispatch handles package-update reconciliation once, before this
-    # launch. This layer only reads the choices and prepares runtime state.
 
     desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
     # A failed admission can indicate a writable launcher bundle. Retrying
@@ -4610,8 +4640,7 @@ def _runtime_main(
         herdr_key = None
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    session_tools = (apply_integrations and browser_invocation(agent, rest)
-                     if agent in {"mcode", "agy", "freehand"} else True)
+    session_tools = apply_integrations and browser_invocation(agent, rest)
     browser_problems = browser_warnings(config, agent) if session_tools else []
     for problem in browser_problems:
         warn(problem)
@@ -4627,8 +4656,7 @@ def _runtime_main(
             warn(f"browser unavailable: {exc}; starting without it")
             browser_dir = None
     personal_dir = None
-    if (session_tools and config.host.personal_browser.enabled and agent in BROWSER_AGENTS and agent != "freehand"
-            and (agent == "mcode" or not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))):
+    if session_tools and config.host.personal_browser.enabled and agent != "freehand":
         try:
             desktop, notice = personal_browser.prepare(config.host.personal_browser)
             print(f"agent-box: personal browser: {notice}", file=sys.stderr)
@@ -4653,7 +4681,7 @@ def _runtime_main(
     if config.tracker.enabled or config.workflow.enabled:
         workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
-    remote = (not api_provider and remote_control_invocation(agent, rest, options)
+    remote = (remote_control_invocation(agent, rest, options, api_provider=api_provider)
               and getattr(config.agents, agent).remote_control)
     codex_remote = agent == "codex" and remote
     scoped_git = fresh_codex and config.workflow.enabled
@@ -4722,9 +4750,8 @@ def _runtime_main(
         else:
             raise AgentBoxError(f"No workspace command for {agent}")
         if existing is None:
-            prepare_network(config)
             # The sidecar port enters the box identity, but its bind plan is already final.
-            started_cluster = prepare_k3s(config, workspace, runtime_state)
+            started_cluster = prepare_k3s(config, workspace, runtime_state, allow_pull=allow_pull)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds,
                                             cluster_start=started_cluster, check_mcode=admits_mcode, check_agy=admits_agy)
@@ -4895,7 +4922,7 @@ def _runtime_main(
 
         bridge = not inside_box() and interactive_terminal(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
-        bundled = {"mcode": mcode, "agy": agy, "freehand": freehand}.get(agent)
+        bundled = BUNDLED_AGENTS.get(agent)
         if bundled:
             launch_args["image_probe"] = bundled.check_image
             launch_args["tty"] = bundled.use_tty(rest, stderr_terminal=sys.stderr.isatty())
@@ -5120,6 +5147,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             config.box.k3s = k3s.cleanup_policy(runtime_state.root, config.box.k3s)
         reservations.enter_context(herdr.keep_workspace_dependencies(workspace_id, host=False))
         herdr.retire_records(workspace_id, host=False)
+        browser_errors = []
         if current is not None:
             if current.get("State", {}).get("Status") == "running":
                 try:
@@ -5128,24 +5156,29 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
                     sessions = []
                 if sessions:
                     print(f"agent-box: ending {len(sessions)} session(s): {', '.join(sessions)}", file=sys.stderr)
-            remove_workspace_container_then_confirm_absent(name)
+            remove_workspace_container_then_confirm_absent(name, browser_errors=browser_errors)
         retire_workspace_launch_files(runtime_state)
         if current is None:
             print("agent-box: no workspace container for this project", file=sys.stderr)
         else:
             shutil.rmtree(runtime_state.root / "sessions", ignore_errors=True)
-        # The box is gone, so the browser snapshots and screenshots go with it.
-        remove_browser_sessions(runtime_state)
-        if current is not None:
             print(f"agent-box: removed workspace container {name}", file=sys.stderr)
+        try:
+            remove_browser_sessions(runtime_state)
+        except (AgentBoxError, OSError, subprocess.SubprocessError) as exc:
+            browser_errors.append(str(exc))
+        for error in dict.fromkeys(browser_errors):
+            warn(f"workspace browser cleanup failed: {error}. Retry agent-box stop")
         links.stop(runtime_state.root.name)
         if foreign_recovery:
             raise AgentBoxError(f"Stopped the selected profile. {remaining_recovery}. "
                                 "Then retry this stop to finish shared resource cleanup")
         sidecar = k3s.name(workspace_id)
         if cluster_data:
-            k3s.remove(workspace_id, k3s_state_dir(runtime_state), data=True)
-            print(f"agent-box: removed the k3s cluster {sidecar} and its data", file=sys.stderr)
+            if message := k3s.remove(workspace_id, k3s_state_dir(runtime_state), data=True):
+                print(f"agent-box: {message}", file=sys.stderr)
+            else:
+                print("agent-box: no k3s cluster or data for this project", file=sys.stderr)
         # Only a workspace that ever created a sidecar asks Podman about one.
         elif k3s_state_dir(runtime_state).is_dir() and k3s.stop(workspace_id, config.box.k3s,
                                                                k3s_state_dir(runtime_state)):
@@ -5154,7 +5187,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         disposable = box_config is not None and not box_config.box.podman.persistent_data
         if (podman_data or disposable) and remove_nested_podman_volume(workspace_id):
             print(f"agent-box: deleted the nested Podman data {nested_podman_volume(workspace_id)}", file=sys.stderr)
-    return 0
+    return int(bool(browser_errors))
 
 
 def desktop_launch(config, agent, rest, *, register=True) -> int | None:
@@ -6053,14 +6086,14 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     if podman:
         # A stop can remove the last Podman resource before releasing ownership.
         # Keep the profile and its retry directory until both operations succeed.
-        clusters = sorted(admissions.union(k3s.all_workspaces()))
-        for workspace_id in clusters:
-            k3s.remove(workspace_id, None, data=False)
-        if clusters:
-            done.append(f"removed {len(clusters)} k3s cluster(s)")
+        for workspace_id in sorted(admissions.union(k3s.all_workspaces())):
+            if k3s.has_volume(workspace_id):
+                clusters.append(workspace_id)
+            if message := k3s.remove(workspace_id, None, data=False):
+                done.append(message)
     # Nested Podman data is agent-box state like a cluster's, kept until --purge.
     podman_data: list[str] = []
-    if shutil.which("podman"):
+    if podman:
         try:
             podman_data = nested_podman_workspaces()
         except AgentBoxError as exc:
@@ -6123,10 +6156,26 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         private = host_private_state()
         transient = launch_state()
         purge_roots = (transient, private, STATE_ROOT, CONFIG_ROOT)
+        if clusters or podman_data:
+            # Podman labels identify a project, never the state profile that created it.
+            print("Purge deletes these Podman volumes shared across AGENT_BOX_STATE_DIR profiles:")
+            local, unrecorded = [], []
+            for label, workspaces, name_for in (("k3s cluster data", clusters, k3s.name),
+                                                ("nested Podman data", podman_data, nested_podman_volume)):
+                for workspace_id in workspaces:
+                    record = workspace_state_root(workspace_id) / WORKSPACE_PATH_FILE
+                    group = local if record.is_file() else unrecorded
+                    group.append(f"  {label}: {name_for(workspace_id)}")
+            for line in local:
+                print(line)
+            if unrecorded:
+                print("No workspace record in this profile. These volumes may belong to another profile:")
+                for line in unrecorded:
+                    print(line)
         if not assume_yes:
             print(f"This deletes {CONFIG_ROOT}, {STATE_ROOT}, {private} and {transient}, including any stored tokens.")
             try:
-                answer = input("Delete agent-box's configuration and state? [y/N]: ").strip().lower()
+                answer = input("Delete agent-box's configuration, state and listed volumes? [y/N]: ").strip().lower()
             except (KeyboardInterrupt, EOFError):
                 answer = ""
             if answer not in {"y", "yes"}:
@@ -6140,17 +6189,14 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                 purge = False
         if purge:
             for workspace_id in clusters:
-                k3s.remove(workspace_id, None, data=True)
-            if clusters:
-                done.append(f"deleted the data of {len(clusters)} k3s cluster(s)")
-            try:
-                for workspace_id in podman_data:
-                    remove_nested_podman_volume(workspace_id)
-            except AgentBoxError as exc:
-                done.append(f"warning: nested Podman data was not removed: {exc}")
-            else:
-                if podman_data:
-                    done.append(f"deleted the nested Podman data of {len(podman_data)} workspace(s)")
+                if message := k3s.remove(workspace_id, None, data=True):
+                    done.append(message)
+            for workspace_id in podman_data:
+                try:
+                    if remove_nested_podman_volume(workspace_id):
+                        done.append(f"deleted nested Podman data {nested_podman_volume(workspace_id)}")
+                except AgentBoxError as exc:
+                    cleanup_errors.append(f"could not delete {nested_podman_volume(workspace_id)}: {exc}")
             for root in purge_roots:
                 errors = _uninstall_tree(root, remove=True)
                 if errors:
@@ -6397,8 +6443,7 @@ def _host_main(
         detachable = tmux_enabled(agent, options.tmux) and host_interactive_invocation(agent, rest)
         tmux = shutil.which("tmux") if detachable else None
         session_name = None
-        session_tools = (browser_invocation(agent, rest) if agent in {"mcode", "agy", "freehand"} else
-                         agent in BROWSER_AGENTS and not any(arg in {"--version", "-V", "--help", "-h"} for arg in rest))
+        session_tools = browser_invocation(agent, rest)
         browser_problems = browser_warnings(config, agent) if session_tools else []
         for problem in browser_problems:
             warn(problem)
@@ -6447,7 +6492,7 @@ def _host_main(
         if agent in {"mcode", "agy"}:
             browsers = {name: cmd for name, cmd in ((BROWSER_MCP_SERVER_NAME, browser_command),
                                                     (personal_browser.SERVER, personal_command)) if cmd}
-        remote = (not api_provider and remote_control_invocation(agent, rest, options)
+        remote = (remote_control_invocation(agent, rest, options, api_provider=api_provider)
                   and getattr(config.agents, agent).remote_control)
         env.pop(workflow_state.HANDOFF_DIR_ENV, None)
         roots = []
@@ -6574,7 +6619,12 @@ def remote_control_command(command: list[str], agent: str, config: Config, *, co
     return [*launcher, "_session", agent, *probe, *wait, *local, *command]
 
 
-def remote_control_invocation(agent: str, rest: list[str], options: LaunchOptions | None = None) -> bool:
+def remote_control_invocation(agent: str, rest: list[str], options: LaunchOptions | None = None, *,
+                              api_provider: str = "") -> bool:
+    if api_provider:
+        if options and options.overrides.get("remote-control"):
+            warn("Remote Control is unavailable with ext. This session is local only.")
+        return False
     if not interactive_terminal(agent, rest):
         return False
     if agent in {"claude", "codex", "agy"}:
@@ -6640,7 +6690,7 @@ def host_interactive_invocation(agent: str, rest: list[str], *, batch=False, fre
         if command[:1] == ["import"]:
             return False
         return is_claude_session_invocation(rest) and (batch or not claude_batch_invocation(flags))
-    if any(arg in {"--help", "-h", "--version", "-V"} for arg in flags):
+    if information_invocation(agent, rest):
         return False
     commands = {"agents", "exec", "e", "review", "login", "logout", "mcp", "plugin",
                 "app-server", "remote-control", "completion", "update", "doctor", "sandbox",

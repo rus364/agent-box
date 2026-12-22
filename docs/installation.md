@@ -196,8 +196,11 @@ Unset `CONTAINER_HOST` and `CONTAINER_CONNECTION` and check that `podman info`
 reports a local rootless engine. Uninstall refuses remote connections.
 If k3s cleanup fails, retry uninstall from the same state profile. Purge
 keeps the profile until cluster cleanup succeeds.
-`--purge` also deletes configuration and state, including stored tokens; it asks
-first unless `--yes` is supplied.
+`--purge` also deletes configuration and state, including stored tokens.
+Before asking for confirmation it lists the k3s and nested Podman volumes
+it will delete. Projects share these volumes across `AGENT_BOX_STATE_DIR`
+profiles. The list shows volumes without a workspace record in this profile
+separately. `--yes` skips confirmation and includes those volumes too.
 
 The installer owns its command and shell PATH setup, which agent-box leaves
 untouched. The container image also stays; the cleanup report prints its

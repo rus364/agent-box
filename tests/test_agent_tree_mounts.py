@@ -13,6 +13,7 @@ targets linked from elsewhere stay read-only. Internal symlinks are not mounted
 twice, and a broken symlink is a warning rather than a failure.
 """
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -217,6 +218,26 @@ class NormalizedAgentPathTests(unittest.TestCase):
                         codex / "auth.json")
             finally:
                 reload_test_paths()
+
+    def test_doctor_checks_only_the_selected_agent_skills_directory(self):
+        """A broken shared skill must be visible even with a relocated agents tree."""
+        script = runtime.DOCTOR_SCRIPT
+        checks = script[script.index('claude_home='):script.index('# The Vikunja integration')]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            selected = root / "custom agents"
+            for directory, name in ((root / ".agents", "wrong-tree"), (selected, "selected-tree")):
+                (directory / "skills").mkdir(parents=True)
+                (directory / "skills" / name).symlink_to("missing")
+            (selected / "skills" / "working").mkdir()
+            (selected / "skills" / "working" / "SKILL.md").touch()
+            env = {"HOME": tmp, "AGENT_BOX_AGENTS_DIR": str(selected), "AGENT_BOX_CLAUDE_SKILL_LINKS": "1"}
+            output = subprocess.run(["bash", "-uc", checks], env=env, text=True,
+                                    capture_output=True, check=True).stdout
+            self.assertIn("selected-tree", output)
+            self.assertIn("MISSING Claude skill:", output)
+            self.assertIn("/skills/working", output)
+            self.assertNotIn("wrong-tree", output)
 
     def test_doctor_reports_the_configured_claude_directory(self):
         script = runtime.DOCTOR_SCRIPT

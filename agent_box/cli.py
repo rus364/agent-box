@@ -107,8 +107,9 @@ Configuration:
 Installation:
   build                   Build the workspace image; update refreshes its tools,
                           rebuild also pulls the base image
-  uninstall               Remove what agent-box wrote outside its directories and every box;
-                          --purge also deletes its config and state, --yes skips confirmation
+  uninstall               Remove agent-box integrations and every box
+                          --purge also deletes config, state and listed Podman volumes
+                          --yes skips purge confirmation
   completion bash|zsh     Print a shell completion script; --help says how to load it
 
 Other:
@@ -1107,7 +1108,7 @@ def _agent_and_rest(args: list[str]) -> tuple[str | None, list[str]]:
 
 
 def _read_only_launch(args):
-    from . import agy, freehand
+    from . import agy, freehand, runtime
 
     agent, rest = _agent_and_rest(args)
     if agent is None:
@@ -1116,7 +1117,9 @@ def _read_only_launch(args):
         agent = effective_config().agents.default
     if agent == "freehand":
         return freehand.invocation(rest).read_only
-    return agent == "agy" and agy.invocation(rest).read_only
+    if agent == "agy":
+        return agy.invocation(rest).read_only
+    return runtime.information_invocation(agent, rest)
 
 
 @herdr.host_publisher
@@ -1304,7 +1307,6 @@ def main() -> None:
         if args and args[0] == "ext":
             if len(args) < 2:
                 die(f"usage: agent-box [--host] ext NAME [{'|'.join(EXTERNAL_AGENTS)}] [CLI args]")
-            from . import runtime
             from .external_config import valid_name
             name, rest = args[1], args[2:]
             if not valid_name(name):
@@ -1320,21 +1322,18 @@ def main() -> None:
             refused = unknown_command(rest, EXTERNAL_AGENTS, f"agent-box ext {name}")
             if refused:
                 die(refused)
-            from .upgrades import before_launch
-            before_launch()
-            if options.host:
-                raise SystemExit(runtime.host_main(*_agent_and_rest(rest), options, api_provider=name))
-            runtime.runtime_main(rest, script_dir, options, api_provider=name)
-            return
+            api_provider, args = name, rest
+        else:
+            api_provider = ""
         if options.host and args and args[0] in {"shell", "doctor"}:
             die("--host runs an agent CLI; shell/doctor are container-only")
-        from . import runtime
-        if args[:1] != ["doctor"] and not _read_only_launch(args):
-            from .upgrades import before_launch
-            before_launch()
+        from . import runtime, upgrades
+        refresh = None if args[:1] == ["doctor"] or _read_only_launch(args) else upgrades.before_launch
         if options.host:
-            raise SystemExit(runtime.host_main(*_agent_and_rest(args), options))
-        runtime.runtime_main(args, script_dir, options)
+            if refresh:
+                refresh()
+            raise SystemExit(runtime.host_main(*_agent_and_rest(args), options, api_provider=api_provider))
+        runtime.runtime_main(args, script_dir, options, api_provider=api_provider, before_launch=refresh)
     except AgentBoxError as exc:
         die(str(exc))
     except (KeyboardInterrupt, EOFError):

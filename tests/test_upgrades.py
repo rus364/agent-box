@@ -371,6 +371,8 @@ class LaunchBoundaryTests(unittest.TestCase):
     def test_read_commands_do_not_apply_and_host_box_external_launches_do(self):
         """Only actual launch dispatches enter the post-upgrade boundary."""
         for args, expected in ((["doctor"], False), (["help"], False),
+                               (["claude", "--help"], False), (["codex", "--version"], False),
+                               (["--host", "claude", "--version"], False),
                                (["claude"], True), (["--host", "codex"], True),
                                (["ext", "fixture", "claude"], True),
                                (["--host", "ext", "fixture", "codex"], True)):
@@ -378,11 +380,15 @@ class LaunchBoundaryTests(unittest.TestCase):
                     patch("sys.argv", ["agent-box", *args]), \
                     patch("agent_box.project_config.load", return_value={}), \
                     patch.object(upgrades, "before_launch") as apply, \
-                    patch.object(runtime, "runtime_main"), \
+                    patch.object(runtime, "runtime_main") as box, \
                     patch.object(runtime, "host_main", return_value=0), \
                     patch.object(cli, "usage_text"):
                 try:
                     cli.main()
                 except SystemExit as exc:
                     self.assertEqual(exc.code, 0)
-                self.assertEqual(apply.call_count, int(expected))
+                if box.called:
+                    apply.assert_not_called()
+                    self.assertIs(box.call_args.kwargs["before_launch"], apply if expected else None)
+                else:
+                    self.assertEqual(apply.call_count, int(expected))

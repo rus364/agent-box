@@ -664,7 +664,7 @@ class AttachAndStopTests(unittest.TestCase):
              mock.patch.object(runtime.herdr, "private_root", side_effect=PermissionError("optional Desktop state")), \
              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent") as remove:
             self.assertEqual(runtime.stop_main([]), 0)
-        remove.assert_called_once_with(self.name)
+        remove.assert_called_once_with(self.name, browser_errors=[])
         self.assertFalse(sessions.exists())
 
     def test_stop_cannot_retire_launch_files_through_a_redirected_directory(self):

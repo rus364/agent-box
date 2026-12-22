@@ -55,7 +55,11 @@ project in `.agent-box.json`:
 | A box that ended on its own is replaced by a new one | deleted before the new box | kept |
 | `agent-box stop --podman-data` | deleted | deleted |
 | `agent-box uninstall` | listed, kept | listed, kept |
-| `agent-box uninstall --purge` | deleted after you confirm | deleted after you confirm |
+| `agent-box uninstall --purge` | deleted after you confirm or pass `--yes` | deleted after you confirm or pass `--yes` |
+
+Purge lists nested Podman volumes by name. The Podman store spans
+`AGENT_BOX_STATE_DIR` profiles, so check the separate list of projects
+without a workspace record in this profile before confirming.
 
 A box keeps the setting it was created with: changing it while the box runs,
 or before a detached box is cleaned up, takes effect with the next box. Data
