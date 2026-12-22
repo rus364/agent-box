@@ -625,14 +625,17 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
     """Reserve a round without charging for an answer that might never arrive."""
     with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
-        if replaces_native is not None:
-            require_pending_native(state, task, replaces_native)
         budget = review_budget_summary(state, limit)
         require_review_budget(task, budget)
         previous_evidence = read_evidence(root, task)
         had_evidence = bool(previous_evidence) or evidence_path(root, task).exists()
         saved = evidence(root, task, fingerprint, previous=previous_evidence)
-        if focused:
+        if replaces_native is not None:
+            # Opening the native round already retired the focused source.
+            require_pending_native(state, task, replaces_native)
+            if saved.get("review_round") != replaces_native or state.get("pending_scope") != fingerprint:
+                raise AgentBoxError("Native review scope changed before fallback. Inspect and retry")
+        elif focused:
             source = focused["source"]
             if (("round" in source and source["round"] != saved.get("review_round"))
                     or ("approval" in source and source["approval"] != saved.get("approval_origin", {}).get("scope"))):
@@ -2524,7 +2527,7 @@ def bind_delegation_input(root, descriptor, prompt, *, local_evidence=False, exp
         raise
 
 
-def read_delegation_input(root, descriptor, *, required_reads=None):
+def read_delegation_input(root, descriptor, *, required_reads=None, fallback=None):
     """Read canonical bytes; mode is operational read-only, hashes detect alteration."""
     path = delegation_input_path(root, descriptor)
     artifact = descriptor.get("input")
@@ -2574,22 +2577,34 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
                 raise AgentBoxError("Review evidence describes a different committed scope")
             sources = [(item["path"], item["sha256"]) for item in value["artifacts"].values()]
             sources += [(item["artifact_path"], item["sha256"]) for item in value["repository_instructions"]]
+            findings = None
             for filename, expected in sources:
                 source = review_package_file(path, recorded.parent, filename)
-                digest = hashlib.sha256()
                 with source.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
+                    if fallback is not None and source.name == "previous-findings.md":
+                        findings = stream.read(REVIEW_READING_MAX_BYTES + 1)
+                        digest = hashlib.sha256(findings)
+                    else:
+                        digest = hashlib.file_digest(stream, "sha256")
                 if digest.hexdigest() != expected:
                     raise AgentBoxError(f"Review evidence changed: {source.name}")
             pages = check_required_reading(path, value, recorded.parent)
             verify_review_navigation(path, value, recorded.parent)
+            if fallback is not None and (focus := boundaries.get("focused")):
+                if focus["kind"] == "fixes":
+                    if not findings:
+                        raise AgentBoxError("Native review input is missing previous findings")
+                    fallback["findings"] = findings.decode("utf-8")
+                fallback["focus"] = focus
             if required_reads is not None:
                 from . import text_delivery
                 patch = "delta.diff" if boundaries.get("focused") else "full.diff"
-                changed = value["artifacts"][patch]["sha256"] != hashlib.sha256(b"").hexdigest()
+                empty = hashlib.sha256(b"").hexdigest()
+                changed = value["artifacts"][patch]["sha256"] != empty
                 if patch == "delta.diff":
                     required_reads["focused"] = True
+                if overlap := value["artifacts"].get("base-overlap.diff"):
+                    required_reads["base_overlap"] = overlap["sha256"] != empty
                 required_reads.update(text_delivery.required_reads(pages, changes=changed))
                 required_reads["nav_checksums_sha256"] = value["navigation"]["checksums_sha256"]
                 required_reads["nav_scope"] = f"{boundaries['base_commit']}...{boundaries['head_commit']}"
@@ -2652,6 +2667,12 @@ def write_review_evidence(root, task_id, delegation, boundaries,
                 raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
             if any(gw.private_patch_paths(raw, head, blobs, span=span)):
                 raise AgentBoxError("Review changes reuse private integration content. Keep credential files out of the review diff.")
+        if paths:
+            selected = set(paths)
+            for _, _, names in gw.patch_entries(raw, head, span=span):
+                if not selected.isdisjoint(names):
+                    selected.update(names)
+            paths = sorted(selected)
         args = (*span, "--", *(f":(top,literal){item}" for item in paths))
         written.add(name)
         atomic_write_file(path / name, lambda stream: raw(*gw.COMMITTED_DIFF, *args, stdout=stream), 0o400)
@@ -2838,7 +2859,8 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         if focus["kind"] == "fixes":
             originals += "The delta starts at the previous head merged mechanically with the current base. "
             if focus["overlap"]:
-                originals += "Also read base-overlap.diff for the base changes in overlapping files."
+                originals += ("Also read base-overlap.diff beside the manifest, even if delta.diff is empty. "
+                              "Use start and limit to page through it with inspect_path.")
         else:
             originals += "The delta shows the base changes in overlapping files. Check the combined code at head."
     prompt = (
@@ -4012,7 +4034,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         saved = evidence(root, task, fingerprint, base)
         if not saved.get("base_head"):
             raise AgentBoxError("Code or base changed before review. Inspect and retry")
-        changes = {} if args.whole_diff else review_changes(root, config, task, tasks, saved, prepare=True)
+        changes = ({} if args.whole_diff or args.round is not None
+                   else review_changes(root, config, task, tasks, saved, prepare=True))
         if carried := changes.get("carried"):
             return {"task": task.id, "scope": fingerprint, "carried": carried, "outcome": carry_outcome(carried),
                     "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
@@ -4029,8 +4052,17 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 "outcome": "This scope already has a final reviewer PASS; no round started",
                 "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
     final_reviewer = final["reviewer"] if final and final["stage"] != "initial" else None
+    if args.round is not None:
+        previous, pending_input = pending_native_round(root, binding, task, args.round)
+        native = previous.get("native")
+        if (final_reviewer or not isinstance(native, dict) or previous.get("scope") != fingerprint
+                or previous.get("head") != saved["head"] or previous.get("base_head") != saved["base_head"]):
+            raise AgentBoxError("No native fallback for this stage or scope. Inspect the current review route")
+        if not matches_pending_input(previous, pending_input):
+            raise AgentBoxError("Native review input binding differs from the pending round")
+        read_delegation_input(root, previous, fallback=None if args.whole_diff else changes)
     required = (review_required(settings, tasks, files, lines) or bool(final and final["started"])
-                or settings.policy != "off" and (args.whole_diff or changes.get("carry_reason")))
+                or settings.policy != "off" and (args.whole_diff or args.round is not None or changes.get("carry_reason")))
     review_context = ""
     integrated = integrated_review_scope(task, parent, saved, final)
     identity = {**identity, "base_head": saved["base_head"]}
@@ -4203,10 +4235,6 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     require_review_budget(task, read_review_budget(root, binding, task, limit))
     selection = {"final_reviewer": final_reviewer} if final_reviewer else {}
     if args.round is not None:
-        previous, _ = pending_native_round(root, binding, task, args.round)
-        native = previous.get("native")
-        if final_reviewer or not isinstance(native, dict) or previous.get("scope") != fingerprint:
-            raise AgentBoxError("No native fallback for this stage or scope. Inspect the current review route")
         unavailable = next((model for model in models if same_reviewer(model, native)), None)
         if not unavailable:
             raise AgentBoxError("The native reviewer list changed. Inspect the current review route")
@@ -4306,6 +4334,12 @@ def pending_native_round(root, binding, task, requested):
     return descriptor, state.get("pending_input")
 
 
+def matches_pending_input(descriptor, pending_input):
+    artifact = descriptor.get("input")
+    return (isinstance(pending_input, dict) and isinstance(artifact, dict)
+            and all(artifact.get(key) == pending_input[key] for key in ("manifest_sha256", "directory")))
+
+
 def native_result(args, root, binding, adapter, config, task):
     """Record a native reviewer's answer on the coordinator's word for its model and context.
 
@@ -4338,10 +4372,7 @@ def native_result(args, root, binding, adapter, config, task):
                 f"effort {expected['effort']}; an answer from another model is not recorded. Rerun the reviewer on "
                 f"that profile and submit its answer to this round, or run {expected['managed']}")
     input_error = None
-    artifact = descriptor.get("input")
-    if isinstance(pending_input, dict) and (
-            not isinstance(artifact, dict)
-            or any(artifact.get(key) != pending_input[key] for key in ("manifest_sha256", "directory"))):
+    if isinstance(pending_input, dict) and not matches_pending_input(descriptor, pending_input):
         input_error = AgentBoxError("Native review input binding differs from the pending round")
         # An INCONCLUSIVE receipt must carry only the trusted cleanup binding.
         descriptor["input"] = pending_input

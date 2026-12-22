@@ -91,6 +91,42 @@ class RecordedSourceTests(unittest.TestCase):
             role_tools.record_delivery(private, reading, "delta.diff", "content")
             self.assertTrue(role_tools.reading_delivered(private, reading))
 
+    def test_overlap_and_fix_patch_slices_earn_independent_receipts_in_either_order(self):
+        """One patch must never satisfy or suppress the other, including when Git emits non-UTF-8 text."""
+        for first in ("delta.diff", "base-overlap.diff"):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as temp:
+                private = Path(temp)
+                package = private / "evidence"
+                package.mkdir()
+                pages = list(text_delivery.page_files(package, b"findings", 4096))
+                reading = dict(text_delivery.required_reads(pages, changes=True), focused=True, base_overlap=True)
+                scope = dict(role="reviewer", root=str(private / "repo"), paths=[str(package)],
+                             failed=str(private / "failed"), protected=[], evidence_protected=[],
+                             assignment={"required_reads": reading})
+                name, data = pages[0]
+                (package / name).write_bytes(data)
+                (package / "delta-paths.txt").write_text("M\tx\n")
+                header = b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n"
+                (package / "delta.diff").write_bytes(header + b"+fix\n")
+                (package / "base-overlap.diff").write_bytes(header + b"+caf\xe9 and \\xe9\n")
+
+                def inspect(entry, **options):
+                    reply, = self.serve(scope, [("inspect_path", dict(entry=str(package / entry), **options))])
+                    self.assertFalse(reply.get("isError"))
+                    return reply["content"][0]["text"]
+
+                inspect(name)
+                inspect("delta-paths.txt")
+                second = "delta.diff" if first == "base-overlap.diff" else "base-overlap.diff"
+                shown = {first: inspect(first, start=4, limit=1)}
+                self.assertIn("[more at line 3]", inspect(second, limit=2))
+                self.assertFalse(role_tools.reading_delivered(private, reading))
+                shown[second] = inspect(second, start=4, limit=1)
+                self.assertIn("+fix", shown["delta.diff"])
+                self.assertIn(r"+caf\xe9 and \\xe9", shown["base-overlap.diff"])
+                self.assertTrue(role_tools.reading_delivered(private, reading))
+                self.assertFalse((private / "unreadable-source").exists())
+
     def test_missing_workflow_page_points_to_grant_without_credit_or_denial(self):
         """Omitting the round directory must allow a retry, and only the real page earns credit."""
         for inside in (False, True):

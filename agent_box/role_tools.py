@@ -1281,7 +1281,12 @@ def edited_text(contents, old, new):
     return text[:start] + new + text[start + len(old):]
 
 
-PATCH_VIEWS = ("full.diff", "delta.diff")
+OVERLAP_PATCH = "base-overlap.diff"
+PATCH_VIEWS = ("full.diff", "delta.diff", OVERLAP_PATCH)
+
+
+def patch_receipt_path(private, entry):
+    return private / ("read-base-overlap" if entry == OVERLAP_PATCH else "read-patch")
 
 
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
@@ -1292,7 +1297,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
     from agent_box.review_navigation import (
         NAV_CHECKSUMS, NAV_DIR, NAV_HEADER_PREFIX, NAV_INDEX_PAGE_PATTERN, NAV_PAGE_MAX_BYTES, NAV_PAGE_PATTERN,
         NAV_PATCH_PAGE_PATTERN, nav_inventory_delivered, nav_page_fits, nav_page_listed,
-        nav_patch_delivered, verify_nav_page_digest,
+        display_patch_slice, nav_patch_delivered, verify_nav_page_digest,
     )
     write = name != "inspect_path"
     target = request_target(root, args.get("path"), read_paths=None if write else paths)
@@ -1532,11 +1537,14 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                     os.lseek(src, 0, os.SEEK_SET)
             # Git numbers lines by LF, including when a line contains a lone CR.
             newline = "\n" if patch else ""
-            lines = stack.enter_context(os.fdopen(src, encoding="utf-8", newline=newline, closefd=False))
+            errors = "surrogateescape" if patch and leaf == OVERLAP_PATCH else "strict"
+            lines = stack.enter_context(os.fdopen(src, encoding="utf-8", errors=errors, newline=newline, closefd=False))
         if not with_source:
             return page(lines, args)
         selected = set() if patch else None
         text, _, source = _read_page(lines, args, selected=selected)
+        if patch and leaf == OVERLAP_PATCH:
+            text = display_patch_slice(text)
         if patch and source:
             if patch_receipt is not None and patch_receipt.exists():
                 return text, False
@@ -1665,13 +1673,15 @@ def record_delivery(private, reading, entry, text):
     elif entry == ("delta-paths.txt" if reading.get("focused") else "changed-paths.txt") or (
             entry.startswith(f"{NAV_DIR}/") and NAV_INDEX_PAGE_PATTERN.fullmatch(entry.removeprefix(f"{NAV_DIR}/"))):
         (private / "read-inventory").touch()
-    elif entry == ("delta.diff" if reading.get("focused") else "full.diff") or (
+    elif entry in (OVERLAP_PATCH, "delta.diff" if reading.get("focused") else "full.diff") or (
             entry.startswith(f"{NAV_DIR}/") and NAV_PATCH_PAGE_PATTERN.fullmatch(entry.removeprefix(f"{NAV_DIR}/"))):
-        (private / "read-patch").touch()
+        patch_receipt_path(private, entry).touch()
 
 
 def reading_delivered(private, reading):
     if not reading.get("pages") or not (private / f"read-page-{len(reading['pages'])}").exists():
+        return False
+    if reading.get("base_overlap") and not patch_receipt_path(private, OVERLAP_PATCH).exists():
         return False
     return not reading["changes"] or all((private / name).exists() for name in ("read-inventory", "read-patch"))
 
@@ -1812,7 +1822,7 @@ def serve(config, work_fds=()):
                         output = file_tool(root, paths, name, dict(args, path=args["entry"]),
                                            config["assignment"].get("writes", ()), protected, config.get("profiles"),
                                            outside_protected=outside_protected, missing_hint=missing_hint,
-                                           with_source=track, patch_receipt=private / "read-patch",
+                                           with_source=track, patch_receipt=patch_receipt_path(private, target.name),
                                            nav_binding=nav_binding, nav_cache=nav_cache,
                                            pinned_head=None if evidence else pinned_head, git=config.get("git"))
                         if name != "inspect_path" and output == OTHER_WORKTREE_HINT:

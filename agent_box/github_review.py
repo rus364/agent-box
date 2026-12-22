@@ -461,8 +461,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     focus = identity.get("focused")
     if focus:
         source = focus["source"]
-        # Never publish a private report. A bot can revisit its own public findings in this PR.
-        if focus["kind"] == "fixes" and source.get("pull_request") != [repo, number]:
+        # Codex cannot signal INCONCLUSIVE. Claude can revisit only this PR's public findings.
+        if provider == "codex" or (focus["kind"] == "fixes" and source.get("pull_request") != [repo, number]):
             identity = dict(identity)
             identity.pop("focused")
             review_context, focus = "", None

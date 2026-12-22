@@ -431,10 +431,8 @@ def private_blobs(read, head, specs):
                     "--filter=object:type=blob", head, *PROJECT_REFS, "--", *paths).splitlines())
 
 
-def private_patch_paths(read, head, blobs, *, span=None):
-    """Inspect both ends before a pathspec can turn a rename into an ordinary addition."""
-    if not blobs:
-        return
+def patch_entries(read, head, *, span=None):
+    """Inspect both ends before a pathspec can turn a rename into an ordinary addition or deletion."""
     diff = (*COMMITTED_DIFF, *span) if span else (
         "diff-tree", "--root", "--no-commit-id", "-r", "--diff-merges=first-parent",
         "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--find-renames", head)
@@ -447,8 +445,15 @@ def private_patch_paths(read, head, blobs, *, span=None):
         names = [next(fields)]
         if status.startswith((b"R", b"C")):
             names.append(next(fields))
+        yield old, new, tuple(map(os.fsdecode, names))
+
+
+def private_patch_paths(read, head, blobs, *, span=None):
+    if not blobs:
+        return
+    for old, new, names in patch_entries(read, head, span=span):
         if old in blobs or new in blobs:
-            yield from map(os.fsdecode, names)
+            yield from names
 
 
 def _worktree_read(root, config, *args, input=None):

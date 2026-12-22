@@ -1,14 +1,15 @@
 """Economical review: after an applied round, new commits are judged by their delta from its head."""
 import json
+import shlex
 import subprocess
 import unittest
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
-from agent_box import workflow
+from agent_box import role_tools, workflow
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
-from workflow_fixtures import BINDING, WorkflowCase
+from workflow_fixtures import BINDING, WorkflowCase, answer, candidate, install_profiles, managed_runner, routing_session
 
 
 class DeltaReviewTests(WorkflowCase):
@@ -142,6 +143,25 @@ class DeltaReviewTests(WorkflowCase):
         self.config.workflow.review.sensitive_paths = ["change.py"]
         self.assertEqual(self.native_round()["focused"]["overlap"], ["change.py"])
 
+    def test_overlap_patch_follows_a_base_rename_of_the_file_edited_by_the_task(self):
+        """Filtering to the old name alone would show a deletion and hide where the edit now lives."""
+        self.move_base("old.py")
+        self.commit("old.py", 1)
+        self.reviewed("Verdict: PASS")
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "mv", "old.py", "new.py")
+        self.commit("unrelated", 2, "rename and unrelated work")
+        gw.git(self.root, "switch", "ab/1-task")
+        gw.git(self.root, "merge", "--no-edit", "main")
+
+        opened = self.native_round()
+        self.assertEqual(opened["focused"]["overlap"], ["old.py"])
+        directory = self.delegation_input(opened).parent
+        delta = (directory / "delta.diff").read_text()
+        self.assertIn("rename from old.py\nrename to new.py", delta)
+        self.assertNotIn("unrelated", delta)
+        self.assertIn("old.py\tnew.py", (directory / "delta-paths.txt").read_text())
+
     def test_git_without_write_tree_requires_a_whole_review(self):
         """An unsupported plumbing command proves neither conflict freedom nor tree equality."""
         self.reviewed("Verdict: PASS")
@@ -203,6 +223,84 @@ class DeltaReviewTests(WorkflowCase):
         self.assertFalse(directory.exists())
         self.run_workflow("validate", "1", "--", "true")
         self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+
+    def test_empty_fix_delta_still_requires_the_incoming_base_rename(self):
+        """The new name alone can trigger overlap, and an empty delta has no inventory rows to deliver."""
+        self.move_base("old.py")
+        self.config.workflow.review.ignored_paths = ["old.py"]
+        gw.git(self.root, "mv", "old.py", "new.py")
+        gw.git(self.root, "commit", "-m", "task rename")
+        self.reviewed("Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits")
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "mv", "old.py", "new.py")
+        gw.git(self.root, "commit", "-m", "sibling rename")
+        gw.git(self.root, "switch", "ab/1-task")
+        gw.git(self.root, "merge", "--no-edit", "main")
+
+        opened = self.native_round()
+        self.assertEqual(opened["focused"]["overlap"], ["new.py"])
+        directory = self.delegation_input(opened).parent
+        self.assertEqual((directory / "delta.diff").read_bytes(), b"")
+        overlap = (directory / "base-overlap.diff").read_text()
+        self.assertIn("rename from old.py\nrename to new.py", overlap)
+        reading = {}
+        descriptor = json.loads((directory / "descriptor.json").read_bytes())
+        workflow.read_delegation_input(self.root, descriptor, required_reads=reading)
+        self.check_overlap_required(directory, reading)
+
+    def check_overlap_required(self, directory, reading):
+        private = self.report.parent
+        for entry in [*sorted(directory.glob("page-*.txt")), directory / "delta-paths.txt", directory / "delta.diff"]:
+            if content := entry.read_text():
+                role_tools.record_delivery(private, reading, entry.name, content)
+        self.assertFalse(role_tools.reading_delivered(private, reading))
+        overlap = directory / "base-overlap.diff"
+        role_tools.record_delivery(private, reading, overlap.name, overlap.read_text())
+        self.assertTrue(role_tools.reading_delivered(private, reading))
+
+    def test_managed_fallback_reuses_the_pending_native_fix_scope_and_findings(self):
+        """Reserving the native attempt retired the source ID, but the fallback still owes the same review."""
+        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits"
+        self.commit("shared.py", 1)
+        source = self.reviewed(findings)
+        self.move_base("shared.py")
+        self.commit("change.py", 1)
+        self.config.workflow.review.models.append(candidate("codex", "fallback", "high"))
+        install_profiles(self.config)
+
+        def reviewer(route, role, root, prompt, **kwargs):
+            package, = kwargs["read_paths"]
+            self.assertIn("whether the delta introduces defects", prompt)
+            self.assertEqual((package / "previous-findings.md").read_text(), findings)
+            self.assertEqual((package / "delta.diff").read_bytes(), delta)
+            self.check_overlap_required(package, route["assignment"]["required_reads"])
+            return answer()
+
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(reviewer)):
+            opened = self.native_round()
+            self.assertEqual(opened["focused"]["source"]["round"], source)
+            delta = (self.delegation_input(opened).parent / "delta.diff").read_bytes()
+            result = self.run_workflow(*shlex.split(opened["fallback_command"])[2:])
+        self.assertEqual(result["focused"], opened["focused"])
+        self.assertEqual(result["reconciliation"]["status"], "applied")
+        self.assertEqual(self.budget_used(), 2)
+
+    def test_managed_fallback_keeps_a_whole_round_and_refuses_a_moved_scope(self):
+        """A retry below the policy threshold still owes the whole review requested for that exact head."""
+        self.config.workflow.review.models.append(candidate("codex", "fallback", "high"))
+        install_profiles(self.config)
+        self.config.workflow.review.max_lines = 1000
+        self.config.workflow.review.max_files = 10
+        with routing_session("claude"), patch.object(workflow, "run", return_value=answer()) as run:
+            opened = self.native_round("--whole-diff")
+            result = self.run_workflow("review", "1", "--managed", "--round", opened["round"])
+            self.assertEqual(result["verdict"], "PASS")
+            self.assertNotIn("focused", result)
+            opened = self.native_round("--whole-diff")
+            self.commit("change.py", 1)
+            with self.assertRaisesRegex(AgentBoxError, "No native fallback"):
+                self.run_workflow(*shlex.split(opened["fallback_command"])[2:])
+            run.assert_called_once()
 
     def test_unreadable_prior_findings_restore_whole_review_without_truncation(self):
         """An oversized prior report must not block opening a round or silently lose part of a finding."""

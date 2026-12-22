@@ -809,8 +809,9 @@ to each finding in the English `--brief FILE`. The next required review
 normally covers the findings, the fix and its effects. A base move is factored
 out of the delta. A focused result names its source under `focused`, and
 its PASS covers the new head. The full patch stays available for reference.
-On GitHub, the bot uses the previous public answer in the same PR. Private
-reports stay local.
+On GitHub, Claude can focus on fixes when the previous answer is public
+in the same PR. Private reports stay local. Codex always reviews the whole
+PR because its answer cannot signal INCONCLUSIVE.
 
 Use `agent-box workflow review TASK --whole-diff` to request a whole round.
 This also overrides an incremental exemption. If a focused PR request already
@@ -1433,9 +1434,10 @@ section or hunk headers are recognized, `sections-000001.txt` links directly
 to those positions. The inventory keeps both sides of renames. The exact
 `full.diff` and `changed-paths.txt` originals stay outside `nav/` as hashed
 verification artifacts. Focused rounds navigate `delta.diff` and
-`delta-paths.txt` instead. For nonempty changes, read the assigned inventory and relevant
-patch content before `PASS` or `NEEDS_WORK`, including changed lines and
-metadata where applicable.
+`delta-paths.txt` instead. For nonempty changes, read the assigned inventory
+and relevant patch content before `PASS` or `NEEDS_WORK`, including changed
+lines and applicable metadata. When fixes coincide with base overlap, also
+read `base-overlap.diff` beside the manifest, even if `delta.diff` is empty.
 
 Page headers identify the recorded base and head. Patch pages give original
 line ranges and retain deletions, binary and mode metadata, and submodule

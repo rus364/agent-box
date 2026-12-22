@@ -489,9 +489,11 @@ verify the affected tracker text and record recovery with `--reconcile`.
   For base overlap, inspect the base edits in the shared files against H.
   Local navigation and managed reading receipts cover `delta.diff` and
   `delta-paths.txt`. The full originals remain available. A fix and overlap
-  together also supply `base-overlap.diff`. Each focused receipt names its
-  source and last whole round. A PASS covers H. The same rule applies to the
-  selected final reviewer, whose first review after an ordinary PASS is whole.
+  together also supply `base-overlap.diff`. Managed reviewers must read each
+  nonempty assigned patch separately, even when only the base changed. Each
+  focused receipt names its source and last whole round. A PASS covers H. The same
+  rule applies to the selected final reviewer, whose first review after an
+  ordinary PASS is whole.
 - **Accumulation.** Compare the net delta from the last whole round, excluding
   base movement in the same way. Fall back to whole if a production path was
   outside that round, a binary changed or additions plus deletions exceed
@@ -774,9 +776,10 @@ records the verdict without provider usage or reviewer wall time.
   because anyone may comment. It offers no example verdict, since examples get
   copied back. A round whose own request is not listed yet publishes no second
   one; the wait budget ends it if the request never appears.
-- Focused requests name the comparison commits and overlapping paths. A bot
-  uses the previous public answer in this PR. A private or different PR's
-  report stays private and the bot gets a whole review instead.
+- Focused Claude requests name the comparison commits and overlapping paths.
+  For fixes, Claude needs the previous public answer in this PR. Private
+  reports and answers on other PRs trigger whole review. Codex always gets
+  the whole PR because its answer cannot signal INCONCLUSIVE.
 - The request quotes the task descriptions and the brief, because the bot reads
   only this comment and a PR body is the author's summary, not the
   requirements. Approval for publication includes GitHub and the PR's audience.

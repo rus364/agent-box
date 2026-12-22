@@ -170,6 +170,17 @@ def _display(parts, encoding):
         yield part.encode("utf-8")
 
 
+def display_patch_slice(text):
+    """A supplemental patch has no navigation pages to carry non-UTF-8 bytes."""
+    raw = text.encode("utf-8", "surrogateescape")
+    encoding = _Encoding()
+    encoding.feed(raw)
+    label = encoding.label()
+    if label == "utf-8":
+        return text
+    return f"encoding: {label}\n" + b"".join(_display([raw], label)).decode("utf-8")
+
+
 def _safe_cut(data, start, end, escaped):
     while data[end] & 0xc0 == 0x80:
         end -= 1

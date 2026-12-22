@@ -363,6 +363,33 @@ class CloudReviewTests(LandingCase):
         with self.assertRaisesRegex(AgentBoxError, "focused verdict"):
             self.review("--whole-diff")
 
+    def test_codex_gets_whole_requests_for_fixes_and_base_overlap(self):
+        """No priority badges would count as PASS even if Codex could not establish focused coverage."""
+        action = self.action.read_text() + "# context\n" * 30
+        self.commit_action(action)
+        self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_NEEDS_WORK)
+        self.assertEqual(self.review()["verdict"], "NEEDS_WORK")
+
+        self.config.workflow.review.github_provider = "codex"
+        self.commit_action(action + "# fix\n")
+        self.assertNotIn("focused", self.review())
+        request = self.request_comment(provider="codex")
+        self.assertEqual(self.published(), request["body"])
+        self.comments.append(request)
+        self.answer(CODEX_NO_FINDINGS, login=github_review.BOT["codex"])
+        self.assertEqual(self.review()["verdict"], "PASS")
+
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "restore", "--source=ab/7-parent", "--staged", "--worktree", "change.py")
+        gw.git(self.root, "commit", "-m", "sibling adds the same file")
+        gw.git(self.root, "switch", "ab/7-parent")
+        gw.git(self.root, "merge", "--no-edit", "main")
+        self.pr["headRefOid"] = self.head = gw.head_sha(self.root)
+        self.assertNotIn("focused", self.review())
+        self.assertEqual(self.published(), self.request_comment(provider="codex")["body"])
+
     def test_claude_answers_in_the_reviewer_form_and_spends_one_round(self):
         """Claude is asked for the canonical answer, so its comment is read as a verdict."""
         self.review()
