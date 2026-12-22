@@ -585,7 +585,9 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
         if has_volume(workspace_id) and not _disposable(workspace_id):
             _say("kept retained k3s data despite the disposable stop policy")
         else:
-            remove(workspace_id, state_dir, data=True)
+            # A sidecar that exited on its own still loses its data here.
+            if message := remove(workspace_id, state_dir, data=True):
+                _say(message)
             return was_running
     if withdraw:
         _Admission(disposal=record.disposal).save(workspace_id)

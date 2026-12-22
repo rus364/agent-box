@@ -87,6 +87,13 @@ class ImageInputsTests(IsolatedRuntimeTest):
                 self.assertEqual(runtime.ensure_workspace_image(self.source, self.config), 'selected')
                 self.assertEqual(build.call_count, count)
 
+    def test_codex_help_subcommand_is_an_information_command(self):
+        """Its spelling differs from the flags, but it must not pull an image either; a prompt still may."""
+        for args, expected in ((["help"], True), (["-c", "model=x", "help", "exec"], True),
+                               (["exec", "help"], False), (["--", "help"], False)):
+            with self.subTest(args=args):
+                self.assertEqual(runtime.information_invocation("codex", args), expected)
+
     def test_information_commands_cannot_pull_a_missing_base_image(self):
         """Even a stale workspace build must respect the diagnostic's no-pull policy."""
         with (patch.object(runtime, 'detect_host_identity', return_value=self.identity),

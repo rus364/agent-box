@@ -7,6 +7,8 @@ throwaway cluster, and removing what is already gone is not an error. The
 box reaches the API only through the rendered kubeconfig, so that file has to
 point at the published loopback port and stay private.
 """
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -569,6 +571,15 @@ class StopAndRemoveTests(SidecarTestCase):
         k3s.stop(WID, config, self.state)
         self.assertEqual((self.podman.container, self.podman.networks, self.podman.volumes), (None, set(), set()))
         self.assertFalse(self.state.exists(), "a leftover state directory makes every later launch ask Podman")
+
+    def test_stop_names_the_data_it_deletes_even_when_the_sidecar_has_already_exited(self):
+        """The return value only says that nothing was running, so a silent stop would hide the loss."""
+        config = K3sConfig(enabled=True, persistent_data=False)
+        k3s.ensure(WID, config, self.state, self.root)
+        self.podman.container["running"] = False
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertFalse(k3s.stop(WID, config, self.state))
+        self.assertIn("data volume", err.getvalue())
 
     def test_retained_data_blocks_disposable_recreation_before_sidecar_or_agent_start(self):
         """Even a failed wrapper launch must never authorize erasing a previous cluster."""

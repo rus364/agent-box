@@ -1509,7 +1509,9 @@ def information_invocation(agent, rest):
         flags = rest[:rest.index("--")] if "--" in rest else rest
         return bool(_CLAUDE_INFORMATION_FLAGS.intersection(flags)) or "-V" in flags
     if agent == "codex":
-        return any(arg in {"--help", "-h", "--version", "-V"} for arg in codex_launch_tokens(rest))
+        tokens = list(codex_launch_tokens(rest))
+        command = next((arg for arg in tokens if not arg.startswith("-")), None)
+        return command == "help" or any(arg in {"--help", "-h", "--version", "-V"} for arg in tokens)
     return agent == "doctor"
 
 
@@ -4597,6 +4599,7 @@ def _runtime_main(
         prepare_network(config)
         if config.box.k3s.enabled:
             k3s.check_host()
+            k3s.manifests_dir(config.box.k3s, workspace.host_root)
     if before_launch:
         before_launch()
     ensure_state_dirs()
@@ -5186,8 +5189,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
         # Only a workspace that ever created a sidecar asks Podman about one.
         elif k3s_state_dir(runtime_state).is_dir() and k3s.stop(workspace_id, config.box.k3s,
                                                                k3s_state_dir(runtime_state)):
-            kept = "" if k3s_state_dir(runtime_state).exists() else " and deleted its data"
-            print(f"agent-box: stopped the k3s cluster {sidecar}{kept}", file=sys.stderr)
+            print(f"agent-box: stopped the k3s cluster {sidecar}", file=sys.stderr)
         disposable = box_config is not None and not box_config.box.podman.persistent_data
         if (podman_data or disposable) and remove_nested_podman_volume(workspace_id):
             print(f"agent-box: deleted the nested Podman data {nested_podman_volume(workspace_id)}", file=sys.stderr)

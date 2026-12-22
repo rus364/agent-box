@@ -93,11 +93,14 @@ class LaunchPreflightTests(K3sRuntimeTest):
         self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=None))
         for provider in ([], ["ext", "example"]):
             for cluster, backend, error in ((False, "other", "pasta"), (True, "other", "pasta"),
-                                            (True, "pasta", "missing cgroup")):
+                                            (True, "pasta", "missing cgroup"),
+                                            (True, "pasta", "manifests is not a directory")):
                 config = k3s_config() if cluster else Config()
                 config.box.browser.enabled = True
                 if not cluster:
                     config.box.network.host_ports = ["5432:15432"]
+                if "manifests" in error:
+                    config.box.k3s.manifests = "deploy/missing"
                 with (self.subTest(provider=provider, cluster=cluster, backend=backend),
                       mock.patch("sys.argv", ["agent-box", *provider, "codex"]),
                       mock.patch("agent_box.upgrades.before_launch") as refresh,
