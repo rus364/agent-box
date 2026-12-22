@@ -155,8 +155,9 @@ It starts each with `workflow begin TASK --worktree`, keeps up to
 `workflow.parallel_tasks` in progress and runs one implementation worker at a
 time in each checkout. The limit is advice: no command refuses because of it,
 and you can ask for more. Set it to 1 to work on one task at a time.
-Inspecting a parent and finishing a subtask report `parallel`: the limit,
-subtasks in progress and subtasks that can start now. Treat path overlap as an
+Inspecting a parent and finishing a subtask report `parallel`: the limit and,
+within that task tree, subtasks in progress and subtasks that can start now.
+The limit itself covers all the coordinator's tasks. Treat path overlap as an
 optional warning. Integrations into the same branch share a target lock.
 A conflict stays in its task worktree, so tasks with other targets can continue
 through integration.

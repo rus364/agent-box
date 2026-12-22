@@ -315,29 +315,35 @@ def tree(adapter, task):
     return sorted(tasks, key=lambda task: task.id)
 
 
-def parallel_work(config, adapter, parent, tasks=None):
-    """Subtasks in progress and ready to start beside them, as advice for the coordinator.
+def parallel_work(config, adapter, root_id, tasks=None):
+    """Subtasks below ``root_id`` in progress and ready to start, as advice for the coordinator.
 
     Callers have already done their own work, so a tracker failure is reported
-    instead of raised.
+    instead of raised. The limit spans everything the coordinator runs, while
+    this sees one task tree, so it never computes how many more may start.
     """
     limit = config.workflow.parallel_tasks
     try:
         get = cache(adapter.get)
-        known = {task.id: task for task in (tasks if tasks is not None else tree(adapter, get(parent)))}
+        known = {task.id: task for task in (tasks if tasks is not None else tree(adapter, get(root_id)))}
 
         def lookup(ident):
             return known[ident] if ident in known else get(ident)
 
-        leaves = [task for task in known.values() if task.id != parent and not task.children]
-        active = [task.id for task in leaves if task.state == "In progress"]
-        startable = [task.id for task in ready_tasks(leaves, lookup, str(adapter.identity()["id"]))]
+        subtasks = [task for task in known.values() if task.id != root_id]
+        # A task whose own subtask is running is the same piece of work.
+        active = [task.id for task in subtasks if task.state == "In progress"
+                  and not any(known[child].state == "In progress" for child in task.children)]
+        startable = []
+        # Begin also enters the root task, which must have left Backlog and not be Done.
+        if root_task(known[root_id], lookup).state in ("Ready", "In progress"):
+            startable = [task.id for task in ready_tasks(subtasks, lookup, str(adapter.identity()["id"]))]
     except (AgentBoxError, OSError) as exc:
         return {"limit": limit, "error": f"Cannot list parallel subtasks: {exc}"}
     result = {"limit": limit, "in_progress": active, "can_start": startable}
-    if startable and (free := limit - len(active)) > 0:
-        result["next_step"] = (f"Start up to {min(free, len(startable))} more of can_start now with "
-                               "agent-box workflow begin ID --worktree")
+    if startable and len(active) < limit:
+        result["next_step"] = (f"While fewer than {limit} tasks are in progress across all your work, start "
+                               "can_start tasks with agent-box workflow begin ID --worktree")
     return result
 
 
@@ -3124,11 +3130,13 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             raise _TaskAlias(task, binding)
         if task.parent and task.state == "Done":
             # Integration has already completed, so checkout contention only affects cleanup.
-            _, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
+            parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
             result = {"task": task.id, "state": "Done", "parent_branch": info["branch"]}
             _schedule_after(root, binding, adapter, config, task, result, retry=True)
             result["cleanup"] = release_branch(root, config, task, current.get("branch"), info["branch"],
                                                held_checkout=held_checkout)
+            if config.workflow.worktrees:
+                result["parallel"] = parallel_work(config, adapter, parent.id)
             return result
         if busy:
             raise busy
@@ -3156,7 +3164,7 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             result["cleanup"] = release_branch(root, config, task, current["branch"], info["branch"],
                                                expected_head=result["integrated_head"], held_checkout=root)
             if config.workflow.worktrees:
-                result["parallel"] = parallel_work(config, adapter, task.parent)
+                result["parallel"] = parallel_work(config, adapter, parent.id)
             return result
         if gw.current_branch(root) != info["branch"]:
             raise AgentBoxError(f"{gw.task_branch_hint(root, info['branch'])} before finishing parent work")

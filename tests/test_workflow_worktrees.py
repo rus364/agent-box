@@ -1679,8 +1679,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.config.workflow.parallel_tasks = 2
         result = self.dispatch("inspect", self.parent.id)
         self.assertEqual(result["configuration"]["parallel_tasks"], 2)
-        step = result["parallel"].pop("next_step")
-        self.assertIn("up to 1 more", step)
+        self.assertIn("fewer than 2 tasks are in progress across all your work", result["parallel"].pop("next_step"))
         self.assertEqual(result["parallel"], {"limit": 2, "in_progress": ["8"], "can_start": ["9"]})
 
         self.config.workflow.parallel_tasks = 1
@@ -1693,6 +1692,28 @@ class ManagedWorktreeTests(unittest.TestCase):
         result = self.dispatch("inspect", self.parent.id)
         self.assertNotIn("parallel", result)
         self.assertEqual(result["configuration"]["parallel_tasks"], 1)
+
+    def test_subtasks_of_a_backlog_root_are_not_offered(self):
+        """Begin also claims the root, so offering its subtasks before the root is Ready leads to a refusal."""
+        child = self.child()
+        self.config.workflow.worktrees = True
+        self.parent.state = "Backlog"
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
+        with self.assertRaises(AgentBoxError):
+            self.begin(child.id)
+        self.parent.state = "Ready"
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [child.id])
+
+    def test_parallel_report_covers_every_depth_once(self):
+        """A nested subtask and its running parent are one piece of work, and both levels can be started."""
+        middle = self.child()
+        nested = self.child("9", "Nested", parent=middle)
+        self.begin(middle.id)
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id], [nested.id]))
+        self.begin(nested.id)
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual((report["in_progress"], report["can_start"]), ([nested.id], []))
 
     def finish_child_with_blocked_sibling(self):
         child, sibling = self.child(), self.child("9", "Sibling")
@@ -1708,6 +1729,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         result = self.dispatch("finish", child.id)
         self.assertEqual(result["state"], "Done")
         self.assertEqual((result["parallel"]["in_progress"], result["parallel"]["can_start"]), ([], ["9"]))
+        self.assertEqual(self.dispatch("finish", child.id)["parallel"], result["parallel"])
 
     def test_failed_parallel_lookup_keeps_a_completed_finish_successful(self):
         """The work is already integrated, so a tracker outage in the advice must not look like a failed finish."""
