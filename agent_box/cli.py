@@ -660,6 +660,7 @@ def config_set(args: list[str]) -> None:
         return
     project_config.save(file, after, baseline=baseline)
     print(f"Saved project configuration: {file}")
+    _note_session_check()
 
 
 _MISSING = object()
@@ -671,6 +672,12 @@ def _lookup(data, path):
             return _MISSING
         data = data[part]
     return data
+
+
+def _note_session_check() -> None:
+    """A joined box can hide a saved host setting that its next launch combines with this file."""
+    if effective_config_source()["kind"] == "runtime":
+        print("Checked against this session's settings. A new launch on the host checks its saved settings again.")
 
 
 def _checked_global(baseline: dict, proposal: dict):
@@ -962,6 +969,7 @@ def config_interactive(project=False, *, baseline=None) -> None:
     if project:
         project_config.save(path, result.project, baseline=baseline)
         print(f"Saved project configuration: {path}")
+        _note_session_check()
         return
     config = result.config
     save_config(config)

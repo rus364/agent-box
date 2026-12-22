@@ -166,7 +166,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(gw.current_branch(self.root), "main")
 
         override = Binding(BINDING.provider, BINDING.server, BINDING.project, recursive=True)
-        project_config.save(target / BINDING_FILE, binding_document(target, override))
+        # A document without the inherited settings shows that the local file replaces main's.
+        document = binding_document(target, override)
+        self.assertEqual(document.pop("workflow"), {"worktrees": True, "merge_mode": "local"})
+        project_config.save(target / BINDING_FILE, document)
         self.assertEqual(Binding.session(target), override)
         self.assertFalse(effective_config(self.config, project_root=target).workflow.worktrees)
 

@@ -72,6 +72,12 @@ class ConfigSetTests(unittest.TestCase):
                 self.run_set("--project", *flags, 'box.network.ports=["8080:80"]')
             self.assertEqual(self.file.read_bytes(), original)
 
+    def test_a_save_inside_a_session_names_the_settings_it_was_checked_against(self):
+        """A joined box can hide a saved host setting, so the save must not promise the next launch."""
+        self.assertNotIn("this session", self.run_set("--project", "workflow.auto_push=false"))
+        with patch.object(cli, "effective_config_source", return_value={"kind": "runtime"}):
+            self.assertIn("this session's settings", self.run_set("--project", "workflow.auto_push=true"))
+
     def test_set_writes_nested_values_after_showing_the_diff_and_keeps_the_binding(self):
         """The agent shows the user this diff; the file must then hold exactly that change."""
         with patch.object(runtime, "apply_config", side_effect=AssertionError("apply reached")):

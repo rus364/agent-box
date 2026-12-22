@@ -293,7 +293,7 @@ class DeltaReviewTests(WorkflowCase):
         self.config.workflow.review.max_files = 10
         with routing_session("claude"), patch.object(workflow, "run", return_value=answer()) as run:
             opened = self.native_round("--whole-diff")
-            result = self.run_workflow("review", "1", "--managed", "--round", opened["round"])
+            result = self.run_workflow("review", "1", "--managed", f"--round={opened['round']}")
             self.assertEqual(result["verdict"], "PASS")
             self.assertNotIn("focused", result)
             opened = self.native_round("--whole-diff")

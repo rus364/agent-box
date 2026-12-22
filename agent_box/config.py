@@ -229,10 +229,15 @@ class NotificationsConfig:
         return None
 
     def validate(self):
-        # An empty ID is an unfinished setup; a username would silently leave control off.
-        if self.telegram_control and self.telegram_user_id and not telegram_id(self.telegram_user_id):
-            return ["host.notifications.telegram_user_id must be a positive numeric Telegram user ID"]
-        return []
+        # An empty ID is an unfinished setup; a name would silently leave control off.
+        if not self.telegram_control:
+            return []
+        errors = []
+        if self.telegram_chat_id and not telegram_id(self.telegram_chat_id, chat=True):
+            errors.append("host.notifications.telegram_chat_id must be a numeric Telegram chat ID for session control")
+        if self.telegram_user_id and not telegram_id(self.telegram_user_id):
+            errors.append("host.notifications.telegram_user_id must be a positive numeric Telegram user ID")
+        return errors
 
     def to_dict(self) -> dict[str, Any]:
         return {
