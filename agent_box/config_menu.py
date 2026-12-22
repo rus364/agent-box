@@ -174,7 +174,7 @@ HELP = {
     "workflow.auto_push": "Back up unfinished task branches to origin before validation, on pause and after subtask integration. Publish the accepted base on local landing. Branch pushes can start CI. --push or --no-push overrides one pause.",
     "workflow.timeout_seconds": "Maximum delegated agent runtime in seconds, from 30 through 86400.",
     "workflow.worker": "Worker delegation and model selection for workflow delegate.",
-    "workflow.worker.delegate": "Send implementation to the worker Models. Off: the coordinator implements in its own session and the Models and tiers stay saved. A --worker launch pin or one-launch --model still delegates. A project may override it.",
+    "workflow.worker.delegate": "Send implementation to the worker Models; the coordinator makes only small fixes itself. Off: the coordinator implements everything in its own session and the Models and tiers stay saved. A --worker launch pin or one-launch --model still delegates. A project may override it.",
     "workflow.worker.models": "Worker candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator implements in its own session. An enabled task tier can supply its own list. Lists containing MiniMax Code, Antigravity or Freehand require managed execution and explicit write paths.",
     "workflow.worker.tiers": "Optional worker candidates per task tier 1-3, used only when Use tiers is on. A nonempty tier list replaces Models for that tier; an empty one uses Models.",
     "workflow.sync": "The sync agent reads project files and updates only tracker task descriptions and comments. Choose its models and when plan sync runs.",
