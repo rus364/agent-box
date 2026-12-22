@@ -155,6 +155,14 @@ class TaskBackupTests(LandingCase):
                 self.assertNotIn("validation", workflow.read_evidence(self.root, self.parent))
                 self.assertEqual(gw.local_branch_head(self.origin, branch), head)
 
+    def test_evidence_write_failure_reports_the_published_backup(self):
+        """A full disk loses the validation record, not the fact that origin holds the work."""
+        head = gw.head_sha(self.root)
+        with patch.object(workflow, "save_evidence", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError) as caught:
+                self.dispatch(["validate", self.parent.id, "--", "git", "--version"])
+        self.assertIn(f"published: {head}", "\n".join(caught.exception.__notes__))
+
     def test_backup_preserves_an_unfetched_branch_in_the_same_task_namespace(self):
         """A different title containing a Unicode separator still identifies a single competing ref."""
         task_branch = self.info["branch"]
@@ -387,3 +395,23 @@ class TaskBackupTests(LandingCase):
                     self.assertEqual((change["status"], change["base_head"]), ("diverged", local_base))
                     self.assertEqual(change["preview"]["paths"], ["'change.py'"])
                     self.assertIn(change["message"], result["warnings"])
+
+    def test_local_conflicts_outrank_a_clean_fetched_preview(self):
+        """An unrelated origin advance must not hide the paths that will block the local landing."""
+        other = clone(self.temporary.name)
+        (other / "unrelated.py").write_text("value = 1\n")
+        gw.git(other, "add", "unrelated.py")
+        gw.git(other, "commit", "-m", "unrelated origin change")
+        gw.git(other, "push", "origin", "main")
+        gw.git(self.root, "fetch", "origin")
+        gw.git(self.root, "switch", "main")
+        (self.root / "change.py").write_text("value = 2\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "-m", "conflicting local base change")
+        local_base = gw.head_sha(self.root)
+        gw.git(self.root, "switch", self.info["branch"])
+        child = self.add_child()
+
+        change = self.dispatch(["inspect", child.id])["parent_base_change"]
+        self.assertEqual(change["base_head"], local_base)
+        self.assertEqual(change["preview"]["paths"], ["'change.py'"])
