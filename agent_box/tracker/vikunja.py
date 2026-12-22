@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from urllib.parse import urlsplit
 
 from .core import (NORMALIZED_LABEL, AmbiguousReference, InvalidTaskReference, Task, TrackerError, STATES,
@@ -15,11 +16,11 @@ class VikunjaAdapter:
                               "assignees", "boards", "optimistic_checks", "import", "bulk",
                               "clone_project_tree", "rename_project", "move", "delete_project"})
 
-    def __init__(self, url, token, binding=None, client=None):
+    def __init__(self, url, token, binding=None, client=None, *, server=None):
         self.client = client or api.VikunjaClient(url, token)
         self.binding = binding
-        # Browser links retain the binding identity when container transport rewrites the host.
-        self.server = (binding.server if binding else self.client.url).rstrip("/")
+        # Links and checkpoints need the configured identity even before setup binds a project.
+        self.server = (binding.server if binding else server or self.client.url).rstrip("/")
         # Views and buckets are read once per process, never persisted: a cached
         # ID in the repository would outlive the column it names.
         self._boards = {}
@@ -43,11 +44,15 @@ class VikunjaAdapter:
                 self._scope = frozenset({str(self.binding.project)})
         return self._scope
 
-    def require_project(self, project):
+    def require_project(self, project, *, prepare_board=False):
         if not self.binding:
             raise TrackerError("This write needs a repository binding. Run ab-setup first", "configuration")
-        if str(project) not in self.projects_in_scope():
-            raise TrackerError(f"Project {project} is outside the repository binding", "conflict")
+        if str(project) in self.projects_in_scope():
+            return
+        # Setup validates child boards before it can expand a root-only binding.
+        if prepare_board and not self.binding.recursive and str(project) in self.subtree(self.binding.project, True):
+            return
+        raise TrackerError(f"Project {project} is outside the repository binding", "conflict")
 
     def require_subproject(self, project):
         self.require_project(project)
@@ -426,11 +431,12 @@ class VikunjaAdapter:
             self.client.revisions[f"/tasks/{task.id}"] = task.revision
             self.client.patch(f"/tasks/{task.id}", fields, markdown="description" in fields)
         if assignments is not None:
-            # Assignments have their own endpoint; never mistake a task PATCH for a claim.
-            current = self.get(task.id)
-            self.require_project(current.project)
-            if current.assignees != task.assignees:
-                raise TrackerError("Assignment changed; reread before updating", "conflict")
+            # An assignment-only update has not written anything until the bulk PUT.
+            with nullcontext() if fields else write_preflight():
+                current = self.get(task.id)
+                self.require_project(current.project)
+                if current.assignees != task.assignees:
+                    raise TrackerError("Assignment changed; reread before updating", "conflict")
             self.client.put(f"/tasks/{task.id}/assignees/bulk",
                             {"assignees": [{"id": int(user)} for user in assignments]})
         return self.get(task.id)

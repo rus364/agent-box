@@ -25,10 +25,11 @@ def make_adapter(binding=None, provider=None, config=None):
     connection = session_account(config).connection(provider)
     if not connection.usable:
         raise TrackerError(f"Configure the {provider} server and token with agent-box config", "configuration")
-    url = server_identity(connection.url)
+    server = server_identity(connection.url)
     expected = binding.server if binding else config.tracker.connection(provider).url if hasattr(config, "_project_base") else ""
-    if (binding and binding.provider != provider) or (expected and server_identity(expected) != url):
+    if (binding and binding.provider != provider) or (expected and server_identity(expected) != server):
         raise TrackerError("Repository binding targets a different tracker server; run ab-setup", "configuration")
+    url = server
     runtime_file = os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
     if runtime_file:
         from ..runtime import container_tracker_url
@@ -47,4 +48,4 @@ def make_adapter(binding=None, provider=None, config=None):
         from .jira import JiraAdapter
         return JiraAdapter(url, connection.token, binding, username=connection.username)
     from .vikunja import VikunjaAdapter
-    return VikunjaAdapter(url, connection.token, binding)
+    return VikunjaAdapter(url, connection.token, binding, server=server)

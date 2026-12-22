@@ -96,7 +96,7 @@ def run(adapter, arguments):
             projects = adapter.subtree(args.project, args.recursive)
             if args.apply and adapter.binding:
                 for project in projects:
-                    adapter.require_project(project)
+                    adapter.require_project(project, prepare_board=True)
             return vikunja_board.run(adapter, projects, mapping=args.mapping, plan=args.plan, apply=args.apply)
         if args.mapping or args.plan or args.apply:
             raise TrackerError("--mapping, --plan and --apply belong to board init")

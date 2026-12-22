@@ -485,6 +485,19 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(raised.exception.category, 'configuration')
         self.assertEqual(self.client.writes, [])
 
+    def test_move_checkpoint_failure_reports_the_completed_parent_and_pending_children(self):
+        """Losing local storage after a move must not hide which cards already changed projects."""
+        def checkpoint(pending):
+            if '22' in pending:
+                raise OSError("checkpoint unavailable")
+
+        with self.assertRaises(TrackerError) as caught:
+            self.adapter.move([self.adapter.get('21')], '2', {}, checkpoint)
+        self.assertEqual(cli.error_detail(caught.exception)["batch"],
+                         {"changed": ["21"], "failed": "22", "untouched": ["24", "23"]})
+        self.assertEqual(self.adapter.get('21').project, '2')
+        self.assertEqual(self.adapter.get('22').project, '1')
+
     def test_a_rerun_finishes_an_interrupted_move_without_touching_what_already_moved(self):
         """An interruption must be recoverable by repeating the same command."""
         original = self.client.patch

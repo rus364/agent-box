@@ -117,6 +117,19 @@ class LifecycleWriteTests(unittest.TestCase):
         self.assertEqual(caught.exception.category, "transport")
         self.assertEqual(client.writes.count("SetField"), 1)
 
+    def test_lost_assignment_confirmation_reports_possible_ownership_before_any_move(self):
+        """A failed reread can leave an assigned Ready issue that needs inspection."""
+        tracker, client = writable([issue(17, status="Ready")])
+        with patch.object(tracker, "confirm", side_effect=TrackerError("offline", "transport", True)), \
+                self.assertRaises(TrackerError) as caught:
+            claim(tracker, "17")
+        self.assertEqual(client.writes, ["ReplaceAssignees"])
+        self.assertEqual(raw(client, 17)["assignees"], ["octocat"])
+        self.assertEqual((caught.exception.category, caught.exception.retryable), ("transport", True))
+        self.assertIn("Task 17", str(caught.exception))
+        self.assertIn("assignment may already be in place", str(caught.exception))
+        self.assertIn("move to In progress was not attempted", str(caught.exception))
+
     def test_claim_assigns_the_token_user_and_starts_work(self):
         tracker, client = writable([issue(1, status="Ready")])
         task, started = claim(tracker, "1")

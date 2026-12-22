@@ -433,6 +433,22 @@ class StagingTests(unittest.TestCase):
                   if path.endswith('/relations') and body['other_task_id'] == 7]
         self.assertEqual(len(writes), 1)
 
+    def test_unreachable_transitive_blocker_warns_without_copying_an_unverified_edge(self):
+        """An external dependency check is best effort even when the direct task is readable."""
+        self.client.tasks[5]['related_tasks']['blocked'] = [{'id': 7}]
+        self.client.tasks[7]['related_tasks']['blocked'] = [{'id': 99}]
+        get = self.client.get
+
+        def offline(path):
+            if path.split('?')[0] == '/tasks/99':
+                raise api.APIError(503, 'Unavailable')
+            return get(path)
+
+        with patch.object(self.client, 'get', side_effect=offline):
+            row, = self.clone()['external_relations']
+        self.assertIn('cannot be verified', row['warning'])
+        self.assertNotIn('blocked', self.client.tasks[8]['related_tasks'])
+
     def test_an_external_dependency_cycle_is_skipped_and_comment_text_cannot_resolve_it(self):
         self.clone()
         self.client.tasks[5]['related_tasks']['blocked'] = [{'id': 7}]

@@ -105,6 +105,19 @@ class AuditTests(unittest.TestCase):
         second.blockers = ["1"]
         self.assertEqual(self.problem_codes(first, get), ["broken-dependency"])
 
+    def test_dependency_outage_is_an_audit_error_for_the_affected_task(self):
+        """An unavailable blocker must not discard the rest of the project report."""
+        def offline(task_id):
+            raise TrackerError("offline", "transport", True)
+
+        first = Task("1", "1", "First", description="- [ ] a", blockers=["9"])
+        second = Task("2", "1", "Second", description="- [ ] b")
+        report = audit([first, second], offline)
+        self.assertEqual(len(report["tasks"]), 2)
+        error, = report["errors"]
+        self.assertEqual((error["task"], error["code"]), ("1", "broken-dependency"))
+        self.assertIn("offline", error["message"])
+
     def test_an_unreadable_parent_is_one_broken_relation_and_is_counted_once(self):
         orphan = Task("1", "1", "Child", description="- [ ] a", state="Ready",
                       labels=["ab:tier:1"], parent="404")

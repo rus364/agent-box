@@ -84,6 +84,16 @@ def error_detail(exc: TrackerError) -> dict:
     return detail
 
 
+_WRITE_FAILURES = (KeyError, IndexError, TypeError, ValueError, AttributeError, OSError)
+
+
+def _write_error(exc):
+    if isinstance(exc, TrackerError):
+        return exc
+    # Raw exception text can contain provider data. The failed step may have committed.
+    return TrackerError(f"Write outcome unknown ({type(exc).__name__}). Inspect the task before retrying.", "unknown-outcome")
+
+
 @contextmanager
 def after_write(message):
     """A later request can fail independently of a confirmed write."""
@@ -91,7 +101,7 @@ def after_write(message):
         yield
     except TrackerError as exc:
         raise TrackerError(f"{message} {exc}", exc.category, exc.retryable) from exc
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OSError) as exc:
+    except _WRITE_FAILURES as exc:
         # A malformed follow-up response must not hide the receipt or expose raw provider data.
         raise TrackerError(f"{message} Follow-up failed ({type(exc).__name__})", "provider") from exc
 
@@ -102,20 +112,23 @@ def write_batch(items, write, *, journaled=False):
     for ident, item in items.items():
         try:
             results.append(write(item))
-        except TrackerError as exc:
-            if len(items) > 1:
-                ids = list(items)
-                changed, unchanged = [], []
-                for (key, before), result in zip(items.items(), results):
-                    # The journal is separate from the task snapshot on some providers.
-                    if not journaled and result == before:
-                        unchanged.append(key)
-                    else:
-                        changed.append(key)
-                exc.batch = {"changed": changed, "failed": ident, "untouched": ids[len(results) + 1:]}
-                if unchanged:
-                    exc.batch["unchanged"] = unchanged
-            raise
+        except (TrackerError, *_WRITE_FAILURES) as exc:
+            if len(items) == 1:
+                raise
+            error = _write_error(exc)
+            changed, unchanged = [], []
+            for (key, before), result in zip(items.items(), results):
+                # The journal is separate from the task snapshot on some providers.
+                if not journaled and result == before:
+                    unchanged.append(key)
+                else:
+                    changed.append(key)
+            error.batch = {"changed": changed, "failed": ident, "untouched": list(items)[len(results) + 1:]}
+            if unchanged:
+                error.batch["unchanged"] = unchanged
+            if error is exc:
+                raise
+            raise error from exc
     return results
 
 
@@ -301,7 +314,7 @@ def root_task(task: Task, get: Callable[[str], Task]) -> Task:
     return task
 
 
-def blocking_reasons(task: Task, get: Callable[[str], Task]) -> list[str]:
+def blocking_reasons(task: Task, get: Callable[[str], Task], *, raise_transport=False) -> list[str]:
     reasons = []
     try:
         own_root = root_task(task, get)
@@ -331,7 +344,7 @@ def blocking_reasons(task: Task, get: Callable[[str], Task]) -> list[str]:
                 break
             current = get(current.parent)
     except (KeyError, TrackerError) as exc:
-        if isinstance(exc, TrackerError) and exc.category == "transport":
+        if raise_transport and isinstance(exc, TrackerError) and exc.category == "transport":
             raise
         reasons.append(f"Dependency cannot be verified: {exc}")
     return list(dict.fromkeys(reasons))
@@ -360,7 +373,7 @@ def ready_tasks(tasks: list[Task], get: Callable[[str], Task], user: str | None 
             parent = root_task(task, lookup)
             if parent.assignees and parent.assignees != [user]:
                 continue
-            if not blocking_reasons(task, lookup):
+            if not blocking_reasons(task, lookup, raise_transport=True):
                 ready.append(task)
         except (KeyError, TrackerError) as exc:
             if isinstance(exc, TrackerError) and exc.category == "transport":
@@ -602,7 +615,7 @@ def check_claim(task: Task, user: str, get: Callable[[str], Task], resume=False,
                                f"running agent-box {resume_command} {shlex.quote(task.id)} --resume", "conflict")
     elif task.state != "Ready":
         raise TrackerError(f"Task must be Ready, currently {task.state}", "conflict")
-    blockers = blocking_reasons(task, get)
+    blockers = blocking_reasons(task, get, raise_transport=True)
     if blockers:
         raise TrackerError("; ".join(blockers), "conflict")
 
@@ -629,9 +642,19 @@ def claim(adapter: Adapter, task_id: str, resume=False, *, resume_command="track
         return ((adapter.set_state(task, "In progress") if task.state == "In review" else task),
                 fresh_start(task, resume, allow_claimed))
     check_transition(adapter, task, "In progress")
-    task = adapter.update(task, {"assignees": [user]})
+    try:
+        assigned = adapter.update(task, {"assignees": [user]})
+        if assigned.assignees != [user]:
+            raise TrackerError("Assignment was not confirmed", "conflict")
+    except (TrackerError, *_WRITE_FAILURES) as exc:
+        error = _write_error(exc)
+        if error.write_refused or isinstance(exc, PermissionError):
+            raise
+        raise TrackerError(f"Task {task.id}'s assignment may already be in place. "
+                           f"The move to In progress was not attempted. {error}",
+                           error.category, error.retryable) from exc
     with after_write(f"Task {task.id} was assigned. Check its state before continuing."):
-        task = adapter.set_state(task, "In progress")
+        task = adapter.set_state(assigned, "In progress")
         if task.assignees != [user] or task.state != "In progress":
             raise TrackerError("Claim was not confirmed", "conflict")
     return task, True

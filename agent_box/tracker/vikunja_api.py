@@ -1105,7 +1105,6 @@ class Importer:
         self.project = str(ProjectIndex(projects_from_client(client)).resolve(project)["id"]) if project is not None else None
         if self.project is not None and allow_create_root:
             raise ImportConflict("--project selects an existing root; do not combine it with --create-root")
-        # Transport can use a container alias. The binding identifies the same instance on both sides.
         identity = server_identity(server or client.url) + "|" + (self.project or "")
         scope = hashlib.sha256(identity.encode()).hexdigest()
         self.state = ImportState(_state_path(plan, Path(state_dir) / scope), plan.digest)

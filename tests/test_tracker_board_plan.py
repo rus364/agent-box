@@ -22,6 +22,19 @@ class BoardPlanTests(unittest.TestCase):
         self.instance, self.client = adapter(boards={1: data}, tasks={5: task(5, 1, 10, 102, description="Keep me")})
         self.mapping = dict(zip(STATES, range(100, 105)))
 
+    def test_root_only_setup_can_prepare_a_child_without_granting_other_writes(self):
+        """Setup checks every child board before it can save a recursive binding."""
+        instance, client = adapter(recursive=False, boards={2: board(20, 200, titles=())})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "board.json"
+            path.write_text(json.dumps(plans.build(instance, "2", dict.fromkeys(STATES))))
+            result = extensions.run(instance, ["board", "init", "2", "--plan", str(path), "--apply"])
+        self.assertEqual(result["status"], "applied")
+        client.writes.clear()
+        with self.assertRaisesRegex(TrackerError, "binding"):
+            extensions.run(instance, ["projects", "update", "2", "--title", "New"])
+        self.assertFalse(client.writes)
+
     def test_only_unbound_setup_can_apply_a_plan_outside_the_binding(self):
         """A saved board plan confirms the changes without granting access to a different project."""
         plan = self.build()
@@ -29,10 +42,12 @@ class BoardPlanTests(unittest.TestCase):
             path = Path(tmp) / "board.json"
             path.write_text(json.dumps(plan))
             command = ["board", "init", "1", "--plan", str(path), "--apply"]
-            self.instance.binding.project = "9"
-            with self.assertRaisesRegex(TrackerError, "binding"):
-                extensions.run(self.instance, command)
-            self.assertFalse(self.client.writes)
+            for recursive in (False, True):
+                instance, client = adapter(recursive=recursive, boards=self.client.boards)
+                instance.binding.project = "9"
+                with self.subTest(recursive=recursive), self.assertRaisesRegex(TrackerError, "binding"):
+                    extensions.run(instance, command)
+                self.assertFalse(client.writes)
             self.instance.binding = None
             extensions.run(self.instance, command)
             self.assertTrue(self.client.writes)

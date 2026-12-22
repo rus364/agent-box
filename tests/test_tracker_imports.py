@@ -849,6 +849,40 @@ class ScopedImportTests(unittest.TestCase):
             self.assertEqual(other.state.data["tasks"], {})
             self.assertEqual(other.apply()["tasks_created"], 1)
 
+    def test_container_import_resumes_after_binding_the_new_root(self):
+        """A loopback transport alias must not split one server's checkpoint in two."""
+        import os
+        from unittest.mock import patch
+
+        from agent_box import runtime
+        from agent_box.config import Config, TrackerConnection
+        from agent_box.repo_binding import Binding
+        from agent_box.tracker import extensions, registry
+
+        config = Config()
+        config.tracker.enabled = True
+        server = "http://localhost:3456"
+        config.tracker.connections["vikunja"] = TrackerConnection(server, "token")
+        service = _MemoryVikunja()
+        service.projects.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.csv"
+            write_plan(path, [row(project="Root")])
+            args = ["import", "plan", str(path), "--state-dir", tmp, "--apply"]
+            runtime.sync_tracker_runtime(config, Path(tmp))
+            with patch.dict(os.environ, AGENT_BOX_RUNTIME_CONFIG=str(Path(tmp) / "config.json")):
+                unbound = registry.make_adapter(provider="vikunja", config=config)
+                self.assertEqual(unbound.client.url, "http://host.containers.internal:3456")
+                service.url = unbound.client.url
+                unbound.client = service
+                self.assertEqual(extensions.run(unbound, [*args, "--create-root"])["tasks_created"], 1)
+            bound = registry.make_adapter(Binding("vikunja", server, "1"), config=config)
+            service.url = bound.client.url
+            bound.client = service
+            service.writes.clear()
+            self.assertEqual(extensions.run(bound, args)["tasks_reused"], 1)
+            self.assertFalse(service.writes)
+
     def test_unbound_import_can_create_a_new_tree_but_cannot_reuse_an_existing_one(self):
         """The bootstrap flag cannot grant write access to an existing project."""
         from agent_box.tracker import extensions

@@ -103,6 +103,45 @@ class TrackerWorkflowTests(unittest.TestCase):
                 if effect:
                     self.assertIn(effect, detail["error"].lower())
 
+    def test_malformed_batch_reply_keeps_progress_without_exposing_provider_data(self):
+        """A bad response must not hide earlier no-ops or suggest retrying completed writes."""
+        core = self.core()
+        items = {key: core.Task(key, "p", "Work") for key in ("1", "2", "3", "4")}
+        write = Mock(side_effect=[items["1"], replace(items["2"], state="Ready"), KeyError("private data")])
+        with self.assertRaises(core.TrackerError) as caught:
+            core.write_batch(items, write)
+        detail = core.error_detail(caught.exception)
+        self.assertEqual(detail["batch"], {"unchanged": ["1"], "changed": ["2"], "failed": "3", "untouched": ["4"]})
+        self.assertNotIn("private data", detail["error"])
+        self.assertFalse(detail["retryable"])
+        self.assertEqual(write.call_count, 3)
+
+    def test_claim_does_not_report_a_possible_write_when_the_assignment_preflight_fails(self):
+        """Vikunja rechecks ownership immediately before sending its separate assignment request."""
+        from tracker_fixtures import adapter, task
+
+        core = self.core()
+        tracker, client = adapter(tasks={17: task(17, 1, 10, 101)})
+        ready = tracker.get("17")
+        with patch.object(tracker, "identity", return_value={"id": 7}), \
+                patch.object(tracker, "get", side_effect=[ready, ready, replace(ready, assignees=["8"])]), \
+                self.assertRaisesRegex(core.TrackerError, "Assignment changed") as caught:
+            core.claim(tracker, "17")
+        self.assertNotIn("may already", str(caught.exception))
+        self.assertFalse(client.writes)
+
+    def test_claim_waits_for_sole_assignment_before_moving_a_ready_task(self):
+        """A successful update can still return a stale task or another user's assignment."""
+        core = self.core()
+        task = core.Task("17", "p", "Work", state="Ready")
+        adapter = Mock()
+        adapter.identity.return_value = {"id": 7}
+        adapter.get.return_value = task
+        adapter.update.return_value = task
+        with self.assertRaisesRegex(core.TrackerError, "Task 17.*move to In progress was not attempted"):
+            core.claim(adapter, task.id)
+        adapter.set_state.assert_not_called()
+
     def test_active_work_without_sole_ownership_never_suggests_resume(self):
         """Resuming cannot take over an unassigned task or another user's work."""
         core = self.core()
