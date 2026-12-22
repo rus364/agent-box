@@ -594,6 +594,24 @@ def stop(workspace_id: str, k3s: K3sConfig, state_dir: Path, *, rollback: bool =
     return was_running
 
 
+def _remove_state(state_dir: Path, removed: list[str]) -> None:
+    try:
+        for path in (kubeconfig_path(state_dir), state_dir / REGISTRIES_FILE):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            removed.append(path.name)
+        # The workspace lock excludes new writers, even for a recent crash.
+        if retire_temporary_writes(state_dir, min_age=0):
+            removed.append("temporary files")
+        state_dir.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise AgentBoxError(f"k3s: could not remove state directory {state_dir}: {exc}") from exc
+
+
 def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> str | None:
     """An interrupted removal can leave any subset of the cluster's Podman resources."""
     record = _admission(workspace_id)
@@ -604,37 +622,28 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> str | No
     network = _owned_exists("network", workspace_id)
     has_data = (data or record.disposal is not None) and has_volume(workspace_id)
     removed = []
-    if container is not None:
-        _remove_container(resource)
-        removed.append("container")
-    if network:
-        _checked("network", "rm", resource)
-        removed.append("network")
-    if data and has_data:
-        _checked("volume", "rm", resource)
-        removed.append("data volume")
-    # Ordinary stop uses this directory to discover unfinished cleanup.
-    # A failed disposable stop can leave only its admission, with no volume.
-    disposal = record.disposal if not data and has_data else None
-    _Admission(disposal=disposal).save(workspace_id)
-    if data and state_dir is not None:
-        try:
-            for path in (kubeconfig_path(state_dir), state_dir / REGISTRIES_FILE):
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    continue
-                removed.append(path.name)
-            # The workspace lock excludes new writers, even for a recent crash.
-            if retire_temporary_writes(state_dir, min_age=0):
-                removed.append("temporary files")
-            state_dir.rmdir()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            # A retry finds these resources gone and could no longer name them.
-            done = f"removed {', '.join(removed)}, but " if removed else ""
-            raise AgentBoxError(f"k3s: {done}could not remove state directory {state_dir}: {exc}") from exc
+    try:
+        if container is not None:
+            _remove_container(resource)
+            removed.append("container")
+        if network:
+            _checked("network", "rm", resource)
+            removed.append("network")
+        if data and has_data:
+            _checked("volume", "rm", resource)
+            removed.append("data volume")
+        # Ordinary stop uses this directory to discover unfinished cleanup.
+        # A failed disposable stop can leave only its admission, with no volume.
+        disposal = record.disposal if not data and has_data else None
+        _Admission(disposal=disposal).save(workspace_id)
+        if data and state_dir is not None:
+            _remove_state(state_dir, removed)
+    except (AgentBoxError, OSError) as exc:
+        if not removed:
+            raise
+        # A retry finds these resources gone and could no longer name them.
+        raise AgentBoxError(f"k3s: removed {', '.join(removed)} for {resource}, but "
+                            + str(exc).removeprefix("k3s: ")) from exc
     return f"removed k3s {', '.join(removed)} for {resource}" if removed else None
 
 

@@ -157,7 +157,7 @@ class InvocationTests(TestCase):
                         cli.main()
                     self.assertEqual(result.exception.code, 0)
                     self.assertEqual(direct.call_args.args[:2], ("agy", ["-p", "prompt"]))
-                    self.assertEqual(direct.call_args.kwargs, {"api_provider": "lab"})
+                    self.assertEqual(direct.call_args.kwargs, {"api_provider": "lab", "before_launch": mock.ANY})
                 else:
                     cli.main()
                     self.assertEqual(container.call_args.args[0], ["agy", "-p", "prompt"])

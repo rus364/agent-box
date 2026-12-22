@@ -4600,6 +4600,18 @@ def _runtime_main(
         if config.box.k3s.enabled:
             k3s.check_host()
             k3s.manifests_dir(config.box.k3s, workspace.host_root)
+
+    def render_binds(launcher):
+        return workspace_binds(workspace, extra_mounts, launcher, config, runtime_state,
+                               check_mcode=admits_mcode, check_agy=admits_agy)
+
+    def admit_binds(binds):
+        event_directory = runtime_state.notify_events if paths.CONTAINER_NOTIFY_EVENTS in binds else None
+        if freehand_call or has_freehand:
+            freehand.check_image_mounts(binds)
+        protect_mounts(binds, notify_workspace_source=event_directory, freehand_state=has_freehand)
+
+    admit_binds(existing.binds if existing is not None else render_binds(script_dir))
     if before_launch:
         before_launch()
     ensure_state_dirs()
@@ -4610,14 +4622,11 @@ def _runtime_main(
     # Reserve private host paths even before Desktop or a sibling container starts.
     if existing is None:
         bundle = runtime_bundle.prepare(script_dir, STATE_ROOT / "runtime/launcher", managed=True)
-        binds = workspace_binds(workspace, extra_mounts, bundle, config, runtime_state,
-                                check_mcode=admits_mcode, check_agy=admits_agy)
+        # Integrations written since the first check decide some of these mounts.
+        binds = render_binds(bundle)
     else:
         binds = existing.binds
-    event_directory = runtime_state.notify_events if paths.CONTAINER_NOTIFY_EVENTS in binds else None
-    if freehand_call or has_freehand:
-        freehand.check_image_mounts(binds)
-    protect_mounts(binds, notify_workspace_source=event_directory, freehand_state=has_freehand)
+    admit_binds(binds)
     # Joining a running workspace never consults or replaces its image.
     information = information_invocation(agent, rest)
     selected_image = (existing.image if existing is not None else
@@ -5950,7 +5959,13 @@ def uninstall_main(args: list[str]) -> int:
                     raise AgentBoxError(f"Cannot purge {directory}: it overlaps the shared {purpose} directory")
     try:
         with host_k3s.admission_lock(exclusive=True), mount_admission_lock(shared=False, timeout=5):
-            return _uninstall(purge, assume_yes)
+            done: list[str] = []
+            try:
+                return _uninstall(purge, assume_yes, done)
+            finally:
+                # A retry finds these resources gone and could no longer name them.
+                for line in done:
+                    print(f"agent-box: {line}")
     except (SharedFileConflict, TimeoutError) as exc:
         print(f"agent-box: {exc}; rerun agent-box uninstall")
         return 1
@@ -6048,7 +6063,7 @@ def _uninstall_tree(root, *, remove, credentials=False, directory=None):
     return errors
 
 
-def _uninstall(purge: bool, assume_yes: bool) -> int:
+def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
     """Hold admission closed from the owner preflight through the final purge."""
     herdr.require_no_foreign_recovery()
     admissions = host_k3s.uninstall_admissions()
@@ -6068,7 +6083,6 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     names = managed_container_names(strict=verify_shutdown) if podman else []
     for name in names:
         require_workspace_state(inspect_workspace_container(name))
-    done: list[str] = []
     cluster_ids, clusters, podman_data = [], [], []
     local_volumes = set()
     if podman:
@@ -6220,6 +6234,7 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                         private.parent.rmdir()
     for line in done:
         print(f"agent-box: {line}")
+    done.clear()
     for line in cleanup_errors:
         print(f"agent-box: {line}; repair the file and rerun agent-box uninstall")
     print()
@@ -6280,14 +6295,15 @@ def host_launch_environment():
 
 
 def host_main(agent: str | None, rest: list[str], options: LaunchOptions | None = None,
-              *, api_provider: str = "") -> int:
+              *, api_provider: str = "", before_launch=None) -> int:
     with separate_agent_proxy() as inherited_proxy, host_launch_environment() as env:
-        return _host_main(agent, rest, options, api_provider=api_provider, inherited_proxy=inherited_proxy, env=env)
+        return _host_main(agent, rest, options, api_provider=api_provider, inherited_proxy=inherited_proxy, env=env,
+                          before_launch=before_launch)
 
 
 def _host_main(
     agent: str | None, rest: list[str], options: LaunchOptions | None = None,
-    *, api_provider: str, inherited_proxy: dict[str, str], env: dict[str, str],
+    *, api_provider: str, inherited_proxy: dict[str, str], env: dict[str, str], before_launch=None,
 ) -> int:
     """``agent-box --host [AGENT]``: run the installed host executable
     directly. The optional browser integrations use Podman.
@@ -6352,13 +6368,16 @@ def _host_main(
         executable = shutil.which(agent)
     if not executable:
         raise AgentBoxError(f"'{agent}' not found on PATH; install it on the host to use --host")
+    # Only the Podman host can reserve a cluster. Managed boxes already own theirs.
+    reserves = not nested and host_interactive_invocation(agent, rest, batch=True)
+    if reserves:
+        host_k3s.check_launch(config, options, workspace)
+    if before_launch:
+        before_launch()
     if agent == "agy" and not nested and agy.invocation(rest).conversation:
         agy_settings.verify_workflow_permissions(paths.CONTAINER_AGY_ROOT)
     prepare_repository_guidance(config, workspace, agent, rest)
-    reservation = None
-    # Only the Podman host can reserve a cluster. Managed boxes already own theirs.
-    if not nested and host_interactive_invocation(agent, rest, batch=True):
-        reservation = host_k3s.reserve(config, options, workspace)
+    reservation = host_k3s.reserve(config, options, workspace) if reserves else None
     try:
         # Global integrations were applied by the package hook; only launch state follows.
         env[PRESSURE_REAP_OPT_OUT] = "1"

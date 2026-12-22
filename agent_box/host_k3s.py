@@ -243,6 +243,31 @@ def admission_lock(*, exclusive=False):
         yield
 
 
+def _require_kubectl():
+    from . import runtime
+    if not runtime.shutil.which("kubectl"):
+        raise AgentBoxError("host k3s requires kubectl on the host; install it before launching")
+
+
+def check_launch(config, options, workspace):
+    """Refuse a predictable cluster failure while nothing is written; reserve decides again under its lock."""
+    from . import runtime
+    config = copy.deepcopy(config)
+    root = runtime.workspace_runtime_state(workspace).root
+    with runtime.workspace_transition_lock(workspace):
+        data = inherit(config, options, root)
+        policy = box_policy(root, workspace)
+        if policy is not None:
+            apply(config, options, policy)
+    if not config.box.k3s.enabled:
+        return
+    local_podman()
+    _require_kubectl()
+    if policy is None and not (data and data["owners"]):
+        k3s.check_host()
+        k3s.manifests_dir(config.box.k3s, workspace.host_root)
+
+
 def _reserve(config, options, workspace):
     from . import runtime
     state = runtime.workspace_runtime_state(workspace)
@@ -260,8 +285,8 @@ def _reserve(config, options, workspace):
         if (config.box.k3s.enabled or needs_cleanup and
                 (data and data["box"]["k3s"]["enabled"] or (root / "k3s").is_dir())):
             local_podman()
-        if config.box.k3s.enabled and not runtime.shutil.which("kubectl"):
-            raise AgentBoxError("host k3s requires kubectl on the host; install it before launching")
+        if config.box.k3s.enabled:
+            _require_kubectl()
         checked = None
         if policy is not None:
             verify(config, root)

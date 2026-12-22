@@ -2098,6 +2098,23 @@ Path(sys.argv[4]).write_text(str(root))
             self._uninstall(podman="/usr/bin/podman")
         self.assertEqual([call.args[0] for call in remove.call_args_list], ["a", "b"])
 
+    def test_purge_names_deleted_volumes_when_a_later_cluster_fails(self):
+        """A retry no longer finds the first volume, so the failed run must have reported it."""
+        first, second = "a" * 16, "b" * 16
+
+        def remove(workspace, state, *, data):
+            if data and workspace == second:
+                raise AgentBoxError("volume is in use")
+            return f"removed k3s data volume for {workspace}" if data else None
+
+        runtime.k3s.remove.side_effect = remove
+        with (mock.patch.object(runtime, "managed_container_names", return_value=[]),
+              mock.patch.object(runtime.k3s, "all_workspaces", return_value=[first, second]),
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              self.assertRaisesRegex(AgentBoxError, "in use")):
+            self._uninstall("--purge", "--yes", podman="/bin/true")
+        self.assertEqual(output.getvalue().count(f"removed k3s data volume for {first}"), 1)
+
     def test_purge_can_finish_an_interrupted_disposable_stop_after_podman_resources_are_gone(self):
         """Until the ownership record is released a later state profile cannot start the project."""
         from agent_box import paths

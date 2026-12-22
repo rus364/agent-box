@@ -381,14 +381,15 @@ class LaunchBoundaryTests(unittest.TestCase):
                     patch("agent_box.project_config.load", return_value={}), \
                     patch.object(upgrades, "before_launch") as apply, \
                     patch.object(runtime, "runtime_main") as box, \
-                    patch.object(runtime, "host_main", return_value=0), \
+                    patch.object(runtime, "host_main", return_value=0) as host, \
                     patch.object(cli, "usage_text"):
                 try:
                     cli.main()
                 except SystemExit as exc:
                     self.assertEqual(exc.code, 0)
-                if box.called:
-                    apply.assert_not_called()
-                    self.assertIs(box.call_args.kwargs["before_launch"], apply if expected else None)
-                else:
-                    self.assertEqual(apply.call_count, int(expected))
+                # Both modes check the launch first and then run the hook themselves.
+                apply.assert_not_called()
+                self.assertEqual(box.called or host.called, args != ["help"])
+                for launch in (box, host):
+                    if launch.called:
+                        self.assertIs(launch.call_args.kwargs["before_launch"], apply if expected else None)

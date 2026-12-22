@@ -124,6 +124,30 @@ class LaunchPreflightTests(K3sRuntimeTest):
                 self.assertFalse(runtime.TOOLS_REFRESH_FILE.exists())
                 self.assertFalse(runtime.CLAUDE_HOME.exists())
 
+    def test_conflicting_mounts_refuse_before_integrations(self):
+        """Bind conflicts are known from the configuration, so an update must not be applied first."""
+        from agent_box.launch_options import LaunchOptions
+        shared = k3s_config()
+        shared.credentials.kubernetes.enabled = True
+        shared.credentials.kubernetes.files = ["k3s.yaml"]
+        cases = ((shared, LaunchOptions(), "share ~/.kube/k3s.yaml"),
+                 (Config(), LaunchOptions(mounts=[str(paths.CONFIG_ROOT)]), "mount"))
+        paths.CONFIG_ROOT.mkdir(parents=True, exist_ok=True)
+        for config, options, error in cases:
+            refresh = mock.Mock()
+            with (self.subTest(error=error),
+                  mock.patch.object(runtime.host_podman, "require"),
+                  mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+                  mock.patch.object(runtime, "launch_config", return_value=config),
+                  mock.patch.object(runtime, "prepare_network"),
+                  mock.patch.object(runtime.k3s, "check_host"),
+                  mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+                  mock.patch.object(runtime, "prepare_repository_guidance") as guidance,
+                  self.assertRaisesRegex(AgentBoxError, error)):
+                runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, options, before_launch=refresh)
+            refresh.assert_not_called()
+            guidance.assert_not_called()
+
     def test_successful_box_checks_run_the_package_hook_once_before_launch(self):
         """A pending upgrade still runs after both checks and before workspace preparation."""
         events = []

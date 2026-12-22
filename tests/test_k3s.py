@@ -655,6 +655,21 @@ class StopAndRemoveTests(SidecarTestCase):
         self.assertFalse(k3s.remove(WID, self.state, data=True))
         self.assertFalse(self.state.exists())
 
+    def test_remove_names_finished_deletions_when_a_later_step_fails(self):
+        """A volume still in use must not hide that the sidecar and network are already gone."""
+        k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
+        checked = k3s._checked
+
+        def busy(*args, **kwargs):
+            if args[:2] == ("volume", "rm"):
+                raise AgentBoxError("k3s: volume is in use")
+            return checked(*args, **kwargs)
+
+        with mock.patch.object(k3s, "_checked", busy), \
+                self.assertRaisesRegex(AgentBoxError, f"^k3s: removed container, network for {NAME}, but volume is in use"):
+            k3s.remove(WID, self.state, data=True)
+        self.assertEqual(self.podman.volumes, {NAME})
+
     def test_remove_refuses_a_redirected_state_directory_before_deleting_data(self):
         """A writable parent must not let a box redirect host credential cleanup."""
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)

@@ -596,7 +596,8 @@ class RetainedVolumeTests(K3sRuntimeTest):
                     runtime.stop_main([])
                 self.assertEqual(k3s.last_admission(podman.owner), admission)
                 self.assertTrue(self.state.is_dir())
-            with mock.patch.object(k3s._Admission, "save", side_effect=OSError("busy")), self.assertRaisesRegex(OSError, "busy"):
+            with mock.patch.object(k3s._Admission, "save", side_effect=OSError("busy")), \
+                    self.assertRaisesRegex(AgentBoxError, "removed .*data volume.*busy"):
                 runtime.stop_main([])
             self.assertFalse(podman.volumes)
             self.assertEqual(k3s.last_admission(podman.owner), admission)
@@ -1249,11 +1250,32 @@ class SharedPolicyTests(K3sRuntimeTest):
         with mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace), \
              mock.patch.object(runtime, "launch_config", return_value=k3s_config()), \
              mock.patch.object(runtime, "tmux_enabled", return_value=False), \
+             mock.patch.object(k3s, "check_host"), \
              mock.patch.object(runtime.subprocess, "call", return_value=0) as call, \
              mock.patch.dict(os.environ, {"KUBECONFIG": "/user/original"}):
             runtime.host_main("codex", ["exec", "test"])
             self.assertEqual(call.call_args.kwargs["env"]["KUBECONFIG"], str(self.state / "kubeconfig"))
             self.assertEqual(os.environ["KUBECONFIG"], "/user/original")
+
+    def test_missing_prerequisites_refuse_before_the_package_hook_and_guidance(self):
+        """A pending package update must not rewrite integrations for a launch that cannot start."""
+        config = k3s_config(manifests="deploy/missing")
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(runtime.shutil, "which") as which,
+              mock.patch.object(k3s, "check_host") as check,
+              mock.patch.object(runtime, "prepare_repository_guidance") as guidance):
+            for missing, failure, error in (("codex", None, "not found on PATH"),
+                                            ("kubectl", None, "requires kubectl"),
+                                            (None, AgentBoxError("missing cgroup"), "missing cgroup"),
+                                            (None, None, "manifests is not a directory")):
+                which.side_effect = lambda name: None if name == missing else f"/bin/{name}"
+                check.side_effect = failure
+                refresh = mock.Mock()
+                with self.subTest(error=error), self.assertRaisesRegex(AgentBoxError, error):
+                    runtime.host_main("codex", ["exec", "test"], before_launch=refresh)
+                refresh.assert_not_called()
+                guidance.assert_not_called()
 
     def test_snapshot_reports_the_joined_policy_after_project_settings_change(self):
         """Config diagnostics in a session must describe its actual cluster choice."""

@@ -1330,9 +1330,8 @@ def main() -> None:
         from . import runtime, upgrades
         refresh = None if args[:1] == ["doctor"] or _read_only_launch(args) else upgrades.before_launch
         if options.host:
-            if refresh:
-                refresh()
-            raise SystemExit(runtime.host_main(*_agent_and_rest(args), options, api_provider=api_provider))
+            raise SystemExit(runtime.host_main(*_agent_and_rest(args), options, api_provider=api_provider,
+                                               before_launch=refresh))
         runtime.runtime_main(args, script_dir, options, api_provider=api_provider, before_launch=refresh)
     except AgentBoxError as exc:
         die(str(exc))

@@ -1160,7 +1160,8 @@ class ApplyConfigTests(unittest.TestCase):
         root.mkdir(parents=True)
         receipt = root / agy_settings.WORKSPACE_SETUP
         with (self.inspect_agy_box(root) as container,
-              mock.patch.object(runtime, "host_main", return_value=0) as launch,
+              mock.patch.object(runtime, "host_main",
+                                side_effect=lambda *_, before_launch, **__: before_launch() or 0) as launch,
               mock.patch("agent_box.project_config.load", return_value={}),
               mock.patch.object(upgrades, "in_session", return_value=False),
               mock.patch.object(cli.sys, "argv", ["agent-box", "--host", "codex"]),

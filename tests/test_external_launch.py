@@ -307,7 +307,7 @@ class ExternalProcessTests(unittest.TestCase):
                  patch.object(runtime, 'host_main', return_value=0) as host, self.assertRaises(SystemExit):
                 cli_module.main()
             self.assertEqual(host.call_args.args[:2], (agent, rest))
-            self.assertEqual(host.call_args.kwargs, {'api_provider': 'deepseek'})
+            self.assertEqual(host.call_args.kwargs, {'api_provider': 'deepseek', 'before_launch': ANY})
         with patch.object(cli_module.sys, 'argv', ['agent-box', 'ext', 'deepseek']), \
              patch.object(runtime, 'runtime_main') as launch:
             cli_module.main()

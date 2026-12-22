@@ -1081,7 +1081,8 @@ class ContainerHostParityTests(IsolatedRuntimeTest):
     def test_both_launch_routes_prepare_project_guidance_before_starting_the_agent(self):
         """A helper tested alone would not detect a launch path forgetting to call it."""
         from contextlib import nullcontext
-        root = Path(self._state_tmp.name)
+        root = Path(self._state_tmp.name) / "project"
+        root.mkdir()
         workspace = Workspace(root, root)
         settings = Config()
         settings.workflow.enabled = True
