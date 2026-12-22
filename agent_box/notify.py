@@ -706,9 +706,7 @@ def notify_claude() -> None:
         if not isinstance(tasks, list) or not tasks:
             emit("claude", project, "finished", obj.get("last_assistant_message"))
         else:
-            # Background work keeps the notice for the final Stop, but the prompt
-            # is idle now and queued Telegram text may go in.
-            _turn_boundary("claude", "stopped")
+            _turn_boundary("claude", "paused")
     elif event == "StopFailure":
         detail = str(obj.get("message") or obj.get("error") or "Claude stopped because of an API error.")
         emit("claude", project, "failed", detail)
@@ -959,18 +957,22 @@ def notify_agy(stdin_text=None, *, event=None, kind=None, message=None):
             return
         if obj.get("hookEventName") != "Stop":
             return
-        if obj.get("terminationReason") == "USER_CANCELED":
+        reason = obj.get("terminationReason")
+        if reason == "USER_CANCELED":
             _turn_boundary("agy", "stopped")
+            return
+        if reason != "ERROR" and obj.get("fullyIdle") is False:
+            _turn_boundary("agy", "paused")
             return
         if not _agy_notification_allowed():
             return
         workspace = obj.get("workspacePaths")
         cwd = obj.get("cwd") or (workspace[0] if isinstance(workspace, list) and workspace else "")
         project = notify_project(cwd if isinstance(cwd, str) else "")
-        if obj.get("terminationReason") == "ERROR":
+        if reason == "ERROR":
             detail = str(obj.get("error") or "Antigravity stopped with an error.")[:1000]
             emit("agy", project, "failed", detail)
-        elif obj.get("terminationReason") == "NO_TOOL_CALL" and (reply := _agy_reply(obj.get("transcriptPath"))):
+        elif reason == "NO_TOOL_CALL" and (reply := _agy_reply(obj.get("transcriptPath"))):
             emit("agy", project, "finished", reply)
         else:
             emit("agy", project, "finished")

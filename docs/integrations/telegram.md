@@ -18,13 +18,22 @@ running boxes before setting up a separate host poller.
 3. In Codex, open `/hooks` and review and trust the agent-box `UserPromptSubmit`
    and `Stop` hooks when prompted. `agent-box config check` reports notification configuration.
 
-| Agent | You are notified when |
-| --- | --- |
-| Claude | A foreground permission or input dialog opens, or a top-level turn finishes or fails |
-| Codex | A top-level turn with a transcript path finishes after you trust the native hooks, or Remote Control requests permission or input with session control enabled |
-| MiniMax | The terminal needs permission or a top-level turn finishes |
-| Antigravity | A turn finishes or fails, or the interactive session requests permission, input or sign-in |
-| Freehand | A top-level turn finishes or fails, including an interruption or full context |
+Start events are silent and carry no prompt text to Telegram. With
+[session control](#session-control), replies to the latest completion notice
+and to a current screen follow the same rules as text to the selected session.
+
+| Agent | Start and final notice | Reply while busy / idle | Dialog notices and input checks |
+| --- | --- | --- | --- |
+| Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Queue / send | Permission, question and input notices. Terminal text needs an empty editor between two rules. |
+| Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Queue / send | Local panes need an empty editor. Private Remote Control reports permission and input requests and checks the thread, leaving terminal drafts intact. |
+| MiniMax | `UserPromptSubmit` → top-level `Stop` | Queue / send | Permission notices. Answer dialogs in the terminal and clear drafts before sending. |
+| Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. |
+| Freehand | No start hook. `post_turn` reports success or failure, including interruption or full context. | Refuse / send | No dialog notices. The idle prompt, empty placeholder and shortcuts footer must all be visible. |
+
+Only the Claude and Antigravity hooks tell agent-box when background work
+remains. For the other three, waiting for every background task to finish
+would require tracking tasks separately. Freehand also lacks a start event
+to tie queued text to a running turn. Retry when its prompt is ready.
 
 Completion notices include sanitized, size-limited assistant text when available.
 An oversized report can be replaced by a short notice. Managed workflow roles,
@@ -65,15 +74,13 @@ commands in the selected profile's `hooks.json` for agent-box sessions.
 Headless launches register completion only. With `mcode exec --cwd`, the notice
 shows the selected project's name. Disabled hooks stay disabled. The local observer
 receives events from its own MiniMax process and removes unchanged commands
-after the last launch exits. It keeps the bot
-credentials out of the MiniMax process, browser and hook settings. Respond
-to MiniMax dialogs in the terminal. Telegram can send follow-up text after
-a supported turn. MiniMax Code 0.8.8 on Linux has no native phone control.
+after the last launch exits. It keeps the bot credentials out of the MiniMax
+process, browser and hook settings. MiniMax Code 0.8.8 on Linux has no native
+phone control.
 
-Antigravity uses the `agent-box notify agy` command from its native
-`PreInvocation` and `Stop` hooks. Canceled turns are silent. Interactive
-terminal status reports also send one notice per blocked episode. Herdr Desktop forwards the same OSC 7501 status
-to Desktop. Both kinds of notice use the launch's host event route.
+Antigravity runs `agent-box notify agy` from its native hooks. Interactive
+terminal status reports (OSC 7501) send one notice per blocked episode,
+including in Herdr Desktop. Both kinds of notice use the launch's host event route.
 A standalone native `agy` session can use the configured host credentials.
 Existing custom groups in `~/.gemini/config/hooks.json` are preserved.
 
@@ -191,25 +198,22 @@ After a turn finishes or fails, the bot sends text immediately, whether the
 session is attached or detached. There is no preview, confirmation or
 five-minute deadline.
 
-Claude, Codex and MiniMax report a new turn through `UserPromptSubmit`.
-Antigravity uses `PreInvocation`. These events send no Telegram notice or
-prompt text. Text starting with `/` or `!` is reserved for commands.
-Send `/help` for the command list.
+A Claude `Stop` with a nonempty `background_tasks` list or an Antigravity
+`Stop` with `fullyIdle: false` pauses the request. The bot sends one completion
+notice at the final stop, even across several background tasks. Each pause
+allows queued and new text through and keeps the latest report and current
+screen valid for replies. Completion expires those reply targets.
+Antigravity calls `PreInvocation` before each model call, including after a
+pause. These calls continue the request. A new Claude prompt starts a new
+turn and expires screens from the paused turn.
 
-**Freehand.** Use `/sessions`, `/select` and `/screen` with host or box tmux
-sessions, including before the first turn. Freehand has no turn-start hook.
-Text is sent only when the idle prompt, empty placeholder and shortcuts
-footer are visible and the pane stays unchanged. Busy panes and drafts
-refuse input. Retry when the prompt is ready. Freehand never queues text.
-
-For the other CLIs the bot queues one message during a turn. Tap **Cancel** on
-the acknowledgement to withdraw it. A new accepted message for the same
-session replaces it. When the turn ends, the bot checks the target and tries
-delivery once. A newer local turn, a reported dialog or session exit discards
-the queued text. Queues live in the host service's memory. A fresh or restored
-session whose running turn started before the service saw it has no turn end to
-wait for, so the bot refuses the text with a reason; resend it when the turn
-finishes.
+Except for Freehand, the bot queues one message during a turn. Tap **Cancel**
+on the acknowledgement to withdraw it. A new accepted message for the same
+session replaces it. At the next idle prompt the bot rechecks the target
+and tries delivery once. A newer local turn, a reported dialog or session
+exit discards the queued text. Queues live in the host service's memory.
+If the service missed the start of a running turn, resend when it finishes.
+Text starting with `/` or `!` is reserved for commands. Send `/help` for the list.
 
 The bot reacts to your message with 👀 when accepted or queued, 👍 when
 delivered and 👎 when refused, cancelled or replaced. It edits its

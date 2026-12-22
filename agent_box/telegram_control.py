@@ -185,6 +185,8 @@ class PendingText:
 
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
 _RULE = re.compile(r"\s*[─━]{3,}\s*")
+_AGY_LOWER_RULE = re.compile(r"\s*[─━]{3,}(?:\s+ctx \d+%\s+[─━]{2,})?\s*")
+_AGY_BUSY_FOOTER = re.compile(r"^\s*esc to cancel\b", re.I)
 _MENU_FOOTER = re.compile(r"enter (?:to )?(?:select|confirm|submit)|esc to (?:cancel|go back)", re.I)
 _ACTIVE_TURN = re.compile(r"\besc(?:ape)?\s+to\s+(?:interrupt|stop)\b|^\s*[✢✳✶✻✽]\s+.+…", re.I | re.M)
 _MENU = re.compile(
@@ -263,12 +265,23 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False):
                 start = upper + 1
         elif int(screen.fields["cursor_y"]) == row:
             start = row
-    if _MENU.search("\n".join(visible[start:][-8:])):
+    area = visible[start:][-8:]
+    busy_footer = (agent == "agy" and start is not None and upper == row - 1
+                   and len(area) in (3, 4) and _AGY_LOWER_RULE.fullmatch(area[1])
+                   and _AGY_BUSY_FOOTER.match(area[2]))
+    if busy_footer:
+        # Menus share this shortcut. Ignore only the shortcut itself and
+        # check the visible input so a dim draft cannot pass as a placeholder.
+        area[2] = area[2][busy_footer.end():]
+        area = visible[max(0, upper - 3):upper] + area
+    if _MENU.search("\n".join(area)):
         return DIALOG
     if row is None:
         return UNSURE
+    if busy_footer and visible[row].strip() != ">":
+        return DRAFT
     # The status can be dimmed above the editor (Codex) or below it (Claude).
-    if require_idle and _ACTIVE_TURN.search("\n".join(visible[max(0, row - 3):])):
+    if require_idle and (busy_footer or _ACTIVE_TURN.search("\n".join(visible[max(0, row - 3):]))):
         return "The terminal shows an active turn. Wait for it to finish and check /screen."
     # The last line of a multiline draft can itself be a bare prompt marker.
     if lines[row].lstrip()[1:].strip() or (upper is not None and any(lines[upper + 1:row])):
@@ -505,7 +518,7 @@ class Receipt:
         # completion arrives, replies to the old turn can only request a screen.
         return self.text and (self.entry.generation == self.generation
                               or self.entry.last_completion == self.generation
-                              and self.entry.turn in (Turn.BUSY, Turn.DIALOG))
+                              and self.entry.turn in (Turn.BUSY, Turn.PAUSED, Turn.DIALOG))
 
     def current_prompt(self):
         active = self.entry.prompt
@@ -976,7 +989,7 @@ class Bot:
         if entry.origin.provider_remote and not entry.codex_endpoint:
             note = PROVIDER_REMOTE
         elif (generation == capture_generation and (entry.codex_endpoint or screen.accepts_text)
-              and (entry.turn in (Turn.BUSY, Turn.WAITING) or entry.turn is Turn.UNKNOWN
+              and (entry.turn in (Turn.BUSY, Turn.PAUSED, Turn.WAITING) or entry.turn is Turn.UNKNOWN
                    and (entry.codex_endpoint or not input_refusal(entry.origin.agent, screen, raw, "text",
                                                                    require_idle=True)))):
             single_line = not entry.codex_endpoint and screen.single_line_only
@@ -1131,7 +1144,7 @@ class Bot:
                 pending.message_id = ack
                 reason = pending.reason
                 if not reason and busy:
-                    if entry.turn is Turn.WAITING:
+                    if entry.turn in (Turn.PAUSED, Turn.WAITING):
                         self.schedule_locked(entry)
                     return
         if not ack:
@@ -1223,27 +1236,28 @@ class Bot:
         if pending.pane is None:
             self.deliver_codex(entry, pending, deadline=time.monotonic() + CODEX_RECHECK if after_stop else None)
             return
+
+        def ready_locked():
+            # Antigravity can resume during a pause's paste checks. The next
+            # idle prompt will schedule this same message again.
+            return entry.queued is pending and entry.turn in (Turn.UNKNOWN, Turn.PAUSED, Turn.WAITING)
+
+        reason = ""
         if screen is None:
             with self.service.lock:
-                if entry.queued is not pending:
+                if not ready_locked():
                     return
             screen, raw = capture(entry)
             reason = input_refusal(entry.origin.agent, screen, raw, pending.value)
             if not reason and screen.identity != pending.pane:
                 reason = "The pane was replaced."
-            if reason:
-                with self.service.lock:
-                    if entry.queued is pending:
-                        self.drop_locked(entry, reason)
-                return
 
         attempted = False
 
         def commit(args):
             nonlocal attempted
             with self.service.lock:
-                if (entry.queued is not pending or entry.turn not in (Turn.UNKNOWN, Turn.WAITING)
-                        or self.blocked_locked(entry) or self.service.stopped.is_set()):
+                if not ready_locked() or self.blocked_locked(entry) or self.service.stopped.is_set():
                     return None
                 result = _tmux(entry.origin, args)
                 if result == b"changed\n":
@@ -1251,18 +1265,17 @@ class Bot:
                     return result
                 # Only the guard's explicit refusal proves the paste did not run.
                 entry.queued = None
-                entry.generation += 1
-                entry.turn = Turn.UNKNOWN if entry.pane_only else Turn.BUSY
+                self.service.advance_locked(entry, "started")
                 attempted = True
                 return result
 
-        sent = send_text(entry, screen, pending.value, commit=commit)
+        sent = not reason and send_text(entry, screen, pending.value, commit=commit)
         if attempted:
             self.outcome(pending, "" if sent else UNCONFIRMED)
         else:
             with self.service.lock:
-                if entry.queued is pending:
-                    self.drop_locked(entry, self.blocked_locked(entry) or PANE_CHANGED)
+                if ready_locked():
+                    self.drop_locked(entry, reason or self.blocked_locked(entry) or PANE_CHANGED)
 
     def answer_prompt(self, receipt, value, source_id, *, callback=False):
         prompt = receipt.prompt

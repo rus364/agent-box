@@ -1005,12 +1005,12 @@ class NotifyLogicTests(unittest.TestCase):
             notices.extend(self._claude_notices(base | event))
         self.assertEqual(notices, ["✅ <b>Claude · project</b>\nTurn finished"])
 
-    def test_stop_with_background_work_still_ends_the_turn_silently(self):
-        """Claude is back at its prompt; without a boundary queued Telegram text would wait for a later Stop."""
+    def test_stop_with_background_work_pauses_the_request_silently(self):
+        """Claude can take queued text before the final Stop retires the request's reply targets."""
         payload = {"cwd": "/work/project", "hook_event_name": "Stop", "background_tasks": [{"task_id": "b"}]}
         with mock.patch.object(notify, "_turn_boundary") as boundary:
             self.assertEqual(self._claude_notices(payload), [])
-        boundary.assert_called_once_with("claude", "stopped")
+        boundary.assert_called_once_with("claude", "paused")
 
 
 if __name__ == "__main__":

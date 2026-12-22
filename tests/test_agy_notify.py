@@ -57,10 +57,23 @@ class AgyNotifyTests(unittest.TestCase):
         self.send.assert_not_called()
         self.report.assert_not_called()
 
-    def test_hook_uses_final_planner_response_for_root_turn(self):
-        """The final response can be included, while tool call arguments stay private."""
-        self.hook()
+    def test_parallel_background_tasks_leave_one_final_planner_response(self):
+        """Each wait runs Stop. Only the last result can make the assistant reply final."""
+        with mock.patch.object(notify, "_agy_reply") as reply:
+            for execution in range(3):
+                self.hook(fullyIdle=False, executionNum=execution)
+            reply.assert_not_called()
+        self.hook(fullyIdle=True, executionNum=3)
         self.report.assert_called_once_with("Antigravity", "project", "Turn finished", "The final response.")
+        self.send.assert_not_called()
+
+    def test_only_boolean_false_can_suppress_a_completion(self):
+        """A missing or unfamiliar idle flag cannot establish that background work remains."""
+        for fields in ({}, {"fullyIdle": None}, {"fullyIdle": 0}, {"fullyIdle": "false"}, {"fullyIdle": []}):
+            with self.subTest(fields=fields):
+                self.report.reset_mock()
+                self.hook(**fields)
+                self.report.assert_called_once_with("Antigravity", "project", "Turn finished", "The final response.")
         self.send.assert_not_called()
 
     def test_stop_acknowledges_even_in_a_project_with_broken_configuration(self):
@@ -111,8 +124,9 @@ class AgyNotifyTests(unittest.TestCase):
         self.send.assert_called_once()
 
     def test_error_uses_workspace_fallback_and_never_replays_prior_reply(self):
-        """Errors take precedence over text from a previously complete turn."""
-        self.hook(cwd="", workspacePaths=["/other/error-project"], terminationReason="ERROR", error="request failed")
+        """Errors take precedence over ongoing background work and a previously complete reply."""
+        self.hook(cwd="", workspacePaths=["/other/error-project"], terminationReason="ERROR",
+                  error="request failed", fullyIdle=False)
         self.report.assert_not_called()
         message = self.send.call_args.args[0]
         self.assertIn("error-project", message)
@@ -140,7 +154,7 @@ class AgyNotifyTests(unittest.TestCase):
         route = fixture_route()
         with (mock.patch.dict(os.environ, route, clear=True),
               mock.patch.object(notify.notify_service, "submit") as submit):
-            self.hook(terminationReason="USER_CANCELED")
+            self.hook(terminationReason="USER_CANCELED", fullyIdle=False)
         submit.assert_called_once_with(route, "agy", "stopped", "")
         self.report.assert_not_called()
         self.send.assert_not_called()

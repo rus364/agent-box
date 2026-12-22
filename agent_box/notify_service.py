@@ -46,7 +46,7 @@ TERMINAL_PROMPTS = {
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
 CODEX_TERMINAL = "Respond in the terminal or the ChatGPT app."
-SILENT_EVENTS = {"started", "stopped", "resumed", "unsupported-permission", CODEX_ENDPOINT}
+SILENT_EVENTS = {"started", "paused", "stopped", "resumed", "unsupported-permission", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity", "freehand": "Freehand"}
@@ -70,6 +70,7 @@ class Turn(Enum):
     UNKNOWN = auto()
     PROBING = auto()
     BUSY = auto()
+    PAUSED = auto()  # The prompt is idle while background work continues.
     WAITING = auto()
     DIALOG = auto()
 
@@ -496,21 +497,27 @@ class Service:
                     entry.prompt = None
                 entry.turn = Turn.BUSY
             return
-        entry.generation += 1
+        # PreInvocation also runs between model calls and when background results arrive.
+        if kind == "started" and entry.origin.agent == "agy" and entry.turn in (Turn.BUSY, Turn.PAUSED):
+            entry.turn = Turn.BUSY
+            return
+        paused = kind == "paused"
+        completed = kind in COMPLETIONS
+        if not paused:
+            entry.generation += 1
+        if completed:
+            entry.last_completion = entry.generation
         bot = self.bots.get(entry.credentials[0])
         if entry.pane_only:
             entry.turn = Turn.UNKNOWN
-            if kind in COMPLETIONS:
-                entry.last_completion = entry.generation
             if bot:
                 bot.drop_locked(entry, TURN_CHANGED)
             return
-        if kind in COMPLETIONS:
+        if completed or paused:
             entry.prompt_overlap = False
-            entry.last_completion = entry.generation
             if bot and entry.turn is Turn.BUSY and entry.queued and entry.queued.message_id:
                 bot.schedule_locked(entry)
-            entry.turn = Turn.WAITING
+            entry.turn = Turn.PAUSED if paused else Turn.WAITING
         elif kind == "started":
             entry.turn = Turn.BUSY
             entry.prompt_overlap = False
@@ -536,6 +543,8 @@ class Service:
                     continue
                 token, agent, kind, detail, *project = event
                 if agent not in AGENTS or (kind not in SILENT_EVENTS and kind not in NOTICE_KINDS):
+                    continue
+                if kind == "paused" and agent not in ("claude", "agy"):
                     continue
                 choices = {}
                 question = ""

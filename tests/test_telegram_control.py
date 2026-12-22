@@ -22,6 +22,9 @@ from agent_box.herdr_pane import OPEN
 
 
 CLAUDE_EDITOR = "────\n❯ \n────".encode()
+AGY_BUSY = ("● Upgrade the settings form\n○ Validate, review and land\n"
+            "────────────────────\n> \n───────── ctx 89% ──\n"
+            "esc to cancel                    auto · Gemini Neon · high · 68%(2h)").encode()
 QUESTION = {"question": "Which colour?", "multiSelect": False,
             "options": [{"label": "Red"}, {"label": "Blue"}]}
 QUESTION_MENU = "Which colour?\n❯ 1. Red\n  2. Blue\nEnter to select".encode()
@@ -941,6 +944,92 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"replacement")
         self.assertEqual(self.two.queued.value, "other")
 
+    def test_antigravity_model_calls_and_pauses_keep_screen_replies_until_the_final_stop(self):
+        """Repeated starts must neither expire a screen nor discard text queued from it."""
+        self.one.origin = replace(self.one.origin, agent="agy")
+        route = self.event_route()
+        self.completion()
+        screen = self.screen(cursor_y="3", cursor_x="2", pane_width="80", pane_height="7")
+        busy = AGY_BUSY + "\n➜ [13:04] project │ ctx 89%".encode()
+        start = json.dumps({"hookEventName": "PreInvocation"})
+        with (mock.patch.dict(os.environ, route, clear=True), mock.patch.object(sys, "stdout", io.StringIO()),
+              mock.patch.object(control, "capture", return_value=(screen, busy)) as capture,
+              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+            notify.notify_agy(start)
+            self.handle("/screen", reply=11)
+            self.assertIn("Reply with text", self.assert_photo(busy, screen))
+            self.api.return_value = {"result": {"message_id": 72}}
+            for _ in range(3):
+                notify.notify_agy(json.dumps({"hookEventName": "Stop", "fullyIdle": False}))
+                self.assertTrue(self.service.deliveries.empty())
+                self.assertIs(self.one.turn, notify_service.Turn.PAUSED)
+                self.assertTrue(self.bot.receipts[11].current_text())
+                self.assertTrue(self.bot.receipts[71].current_text())
+                notify.notify_agy(start)
+            self.handle("follow-up", reply=71)
+            self.assertIn("Queued", self.requests("sendMessage")[-1]["text"])
+            for _ in range(8):
+                notify.notify_agy(start)
+            self.drain()
+            tmux.assert_not_called()
+            capture.return_value = self.screen(), b">"
+            notify.notify_agy(json.dumps({"hookEventName": "Stop", "fullyIdle": True}))
+            self.drain()
+            self.assertEqual(self.service.deliveries.get_nowait()[2], "finished")
+            self.assertTrue(self.service.deliveries.empty())
+            self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"follow-up")
+            self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
+            for reply in (11, 71):
+                self.handle("too late", reply=reply)
+                self.assertIn("reply target expired", self.requests("sendMessage")[-1]["text"])
+
+    def test_antigravity_resuming_during_paste_waits_for_the_next_idle_prompt(self):
+        """A background result can close the first paste window without superseding the message."""
+        self.one.origin = replace(self.one.origin, agent="agy")
+        self.completion()
+        screen = self.screen()
+        self.advance("started")
+
+        def resume(entry):
+            self.advance("started")
+            return screen
+
+        with (mock.patch.object(control, "capture", return_value=(screen, b">")),
+              mock.patch.object(control, "_tmux", side_effect=[b"", b"", b"", b"sent\n", b""]) as tmux):
+            self.handle("still needed", reply=11)
+            self.advance("paused")
+            with mock.patch.object(control, "read_screen", side_effect=resume):
+                self.drain()
+            self.assertEqual(self.one.queued.value, "still needed")
+            self.advance("paused")
+            self.drain()
+            self.assertIsNone(self.one.queued)
+            self.advance("finished")
+            self.drain()
+        self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
+                         ["load-buffer", "delete-buffer", "load-buffer", "if-shell", "delete-buffer"])
+        self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
+
+    def test_claude_pause_accepts_text_but_a_submitted_prompt_starts_a_new_turn(self):
+        """A paused request keeps the last report and its screen until a new prompt supersedes the screen."""
+        self.completion()
+        self.advance("started")
+        self.receipt(self.one, 13)
+        self.advance("paused")
+        with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
+              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+            self.handle("/screen", reply=11)
+            self.assertIn("Reply with text", self.assert_photo(CLAUDE_EDITOR))
+            self.handle("send now", reply=13)
+            self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"send now")
+            self.advance("paused")
+            self.receipt(self.one, 14)
+            self.advance("started")
+            self.handle("stale", reply=14)
+            self.assertIn("reply target expired", self.requests("sendMessage")[-1]["text"])
+            self.handle("next", reply=11)
+            self.assertEqual(self.one.queued.value, "next")
+
     def test_antigravity_stays_blocked_until_its_own_resume_event(self):
         """Antigravity reports resumption itself; a pane that hides its dialog from the parser must not reopen the queue."""
         self.bot.selected = self.one
@@ -1069,8 +1158,8 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertEqual(edit["reply_markup"], {"inline_keyboard": []})
 
     def test_ack_races_and_reaction_failures_do_not_strand_input(self):
-        """The button ID may arrive after Stop or cancellation. A missing button must fail closed."""
-        for event in ("finished", "started", "ack failed"):
+        """A pause or final Stop may beat the button ID. A missing button must fail closed."""
+        for event in ("finished", "paused", "started", "ack failed"):
             with self.subTest(event=event):
                 self.api.reset_mock()
                 self.bot.selected = self.one
@@ -1091,12 +1180,13 @@ class TelegramControlTests(unittest.TestCase):
                     self.handle("queued")
                     self.drain()
                 self.assertIsNone(self.one.queued)
-                self.assertEqual(tmux.call_count, 3 if event == "finished" else 0)
+                delivered = event in ("finished", "paused")
+                self.assertEqual(tmux.call_count, 3 if delivered else 0)
                 if event == "ack failed":
                     self.assertIn("not sent", self.requests("sendMessage")[-1]["text"])
                 else:
                     edit, = self.requests("editMessageText")
-                    self.assertIn("Delivered" if event == "finished" else "newer local turn", edit["text"])
+                    self.assertIn("Delivered" if delivered else "newer local turn", edit["text"])
 
     def test_fresh_claude_requires_an_empty_composer_before_the_first_turn(self):
         """The first Telegram message can start Claude without overwriting local input."""
@@ -1124,6 +1214,7 @@ class TelegramControlTests(unittest.TestCase):
             ("claude", CLAUDE_EDITOR + b"\n\x1b[2m  auto mode on \xc2\xb7 esc to interrupt\x1b[0m", "1"),
             ("claude", "✶ Baking…\n".encode() + CLAUDE_EDITOR, "2"),
             ("codex", "• Working (5s • Esc to interrupt)\n\n›".encode(), "2"),
+            ("agy", AGY_BUSY, "3"),
         ):
             with self.subTest(agent=agent, raw=raw):
                 entry = self.registration("fresh")
@@ -1270,6 +1361,25 @@ class TelegramControlTests(unittest.TestCase):
         busy = ("✶ Baking…\n" + rule + "\x1b[38;2;168;168;168m❯\xa0\x1b[39m\n" + rule
                 + "  status\n  auto mode on · esc to interrupt").encode()
         self.assertEqual(control.input_refusal("claude", self.screen(cursor_y="2"), busy, "hello"), "")
+
+    def test_antigravity_cancel_shortcut_needs_a_complete_empty_editor(self):
+        """A menu can end with the same shortcut. Only the busy editor may take a queued reply."""
+        screen = self.screen(cursor_y="3", cursor_x="2")
+        self.assertEqual(control.input_refusal("agy", screen, AGY_BUSY, "hello"), "")
+        for raw, reason in (
+            (b"  Continue\n  Exit\n\n>\nesc to cancel", control.DIALOG),
+            (AGY_BUSY.replace(b"esc to cancel", b"Enter to select   esc to cancel"), control.DIALOG),
+            (AGY_BUSY + b"\nPermission required", control.DIALOG),
+            (AGY_BUSY.replace(b"Validate, review and land", b"Allow once"), control.DIALOG),
+            (AGY_BUSY.replace(b"> ", b"> draft"), control.DRAFT),
+            (AGY_BUSY.replace(b"> ", b"> \x1b[2mdraft\x1b[0m"), control.DRAFT),
+            (AGY_BUSY.replace("────────────────────".encode(), b""), control.DIALOG),
+            (AGY_BUSY.replace("───────── ctx 89% ──".encode(), b""), control.DIALOG),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(control.input_refusal("agy", screen, raw, "hello"), reason)
+        self.assertEqual(control.input_refusal("agy", self.screen(cursor_y="4"), AGY_BUSY, "hello"), control.DIALOG)
+        self.assertEqual(control.input_refusal("mcode", screen, AGY_BUSY, "hello"), control.DIALOG)
 
     def test_grey_placeholders_and_labelled_rules_leave_an_idle_composer_empty(self):
         """Live Antigravity and MiniMax panes draw placeholders and rules in grey; reading them as drafts refused every message."""

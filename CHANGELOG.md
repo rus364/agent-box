@@ -8,6 +8,13 @@
   Use `workflow review TASK --whole-diff` for a fresh whole round. Earlier
   receipts without a recorded fork cannot shorten a review.
 
+- Antigravity sends one Telegram completion notice after background work
+  finishes. Replies to a busy session now queue across model calls. Claude
+  and Antigravity accept text at background pauses and keep replies to the
+  current screen and latest report valid. Stop and relaunch notification-enabled
+  sessions and their workspace boxes to load the updated host service and
+  hook handlers. [Agent comparison](docs/integrations/telegram.md#notifications)
+
 - With Git worktrees enabled, coordinators now work on unblocked tasks in
   parallel by default. **Workflow → Parallel tasks** (`workflow.parallel_tasks`,
   default 3) sets how many. It is advice and never blocks a command. Inspecting
