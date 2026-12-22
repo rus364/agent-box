@@ -1317,6 +1317,24 @@ class SharedPolicyTests(K3sRuntimeTest):
             guidance.assert_not_called()
             image.assert_not_called()
 
+    def test_port_of_a_kept_cluster_refuses_a_conflict_before_the_package_hook(self):
+        """Only a cluster that keeps running has a fixed port; a restarted one gets another."""
+        config = k3s_config()
+        config.box.network.host_ports = ["5432:41234"]
+        self.ensure(self.root.name, config.box.k3s, self.state, self.workspace.host_root)
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", return_value=config),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "prepare_network"),
+              mock.patch.object(k3s, "check_host"), mock.patch.object(k3s, "api_port", return_value=41234)):
+            refresh = mock.Mock()
+            with self.assertRaisesRegex(AgentBoxError, "41234/tcp is reserved"):
+                runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, before_launch=refresh)
+            refresh.assert_not_called()
+            config.box.k3s.lifetime = "box"
+            self.ensure(self.root.name, config.box.k3s, self.state, self.workspace.host_root)
+            self.assertIsNone(host_k3s.kept_api_port(self.root, config.box.k3s, self.workspace.host_root))
+
     def test_snapshot_reports_the_joined_policy_after_project_settings_change(self):
         """Config diagnostics in a session must describe its actual cluster choice."""
         from agent_box.config import effective_config

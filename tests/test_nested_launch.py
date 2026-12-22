@@ -40,6 +40,7 @@ class NestedLaunchTests(K3sRuntimeTest):
                 mock.patch.object(runtime, "ensure_workspace_image", return_value="sha256:test-image"), \
                 mock.patch.object(runtime, "image_tool_drift", return_value=([], [])), \
                 mock.patch.object(runtime, "inspect_workspace_container", return_value=None), \
+                mock.patch.object(runtime.host_k3s, "kept_api_port", return_value=None), \
                 mock.patch.multiple(runtime.k3s, check_start=mock.DEFAULT, check_host=mock.DEFAULT, ensure=mock.DEFAULT, api_port=mock.DEFAULT) as sidecar, \
                 mock.patch.object(runtime, "launch_in_workspace_container", side_effect=fake_launch), \
                 mock.patch.object(runtime, "warn") as warn, \

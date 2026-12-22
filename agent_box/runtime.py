@@ -4605,6 +4605,8 @@ def _runtime_main(
         prepare_network(config)
         if config.box.k3s.enabled:
             k3s.check_start(runtime_state.root, config.box.k3s, workspace.host_root)
+            if port := host_k3s.kept_api_port(runtime_state.root, config.box.k3s, workspace.host_root):
+                network_arguments(config, port)
 
     def render_binds(launcher):
         return workspace_binds(workspace, extra_mounts, launcher, config, runtime_state,

@@ -223,6 +223,14 @@ def verify(config, root):
         raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
 
 
+def kept_api_port(root, settings, project):
+    """The port a running sidecar brings into the next box; a box-scoped one restarts with another."""
+    data = load(root)
+    if not (data and data["owners"]) and k3s.cleanup_policy(root, settings).lifetime == "box":
+        return None
+    return k3s.api_port(root.name) if k3s.matches_running(root.name, settings, root / "k3s", project) else None
+
+
 def local_podman():
     from . import runtime
     if runtime.inside_box():

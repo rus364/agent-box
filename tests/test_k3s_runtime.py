@@ -147,6 +147,7 @@ class LaunchPreflightTests(K3sRuntimeTest):
                   mock.patch.object(runtime, "launch_config", return_value=config),
                   mock.patch.object(runtime, "prepare_network"),
                   mock.patch.object(runtime.k3s, "check_start"),
+                  mock.patch.object(runtime.host_k3s, "kept_api_port", return_value=None),
                   mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
                   mock.patch.object(runtime, "prepare_repository_guidance") as guidance,
                   self.assertRaisesRegex(AgentBoxError, error)):
@@ -165,6 +166,7 @@ class LaunchPreflightTests(K3sRuntimeTest):
               mock.patch.object(runtime, "launch_config", return_value=k3s_config()),
               mock.patch.object(runtime, "prepare_network", side_effect=lambda _: events.append("network")),
               mock.patch.object(runtime.k3s, "check_start", side_effect=lambda *_: events.append("k3s")),
+              mock.patch.object(runtime.host_k3s, "kept_api_port", return_value=None),
               mock.patch.object(runtime, "prepare_repository_guidance", side_effect=SystemExit(0)),
               self.assertRaises(SystemExit) as status):
             cli.main()
