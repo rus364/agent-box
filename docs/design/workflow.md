@@ -98,7 +98,7 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   `parent_base_change`, including any conflict paths. The preview uses
   available Git objects and prefers the fetched default tip when it is ahead
   of or diverged from the local default. Local acceptance and landing use the
-  local base.
+  local base, so in local mode its conflicts are reported first.
 
 ## Pause and resume
 

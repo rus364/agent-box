@@ -211,7 +211,8 @@ null and `task_branch_head` gives its commit. These observations use the
 checkout's local and tracking refs. For a subtask, inspect, begin and resume
 report known parent drift from the default base in `parent_base_change`,
 including conflicting paths when available. The preview uses the fetched
-default tip when it is ahead of or diverged from the local default. The subtask’s
+default tip when it is ahead of or diverged from the local default. In local
+mode, conflicts with the local default are reported first. The subtask’s
 integration target and acceptance checks use its parent branch.
 
 Inspect a parent with open subtasks to see which to finish first. To start
