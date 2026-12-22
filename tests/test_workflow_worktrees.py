@@ -1715,17 +1715,35 @@ class ManagedWorktreeTests(unittest.TestCase):
         report = self.dispatch("inspect", self.parent.id)["parallel"]
         self.assertEqual((report["in_progress"], report["can_start"]), ([middle.id, nested.id], []))
 
-    def test_ready_subtask_with_earlier_work_is_offered_for_resume(self):
-        """Begin refuses the branch deferred work left behind, so the report must name the command that continues it."""
-        child = self.child()
-        self.begin(child.id)
-        child.state = "Ready"
-        report = self.dispatch("inspect", self.parent.id)["parallel"]
-        self.assertEqual((report["can_start"], report["can_resume"]), ([], [child.id]))
-        self.assertIn("workflow resume ID --worktree", report["next_step"])
-        self.assertNotIn("workflow begin", report["next_step"])
-        self.dispatch("resume", child.id, "--worktree")
-        self.assertEqual(child.state, "In progress")
+    def test_ready_subtask_with_earlier_work_is_offered_with_a_command_that_continues_it(self):
+        """Plain begin refuses a leftover branch, and resume needs an assignee, so one command must cover every case."""
+        cases = {"8": "assigned", "9": "unassigned", "10": "origin only"}
+        for ident, case in cases.items():
+            with self.subTest(case=case):
+                child = self.child(ident, case)
+                started = self.begin(child.id)
+                child.state = "Ready"
+                if case != "assigned":
+                    child.assignees = []
+                if case == "origin only":
+                    branch = gw.task_branch(self.root, child)
+                    head = gw.local_branch_head(self.root, branch)
+                    gw.git(self.root, "worktree", "remove", started["worktree"]["path"])
+                    gw.git(self.root, "update-ref", f"refs/remotes/origin/{branch}", head)
+                    gw.git(self.root, "branch", "-D", branch)
+                report = self.dispatch("inspect", self.parent.id)["parallel"]
+                self.assertEqual((report["can_start"], report["can_resume"]), ([], [child.id]))
+                self.assertIn("begin ID --worktree --resume", report["next_step"])
+                self.dispatch("begin", child.id, "--worktree", "--resume")
+                self.assertEqual((child.state, child.assignees), ("In progress", ["1"]))
+
+    def test_subtasks_of_another_repository_are_not_offered(self):
+        """GitHub returns foreign subissues without a project and refuses to claim them."""
+        foreign = self.child()
+        foreign.project = ""
+        own = self.child("9", "Own")
+        self.config.workflow.worktrees = True
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [own.id])
 
     def finish_child_with_blocked_sibling(self):
         child, sibling = self.child(), self.child("9", "Sibling")

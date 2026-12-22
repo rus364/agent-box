@@ -330,13 +330,15 @@ def parallel_work(root, config, adapter, root_id, tasks=None):
         def lookup(ident):
             return known[ident] if ident in known else get(ident)
 
-        subtasks = [task for task in known.values() if task.id != root_id]
+        # Another repository's issue has no project here, and the adapter refuses to claim it.
+        subtasks = [task for task in known.values() if task.id != root_id and task.project]
         active = [task.id for task in subtasks if task.state == "In progress"]
         startable, resumable = [], []
         # Begin also enters the root task, which must have left Backlog and not be Done.
         if root_task(known[root_id], lookup).state in ("Ready", "In progress"):
             for task in ready_tasks(subtasks, lookup, str(adapter.identity()["id"])):
-                # Begin refuses a branch left by deferred work; resume continues it.
+                # Plain begin refuses a local branch left by deferred work. With --resume it also
+                # accepts an origin-only branch or a task without an assignee; workflow resume does not.
                 (resumable if gw.task_branch(root, task) else startable).append(task.id)
     except (AgentBoxError, OSError) as exc:
         return {"limit": limit, "error": f"Cannot list parallel subtasks: {exc}"}
@@ -346,7 +348,7 @@ def parallel_work(root, config, adapter, root_id, tasks=None):
         commands.append("start can_start tasks with agent-box workflow begin ID --worktree")
     if resumable:
         result["can_resume"] = resumable
-        commands.append("continue can_resume tasks with agent-box workflow resume ID --worktree")
+        commands.append("continue can_resume tasks with agent-box workflow begin ID --worktree --resume")
     if commands and len(active) < limit:
         result["next_step"] = (f"While fewer than {limit} tasks are in progress across all your work, "
                                + " and ".join(commands))

@@ -157,7 +157,8 @@ time in each checkout. The limit is advice: no command refuses because of it,
 and you can ask for more. Set it to 1 to work on one task at a time.
 Inspecting a parent and finishing a subtask report `parallel`: the limit and,
 within that task tree, subtasks in progress and subtasks that can start now.
-Ready subtasks that already have a branch are listed for `resume`.
+Ready subtasks that already have a branch are listed as `can_resume`;
+continue them with `begin TASK --worktree --resume`.
 The limit itself covers all the coordinator's tasks. Treat path overlap as an
 optional warning. Integrations into the same branch share a target lock.
 A conflict stays in its task worktree, so tasks with other targets can continue
