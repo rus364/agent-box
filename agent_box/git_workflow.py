@@ -219,8 +219,13 @@ def remote_task_refs(root, url, prefix, *, failure="Cannot read live origin refs
     rows = _remote_git(root, "ls-remote", "--symref", url, "HEAD", f"refs/heads/{prefix}*",
                        url=url, timeout=REMOTE_QUERY_TIMEOUT, failure=failure)
     refs, symbols, default, base_head = {}, set(), None, None
-    for row in rows.splitlines():
-        value, ref = row.split("\t", 1)
+    # Unicode line separators can appear in ref names. Git delimits records with LF.
+    for row in rows.split("\n"):
+        if not row:
+            continue
+        value, _, ref = row.partition("\t")
+        if not value or not ref or "\t" in ref:
+            raise AgentBoxError(f"{failure}: malformed ref record")
         if value.startswith("ref: "):
             if ref == "HEAD":
                 if value.startswith("ref: refs/heads/"):

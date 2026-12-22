@@ -134,10 +134,31 @@ class TaskBackupTests(LandingCase):
             with self.assertRaisesRegex(AgentBoxError, rf"timed out.*backup.*published.*{head}"):
                 self.dispatch(["validate", self.parent.id, "--", *command])
 
+    def test_validation_refusals_report_the_published_backup(self):
+        """A zero exit does not save acceptance for changed files or refs, but the backup remains visible."""
+        branch = self.info["branch"]
+        for command, refusal in (
+            (["git", "rm", "change.py"], "changed tracked files"),
+            (["git", "commit", "--allow-empty", "-m", "move task head"], "changed the committed code or base"),
+            (["git", "branch", "-f", "main", "HEAD"], "changed the committed code or base"),
+        ):
+            with self.subTest(command=command):
+                gw.git(self.root, "commit", "--allow-empty", "-m", "work before validation")
+                head = gw.head_sha(self.root)
+                with self.assertRaisesRegex(AgentBoxError, refusal) as caught:
+                    self.dispatch(["validate", self.parent.id, "--", *command])
+                gw.git(self.root, "restore", "--source=HEAD", "--staged", "--worktree", "change.py")
+                error = caught.exception
+                self.assertIs(type(error), AgentBoxError)
+                message = "\n".join([str(error), *getattr(error, "__notes__", ())])
+                self.assertEqual(message.count(f"Task branch backup for {branch} published: {head}"), 1)
+                self.assertNotIn("validation", workflow.read_evidence(self.root, self.parent))
+                self.assertEqual(gw.local_branch_head(self.origin, branch), head)
+
     def test_backup_preserves_an_unfetched_branch_in_the_same_task_namespace(self):
-        """A different title on origin must not let validation publish a second task branch."""
+        """A different title containing a Unicode separator still identifies a single competing ref."""
         task_branch = self.info["branch"]
-        other_branch = "ab/7-original-title"
+        other_branch = "ab/7-original\u2028title"
         other = clone(self.temporary.name)
         gw.git(other, "switch", "-c", other_branch)
         gw.git(other, "commit", "--allow-empty", "-m", "independent task work")
@@ -152,7 +173,14 @@ class TaskBackupTests(LandingCase):
         for branch in (task_branch, other_branch):
             self.assertIn(branch, result["backup"]["reason"])
         self.assertIn(result["backup"]["reason"], result["warnings"][0])
-        self.assertEqual(gw.remote_branches(self.root, "ab/7-*"), {other_branch: foreign})
+        self.assertEqual(gw.local_branch_head(self.origin, other_branch), foreign)
+        self.assertIsNone(gw.local_branch_head(self.origin, task_branch, required=False))
+
+    def test_malformed_remote_ref_row_is_a_workflow_error(self):
+        """Corrupt ref output uses the error type that callers can handle as advice."""
+        with patch.object(gw, "_remote_git", return_value="row without a tab\n"):
+            with self.assertRaisesRegex(AgentBoxError, "Cannot read live origin refs: malformed ref record"):
+                gw.remote_task_refs(self.root, str(self.origin), "ab/7-")
 
     def test_rejected_backup_reports_a_bounded_reason_without_url_credentials(self):
         """A bare origin can reject a push and echo a credential-bearing URL in its diagnostic."""
@@ -334,3 +362,28 @@ class TaskBackupTests(LandingCase):
         parent = self.dispatch(["inspect", self.parent.id])
         self.assertIsNone(parent["base_change"])
         self.assertEqual(parent["integration_target_head"], local_base)
+
+    def test_local_child_advice_falls_back_when_parent_contains_fetched_base(self):
+        """A fetched tip already in the parent must not hide conflicts with the local landing base."""
+        other = clone(self.temporary.name)
+        gw.git(other, "commit", "--allow-empty", "-m", "advance origin")
+        gw.git(other, "push", "origin", "main")
+        gw.git(self.root, "fetch", "origin")
+        gw.git(self.root, "merge", "--no-edit", "origin/main")
+        gw.git(self.root, "switch", "main")
+        (self.root / "change.py").write_text("value = 2\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "-m", "conflicting local base change")
+        local_base = gw.head_sha(self.root)
+        gw.git(self.root, "switch", self.info["branch"])
+        child = self.add_child()
+
+        with patch.object(workflow, "claim", return_value=(child, False)):
+            for command in (["inspect", child.id], ["begin", child.id, "--resume"], ["resume", child.id]):
+                with self.subTest(command=command):
+                    result = self.dispatch(command)
+                    self.assertEqual(result["integration_target"], self.info["branch"])
+                    change = result["parent_base_change"]
+                    self.assertEqual((change["status"], change["base_head"]), ("diverged", local_base))
+                    self.assertEqual(change["preview"]["paths"], ["'change.py'"])
+                    self.assertIn(change["message"], result["warnings"])

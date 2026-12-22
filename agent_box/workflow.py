@@ -1697,6 +1697,8 @@ def report_parent_base_change(result, root, config, parent, info):
     try:
         with gw.offline_reads():
             change = task_base_change(root, config, parent, parent, info, {}, prefer_fetched_base=True)
+            if not change and config.workflow.merge_mode == "local":
+                change = task_base_change(root, config, parent, parent, info, {})
     except (AgentBoxError, OSError, subprocess.TimeoutExpired):
         result.setdefault("warnings", []).append("Could not inspect the parent branch against the default base")
         return
@@ -5091,25 +5093,30 @@ def _task_command(args, root, binding, config, adapter, task):
             if result.returncode:
                 raise AgentBoxError(f"Validation failed with exit code {result.returncode}. "
                                     f"Fix the failure and rerun validation{backup_note}")
-            with (lock(root, "validation-result", task=task.id, blocking=True),
-                  lock(root, "review-budget", task=task.id, blocking=True)):
-                require_task_branch(root, gw.current_branch(root), branch)
-                changes = gw.worktree_changes(root)
-                # Porcelain v1 also reports untracked submodule output as a modified gitlink.
-                if changes and (tracked := gw.worktree_changes(root, include_untracked=False)):
-                    raise AgentBoxError("Validation changed tracked files. Reconcile the changes and rerun validation. "
-                                        f"Changes: {gw.change_sample(tracked)}")
-                if committed_scope(root, base) != fingerprint:
-                    raise AgentBoxError("Validation changed the committed code or base. Inspect Git and rerun validation")
-                require_current_task_base(root, config, task, parent, info, current)
-                if task.id != parent.id:
-                    observe_child_head(root, task, gw.head_sha(root))
-                saved = evidence(root, task, fingerprint, base)
-                saved["validation"] = {"command": command, "exit": 0}
-                if (saved.get("review_base") == saved.get("base_head")
-                        and delta_accepted(review_changes(root, config, task, tasks, saved))):
-                    saved["delta_head"] = saved["head"]
-                save_evidence(root, task, saved)
+            try:
+                with (lock(root, "validation-result", task=task.id, blocking=True),
+                      lock(root, "review-budget", task=task.id, blocking=True)):
+                    require_task_branch(root, gw.current_branch(root), branch)
+                    changes = gw.worktree_changes(root)
+                    # Porcelain v1 also reports untracked submodule output as a modified gitlink.
+                    if changes and (tracked := gw.worktree_changes(root, include_untracked=False)):
+                        raise AgentBoxError("Validation changed tracked files. Reconcile the changes and rerun validation. "
+                                            f"Changes: {gw.change_sample(tracked)}")
+                    if committed_scope(root, base) != fingerprint:
+                        raise AgentBoxError("Validation changed the committed code or base. Inspect Git and rerun validation")
+                    require_current_task_base(root, config, task, parent, info, current)
+                    if task.id != parent.id:
+                        observe_child_head(root, task, gw.head_sha(root))
+                    saved = evidence(root, task, fingerprint, base)
+                    saved["validation"] = {"command": command, "exit": 0}
+                    if (saved.get("review_base") == saved.get("base_head")
+                            and delta_accepted(review_changes(root, config, task, tasks, saved))):
+                        saved["delta_head"] = saved["head"]
+                    save_evidence(root, task, saved)
+            except AgentBoxError as exc:
+                if backup_note:
+                    exc.add_note(backup_note.removeprefix(". "))
+                raise
         result = dict(saved)
         if backup is not None:
             result["backup"] = backup
