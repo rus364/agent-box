@@ -213,6 +213,15 @@ class AgyUsageTests(unittest.TestCase):
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
         self.assertEqual(len(list(self.cache.iterdir())), 1)
 
+    def test_a_rejected_file_login_withdraws_its_quota_from_redraws(self):
+        """The token file can stay behind after its login was revoked, so its name proves nothing."""
+        with mock.patch.object(subprocess, "run", return_value=self.quota_result()):
+            self.assertTrue(usage.usage_snapshot("agy")["fresh"])
+        rejected = subprocess.CompletedProcess([], 1, "", "Sign in first.")
+        with mock.patch.object(subprocess, "run", return_value=rejected):
+            self.assertIn("Sign in", usage.usage_snapshot("agy", no_cache=True)["error"])
+        self.assertEqual(usage.usage_snapshot("agy", _cache_only=True)["windows"], [])
+
     def native_account(self, name):
         return subprocess.CompletedProcess([], 0, f"Signed in as {name}@example.invalid (Google OAuth).\n".encode(), b"")
 
@@ -274,8 +283,9 @@ class AgyUsageTests(unittest.TestCase):
         """A timeout is not a logout. Dropping the quota would bring back dashes after one slow check."""
         self.token.unlink()
         first, timeout = self.native_account("first"), subprocess.TimeoutExpired("agy", 5)
-        for responses in ([timeout], [first, self.quota_result(), timeout]):
-            with self.subTest(responses=len(responses)):
+        killed = subprocess.CompletedProcess([], -9, b"", b"")
+        for responses in ([timeout], [killed], [first, self.quota_result(), timeout]):
+            with self.subTest(responses=responses):
                 with mock.patch.object(subprocess, "run", side_effect=[first, self.quota_result(), first]):
                     self.assertTrue(usage.usage_snapshot("agy", no_cache=True)["fresh"])
                 with mock.patch.object(subprocess, "run", side_effect=responses):

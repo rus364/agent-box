@@ -828,9 +828,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
         def discard_cached_quota():
             nonlocal cached_windows
             cached_windows = []
-            # Only keyring logins share a path that redraws trust without an account check.
-            if identity is None:
-                cache.unlink(missing_ok=True)
+            cache.unlink(missing_ok=True)  # Redraws trust this file without asking Antigravity.
 
         status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
         if status == agy.UNKNOWN_LOGIN:

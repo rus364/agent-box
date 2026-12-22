@@ -363,6 +363,8 @@ def oauth_status_fingerprint(executable, environment):
         status = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
             return hashlib.sha256(status).hexdigest()
+        if result.returncode < 0:  # Killed by a signal before it could answer.
+            return UNKNOWN_LOGIN
     except (OSError, subprocess.SubprocessError):
         return UNKNOWN_LOGIN
     return None
