@@ -204,7 +204,7 @@ class UsageFormattingTests(unittest.TestCase):
 
                 self.assertTrue(partial["refresh_cache"])
                 for age, text in ((60, expected), (599, expected), (600, f"~{expected}"),
-                                  (86399, f"~{expected}"), (86400, usage.PLACEHOLDER_USAGE)):
+                                  (2 * 86400, f"~{expected}")):
                     with self.subTest(age=age):
                         read.return_value = (data, now - age)
                         old = usage.usage_snapshot(provider, _cache_only=True)

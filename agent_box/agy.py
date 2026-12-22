@@ -349,6 +349,10 @@ def oauth_file_fingerprints(root):
     return tokens
 
 
+#: The login check itself failed. Falsy like None, which means signed out.
+UNKNOWN_LOGIN = ""
+
+
 def oauth_status_fingerprint(executable, environment):
     from .host_k3s import probe_environment
 
@@ -360,7 +364,7 @@ def oauth_status_fingerprint(executable, environment):
         if result.returncode == 0 and re.fullmatch(rb"Signed in as [^\s@]+@[^\s@]+ \(Google OAuth\)\.", status):
             return hashlib.sha256(status).hexdigest()
     except (OSError, subprocess.SubprocessError):
-        pass
+        return UNKNOWN_LOGIN
     return None
 
 

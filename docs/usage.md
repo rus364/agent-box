@@ -692,8 +692,9 @@ A redraw shows the prompt and available native quota immediately. Claude's
 native limits update its cache in the background. When the line uses cached
 limits, it keeps each window visible while a refresh runs or fails. A `~`
 prefix marks observations at least 10 minutes old. A window shows a dash
-when it resets, when its observation reaches 24 hours or when no value is
-available. [Named scripts](#named-script-indicators) have a one-hour limit.
+when it resets or when no value is available. After a MiniMax access token
+expires, the line shows cached limits until an explicit command renews it.
+[Named scripts](#named-script-indicators) have a one-hour limit.
 These display rules leave workflow reserve checks unchanged.
 
 Redraws queue independent background refreshes for enabled indicators and

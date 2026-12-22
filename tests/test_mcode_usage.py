@@ -222,6 +222,22 @@ class MiniMaxUsageTests(unittest.TestCase):
         self.http.assert_not_called()
         self.assertFalse(self.cache.exists())
 
+    def test_redraw_shows_cached_limits_of_an_expired_login_without_asking_for_a_refresh(self):
+        """Access tokens expire during a pause, but the weekly limit does not. Redraws may not renew either."""
+        from agent_box.config import Config
+
+        with (mock.patch("agent_box.runtime.runtime_config_base", return_value=Config()),
+              mock.patch.object(subprocess, "run", side_effect=AssertionError("started mcode"))):
+            self.assertTrue(usage.usage_snapshot("mcode")["fresh"])
+            self.expired()
+            with mock.patch.object(usage.time, "time", return_value=self.now / 1000 + 3700):
+                snapshot = usage.usage_snapshot("mcode", _cache_only=True)
+                self.assertNotIn("refresh_cache", snapshot)
+                self.assertTrue(usage.format_snapshot(snapshot).startswith("~—/72 · "))
+                self.assertEqual(usage.usage_snapshot("mcode", no_cache=True)["windows"], [])
+            self.login(self.root / ".minimax-work", epoch="second")
+            self.assertEqual(usage.usage_snapshot("mcode", _cache_only=True)["windows"], [])
+
     def test_panel_allows_minimax_renewal_slower_than_custom_timeout(self):
         """A cold panel read must give native renewal more than the custom command's five seconds."""
         from agent_box.config import Config

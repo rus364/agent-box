@@ -12,7 +12,7 @@
   `agent-box notify menu` on the host to add it to the bot menu.
 
 - The [status line](docs/usage.md#status-line) keeps the last known limits
-  until reset or 24 hours, marks values with `~` after 10 minutes and refreshes
+  until reset, marks values with `~` after 10 minutes and refreshes
   enabled Antigravity pools in the background. Named scripts keep their last
   successful output for up to an hour. Plain single-provider usage commands
   now report lookup failures on stderr.

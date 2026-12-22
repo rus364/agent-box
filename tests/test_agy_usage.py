@@ -270,6 +270,20 @@ class AgyUsageTests(unittest.TestCase):
                 self.assertEqual(rejected["windows"], [])
                 self.assertEqual(usage.usage_snapshot("agy", _cache_only=True)["windows"], [])
 
+    def test_a_failed_login_check_keeps_the_keyring_quota_for_redraws(self):
+        """A timeout is not a logout. Dropping the quota would bring back dashes after one slow check."""
+        self.token.unlink()
+        first, timeout = self.native_account("first"), subprocess.TimeoutExpired("agy", 5)
+        for responses in ([timeout], [first, self.quota_result(), timeout]):
+            with self.subTest(responses=len(responses)):
+                with mock.patch.object(subprocess, "run", side_effect=[first, self.quota_result(), first]):
+                    self.assertTrue(usage.usage_snapshot("agy", no_cache=True)["fresh"])
+                with mock.patch.object(subprocess, "run", side_effect=responses):
+                    failed = usage.usage_snapshot("agy", _background=True)
+                self.assertFalse(failed["fresh"])
+                self.assertIn("Cannot check the Antigravity login", failed["error"])
+                self.assertTrue(usage.usage_snapshot("agy", _cache_only=True)["windows"])
+
     def test_redraw_requests_a_background_lookup_at_most_every_five_minutes(self):
         """Each lookup starts the Antigravity CLI, so redraws show the cache between spaced refreshes."""
         with (mock.patch.object(usage.time, "time", return_value=1000),

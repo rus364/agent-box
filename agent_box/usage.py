@@ -46,11 +46,10 @@ CUSTOM_PLACEHOLDER = "—"
 CUSTOM_TIMEOUT_SECONDS = 5
 CUSTOM_CACHE_TTL = 60
 CUSTOM_MAX_WIDTH = 40
-#: Redraws keep an old observation while its refresh runs. It is marked once a
-#: reader could be misled, and dropped when refreshes have failed for a day.
+#: Redraws keep an old observation until its window resets, because usage left
+#: can only be lower than shown. It is marked once a reader could be misled.
 STALE_MARK = "~"
 STALE_MARK_SECONDS = 600
-STALE_LIMIT_SECONDS = 86400
 #: Script text carries no reset time that could end its validity earlier.
 STALE_SCRIPT_SECONDS = 3600
 #: Each Antigravity refresh starts its CLI, unlike the plain requests of other providers.
@@ -806,7 +805,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
                     "windows": cached_windows}
         if cache_only:
             result = {"provider": "agy", "observed_at": observed,
-                      "windows": _displayable_windows(cached_windows, observed, now)}
+                      "windows": [window for window in cached_windows if current_window(window, now)]}
             if not complete or not 0 <= now - observed < max(ttl, AGY_BACKGROUND_SECONDS):
                 result["refresh_cache"] = str(cache.absolute())
             return result
@@ -823,6 +822,9 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
         env = agy.native_probe_environment(provider_transport_environment(config, env))
         env.update({name: assignments[name] for name in PROVIDER_API_KEY_ENV if name in assignments})
 
+        # A failed check says nothing about the account, so the saved quota stays for redraws.
+        login_check_failed = "Cannot check the Antigravity login. Retry the command"
+
         def discard_cached_quota():
             nonlocal cached_windows
             cached_windows = []
@@ -831,6 +833,8 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
                 cache.unlink(missing_ok=True)
 
         status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
+        if status == agy.UNKNOWN_LOGIN:
+            raise AgentBoxError(login_check_failed)
         if identity is None and account != status:
             discard_cached_quota()
         if identity is None and status is None:
@@ -842,8 +846,10 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
                 discard_cached_quota()
                 raise AgentBoxError("Sign in with agy login to check subscription quota")
             raise AgentBoxError("Antigravity usage command failed")
-        if (identity != _agy_file_identity() or
-                (status is not None and status != agy.oauth_status_fingerprint(executable, env))):
+        after = agy.oauth_status_fingerprint(executable, env) if status is not None else None
+        if after == agy.UNKNOWN_LOGIN:
+            raise AgentBoxError(login_check_failed)
+        if identity != _agy_file_identity() or after != status:
             discard_cached_quota()
             raise AgentBoxError("Antigravity login changed during usage lookup. Retry the command")
         data = json.loads(result.stdout)
@@ -862,7 +868,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
 
     if cached_windows:
         try:
-            if (identity is None and status is None) or identity != _agy_file_identity():
+            if (identity is None and not status) or identity != _agy_file_identity():
                 cached_windows = []
         except (AgentBoxError, OSError, ValueError):
             cached_windows = []
@@ -914,13 +920,6 @@ def usage_windows(provider, data, observed_at):
             windows.append({"seconds": 18000 if name == "five_hour" else 604800,
                             "remaining": max(0, min(100, 100 - used)), "reset_at": reset, "models": models})
     return windows
-
-
-def _displayable_windows(windows, observed, now):
-    """What a redraw may show of an old observation: a reset window says nothing about today."""
-    if now - observed >= STALE_LIMIT_SECONDS:
-        return []
-    return [window for window in windows if current_window(window, now)]
 
 
 def current_window(window, now):
@@ -1030,7 +1029,8 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             raw, _ = mcode_account.read_shared_file(directory / "config.yaml")
             if mcode_account.billing_key(raw or b"", environment):
                 raise AgentBoxError("API-key billing has no Token Plan quota")
-            login = mcode_account.login(directory, environment, allow_refresh=allow_refresh)
+            login = mcode_account.login(directory, environment, allow_refresh=allow_refresh,
+                                         allow_expired=_cache_only)
         except (OSError, AgentBoxError, ValueError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, AgentBoxError) else "cannot read billing source"
             return {"provider": provider, "fresh": False, "source": "unavailable", "observed_at": 0,
@@ -1051,8 +1051,12 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
                     "windows": current_windows}
     if _cache_only:
-        return {"provider": provider, "observed_at": observed, "refresh_cache": str(cache.absolute()),
-                "windows": _displayable_windows(cached_windows, observed, now)}
+        result = {"provider": provider, "observed_at": observed,
+                  "windows": [window for window in cached_windows if current_window(window, now)]}
+        # Only an explicit command renews an expired MiniMax login, so a background request would just fail.
+        if provider != "mcode" or login.expires > now * 1000:
+            result["refresh_cache"] = str(cache.absolute())
+        return result
     try:
         if not _transport_ready:
             from .runtime import provider_transport_environment, runtime_config_base

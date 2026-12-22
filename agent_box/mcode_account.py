@@ -113,8 +113,11 @@ def selected_region(directory, environment):
         raise UnsupportedBillingFormat("Check MAVIS_REGION or the MiniMax profile region (en or cn)") from None
 
 
-def login(directory, environment, *, allow_refresh=False):
-    """The native credential key includes the absolute path as seen by the CLI."""
+def login(directory, environment, *, allow_refresh=False, allow_expired=False):
+    """The native credential key includes the absolute path as seen by the CLI.
+
+    allow_expired only identifies the account, for limits already cached for it.
+    """
     try:
         region = selected_region(directory, environment)
         if region is None:
@@ -159,7 +162,7 @@ def login(directory, environment, *, allow_refresh=False):
         if any(k in record and not isinstance(record[k], str) for k in ("subject", "accountId")):
             raise ValueError
         identity = hashlib.sha256(json.dumps([key, epoch, *principal]).encode()).hexdigest()
-        if expires > time.time() * 1000:
+        if allow_expired or expires > time.time() * 1000:
             return Login(identity, region, token, expires)
         if not allow_refresh:
             raise ValueError
