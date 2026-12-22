@@ -63,9 +63,9 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   Tracked or staged changes and divergent history block that update. Git checks
   whether untracked files would be overwritten and reports the paths it preserves.
   If a moved parent blocks finish, merge or rebase it in the subtask worktree
-  and resolve conflicts there. The changed scope requires
-  fresh validation and review. A conflict there holds no integration lock
-  and leaves other targets available.
+  and resolve conflicts there. Inspect the resulting scope, validate it and
+  follow the review decision below. Conflict resolution holds no integration
+  lock and leaves other targets available.
 - `workflow begin CHILD` records the initial head for a new branch claimed
   from Ready. A separate `tracker claim` counts as a first start when the
   child is In progress, assigned only to the caller and has no branch or
@@ -442,10 +442,10 @@ verify the affected tracker text and record recovery with `--reconcile`.
   `Glob`, so an on-demand CLI or private MCP reader would require a second
   navigation path for that route.
 
-  The handoff omits checkmarks, comments, history and earlier verdicts.
+  The handoff omits checkmarks, tracker comments and conversation history.
   Only `task.md` and the brief are inlined. Related task descriptions,
-  repository instructions and recorded validation form one paged required
-  reading derived from hashed files. Each description starts with its task
+  repository instructions, recorded validation and, for fixes, the previous
+  report form one paged required reading derived from hashed files. Each description starts with its task
   number, ID and URL. The reviewer has read-only access and uses recorded
   validation as the test evidence. Required reading has its own delivery
   limit. Workflow cleans up owned artifacts after a result is recorded or a
@@ -460,9 +460,50 @@ verify the affected tracker text and record recovery with `--reconcile`.
 - **Acceptance belongs to code.** Validation, review and human acceptance are
   recorded for the head and base commits, and the pair is stored with them: it
   still names the original diff after the base fast-forwards past the head,
-  where Git can no longer derive the fork point. A new commit or moved base
-  retires all three; task edits retire nothing. Evidence is a disposable local
-  cache; another machine may need to validate and review again.
+  where Git can no longer derive the fork point. Validation always needs the
+  exact pair. Task edits retire nothing. Evidence is a disposable local cache.
+  Another machine may need to validate and review again.
+- **Carrying acceptance.** Re-keying evidence keeps the latest round ID and
+  fork, the head accepted by a threshold, or a project-bound approval source.
+  Opening a round replaces the ID before dispatch, even on failure. The latest
+  applied, unexpired receipt must match the family, tracker binding, task,
+  round and scope. Recheck the incremental threshold and final reviewer under
+  current policy. Every hop compares directly to the original accepted head R
+  over F. A carried outcome never becomes a new PASS or spends an attempt.
+  Already integrated work still needs the original integration proof.
+- **Git proof.** F must precede the new fork F′, which must be in H. Compare
+  H's tree with the conflict-free output of `git merge-tree --write-tree R F′`.
+  The integration preview and this comparison use the original objects without
+  replacements or grafts. A temporary bare repository of the same object format
+  reads the project through an alternate object directory, with no templates,
+  inherited Git settings, global or system configuration or external attributes.
+  This prevents executing a project merge driver, even if configured mid-check.
+  Refuse custom drivers, merge or rename options, external attributes, missing
+  history, older Git without this operation, conflicts and tree mismatches.
+  Intersect the paths changed in F..R and F..F′ without rename detection so
+  both names count. Sensitive paths override ignores. Any remaining overlap
+  requires review of the interaction, including disjoint edits in one file.
+- **Focused review.** A task's first round, `--whole-diff`, INCONCLUSIVE and
+  unusable evidence get the whole diff. After NEEDS_WORK the delta starts
+  at the latest reviewed head, mechanically merged with F′ if needed.
+  For base overlap, inspect the base edits in the shared files against H.
+  Local navigation and managed reading receipts cover `delta.diff` and
+  `delta-paths.txt`. The full originals remain available. A fix and overlap
+  together also supply `base-overlap.diff`. Each focused receipt names its
+  source and last whole round. A PASS covers H. The same rule applies to the
+  selected final reviewer, whose first review after an ordinary PASS is whole.
+- **Accumulation.** Compare the net delta from the last whole round, excluding
+  base movement in the same way. Fall back to whole if a production path was
+  outside that round, a binary changed or additions plus deletions exceed
+  **one third** of that round's changed lines. Tests are exempt from both
+  counts and the path boundary, and remain in the review patch. Count both
+  sides of renames. An earlier report that exceeds the required reading
+  budget also restores whole review. The cutoff is a heuristic from the [recorded #113
+  rounds](#navigation-measurements). In rounds 10–12, patch and inventory
+  reads (142–187 kB) accounted for roughly a third of reading volume alongside
+  311–412 kB of related reads. Limit cumulative fresh code to that share
+  before asking for full context again. Those measurements describe reading
+  volume. They do not measure fix sizes or token savings.
 - **Next step.** `workflow inspect` derives it from what is recorded for this
   head, not from the shape of the cycle. `scope` is null until the expected
   task branch is clean.
@@ -488,8 +529,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
   is keyed by Git family, tracker provider, server, project and task and
   survives scope changes and restarts. `review-budget` clears the streak
   and its optional `--limit TOTAL` sets an absolute ceiling.
-- **Locks.** Every new round retires earlier PASS and human acceptance under
-  the budget lock, even if it later fails. Result ingestion accepts only the
+- **Locks.** Opening a round retires the previous PASS and ordinary approval
+  under the budget lock, even if it later fails. Staged review preserves
+  explicit approval of the exact scope. Result ingestion accepts only the
   latest pending round, so late or replayed results cannot restore acceptance.
   Finish and landing consume freshly reread evidence under that lock.
 - **Human acceptance** (`approve`) records head, actor and reason; it is a
@@ -732,6 +774,9 @@ records the verdict without provider usage or reviewer wall time.
   because anyone may comment. It offers no example verdict, since examples get
   copied back. A round whose own request is not listed yet publishes no second
   one; the wait budget ends it if the request never appears.
+- Focused requests name the comparison commits and overlapping paths. A bot
+  uses the previous public answer in this PR. A private or different PR's
+  report stays private and the bot gets a whole review instead.
 - The request quotes the task descriptions and the brief, because the bot reads
   only this comment and a PR body is the author's summary, not the
   requirements. Approval for publication includes GitHub and the PR's audience.

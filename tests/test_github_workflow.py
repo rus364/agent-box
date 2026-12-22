@@ -601,6 +601,27 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
                 if integrated:
                     self.assertIn("review the complete implementation", reviewer.call_args.args[-1])
 
+    def test_github_checks_carried_review_before_and_after_merge_and_on_retry(self):
+        """A new PR head with a mechanically integrated base needs fresh validation on every landing path."""
+        from unittest.mock import patch
+        from agent_box import git_workflow as gw
+        from workflow_fixtures import BINDING
+        self.config.workflow.review.policy = "always"
+        self.recover_review(integrated=False)
+        source = workflow.read_evidence(self.root, self.parent)["review"]["round"]
+        gw.git(self.root, "switch", "main")
+        self.advance()
+        gw.git(self.root, "switch", "ab/7-parent")
+        gw.git(self.root, "merge", "--no-edit", "main")
+        self.pr["headRefOid"] = self.merged["headRefOid"] = gw.head_sha(self.root)
+        with patch.object(workflow.Binding, "load", return_value=BINDING):
+            inspected = self.run_land(action="inspect")
+            self.assertEqual(inspected["review"]["carried"]["round"], source)
+            self.assertEqual(inspected["blockers"], ["Local validation for the current scope is missing"])
+            self.dispatch(["validate", "7", "--", "true"])
+            self.assertEqual(self.run_land()["state"], "Done")
+            self.assertEqual(self.run_land(merged=True)["state"], "Done")
+
     def test_github_landing_checks_live_pr_fork_before_using_a_final_pass(self):
         """A target that absorbed part of the task changes the reviewed scope without moving its head."""
         from agent_box import git_workflow as gw

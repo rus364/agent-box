@@ -1281,7 +1281,7 @@ def edited_text(contents, old, new):
     return text[:start] + new + text[start + len(old):]
 
 
-PATCH_VIEWS = ("full.diff",)
+PATCH_VIEWS = ("full.diff", "delta.diff")
 
 
 def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *,
@@ -1340,7 +1340,7 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
             raise ValueError
 
     def patch_delivery(directory, selected):
-        raw = os.open("full.diff", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        raw = os.open(leaf, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
         with os.fdopen(raw, "rb") as stream:
             info = os.fstat(raw)
             check_entry(info)
@@ -1662,10 +1662,10 @@ def record_delivery(private, reading, entry, text):
                 and (index == 1 or (private / f"read-page-{index - 1}").exists())
                 and hashlib.sha256(text.encode()).hexdigest() == reading["pages"][index - 1]):
             (private / f"read-page-{index}").touch()
-    elif entry == "changed-paths.txt" or (
+    elif entry == ("delta-paths.txt" if reading.get("focused") else "changed-paths.txt") or (
             entry.startswith(f"{NAV_DIR}/") and NAV_INDEX_PAGE_PATTERN.fullmatch(entry.removeprefix(f"{NAV_DIR}/"))):
         (private / "read-inventory").touch()
-    elif entry in PATCH_VIEWS or (
+    elif entry == ("delta.diff" if reading.get("focused") else "full.diff") or (
             entry.startswith(f"{NAV_DIR}/") and NAV_PATCH_PAGE_PATTERN.fullmatch(entry.removeprefix(f"{NAV_DIR}/"))):
         (private / "read-patch").touch()
 

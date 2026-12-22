@@ -347,11 +347,12 @@ def published_requests(root, task, provider, head, base):
     for path in sorted(rounds.glob("*/handoff.txt")):
         with contextlib.suppress(OSError):
             text = path.read_text()
-            if text.startswith(f"@{provider} review") and head in text and base in text:
+            if (text.startswith(f"@{provider} review") and f"Reviewed-Commit: {head}" in text
+                    and f"Reviewed-Base: {base}" in text):
                 texts.setdefault(text, None)
                 with contextlib.suppress(OSError, ValueError, KeyError):
                     descriptor = json.loads(path.with_name("descriptor.json").read_text())
-                    texts[text] = descriptor["cloud"]["route"]
+                    texts[text] = (descriptor["cloud"]["route"], descriptor.get("focused"))
     return texts
 
 
@@ -382,7 +383,7 @@ def pending_round(root, task, state, fingerprint, provider):
 
 
 def review(root, binding, adapter, config, task, parent, tasks, base, fingerprint, identity,
-           brief, review_context):
+           brief, review_context, *, whole_diff=False):
     """Publish one request per head, then read that head's verdict back.
 
     A timeout returns control to the coordinator, which knows the user's
@@ -427,12 +428,14 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
     with lock(root, "review", task=task.id):
         saved = read_evidence(root, task)
         if saved.get("scope") == fingerprint and saved.get("review", {}).get("round"):
+            if whole_diff and saved["review"].get("focused"):
+                raise AgentBoxError("This head already has a focused verdict. Use --whole-diff with --native or --managed")
             # This scope already has its answer. Asking a bot the same question again
             # is not another review, and re-reading the same comment is not a round.
             return {**review_result(root, binding, adapter, task, config, saved["review"]["round"]),
                     "outcome": "this head already has a recorded verdict; no request published, no round started"}
         return _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity,
-                      brief, review_context, repo, number, pr, head, base_head, settings)
+                      brief, review_context, repo, number, pr, head, base_head, settings, whole_diff)
 
 
 def post_comment(root, repo, number, body):
@@ -444,7 +447,7 @@ def post_comment(root, repo, number, body):
 
 
 def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity, brief,
-           review_context, repo, number, pr, head, base_head, settings):
+           review_context, repo, number, pr, head, base_head, settings, whole_diff):
     """Open or continue the one round this scope's published request belongs to."""
     from .github_workflow import fork_mismatch, pr_fork
     from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, end_unanswered_review, evidence,
@@ -455,6 +458,25 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     comments = paginate(root, repo, f"issues/{number}/comments?per_page=100")
     provider = settings.github_provider
     descriptions = review_descriptions(task, parent, tasks)
+    focus = identity.get("focused")
+    if focus:
+        source = focus["source"]
+        # Never publish a private report. A bot can revisit its own public findings in this PR.
+        if focus["kind"] == "fixes" and source.get("pull_request") != [repo, number]:
+            identity = dict(identity)
+            identity.pop("focused")
+            review_context, focus = "", None
+        else:
+            if focus["kind"] == "fixes":
+                review_context += f" Read the previous findings at {source['answer']}."
+                baseline = source["head"]
+                if source["base_head"] != base_head:
+                    baseline = f"the conflict-free merge of {baseline} with {base_head}"
+                review_context += f" Compare {baseline} to {head}. The whole PR is available for reference."
+            if focus["overlap"]:
+                review_context += (f" Check base changes {source['base_head']}..{base_head} in "
+                                   + json.dumps(focus["overlap"]) + ".")
+            review_context += " If required evidence is unavailable, return INCONCLUSIVE."
     if provider == "codex" and stale_request(comments, provider, head, base_head):
         raise AgentBoxError(
             f"{head[:12]} was already asked about another base, and Codex names only the commit it "
@@ -471,6 +493,8 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                                       request_body(provider, head, base_head, descriptions,
                                                    review_context, brief, config.workflow.languages().engineering)])
     if descriptor is not None:
+        if whole_diff and descriptor.get("focused"):
+            raise AgentBoxError("A focused cloud review is pending. Use --whole-diff with --native or --managed")
         round_id = descriptor["delegation"]
         report, url, note = None, None, None
         repair_started = None
@@ -543,8 +567,10 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     body = (request["body"] if request is not None
             else request_body(provider, head, base_head, descriptions, review_context, brief,
                               config.workflow.languages().engineering))
-    route = (next((value for text, value in published.items() if value is not None and same(body, text)), None)
-             if request is not None else None)
+    route, previous_focus = None, focus
+    if request is not None:  # A handoff alone does not prove that its request was ever posted.
+        route, previous_focus = next((value for text, value in published.items() if value and same(body, text)),
+                                     (None, focus))
     if route is None:
         configured_reviewer(root, settings)
     if request is None and len(body) > COMMENT_LIMIT:
@@ -553,8 +579,10 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
             f"shorten the task descriptions or review this head with workflow review {task.id} --native")
     round_id = secrets.token_urlsafe(18)
     final = final_review_status(settings, evidence(root, task, fingerprint))
+    if request and previous_focus != focus:
+        raise AgentBoxError("This head already has a different cloud review scope. Use --native or --managed")
     budget = start_review(root, binding, task, settings.max_rounds, round_id, fingerprint, "cloud",
-                          settings=settings, final_review=final)
+                          settings=settings, final_review=final, focused=focus)
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
     if route is None:
         route = {"provider": provider, "model": "cloud", "backend": "cloud"}
@@ -572,6 +600,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     if request is None:
         post_comment(root, repo, number, body)
     return {"task": task.id, "round": round_id, "scope": fingerprint, "provider": provider,
+            **({"focused": focus} if focus else {}),
             "pull_request": pr["url"], "requested_head": head, "wait_seconds": settings.wait_seconds,
             "outcome": ("request published; the reviewer answers in the pull request" if request is None
                         else "this head already carries a request; reading its answer"),

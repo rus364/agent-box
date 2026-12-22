@@ -232,7 +232,8 @@ def _external_attributes(root):
     return False
 
 
-def _integration_preview(root, head, base_head):
+@contextmanager
+def _merge_tree(root, head, base_head):
     """Keep Git's synthesized trees private and avoid executing custom drivers."""
     # The scratch repository cannot reproduce merge options or attributes
     # outside the committed trees. In particular, rename detection can turn
@@ -241,16 +242,16 @@ def _integration_preview(root, head, base_head):
                      r"^(merge\.(renames|renamelimit|directoryrenames|renormalize|default|.*\.(driver|recursive))"
                      r"|diff\.(renames|renamelimit)|branch\..*\.mergeoptions)$"], cwd=root)
     if settings.returncode != 1 or any(os.environ.get(key) for key in ("GIT_ATTR_SOURCE", "GIT_CONFIG")):
-        return {"status": "unavailable"}
+        raise AgentBoxError("Cannot safely reproduce Git merge settings or attributes")
     attributes = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes")
     if Path(attributes).exists() or _external_attributes(root):
-        return {"status": "unavailable"}
+        raise AgentBoxError("Cannot safely reproduce Git merge settings or attributes")
     objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
     # Git accepts C-quoted alternate paths, including ones with a colon.
     alternate = '"' + objects.replace("\\", "\\\\").replace('"', '\\"') + '"'
     fmt = git(root, "rev-parse", "--show-object-format")
     if fmt not in {"sha1", "sha256"}:
-        return {"status": "unavailable"}
+        raise AgentBoxError("Cannot safely reproduce Git merge settings or attributes")
     # A bare scratch repository also prevents a newly configured driver
     # from running between the config check and the preview.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -262,12 +263,48 @@ def _integration_preview(root, head, base_head):
             cwd=scratch, env=env, timeout=5, capture_output=True,
         )
         if initialized.returncode:
-            return {"status": "unavailable"}
+            raise AgentBoxError("Cannot safely reproduce Git merge settings or attributes")
         env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alternate
-        result = subprocess.run(
-            ["git", "-c", f"core.attributesFile={os.devnull}", "merge-tree", "--write-tree", "-z", head, base_head],
-            cwd=scratch, env=env, timeout=10, capture_output=True,
-        )
+        env["GIT_DIR"] = scratch
+        result = _run(["git", "-c", f"core.attributesFile={os.devnull}", "merge-tree",
+                       "--write-tree", "-z", head, base_head], cwd=scratch, environ=env, text=False)
+        yield result, env
+
+
+@contextmanager
+def review_comparison(root, reviewed, fork, head, base):
+    """Keep synthetic objects available only while computing the follow-up diff."""
+    if not all(isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
+               for oid in (reviewed, fork, head, base)):
+        raise AgentBoxError("Missing review commit identities")
+    if reviewed == fork or head == base or not _is_ancestor(root, fork, reviewed):
+        raise AgentBoxError("No comparable task history")
+    if base == fork:
+        if not _is_ancestor(root, reviewed, head):
+            raise AgentBoxError("Head no longer descends from the reviewed commit")
+        yield reviewed, None, set(), head == reviewed
+        return
+    if not _is_ancestor(root, fork, base) or not _is_ancestor(root, base, head):
+        raise AgentBoxError("Base moved backwards or history is incomparable")
+    if _is_ancestor(root, reviewed, base):
+        raise AgentBoxError("The base already contains the reviewed work")
+    with _merge_tree(root, reviewed, base) as (result, env):
+        if result.returncode == 1:
+            raise AgentBoxError("Mechanical merge has conflicts")
+        tree = result.stdout.partition(b"\0")[0]
+        if result.returncode or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", tree):
+            raise AgentBoxError("git merge-tree --write-tree unavailable or failed")
+        overlap = set(changed_paths(root, fork, reviewed)).intersection(changed_paths(root, fork, base))
+        baseline = tree.decode("ascii")
+        yield baseline, env, overlap, git(root, "rev-parse", head + "^{tree}") == baseline
+
+
+def _integration_preview(root, head, base_head):
+    with _merge_tree(root, head, base_head) as (result, _):
+        return _preview_status(result)
+
+
+def _preview_status(result):
     tree, _, tail = result.stdout.partition(b"\0")
     if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", tree):
         return {"status": "unavailable"}
@@ -311,7 +348,7 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
     else:
         detail = "No safe integration preview is available"
     message = f"Base {base} at {base_head[:12]} and {branch} at {head[:12]} have diverged. {detail}. "
-    recheck = f"agent-box workflow inspect {task_id}, then validate and review the resulting head."
+    recheck = f"agent-box workflow inspect {task_id}, then validate and follow the reported review requirement."
     if advisory:
         message += "Check the pull request's mergeability and branch protection. If you integrate the base, run " + recheck
     elif worktree is not None:
@@ -334,9 +371,10 @@ def git(root, *args, timeout=30, raw=False, stdout=subprocess.PIPE, environ=None
     return result.stdout if raw or result.stdout is None else result.stdout.strip()
 
 
-def changed_paths(root, *revisions):
+def changed_paths(root, *revisions, environ=None):
     """Policy checks need both sides of renames and the actual filename bytes."""
-    names = git(root, *COMMITTED_DIFF, "--no-renames", "--name-only", "-z", *revisions, "--", raw=True)
+    names = git(root, *COMMITTED_DIFF, "--no-renames", "--name-only", "-z", *revisions, "--",
+                raw=True, environ=environ)
     return [os.fsdecode(name) for name in names.split(b"\0") if name]
 
 
@@ -397,7 +435,7 @@ def private_patch_paths(read, head, blobs, *, span=None):
     """Inspect both ends before a pathspec can turn a rename into an ordinary addition."""
     if not blobs:
         return
-    diff = (*COMMITTED_DIFF, span) if span else (
+    diff = (*COMMITTED_DIFF, *span) if span else (
         "diff-tree", "--root", "--no-commit-id", "-r", "--diff-merges=first-parent",
         "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", "--find-renames", head)
     raw = read(*diff, "--raw", "--no-abbrev", "-z", "--")

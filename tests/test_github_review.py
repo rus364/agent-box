@@ -342,6 +342,27 @@ class CloudReviewTests(LandingCase):
             self.review("--managed")
         self.assertIsNone(self.published())
 
+    def test_follow_up_request_points_at_public_findings_and_the_previous_head(self):
+        """The bot can inspect its public answer and fix range without exposing a private report."""
+        self.commit_action("uses: anthropics/claude-code-action@v1\n" + "# context\n" * 30)
+        self.review()
+        self.comments.append({**self.request_comment(), "body": self.published()})
+        self.answer(CLAUDE_NEEDS_WORK)
+        previous = self.review()
+        original, url = self.head, previous["route"]["answer"]
+        self.commit_action("uses: anthropics/claude-code-action@v1\n" + "# context\n" * 30 + "# fix\n")
+        opened = self.review()
+        self.assertEqual(opened["focused"]["source"]["round"], previous["round"])
+        self.assertIn(original, self.published())
+        self.assertIn(url, self.published())
+        self.comments.append({**self.request_comment(), "body": self.published()})
+        with self.assertRaisesRegex(AgentBoxError, "focused cloud review"):
+            self.review("--whole-diff")
+        self.answer(CLAUDE_PASS)
+        self.assertEqual(self.review()["focused"], opened["focused"])
+        with self.assertRaisesRegex(AgentBoxError, "focused verdict"):
+            self.review("--whole-diff")
+
     def test_claude_answers_in_the_reviewer_form_and_spends_one_round(self):
         """Claude is asked for the canonical answer, so its comment is read as a verdict."""
         self.review()

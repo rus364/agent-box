@@ -1,5 +1,8 @@
 """Economical review: after an applied round, new commits are judged by their delta from its head."""
+import json
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from agent_box import git_workflow as gw
 from agent_box import workflow
@@ -32,17 +35,210 @@ class DeltaReviewTests(WorkflowCase):
     def budget_used(self):
         return workflow.read_review_budget(self.root, BINDING, self.task, 3)["used"]
 
-    def test_integrating_a_new_base_requires_a_fresh_review_even_for_a_small_delta(self):
-        """The earlier round's threshold shortcut covers changes over its original base."""
-        self.reviewed("Verdict: PASS\n\nReviewed.\n")
+    def move_base(self, path="base-only", *, rebase=False):
         branch = gw.current_branch(self.root)
         gw.git(self.root, "switch", "main")
-        self.commit("base-only", 1, "base movement")
+        self.commit(path, 1, "base movement")
         gw.git(self.root, "switch", branch)
+        if rebase:
+            gw.git(self.root, "rebase", "main")
+        else:
+            gw.git(self.root, "merge", "--no-edit", "main")
+
+    def test_clean_merge_and_later_rebase_carry_original_pass_through_local_landing(self):
+        """The accepted tree follows successive base advances, but each integration needs its own validation."""
+        self.config.workflow.merge_mode, self.config.workflow.auto_push = "local", False
+        self.task.description = "## Acceptance\n- [x] requirement"
+        self.config.workflow.review.max_rounds = 1
+        self.run_workflow("validate", "1", "--", "true")
+        original = gw.head_sha(self.root)
+        source = self.reviewed("Verdict: PASS")
+        for rebase in (False, True):
+            self.move_base(rebase=rebase)
+            inspected = self.run_workflow("inspect", "1")
+            review = inspected["review"]
+            self.assertFalse(review["required"])
+            self.assertIsNone(review["delta"])
+            self.assertIsNone(review["independent_verdict"])
+            self.assertEqual((review["carried"]["round"], review["carried"]["head"]), (source, original))
+            self.assertIn(source, review["outcome"])
+            self.assertIsNone(inspected["validation"])
+            self.assertIn("workflow validate 1", inspected["next_step"])
+            self.assertNotIn("review", inspected["next_step"])
+            self.assertEqual(self.run_workflow("review", "1")["carried"], review["carried"])
+            self.assertEqual(self.budget_used(), 1)
+            with self.assertRaisesRegex(AgentBoxError, "validate"):
+                self.run_workflow("finish", "1")
+            self.run_workflow("validate", "1", "--", "true")
+        self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+        self.task.state = "In review"
+        self.assertEqual(self.run_workflow("land", "1", "inspect")["review"]["carried"]["round"], source)
+        self.assertEqual(self.run_workflow("land", "1", "merge")["state"], "Done")
+
+    def test_threshold_carries_only_the_accepted_fix_and_rechecks_policy(self):
+        """The old review covers the small fix only while it still qualifies for the threshold."""
+        source = self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo")
+        self.commit("change.py", 1)
+        self.run_workflow("review", "1")
+        accepted = gw.head_sha(self.root)
+        self.move_base(rebase=True)
+        carried = self.run_workflow("inspect", "1")["review"]["carried"]
+        self.assertEqual((carried["round"], carried["head"], carried["threshold"]), (source, accepted, True))
+        self.config.workflow.review.incremental = "off"
+        self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
+
+    def test_extra_edit_and_retiring_round_both_prevent_carry(self):
+        """Resetting to a mechanical merge after another round opens must not revive the old PASS."""
+        self.reviewed("Verdict: PASS")
+        self.move_base()
+        merged = gw.head_sha(self.root)
+        self.commit("change.py", 1)
+        self.assertIn("Extra edits", " ".join(self.run_workflow("inspect", "1")["review"]["reasons"]))
+        self.assertNotIn("focused", self.native_round())
+        gw.git(self.root, "reset", "--hard", merged)
+        review = self.run_workflow("inspect", "1")["review"]
+        self.assertTrue(review["required"])
+        self.assertIn("retired", " ".join(review["reasons"]))
+        self.assertEqual(self.budget_used(), 1)
+
+    def test_resolved_conflict_never_counts_as_a_mechanical_merge(self):
+        """Even keeping the reviewed file verbatim required a human conflict decision."""
+        self.reviewed("Verdict: PASS")
+        gw.git(self.root, "switch", "main")
+        self.commit("change.py", 1)
+        gw.git(self.root, "switch", "ab/1-task")
+        gw.git(self.root, "merge", "--no-edit", "-Xours", "main")
+        review = self.run_workflow("inspect", "1")["review"]
+        self.assertTrue(review["required"])
+        self.assertIn("conflicts", " ".join(review["reasons"]))
+        self.assertNotIn("focused", self.native_round())
+
+    def test_reverted_base_is_compared_by_net_trees_but_a_rewind_is_not_a_new_base(self):
+        """A revert commit keeps ancestry, while a target reset behind the fork changes the original scope."""
+        self.move_base()
+        self.reviewed("Verdict: PASS")
+        gw.git(self.root, "switch", "main")
+        self.commit("change.py", 1)
+        gw.git(self.root, "revert", "--no-edit", "HEAD")
+        gw.git(self.root, "switch", "ab/1-task")
         gw.git(self.root, "merge", "--no-edit", "main")
-        inspected = self.run_workflow("inspect", "1")["review"]
-        self.assertTrue(inspected["required"])
-        self.assertIsNone(inspected["delta"])
+        self.assertIn("carried", self.run_workflow("inspect", "1")["review"])
+        gw.git(self.root, "branch", "-f", "main", "main~3")
+        review = self.run_workflow("inspect", "1")["review"]
+        self.assertTrue(review["required"])
+        self.assertIn("backwards", " ".join(review["reasons"]))
+
+    def test_overlap_respects_ignores_unless_the_path_is_sensitive(self):
+        """Identical additions still touch the same path even when the new task diff is empty."""
+        self.reviewed("Verdict: PASS")
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "restore", "--source=ab/1-task", "--staged", "--worktree", "change.py")
+        gw.git(self.root, "commit", "-m", "sibling adds the same file")
+        gw.git(self.root, "switch", "ab/1-task")
+        gw.git(self.root, "merge", "--no-edit", "main")
+        self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
+        self.config.workflow.review.ignored_paths = ["change.py"]
+        self.assertIn("carried", self.run_workflow("inspect", "1")["review"])
+        self.config.workflow.review.sensitive_paths = ["change.py"]
+        self.assertEqual(self.native_round()["focused"]["overlap"], ["change.py"])
+
+    def test_git_without_write_tree_requires_a_whole_review(self):
+        """An unsupported plumbing command proves neither conflict freedom nor tree equality."""
+        self.reviewed("Verdict: PASS")
+        self.move_base()
+        run = gw._run
+
+        def old_git(args, *positional, **options):
+            if "merge-tree" in args:
+                return subprocess.CompletedProcess(args, 129, b"", b"unknown option")
+            return run(args, *positional, **options)
+
+        with patch.object(gw, "_run", side_effect=old_git):
+            review = self.run_workflow("inspect", "1")["review"]
+            self.assertTrue(review["required"])
+            self.assertIn("--write-tree", " ".join(review["reasons"]))
+            self.assertNotIn("focused", self.native_round())
+
+    def test_unsafe_merge_configuration_and_expired_or_foreign_results_cannot_carry(self):
+        """No local driver, expired receipt or changed binding may vouch for a new commit."""
+        self.reviewed("Verdict: PASS")
+        self.move_base()
+        gw.git(self.root, "config", "merge.custom.driver", "false")
+        self.assertIn("merge settings", " ".join(self.run_workflow("inspect", "1")["review"]["reasons"]))
+        gw.git(self.root, "config", "--unset", "merge.custom.driver")
+        with patch.object(workflow.review_results, "MAX_AGE", -1):
+            self.assertIn("expired", " ".join(self.run_workflow("inspect", "1")["review"]["reasons"]))
+        with patch.object(workflow.Binding, "load", return_value=workflow.Binding(
+                BINDING.provider, BINDING.server, BINDING.project, recursive=True)):
+            self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
+
+    def test_fix_after_base_move_uses_the_mechanical_baseline_and_carries_findings_in_required_reading(self):
+        """A sibling's work must not hide or inflate a fix, and a focused PASS accepts the whole head."""
+        source = self.reviewed("Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Missing bounds check")
+        self.move_base(rebase=True)
+        self.commit("change.py", 2)
+        self.commit("tests/test_new.py", 150)
+        self.config.workflow.review.max_lines = 1000
+        self.config.workflow.review.max_files = 10
+        self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
+        self.review_brief.write_text("Added a bounds check and a regression test.")
+        opened = self.native_round("--brief", str(self.review_brief))
+        directory = self.delegation_input(opened).parent
+        prompt = (directory / "handoff.txt").read_text()
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(opened["focused"]["source"]["round"], source)
+        self.assertIn("previous-findings.md", [item["name"] for item in manifest["required_reading"]["sources"]])
+        self.assertIn("Missing bounds check", (directory / "previous-findings.md").read_text())
+        self.assertIn("Added a bounds check", prompt)
+        self.assertIn("whether the delta introduces defects", prompt)
+        delta = (directory / "delta.diff").read_text()
+        self.assertIn("test_new.py", delta)
+        self.assertNotIn("base-only", delta)
+        self.assertNotIn("+line 0 299", delta)
+        self.assertIn("+line 0 299", (directory / "full.diff").read_text())
+        self.assertEqual(manifest["navigation"]["files"], 2)
+        result = self.native_result()
+        self.assertEqual(result["focused"], opened["focused"])
+        self.assertEqual(self.run_workflow("review-result", "1")["focused"], opened["focused"])
+        self.assertFalse(directory.exists())
+        self.run_workflow("validate", "1", "--", "true")
+        self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+
+    def test_unreadable_prior_findings_restore_whole_review_without_truncation(self):
+        """An oversized prior report must not block opening a round or silently lose part of a finding."""
+        self.reviewed("Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits\n" + "details " * 1024)
+        self.commit("change.py", 1)
+        with patch.object(workflow, "REVIEW_READING_MAX_BYTES", 4096):
+            opened = self.native_round()
+        self.assertNotIn("focused", opened)
+        self.assertFalse((self.delegation_input(opened).parent / "previous-findings.md").exists())
+
+    def test_accumulated_fixes_restore_whole_review_after_one_third(self):
+        """Each fix alone fits, but measuring from the previous focused round would miss drift."""
+        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits"
+        source = self.reviewed(findings)
+        self.commit("change.py", 60)
+        self.assertEqual(self.native_round()["focused"]["whole_round"], source)
+        self.native_result(findings)
+        self.commit("change.py", 41)
+        self.assertNotIn("focused", self.native_round())
+
+    def test_new_production_path_or_inconclusive_result_restores_whole_review(self):
+        """A patch outside the original task or without actionable findings needs a fresh assessment."""
+        self.reviewed("Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits")
+        self.commit("new.py", 1)
+        self.assertNotIn("focused", self.native_round())
+        self.native_result("Verdict: INCONCLUSIVE")
+        self.commit("change.py", 2)
+        self.assertNotIn("focused", self.native_round())
+
+    def test_explicit_whole_diff_overrides_both_focus_and_the_incremental_exemption(self):
+        """An explicit review should launch even if the two-line fix could finish without it."""
+        self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — Typo")
+        self.commit("change.py", 2)
+        opened = self.native_round("--whole-diff")
+        self.assertNotIn("focused", opened)
+        self.assertNotIn("previous-findings.md", self.delegation_input(opened).read_text())
 
     def test_a_two_line_fix_of_low_findings_is_accepted_by_the_delta_threshold(self):
         """Task 408's case: fixing a LOW finding must not cost a paid round because the whole diff is large."""

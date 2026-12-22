@@ -56,7 +56,7 @@ def operate(args, root, config, adapter, task, *, before_cleanup=None):
 
 
 def _operate(args, root, config, adapter, task, *, before_cleanup=None):
-    from .workflow import (acceptance_reasons, configuration_summary, delta_review, diff_stats,
+    from .workflow import (acceptance_reasons, configuration_summary, review_changes, diff_stats,
                            evidence, integrated_local_evidence, read_evidence,
                            review_reasons, resolve, scope_fingerprint)
 
@@ -106,15 +106,16 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
         saved = evidence(root, task, scope_fingerprint(task_head, fork), previous=saved)
     reasons, tasks = _constraints(adapter, task)
     try:
-        delta = delta_review(root, config, task, tasks, head=task_head, fork=fork or saved.get("base_head"))
-        reasons += acceptance_reasons(root, review, tasks, {**saved, "delta_review": delta}, task_head, fork,
+        changes = review_changes(root, config, task, tasks, saved, head=task_head, fork=fork)
+        reasons += acceptance_reasons(root, review, tasks, {**saved, **changes}, task_head, fork,
                                       task_id=task.id)
         if args.action == "inspect":
             diff_base = fork if publish_diverged else base_head
             files, lines = (diff_stats(root, None, review, span=f"{diff_base}...{task_head}")
                             if gw._merge_base(root, task_head, diff_base) else ([], 0))
             statistics = {"files": len(files), "lines": lines, "reasons": review_reasons(review, tasks, files, lines),
-                          "verdict": saved.get("review", {}).get("verdict"), "delta": delta}
+                          "verdict": saved.get("review", {}).get("verdict"), "delta": changes.get("delta_review"),
+                          "carried": changes.get("carried")}
     except gw.MissingGitObject as exc:
         if args.action != "inspect":
             raise

@@ -77,6 +77,20 @@ class RecordedSourceTests(unittest.TestCase):
                     dict(tool=tool, code="path_outside_scope", path="outside the checkout", message=message)
                     for _ in entries])
 
+    def test_focused_review_requires_the_delta_even_when_the_full_diff_is_read(self):
+        """Only the assigned changes or their navigation pages prove coverage of the focused question."""
+        with tempfile.TemporaryDirectory() as temp:
+            private = Path(temp)
+            pages = list(text_delivery.page_files(private, b"previous findings", 4096))
+            reading = {**text_delivery.required_reads(pages, changes=True), "focused": True}
+            name, data = pages[0]
+            role_tools.record_delivery(private, reading, name, data.decode())
+            for entry in ("changed-paths.txt", "full.diff", "delta-paths.txt"):
+                role_tools.record_delivery(private, reading, entry, "content")
+                self.assertFalse(role_tools.reading_delivered(private, reading))
+            role_tools.record_delivery(private, reading, "delta.diff", "content")
+            self.assertTrue(role_tools.reading_delivered(private, reading))
+
     def test_missing_workflow_page_points_to_grant_without_credit_or_denial(self):
         """Omitting the round directory must allow a retry, and only the real page earns credit."""
         for inside in (False, True):

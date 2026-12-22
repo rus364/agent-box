@@ -287,7 +287,7 @@ def prepare_body(adapter, body):
 
 
 def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, before_cleanup=None):
-    from .workflow import (delta_review, evidence, final_review_status, integrated_parent,
+    from .workflow import (review_changes, evidence, final_review_status, integrated_parent,
                            review_route, save_evidence, scope)
     from .workflow_state import managed_storage_key
     if not (config.credentials.github.token or config.credentials.github.config):
@@ -371,26 +371,27 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
                 f"{pr['headRefOid'][:12]}; another checkout advanced the branch, so reconcile them first")
         merged_identity(pr, info["branch"], info["base"])
         task, tasks, reasons = _landing_tasks(root, adapter, task.id, info, states=("In review", "Done"))
-        saved, delta = {}, None
+        saved, changes = {}, {}
         if task.state != "Done":
             # A merged PR proves integration, not acceptance of the merged head.
             saved = evidence(root, task, scope(root, info["base"]), info["base"])
             saved, fork_reasons = merged_review_evidence(root, task, config.workflow.review, saved, repo, pr)
-            delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
+            changes = review_changes(root, config, task, tasks, saved)
             approved = not staged and human_approval(root, repo, pr)
             reasons += acceptance_blockers(
-                root, config, tasks, pr, {**saved, "delta_review": delta},
+                root, config, tasks, pr, {**saved, **changes},
                 info["base"], approved=approved,
                 integrated=integrated_parent(root, task, parent, info["base"]))
             reasons += fork_reasons
         _current_head(root, pr)
         if args.action == "inspect":
-            final = final_review_status(config.workflow.review, saved)
+            final = final_review_status(config.workflow.review, {**saved, **changes})
             # Inspection reports what is left; completing what GitHub merged, and
             # releasing the branches it used, is the work of `land PARENT merge`.
             return {"pr": pr, "threads": [], "comments": [], "blockers": reasons, "state": task.state,
                     "merge": pr["mergeCommit"],
-                    "review": {"verdict": saved.get("review", {}).get("verdict"), "delta": delta,
+                    "review": {"verdict": saved.get("review", {}).get("verdict"),
+                               "delta": changes.get("delta_review"), "carried": changes.get("carried"),
                                "route": review_route(config, task, parent, final, merged_recovery=staged)},
                     "max_rounds": config.workflow.review.max_rounds,
                     "wait_seconds": config.workflow.review.wait_seconds}
@@ -410,17 +411,18 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
     task, tasks, reasons = _landing_tasks(root, adapter, task.id, info)
     saved = evidence(root, task, scope(root, info["base"]), info["base"])
     _current_head(root, pr)
-    delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
+    changes = review_changes(root, config, task, tasks, saved)
     approved = not staged and human_approval(root, repo, pr)
     reasons += blockers(pr, feedback) + acceptance_blockers(
-        root, config, tasks, pr, {**saved, "delta_review": delta}, info["base"], approved=approved,
+        root, config, tasks, pr, {**saved, **changes}, info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
-    final = final_review_status(config.workflow.review, saved)
+    final = final_review_status(config.workflow.review, {**saved, **changes})
     reasons += staged_fork_blockers(root, repo, pr, config.workflow.review, saved)
     if args.action == "inspect":
         return {"pr": pr, "threads": feedback, "comments": [c for page in comments for c in page],
                 "blockers": reasons,
-                "review": {"verdict": saved.get("review", {}).get("verdict"), "delta": delta,
+                "review": {"verdict": saved.get("review", {}).get("verdict"),
+                           "delta": changes.get("delta_review"), "carried": changes.get("carried"),
                            "route": review_route(config, task, parent, final)},
                 "max_rounds": config.workflow.review.max_rounds,
                 "wait_seconds": config.workflow.review.wait_seconds}
@@ -446,7 +448,7 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
         reasons.append("Code changed during merge; validate and review the current head")
     reasons += blockers(pr, feedback) + acceptance_blockers(
         root, config, tasks, merged,
-        {**current, "delta_review": delta_review(root, config, task, tasks, fork=current.get("base_head"))},
+        {**current, **review_changes(root, config, task, tasks, current)},
         info["base"], approved=approved,
         integrated=integrated_parent(root, task, parent, info["base"]))
     reasons += fork_reasons

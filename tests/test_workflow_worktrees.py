@@ -686,7 +686,10 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.validate(sibling, sibling_root)
         with self.assertRaisesRegex(AgentBoxError, "fresh independent PASS"):
             self.dispatch("finish", sibling.id, cwd=sibling_root)
-        self.assertEqual(self.dispatch("review", sibling.id, "--managed", cwd=sibling_root)["verdict"], "PASS")
+        review = self.dispatch("review", sibling.id, "--managed", cwd=sibling_root)
+        self.assertEqual(review["verdict"], "PASS")
+        self.assertEqual(review["focused"]["kind"], "overlap")
+        self.assertEqual(review["focused"]["overlap"], ["shared.txt"])
         self.assertEqual(self.dispatch("finish", sibling.id, cwd=sibling_root)["state"], "Done")
         self.assertEqual((parent_root / "shared.txt").read_text(),
                          template.replace("top\n", "first\n").replace("bottom\n", "second\n"))
@@ -695,6 +698,27 @@ class ManagedWorktreeTests(unittest.TestCase):
                                  (first_root, gw.branch_name(first)), (sibling_root, gw.branch_name(sibling))):
             self.assertEqual(gw.current_branch(checkout), branch)
             self.assertFalse(gw.worktree_changes(checkout))
+
+    def test_rebased_sibling_needs_new_validation_but_keeps_its_independent_review(self):
+        """The sibling's tree can be proven from its own round while the parent stays checked out."""
+        self.config.workflow.merge_mode = "local"
+        self.use_managed_reviewer(lambda *args, **kwargs: answer())
+        first, second = self.child(), self.child("9", "Sibling")
+        left = Path(self.begin(first.id)["worktree"]["path"])
+        right = Path(self.begin(second.id)["worktree"]["path"])
+        for task, root in ((first, left), (second, right)):
+            self.commit(root, f"{task.id}.py", "independent work")
+            self.validate(task, root)
+            result = self.dispatch("review", task.id, "--managed", cwd=root)
+        self.dispatch("finish", first.id, cwd=left)
+        gw.git(right, "rebase", gw.branch_name(self.parent))
+        inspected = self.dispatch("inspect", second.id, cwd=right)
+        self.assertEqual(inspected["review"]["carried"]["round"], result["round"])
+        self.assertNotIn("review", inspected["next_step"])
+        with self.assertRaisesRegex(AgentBoxError, "validation"):
+            self.dispatch("finish", second.id, cwd=right)
+        self.validate(second, right)
+        self.assertEqual(self.dispatch("finish", second.id, cwd=right)["state"], "Done")
 
     def test_plain_sibling_begins_and_finishes_with_the_parent_checked_out_elsewhere(self):
         """Plain begin can use the parent ref without taking its checkout or creating a worktree."""

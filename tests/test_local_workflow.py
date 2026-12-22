@@ -505,9 +505,12 @@ class LocalLandTests(LandingCase):
 
         self.assertIn(f"?{missing}", gw.git(partial, "rev-list", "--objects", "--missing=print", "HEAD").splitlines())
         self.assertEqual(workflow.diff_stats(partial, "main", self.config.workflow.review), (["change.py"], 1))
+        self.config.workflow.review.policy = "auto"
         self.config.workflow.review.incremental = "LOW"
+        workflow.save_evidence(partial, self.parent, {"review_round": "earlier", "review_base": fork})
         record = {"round": "earlier", "status": "applied", "receipt": "earlier", "changes": [], "reason": ""}
         receipt = {"descriptor": {"task": "7", "delegation": "earlier", "head": reviewed,
+                                  "binding": workflow.review_binding(BINDING), "base_head": fork,
                                   "repository": workflow_state.repository_family_key(partial),
                                   "scope": workflow.scope_fingerprint(reviewed, fork)},
                    "output": {"report": {"verdict": "PASS"}}}

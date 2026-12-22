@@ -164,6 +164,23 @@ class ChildFinishTests(LandingCase):
         self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
         self.assertNotIn("review", workflow.read_evidence(self.root, self.child))
 
+    def test_user_approval_carries_across_a_parent_merge_and_tracker_retry(self):
+        """A retry must prove the original approval and the new validation even after integration."""
+        self.config.workflow.review.policy = "always"
+        approved = self.dispatch(["approve", "8", "--reason", "User accepted child"])
+        gw.git(self.root, "switch", "ab/7-parent")
+        self.commit("sibling.py")
+        gw.git(self.root, "switch", "ab/8-child")
+        gw.git(self.root, "merge", "--no-edit", "ab/7-parent")
+        self.head = gw.head_sha(self.root)
+        review = self.dispatch(["inspect", "8"])["review"]
+        self.assertEqual(review["carried"]["approval"], approved["human_acceptance"]["scope"])
+        self.assertFalse(review["human_accepted"])
+        self.assertEqual(review["budget"]["used"], 0)
+        self.dispatch(["validate", "8", "--", "true"])
+        self.interrupted_finish()
+        self.assertEqual(self.dispatch(["finish", "8"])["state"], "Done")
+
     def test_finishing_a_subtask_discards_its_raw_review_streams(self):
         """Done ends the need to diagnose the subtask's review rounds; an interrupted finish keeps them."""
         from agent_box import review_results

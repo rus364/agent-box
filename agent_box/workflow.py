@@ -436,8 +436,9 @@ def evidence_path(root, task):
     return task_record_path(root, "evidence", f"{ident}.json")
 
 
-# Progress selects the next reviewer after a fix. Approval still belongs to one scope.
-DURABLE_EVIDENCE = ("child_start", "child_begin", "branch_root", "review_progress")
+# Origins identify candidates for comparison. Validation and verdicts stay on their own scope.
+DURABLE_EVIDENCE = ("child_start", "child_begin", "branch_root", "review_progress",
+                    "review_round", "review_base", "approval_origin", "delta_head")
 
 
 def read_evidence(root, task):
@@ -458,6 +459,8 @@ def evidence(root, task, fingerprint, base=None, *, previous=None):
     """
     saved = read_evidence(root, task) if previous is None else dict(previous)
     if saved.get("scope") != fingerprint:
+        if human_accepted(saved):
+            saved["approval_origin"] = saved["human_acceptance"]
         saved = {key: saved[key] for key in DURABLE_EVIDENCE if key in saved}
         saved["scope"] = fingerprint
     if base is not None:
@@ -618,7 +621,7 @@ def review_update_lock(root, task):
 
 
 def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, settings=None, final_review=None,
-                 pending_input=None, replaces_native=None):
+                 pending_input=None, replaces_native=None, focused=None, whole_diff=False):
     """Reserve a round without charging for an answer that might never arrive."""
     with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
@@ -629,16 +632,27 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
         previous_evidence = read_evidence(root, task)
         had_evidence = bool(previous_evidence) or evidence_path(root, task).exists()
         saved = evidence(root, task, fingerprint, previous=previous_evidence)
+        if focused:
+            source = focused["source"]
+            if (("round" in source and source["round"] != saved.get("review_round"))
+                    or ("approval" in source and source["approval"] != saved.get("approval_origin", {}).get("scope"))):
+                raise AgentBoxError("Review source changed before launch. Inspect and retry")
         if final_review:
             stage = final_review["stage"]
             # A native answer can reconcile while a cloud launch holds the execution lock.
-            if (stage == "complete" or backend == "cloud" and stage != "initial"
+            if (stage == "complete" and not whole_diff or backend == "cloud" and stage != "initial"
                     or final_review_status(settings, saved) != final_review):
                 raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
             if final_review["started"]:
-                saved["review_progress"] = stage
+                saved["review_progress"] = "final" if stage == "complete" else stage
         else:
-            saved.pop("human_acceptance", None)
+            if saved.pop("human_acceptance", None) and "base_head" in saved:
+                saved["review_base"] = saved["base_head"]
+        if prior := saved.pop("approval_origin", None):
+            saved["review_base"] = prior.get("base_head")
+        saved.pop("delta_head", None)
+        # Even an unanswered or invalid round must prevent reuse of the previous receipt.
+        saved["review_round"] = round_id
         saved.pop("review", None)
         # Retire the previous verdict before publishing a new round; result ingestion uses
         # this same lock so a late verdict cannot slip between these writes.
@@ -733,6 +747,7 @@ def store_review_result(root, binding, task, descriptor, output, backend):
 
 def result_record(descriptor, receipt):
     return {"round": descriptor["delegation"], "receipt": receipt, "status": "saved",
+            **({"focused": descriptor["focused"]} if "focused" in descriptor else {}),
             "changes": [], "reason": "Provider response saved; applicability not checked"}
 
 
@@ -769,7 +784,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
         lookup = round_id or (pending if not any(item["round"] == pending for item in records) else None)
         found = None
         if record is None or (round_id is None and lookup):
-            identity = [binding.provider, server_identity(binding.server), binding.project, binding.recursive]
+            identity = review_binding(binding)
             found = review_results.find(WORKFLOW_STATE, root, identity, task.id, lookup)
         if found:
             receipt, value, path = found
@@ -794,8 +809,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
         else:
             raise AgentBoxError("No saved review result for this round")
         descriptor, output = value["descriptor"], value["output"]
-        if (descriptor["task"] != task.id or descriptor["delegation"] != record["round"]
-                or descriptor["repository"] != repository_family_key(root)):
+        if not matches_round(root, binding, task, record["round"], descriptor):
             raise AgentBoxError("Review result identity differs from its reserved round")
         report_pages = None
         if value.get("backend") == "managed":
@@ -906,13 +920,16 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             accepted = {"verdict": output["report"]["verdict"], **{key: output[key] for key in (
                                 "route", "failures") if key in output},
                                 **({"configured_native": True} if descriptor.get("native") else {}),
-                                "result": record["receipt"]["id"], "round": record["round"]}
+                                "result": record["receipt"]["id"], "round": record["round"],
+                                **({"focused": descriptor["focused"]} if "focused" in descriptor else {})}
                             progress = review_progress(config.workflow.review, saved, descriptor, accepted)
                             # If the evidence write succeeded before a state-write failure,
                             # retry finalizes that transaction without applying it twice.
                             if saved.get("review") != accepted or saved.get("review_progress") != progress:
                                 if not config.workflow.review.final_review or config.workflow.review.policy == "off":
                                     saved.pop("human_acceptance", None)
+                                    saved.pop("approval_origin", None)
+                                saved["review_base"] = saved["base_head"]
                                 saved["review"] = accepted
                                 if progress is not None:
                                     saved["review_progress"] = progress
@@ -995,6 +1012,7 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
         coverage_info = {"reported": False, "warning": "Reviewer did not include a Coverage: disclosure"}
     result = {"task": task.id, "round": record["round"], "scope": descriptor["scope"],
               "verdict": output["report"]["verdict"],
+              **({"focused": descriptor["focused"]} if "focused" in descriptor else {}),
               "findings": {severity: count for severity in reversed(SEVERITIES)
                            if (count := sum(item["severity"] == severity for item in findings))},
               **({"coverage": coverage_info} if cov or not descriptor.get("cloud") else {}),
@@ -1101,7 +1119,7 @@ def final_review_status(review, saved):
     verdict = saved.get("review", {})
     passed = verdict.get("verdict") == "PASS"
     matched = same_reviewer(final, verdict.get("route", {}), configured_native=verdict.get("configured_native") is True)
-    if passed and matched:
+    if passed and matched or saved.get("carried", {}).get("round"):
         stage = "complete"
     elif passed or matched:
         stage = "final"
@@ -1134,48 +1152,192 @@ def review_reasons(config, tasks, files, lines):
     return reasons
 
 
-def delta_review(root, config, task, tasks, *, fork, head=None):
-    """Whether commits after this task's latest applied round need another one, judged on their delta.
-
-    Only the task's own rounds count, so a parent's first review is always of its
-    whole diff and a subtask's reviewed head never shortens it. The delta runs
-    from the reviewed head, not from a head accepted this way, so small steps add
-    up; `head` names the commit to judge when it is no longer the checkout's own.
-    None means the whole diff decides: the setting is off, the latest round
-    is unapplied, inconclusive or has a finding above the level, its receipt is
-    gone, the reviewed base changed, or history no longer descends from it.
-    """
-    review = config.workflow.review
-    if review.incremental == "off" or review.final_review:
-        return None
-    binding = Binding.session(root) or Binding.load(root)
-    try:
-        records = read_review_state(root, binding, task).get("results", [])
-        if not records or records[-1]["status"] != "applied":
-            return None
-        value, _ = review_results.read(WORKFLOW_STATE, root, records[-1]["receipt"])
-    except (AgentBoxError, OSError, ValueError):
-        return None
+def applied_round(root, binding, task, record):
+    """Only a sealed, live receipt in this project's applied index can shorten a review."""
+    if record["status"] != "applied":
+        raise AgentBoxError("Previous review was not applied")
+    value, _ = review_results.read(WORKFLOW_STATE, root, record["receipt"])
     descriptor = value["descriptor"]
-    if (descriptor.get("task") != task.id or descriptor.get("delegation") != records[-1]["round"]
-            or descriptor.get("repository") != repository_family_key(root)):
+    if (not matches_round(root, binding, task, record["round"], descriptor)
+            or not descriptor.get("base_head")
+            or descriptor.get("scope") != scope_fingerprint(descriptor.get("head"), descriptor["base_head"])):
+        raise AgentBoxError("Previous review identity or scope differs")
+    return descriptor, value["output"]
+
+
+def delta_review(root, review, tasks, descriptor, report, fork, head):
+    """The incremental threshold always starts at the reviewed head, even after small accepted steps."""
+    if review.incremental == "off" or review.final_review or descriptor["base_head"] != fork:
         return None
-    report, reviewed = value["output"]["report"], descriptor.get("head")
+    reviewed = descriptor["head"]
     ceiling = SEVERITIES.index(review.incremental)
     if report["verdict"] == "NEEDS_WORK":
         if not report["findings"] or any(SEVERITIES.index(item["severity"]) > ceiling for item in report["findings"]):
             return None
     elif report["verdict"] != "PASS":
         return None
-    head = head or gw.head_sha(root)
-    if (not isinstance(reviewed, str) or not re.fullmatch(r"[0-9a-f]{40,64}", reviewed)
-            or not fork or descriptor.get("scope") != scope_fingerprint(reviewed, fork)
-            or reviewed == head or not gw._is_ancestor(root, reviewed, head)):
+    if (reviewed == head or not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
+                                    for oid in (reviewed, head)) or not gw._is_ancestor(root, reviewed, head)):
         return None
     files, lines = diff_stats(root, None, review, span=f"{reviewed}..{head}")
-    return {"round": records[-1]["round"], "verdict": report["verdict"],
+    return {"round": descriptor["delegation"], "verdict": report["verdict"],
             "reviewed_head": reviewed, "head": head, "files": len(files), "lines": lines,
             "reasons": review_reasons(review, tasks, files, lines)}
+
+
+def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, prepare=False):
+    """Derive exceptions from original evidence under today's policy. Never save the outcome as a verdict."""
+    review = config.workflow.review
+    head, fork = head or saved.get("head"), fork or saved.get("base_head")
+    round_id, approval = saved.get("review_round"), saved.get("approval_origin")
+    if (not head or not fork or head == fork or not (round_id or approval)
+            or review.policy == "off" or human_accepted(saved)):
+        return {}
+    moved = (approval or {}).get("base_head", saved.get("review_base")) not in (None, fork)
+    if not moved and not prepare and (review.incremental == "off" or review.final_review):
+        return {}
+
+    def unavailable(reason):
+        return {"carry_reason": reason} if moved else {}
+
+    try:
+        binding = Binding.session(root) or Binding.load(root)
+        approved_overlap = None
+        if approval:
+            if (not approval.get("actor") or not approval.get("reason")
+                    or approval["binding"] != review_binding(binding) or approval["task"] != task.id
+                    or approval["repository"] != repository_family_key(root)
+                    or approval["scope"] != scope_fingerprint(approval["head"], approval["base_head"])):
+                return unavailable("Approval belongs to a different project or scope")
+            if approval["base_head"] != fork:
+                comparison = compare_review(root, review, approval, head, fork, {"approval": approval["scope"]},
+                                            prepare=prepare and bool(round_id))
+                if "focus" not in comparison:
+                    return comparison
+                # Approval alone cannot turn a task's first review into an interaction-only review.
+                approved_overlap = comparison
+            elif saved.get("review_base") != fork:
+                return {}
+        if not round_id:
+            return {}
+        records = read_review_state(root, binding, task).get("results", [])
+        if not records or records[-1]["round"] != round_id:
+            return unavailable("A later round retired acceptance")
+        descriptor, output = applied_round(root, binding, task, records[-1])
+        report = output["report"]
+        if approved_overlap:
+            if report["verdict"] == "INCONCLUSIVE":
+                return unavailable("Previous review was inconclusive")
+            approved_overlap["focus"]["whole_round"] = descriptor.get("focused", {}).get("whole_round", round_id)
+            return approved_overlap
+        if descriptor["base_head"] == fork:
+            delta = delta_review(root, review, tasks, descriptor, report, fork, head)
+            if not prepare or delta and not delta["reasons"]:
+                return {"delta_review": delta}
+        else:
+            delta = None
+        origin = {"round": round_id}
+        if descriptor["base_head"] != fork and (prior := saved.get("delta_head")):
+            # A threshold exemption can disappear when the policy, paths or labels change.
+            threshold = delta_review(root, review, tasks, descriptor, report, descriptor["base_head"], prior)
+            if threshold and not threshold["reasons"]:
+                return compare_review(root, review, {**descriptor, "head": prior}, head, fork,
+                                      {**origin, "threshold": True}, prepare=prepare)
+        if report["verdict"] == "PASS":
+            if descriptor["base_head"] == fork:
+                return {"delta_review": delta}
+            if review.final_review and not same_reviewer(review.final_reviewer, output["route"],
+                                                        configured_native=bool(descriptor.get("native"))):
+                return {"carry_reason": "The configured final reviewer has not passed this work"}
+            return compare_review(root, review, descriptor, head, fork, origin, prepare=prepare)
+        if report["verdict"] != "NEEDS_WORK" or not report["findings"] or not report.get("text"):
+            return unavailable("Previous review was inconclusive")
+        required = unavailable("Previous review requested fixes")
+        if not prepare:
+            return required
+        whole = descriptor
+        if focused := descriptor.get("focused"):
+            anchor = next((item for item in records if item["round"] == focused.get("whole_round")), None)
+            if not anchor:
+                return required
+            whole, _ = applied_round(root, binding, task, anchor)
+        if whole.get("focused") or not within_review_scope(root, whole, head, fork):
+            return required
+        if cloud := descriptor.get("cloud"):
+            origin["pull_request"] = [cloud["repo"], cloud["number"]]
+            origin["answer"] = output["route"]["answer"]
+        return required | compare_review(root, review, descriptor, head, fork, origin, prepare=True,
+                                         findings=report["text"], whole_round=whole["delegation"])
+    except gw.MissingGitObject as exc:
+        if moved:
+            return unavailable(str(exc))
+        raise
+    except (AgentBoxError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        return unavailable(str(exc) if isinstance(exc, AgentBoxError) else "Cannot compare previous review")
+
+
+def compare_review(root, review, source, head, fork, origin, *, prepare, findings=None, whole_round=None):
+    reviewed, old_base = source["head"], source["base_head"]
+    with gw.review_comparison(root, reviewed, old_base, head, fork) as (baseline, _, shared, exact):
+        overlap = sorted(path for path in shared if not ignored_path(review, path))
+        origin = {**origin, "head": reviewed, "base_head": old_base}
+        if findings is None:
+            if not exact:
+                return {"carry_reason": "Extra edits differ from the conflict-free merge"}
+            if not overlap:
+                return {"carried": origin}
+        changes = {}
+        if overlap:
+            changes["carry_reason"] = "Overlapping paths require interaction review: " + ", ".join(
+                ascii(path) for path in overlap[:10])
+        if prepare:
+            # Oversized or non-UTF-8 path lists cannot safely travel in the handoff metadata.
+            if len(json.dumps(overlap).encode()) > REVIEW_HANDOFF_MAX_BYTES // 2:
+                return changes
+            for path in overlap:
+                path.encode("utf-8")
+            anchor = whole_round or source.get("focused", {}).get("whole_round", origin.get("round"))
+            changes["focus"] = {"source": origin, "baseline": baseline, "whole_round": anchor,
+                                "kind": "fixes" if findings else "overlap", "overlap": overlap}
+            changes["findings"] = findings
+        return changes
+
+
+def within_review_scope(root, whole, head, fork):
+    """Compare net production changes to the last whole round. New tests may accompany a small fix."""
+    def sizes(left, right, env=None):
+        fields = gw.git(root, *gw.COMMITTED_DIFF, "--no-renames", "--numstat", "-z", left, right,
+                        "--", raw=True, environ=env)
+        result = {}
+        for field in fields.split(b"\0"):
+            if not field:
+                continue
+            added, removed, raw = field.split(b"\t", 2)
+            path = os.fsdecode(raw)
+            if ({"tests", "test"} & set(path.split("/")[:-1]) or Path(path).name.startswith("test_")
+                    or path.endswith(("_test.py", "_test.go", ".test.js", ".test.ts"))):
+                continue
+            result[path] = int(added) + int(removed) if added != b"-" else None
+        return result
+
+    start, base = whole["head"], whole["base_head"]
+    with gw.review_comparison(root, start, base, head, fork) as (baseline, env, _, _):
+        original, cumulative = sizes(base, start), sizes(baseline, head, env)
+    return (cumulative.keys() <= original.keys() and None not in cumulative.values()
+            and sum(cumulative.values()) * 3 <= sum(size or 0 for size in original.values()))
+
+
+def ignored_path(review, path):
+    return (any(path_matches(path, pattern) for pattern in review.ignored_paths)
+            and not any(path_matches(path, pattern) for pattern in review.sensitive_paths))
+
+
+def carry_outcome(source):
+    if "approval" in source:
+        label = "user approval " + source["approval"]
+    else:
+        label = ("delta threshold of " if source.get("threshold") else "") + "round " + source["round"]
+    return f"Acceptance carried from {label} without a new PASS or attempt"
 
 
 def delta_accepted(saved):
@@ -1232,15 +1394,20 @@ def review_blockers(config, tasks, files, lines, saved, *, integrated=False):
     head, the diff describes no work, so nothing but a PASS or the user's own
     acceptance can cover what was actually implemented.
     """
+    if not integrated and saved.get("carried"):
+        return []
     reasons = review_reasons(config, tasks, files, lines)
+    if reason := saved.get("carry_reason"):
+        reasons.append("Acceptance not carried: " + reason)
     if integrated:
         reasons.append("already integrated scope requires acceptance of the original work")
     if final := final_review_status(config, saved):
         if human_accepted(saved) or final["stage"] == "complete" or not (reasons or final["started"]):
             return []
+        detail = ["Acceptance not carried: " + reason] if reason else []
         if final["stage"] == "final":
-            return ["This head requires a PASS from the configured final reviewer"]
-        return ["This head requires review followed by a PASS from the configured final reviewer"]
+            return ["This head requires a PASS from the configured final reviewer", *detail]
+        return ["This head requires review followed by a PASS from the configured final reviewer", *detail]
     if (not reasons or saved.get("review", {}).get("verdict") == "PASS" or human_accepted(saved)
             or (delta_accepted(saved) and not integrated)):
         return []
@@ -1270,8 +1437,8 @@ def acceptance_reasons(root, review, tasks, saved, head, base_head=None, *, task
             return [f"No acceptance is recorded for head {head[:12]}. " + recovery]
         # Git still names the original diff here, so the usual triggers can say
         # what this head is missing instead of only that nothing accepted it.
-        saved, accepted, fork = {key: saved[key] for key in ("delta_review", "review_progress")
-                                 if key in saved}, head, base_head
+        saved, accepted, fork = {key: saved[key] for key in (
+            "delta_review", "review_progress", "carried", "carry_reason") if key in saved}, head, base_head
     reasons = []
     if saved.get("validation", {}).get("exit") != 0:
         reasons.append("Local validation for this head is missing. " + recovery)
@@ -1534,7 +1701,7 @@ def recorded_step(task, parent, config, saved, blockers, *, no_work, merged_reco
         return f"Commit the implementation with ab-work, then validate it with {validate}"
     needs_validation = saved.get("validation", {}).get("exit") != 0
     final = final_review_status(config.workflow.review, saved)
-    cloud = (not merged_recovery and not (final and human_accepted(saved))
+    cloud = (not merged_recovery and not saved.get("carried") and not (final and human_accepted(saved))
              and cloud_opening_round(config, task, parent, final))
     if blockers and pending_round:
         # Relaunching review on any route, including a cloud request after a native
@@ -1764,6 +1931,8 @@ def _inspect(root, binding, adapter, task, config, authors):
     if review_state.get("results"):
         latest = review_state["results"][-1]
         review["last_result"] = {key: latest[key] for key in ("round", "status", "changes", "reason")}
+        if latest.get("focused"):
+            review["last_result"]["focused"] = latest["focused"]
         review["result_command"] = f"agent-box workflow review-result {task.id} --round={latest['round']}"
     if status := managed_round_status(root, task, review_state):
         review["pending_round"] = {"round": review_state["pending"], "backend": "managed", "status": status}
@@ -1832,7 +2001,8 @@ def _inspect(root, binding, adapter, task, config, authors):
         fingerprint = scope(root, base)
         saved = evidence(root, task, fingerprint, base)
         files, lines = diff_stats(root, base, config.workflow.review)
-        delta = delta_review(root, config, task, tasks, fork=saved.get("base_head"))
+        saved.update(review_changes(root, config, task, tasks, saved))
+        delta = saved.get("delta_review")
     except gw.MissingGitObject as exc:
         result["acceptance"] = {"available": False, "reasons": [str(exc)]}
         review["reasons"] = [str(exc)]
@@ -1848,14 +2018,17 @@ def _inspect(root, binding, adapter, task, config, authors):
     integrated = integrated_review_scope(task, parent, saved, final)
     if integrated:
         reasons.append("already integrated scope requires acceptance of the original work")
-    accepted = bool(reasons) and not integrated and delta_accepted({"delta_review": delta})
+    if reason := saved.get("carry_reason"):
+        reasons.append("Acceptance not carried: " + reason)
+    accepted = bool(reasons) and not integrated and delta_accepted(saved)
     review.update(files=len(files), lines=lines, required=bool(reasons) and not accepted, reasons=reasons,
                   independent_verdict=saved.get("review", {}).get("verdict"),
                   human_accepted=human_accepted(saved), delta=delta)
     if accepted:
         review["outcome"] = f"accepted by the delta threshold of round {delta['round']}; not a PASS"
-    blockers = review_blockers(config.workflow.review, tasks, files, lines,
-                               {**saved, "delta_review": delta}, integrated=integrated)
+    if carried := saved.get("carried"):
+        review.update(required=False, carried=carried, outcome=carry_outcome(carried))
+    blockers = review_blockers(config.workflow.review, tasks, files, lines, saved, integrated=integrated)
     if final:
         review["final_review"] = final
         review["required"] = bool(blockers)
@@ -1879,6 +2052,16 @@ def _inspect(root, binding, adapter, task, config, authors):
     return result
 
 
+def review_binding(binding):
+    return [binding.provider, server_identity(binding.server), binding.project, binding.recursive]
+
+
+def matches_round(root, binding, task, round_id, descriptor):
+    return (isinstance(descriptor, dict) and descriptor.get("task") == task.id
+            and descriptor.get("delegation") == round_id and descriptor.get("binding") == review_binding(binding)
+            and descriptor.get("repository") == repository_family_key(root))
+
+
 def delegation_identity(root, binding):
     """Bind the review to the Git family, branch and tracker project.
 
@@ -1891,8 +2074,7 @@ def delegation_identity(root, binding):
     """
     return {"repository": repository_family_key(root), "branch": gw.current_branch(root),
             "head": gw.head_sha(root),
-            "binding": [binding.provider, server_identity(binding.server),
-                        binding.project, binding.recursive]}
+            "binding": review_binding(binding)}
 
 
 def review_descriptor(identity, task, fingerprint, round_id, final_review=None):
@@ -2387,6 +2569,7 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
             value = json.loads(data)
             boundaries = value["boundaries"]
             if (boundaries["head_commit"] != descriptor["head"]
+                    or boundaries.get("focused") != descriptor.get("focused")
                     or scope_fingerprint(boundaries["head_commit"], boundaries["base_commit"]) != descriptor["scope"]):
                 raise AgentBoxError("Review evidence describes a different committed scope")
             sources = [(item["path"], item["sha256"]) for item in value["artifacts"].values()]
@@ -2403,7 +2586,10 @@ def read_delegation_input(root, descriptor, *, required_reads=None):
             verify_review_navigation(path, value, recorded.parent)
             if required_reads is not None:
                 from . import text_delivery
-                changed = value["artifacts"]["full.diff"]["sha256"] != hashlib.sha256(b"").hexdigest()
+                patch = "delta.diff" if boundaries.get("focused") else "full.diff"
+                changed = value["artifacts"][patch]["sha256"] != hashlib.sha256(b"").hexdigest()
+                if patch == "delta.diff":
+                    required_reads["focused"] = True
                 required_reads.update(text_delivery.required_reads(pages, changes=changed))
                 required_reads["nav_checksums_sha256"] = value["navigation"]["checksums_sha256"]
                 required_reads["nav_scope"] = f"{boundaries['base_commit']}...{boundaries['head_commit']}"
@@ -2417,6 +2603,20 @@ def _write_review_artifact(path, data):
     return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
 
 
+def focused_question(focus):
+    parts = ["Focused review. Judge only the following changes and their effects."]
+    if focus["kind"] == "fixes":
+        parts.append("Check each previous finding against the coordinator's answers and the code. "
+                     "Determine whether the fixes resolve it and whether the delta introduces defects.")
+    if focus["overlap"]:
+        parts.append("Judge how the base changes interact with the task in each overlapping file.")
+    return " ".join([*parts, "Trace affected callers and tests. A PASS covers this head."])
+
+
+class FindingsTooLarge(AgentBoxError):
+    """An unusable prior report must not prevent a whole-diff review."""
+
+
 def write_review_evidence(root, task_id, delegation, boundaries,
                           descriptions, author_report, recorded_validation, *, config=None):
     """Materialize one round without retiring evidence another reviewer may be reading."""
@@ -2426,24 +2626,37 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     check_input_directory(path)
     project = Path(root).resolve()
     private = private_inputs(project, config)
-    diff = gw.COMMITTED_DIFF
-    span = boundaries["diff_range"]
+    focus = boundaries.get("focused")
+    head = boundaries["head_commit"]
     from .paths import MCODE_PROFILES_HOME, folded_path, private_entry
-    if MCODE_PROFILES_HOME.is_relative_to(project) or any(project in location.parents for location in private):
-        # Capture both sides of renames, including removed credentials.
-        # Filtering a patch would falsely present it as a complete review.
-        folded = set(map(folded_path, private))
-        for name in gw.changed_paths(root, span):
-            if private_entry(project / name, folded, MCODE_PROFILES_HOME):
-                raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
+    folded = set(map(folded_path, private))
+    protected = MCODE_PROFILES_HOME.is_relative_to(project) or any(project in p.parents for p in private)
+    if protected:
+        # After a rebase, the previous head may no longer be reachable from project refs.
+        heads = {head, focus["source"]["head"]} if focus else {head}
+
         def read(*args):
             return gw.git(root, *args, raw=True)
 
-        head = boundaries["head_commit"]
-        specs = list(gw.private_specs(project, private, MCODE_PROFILES_HOME, read, head))
-        blobs = gw.private_blobs(read, head, specs)
-        if any(gw.private_patch_paths(read, head, blobs, span=span)):
-            raise AgentBoxError("Review changes reuse private integration content. Keep credential files out of the review diff.")
+        specs = list(gw.private_specs(project, private, MCODE_PROFILES_HOME, read, *heads))
+        blobs = set().union(*(gw.private_blobs(read, commit, specs) for commit in heads))
+
+    def write_patch(name, span, *, env=None, paths=()):
+        def raw(*args, stdout=subprocess.PIPE):
+            return gw.git(root, *args, raw=True, stdout=stdout, environ=env)
+
+        if protected:
+            # Check both sides before restricting paths. A rename can expose deleted credentials.
+            if any(private_entry(project / name, folded, MCODE_PROFILES_HOME)
+                   for name in gw.changed_paths(root, *span, environ=env)):
+                raise AgentBoxError("Review changes touch a private integration path. Keep credential files out of the review diff.")
+            if any(gw.private_patch_paths(raw, head, blobs, span=span)):
+                raise AgentBoxError("Review changes reuse private integration content. Keep credential files out of the review diff.")
+        args = (*span, "--", *(f":(top,literal){item}" for item in paths))
+        written.add(name)
+        atomic_write_file(path / name, lambda stream: raw(*gw.COMMITTED_DIFF, *args, stdout=stream), 0o400)
+        return raw(*gw.COMMITTED_DIFF, "--name-status", *args)
+
     try:
         path.mkdir(mode=0o700, parents=True)
     except OSError as exc:
@@ -2454,23 +2667,39 @@ def write_review_evidence(root, task_id, delegation, boundaries,
     try:
         # Git's quoted names keep the inventory usable in text-only tools,
         # including rounds whose patch cannot be indexed.
-        patch_path = path / "full.diff"
-        written.add(patch_path.name)
-        atomic_write_file(patch_path, lambda stream: gw.git(root, *diff, span, "--", raw=True, stdout=stream), 0o400)
+        primary = "full.diff"
+        inventory = write_patch(primary, (boundaries["diff_range"],))
         contents = {
             **{name: value.encode() for name, value in descriptions.items()},
-            "changed-paths.txt": gw.git(root, *diff, "--name-status", span, "--", raw=True),
+            "changed-paths.txt": inventory,
             "recorded-validation.json": (json.dumps(recorded_validation, ensure_ascii=False, indent=2) + "\n").encode(),
             **({"author-report.md": author_report.encode()} if author_report else {}),
         }
+        if focus:
+            primary = "delta.diff"
+            source, base = focus["source"], boundaries["base_commit"]
+            if focus["overlap"]:
+                overlap_patch = primary if focus["kind"] == "overlap" else "base-overlap.diff"
+                inventory = write_patch(overlap_patch, (source["base_head"], base), paths=focus["overlap"])
+            if focus["kind"] == "fixes":
+                with gw.review_comparison(root, source["head"], source["base_head"], head, base) as comparison:
+                    baseline, env, _, _ = comparison
+                    if baseline != focus["baseline"]:
+                        raise AgentBoxError("Review baseline changed before dispatch")
+                    inventory = write_patch(primary, (baseline, head), env=env)
+            contents["delta-paths.txt"] = inventory
         written.add(NAV_DIR)
-        patch_sha256, nav_metadata = build_review_navigation(path, patch_path, contents["changed-paths.txt"], boundaries)
+        patch_sha256, nav_metadata = build_review_navigation(path, path / primary, inventory, boundaries)
         instructions = repository_instruction_evidence(root, reading=True, private=private)
         instruction_files = [(name, name if name in INSTRUCTION_FILES else f"instruction-{index}.md", value)
                              for index, (name, value) in enumerate(instructions)]
         manifest = {"boundaries": boundaries, "artifacts": {
-            "full.diff": {"path": str(patch_path), "sha256": patch_sha256},
+            primary: {"path": str(path / primary), "sha256": patch_sha256},
         }, "navigation": nav_metadata, "repository_instructions": []}
+        for name in (written & {"full.diff", "base-overlap.diff"}) - {primary}:
+            with (path / name).open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            manifest["artifacts"][name] = {"path": str(path / name), "sha256": digest}
         for name, data in contents.items():
             written.add(name)
             manifest["artifacts"][name] = _write_review_artifact(path / name, data)
@@ -2484,6 +2713,8 @@ def write_review_evidence(root, task_id, delegation, boundaries,
                    {"name": "recorded-validation.json", "path": str(path / "recorded-validation.json")}]
         raw, pages = required_reading(path, sources)
         if len(raw) > REVIEW_READING_MAX_BYTES:
+            if "previous-findings.md" in descriptions:
+                raise FindingsTooLarge()
             raise reading_refusal(len(raw))
         for name, content in pages:
             written.add(name)
@@ -2552,7 +2783,7 @@ def check_required_reading(directory, manifest, recorded_directory):
 
 
 def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, delegation, language="", *,
-                     text_settings, text_config=None):
+                     text_settings, text_config=None, focus=None, findings=None):
     """Compose the same neutral, complete review input for native and managed runs.
 
     Keep the original evidence/descriptor lifecycle while delivering one canonical
@@ -2562,8 +2793,13 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     diff_range = f"{base_commit}...{head}"
     boundaries = {"base_branch": base, "base_commit": base_commit,
                   "head_commit": head, "diff_range": diff_range}
+    descriptions = review_descriptions(task, parent, tasks)
+    if focus:
+        boundaries["focused"] = focus
+        if findings:
+            descriptions["previous-findings.md"] = findings
     evidence_path, manifest_sha256 = write_review_evidence(
-        root, task.id, delegation, boundaries, review_descriptions(task, parent, tasks), brief,
+        root, task.id, delegation, boundaries, descriptions, brief,
         saved.get("validation"), config=text_config)
     try:
         return _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language,
@@ -2592,13 +2828,26 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
                                     for name in INSTRUCTION_FILES if (Path(root) / name).is_symlink()],
         "scope_note": review_context.strip() or None,
     }
+    focus = boundaries.get("focused")
+    question = "Judge afresh without prior findings or verdicts. "
+    originals = "Hashed originals for verification are outside nav/ (full.diff, changed-paths.txt)."
+    if focus:
+        question = "Follow scope_note. Treat previous findings and the brief as claims to verify. "
+        originals = ("Navigation covers delta.diff and delta-paths.txt. Use full.diff and changed-paths.txt "
+                     "for reference only. ")
+        if focus["kind"] == "fixes":
+            originals += "The delta starts at the previous head merged mechanically with the current base. "
+            if focus["overlap"]:
+                originals += "Also read base-overlap.diff for the base changes in overlapping files."
+        else:
+            originals += "The delta shows the base changes in overlapping files. Check the combined code at head."
     prompt = (
         "If mcp__scope__inspect_path is available, your ONLY tools are mcp__scope__inspect_path and "
         "mcp__scope__history. Do not use built-ins. After a request hint or CLI refusal, correct the scoped read. "
         "Ignore the CLI working directory. List the project with inspect_path(entry='.'). "
         "Use project-relative source paths like 'src/main.py' and absolute paths only for supplied evidence. "
         "To read a recorded file use history(entry='src/main.py'). For a directory use inspect_path.\n"
-        "Judge afresh without prior findings or verdicts. Read all supplied text and required_reading "
+        f"{question}Read all supplied text and required_reading "
         "(related tasks, instructions with imports, recorded validation). Start at required_reading.path. "
         "Read one page per call in order through END OF TEXT. With inspect_path pass only entry for each required page. "
         "Resolve sibling names in the same directory. "
@@ -2614,7 +2863,7 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         "Check for gaps and confirm --- END PAGE (lines 1..N) --- followed by Next: or END OF. "
         "Follow sibling file/hunk links in nav/ (fNNNN-pNNNNNN.txt, fNNNN-hNNNNNN.txt) "
         "or sections-000001.txt / patch-NNNNNN.txt when indexed is false. "
-        "Hashed originals for verification are outside nav/ (full.diff, changed-paths.txt).\n"
+        f"{originals}\n"
         "For nonempty changes, read the inventory or index and relevant patch pages before PASS or NEEDS_WORK. "
         "Read changed lines and applicable binary, mode and path changes. "
         "Split rows use line:offset+\\t to continue and line:offset\\t to end. Offsets count display bytes. "
@@ -2623,7 +2872,7 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         "Resume at the first missing physical line with a narrower slice "
         "(start/limit in inspect_path, offset/limit in Read). "
         "If recovery fails, return INCONCLUSIVE with the unresolved page and line range.\n"
-        "Keep every changed path in scope, including renames. Read deleted code in the patch. "
+        "Check every path in the assigned patch, including renames. Read deleted code in the patch. "
         "Inspect relevant source and tests. If the checkout differs, inspect source at the recorded head. "
         "For permitted native Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
         "You work read-only and the test suite cannot be run from this round. "
@@ -2977,12 +3226,14 @@ def parser():
             cmd.add_argument("--brief", required=name == "delegate", help=(
                 "UTF-8 English assignment: goal, scope, relevant paths, decisions and limitations. Keep briefs outside the working tree"
                 if name == "delegate" else
-                "Optional UTF-8 English note on what the tracker lacks: risks and validation limits. Keep it outside the working tree"))
+                "Optional UTF-8 English note covering risks, validation limits and answers to prior findings. Keep it outside the working tree"))
         if name in ("inspect", "review"):
             cmd.add_argument("--author", nargs="+", metavar="VENDOR", help=(
                 "Vendors that wrote the reviewed code: codex, claude, mcode, agy, freehand, an agents.external_apis name, or unknown. "
                 "Prefix external API names matching CLI names or unknown with @. Required with workflow.review.other_vendor_first to order reviewer candidates"))
         if name == "review":
+            cmd.add_argument("--whole-diff", action="store_true",
+                             help="Request a whole-diff round even after fixes or a carried acceptance")
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument("--native", action="store_true",
                               help="Open a round and print the input message for a fresh native reviewer")
@@ -3199,15 +3450,14 @@ def _finish(root, config, adapter, task_id, *, binding=None):
         saved = evidence(root, task, scope(root, base), base)
         if saved.get("validation", {}).get("exit") != 0:
             raise AgentBoxError(f"Run agent-box workflow validate {shlex.quote(task.id)} -- COMMAND ARGS before completion")
+        saved.update(review_changes(root, config, task, tasks, saved))
         final = final_review_status(config.workflow.review, saved)
-        route = (base == info["base"] and not (final and human_accepted(saved))
+        route = (base == info["base"] and not saved.get("carried") and not (final and human_accepted(saved))
                  and cloud_opening_round(config, task, parent, final))
         # The opening bot needs a PR. A local final round can gate this transition.
         if not route:
             files, lines = diff_stats(root, base, config.workflow.review)
-            reasons = review_blockers(config.workflow.review, tasks, files, lines,
-                                      {**saved, "delta_review": delta_review(
-                                          root, config, task, tasks, fork=saved.get("base_head"))},
+            reasons = review_blockers(config.workflow.review, tasks, files, lines, saved,
                                       integrated=integrated_parent(root, task, parent, base))
             if reasons:
                 raise AgentBoxError("; ".join(reasons))
@@ -3239,15 +3489,13 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     staged = review.final_review and review.policy != "off"
     saved = observe_child_head(root, task, head)
     no_work = unmoved_child(saved, head, parent.id)
-    delta = delta_review(root, config, task, tasks, head=head,
-                         fork=saved.get("base_head") if integrated else base_head)
     if integrated:
         # The parent already contains this head, so Git no longer knows where the
         # child left it; the acceptance recorded for that exact commit still does.
         if staged:
             saved = integrated_local_evidence(root, task, base, head, saved)
-        reasons = acceptance_reasons(root, review, tasks,
-                                     {**saved, "delta_review": delta}, head, task_id=task.id, no_work=no_work)
+        saved.update(review_changes(root, config, task, tasks, saved, head=head))
+        reasons = acceptance_reasons(root, review, tasks, saved, head, task_id=task.id, no_work=no_work)
         if reasons:
             raise AgentBoxError("Cannot finish integrated child: " + "; ".join(reasons))
     else:
@@ -3255,8 +3503,9 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
             raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before validating and finishing the child")
         saved = (evidence(root, task, scope_fingerprint(head, base_head)) if staged
                  else evidence(root, task, scope(root, base), base))
-        reasons = acceptance_reasons(root, review, tasks,
-                                     {**saved, "delta_review": delta}, head, base_head, task_id=task.id, no_work=no_work)
+        changes = review_changes(root, config, task, tasks, saved, head=head, fork=base_head)
+        reasons = acceptance_reasons(root, review, tasks, {**saved, **changes}, head, base_head,
+                                     task_id=task.id, no_work=no_work)
         if reasons:
             raise AgentBoxError("; ".join(reasons))
         save_evidence(root, task, saved)
@@ -3759,21 +4008,36 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         raise AgentBoxError("--round identifies a native round with --result or a fallback with --managed")
     files, lines = diff_stats(root, base, config.workflow.review)
     settings = config.workflow.review
-    saved = evidence(root, task, fingerprint, base)
+    with review_update_lock(root, task):
+        saved = evidence(root, task, fingerprint, base)
+        if not saved.get("base_head"):
+            raise AgentBoxError("Code or base changed before review. Inspect and retry")
+        changes = {} if args.whole_diff else review_changes(root, config, task, tasks, saved, prepare=True)
+        if carried := changes.get("carried"):
+            return {"task": task.id, "scope": fingerprint, "carried": carried, "outcome": carry_outcome(carried),
+                    "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
+        if delta_accepted(changes):
+            delta = changes["delta_review"]
+            saved["delta_head"] = saved["head"]
+            save_evidence(root, task, saved)
+            return {"task": task.id, "scope": fingerprint, "delta": delta,
+                    "outcome": f"accepted by the delta threshold of round {delta['round']}; not a PASS, no round started",
+                    "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
     final = final_review_status(settings, saved)
-    if final and final["stage"] == "complete":
+    if final and final["stage"] == "complete" and not args.whole_diff:
         return {"task": task.id, "scope": fingerprint, **saved["review"], "final_review": final,
                 "outcome": "This scope already has a final reviewer PASS; no round started",
                 "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
-    final_reviewer = final["reviewer"] if final and final["stage"] == "final" else None
-    required = review_required(settings, tasks, files, lines) or bool(final and final["started"])
+    final_reviewer = final["reviewer"] if final and final["stage"] != "initial" else None
+    required = (review_required(settings, tasks, files, lines) or bool(final and final["started"])
+                or settings.policy != "off" and (args.whole_diff or changes.get("carry_reason")))
     review_context = ""
     integrated = integrated_review_scope(task, parent, saved, final)
-    if required and not integrated and delta_accepted(
-            {"delta_review": (delta := delta_review(root, config, task, tasks, fork=gw.base_commit(root, base)))}):
-        return {"task": task.id, "scope": fingerprint, "delta": delta,
-                "outcome": f"accepted by the delta threshold of round {delta['round']}; not a PASS, no round started",
-                "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}
+    identity = {**identity, "base_head": saved["base_head"]}
+    focus = changes.get("focus")
+    if focus:
+        identity["focused"] = focus
+        review_context = focused_question(focus)
     if integrated:
         required = required or config.workflow.review.policy != "off"
         review_context = ("The task head is already included in the resolved base. The base diff "
@@ -3795,10 +4059,21 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     tier = config.workflow.effective_tier(task.tier)
     round_id = secrets.token_urlsafe(18)
 
-    def prepare_local_handoff(saved):
-        prompt = reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, round_id,
-                                  config.workflow.languages().engineering,
-                                  text_settings=config.workflow, text_config=config)
+    def prepare_local_handoff(saved, descriptor):
+        nonlocal focus
+
+        def render(context):
+            return reviewer_handoff(root, base, task, parent, tasks, brief, saved, context, round_id,
+                                    config.workflow.languages().engineering,
+                                    text_settings=config.workflow, text_config=config,
+                                    focus=focus, findings=changes.get("findings"))
+
+        try:
+            prompt = render(review_context)
+        except FindingsTooLarge:
+            focus = None
+            descriptor.pop("focused")
+            prompt = render("")
         handoff, _ = json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])
         return prompt, handoff["manifest"]["sha256"]
 
@@ -3820,13 +4095,15 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
 
     def open_native(route, expected, unpinned_profile=None):
         retry_options = ["--brief", args.brief] if args.brief else []
+        if args.whole_diff:
+            retry_options.append("--whole-diff")
         managed_retry = route["managed"] + " " + shlex.join([*retry_options, "--managed"]) if expected else None
         with lock(root, "review", task=task.id):
             saved = round_evidence()
             require_review_budget(task, read_review_budget(root, binding, task, limit))
             prepare(config)
-            prompt, manifest_sha256 = prepare_local_handoff(saved)
             descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
+            prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
             try:
                 if expected:
                     descriptor["native"] = {**expected, "managed": managed_retry}
@@ -3836,7 +4113,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 # The reviewer reads these pages before the protected round accepts its answer.
                 artifact = publish(prompt, config, protected=True)
                 budget = start_review(root, binding, task, limit, round_id, fingerprint, "native",
-                                      settings=settings, final_review=final, pending_input=descriptor["input"])
+                                      settings=settings, final_review=final, pending_input=descriptor["input"],
+                                      focused=focus, whole_diff=args.whole_diff)
             except BaseException:
                 with contextlib.suppress(AgentBoxError, OSError):
                     if "input" in descriptor:
@@ -3850,6 +4128,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                          if expected and expected["profile"] == PROJECT_REVIEWER_PROFILE else None)
         return {"task": task.id, "round": round_id, "scope": fingerprint, "review_budget": budget,
                 "launch": "native", "route": route,
+                **({"focused": focus} if focus else {}),
                 **({"final_review": final} if final else {}),
                 "message": bootstrap("reviewer", artifact), "input": artifact,
                 **({"profile": profile} if profile else {}),
@@ -3894,11 +4173,13 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         prepare(config)
         from .github_review import review as in_pull_request
         result = in_pull_request(root, binding, adapter, config, task, parent, tasks, base, fingerprint,
-                                 identity, brief, review_context)
+                                 identity, brief, review_context, whole_diff=args.whole_diff)
         if result.get("fallback") == "local":
             # Approval belongs to the coordinator. Explicit local flags prevent another bot poll.
             _, models = config.workflow.models_for("reviewer", tier)
             command = ["agent-box", "workflow", "review", task.id, "--managed" if models else "--native"]
+            if args.whole_diff:
+                command.append("--whole-diff")
             if args.brief:
                 command.extend(["--brief", args.brief])
             if models and args.author:
@@ -3960,7 +4241,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         with lock(root, "review", task=task.id) as review_fds:
             saved = round_evidence()
             prepare(config)
-            prompt, manifest_sha256 = prepare_local_handoff(saved)
+            prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
             required_reads = {}
             assignment = {"review_head": saved["head"], "required_reads": required_reads}
             managed_prompt(config.workflow, selected, "reviewer", root, prompt, assignment=assignment)
@@ -3974,7 +4255,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                              label="Review required reading", max_bytes=PAGE_BYTES + METADATA_BYTES)
             start_review(root, binding, task, limit, round_id, fingerprint, "managed",
                          settings=settings, final_review=final, pending_input=descriptor["input"],
-                         replaces_native=args.round)
+                         replaces_native=args.round, focused=focus, whole_diff=args.whole_diff)
             try:
                 completed(execute(config.workflow, selected, "reviewer", root, prompt,
                         assignment=assignment, work_fds=review_fds,
@@ -4020,10 +4301,7 @@ def pending_native_round(root, binding, task, requested):
         descriptor = json.loads((location / "descriptor.json").read_text())
     except (OSError, ValueError) as exc:
         raise AgentBoxError(f"Cannot read the native round: {exc}") from exc
-    if (not isinstance(descriptor, dict) or descriptor.get("task") != task.id
-            or descriptor.get("delegation") != round_id or descriptor.get("repository") != repository_family_key(root)
-            or descriptor.get("binding") != [binding.provider, server_identity(binding.server),
-                                             binding.project, binding.recursive]):
+    if not matches_round(root, binding, task, round_id, descriptor):
         raise AgentBoxError("Native review descriptor differs from the pending round")
     return descriptor, state.get("pending_input")
 
@@ -4159,7 +4437,7 @@ def _start(args, root, binding, config, adapter, task):
         return result
 
 
-def _approve(root, config, adapter, task_id, reason):
+def _approve(root, binding, config, adapter, task_id, reason):
     if not reason.strip():
         raise AgentBoxError("Human acceptance requires a non-empty reason from the user")
     with (lock(root, "review-budget", task=task_id),
@@ -4169,7 +4447,7 @@ def _approve(root, config, adapter, task_id, reason):
         branch = current.get("branch") or info["branch"]
         if gw.current_branch(root) != branch:
             raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before recording human acceptance")
-        # The user accepts what is committed now; a later commit or base move retires it.
+        # Bind the approval to this project even after the evidence file is re-keyed.
         require_current_task_base(root, config, task, parent, info, current)
         base = review_base(root, config, task, parent, info, base)
         fingerprint = scope(root, base)
@@ -4181,8 +4459,10 @@ def _approve(root, config, adapter, task_id, reason):
         saved = evidence(root, task, fingerprint, base)
         if saved.get("validation", {}).get("exit") != 0:
             raise AgentBoxError("Successful validation for this exact scope is required before human acceptance")
-        saved["human_acceptance"] = {"scope": fingerprint, "head": gw.head_sha(root),
-                                     "actor": str(adapter.identity()["id"]), "reason": reason.strip()}
+        saved.pop("approval_origin", None)
+        saved["human_acceptance"] = {"scope": fingerprint, "head": saved["head"], "base_head": saved["base_head"],
+                                     "binding": review_binding(binding), "repository": repository_family_key(root),
+                                     "task": task.id, "actor": str(adapter.identity()["id"]), "reason": reason.strip()}
         save_evidence(root, task, saved)
     return {"task": task.id, "human_acceptance": saved["human_acceptance"]}
 
@@ -4296,7 +4576,7 @@ def _dispatch(args, *, resolved_binding=None):
         with task_lock(root, task.id, "approve"):
             checkout = task_checkout(root, task)
             with checkout_context(checkout):
-                result = _approve(checkout, config, adapter, task.id, args.reason)
+                result = _approve(checkout, binding, config, adapter, task.id, args.reason)
         return report_checkout(result, checkout, invocation)
     raise AgentBoxError("Unknown workflow command")
 
@@ -4310,6 +4590,8 @@ def _task_command(args, root, binding, config, adapter, task):
                     native=args.native, managed=args.managed, result_file=args.result, reconcile_file=args.reconcile,
                     provider=args.provider)
     if args.command == "review" and args.result is not None:
+        if args.whole_diff:
+            raise AgentBoxError("--whole-diff selects the review scope at launch, not with --result")
         # Recording needs no clean scope: application reports a dirty tree or wrong branch as blocked.
         return native_result(args, root, binding, adapter, config, task)
     if args.command == "review-budget":
@@ -4363,6 +4645,9 @@ def _task_command(args, root, binding, config, adapter, task):
                 observe_child_head(root, task, gw.head_sha(root))
             saved = evidence(root, task, fingerprint, base)
             saved["validation"] = {"command": command, "exit": 0}
+            if (saved.get("review_base") == saved.get("base_head")
+                    and delta_accepted(review_changes(root, config, task, tasks, saved))):
+                saved["delta_head"] = saved["head"]
             save_evidence(root, task, saved)
         if changes:
             warning = ("Validation left untracked files. Preserve or remove the output before review or finish. "

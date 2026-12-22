@@ -2,6 +2,12 @@
 
 ## 0.5.2
 
+- Review acceptance can carry over a proven clean merge or rebase onto a newer
+  base. Validate the new head and follow `workflow inspect`. Overlapping files
+  and small fixes after findings get focused reviews, including final review.
+  Use `workflow review TASK --whole-diff` for a fresh whole round. Earlier
+  receipts without a recorded fork cannot shorten a review.
+
 - With Git worktrees enabled, coordinators now work on unblocked tasks in
   parallel by default. **Workflow → Parallel tasks** (`workflow.parallel_tasks`,
   default 3) sets how many. It is advice and never blocks a command. Inspecting

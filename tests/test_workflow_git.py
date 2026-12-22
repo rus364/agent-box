@@ -9,7 +9,7 @@ from agent_box.tracker.core import Task
 
 class WorkflowGitTests(unittest.TestCase):
     def test_scope_follows_code_and_base_not_requirements(self):
-        """A card edit keeps acceptance; a commit or a moved base is new code to validate and review."""
+        """Changing the head or fork requires fresh validation even when review can carry over."""
         from agent_box.workflow import scope
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -220,8 +220,9 @@ With unknown history, the commands report the two
 heads so you can check the tracker relationship and diff.
 
 **Acceptance belongs to the code.** Validation, review and your explicit
-approval are recorded for the exact head and base commits. A new commit or a
-moved base retires them; editing the task description does not. Put every
+approval name the head and base commits. A new scope needs fresh validation.
+Inspect checks whether [review can carry over](#base-moves-and-fixes).
+Editing the task description changes no code evidence. Put every
 decision that matters into the task description, because that is what the
 reviewer reads — never comments or conversation.
 
@@ -788,6 +789,38 @@ Plan sync matches both names of a moved file.
 The same policy applies to subtasks and to the parent's complete diff.
 SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 
+### Base moves and fixes
+
+If a sibling lands first, merge or rebase the parent in your subtask
+checkout. For a parent task, integrate the current default branch there.
+Run `agent-box workflow inspect TASK` and validate the resulting head.
+When the tree matches Git's clean merge and neither side changed the same
+file, `review.carried` identifies the original round or user approval.
+This includes threshold acceptance. No new round or attempt is needed.
+Every later move is compared to the original acceptance.
+
+An overlap after applying `ignored_paths` needs a focused interaction review.
+Conflicts, extra edits, retired acceptance or a comparison Git cannot prove
+need review. Check `review.reasons` and follow `next_step` before retrying
+finish or landing. A GitHub approval still requires the exact PR head.
+
+The first review covers the whole task. After NEEDS_WORK, put your answer
+to each finding in the English `--brief FILE`. The next required review
+normally covers the findings, the fix and its effects. A base move is factored
+out of the delta. A focused result names its source under `focused`, and
+its PASS covers the new head. The full patch stays available for reference.
+On GitHub, the bot uses the previous public answer in the same PR. Private
+reports stay local.
+
+Use `agent-box workflow review TASK --whole-diff` to request a whole round.
+This also overrides an incremental exemption. If a focused PR request already
+exists on this head, add `--managed` or `--native` for a local whole review.
+INCONCLUSIVE, an unusable source, a new production path or cumulative edits
+over one third of the last whole round's changed lines restore whole review.
+Tests stay in the patch but do not count toward these limits. See the
+[design notes](../design/workflow.md#review-rounds) for the measurement and
+Git checks.
+
 ### Final reviewer
 
 In the global configuration, open **Workflow → Review** and turn on **Final
@@ -801,10 +834,9 @@ while using the saved final reviewer.
 Every required review starts with ordinary routing and fallbacks. A PASS by
 another reviewer advances the task to the final reviewer. If the final
 reviewer answers during ordinary routing, its result already counts as the
-final round. A final reviewer that requests changes reviews the entire
-updated diff after fixes. Only its PASS on the current head and base satisfies
-the review requirement. An explicit human approval still applies to its
-recorded scope. Both stages share the same verdict and failure budgets.
+final round. The selected reviewer's PASS is required unless you explicitly
+approve the work. The same carry and focus rules apply to that reviewer.
+Both stages share the same verdict and failure budgets.
 Incremental acceptance is disabled while final review is enabled.
 Local landing and subtask integration fast-forward from the exact validated
 base. If the base ref moves, validate and review the current scope as required.
@@ -898,7 +930,7 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   is *accepted by the delta threshold* — enough to finish, never a PASS.
 - **Your approval.** Instead of a required review you may accept the current
   head yourself: `agent-box workflow approve TASK --reason TEXT`. It needs
-  successful validation of that head and is retired by the next commit.
+  successful validation and can carry over a proven base move.
 - **Open checklist items.** An item only you can close, such as a check that
   cannot run in a container, never blocks a round or a subtask's finish; it
   blocks only landing.
@@ -1184,8 +1216,8 @@ path. The preview can be unavailable when Git reports external attributes,
 custom merge settings, or missing objects. Integrate the current base on the
 task worktree and resolve conflicts there. If a sibling's finish moves the
 parent and blocks your subtask, merge or rebase the parent in your subtask
-worktree. The previous acceptance expires when the scope changes. Inspect again,
-validate and review the new scope, then retry finish or land. Check the parent
+worktree. Inspect again, validate the new scope and follow the
+[review decision](#base-moves-and-fixes) before retrying finish or land. Check the parent
 against its own base when you return to it.
 
 Parent resume, return from a child, and both parent inspect commands warn
@@ -1361,14 +1393,15 @@ No role receives a diff in its initial assignment. Reviewers get the reviewed
 task's description, commit boundaries, a compact Git change summary and a
 hash-bound evidence manifest; only these and the author notes count toward the
 limit. Related descriptions (`parent.md` or every `subtask-N.md`), repository
-instructions with their imports and recorded validation form one exact required
-reading in 4 KiB pages beside the round's evidence, so a parent's review does not
-grow its assignment with each subtask. The reviewer reads every page in order
+instructions with their imports, recorded validation and any previous findings
+form one exact required reading in 4 KiB pages beside the round's evidence, so a
+parent's review does not grow its assignment with each subtask. The reviewer reads every page in order
 through its end marker before a verdict; workflow rebuilds the pages from the
 round's hashed files and refuses changed or missing pages before a managed launch
 and when a result is recorded. Required reading has a fixed 262,144-byte bound
-that `text_max_bytes` does not change; above it the round refuses before it is
-reserved and the user decides how to reduce the scope.
+that `text_max_bytes` does not change. If adding prior findings exceeds the
+bound, workflow prepares a whole round. If the whole round exceeds it too,
+the round stops before reservation and the user decides how to reduce the scope.
 
 If the head has no recorded validation when the round opens,
 `recorded-validation.json` contains `null`. Reviewers list missing validation
@@ -1399,7 +1432,8 @@ patches and patches with unmatched headers, list every path across
 section or hunk headers are recognized, `sections-000001.txt` links directly
 to those positions. The inventory keeps both sides of renames. The exact
 `full.diff` and `changed-paths.txt` originals stay outside `nav/` as hashed
-verification artifacts. For nonempty changes, read the inventory and relevant
+verification artifacts. Focused rounds navigate `delta.diff` and
+`delta-paths.txt` instead. For nonempty changes, read the assigned inventory and relevant
 patch content before `PASS` or `NEEDS_WORK`, including changed lines and
 metadata where applicable.
 
@@ -1579,8 +1613,8 @@ If untracked files block a plain resume, preserve them or use
 `workflow resume TASK --worktree` with worktrees enabled and the task branch free.
 Resume claims the task through the normal begin path. A task deliberately
 deferred to Backlog first needs your decision to return it to Ready. Read
-its journal and run `workflow inspect` afterwards. Review and validation evidence
-remains valid only for its recorded scope. Handle any returned plan sync request.
+its journal and run `workflow inspect` afterwards. Follow the reported
+validation and review requirements. Handle any returned plan sync request.
 
 ## When something goes wrong
 

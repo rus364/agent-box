@@ -1774,8 +1774,8 @@ class ReviewWorkflowTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "fresh independent PASS"):
             self.run_workflow("finish", "1")
 
-    def test_native_and_managed_rounds_share_one_neutral_complete_handoff(self):
-        """A post-fix verdict gets the updated diff, not the first review's story."""
+    def test_native_and_managed_whole_rounds_share_one_neutral_complete_handoff(self):
+        """An explicit fresh review must expose the full patch without earlier findings."""
         self.task.description = (
             "## Goal\nCurrent goal.\n\n## Context\nPrevious verdict found an obsolete problem.\n\n"
             "## Acceptance\n- [ ] Current behavior works.\n")
@@ -1797,7 +1797,7 @@ class ReviewWorkflowTests(WorkflowCase):
         (self.root / "change.py").write_text("value = 2\n")
         gw.git(self.root, "add", ".")
         gw.git(self.root, "commit", "-m", "fix review finding")
-        second = self.native_round("--brief", str(self.review_brief))
+        second = self.native_round("--whole-diff", "--brief", str(self.review_brief))
         self.assertNotEqual(first["scope"], second["scope"])
         prompt = self.delegation_input(second).read_text()
         payload = payload_of(prompt)
@@ -2430,6 +2430,32 @@ class FinalReviewTests(WorkflowCase):
     def fix(self):
         (self.root / "work.py").write_text("value = 2\n")
         gw.git(self.root, "commit", "-am", "fix finding")
+
+    def test_final_reviewer_focuses_on_its_fixes_and_its_pass_carries_only_for_that_candidate(self):
+        """A small correction stays with the final reviewer and a replacement must make its own decision."""
+        (self.root / "work.py").write_text("value = 1\n" + "# context\n" * 30)
+        gw.git(self.root, "commit", "-am", "add context")
+        findings = answer("Verdict: NEEDS_WORK\n- [HIGH] work.py:1 — Wrong value\n")
+        reports = iter([answer(), findings, answer()])
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: next(reports))):
+            self.run_workflow("review", "1", "--managed")
+            previous = self.run_workflow("review", "1", "--managed")
+            (self.root / "work.py").write_text("value = 2\n" + "# context\n" * 30)
+            gw.git(self.root, "commit", "-am", "fix value")
+            passed = self.run_workflow("review", "1", "--managed")
+        self.assertEqual(passed["focused"]["source"]["round"], previous["round"])
+        self.assertEqual(passed["final_review"]["stage"], "complete")
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "base moved")
+        gw.git(self.root, "switch", "ab/1-task")
+        gw.git(self.root, "merge", "--no-edit", "main")
+        review = self.run_workflow("inspect", "1")["review"]
+        self.assertEqual(review["carried"]["round"], passed["round"])
+        self.assertEqual(review["final_review"]["stage"], "complete")
+        settings = self.config.workflow.review
+        settings.final_reviewer = settings.models[0].copy()
+        self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
 
     def test_initial_needs_work_identifies_the_reviewer_who_answered(self):
         """An initial verdict and the final candidate at launch carry different identities."""
