@@ -2281,7 +2281,6 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
             return scoped
 
 
-@cancellable()
 def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None,
             on_sync_checkpoint=None, work_fds=()):
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
@@ -4679,12 +4678,14 @@ TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "v
 
 
 def dispatch(args):
-    try:
-        result = _dispatch(args)
-    except _TaskAlias as alias:
-        canonical = argparse.Namespace(**{**vars(args), "task": alias.task_id})
-        result = _dispatch(canonical, resolved_binding=alias.binding)
-        result = {**result, "resolved_from": args.task, "canonical_id": alias.task_id}
+    # From the first provider probe on, a stop must prevent the paid launch.
+    with cancellable() if args.command in ("delegate", "review", "sync") else contextlib.nullcontext():
+        try:
+            result = _dispatch(args)
+        except _TaskAlias as alias:
+            canonical = argparse.Namespace(**{**vars(args), "task": alias.task_id})
+            result = _dispatch(canonical, resolved_binding=alias.binding)
+            result = {**result, "resolved_from": args.task, "canonical_id": alias.task_id}
     if args.command == "delegate" and args.native and args.write_path:
         warning = "Using managed execution to enforce --write-path despite --native"
     elif (args.command in ("delegate", "review", "sync") and args.provider and not args.native

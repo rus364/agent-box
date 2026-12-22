@@ -1004,9 +1004,10 @@ their imports from its selected commit. Local changes, deletions and ignored
 files have no effect. A missing import in the commit still blocks dispatch.
 Sync can run alongside work on another task in the same checkout. A managed
 run keeps reading its recorded commit even if another commit lands. For
-native sync, submit `--result FILE` from a checkout at the dispatch head or
-the recorded commit. If the checkout moved, verify the affected tasks and
-journals and use `workflow sync TASK --reconcile FILE` to record recovery.
+native sync, `--result FILE` needs the dispatch head or the recorded commit in
+the task's own checkout, or in the current one when the task has none. If that
+checkout moved, verify the affected tasks and journals and use
+`workflow sync TASK --reconcile FILE` to record recovery.
 A disabled automatic event leaves its request on file without blocking work.
 A run reports
 `UPDATED`, `UNCHANGED`, `BLOCKED` (a decision is needed) or `ERROR`.

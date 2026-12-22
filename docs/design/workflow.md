@@ -306,8 +306,8 @@ A pending write blocks another dispatch, and a confirmed write still prevents
 automatic replay after a later failure.
 If the launcher dies before checking, missing receipts prove nothing.
 A pending Plan sync receipt still guards replay once
-the lock is free. Submit the original native answer with `--result` from a
-checkout still at its dispatch head or at the recorded commit. Otherwise,
+the lock is free. Submit the original native answer with `--result` while the
+task's checkout is still at its dispatch head or the recorded commit. Otherwise,
 verify the affected tracker text and record recovery with `--reconcile`.
 
 ## Plan sync

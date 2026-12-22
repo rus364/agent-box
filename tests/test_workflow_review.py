@@ -2234,6 +2234,16 @@ class ReviewWorkflowTests(WorkflowCase):
             with self.assertRaisesRegex(AgentBoxError, "abandoned"):
                 self.run_workflow("review-result", "1")
 
+    def test_a_stop_during_the_provider_probe_prevents_the_launch(self):
+        """A background shell ignores SIGINT, so an unguarded probe would continue into a paid review."""
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        with patch.object(workflow, "preflight", side_effect=lambda *_: signal.raise_signal(signal.SIGINT)), \
+                patch.object(workflow, "run") as run, self.assertRaises(KeyboardInterrupt):
+            self.run_workflow("review", "1", "--managed")
+        run.assert_not_called()
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task) or {})
+
     def test_interrupt_between_launches_also_abandons_the_round(self):
         """Ctrl+C outside the provider's signal guard still ends a live dispatch."""
         with patch.object(workflow, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
