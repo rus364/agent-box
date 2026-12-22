@@ -43,6 +43,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         adapter.resolve.side_effect = lambda ident, *_args, **_kwargs: adapter.get(ident)
         adapter.identity.return_value = {"id": 1}
         adapter.update.side_effect = self.update
+        adapter.subtree.return_value = [BINDING.project]
         adapter.set_state.side_effect = lambda task, state: self.update(task, {"state": state})
         self.binding_patch = patch.object(Binding, "load", return_value=BINDING)
         for setting in (
@@ -1740,13 +1741,15 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.dispatch("begin", child.id, "--worktree", "--resume")
                 self.assertEqual((child.state, child.assignees), ("In progress", ["1"]))
 
-    def test_subtasks_of_another_repository_are_not_offered(self):
-        """GitHub returns foreign subissues without a project and refuses to claim them."""
-        foreign = self.child()
-        foreign.project = ""
+    def test_subtasks_outside_the_binding_are_not_offered(self):
+        """Foreign GitHub subissues have no project and other projects stay readable, but neither can be claimed."""
+        self.child().project = ""
+        self.child("10", "Elsewhere").project = "99"
         own = self.child("9", "Own")
         self.config.workflow.worktrees = True
         self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [own.id])
+        self.parent.project = "99"
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [])
 
     def finish_child_with_blocked_sibling(self):
         child, sibling = self.child(), self.child("9", "Sibling")

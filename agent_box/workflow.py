@@ -315,7 +315,7 @@ def tree(adapter, task):
     return sorted(tasks, key=lambda task: task.id)
 
 
-def parallel_work(root, config, adapter, root_id, tasks=None):
+def parallel_work(root, binding, config, adapter, root_id, tasks=None):
     """Subtasks below ``root_id`` in progress and ready to start, as advice for the coordinator.
 
     Callers have already done their own work, so a tracker failure is reported
@@ -330,12 +330,14 @@ def parallel_work(root, config, adapter, root_id, tasks=None):
         def lookup(ident):
             return known[ident] if ident in known else get(ident)
 
-        # Another repository's issue has no project here, and the adapter refuses to claim it.
-        subtasks = [task for task in known.values() if task.id != root_id and task.project]
+        # Tasks outside the binding stay readable, but the adapter refuses to claim them.
+        bound = set(adapter.subtree(binding.project, binding.recursive))
+        subtasks = [task for task in known.values() if task.id != root_id and task.project in bound]
         active = [task.id for task in subtasks if task.state == "In progress"]
         startable, resumable = [], []
         # Begin also enters the root task, which must have left Backlog and not be Done.
-        if root_task(known[root_id], lookup).state in ("Ready", "In progress"):
+        top = root_task(known[root_id], lookup)
+        if top.project in bound and top.state in ("Ready", "In progress"):
             for task in ready_tasks(subtasks, lookup, str(adapter.identity()["id"])):
                 # Deferred work left a branch. Its state decides how to continue, so the hint
                 # sends the coordinator to inspect instead of naming a command that may refuse.
@@ -1785,7 +1787,7 @@ def _inspect(root, binding, adapter, task, config, authors):
     from .external_config import model_warnings
     result["warnings"] = model_warnings(config)
     if config.workflow.worktrees and task.children:
-        result["parallel"] = parallel_work(root, config, adapter, task.id, tasks)
+        result["parallel"] = parallel_work(root, binding, config, adapter, task.id, tasks)
     if advisory:
         result["warnings"].append(advisory)
     if change and not task_base_blocks(config, task, parent):
@@ -3145,7 +3147,7 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             _schedule_after(root, binding, adapter, config, task, result, retry=True)
             if config.workflow.worktrees:
                 # Cleanup may remove this checkout, and the report reads its branches.
-                result["parallel"] = parallel_work(root, config, adapter, parent.id)
+                result["parallel"] = parallel_work(root, binding, config, adapter, parent.id)
             result["cleanup"] = release_branch(root, config, task, current.get("branch"), info["branch"],
                                                held_checkout=held_checkout)
             return result
@@ -3174,7 +3176,7 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             _schedule_after(root, binding, adapter, config, task, result)
             if config.workflow.worktrees:
                 # Cleanup may remove this checkout, and the report reads its branches.
-                result["parallel"] = parallel_work(root, config, adapter, parent.id)
+                result["parallel"] = parallel_work(root, binding, config, adapter, parent.id)
             result["cleanup"] = release_branch(root, config, task, current["branch"], info["branch"],
                                                expected_head=result["integrated_head"], held_checkout=root)
             return result
