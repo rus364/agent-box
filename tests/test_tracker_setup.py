@@ -49,6 +49,12 @@ class SetupScopeTests(unittest.TestCase):
         self.assertFalse((self.root / "AGENTS.md").exists())
         self.assertEqual(claude.read_bytes(), b"Project rules\r\n")
 
+    def test_setup_inside_a_session_names_the_settings_it_was_checked_against(self):
+        """The host may use another tracker by now, so its next launch can reject this binding."""
+        self.assertNotIn("note", self.setup("--apply"))
+        with patch("agent_box.config.effective_config_source", return_value={"kind": "runtime"}):
+            self.assertIn("this session's settings", self.setup("--apply")["note"])
+
     def test_setup_in_a_worktree_starts_from_the_inherited_project_file(self):
         """The new local file hides the main checkout's, so losing its scope or overrides would go unnoticed."""
         self.bind()

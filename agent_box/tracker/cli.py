@@ -12,7 +12,7 @@ from dataclasses import asdict
 from functools import cache
 from pathlib import Path
 
-from ..config import effective_config
+from ..config import effective_config, session_check_note
 from .. import migrations
 from ..errors import AgentBoxError
 from ..paths import WORKFLOW_STATE
@@ -475,7 +475,9 @@ def dispatch(args):
         else:
             write_binding(root, binding)
             written = [str(root / BINDING_FILE)]
-        return {"written": written, "binding": asdict(binding), "lifecycle": report}
+        note = session_check_note()
+        return {"written": written, "binding": asdict(binding), "lifecycle": report,
+                **({"note": note} if note else {})}
     task_writes = {"update", "tier", "relation", "comment", "check", "state", "normalized", "claim", "move"}
     needs_binding = args.command in task_writes or args.command in {"ready", "next", "create", "delete-project"}
     sync = "AGENT_BOX_SYNC_PARENT" in os.environ

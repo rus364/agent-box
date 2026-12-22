@@ -1657,13 +1657,15 @@ class ProjectMenuEntryTests(unittest.TestCase):
                      patch.object(cli, 'session_snapshot_only', return_value=False), \
                      patch.object(cli, 'load_config', return_value=saved), \
                      patch.object(cli, 'effective_config', side_effect=AssertionError('stale snapshot')), \
+                     patch('agent_box.config.effective_config_source', return_value={'kind': 'runtime'}), \
                      patch.object(project_config, 'project_path', return_value=path), \
                      patch.object(config_menu, 'edit', side_effect=[entry, result]) as edit, \
                      patch.object(cli, 'save_config', side_effect=AssertionError('global write')), \
                      patch('agent_box.runtime.apply_config', side_effect=AssertionError('integration write')), \
-                     redirect_stdout(io.StringIO()):
+                     redirect_stdout(io.StringIO()) as output:
                     cli.config_interactive()
                 self.assertIs(edit.call_args.args[0], saved)
+                self.assertNotIn("this session's settings", output.getvalue())
                 if result:
                     self.assertEqual(project_config.load(path), result.project)
                 else:

@@ -2005,6 +2005,13 @@ def effective_config_source() -> dict[str, str]:
     return {"kind": "host" if CONFIG_FILE.is_file() else "defaults", "path": str(CONFIG_FILE)}
 
 
+def session_check_note() -> str | None:
+    """Said after a project save checked against a session, whose settings can differ from the host's saved ones."""
+    if effective_config_source()["kind"] != "runtime":
+        return None
+    return "Checked against this session's settings. A new launch on the host checks its saved settings again."
+
+
 def session_snapshot_only() -> bool:
     """Whether the only configuration readable here is a rendered session snapshot.
 

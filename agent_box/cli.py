@@ -20,6 +20,7 @@ from .config import (
     effective_config_source,
     load_config,
     save_config,
+    session_check_note,
     session_snapshot_only,
 )
 from .errors import AgentBoxError
@@ -660,7 +661,8 @@ def config_set(args: list[str]) -> None:
         return
     project_config.save(file, after, baseline=baseline)
     print(f"Saved project configuration: {file}")
-    _note_session_check()
+    if note := session_check_note():
+        print(note)
 
 
 _MISSING = object()
@@ -672,12 +674,6 @@ def _lookup(data, path):
             return _MISSING
         data = data[part]
     return data
-
-
-def _note_session_check() -> None:
-    """A joined box can hide a saved host setting that its next launch combines with this file."""
-    if effective_config_source()["kind"] == "runtime":
-        print("Checked against this session's settings. A new launch on the host checks its saved settings again.")
 
 
 def _checked_global(baseline: dict, proposal: dict):
@@ -956,6 +952,7 @@ def config_interactive(project=False, *, baseline=None) -> None:
     from . import project_config
     if project:
         path = project_config.project_path()
+        from_session = baseline is None
         baseline = baseline or effective_config(include_project=False)
         result = config_menu.edit(baseline, project=project_config.load(project_config.effective_path(path.parent)))
     else:
@@ -969,7 +966,9 @@ def config_interactive(project=False, *, baseline=None) -> None:
     if project:
         project_config.save(path, result.project, baseline=baseline)
         print(f"Saved project configuration: {path}")
-        _note_session_check()
+        # The host menu passes the saved settings, even inside a session.
+        if from_session and (note := session_check_note()):
+            print(note)
         return
     config = result.config
     save_config(config)

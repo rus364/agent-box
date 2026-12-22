@@ -383,9 +383,9 @@ In the project menu values are labelled **Inherited** or **Overridden**.
 global setting again; **G: Copy current global** pins the current global value
 as a project override. Credentials, environment, integration switches and host
 installation settings are **Global only** there. **Save project** writes only
-explicit project values and applies nothing immediately. Both the menu and
-`config set --project` check the result against this host's global settings
-or the session snapshot. In a session they say so, because the snapshot can differ
+explicit project values and applies nothing immediately. The menu,
+`config set --project` and `tracker setup` check the result against this host's
+global settings or the session snapshot. For a snapshot they say so, because the snapshot can differ
 from the settings saved on the host. For example, publishing workspace ports conflicts
 with an inherited host network. Image tool changes trigger
 a cached build before the next new workspace; stop/relaunch existing workspaces
