@@ -721,8 +721,10 @@ records the verdict without provider usage or reviewer wall time.
   find from any checkout of the repository. Publish
   only the parent branch. One PR represents the complete parent. Commands
   find it by head branch and base without storing its number. An existing open
-  PR is reused, a single merged one answers a repeated merge, and several
-  matches stop the command. PR creation checks this history before pushing
+  PR is reused and a merged one answers a repeated merge. When a reused branch
+  has several merged PRs, the one that merged its current head is used; several
+  open PRs, or several merges of one head, stop the command. New work after a
+  merge gets its own PR. PR creation checks this history before pushing
   so a retry cannot recreate a branch removed on merge.
   If publication succeeded before PR creation failed,
   retry to complete PR creation from the verified parent head.

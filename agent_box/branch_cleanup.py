@@ -122,6 +122,12 @@ def _merged_head(root, url, branch, base, *, prefix=None):
     rows = github.pr_history(root, repo, branch, base)
     relevant = [row for row in rows if (row["headRefName"] == branch if branch
                                        else row["headRefName"].startswith(prefix))]
+    if (len(relevant) > 1 and all(row["state"] == "MERGED" for row in relevant)
+            and len({row["headRefName"] for row in relevant}) == 1):
+        # A reused branch keeps its history; its surviving tip names the merge that landed it.
+        ref = gw.base_ref(root, relevant[0]["headRefName"], required=False)
+        head = gw.git(root, "rev-parse", ref) if ref else None
+        relevant = [row for row in relevant if head and row.get("headRefOid") == head]
     if len(relevant) != 1 or relevant[0]["state"] != "MERGED":
         raise AgentBoxError("Merged PR is missing or ambiguous; preserving the branch")
     return merged_identity(github.view(root, repo, relevant[0]["number"]),

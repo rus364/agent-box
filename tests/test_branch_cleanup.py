@@ -614,6 +614,22 @@ class CleanupTests(unittest.TestCase):
                     for kind in ('local', 'remote'):
                         self.assertEqual(result[kind]['status'], 'deleted')
 
+    def test_cleanup_of_a_reused_branch_uses_the_merge_of_its_surviving_head(self):
+        """Older merges of the branch must not block cleanup, but two merges of one head prove nothing."""
+        merged = self.github_proof()
+        older = {**merged, 'number': 4, 'headRefOid': 'a' * 40}
+        for rows, reason in (([older, {**merged, 'state': 'OPEN'}], 'ambiguous'),
+                             ([older, merged, {**merged, 'number': 10}], 'ambiguous'),
+                             ([older, {**older, 'number': 5}], 'ambiguous'), ([older, merged], None)):
+            with self.subTest(rows=rows), patch.object(github, 'gh', return_value=[pr_page(rows)]):
+                result = self.dispatch_land('cleanup')['cleanup']
+                if reason:
+                    self.assertIn(reason, result['local']['reason'])
+                else:
+                    for kind in ('local', 'remote'):
+                        self.assertEqual(result[kind], {'status': 'deleted', 'head': self.head})
+                    github.view.assert_called_with(self.root, 'o/r', 9)
+
     def test_github_absent_parent_recovers_pr_proof_for_descendant_retry(self):
         """A merged PR supplies integration evidence even after every parent ref is gone."""
         self.github_proof()

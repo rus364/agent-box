@@ -1946,10 +1946,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         # The same claim restores a checkout that disappeared; resume would refuse the missing owner.
         child.state, child.assignees = "Ready", []
         shutil.rmtree(checkout)
-        self.config.workflow.worktrees = False
-        self.assertRegex(self.dispatch("inspect", child.id)["next_step"], "Enable.*Git worktrees.*begin 8 --resume")
-        self.config.workflow.worktrees = True
-        self.assertIn("workflow begin 8 --resume --worktree", self.dispatch("inspect", child.id)["next_step"])
+        self.assertRegex(self.dispatch("inspect", child.id)["next_step"],
+                         "workflow.worktrees on, run agent-box workflow begin 8 --resume --worktree")
         self.assertEqual(self.dispatch("begin", "8", "--resume", "--worktree")["worktree"]["path"], checkout)
         self.assertTrue(Path(checkout).is_dir())
 

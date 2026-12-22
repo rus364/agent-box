@@ -1893,8 +1893,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
                 # Resume needs the assignment that a Ready task may not have yet.
                 restart = task.state == "Ready" and not (len(task.assignees) == 1 and task.assignees == parent.assignees)
                 result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(
-                    task.id, path=path, done=task.state == "Done", parent=not task.parent, restart=restart,
-                    enabled=config.workflow.worktrees)
+                    task.id, path=path, done=task.state == "Done", parent=not task.parent, restart=restart)
                 return result
             elif path != root and "Done" not in (task.state, parent.state):
                 result["next_step"] = result["worktree"]["continue"]
@@ -1980,7 +1979,7 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
     return entries
 
 
-def missing_worktree_hint(task_id, *, path=None, done=False, parent=True, restart=False, enabled=True):
+def missing_worktree_hint(task_id, *, path=None, done=False, parent=True, restart=False):
     ident = shlex.quote(str(task_id))
     if done and path is not None:
         # A Done task cannot resume; only its leftover registration needs cleanup.
@@ -1989,8 +1988,7 @@ def missing_worktree_hint(task_id, *, path=None, done=False, parent=True, restar
         return (f"Task {task_id} is Done and its checkout {shlex.quote(str(path))} is not visible here. "
                 f"From the host, run {retry}; it reports how to release the registration safely")
     command = f"begin {ident} --resume --worktree" if restart else f"resume {ident}"
-    return (("" if enabled else "Enable Workflow → Git worktrees in agent-box config first. ")
-            + f"From an accessible checkout on the host, run agent-box workflow {command}")
+    return f"From an accessible checkout on the host with workflow.worktrees on, run agent-box workflow {command}"
 
 
 def worktree_status(path, ownership, task_id):
@@ -4757,7 +4755,8 @@ def _start(args, root, binding, config, adapter, task):
         if worktree and not config.workflow.worktrees:
             existing = task_checkout(root, task, allow_missing=True)
             if not managed_storage_key(existing) or not (gw.current_branch(existing) or "").startswith(gw.branch_prefix(task.id)):
-                raise AgentBoxError("Enable Workflow → Git worktrees in agent-box config to create a managed checkout")
+                raise AgentBoxError("Enable Workflow → Git worktrees in agent-box config to create a managed checkout. "
+                                    "A project override of workflow.worktrees takes precedence")
             root, worktree = existing, False
         if not worktree:
             require_plain_start_ownership(root, task)
