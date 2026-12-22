@@ -1271,9 +1271,16 @@ class SharedPolicyTests(K3sRuntimeTest):
                                             ("kubectl", None, "requires kubectl"),
                                             (None, AgentBoxError("missing cgroup"), "missing cgroup"),
                                             (None, None, "manifests is not a directory"),
+                                            (None, None, "without a comma"),
                                             (None, None, "retained cluster data")):
+                if "comma" in error:
+                    config.box.k3s.manifests = ""
+                    config.box.k3s.registry_mirrors = {"docker.io": ["https://mirror.example"]}
+                    moved = mock.patch.object(runtime, "STATE_ROOT", runtime.STATE_ROOT / "a,b")
+                    moved.start()
+                    self.addCleanup(moved.stop)
                 if "retained" in error:
-                    config.box.k3s.manifests, config.box.k3s.persistent_data = "", False
+                    config.box.k3s.registry_mirrors, config.box.k3s.persistent_data = {}, False
                 which.side_effect = lambda name: None if name == missing else f"/bin/{name}"
                 check.side_effect = failure
                 refresh = mock.Mock()
@@ -1281,6 +1288,34 @@ class SharedPolicyTests(K3sRuntimeTest):
                     runtime.host_main("codex", ["exec", "test"], before_launch=refresh)
                 refresh.assert_not_called()
                 guidance.assert_not_called()
+
+    def test_lost_shared_cluster_or_podman_refuses_both_modes_before_the_package_hook(self):
+        """The state left by earlier sessions decides these refusals, not the new configuration."""
+        root, token = self.reserve()
+        self.sidecar["State"]["Status"] = "exited"
+        with (mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+              mock.patch.object(runtime, "launch_config", side_effect=lambda *_, **__: k3s_config()),
+              mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "prepare_network"),
+              mock.patch.object(runtime, "ensure_workspace_image") as image,
+              mock.patch.object(k3s, "check_host"),
+              mock.patch.object(runtime, "prepare_repository_guidance") as guidance):
+            for launch in (lambda hook: runtime.host_main("codex", ["exec", "test"], before_launch=hook),
+                           lambda hook: runtime.runtime_main(["codex"], runtime.PACKAGE_ROOT, before_launch=hook)):
+                refresh = mock.Mock()
+                with self.assertRaisesRegex(AgentBoxError, "shared k3s is unavailable"):
+                    launch(refresh)
+                refresh.assert_not_called()
+            host_k3s.release(root, token)
+            self.state.mkdir(parents=True, exist_ok=True)
+            refresh = mock.Mock()
+            with (mock.patch.object(runtime, "launch_config", side_effect=lambda *_, **__: Config()),
+                  mock.patch.object(host_k3s, "local_podman", side_effect=AgentBoxError("Podman is unavailable")),
+                  self.assertRaisesRegex(AgentBoxError, "Podman is unavailable")):
+                runtime.host_main("codex", ["exec", "test"], before_launch=refresh)
+            refresh.assert_not_called()
+            guidance.assert_not_called()
+            image.assert_not_called()
 
     def test_snapshot_reports_the_joined_policy_after_project_settings_change(self):
         """Config diagnostics in a session must describe its actual cluster choice."""

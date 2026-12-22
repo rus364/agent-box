@@ -305,11 +305,11 @@ def _checked_volume(workspace_id: str, settings: K3sConfig, container: dict | No
     return exists
 
 
-def check_start(workspace_id: str, settings: K3sConfig, project: Path) -> None:
+def check_start(root: Path, settings: K3sConfig, project: Path) -> None:
     """Every refusal that needs no pull, for callers about to write something else first."""
     check_host()
-    manifests_dir(settings, project)
-    _checked_volume(workspace_id, settings, inspect(workspace_id))
+    spec_hash(root.name, settings, root / "k3s", project)
+    _checked_volume(root.name, settings, inspect(root.name))
 
 
 def check_replacement(root: Path, settings: K3sConfig, project: Path, *, allow_pull=True) -> str:

@@ -2086,6 +2086,14 @@ Path(sys.argv[4]).write_text(str(root))
     def test_running_on_a_clean_machine_is_harmless(self):
         self.assertEqual(self._uninstall(), 0)
 
+    def test_repeated_purge_reports_only_directories_it_deleted(self):
+        """Nothing is left for the second run, so it must not claim another deletion."""
+        self._installed_state()
+        for expected in (True, False):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(self._uninstall("--purge", "--yes"), 0)
+            self.assertEqual(f"deleted {self.state}" in output.getvalue(), expected)
+
     def test_an_unknown_argument_is_rejected(self):
         with self.assertRaises(AgentBoxError):
             self._uninstall("--everything")

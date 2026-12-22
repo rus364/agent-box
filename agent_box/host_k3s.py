@@ -243,10 +243,33 @@ def admission_lock(*, exclusive=False):
         yield
 
 
-def _require_kubectl():
+def _admit(config, options, workspace, root):
+    """Apply the shared policy and every refusal that precedes the first write; the caller holds the lock."""
     from . import runtime
-    if not runtime.shutil.which("kubectl"):
+    runtime.herdr.check_recovery_admission()
+    data = inherit(config, options, root)
+    policy = box_policy(root, workspace)
+    if policy is not None:
+        apply(config, options, policy)
+    runtime.herdr.check_admitted_access(config)
+    needs_cleanup = policy is None and (not data or not data["owners"])
+    # Both starting and cleaning up a previous cluster use this endpoint.
+    # Reject unsupported topology before changing its resources or policy.
+    if (config.box.k3s.enabled or needs_cleanup and
+            (data and data["box"]["k3s"]["enabled"] or (root / "k3s").is_dir())):
+        local_podman()
+    if config.box.k3s.enabled and not runtime.shutil.which("kubectl"):
         raise AgentBoxError("host k3s requires kubectl on the host; install it before launching")
+    if policy is not None:
+        verify(config, root)
+    elif config.box.k3s.enabled and not runtime.workspace_box_recreatable(
+            runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))):
+        raise AgentBoxError("running box has no creation policy in this state profile. "
+                            "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
+    if (config.box.k3s.enabled and not needs_cleanup
+            and not k3s.matches_running(root.name, config.box.k3s, root / "k3s", workspace.host_root)):
+        raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
+    return data, policy, needs_cleanup
 
 
 def check_launch(config, options, workspace):
@@ -255,16 +278,9 @@ def check_launch(config, options, workspace):
     config = copy.deepcopy(config)
     root = runtime.workspace_runtime_state(workspace).root
     with runtime.workspace_transition_lock(workspace):
-        data = inherit(config, options, root)
-        policy = box_policy(root, workspace)
-        if policy is not None:
-            apply(config, options, policy)
-    if not config.box.k3s.enabled:
-        return
-    local_podman()
-    _require_kubectl()
-    if policy is None and not (data and data["owners"]):
-        k3s.check_start(root.name, config.box.k3s, workspace.host_root)
+        _, _, starts = _admit(config, options, workspace, root)
+        if starts and config.box.k3s.enabled:
+            k3s.check_start(root, config.box.k3s, workspace.host_root)
 
 
 def _reserve(config, options, workspace):
@@ -272,28 +288,9 @@ def _reserve(config, options, workspace):
     state = runtime.workspace_runtime_state(workspace)
     root = state.root
     with runtime.workspace_transition_lock(workspace):
-        runtime.herdr.check_recovery_admission()
-        data = inherit(config, options, root)
-        policy = box_policy(root, workspace)
-        if policy is not None:
-            apply(config, options, policy)
-        runtime.herdr.check_admitted_access(config)
-        needs_cleanup = policy is None and (not data or not data["owners"])
-        # Both starting and cleaning up a previous cluster use this endpoint.
-        # Reject unsupported topology before changing its resources or policy.
-        if (config.box.k3s.enabled or needs_cleanup and
-                (data and data["box"]["k3s"]["enabled"] or (root / "k3s").is_dir())):
-            local_podman()
-        if config.box.k3s.enabled:
-            _require_kubectl()
+        data, policy, needs_cleanup = _admit(config, options, workspace, root)
         checked = None
-        if policy is not None:
-            verify(config, root)
-        elif config.box.k3s.enabled and not runtime.workspace_box_recreatable(
-                runtime.inspect_workspace_container(runtime.workspace_container_name(workspace))):
-            raise AgentBoxError("running box has no creation policy in this state profile. "
-                                "Use the original AGENT_BOX_STATE_DIR or stop the box first.")
-        elif needs_cleanup and config.box.k3s.enabled:
+        if needs_cleanup and config.box.k3s.enabled:
             # A detached box may have ended without a launcher to clean up.
             # Both modes must apply its recorded policy before creating a new one.
             checked = runtime.release_k3s(workspace, config, state, replacement=config.box.k3s)
@@ -312,9 +309,6 @@ def _reserve(config, options, workspace):
                 previous = Config.from_dict({"box": prior["box"]}) if prior else runtime.last_box_config(state, Config())
                 if (previous and not previous.box.k3s.enabled) or not k3s.has_volume(root.name):
                     save(root, data)
-        if (config.box.k3s.enabled and (policy is not None or data["owners"])
-                and not k3s.matches_running(root.name, config.box.k3s, root / "k3s", workspace.host_root)):
-            raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
         started_cluster = None
         try:
             if config.box.k3s.enabled:

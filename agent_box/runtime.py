@@ -4594,6 +4594,8 @@ def _runtime_main(
     scoped_git = fresh_codex and config.workflow.enabled
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, runtime_state.root)
+        if existing is None:
+            host_k3s.verify(config, runtime_state.root)
         herdr.check_admitted_access(config)
     nested = list(dict.fromkeys(requested + withhold_from_nested_box(config)))
     errors = config.box.validate()
@@ -4602,7 +4604,7 @@ def _runtime_main(
     if existing is None:
         prepare_network(config)
         if config.box.k3s.enabled:
-            k3s.check_start(runtime_state.root.name, config.box.k3s, workspace.host_root)
+            k3s.check_start(runtime_state.root, config.box.k3s, workspace.host_root)
 
     def render_binds(launcher):
         return workspace_binds(workspace, extra_mounts, launcher, config, runtime_state,
@@ -6224,6 +6226,8 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
                 except AgentBoxError as exc:
                     cleanup_errors.append(f"could not delete {nested_podman_volume(workspace_id)}: {exc}")
             for root in purge_roots:
+                if not os.path.lexists(root):
+                    continue
                 errors = _uninstall_tree(root, remove=True)
                 if errors:
                     cleanup_errors.extend(errors)
