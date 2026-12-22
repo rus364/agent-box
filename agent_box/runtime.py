@@ -4602,6 +4602,8 @@ def _runtime_main(
     if errors:
         raise AgentBoxError(errors[0])
     if existing is None:
+        # Creation repeats this under its lock; an unreadable record is known now.
+        last_box_config(runtime_state, config, require_readable=True)
         prepare_network(config)
         if config.box.k3s.enabled:
             k3s.check_start(runtime_state.root, config.box.k3s, workspace.host_root)

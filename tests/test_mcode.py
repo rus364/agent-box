@@ -922,8 +922,14 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
               mock.patch.object(runtime, "prepare_network"),
               mock.patch.object(runtime.k3s, "ensure") as start,
-              self.assertRaisesRegex(AgentBoxError, "unreadable")):
-            runtime.runtime_main(["mcode", "exec"], runtime.PACKAGE_ROOT)
+              mock.patch.object(runtime, "ensure_workspace_image") as image):
+            for enabled in (True, False):
+                self.config.box.k3s.enabled = enabled
+                refresh = mock.Mock()
+                with self.subTest(k3s=enabled), self.assertRaisesRegex(AgentBoxError, "unreadable"):
+                    runtime.runtime_main(["mcode", "exec"], runtime.PACKAGE_ROOT, before_launch=refresh)
+                refresh.assert_not_called()
+        image.assert_not_called()
         start.assert_not_called()
         self.launch.assert_not_called()
 
