@@ -6,13 +6,13 @@ from html import escape
 
 from . import notify, usage
 from .config_menu import column_prefix, display_width
-from .usage_config import LABELS
+from .usage_config import GROUP_PREFIX, LABELS
 
 ROW_WIDTH = 28
 BAR_CELLS = 8
 UNAVAILABLE = "no data"
 HEADER = "Limit left · resets in"
-_POOLS = (("agy", []), ("agy-third-party", ["3p"]))
+_POOLS = {"agy": [], "agy-third-party": ["3p"]}
 # Scripts may print the same shape as the built-in providers: 95/98 · 3h29m/5d14h.
 _SCRIPT = re.compile(r"(~?)((?:\d{1,3}|—)(?:/(?:\d{1,3}|—))*) · ((?:[\ddhm]+|—)(?:/(?:[\ddhm]+|—))*)")
 
@@ -107,18 +107,14 @@ def _age(snapshot, now):
     return f"{usage.compact_time(now - snapshot['observed_at'])} old"
 
 
-def render(snapshots, commands, now):
+def render(entries, now):
+    """Messages for (label, limits) pairs in display order; a script gives its text, a provider a snapshot."""
     sections = []
-    for snapshot in snapshots:
-        windows, note = snapshot["windows"], _age(snapshot, now)
-        if snapshot["provider"] != "agy":
-            sections.extend(_section(LABELS[snapshot["provider"]], _rows(windows, now), note))
-            continue
-        for key in snapshot.get("pools", [key for key, _ in _POOLS]):
-            models = dict(_POOLS)[key]
-            sections.extend(_section(LABELS[key], _rows([w for w in windows if w["models"] == models], now), note))
-    for label, text in commands:
-        sections.extend(_section(label, _script_rows(text)))
+    for label, limits in entries:
+        if isinstance(limits, str):
+            sections.extend(_section(label, _script_rows(limits)))
+        else:
+            sections.extend(_section(label, _rows(limits["windows"], now), _age(limits, now)))
     if not sections:
         return ["No limits are enabled in agent-box config → Usage."]
 
@@ -134,18 +130,36 @@ def render(snapshots, commands, now):
     return parts
 
 
+def _keys(layout):
+    """Every enabled indicator in the configured order, so the answer follows the other usage displays."""
+    for row in layout.rows():
+        keys = layout.groups[row[len(GROUP_PREFIX):]] if row.startswith(GROUP_PREFIX) else [row]
+        yield from (key for key in keys if layout.enabled(key))
+
+
 def messages():
     layout = usage.configured_usage_layout()
-    providers = [provider for provider in ("claude", "codex", "mcode", "agy") if layout.provider_enabled(provider)]
-    with ThreadPoolExecutor(max_workers=len(usage.PROVIDERS) + 1) as pool:
+    keys = list(_keys(layout))
+    sources = {key: "agy" if key in _POOLS else key for key in keys if key not in layout.commands}
+    providers = list(dict.fromkeys(sources.values()))
+    with ThreadPoolExecutor(max_workers=len(providers) + 1) as pool:
         scripts = pool.submit(usage._command_blocks, layout, report=None, redraw=False)
-        snapshots = list(pool.map(_snapshot, providers))
-    for snapshot in snapshots:
-        if snapshot["provider"] == "agy":
-            snapshot["pools"] = [key for key, _ in _POOLS if layout.enabled(key)]
+        snapshots = dict(zip(providers, pool.map(_snapshot, providers)))
     try:
-        commands = [(segment.label, segment.text) for block in scripts.result().values()
-                    for segment in (block.members.values() or [block.placeholder]) if segment is not None]
+        blocks = scripts.result()
     except Exception:
-        commands = []
-    return render(snapshots, commands, time.time())
+        blocks = {}
+
+    entries = []
+    for key in keys:
+        if key in sources:
+            limits = snapshots[sources[key]]
+            if key in _POOLS:
+                limits = {**limits, "windows": [w for w in limits["windows"] if w["models"] == _POOLS[key]]}
+            entries.append((LABELS.get(key, key), limits))
+        elif block := blocks.get(key):
+            shown = block.members.values() or ([block.placeholder] if block.placeholder else [])
+            entries.extend((segment.label, segment.text) for segment in shown)
+        else:
+            entries.append((layout.commands[key]["name"], ""))
+    return render(entries, time.time())

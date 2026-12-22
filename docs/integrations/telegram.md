@@ -162,8 +162,9 @@ same sources as `agent-box usage all`, including your scripts, so the answer can
 take several seconds. For built-in providers, `/usage` uses the saved
 **Agents → HTTP proxy** settings. The service does not inherit your shell's
 `HTTPS_PROXY`. Limits kept after a failed request show their age. A leading
-`~` marks a script value kept from an earlier run. Choose what appears in
-**agent-box config → Usage**. In a group chat, everyone can see the bot's
+`~` marks a script value kept from an earlier run. The answer has
+the same indicators in the same order as your other usage displays. Choose
+them in **agent-box config → Usage**. In a group chat, everyone can see the bot's
 `/usage` replies.
 
 Tap **Screen** or send `/screen` to see the selected session's visible pane.

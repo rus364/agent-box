@@ -3,7 +3,7 @@ from unittest import mock
 from xml.etree import ElementTree
 
 from agent_box import notify, usage_message
-from agent_box.usage_config import Layout
+from agent_box.usage_config import LABELS, Layout
 
 NOW = 1_800_000_000
 
@@ -16,6 +16,10 @@ def snapshot(provider, *windows, fresh=True, age=0):
     return {"provider": provider, "fresh": fresh, "observed_at": NOW - age, "windows": list(windows)}
 
 
+def render(snapshots, commands):
+    return usage_message.render([(LABELS[item["provider"]], item) for item in snapshots] + commands, NOW)
+
+
 class UsageMessageTests(unittest.TestCase):
     def lines(self, text):
         root = ElementTree.fromstring(f"<message>{text}</message>")
@@ -25,11 +29,11 @@ class UsageMessageTests(unittest.TestCase):
 
     def test_rows_align_and_fit_a_narrow_phone(self):
         """A wrapped or shifted row is unreadable on a phone, so the longest values must stay short and aligned."""
-        text, = usage_message.render([
+        text, = render([
             snapshot("claude", window(604800, 7, 6 * 86400 + 23 * 3600), window(18000, 100, 4 * 3600 + 59 * 60),
                      window(604800, 50, 86400, ["opus_extended"])),
-            snapshot("agy", window(18000, 3), window(604800, 0, models=["3p"])),
-        ], [("Script", "95/98/19 · 3h29m/5d14h/4d0h")], NOW)
+            snapshot("agy", window(18000, 3), window(604800, 0)),
+        ], [("Script", "95/98/19 · 3h29m/5d14h/4d0h")])
         rows = [line for line in self.lines(text) if "%" in line]
         self.assertEqual(len(rows), 8)
         self.assertLessEqual(max(map(len, rows)), 28)
@@ -45,11 +49,11 @@ class UsageMessageTests(unittest.TestCase):
 
     def test_missing_expired_and_retained_limits_are_told_apart(self):
         """A provider without data must stay visible, and limits kept after a failure must not look current."""
-        part, = usage_message.render([
+        part, = render([
             snapshot("codex"),
             snapshot("claude", window(18000, 40, -1), fresh=False, age=60),
             snapshot("mcode", window(18000, 40), window(604800, 9, unlimited=True), fresh=False, age=7200),
-        ], [("<Script>", "")], NOW)
+        ], [("<Script>", "")])
         text = "\n".join(self.lines(part))
         self.assertIn(f"Codex\n{usage_message.UNAVAILABLE}", text)
         self.assertIn(f"Claude\n{usage_message.UNAVAILABLE}", text)
@@ -59,7 +63,9 @@ class UsageMessageTests(unittest.TestCase):
 
     def test_one_failing_provider_or_script_keeps_the_rest(self):
         """The message collects independent sources, so one crash must not cost the user every limit."""
-        layout = Layout({"enabled": ["claude", "codex", "agy"]})
+        layout = Layout({"enabled": ["claude", "codex", "agy", "command:x"], "commands": {
+            "command:x": {"name": "Balance", "command": "fixture", "enabled": True},
+        }})
 
         def read(provider, **_):
             if provider == "codex":
@@ -79,6 +85,32 @@ class UsageMessageTests(unittest.TestCase):
         self.assertIn("Antigravity Gemini", text)
         self.assertNotIn("MiniMax", text)
         self.assertNotIn("third-party", text)
+        self.assertIn(f"Balance\n{usage_message.UNAVAILABLE}", text)
+
+    def test_configured_indicators_decide_the_content_and_order(self):
+        """A second list of providers would miss a new one and ignore the order chosen for the other displays."""
+        commands = {f"command:{name}": {"name": name, "command": "fixture", "enabled": name != "off"}
+                    for name in ("first", "grouped", "off")}
+        layout = Layout({
+            "enabled": ["agy-third-party", "codex", "future", "agy"], "commands": commands,
+            "groups": {"Team": ["codex", "command:grouped"]},
+            "order": ["command:first", "agy-third-party", "group:Team", "command:off", "future", "agy"],
+        })
+        layout.builtins = ["agy-third-party", "codex", "future", "agy"]
+        with (
+            mock.patch.object(usage_message.usage, "configured_usage_layout", return_value=layout),
+            mock.patch.object(layout, "rows", return_value=[
+                "command:first", "agy-third-party", "group:Team", "command:off", "future", "agy"]),
+            mock.patch.object(usage_message.usage, "usage_snapshot", side_effect=lambda provider, **_: snapshot(
+                provider, window(18000, 80), window(18000, 70, models=["3p"]))) as read,
+            mock.patch.object(usage_message.usage, "_command_usage", return_value=("5", False)),
+            mock.patch.object(usage_message.time, "time", return_value=NOW),
+        ):
+            part, = usage_message.messages()
+        titles = [block.splitlines()[0] for block in "\n".join(self.lines(part)).split("\n\n")[1:]]
+        self.assertEqual(titles, ["first", "Antigravity third-party", "Codex", "grouped", "future",
+                                  "Antigravity Gemini"])
+        self.assertCountEqual([call.args[0] for call in read.call_args_list], ["agy", "codex", "future"])
 
     def test_failed_multi_value_script_keeps_its_name(self):
         """An empty rotating block must still tell the user which lookup failed."""
@@ -115,13 +147,13 @@ class UsageMessageTests(unittest.TestCase):
         """A wide glyph needs two cells and an accent must stay with the last base character."""
         title = "界" * 13 + "&e\u0301"
         value = "<" * 27
-        part, = usage_message.render([], [(title + "終", value + "終>")], NOW)
+        part, = render([], [(title + "終", value + "終>")])
         self.assertEqual(self.lines(part)[2:], [title, "終", value, "終>"])
 
     def test_many_scripts_split_only_between_complete_sections(self):
         """Each Telegram message must parse independently and keep every script with its value."""
         commands = [(f"script-{i:02d}" + "x" * 19, "<&>" * 13) for i in range(81)]
-        parts = usage_message.render([], commands, NOW)
+        parts = render([], commands)
         self.assertGreater(len(parts), 1)
         sections = []
         for part in parts:
@@ -137,7 +169,7 @@ class UsageMessageTests(unittest.TestCase):
         """A large set of model limits must keep every row identifiable across message boundaries."""
         models = [f"M&{i:03d}" for i in range(200)]
         windows = [window(604800, 43, models=[model]) for model in models]
-        parts = usage_message.render([snapshot("claude", *windows)], [], NOW)
+        parts = render([snapshot("claude", *windows)], [])
         self.assertGreater(len(parts), 1)
         rows = []
         for part in parts:
