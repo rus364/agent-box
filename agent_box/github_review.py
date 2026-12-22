@@ -440,7 +440,8 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
 
 def post_comment(root, repo, number, body):
     from .github_workflow import gh
-    with tempfile.TemporaryDirectory(prefix="agent-box-pr-") as temporary:
+    # An OSError from here means the comment was never sent, so cleanup must not raise one afterwards.
+    with tempfile.TemporaryDirectory(prefix="agent-box-pr-", ignore_cleanup_errors=True) as temporary:
         file = Path(temporary) / "comment.md"
         file.write_text(body)
         gh(root, "pr", "comment", number, "--repo", repo, "--body-file", file)
@@ -518,7 +519,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                     if reserve_review_repair(root, binding, task, round_id):
                         try:
                             post_comment(root, repo, number, repair)
-                        except GitHubRefusal:
+                        except (GitHubRefusal, OSError):
                             with review_update_lock(root, task):
                                 current = unanswered_review_state(root, binding, task, round_id)
                                 current.pop("pending_repair", None)

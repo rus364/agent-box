@@ -2165,6 +2165,28 @@ sys.exit(fixture["exit_code"])
         self.assertEqual((saved["status"], saved["report"]), ("REQUIRED", report))
         self.assertNotIn("recovery", saved)
 
+    def test_termination_before_the_agent_starts_needs_no_reconciliation(self):
+        """Nothing was written yet, unlike after a start, when only a reread can tell."""
+        for started in (False, True):
+            def setup(*args, on_sync_checkpoint, **kwargs):
+                if started:
+                    on_sync_checkpoint({"recovery": {"provider": "codex"}})
+                signal.raise_signal(signal.SIGTERM)
+
+            with self.subTest(started=started), patch.object(workflow, "run", side_effect=setup), \
+                    self.assertRaises(KeyboardInterrupt):
+                self.run_workflow("sync", "1", "--managed")
+            saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+            self.assertEqual(saved["status"], "RUNNING" if started else "REQUIRED")
+
+    def test_inspect_offers_the_managed_command_of_the_recorded_event(self):
+        """Without its event the command audits the caller's commit and leaves the request queued."""
+        self.config.workflow.sync.policy = "always"
+        plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after",
+                           head=workflow.gw.head_sha(self.root))
+        described = plan_sync.describe(self.root, self.task, self.sync_scope, self.config)
+        self.assertIn("--event after", described["execution"]["managed"])
+
     def test_interrupted_sync_never_launches_a_summary_scout(self):
         """A captured report can outlive cancellation without starting a new paid command."""
         self.config.workflow.scout.models = [candidate("claude", "scout", "high")]

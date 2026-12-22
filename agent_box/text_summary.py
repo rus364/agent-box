@@ -11,24 +11,24 @@ from .workflow_behavior import instructions
 from .workflow_state import managed_storage_key, scout_slot, scratch
 
 
-def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut=False, scout_fds=()):
-    """Keep originals with their owning caller; return a labelled summary and provenance.
-
-    Only the scout reads oversized source pages. Its short assignment and the
-    final consumer's text obey the normal limit; no recursive summary is attempted.
-    """
-    from . import workflow
-    from .provider_runner import FINDING, RESPONSE_LIMIT, VERDICT_LINE, tool_issue_fields
+def _outcome_lines(value):
     from .plan_sync import SYNC_LINE
+    from .provider_runner import VERDICT_LINE
+    return [line for line in value.splitlines() if VERDICT_LINE.match(line) or SYNC_LINE.match(line)]
+
+
+def refuse_unsummarizable(text, config, *, label, budget=None, protected=(), suggest_cut=False):
+    """Refuse text no scout can shorten; None when it already fits, else the summary's inputs.
+
+    Callers check this before they select a provider, which spends a balance turn.
+    """
+    from .provider_runner import FINDING, RESPONSE_LIMIT
     limit = config.workflow.text_max_bytes if budget is None else min(budget, config.workflow.text_max_bytes)
     raw = text.encode("utf-8")
     if len(raw) <= limit:
-        return text, None
+        return None
     findings = [line for line in text.splitlines() if FINDING.match(line)]
-    def outcome_lines(value):
-        return [line for line in value.splitlines() if VERDICT_LINE.match(line)
-                or SYNC_LINE.match(line)]
-    outcomes = outcome_lines(text)
+    outcomes = _outcome_lines(text)
     protected = tuple(dict.fromkeys((*protected, *findings, *outcomes)))
     context = (f"{label}: {len(raw)} source UTF-8 bytes; delivery budget={limit}; "
                f"workflow.text_max_bytes={config.workflow.text_max_bytes}")
@@ -44,6 +44,22 @@ def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut
     if len("\n".join(protected).encode("utf-8")) > available:
         raise AgentBoxError(f"TEXT_LIMIT_EXCEEDED: {context}; required outcome/finding lines exceed the summary budget. "
                             f"{recovery}")
+    return raw, limit, findings, outcomes, protected, context, recovery, prefix, available
+
+
+def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut=False, scout_fds=()):
+    """Keep originals with their owning caller; return a labelled summary and provenance.
+
+    Only the scout reads oversized source pages. Its short assignment and the
+    final consumer's text obey the normal limit; no recursive summary is attempted.
+    """
+    from . import workflow
+    from .provider_runner import FINDING, tool_issue_fields
+    inputs = refuse_unsummarizable(text, config, label=label, budget=budget, protected=protected,
+                                   suggest_cut=suggest_cut)
+    if inputs is None:
+        return text, None
+    raw, limit, findings, outcomes, protected, context, recovery, prefix, available = inputs
     text_delivery.require_store(config)
     store = scratch(workflow.WORKFLOW_STATE, managed_storage_key(root))
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -83,7 +99,7 @@ def compact(text, config, root, *, label, budget=None, protected=(), suggest_cut
     if (not answer.strip() or len(summary.encode("utf-8")) > limit
             or any(line not in answer.splitlines() for line in protected)
             or [line for line in answer.splitlines() if FINDING.match(line)] != findings
-            or outcome_lines(answer) != outcomes):
+            or _outcome_lines(answer) != outcomes):
         raise AgentBoxError(f"TEXT_SUMMARY_FAILED: {context}; scout output ({len(summary.encode('utf-8'))} bytes) "
                             "is empty, too large or loses a required "
                             f"outcome/finding. Do not retry recursively. {recovery}")

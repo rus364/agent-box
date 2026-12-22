@@ -3784,6 +3784,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
         self.config.workflow.text_max_bytes = 65536
         self.review_brief.write_text("é" * 40000)
         mini = parse_spec("--model", "mcode@fixture:org/model:high")[0]
+        self.config.workflow.scout.models = [candidate("codex", "first", "high")]
         def compact(text, *args, label, budget=None, **kwargs):
             return ("x" * budget, {}) if budget is not None else (text, None)
         with patch("agent_box.text_summary.compact", side_effect=compact), routing_session("codex"), \

@@ -63,6 +63,28 @@ class Interrupted(Exception):
 
 
 @contextlib.contextmanager
+def cancellable():
+    """Outside a provider exchange, SIGTERM and SIGHUP cancel like Ctrl-C.
+
+    Their default action skips every handler, so a caller that already reserved
+    a round or a sync could not record that it was cancelled during setup.
+    """
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    handlers = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(signum) is not signal.SIG_IGN:
+                    handlers[signum] = signal.signal(signum, interrupt)
+        yield
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+@contextlib.contextmanager
 def _managed_signals():
     """Allow interruption of a blocking exchange only after its cleanup is armed."""
     pending = communicating = False

@@ -43,7 +43,7 @@ from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
 from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
-from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, VerdictCountError, preflight,
+from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, VerdictCountError, cancellable, preflight,
                               require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, git_dir, repository_root, server_identity
 from .review_navigation import (
@@ -791,7 +791,10 @@ def pending_response(root, binding, task, state, *, persist=False):
                     return None
                 return record
             return None
-    found = review_results.find(WORKFLOW_STATE, root, review_binding(binding), task.id, pending)
+    try:
+        found = review_results.find(WORKFLOW_STATE, root, review_binding(binding), task.id, pending)
+    except review_results.ExpiredReceipt:
+        return None
     if found:
         receipt, value, _ = found
         record = result_record(value["descriptor"], receipt)
@@ -2278,6 +2281,7 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
             return scoped
 
 
+@cancellable()
 def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None,
             on_sync_checkpoint=None, work_fds=()):
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
@@ -3058,9 +3062,10 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None, befo
             raise AgentBoxError(f"Review evidence changed before delivery: {name}")
         text = raw.decode("utf-8")
         if supplemental:
-            from .text_summary import compact
+            from .text_summary import compact, refuse_unsummarizable
             budget = settings.text_max_bytes - size - len(header.encode("utf-8"))
             if before_summary:
+                refuse_unsummarizable(text, config, label="review notes", suggest_cut=True, budget=budget)
                 selected, native, _ = before_summary()
                 if not native:
                     budget -= prompt_overhead([selected, *selected["fallbacks"]])
@@ -4057,6 +4062,10 @@ def _delegate(args, root, slots, adapter, config, task):
     fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering) + assignment_scope
     from . import text_delivery
     text_delivery.check_size(len(fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
+    from .text_summary import compact, refuse_unsummarizable
+    # A brief no summary can shorten must not spend a balance turn.
+    refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
+                          budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
     text_delivery.prepare(config)
     if native and args.model is None:
         route = execution(config, args.role, tier, task.id, brief=args.brief)
@@ -4071,7 +4080,6 @@ def _delegate(args, root, slots, adapter, config, task):
     if not route:
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
         overhead = prompt_overhead([selected, *selected["fallbacks"]])
-    from .text_summary import compact
     budget = config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead
     if not route and len(brief.encode("utf-8")) > budget:
         # Check that a delegate can use the summary. Execution still owns fallback and diagnostics.
@@ -4233,15 +4241,19 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         handoff, _ = json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])
         return prompt, handoff["manifest"]["sha256"]
 
-    def round_evidence():
+    def current_scope():
         require_task_branch(root, gw.current_branch(root), identity["branch"])
         gw.require_clean(root)
-        if task.id != parent.id or config.workflow.merge_mode == "local":
-            _, latest, child, _ = resolve(root, adapter, task, config=config)
-            require_current_task_base(root, config, task, parent, latest, child)
         head, fork = gw.head_sha(root), gw.base_commit(root, base)
         if head != identity["head"] or scope_fingerprint(head, fork) != fingerprint:
             raise AgentBoxError("Code or base changed before review; start a review of the current head")
+        return head, fork
+
+    def round_evidence():
+        head, fork = current_scope()
+        if task.id != parent.id or config.workflow.merge_mode == "local":
+            _, latest, child, _ = resolve(root, adapter, task, config=config)
+            require_current_task_base(root, config, task, parent, latest, child)
         current = {**evidence(root, task, fingerprint), "head": head, "base_head": fork}
         if final_review_status(settings, current) != final:
             raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
@@ -4422,6 +4434,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 agent_proxy_environment(config, os.environ)
             prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor, select_reviewer)
             selected, route, preflight_failures = select_reviewer()
+            # The brief summary can take minutes, long enough for a commit to arrive.
+            current_scope()
             if route:
                 expected = {key: selected[key] for key in ("provider", "model", "effort")}
                 expected["profile"] = route["native"][selected["provider"]]

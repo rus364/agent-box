@@ -335,13 +335,15 @@ def describe(root, task, scope, config):
             raise
         raise AgentBoxError(f"{exc} Stop or await the sync agent, verify affected tasks, "
                             f"then agent-box workflow sync {task.id} --reconcile FILE") from None
-    result = {"policy": config.workflow.sync.policy, "events": config.workflow.sync.events,
-              "scope": config.workflow.sync.scope, "references": config.workflow.sync.references,
-              "execution": execution(config, "sync", config.workflow.effective_tier(task.tier), task.id),
-              "command": f"agent-box workflow sync {task.id}", "last_result": prior}
     prior = prior or {}
     event = prior.get("event", "manual")
-    if prior.get("status") == "REQUIRED" and not _disabled_event_reason(config.workflow.sync, event):
+    due = prior.get("status") == "REQUIRED" and not _disabled_event_reason(config.workflow.sync, event)
+    result = {"policy": config.workflow.sync.policy, "events": config.workflow.sync.events,
+              "scope": config.workflow.sync.scope, "references": config.workflow.sync.references,
+              "execution": execution(config, "sync", config.workflow.effective_tier(task.tier), task.id,
+                                     event=event if due else "manual"),
+              "command": f"agent-box workflow sync {task.id}", "last_result": prior or None}
+    if due:
         result["next_step"] = (f"Run plan sync through ab-sync: agent-box workflow sync {task.id} "
                                f"--event {event}; do this before starting affected work")
     elif prior.get("status") in PENDING:
@@ -759,8 +761,16 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         save(root, task, scope, result)
 
     try:
-        output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment,
-                                  on_sync_checkpoint=checkpoint, work_fds=sync_fds)
+        try:
+            output = workflow.execute(config.workflow, selected, "sync", root, prompt, assignment=assignment,
+                                      on_sync_checkpoint=checkpoint, work_fds=sync_fds)
+        except KeyboardInterrupt:
+            # Recovery data is saved right before the agent starts. Without it nothing
+            # was written; with it the RUNNING record keeps the replay guard.
+            if "recovery" not in result:
+                result.update(status="REQUIRED", reason="Cancelled before the sync agent started")
+                _save_required(root, task, scope, result)
+            raise
         report = output["report"]
         result.update(route=output["route"], usage=output["diagnostics"]["usage"])
         for key in SYNC_EVIDENCE:

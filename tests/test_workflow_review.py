@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import shlex
 import shutil
 import stat
@@ -2217,6 +2218,18 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 0))
         self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
         self.assertNotIn("pending_round", self.run_workflow("inspect", "1")["review"])
+        with self.assertRaisesRegex(AgentBoxError, "abandoned"):
+            self.run_workflow("review-result", "1")
+
+    def test_termination_during_provider_setup_abandons_the_round(self):
+        """The default SIGTERM action would skip the record and leave a round nobody can explain."""
+        def setup(*args, **kwargs):
+            signal.raise_signal(signal.SIGTERM)
+
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch.object(workflow, "run", side_effect=setup), self.assertRaises(KeyboardInterrupt):
+            self.run_workflow("review", "1", "--managed")
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
         with self.assertRaisesRegex(AgentBoxError, "abandoned"):
             self.run_workflow("review-result", "1")
 

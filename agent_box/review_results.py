@@ -24,6 +24,10 @@ class InvalidReceipt(AgentBoxError):
     """A missing or damaged receipt cannot be reconciled even after access returns."""
 
 
+class ExpiredReceipt(InvalidReceipt):
+    """An intact receipt past its retention."""
+
+
 def directory(state, root, *, create=True):
     family = state / family_directory(root)
     target = family / "review-results"
@@ -173,6 +177,10 @@ def find(state, root, binding, task, round_id=None):
                     or (round_id is not None and descriptor["delegation"] != round_id)):
                 continue
             return receipt, value, path
+        except ExpiredReceipt:
+            # Permanent, unlike a storage failure: the caller may start over.
+            if round_id:
+                raise
         except (AgentBoxError, KeyError, TypeError):
             if round_id:
                 raise AgentBoxError("Saved review result or recovery seal is missing or changed") from None
@@ -191,7 +199,7 @@ def read(state, root, receipt):
     if any(receipt.get(key) != value for key, value in seal.items()):
         raise InvalidReceipt("Review result was replaced or modified; no acceptance recorded")
     if time.time() - record["created_at"] > MAX_AGE:
-        raise InvalidReceipt("Review result expired; no acceptance recorded")
+        raise ExpiredReceipt("Review result expired; no acceptance recorded")
     return record, path
 
 

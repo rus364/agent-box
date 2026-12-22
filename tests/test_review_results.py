@@ -203,6 +203,17 @@ class ReviewResultTests(unittest.TestCase):
         with patch.object(workflow, "run", side_effect=provider):
             self.assertEqual(self.review()["reconciliation"]["status"], "applied")
 
+    def test_expired_unindexed_receipt_does_not_block_the_task(self):
+        """An answer that can never be applied must not refuse inspection and every later review."""
+        self.native_round()
+        with patch.object(workflow, "save_review_state", side_effect=OSError("index unavailable")):
+            result = self.native()
+        with patch.object(review_results, "MAX_AGE", -1):
+            self.assertNotIn("review-result", str(self.run_workflow("inspect", "1").get("next_step")))
+            with self.assertRaisesRegex(AgentBoxError, "expired"):
+                self.retry(result)
+            self.assertNotEqual(self.native_round()["round"], result["round"])
+
     def test_receipt_recovery_racing_the_writer_counts_the_answer_once(self):
         """A receipt becomes visible before its writer can take the budget lock."""
         save = review_results.save

@@ -564,6 +564,9 @@ class CloudReviewTests(LandingCase):
             with self.subTest(error=error), self.assertRaises(AgentBoxError):
                 self.review()
         self.post_error = None
+        with patch("agent_box.github_review.tempfile.TemporaryDirectory", side_effect=OSError("disk full")), \
+                self.assertRaises(OSError):
+            self.review()
         self.assertEqual(self.review()["round"], opened["round"])
         self.assertIn("exactly one Verdict:", self.published())
         self.review()

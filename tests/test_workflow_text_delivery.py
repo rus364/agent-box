@@ -84,6 +84,31 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                     self.run_workflow("review", "1", *flags)
                 select.assert_not_called()
 
+    def test_a_brief_no_scout_can_summarize_leaves_the_balance_turn_unused(self):
+        """Selection advances the rotation, so a launch that must be refused has to stop before it."""
+        self.config.workflow.scout.models = []
+        self.review_brief.write_text("x" * 70000)
+        for args in (("review", "1"), ("delegate", "1", "--role", "worker")):
+            with self.subTest(args=args), patch.object(workflow, "candidates") as select, \
+                    self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*scout.models is empty"):
+                self.run_workflow(*args, "--managed", "--brief", str(self.review_brief))
+            select.assert_not_called()
+
+    def test_a_commit_made_during_the_brief_summary_cancels_the_review(self):
+        """The summary takes minutes; a verdict on the old head could never be recorded."""
+        self.review_brief.write_text("x" * 70000)
+
+        def summarize(route, role, *args, **kwargs):
+            self.assertEqual(role, "scout")
+            workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Move during the summary")
+            return "Brief summary."
+
+        with patch.object(workflow, "run", side_effect=summarize) as run, \
+                self.assertRaisesRegex(AgentBoxError, "Code or base changed before review"):
+            self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
+        run.assert_called_once()
+        self.assertFalse(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
+
     def test_unsupported_managed_provider_cannot_spend_a_brief_summary(self):
         """A CLI that cannot start must be refused before the scout receives the notes."""
         self.review_brief.write_text("x" * 70000)
