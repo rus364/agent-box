@@ -51,6 +51,13 @@ An unauthorized tool step or unconfirmed write still invalidates the answer. For
 billing, model IDs, effort and fallback rules, see
 [managed Antigravity roles](workflow.md#managed-antigravity-roles).
 
+A worker list containing `agy` can still return a native Codex or Claude
+handoff when weights cannot change the opener. Omit `--write-path` to
+allow that choice. Every managed attempt from this list, including a retry,
+uses the same [worker grants](workflow.md#roles). When weights can change
+the opener, the list requires grants before selection. Scout, reviewer and
+sync lists containing `agy` always run managed.
+
 ### Why workflow roles use managed execution
 
 - On Linux amd64 with `agy` 1.5.30 and one Google AI Pro account, `agy models`

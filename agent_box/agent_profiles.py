@@ -38,6 +38,8 @@ def profile_name(role, tier=None):
 
 
 PROJECT_REVIEWER_PROFILE = profile_name("reviewer", PROJECT_REVIEWER_TIER)
+UNPINNED_TIER = "unpinned"
+UNPINNED_DELEGATE_PROFILES = {role: profile_name(role, UNPINNED_TIER) for role in ("worker", "scout")}
 
 
 def describe(provider, role, tier, spec, position=None):
@@ -60,9 +62,14 @@ def describe(provider, role, tier, spec, position=None):
 
 def body(provider, role, tier, spec, position=None):
     name = profile_name(role, tier)
-    description = ("Independent Codex reviewer. Spawn only when agent-box workflow review names this profile; "
-                   "apply spawn_options when supplied."
-                   if spec is None else describe(provider, role, tier, spec, position))
+    if spec is not None:
+        description = describe(provider, role, tier, spec, position)
+    elif role == "reviewer":
+        description = ("Independent Codex reviewer. Spawn only when agent-box workflow review names this profile; "
+                       "apply spawn_options when supplied.")
+    else:
+        description = (f"Agent-box Codex {role}. Spawn only when agent-box workflow delegate names this profile. "
+                       "Pass both spawn_options explicitly.")
     instructions = profile_instructions(role)
     if provider == "codex":
         fields = {"name": name, "description": description}
@@ -463,8 +470,10 @@ def sync(config, codex_home, claude_home):
         desired = {profile_name(role, tier) + suffix: (role, tier, models)
                    for role, tier, models in profile_lists(config)}
         if provider == "codex":
-            # Codex applies role pins after spawn overrides. Leave both fields unset for project picks.
+            # Codex applies profile pins after spawn overrides, so these roles must leave both fields unset.
             desired[PROJECT_REVIEWER_PROFILE + suffix] = ("reviewer", PROJECT_REVIEWER_TIER, None)
+            for role, name in UNPINNED_DELEGATE_PROFILES.items():
+                desired[name + suffix] = (role, UNPINNED_TIER, None)
         profiles = {}
         for name, (role, tier, models) in desired.items():
             spec = profile_candidate(models, provider, role) if models is not None else None

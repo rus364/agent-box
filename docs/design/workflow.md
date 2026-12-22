@@ -114,8 +114,9 @@ while existing managed worktrees remain usable.
 
 - Native delegation inherits the coordinator's workspace, `.git` and
   credentials. The worker and scout contract also applies to managed
-  delegation. Managed MiniMax and Antigravity lists use private scope tools
-  across provider fallbacks. Workers and scouts are only launched, never tracked.
+  delegation. Managed runs with MiniMax, Antigravity or Freehand in the
+  list use private scope tools across provider fallbacks. Workers and scouts
+  are only launched, never tracked.
 - The scoped server returns guidance for a bad selector, missing file or
   unmet tracker prerequisite. In workflow storage, a missing entry directly
   in a granted reading directory or one of its ancestors gets a hint naming
@@ -135,7 +136,7 @@ while existing managed worktrees remain usable.
   digest of the normalized paths. A pending operation or a failed call that
   could match a completed edit prevents acceptance. A cancellation of a
   different operation remains diagnostic only.
-- `delegate` runs the role's selected usable candidate once as a fresh process
+- A managed `delegate` runs the selected candidate in a fresh process
   and prints its Markdown answer on stdout. The route, token usage, tool
   diagnostics and path of a private copy follow on stderr as one JSON line.
   The prompt asks for `## Done`, `## Evidence` and `## Limitations`. Workflow
@@ -158,22 +159,27 @@ while existing managed worktrees remain usable.
   Each holds a per-checkout slot through the CLI and any scoped reader,
   including while waiting for the first model response. The coordinator
   counts its native scouts itself.
-- When weights can change the list opener, inspection reports `balanced: true`
-  without consuming a turn. Lists containing `agy` for any role or `mcode`
-  for a worker always run managed. A detected CLI sees
-  `for_this_session: managed` for those lists, and `for_this_session: balanced`
-  for other lists whose weights can change the opener. That value defers
-  selection to launch, where the chosen candidate's native eligibility is
-  checked. Run the command shown in `managed` without `--native`. For worker
-  lists containing `agy` or `mcode`, add `--write-path PATH` for each assigned
-  file or subtree on every launch, whichever vendor is picked.
+- A native worker follows its assignment even when the list contains
+  `agy`, `freehand` or `mcode`. A managed run from that list requires
+  `--write-path PATH` for each writable file or subtree. Every candidate gets
+  the same grants even if filtering removes the scoped provider. Explicit
+  grants force managed execution even with `--native`, so a plain command
+  that can still return a native handoff omits them. Without grants, a
+  managed pick is refused before dispatch.
+- When weights can change the opener, inspection reports `balanced: true`
+  without consuming a turn. A worker list with a scoped provider then stays
+  managed and checks grants before selection so refusal spends no turn.
+  Scout, reviewer and sync lists containing `agy` or `freehand` always run
+  managed. For other balanced lists, `for_this_session: balanced` defers the
+  native decision to launch. Run the command shown in `managed` without
+  `--native`.
 - The plain `managed` command (no `--native`, no `--managed`) of a delegate,
   review or plan sync selects once after reserve filtering and any balancing.
   A `launch: native` handoff requires a list that allows native execution and
-  a pick matching the detected CLI's saved profile candidate (model, effort,
-  inherited speed, built-in API, no `ext` session). The installed file must
-  match both its ownership digest and the current rendering. Missing,
-  symlinked, edited or stale profiles leave the run managed. A Claude pick
+  a pick the detected CLI can run with the selected model and effort,
+  inherited speed and built-in API outside an `ext` session. A profile is
+  eligible only if the installed file matches both its ownership digest
+  and the current rendering. A Claude pick
   stays managed if `CLAUDE_CODE_EFFORT_LEVEL` or `CLAUDE_CODE_SUBAGENT_MODEL`
   is nonempty because either can override the profile. Safe mode hides custom
   profiles, so Claude picks also stay managed in `--safe-mode` sessions
@@ -182,7 +188,10 @@ while existing managed worktrees remain usable.
   therefore run natively although static inspection reported `managed`. The
   handoff names `profile`, `message` and `result_command`. MiniMax scouts require
   the complete foreground `task_call` to identify and verify the child result.
-  A failed spawn before work uses `--managed`. If a native reviewer starts
+  Every worker or scout handoff supplies `managed_retry` with `--managed`,
+  the original `--model` if given and any required `--write-path PATH`
+  placeholder. Use it if the spawn tool lacks the requested arguments or
+  spawning fails before work starts. If a native reviewer starts
   and then becomes unavailable, the coordinator runs `fallback_command`
   (`--managed --round=ROUND`) to skip that candidate. The command checks
   the pending native scope and retains list order after filtering without
@@ -590,7 +599,7 @@ records the verdict without provider usage or reviewer wall time.
 
 - Global `workflow.balance.mode` is `off` by default; ordered selection stays
   unchanged. `weighted` uses static vendor shares in `workflow.balance.weights`:
-  `codex`, `claude`, `mcode`, `agy` or a configured external API name, each a nonnegative whole
+  `codex`, `claude`, `mcode`, `agy`, `freehand` or a configured external API name, each a nonnegative whole
   number. A session drops weights of APIs it cannot reach. Unknown names and weighted mode without a positive weight are errors.
   Weights describe subscriptions; usage-score argmax herds onto lagging data,
   while random allocation produces streaks.
@@ -626,7 +635,8 @@ records the verdict without provider usage or reviewer wall time.
   reports `balanced: true` for multiple positive vendor shares or a sole
   weighted vendor behind the opener. The
   [role's launch route](#roles-and-delegation) determines whether that
-  selection can return a native handoff.
+  selection can return a native handoff. If weights can change the opener,
+  even a scoped worker fallback requires grants before selection.
 - Every managed role can advance on a recognized initial API rejection. Claude
   must report an unsuccessful first API turn with zero usage and no model activity.
   Codex must end its first turn with a recognized provider error and no agent
@@ -654,16 +664,23 @@ records the verdict without provider usage or reviewer wall time.
 - `config apply` installs native profiles with exact model and effort per CLI
   and role (`ab-scout`, `ab-worker`, `ab-sync`, `ab-reviewer`, and
   `ab-worker-N`, `ab-sync-N`, `ab-reviewer-N` for nonempty tiers), each from
-  that CLI's first built-in-API candidate. Inspection and launch verify the
-  installed file against the rendering from the saved list at the effective
-  path. An empty project tier selects the saved role profile. Codex's
-  `ab-reviewer-project` disables automatic memories and leaves model and effort
+  that CLI's first eligible built-in candidate. An empty project tier selects
+  the saved role profile. An exact pinned profile takes priority.
+- Codex applies profile pins after spawn arguments. For a different built-in
+  worker or scout pick with non-default effort, including a reserve fallback
+  or a one-launch `--model`, workflow can use `ab-worker-unpinned`
+  (workspace-write) or `ab-scout-unpinned` (read-only). Both omit model and
+  effort. The coordinator starts a fresh agent and passes the handoff's
+  `spawn_options` explicitly as `model` and `reasoning_effort`. If the
+  required profile is missing, edited or stale, the pick runs managed.
+- Codex's `ab-reviewer-project` disables automatic memories and leaves model and effort
   unset. With a configured reviewer whose shared profile does not match, the
   coordinator confirms supported pairs with `--project-native MODEL EFFORT`;
   the handoff selects a pair and the round checks it on submission. With an
   empty reviewer list, Codex uses this profile without selecting or checking a
-  pair. Other configured roles and CLIs require a matching saved profile. Agent-box removes intact profiles it no
-  longer defines. The CLI confirms live support when it spawns
+  pair. Other configured roles and CLIs require a matching saved profile.
+- Agent-box removes intact profiles it no longer defines.
+  The CLI confirms live support when it spawns
   the agent. Sessions launched through `ext` use managed runs to restore the
   built-in environment because native children inherit the external API.
   Effort `default` omits the override; it is not a literal provider value.

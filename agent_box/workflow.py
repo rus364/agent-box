@@ -34,7 +34,8 @@ from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
-from .agent_profiles import PROJECT_REVIEWER_PROFILE, PROJECT_REVIEWER_TIER
+from .agent_profiles import (PROFILE_SUFFIXES, PROJECT_REVIEWER_PROFILE, PROJECT_REVIEWER_TIER,
+                             UNPINNED_DELEGATE_PROFILES, UNPINNED_TIER)
 from .atomicio import atomic_write_bytes, atomic_write_file, atomic_write_text
 from . import migrations
 from .config import AGENT_PROVIDERS, effective_config, effective_config_source, vendor, vendor_names
@@ -3472,9 +3473,11 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Grant a file or directory to workers (forces managed execution even with --native). End new directories with /. Repeat or use . for project-wide work. Required for MiniMax, Antigravity and Freehand")
+                             help="Grant a file or directory to workers (forces managed execution even with --native). "
+                                  "End new directories with /. Repeat or use . for project-wide work. Required on "
+                                  "managed runs with MiniMax, Antigravity or Freehand in the list")
             cmd.add_argument("--model", metavar=SPEC,
-                             help="Use only this model for one launch, overriding session pins and task tiers; native only when this session's installed profile runs exactly that model; never saved")
+                             help="Use only this model for one launch, overriding session pins and task tiers; native only when an installed profile of this session's CLI can run it; never saved")
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument("--native", action="store_true",
                               help="Prepare the same assignment as generated file pages for the configured native profile")
@@ -3842,7 +3845,6 @@ def native_candidate_limitation(candidate, role=None):
         return "Claude Plan sync requires managed execution for scoped tracker writes without Bash length limits"
     if session_external_api():
         return "native subagents inherit this session's external API"
-    from .agent_profiles import PROFILE_SUFFIXES
     if provider not in PROFILE_SUFFIXES and not (provider == "mcode" and role == "scout"):
         return f"{provider} requires managed execution"
     if provider == "claude":
@@ -3888,6 +3890,9 @@ def native_profile(config, role, tier, candidate, project_reviewer=installed_pro
     if (profile["model"] and all(candidate.get(key, default) == profile.get(key, default) for key, default in fields)
             and installed_profile_matches(home, provider, role, profile_tier, profile, models)):
         return profile_name(role, profile_tier)
+    if (provider == "codex" and role in UNPINNED_DELEGATE_PROFILES and candidate["effort"] != "default"
+            and installed_profile_matches(home, provider, role, UNPINNED_TIER, None, None)):
+        return UNPINNED_DELEGATE_PROFILES[role]
     if (role == "reviewer" and provider == "codex" and path in getattr(config, "_project_review_lists", ())
             and project_reviewer()):
         return PROJECT_REVIEWER_PROFILE
@@ -3899,12 +3904,26 @@ def delegation_off(settings, role, path):
     return role in ("worker", "scout") and not path.startswith("--") and not settings.role(role).delegate
 
 
-def native_list_limitation(role, models):
-    """A native handoff has no way to enforce the assignment's managed grants."""
-    providers = {candidate["provider"] for candidate in models}
-    if role == "worker" and (scoped := providers & SCOPED_PROVIDERS):
-        return f"Worker lists containing {' or '.join(sorted(scoped))} require managed --write-path grants"
-    if managed := providers & {"agy", "freehand"}:
+def balance_changes_opener(settings, path, models):
+    """A rotation or a sole weighted vendor behind the opener defers the choice to launch."""
+    if path.startswith("--") or settings.balance.mode != "weighted":
+        return False
+    weights = eligible_weights(settings, models)
+    return len(weights) > 1 or bool(weights) and vendor(models[0]) not in weights
+
+
+def scoped_worker_providers(role, models):
+    """Managed grants cover the original list even after reserve and availability filtering."""
+    return SCOPED_PROVIDERS.intersection(spec["provider"] for spec in models) if role == "worker" else set()
+
+
+def native_list_limitation(role, models, *, balanced=False):
+    """Refusing a managed worker for missing grants must never spend a balance turn."""
+    if role == "worker":
+        if balanced and (scoped := scoped_worker_providers(role, models)):
+            return f"Worker lists containing {' or '.join(sorted(scoped))} require managed --write-path grants"
+        return None
+    if managed := {"agy", "freehand"}.intersection(spec["provider"] for spec in models):
         return f"Candidate lists containing {' or '.join(sorted(managed))} require managed scope tools"
     return None
 
@@ -3914,15 +3933,9 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None, brief
 
     An empty reviewer list requires an independent native reviewer; other
     empty worker/scout lists, or their delegate switch off, mean the coordinator's
-    own session does the work: a subagent on the session's model would only
-    reread the same context. A
-    configured list means delegation to its first candidate: natively when
-    the session runs that candidate's CLI, else as a managed CLI. A profile
-    runs its provider's first usable candidate, which is a later, fallback
-    choice unless it opens the list, so only the list's opening provider
-    counts. Profiles are written by config apply from saved lists, so a
-    session pin has none. The session's provider is the coordinator's to
-    know, so the route is named per provider. The sync agent always requires its own list.
+    own session does the work. Only the opener's provider can offer a native
+    route at inspection. A different provider's profile would skip the preferred
+    candidate. Session pins always run managed. Sync requires its own list.
     A reviewer order that needs the code's authors is not guessed: without
     them inspect names the rerun instead of a route. Unless the list always
     runs managed, weights that can change the opener defer the route to launch.
@@ -3957,10 +3970,8 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None, brief
                     "next": f"Rerun agent-box workflow inspect {task_id} {AUTHOR_FORM}"}
         named = " --author " + (" ".join(authors) or "unknown")
     first, native = models[0], {}
-    weights = eligible_weights(config.workflow, models) if config.workflow.balance.mode == "weighted" else {}
-    # A rotation, or a sole weighted vendor that does not open the list, changes the opener.
-    balanced = not path.startswith("--") and (len(weights) > 1 or bool(weights) and vendor(first) not in weights)
-    list_limitation = native_list_limitation(role, models)
+    balanced = balance_changes_opener(config.workflow, path, models)
+    list_limitation = native_list_limitation(role, models, balanced=balanced)
     launch_decides = balanced and not list_limitation
     limitation = list_limitation or (None if launch_decides else native_candidate_limitation(first, role))
     # All project model/effort pairs share one unpinned reviewer profile.
@@ -3973,17 +3984,24 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None, brief
         project_options = [{"model": spec["model"], "reasoning_effort": spec["effort"]} for spec in models
                            if spec["provider"] == "codex"
                            and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
+    session_route = "balanced" if launch_decides else "native" if provider in native else "managed"
+    # A grant forces managed execution. Keep the plain command usable when reserve
+    # filtering can still hand a later worker to this session.
+    grants = ""
+    if session_route == "managed" and scoped_worker_providers(role, models):
+        if list_limitation or not any(spec["provider"] == provider and native_profile(config, role, tier, spec)
+                                      for spec in models[1:]):
+            grants = " --write-path PATH"
     return {"mode": "delegate", "models": path, "native": native,
             **({"project_spawn_options": project_options} if project_options else {}),
             **({"balanced": True} if balanced else {}),
             **({"native_limitation": limitation} if limitation else {}),
-            **({"for_this_session": "balanced" if launch_decides else "native" if provider in native else "managed"}
-               if provider else {}),
+            **({"for_this_session": session_route} if provider else {}),
             "managed": (f"agent-box workflow review {task_id}{named}" if role == "reviewer" else
                         f"agent-box workflow sync {task_id} --output reference"
                         + (f" --event {event}" if event != "manual" else "") if role == "sync" else
                         f"agent-box workflow delegate {task_id} --role {role} --brief {shlex.quote(brief or 'FILE')} "
-                        "--output reference")}
+                        "--output reference" + grants)}
 
 
 SESSION_PROVIDER_HELP = ("Session CLI for --native (auto-detected when omitted). "
@@ -4024,10 +4042,8 @@ def native_session_provider(provider):
 def native_provider(route, provider):
     """The session provider a native launch serves, refusing one its route does not name.
 
-    Every provider has a profile of the same name running that provider's own
-    first candidate, a fallback unless it opens the list; the route names only
-    the opening provider. Reading the profile name alone once ran fallbacks
-    while the session's route was managed, so the launch checks it here.
+    Several providers share profile names. Only the opener's provider can
+    honor the selection without skipping ahead to a fallback.
     """
     if route["mode"] == "authors-required":
         raise AgentBoxError(f"workflow.review.other_vendor_first orders reviewers by the code's authors; "
@@ -4051,17 +4067,14 @@ def require_native_reserve(config, route, candidate):
 def launch_native_route(config, role, tier, task_id, selected, authors=None, *, brief=None, event="manual"):
     """Hand the launch-time pick to the session's profile when it runs exactly that candidate.
 
-    Balancing and reserve filtering both choose at launch, so a pick of the
-    session CLI may run natively on any route. Limiting this to balanced routes
-    ran a reserve fallback as a managed copy of the model the session's own
-    profile runs. The exact match stays: reserve filtering can also select a
-    later model of the same CLI, and spawning the first-model profile would
-    discard that selection and bypass the reserve.
+    Both balancing and reserve filtering can select a later model, even
+    within one CLI. Spawning the opener's pinned profile in that case would
+    discard the selection and could bypass the reserve.
     """
     if session_provider() != selected["provider"]:
         return None
-    _, models = config.workflow.models_for(role, tier, authors or ())
-    if native_list_limitation(role, models):
+    path, models = config.workflow.models_for(role, tier, authors or ())
+    if native_list_limitation(role, models, balanced=balance_changes_opener(config.workflow, path, models)):
         return None
     profile = native_profile(config, role, tier, selected)
     if not profile:
@@ -4150,10 +4163,10 @@ def _delegate(args, root, slots, adapter, config, task):
     # Freeze the grant type once across candidates. A moved file must
     # never become a subtree permission just because its name is vacant.
     for i, name in enumerate(writes):
-        path = root / name
-        if path.is_dir():
+        target = root / name
+        if target.is_dir():
             writes[i] = str(Path(name)) + "/"
-        elif name.endswith("/") and os.path.lexists(path):
+        elif name.endswith("/") and os.path.lexists(target):
             raise AgentBoxError(f"--write-path {name} does not name a directory")
     if args.role == "worker":
         _, info, current, _ = resolve(root, adapter, task, config=config)
@@ -4170,16 +4183,21 @@ def _delegate(args, root, slots, adapter, config, task):
     work_fds = slots.enter_context(slot)
     scout_fds = work_fds if args.role == "scout" else ()
     if args.model is not None:
-        models = parse_spec("--model", args.model)
-    if not native and args.role == "worker" and not writes and native_list_limitation("worker", models):
-        raise AgentBoxError("Supply --write-path PATH for each file or subtree assigned to a scoped worker")
+        path, models = "--model", parse_spec("--model", args.model)
+    needs_grants = not writes and bool(scoped_worker_providers(args.role, models))
+    grant_error = "Supply --write-path PATH for each file or subtree assigned to a scoped worker"
+    if (needs_grants and not native and (args.managed or session_provider() not in PROFILE_SUFFIXES
+                                         or balance_changes_opener(config.workflow, path, models))):
+        raise AgentBoxError(grant_error)
+    managed = shlex.join(["agent-box", "workflow", "delegate", args.task, "--role", args.role,
+                          "--brief", args.brief, *(["--model", args.model] if args.model is not None else []),
+                          "--managed", "--output", args.output])
+    if needs_grants:
+        managed += " --write-path PATH"
     if args.model is not None:
         # Keep this pin out of subsequent launches and the configured text-summary scout route.
         launch_config = copy.deepcopy(config)
         launch_config.workflow.pins[args.role] = models
-        managed = shlex.join(["agent-box", "workflow", "delegate", args.task, "--role", args.role,
-                              "--brief", args.brief, "--model", args.model, "--managed", "--output", args.output,
-                              *(f"--write-path={p}" for p in writes)])
         # Validate the explicit choice before an oversized brief can trigger a summary model call.
         selected = candidates(launch_config, args.role, tier)
         route = None if args.managed or writes else model_native_route(
@@ -4205,9 +4223,10 @@ def _delegate(args, root, slots, adapter, config, task):
                           budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
     text_delivery.prepare(config)
     if native and args.model is None:
-        route = execution(config, args.role, tier, task.id, brief=args.brief)
+        route = execution(config, args.role, tier, task.id, provider=args.provider, brief=args.brief)
         native_provider(route, args.provider)
-        require_native_reserve(config.workflow, route, models[0])
+        selected = models[0]
+        require_native_reserve(config.workflow, route, selected)
     elif args.model is None:
         selected = candidates(config, args.role, tier)
         route = None if args.managed or writes else launch_native_route(
@@ -4215,6 +4234,8 @@ def _delegate(args, root, slots, adapter, config, task):
     assignment = {"writes": writes}
     overhead = 0
     if not route:
+        if needs_grants:
+            raise AgentBoxError(grant_error)
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
         overhead = prompt_overhead([selected, *selected["fallbacks"]])
     budget = config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead
@@ -4241,7 +4262,13 @@ def _delegate(args, root, slots, adapter, config, task):
         artifact = text_delivery.publish(prompt, config, issuer=issuer)
         handoff = {"task": task.id, "role": args.role, "route": route, "input": artifact,
                    "launch": "native", "profile": next(iter(route["native"].values())),
-                   "message": bootstrap(args.role, artifact), "result_command": "agent-box workflow delegate-result"}
+                   "managed_retry": managed, "message": bootstrap(args.role, artifact),
+                   "result_command": "agent-box workflow delegate-result"}
+        if handoff["profile"] == UNPINNED_DELEGATE_PROFILES[args.role]:
+            handoff["spawn_options"] = {"model": selected["model"], "reasoning_effort": selected["effort"]}
+            handoff["instructions"] = ("Start in fresh context and pass both spawn_options explicitly. "
+                                       "Run managed_retry if the tool lacks either argument or spawning fails "
+                                       "before work starts.")
         if checkout is not None:
             handoff["checkout"] = checkout
             if issuer is None:

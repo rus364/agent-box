@@ -392,7 +392,7 @@ class AgentProfileTests(unittest.TestCase):
             sync(config, codex, claude)
             self.assertEqual(sorted(path.name for path in (codex / "agents").glob("*.toml")),
                              ["ab-reviewer-3.toml", "ab-reviewer-project.toml", "ab-reviewer.toml",
-                              "ab-scout.toml", "ab-worker.toml"])
+                              "ab-scout-unpinned.toml", "ab-scout.toml", "ab-worker-unpinned.toml", "ab-worker.toml"])
             self.assertEqual(tomllib.loads((codex / "agents/ab-reviewer-3.toml").read_text())["model"], "reviewer-tier3")
             project = tomllib.loads((codex / "agents/ab-reviewer-project.toml").read_text())
             shared = tomllib.loads((codex / "agents/ab-reviewer.toml").read_text())
@@ -402,6 +402,31 @@ class AgentProfileTests(unittest.TestCase):
             self.assertEqual(project["developer_instructions"], shared["developer_instructions"])
             self.assertTrue(tomllib.loads((codex / "agents/ab-scout.toml").read_text())["description"].startswith(
                 "agent-box scout on codex scout-model, candidate 1 of 1."))
+
+    def test_unpinned_codex_delegates_keep_role_permissions_and_respect_local_edits(self):
+        """An explicit spawn needs both fields free even with empty lists, and cleanup may only retire owned files."""
+        with tempfile.TemporaryDirectory() as directory:
+            codex, claude = Path(directory) / "codex", Path(directory) / "claude"
+            config = Config()
+            config.workflow.enabled = True
+            self.assertEqual(sync(config, codex, claude), [])
+            for role, sandbox in (("worker", "workspace-write"), ("scout", "read-only")):
+                name = f"ab-{role}-unpinned"
+                profile = tomllib.loads((codex / f"agents/{name}.toml").read_text())
+                self.assertEqual((profile["name"], profile["sandbox_mode"]), (name, sandbox))
+                self.assertNotIn("model", profile)
+                self.assertNotIn("model_reasoning_effort", profile)
+                self.assertIn("workflow delegate", profile["description"])
+                self.assertEqual(profile["developer_instructions"], agent_profiles.profile_instructions(role))
+                self.assertFalse((claude / f"agents/{name}.md").exists())
+
+            edited = codex / "agents/ab-scout-unpinned.toml"
+            edited.write_text("# custom scout\n")
+            config.workflow.enabled = False
+            self.assertTrue(any(edited.name in message for message in sync(config, codex, claude)))
+            self.assertEqual(edited.read_text(), "# custom scout\n")
+            self.assertFalse((codex / "agents/ab-worker-unpinned.toml").exists())
+            self.assertFalse((codex / "agents/ab-worker-unpinned.toml.agent-box").exists())
 
     def test_only_codex_reviewer_profiles_override_automatic_memory(self):
         """Every independent review starts without automatic memories; other roles inherit the choice."""

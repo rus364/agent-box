@@ -208,7 +208,7 @@ before dispatch if the native tool is unavailable.
 Standalone MiniMax sessions retain their own task tools. An agent-box
 coordinator follows the workflow route. Assigned roles cannot delegate.
 Internal helpers and sibling judgments cannot supply independent review.
-Workers and Plan sync run managed to share grants and writer exclusion.
+MiniMax workers and Plan sync run managed to share grants and writer exclusion.
 
 ### Child memory check
 
@@ -285,9 +285,12 @@ limitation and return `INCONCLUSIVE`.
 Only workers can edit, save, move or remove regular files. Prefer
 `edit_file(entry, old, new)` for small changes with one exact match.
 `save_file` cannot replace a non-empty file with empty text.
-For a managed MiniMax worker (including a fallback), pass one
-`workflow delegate` option `--write-path PATH` per assigned file or subtree
-relative to the checkout. End a new directory with `/`. Other new paths
+A worker list that includes MiniMax can return a native Codex or Claude
+handoff when weights cannot change the opener. Leave off `--write-path`
+to allow that choice. For every managed run from the list, including a
+[managed retry](workflow.md#models-and-routing), pass one `workflow delegate`
+option `--write-path PATH` per assigned file or subtree relative to the
+checkout. End a new directory with `/`. Other new paths
 grant one file. Both sides of a move need permission. The tools verify
 parent locations before and after reversible renames. If another writer
 prevents rollback, inspect both paths and any `.agent-box-move-*`,

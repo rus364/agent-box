@@ -3,8 +3,8 @@
 The prepare/descriptor/report ceremony bound a delegate's report to its scope,
 HEAD and requirements; most of its refusals fired after a paid run, on edits
 that changed nothing the delegate relied on. These tests protect the
-replacement: pick the role's first available candidate, run it once in a fresh
-managed process, return its answer, and keep nothing that later commands check.
+replacement. Deliver the selected candidate's assignment to a fresh native
+agent or managed process and keep no run that later commands must check.
 """
 import contextlib
 import copy
@@ -113,10 +113,11 @@ class DelegateCommandTests(WorkflowCase):
                 self.delegate("scout", "--managed")
             run.assert_called_once()
 
-    def test_one_launch_model_runs_workers_and_scouts_managed_even_with_empty_lists(self):
+    def test_one_launch_model_runs_managed_with_empty_lists_and_no_unpinned_profile(self):
         """An explicit choice supplies the candidate without requiring saved models or an installed native profile."""
         for role in ("worker", "scout"):
             self.config.workflow.role(role).models = []
+            (runtime.CODEX_HOME / f"agents/ab-{role}-unpinned.toml").unlink()
             for spec, provider, model, effort in (("codex:gpt-6.1-sol:high", "codex", "gpt-6.1-sol", "high"),
                                                  ("claude:opus:low", "claude", "opus", "low"),
                                                  ("codex:model:variant", "codex", "model:variant", "default")):
@@ -230,12 +231,70 @@ class DelegateCommandTests(WorkflowCase):
                         self.assertEqual(run.call_count, 1)
         self.config.workflow.pins = {}
 
+    def test_one_launch_codex_model_uses_the_pinned_profile_only_for_an_exact_match(self):
+        """A Codex pin overrides spawn arguments, so a different model or effort needs an unpinned role."""
+        brief = Path(self.directory.name) / "worker's notes.md"
+        brief.write_text(self.review_brief.read_text())
+        for role in ("worker", "scout"):
+            self.config.workflow.role(role).models = [candidate("codex", "astra", "xhigh")]
+            install_profiles(self.config)
+            with (self.subTest(role=role), routing_session("codex"),
+                  patch.object(workflow, "run", return_value=ANSWER) as run):
+                pinned = self.delegate(role, "--model", "codex:astra:xhigh")
+                self.assertEqual(pinned["profile"], f"ab-{role}")
+                self.assertNotIn("spawn_options", pinned)
+                self.assertIn("--managed", shlex.split(pinned["managed_retry"]))
+                for model, effort in (("gpt-6.2-sol", "xhigh"), ("astra", "medium")):
+                    spec = f"codex:{model}:{effort}"
+                    opened = self.delegate(role, "--model", spec, "--output", "reference", brief=brief)
+                    self.assertEqual((opened["launch"], opened["profile"]), ("native", f"ab-{role}-unpinned"))
+                    self.assertEqual(opened["spawn_options"], {"model": model, "reasoning_effort": effort})
+                    for token in ("fresh context", "both spawn_options", "managed_retry"):
+                        self.assertIn(token, opened["instructions"])
+                    run.assert_not_called()
+                    retry = shlex.split(opened["managed_retry"])
+                    self.assertEqual(retry, ["agent-box", "workflow", "delegate", "1", "--role", role,
+                                             "--brief", str(brief), "--model", spec, "--managed", "--output", "reference"])
+                    result = self.run_workflow(*retry[2:])
+                    self.assertEqual((result["route"]["model"], result["route"]["effort"]), (model, effort))
+                    run.assert_called_once()
+                    run.reset_mock()
+
+    def test_codex_unpinned_role_cannot_supply_default_effort_or_override_a_session_pin(self):
+        """Omitting effort can inherit the parent's override, and a session pin always requests a managed launch."""
+        for role in ("worker", "scout"):
+            self.config.workflow.pins[role] = [candidate("codex", "session", "high")]
+            with (self.subTest(role=role), routing_session("codex"),
+                  patch.object(workflow, "run", return_value=ANSWER) as run):
+                self.assertEqual(self.delegate(role)["route"]["model"], "session")
+                result = self.delegate(role, "--model", "codex:other:default")
+                self.assertEqual((result["route"]["model"], result["route"]["effort"]), ("other", "default"))
+                self.assertEqual(run.call_count, 2)
+
+    def test_codex_unpinned_profile_must_be_owned_and_current(self):
+        """A user edit or a stale role contract can defeat the handoff even when the name matches."""
+        from agent_box.agent_profiles import reconcile_file
+
+        for role in ("worker", "scout"):
+            profile = runtime.CODEX_HOME / f"agents/ab-{role}-unpinned.toml"
+            reconcile_file(profile, profile.read_text() + "# stale contract\n", [])
+            for condition in ("stale", "edited", "missing"):
+                with (self.subTest(role=role, condition=condition), routing_session("codex"),
+                      patch.object(workflow, "run", return_value=ANSWER) as run):
+                    if condition == "edited":
+                        profile.write_text('model = "other"\n')
+                    elif condition == "missing":
+                        profile.unlink()
+                    result = self.delegate(role, "--model", "codex:requested:high")
+                    self.assertEqual((result["route"]["model"], result["response"]), ("requested", ANSWER))
+                    run.assert_called_once()
+
     def test_one_launch_native_refusal_preserves_a_shell_safe_managed_retry(self):
         """Unknown sessions and unmatched profiles both need a retry retaining the exact spec and brief path."""
         brief = Path(self.directory.name) / "brief ' $(touch unused).md"
         brief.write_text(self.review_brief.read_text())
         for role in ("worker", "scout"):
-            for provider, spec in (("codex", "codex:gpt-6.1-sol:low"),
+            for provider, spec in (("codex", "codex:gpt-6.1-sol:default"),
                                    (None, "codex:model'$(printf unused);:high")):
                 self.config.workflow.role(role).models = [candidate("codex", "gpt-6.1-sol", "high")]
                 with self.subTest(role=role, provider=provider), routing_session(provider), \
@@ -417,7 +476,7 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual(run.call_count, 0 if provider else 1)
 
     def test_balanced_delegate_preserves_reserve_selection_over_the_native_profile(self):
-        """A later model of the session CLI must run managed when its installed profile names the exhausted model."""
+        """The unpinned role must honor the reserve fallback because a Codex pin would restore the exhausted model."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
         exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800, "models": ["profile"]}]}
         for role in ("worker", "scout"):
@@ -430,8 +489,9 @@ class DelegateCommandTests(WorkflowCase):
                     patch.object(workflow, "run", return_value=ANSWER) as run:
                 result = self.delegate(role)
             self.assertEqual(result["route"]["model"], "reserve")
-            self.assertEqual(run.call_count, 1)
-            self.assertNotIn("launch", result)
+            self.assertEqual((result["launch"], result["profile"]), ("native", f"ab-{role}-unpinned"))
+            self.assertEqual(result["spawn_options"], {"model": "reserve", "reasoning_effort": "high"})
+            run.assert_not_called()
 
     def test_unbalanced_reserve_fallback_of_the_session_cli_runs_on_its_native_profile(self):
         """A reserve-skipped opener of the other CLI must not turn the session's own profile model into a managed run.
@@ -460,8 +520,68 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual((forced["route"]["model"], forced["response"]), ("opus", ANSWER))
             run.assert_called_once()
 
+    def test_native_worker_opens_a_mixed_list_but_managed_retries_scope_every_candidate(self):
+        """A possible fallback must neither force managed tools on a native worker nor lose grants on retry."""
+        for scoped in (candidate("mcode", "minimax/MiniMax-M3", "default"),
+                       candidate("agy", "claude-sonnet-5-5-low", "default"),
+                       candidate("freehand", "role-model", "high")):
+            self.config.workflow.worker.models = [candidate("codex", "opener", "high"), scoped]
+            install_profiles(self.config)
+            with (self.subTest(provider=scoped["provider"]), routing_session("codex"),
+                  patch.object(workflow, "run") as run):
+                route = self.run_workflow("inspect", "1")["execution"]["worker"]
+                self.assertEqual((route["for_this_session"], route["native"]), ("native", {"codex": "ab-worker"}))
+                self.assertNotIn("--write-path", route["managed"])
+                for flags in ((), ("--native",)):
+                    opened = self.delegate("worker", *flags)
+                    self.assertEqual((opened["launch"], opened["profile"]), ("native", "ab-worker"))
+                    retry = shlex.split(opened["managed_retry"])
+                    self.assertIn("--managed", retry)
+                    self.assertEqual(retry[-2:], ["--write-path", "PATH"])
+                    with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
+                        self.run_workflow(*retry[2:-2])
+                run.assert_not_called()
+                failure = provider_runner.ProviderFailure("CLI unavailable", "unavailable", stage="launch")
+                run.side_effect = [failure, ANSWER]
+                self.assertEqual(self.run_workflow(*retry[2:-1], "change.py")["response"], ANSWER)
+                attempts = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([item["provider"] for item in attempts], ["codex", scoped["provider"]])
+                for item in attempts:
+                    self.assertTrue(item["scope_required"])
+                    self.assertEqual(item["assignment"], {"writes": ["change.py"]})
+
+    def test_managed_worker_grants_precede_selection_only_when_native_is_ruled_out(self):
+        """Missing grants cannot spend a turn, but a native-capable session must see the actual pick first."""
+        self.config.workflow.worker.models = [candidate("claude", "worker-model", "high"),
+                                              candidate("freehand", "role-model", "high")]
+        install_profiles(self.config)
+        for session in (None, "mcode", "agy", "freehand"):
+            self.run_as(session)
+            with self.subTest(session=session), patch.object(workflow, "candidates") as select:
+                route = self.run_workflow("inspect", "1")["execution"]["worker"]
+                self.assertIn("--write-path PATH", route["managed"])
+                with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
+                    self.delegate("worker")
+                select.assert_not_called()
+
+        with (routing_session("claude"), patch.object(workflow, "run") as run,
+              patch.object(workflow, "usage_snapshot", return_value={
+                  "windows": [{"remaining": 0, "reset_at": 4102444800}]}) as usage):
+            with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
+                self.delegate("worker")
+            usage.assert_called_once_with("claude", no_cache=True)
+            run.assert_not_called()
+
+        self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, "freehand": 1})
+        with routing_session("claude"), patch.object(workflow, "candidates") as select:
+            route = self.run_workflow("inspect", "1")["execution"]["worker"]
+            self.assertIn("--write-path PATH", route["managed"])
+            with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
+                self.delegate("worker")
+            select.assert_not_called()
+
     def test_scoped_worker_list_keeps_grants_after_the_reserve_skips_its_opener(self):
-        """Filtering MiniMax or Antigravity must not turn a scoped worker into an unscoped Claude child."""
+        """A Claude fallback can run natively, but filtering a scoped opener must never weaken a managed retry."""
         exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800},
                                  {"remaining": 0, "reset_at": 4102444800, "models": ["3p"]}]}
         variants = (candidate("mcode", "minimax/MiniMax-M3", "default"),
@@ -473,12 +593,20 @@ class DelegateCommandTests(WorkflowCase):
                     patch.object(workflow, "run", return_value=ANSWER) as run:
                 self.config.workflow.worker.models = [opener, candidate("claude", "worker-model", "high")]
                 install_profiles(self.config)
-                with self.assertRaisesRegex(AgentBoxError, "Supply --write-path"):
-                    self.delegate("worker")
+                route = self.run_workflow("inspect", "1")["execution"]["worker"]
+                self.assertEqual(route["for_this_session"], "managed")
+                self.assertNotIn("--write-path", route["managed"])
+                opened = self.delegate("worker")
+                self.assertEqual((opened["launch"], opened["profile"], opened["route"]["provider"]),
+                                 ("native", "ab-worker", "claude"))
+                self.assertNotIn("--write-path", opened["route"]["managed"])
+                self.assertIn("--write-path PATH", opened["managed_retry"])
+                with self.assertRaisesRegex(AgentBoxError, "Supply --write-path PATH"):
+                    self.delegate("worker", "--managed")
                 with self.assertRaisesRegex(AgentBoxError, "requires? managed"):
                     self.delegate("worker", "--native")
                 run.assert_not_called()
-                self.assertEqual(self.delegate("worker", "--write-path", "change.py")["response"], ANSWER)
+                self.assertEqual(self.delegate("worker", "--managed", "--write-path", "change.py")["response"], ANSWER)
                 selected = run.call_args.args[0]
                 self.assertEqual((selected["provider"], selected["fallbacks"]), ("claude", []))
                 self.assertTrue(selected["scope_required"])
@@ -486,6 +614,7 @@ class DelegateCommandTests(WorkflowCase):
                 # A one-call model pin replaces the scoped list entirely.
                 result = self.delegate("worker", "--model", "claude:worker-model:high")
                 self.assertEqual(result["launch"], "native")
+                self.assertNotIn("--write-path", result["managed_retry"])
                 run.assert_called_once()
 
     def test_balanced_scoped_worker_stays_managed_for_every_pick(self):
@@ -516,6 +645,20 @@ class DelegateCommandTests(WorkflowCase):
                     self.assertEqual((result["route"]["provider"], result["response"]), (winner, ANSWER))
                     self.assertEqual(run.call_args.args[0]["assignment"], {"writes": ["change.py"]})
                 self.assertEqual(turn.call_count, 2)
+
+    def test_antigravity_and_freehand_backups_keep_non_worker_lists_managed(self):
+        """Only workers can opt into grants at launch, so other roles retain their list-wide scope checks."""
+        opener = candidate("codex", "first", "high")
+        with routing_session("codex"):
+            for role in ("scout", "reviewer", "sync"):
+                for backup in (candidate("agy", "claude-sonnet-5-5-low", "default"),
+                               candidate("freehand", "role-model", "high")):
+                    with self.subTest(role=role, backup=backup["provider"]):
+                        self.config.workflow.role(role).models = [opener, backup]
+                        install_profiles(self.config)
+                        route = workflow.execution(self.config, role, None, "1", authors=())
+                        self.assertEqual((route["for_this_session"], route["native"]), ("managed", {}))
+                        self.assertIsNone(workflow.launch_native_route(self.config, role, None, "1", opener, authors=()))
 
     def test_antigravity_scout_pin_requires_managed_execution_and_rejects_orchestrator(self):
         """Workflow pins choose one model, even in an Antigravity coordinator conversation."""
@@ -593,11 +736,7 @@ class DelegateCommandTests(WorkflowCase):
                 run.assert_not_called()
 
     def test_unbalanced_reserve_fallback_stays_managed_unless_the_session_profile_runs_it(self):
-        """A profile runs its CLI's first candidate; any other pick or session would run what was not selected.
-
-        A later same-CLI model chosen past an exhausted profile model, a pick of
-        the other CLI and an unknown session all keep the selection managed.
-        """
+        """A Claude pin for an exhausted model, a different CLI or an unknown session cannot run the selected pick."""
         exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
         for role in ("worker", "scout"):
             self.config.workflow.role(role).models = [candidate("codex", "opener", "high"),
@@ -1158,7 +1297,7 @@ class DelegateCommandTests(WorkflowCase):
             self.delegate("worker")
 
     def test_a_project_list_cannot_borrow_the_profile_rendered_from_the_saved_list(self):
-        """Profiles come from saved lists, so a repository's overlaid pick must run managed, not as another model."""
+        """Claude profiles pin saved models, so a project override needs a managed launch when the pin differs."""
         saved = copy.deepcopy(self.config)
         saved.workflow.worker.models = [candidate("claude", "global", "medium")]
         self.config._project_base = saved
@@ -1193,6 +1332,19 @@ class DelegateCommandTests(WorkflowCase):
                     result = self.delegate("worker")
                 self.assertNotIn("launch", result)
                 self.assertEqual(run.call_args.args[0]["model"], model)
+
+    def test_codex_project_pick_supplies_both_spawn_arguments_even_with_explicit_native(self):
+        """Inspect and --native must honor project overrides without silently restoring the saved profile's pins."""
+        self.config._project_base = copy.deepcopy(self.config)
+        for role in ("worker", "scout"):
+            self.config.workflow.role(role).models = [candidate("codex", "project-model", "high")]
+            with self.subTest(role=role), routing_session("codex"), patch.object(workflow, "run") as run:
+                route = self.run_workflow("inspect", "1")["execution"][role]
+                self.assertEqual(route["native"], {"codex": f"ab-{role}-unpinned"})
+                opened = self.delegate(role, "--native")
+                self.assertEqual(opened["profile"], f"ab-{role}-unpinned")
+                self.assertEqual(opened["spawn_options"], {"model": "project-model", "reasoning_effort": "high"})
+                run.assert_not_called()
 
     def test_project_tier_uses_the_saved_list_at_its_effective_path(self):
         """Clearing a project tier uses the role profile, while an unsaved tier has no tier profile."""
@@ -1385,6 +1537,10 @@ class DelegateContractTests(unittest.TestCase):
         worker_rule = work.partition("For worker assignments")[2].partition(". ")[0]
         self.assertIn("Freehand candidate", worker_rule)
         self.assertIn("--write-path", worker_rule)
+        self.assertIn("managed runs", worker_rule)
+        self.assertIn("Omit grants for a possible native handoff", work)
+        for token in ("spawn_options", "reasoning_effort", "managed_retry"):
+            self.assertIn(token, work)
         fallback_rule = review.partition("Lists with Freehand")[2].partition(". ")[0]
         self.assertIn("only on confirmed unavailability or rejection before work", fallback_rule)
 

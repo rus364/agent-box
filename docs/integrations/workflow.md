@@ -261,11 +261,12 @@ reconciled with the original commit before validation.
 | [Sync](#plan-sync) | Updates task descriptions and journal comments after decisions and merges | Changes project files, Git, lifecycle or dependencies |
 | Reviewer | Reads the task and diff in fresh context and returns a verdict with findings | Changes anything |
 
-The delegated roles use matching native profile names: `ab-worker`, `ab-scout`,
-`ab-reviewer` and `ab-sync` (Codex only).
-Each profile uses the first eligible saved candidate for that CLI and role.
-A managed-only entry can still run first. A later model selected at launch
-can run natively only when it matches the installed profile.
+The native profiles `ab-worker`, `ab-scout`, `ab-reviewer` and `ab-sync`
+(Codex only for sync) pin the first eligible saved candidate for their CLI and
+role. A managed-only entry can still run first. Codex can also use
+`ab-worker-unpinned` or `ab-scout-unpinned` when the selected model or effort
+differs. Follow the [launch handoff](#models-and-routing) for the profile
+and any required spawn arguments.
 
 Before replacing or retiring native profile files and their ownership
 markers, agent-box checks for open writers with a Linux read lease.
@@ -307,9 +308,12 @@ and include the goal, scope, relevant paths, decisions and limitations. Every
 assignment gets a fresh agent with no conversation history. The coordinator
 checks the answer against the code and commits only what it accepts.
 
-When a MiniMax, Antigravity or Freehand worker is on the list, including as
-a fallback, add `--write-path PATH` for each writable file or subtree to the delegate
-command. For example, `--write-path docs --write-path README.md` permits
+A native worker follows the assignment's boundaries even when its list
+includes MiniMax, Antigravity or Freehand. Leave off `--write-path` to allow
+a native handoff. A **managed** run from such a list requires grants for
+every candidate, including on retry and after filtering. When the command
+or a refusal asks for `--write-path PATH`, supply one per writable file or
+subtree relative to the checkout. For example, `--write-path docs --write-path README.md` permits
 documentation edits when `docs` is a directory. End a new directory
 with `/`, for example `--write-path docs/`. Other new paths and existing
 files grant only the exact file, even after a move or deletion.
@@ -418,19 +422,27 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
 - **Native handoff at launch.** The plain managed command (`workflow delegate`,
   `workflow review` or `workflow sync` without `--native` or `--managed`)
   selects after reserve filtering and any balancing. When the list allows
-  native execution and the pick belongs to the session's detected CLI and
-  exactly matches the candidate (model, effort, speed, built-in API) in an
-  intact agent-box-owned profile, it returns a `launch: native`
-  [handoff](#text-delivery) with `profile`, `message` and `result_command`, plus
-  `task_call` for a MiniMax scout. This includes a reserve fallback after
-  inspection reported `managed`. Claude Code Plan sync always runs managed. An undetected
-  session or one launched through `ext` also uses managed execution. If native
-  spawning fails before work starts, rerun with
-  `--managed` to select again and run the pick and fallbacks managed, following
-  review failure-budget and plan sync reconciliation rules.
+  native execution and the session's CLI can run the selected built-in
+  candidate on a verified profile with inherited speed, it returns a
+  `launch: native` [handoff](#text-delivery) with `profile`, `message` and
+  `result_command`, plus `task_call` for a MiniMax scout. A reserve fallback
+  can qualify even after inspection reported `managed`. Use the plain
+  command as shown to keep that choice open. Claude Code Plan sync,
+  undetected sessions and sessions launched through `ext` use managed execution.
   Inspection and launch check the installed profile against its ownership
-  digest and the current rendering from the saved list at the effective role or
-  tier path. Configured candidates run managed if no verified native profile matches.
+  digest and current rendering. Without a verified profile the pick runs managed.
+
+  For a Codex worker or scout, an exact pinned profile takes priority.
+  Otherwise a non-default effort allows the matching unpinned profile.
+  In fresh context, give the returned profile only the generated `message`.
+  When `spawn_options` is present, pass both `model` and `reasoning_effort`
+  explicitly. If the tool lacks either argument or the spawn fails before
+  work starts, run the handoff's `managed_retry`, replacing any
+  `--write-path PATH` placeholder with the [worker grants](#roles).
+  Every native delegate supplies this command. It uses `--managed` to
+  select again and preserves a one-launch `--model` choice. For review
+  and Plan sync, follow their failure-budget and reconciliation rules.
+
   A project-specific Codex reviewer can also use the installed
   `ab-reviewer-project` profile when the shared profile pins a different
   choice or no shared profile exists for that list. Inspect lists possible
@@ -463,13 +475,14 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   choice and weights. Inspection consumes no turn and reports `balanced: true`
   when weights can change the opener. For a detected CLI,
   `for_this_session: balanced` means candidate selection waits until launch.
-  A native handoff still requires a pick matching the session CLI and its
-  installed profile. Lists containing `agy` or `freehand` for any role or
-  `mcode` for a worker always run managed. With a detected CLI they show
-  `for_this_session: managed` even with `balanced: true`. Run the command
-  shown in `managed` without `--native`. For worker lists containing `agy`,
-  `freehand` or `mcode`, add `--write-path PATH` for each assigned file or subtree on every
-  launch, whichever vendor is picked.
+  Run the command shown in `managed` without `--native`. When weights can
+  change the opener and the worker list includes `agy`, `freehand` or
+  `mcode`, the route stays managed for every pick. The command requires
+  `--write-path PATH` before selection so a refusal spends no turn.
+  Otherwise a worker's native eligibility follows the selected candidate.
+  Scout, reviewer and sync lists containing `agy` or `freehand` always run
+  managed. These managed lists show `for_this_session: managed` even with
+  `balanced: true`.
 - **An empty list means "do it yourself"** for workers and scouts: the
   coordinator does the work in its own session. `workflow.worker.delegate` or
   `workflow.scout.delegate` off does the same while keeping the saved models;
@@ -525,13 +538,11 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   This replaces the role's candidates for that call, overriding session pins
   and task tiers, bypassing balancing and subscription reserve, with no
   configured-model fallbacks. It also works when the configured list is empty.
-  Configuration and later launches stay unchanged. When the coordinator's
-  CLI has an installed profile for the role that runs exactly that model,
-  effort and speed, the call returns a native handoff for that profile, as a
-  plain launch does; `--managed` forces a managed run. Otherwise it runs
-  managed, and `--native` refuses with a managed command retaining the
-  override. External API and
-  model-effort checks still apply. Oversized-text summaries retain their
+  Configuration and later launches stay unchanged. The same native handoff
+  rules apply, including Codex `spawn_options` for an unpinned profile.
+  `--managed` forces a managed run. If no profile can run the choice,
+  `--native` refuses with a managed command retaining the override.
+  External API and model-effort checks still apply. Oversized-text summaries retain their
   separate configured scout route. Reviewer and sync model selection is unchanged.
 - **Task tiers.** With `workflow.use_tiers` on, a task labelled
   `ab:tier:1`–`3` uses that tier's `tiers.N` list for its worker, sync and
