@@ -4588,6 +4588,10 @@ def _runtime_main(
             if existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
                 raise AgentBoxError(mcode.STATE_UNAVAILABLE)
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
+    remote = (remote_control_invocation(agent, rest, options, api_provider=api_provider)
+              and getattr(config.agents, agent).remote_control)
+    codex_remote = agent == "codex" and remote
+    scoped_git = fresh_codex and config.workflow.enabled
     with workspace_transition_lock(workspace):
         host_k3s.inherit(config, options, runtime_state.root)
         herdr.check_admitted_access(config)
@@ -4598,8 +4602,7 @@ def _runtime_main(
     if existing is None:
         prepare_network(config)
         if config.box.k3s.enabled:
-            k3s.check_host()
-            k3s.manifests_dir(config.box.k3s, workspace.host_root)
+            k3s.check_start(runtime_state.root.name, config.box.k3s, workspace.host_root)
 
     def render_binds(launcher):
         return workspace_binds(workspace, extra_mounts, launcher, config, runtime_state,
@@ -4610,6 +4613,8 @@ def _runtime_main(
         if freehand_call or has_freehand:
             freehand.check_image_mounts(binds)
         protect_mounts(binds, notify_workspace_source=event_directory, freehand_state=has_freehand)
+        if existing is None:
+            box_workflow_seed(binds, workspace, config, scoped_handoffs=scoped_git and not codex_remote)
 
     admit_binds(existing.binds if existing is not None else render_binds(script_dir))
     if before_launch:
@@ -4697,10 +4702,6 @@ def _runtime_main(
     if config.tracker.enabled or config.workflow.enabled:
         workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
-    remote = (remote_control_invocation(agent, rest, options, api_provider=api_provider)
-              and getattr(config.agents, agent).remote_control)
-    codex_remote = agent == "codex" and remote
-    scoped_git = fresh_codex and config.workflow.enabled
     agy_git = (agent == "agy" and apply_integrations and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
                and config.workflow.enabled
                and config.agents.agy.workflow_permissions and agy.workflow_git_candidate(rest))
@@ -6110,6 +6111,7 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
 
     for name in names:
         remove_workspace_container_then_confirm_absent(name)
+        done.append(f"removed workspace box {name}")
     if verify_shutdown:
         if managed_container_names(strict=True, executable=podman, local=True):
             raise AgentBoxError(shutdown_error)
@@ -6117,8 +6119,6 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
             if target == CONTAINER_LAUNCH_ENV:
                 for path in workspace_launch_files(directory):
                     path.unlink(missing_ok=True)
-    if names:
-        done.append(f"removed {len(names)} workspace box(es)")
     # Containers and networks go now. Volumes wait for purge confirmation.
     for workspace_id in cluster_ids:
         if message := k3s.remove(workspace_id, None, data=False):

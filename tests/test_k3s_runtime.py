@@ -20,6 +20,7 @@ from agent_box.errors import AgentBoxError
 from agent_box.workspace import Workspace
 from test_k3s import FakePodman
 from test_runtime import IsolatedRuntimeTest
+from test_workflow_session_storage import bind_checkout
 
 
 def k3s_config(**settings) -> Config:
@@ -130,17 +131,22 @@ class LaunchPreflightTests(K3sRuntimeTest):
         shared = k3s_config()
         shared.credentials.kubernetes.enabled = True
         shared.credentials.kubernetes.files = ["k3s.yaml"]
-        cases = ((shared, LaunchOptions(), "share ~/.kube/k3s.yaml"),
-                 (Config(), LaunchOptions(mounts=[str(paths.CONFIG_ROOT)]), "mount"))
+        bind_checkout(self.workspace.host_root)
+        bound = Config()
+        bound.workflow.enabled = True
+        inside = mock.patch.object(runtime, "WORKFLOW_STATE", self.workspace.host_root / "workflow")
+        cases = ((shared, LaunchOptions(), nullcontext(), "share ~/.kube/k3s.yaml"),
+                 (Config(), LaunchOptions(mounts=[str(paths.CONFIG_ROOT)]), nullcontext(), "mount"),
+                 (bound, LaunchOptions(), inside, "outside the checkout"))
         paths.CONFIG_ROOT.mkdir(parents=True, exist_ok=True)
-        for config, options, error in cases:
+        for config, options, layout, error in cases:
             refresh = mock.Mock()
-            with (self.subTest(error=error),
+            with (self.subTest(error=error), layout,
                   mock.patch.object(runtime.host_podman, "require"),
                   mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
                   mock.patch.object(runtime, "launch_config", return_value=config),
                   mock.patch.object(runtime, "prepare_network"),
-                  mock.patch.object(runtime.k3s, "check_host"),
+                  mock.patch.object(runtime.k3s, "check_start"),
                   mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
                   mock.patch.object(runtime, "prepare_repository_guidance") as guidance,
                   self.assertRaisesRegex(AgentBoxError, error)):
@@ -158,7 +164,7 @@ class LaunchPreflightTests(K3sRuntimeTest):
               mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
               mock.patch.object(runtime, "launch_config", return_value=k3s_config()),
               mock.patch.object(runtime, "prepare_network", side_effect=lambda _: events.append("network")),
-              mock.patch.object(runtime.k3s, "check_host", side_effect=lambda: events.append("k3s")),
+              mock.patch.object(runtime.k3s, "check_start", side_effect=lambda *_: events.append("k3s")),
               mock.patch.object(runtime, "prepare_repository_guidance", side_effect=SystemExit(0)),
               self.assertRaises(SystemExit) as status):
             cli.main()

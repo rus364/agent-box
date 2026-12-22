@@ -264,8 +264,7 @@ def check_launch(config, options, workspace):
     local_podman()
     _require_kubectl()
     if policy is None and not (data and data["owners"]):
-        k3s.check_host()
-        k3s.manifests_dir(config.box.k3s, workspace.host_root)
+        k3s.check_start(root.name, config.box.k3s, workspace.host_root)
 
 
 def _reserve(config, options, workspace):

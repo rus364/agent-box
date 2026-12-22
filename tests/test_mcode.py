@@ -56,6 +56,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                             ("ensure_workspace_image", "sha256:test-image")):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
+        self.enterContext(mock.patch.object(runtime.k3s, "check_start"))
         self.enterContext(mock.patch.object(runtime.k3s, "check_host"))
         self.enterContext(mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"))
         self.real_launch = runtime.launch_in_workspace_container

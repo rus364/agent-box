@@ -305,6 +305,13 @@ def _checked_volume(workspace_id: str, settings: K3sConfig, container: dict | No
     return exists
 
 
+def check_start(workspace_id: str, settings: K3sConfig, project: Path) -> None:
+    """Every refusal that needs no pull, for callers about to write something else first."""
+    check_host()
+    manifests_dir(settings, project)
+    _checked_volume(workspace_id, settings, inspect(workspace_id))
+
+
 def check_replacement(root: Path, settings: K3sConfig, project: Path, *, allow_pull=True) -> str:
     """Cleanup can stop a matching sidecar or delete its volume before ensure sees either."""
     wanted = spec_hash(root.name, settings, root / "k3s", project)

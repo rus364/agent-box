@@ -2098,6 +2098,17 @@ Path(sys.argv[4]).write_text(str(root))
             self._uninstall(podman="/usr/bin/podman")
         self.assertEqual([call.args[0] for call in remove.call_args_list], ["a", "b"])
 
+    def test_a_failed_box_removal_still_names_the_removed_ones(self):
+        """The next run finds only the failed box, so this run must report the others."""
+        with (mock.patch.object(runtime, "managed_container_names", return_value=["a", "b"]),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime, "remove_workspace_container_then_confirm_absent",
+                                side_effect=[None, AgentBoxError("b is busy")]),
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              self.assertRaisesRegex(AgentBoxError, "busy")):
+            self._uninstall(podman="/usr/bin/podman")
+        self.assertEqual(output.getvalue(), "agent-box: removed workspace box a\n")
+
     def test_purge_names_deleted_volumes_when_a_later_cluster_fails(self):
         """A retry no longer finds the first volume, so the failed run must have reported it."""
         first, second = "a" * 16, "b" * 16

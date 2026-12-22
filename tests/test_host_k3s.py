@@ -1264,11 +1264,16 @@ class SharedPolicyTests(K3sRuntimeTest):
               mock.patch.object(runtime, "launch_config", return_value=config),
               mock.patch.object(runtime.shutil, "which") as which,
               mock.patch.object(k3s, "check_host") as check,
+              mock.patch.object(k3s, "inspect", return_value=None),
+              mock.patch.object(k3s, "has_volume", return_value=True),
               mock.patch.object(runtime, "prepare_repository_guidance") as guidance):
             for missing, failure, error in (("codex", None, "not found on PATH"),
                                             ("kubectl", None, "requires kubectl"),
                                             (None, AgentBoxError("missing cgroup"), "missing cgroup"),
-                                            (None, None, "manifests is not a directory")):
+                                            (None, None, "manifests is not a directory"),
+                                            (None, None, "retained cluster data")):
+                if "retained" in error:
+                    config.box.k3s.manifests, config.box.k3s.persistent_data = "", False
                 which.side_effect = lambda name: None if name == missing else f"/bin/{name}"
                 check.side_effect = failure
                 refresh = mock.Mock()
