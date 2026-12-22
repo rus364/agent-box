@@ -500,7 +500,9 @@ verify the affected tracker text and record recovery with `--reconcile`.
   **one third** of that round's changed lines. Tests are exempt from both
   counts and the path boundary, and remain in the review patch. Count both
   sides of renames. An earlier report that exceeds the required reading
-  budget also restores whole review. The cutoff is a heuristic from the [recorded #113
+  budget also restores whole review. This rule picks the scope of a required
+  round. `workflow.review.incremental` is the user's own decision that a small
+  delta needs none, and still counts from the latest applied round. The cutoff is a heuristic from the [recorded #113
   rounds](#navigation-measurements). In rounds 10–12, patch and inventory
   reads (142–187 kB) accounted for roughly a third of reading volume alongside
   311–412 kB of related reads. Limit cumulative fresh code to that share

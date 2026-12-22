@@ -1537,13 +1537,13 @@ def file_tool(root, paths, name, args, writes=(), protected=(), profiles=None, *
                     os.lseek(src, 0, os.SEEK_SET)
             # Git numbers lines by LF, including when a line contains a lone CR.
             newline = "\n" if patch else ""
-            errors = "surrogateescape" if patch and leaf == OVERLAP_PATCH else "strict"
+            errors = "surrogateescape" if patch else "strict"
             lines = stack.enter_context(os.fdopen(src, encoding="utf-8", errors=errors, newline=newline, closefd=False))
         if not with_source:
             return page(lines, args)
         selected = set() if patch else None
         text, _, source = _read_page(lines, args, selected=selected)
-        if patch and leaf == OVERLAP_PATCH:
+        if patch:
             text = display_patch_slice(text)
         if patch and source:
             if patch_receipt is not None and patch_receipt.exists():

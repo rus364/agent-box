@@ -171,7 +171,7 @@ def _display(parts, encoding):
 
 
 def display_patch_slice(text):
-    """A supplemental patch has no navigation pages to carry non-UTF-8 bytes."""
+    """A patch read directly, without navigation pages, must still show its non-UTF-8 bytes."""
     raw = text.encode("utf-8", "surrogateescape")
     encoding = _Encoding()
     encoding.feed(raw)

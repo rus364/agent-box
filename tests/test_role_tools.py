@@ -109,6 +109,7 @@ class RecordedSourceTests(unittest.TestCase):
                 header = b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n"
                 (package / "delta.diff").write_bytes(header + b"+fix\n")
                 (package / "base-overlap.diff").write_bytes(header + b"+caf\xe9 and \\xe9\n")
+                (package / "full.diff").write_bytes(header + b"+whole \xe9\n")
 
                 def inspect(entry, **options):
                     reply, = self.serve(scope, [("inspect_path", dict(entry=str(package / entry), **options))])
@@ -118,6 +119,8 @@ class RecordedSourceTests(unittest.TestCase):
                 inspect(name)
                 inspect("delta-paths.txt")
                 second = "delta.diff" if first == "base-overlap.diff" else "base-overlap.diff"
+                # The reference patch must stay readable without counting as assigned reading.
+                self.assertIn(r"+whole \xe9", inspect("full.diff"))
                 shown = {first: inspect(first, start=4, limit=1)}
                 self.assertIn("[more at line 3]", inspect(second, limit=2))
                 self.assertFalse(role_tools.reading_delivered(private, reading))
