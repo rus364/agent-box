@@ -2124,23 +2124,55 @@ Path(sys.argv[4]).write_text(str(root))
         self.assertFalse(paths.cluster_admission_path(workspace).exists())
         self.assertFalse(self.state.exists())
 
-    def test_purge_names_shared_and_unrecorded_volumes_before_confirmation(self):
-        """Podman labels cover every state profile, including projects absent here."""
-        local, other, empty = "a" * 16, "b" * 16, "c" * 16
-        runtime.record_workspace_path(local, str(self.root / "project"))
-        runtime.workspace_state_root(other).mkdir(parents=True, exist_ok=True)
-        runtime.k3s.all_workspaces.return_value = [local, other, empty]
+    def test_purge_keeps_configuration_and_state_when_resource_inventory_fails(self):
+        """An incomplete list cannot authorize data loss, even with --yes."""
+        self._installed_state()
+        runtime.k3s.all_workspaces.return_value = ["a" * 16]
+        runtime.nested_podman_workspaces.return_value = ["b" * 16]
+        for module, inventory in ((runtime.k3s, "all_workspaces"), (runtime.k3s, "has_volume"),
+                                  (runtime, "nested_podman_workspaces"), (runtime.host_podman, "volume_names")):
+            with (self.subTest(inventory=inventory), mock.patch.object(runtime, "managed_container_names", return_value=[]),
+                  mock.patch.object(module, inventory, side_effect=AgentBoxError("inventory unavailable")),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 1)
+                self.assertIn("inventory unavailable", output.getvalue())
+                self.assertTrue((self.config_root / "config.json").exists())
+                self.assertTrue(self.credentials.exists())
+                runtime.k3s.remove.assert_not_called()
+                runtime.remove_nested_podman_volume.assert_not_called()
+        with mock.patch.object(runtime, "managed_container_names", return_value=[]):
+            self.assertEqual(self._uninstall("--purge", "--yes", podman="/bin/true"), 0)
+        self.assertFalse(self.state.exists())
+
+    def test_purge_groups_volumes_by_creating_state_directory_before_confirmation(self):
+        """The same project can have volumes created under different state profiles."""
+        first, second, empty = "a" * 16, "b" * 16, "c" * 16
+        runtime.record_workspace_path(first, str(self.root / "project"))
+        runtime.k3s.all_workspaces.return_value = [first, second, empty]
         runtime.k3s.has_volume.side_effect = lambda workspace: workspace != empty
-        runtime.nested_podman_workspaces.return_value = [local, other]
+        runtime.nested_podman_workspaces.return_value = [first, second]
+        local = str(self.state.resolve())
+        labels = {runtime.k3s.name(first): str(self.root / "other"), runtime.k3s.name(second): local,
+                  runtime.nested_podman_volume(first): local, runtime.nested_podman_volume(second): None}
+
+        def inventory(*args):
+            if args[0] == "info":
+                return mock.DEFAULT
+            self.assertEqual(args[:2], ("volume", "ls"))
+            self.assertIn(f"--filter=label=io.agent-box.state-dir={local}", args)
+            return subprocess.CompletedProcess(args, 0, "\n".join(name for name in labels if labels[name] == local), "")
+
+        runtime.host_podman._run.side_effect = inventory
         out = io.StringIO()
 
         def decline(prompt):
             before = out.getvalue()
             self.assertIn("AGENT_BOX_STATE_DIR", before)
-            here, elsewhere = before.split("No workspace record in this profile")
-            for name in (runtime.k3s.name, runtime.nested_podman_volume):
-                self.assertIn(name(local), here)
-                self.assertIn(name(other), elsewhere)
+            self.assertIn("both groups", before)
+            here, elsewhere = before.split("another or unknown state directory")
+            for name, state in labels.items():
+                self.assertIn(name, here if state == local else elsewhere)
+                self.assertNotIn(name, elsewhere if state == local else here)
             self.assertNotIn(runtime.k3s.name(empty), before)
             self.assertFalse(any(call.kwargs["data"] for call in runtime.k3s.remove.call_args_list))
             runtime.remove_nested_podman_volume.assert_not_called()

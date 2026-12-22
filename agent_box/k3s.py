@@ -28,8 +28,8 @@ from pathlib import Path
 from .atomicio import atomic_write_json, atomic_write_text, retire_temporary_writes
 from .config import K3sConfig
 from .errors import AgentBoxError
-from .host_podman import WORKSPACE_PATH_LABEL
-from . import migrations, networking
+from .host_podman import WORKSPACE_PATH_LABEL, volume_state_label
+from . import migrations, networking, paths
 from .paths import cluster_admission_path
 
 IMAGE = "docker.io/rancher/k3s"
@@ -154,6 +154,9 @@ def container_args(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_r
 
 def spec_hash(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> str:
     """Covers the mounted registries.yaml's content, not only its path."""
+    problems = k3s.validate()
+    if problems:
+        raise AgentBoxError("; ".join(problems))
     text = json.dumps([container_args(workspace_id, k3s, state_dir, project_root), registries_yaml(k3s)],
                       separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -293,20 +296,22 @@ def _log_tail(workspace_id: str) -> str:
     return "\n".join(line[:300] for line in lines[-15:]) or "(no log output)"
 
 
-def is_outdated(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path) -> bool:
-    """Whether an existing sidecar was created from different settings."""
-    container = inspect(workspace_id)
-    labels = (container or {}).get("Config", {}).get("Labels") or {}
-    return container is not None and labels.get(SPEC_LABEL) != spec_hash(workspace_id, k3s, state_dir, project_root)
+def _checked_volume(workspace_id: str, settings: K3sConfig, container: dict | None) -> bool:
+    exists = has_volume(workspace_id)
+    if container is not None and not exists:
+        raise AgentBoxError("k3s: the sidecar's data volume is missing")
+    if exists:
+        confirm_retention(workspace_id, settings)
+    return exists
 
 
-def check_replacement(root: Path, settings: K3sConfig, project: Path, *, allow_pull=True) -> None:
-    """A vanished box may still have a disposable cluster that cleanup would delete before ensure."""
-    state = root / "k3s"
-    if (state.is_dir() and _admission(root.name).lifetime != "persistent"
-            and is_outdated(root.name, settings, state, project)):
-        check_host()
-        pull(settings, allow_pull=allow_pull)
+def check_replacement(root: Path, settings: K3sConfig, project: Path, *, allow_pull=True) -> str:
+    """Cleanup can stop a matching sidecar or delete its volume before ensure sees either."""
+    wanted = spec_hash(root.name, settings, root / "k3s", project)
+    _checked_volume(root.name, settings, inspect(root.name))
+    check_host()
+    pull(settings, allow_pull=allow_pull)
+    return wanted
 
 
 def running_instance(workspace_id: str, *, include_stopped=False) -> tuple[str, str] | None:
@@ -421,7 +426,7 @@ def matches_running(workspace_id: str, settings: K3sConfig, state_dir: Path, pro
 
 
 def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Path, *,
-           allow_pull=True) -> PreparedCluster:
+           allow_pull=True, checked_spec: str | None = None) -> PreparedCluster:
     """Bring the cluster up and identify the start that passed readiness.
 
     A container whose definition changed (version, components, limits,
@@ -429,22 +434,16 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
     data survives. The kubeconfig is rendered anew every time: a recreated
     sidecar publishes a new port.
     """
-    problems = k3s.validate()
-    if problems:
-        raise AgentBoxError("; ".join(problems))
     resource = name(workspace_id)
     wanted = spec_hash(workspace_id, k3s, state_dir, project_root)
     record = _admission(workspace_id)
     container = inspect(workspace_id)
-    existing_volume = has_volume(workspace_id)
-    if container is not None and not existing_volume:
-        raise AgentBoxError("k3s: the sidecar's data volume is missing")
-    if existing_volume:
-        confirm_retention(workspace_id, k3s)
+    existing_volume = _checked_volume(workspace_id, k3s, container)
     labels = (container or {}).get("Config", {}).get("Labels") or {}
     if container is None or labels.get(SPEC_LABEL) != wanted:
-        check_host()
-        pull(k3s, allow_pull=allow_pull)
+        if checked_spec != wanted:
+            check_host()
+            pull(k3s, allow_pull=allow_pull)
         if container is not None:
             _remove_container(resource)
             container = None
@@ -467,7 +466,8 @@ def ensure(workspace_id: str, k3s: K3sConfig, state_dir: Path, project_root: Pat
                 if token != record.disposal:
                     generation = record.id if record.profile else (uuid.uuid4().hex if token else None)
                     replace(record, id=generation, disposal=token).save(workspace_id)
-                _checked("volume", "create", f"--label={LABEL}={workspace_id}", path_label, *extra, resource)
+                _checked("volume", "create", f"--label={LABEL}={workspace_id}", path_label,
+                         f"--label={volume_state_label(paths.STATE_ROOT)}", *extra, resource)
                 created_disposable = token is not None
             registries = registries_yaml(k3s)
             if registries:
@@ -617,10 +617,15 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> str | No
     _Admission(disposal=disposal).save(workspace_id)
     if data and state_dir is not None:
         try:
-            kubeconfig_path(state_dir).unlink(missing_ok=True)
-            (state_dir / REGISTRIES_FILE).unlink(missing_ok=True)
+            for path in (kubeconfig_path(state_dir), state_dir / REGISTRIES_FILE):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    continue
+                removed.append(path.name)
             # The workspace lock excludes new writers, even for a recent crash.
-            retire_temporary_writes(state_dir, min_age=0)
+            if retire_temporary_writes(state_dir, min_age=0):
+                removed.append("temporary files")
             state_dir.rmdir()
         except FileNotFoundError:
             pass

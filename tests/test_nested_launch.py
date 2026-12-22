@@ -33,6 +33,7 @@ class NestedLaunchTests(K3sRuntimeTest):
 
         with mock.patch.object(runtime, "inside_box", return_value=inside), \
                 mock.patch("agent_box.project_config.load", return_value=project or {}), \
+                mock.patch.object(runtime.nested_podman, "host_info", return_value={"rootlessNetworkCmd": "pasta"}), \
                 mock.patch.object(runtime.host_podman, "require"), \
                 mock.patch.object(runtime, "resolve_workspace", return_value=self.workspace), \
                 mock.patch.object(runtime, "load_config", return_value=config or k3s_config()), \

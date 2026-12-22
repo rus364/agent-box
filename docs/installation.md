@@ -199,8 +199,8 @@ keeps the profile until cluster cleanup succeeds.
 `--purge` also deletes configuration and state, including stored tokens.
 Before asking for confirmation it lists the k3s and nested Podman volumes
 it will delete. Projects share these volumes across `AGENT_BOX_STATE_DIR`
-profiles. The list shows volumes without a workspace record in this profile
-separately. `--yes` skips confirmation and includes those volumes too.
+profiles. Volumes created by another state directory or missing the state
+directory label appear separately. Confirmation or `--yes` deletes both groups.
 
 The installer owns its command and shell PATH setup, which agent-box leaves
 untouched. The container image also stays; the cleanup report prints its

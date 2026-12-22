@@ -262,6 +262,7 @@ def _reserve(config, options, workspace):
             local_podman()
         if config.box.k3s.enabled and not runtime.shutil.which("kubectl"):
             raise AgentBoxError("host k3s requires kubectl on the host; install it before launching")
+        checked = None
         if policy is not None:
             verify(config, root)
         elif config.box.k3s.enabled and not runtime.workspace_box_recreatable(
@@ -271,8 +272,7 @@ def _reserve(config, options, workspace):
         elif needs_cleanup and config.box.k3s.enabled:
             # A detached box may have ended without a launcher to clean up.
             # Both modes must apply its recorded policy before creating a new one.
-            k3s.check_replacement(root, config.box.k3s, workspace.host_root)
-            runtime.release_k3s(workspace, config, state)
+            checked = runtime.release_k3s(workspace, config, state, replacement=config.box.k3s)
         if not data or not data["owners"]:
             if not data:
                 host_root = runtime.HOST_SESSIONS_ROOT / root.name
@@ -294,7 +294,8 @@ def _reserve(config, options, workspace):
         started_cluster = None
         try:
             if config.box.k3s.enabled:
-                started_cluster = k3s.ensure(root.name, config.box.k3s, root / "k3s", workspace.host_root)
+                started_cluster = k3s.ensure(root.name, config.box.k3s, root / "k3s", workspace.host_root,
+                                             checked_spec=checked)
                 # Probe through the same host kubeconfig the agent will receive.
                 result = subprocess.run(
                     ["kubectl", "--kubeconfig", str(k3s.kubeconfig_path(root / "k3s")),

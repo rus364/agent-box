@@ -25,27 +25,35 @@ class RetainedVolumeTests(K3sRuntimeTest):
     def test_rejected_relaunch_keeps_an_uncollected_box_cluster_in_both_modes(self):
         """A vanished keeper must not let cleanup preempt the replacement checks."""
         state = runtime.workspace_runtime_state(self.workspace)
-        previous = k3s_config(lifetime="box", persistent_data=False)
-        replacement = k3s_config(traefik=True)
         podman = FakePodman()
         podman.owner = state.root.name
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
               mock.patch.object(host_k3s, "local_podman"),
               mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
               mock.patch.object(k3s, "_podman", side_effect=lambda *args, **kw: podman(["podman", *args], **kw))):
-            runtime.prepare_k3s(previous, self.workspace, state)
-            self.record_box(previous)
-            host_k3s.record_box(previous, state.root)
-            admission = k3s.last_admission(podman.owner)
-            for host in (False, True):
-                with (self.subTest(host=host), mock.patch.object(k3s, "pull", side_effect=AgentBoxError("offline")),
-                      self.assertRaisesRegex(AgentBoxError, "offline")):
-                    if host:
-                        host_k3s.reserve(replacement, LaunchOptions(), self.workspace)
-                    else:
-                        runtime.prepare_k3s(replacement, self.workspace, state)
-                self.assertFalse(podman.did("stop") or podman.did("rm") or podman.did("volume", "rm"))
-                self.assertEqual(k3s.last_admission(podman.owner), admission)
+            for keep in (False, True):
+                previous = k3s_config(lifetime="box", persistent_data=keep)
+                runtime.prepare_k3s(previous, self.workspace, state)
+                self.record_box(previous)
+                host_k3s.record_box(previous, state.root)
+                admission = k3s.last_admission(podman.owner)
+                podman.calls.clear()
+                for host in (False, True):
+                    for change in ({"traefik": True}, {"ready_timeout": 300}, {"persistent_data": False}):
+                        replacement = k3s_config(**(previous.box.k3s.to_dict() | change))
+                        refusal = "retained" if keep and "persistent_data" in change else "offline"
+                        with (self.subTest(host=host, keep=keep, change=change),
+                              mock.patch.object(k3s, "pull", side_effect=AgentBoxError("offline")),
+                              self.assertRaisesRegex(AgentBoxError, refusal)):
+                            if host:
+                                host_k3s.reserve(replacement, LaunchOptions(), self.workspace)
+                            else:
+                                runtime.prepare_k3s(replacement, self.workspace, state)
+                        self.assertFalse(podman.did("stop") or podman.did("rm") or podman.did("volume", "rm"))
+                        self.assertEqual(k3s.last_admission(podman.owner), admission)
+            with mock.patch.object(k3s, "pull", wraps=k3s.pull) as pull:
+                runtime.prepare_k3s(k3s_config(traefik=True), self.workspace, state)
+            pull.assert_called_once()
 
     def test_same_profile_disable_preserves_rollback_until_the_pending_launch_finishes(self):
         """Stopping a pending process does not turn its disposable data into retained data."""
@@ -821,6 +829,7 @@ class SharedPolicyTests(K3sRuntimeTest):
             mock.patch.object(host_k3s, "box_policy", return_value=None),
             mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
             mock.patch.object(runtime.shutil, "which", return_value="/bin/kubectl"),
+            mock.patch.object(k3s, "check_replacement", return_value=None),
             mock.patch.object(k3s, "ensure", side_effect=self.ensure),
             mock.patch.object(k3s, "has_volume", return_value=True),
             mock.patch.object(k3s, "inspect", side_effect=lambda *_: self.sidecar),
@@ -833,7 +842,7 @@ class SharedPolicyTests(K3sRuntimeTest):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def ensure(self, workspace_id, settings, state, project, *, allow_pull=True):
+    def ensure(self, workspace_id, settings, state, project, *, allow_pull=True, checked_spec=None):
         started = self.sidecar is None
         if started and not settings.persistent_data and not paths.cluster_admission_path(workspace_id).exists():
             # The real ensure publishes a matching token when creating a disposable volume.

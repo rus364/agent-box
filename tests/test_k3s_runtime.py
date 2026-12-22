@@ -92,17 +92,19 @@ class LaunchPreflightTests(K3sRuntimeTest):
         self.enterContext(mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace))
         self.enterContext(mock.patch.object(runtime, "inspect_workspace_container", return_value=None))
         for provider in ([], ["ext", "example"]):
-            for cluster in (False, True):
+            for cluster, backend, error in ((False, "other", "pasta"), (True, "other", "pasta"),
+                                            (True, "pasta", "missing cgroup")):
                 config = k3s_config() if cluster else Config()
                 config.box.browser.enabled = True
                 if not cluster:
                     config.box.network.host_ports = ["5432:15432"]
-                with (self.subTest(provider=provider, cluster=cluster),
+                with (self.subTest(provider=provider, cluster=cluster, backend=backend),
                       mock.patch("sys.argv", ["agent-box", *provider, "codex"]),
                       mock.patch("agent_box.upgrades.before_launch") as refresh,
                       mock.patch.object(runtime, "launch_config", return_value=config),
-                      mock.patch.object(runtime.nested_podman, "host_info", return_value={"rootlessNetworkCmd": "other"}),
-                      mock.patch.object(runtime.k3s, "check_host", side_effect=AgentBoxError("missing cgroup")),
+                      mock.patch.object(runtime.nested_podman, "host_info", return_value={"rootlessNetworkCmd": backend}),
+                      mock.patch.object(runtime.k3s, "check_host",
+                                        side_effect=AgentBoxError(error) if error == "missing cgroup" else None),
                       mock.patch.object(runtime, "prepare_repository_guidance") as guidance,
                       mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture") as image,
                       mock.patch.object(runtime, "desktop_launch", return_value=None) as desktop,
@@ -113,7 +115,7 @@ class LaunchPreflightTests(K3sRuntimeTest):
                       redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as status):
                     cli.main()
                 self.assertEqual(status.exception.code, 1)
-                self.assertIn("missing cgroup" if cluster else "pasta", err.getvalue())
+                self.assertIn(error, err.getvalue())
                 for mutation in (refresh, guidance, image, desktop, session, prepare):
                     mutation.assert_not_called()
                 self.assertFalse(runtime.TOOLS_REFRESH_FILE.exists())
@@ -143,6 +145,7 @@ class LaunchPreflightTests(K3sRuntimeTest):
                   mock.patch.object(runtime.host_podman, "require"),
                   mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
                   mock.patch.object(runtime, "launch_config", return_value=k3s_config()),
+                  mock.patch.object(runtime.nested_podman, "host_info", return_value={"rootlessNetworkCmd": "pasta"}),
                   mock.patch.object(runtime.k3s, "check_host"),
                   mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
                   mock.patch.object(runtime, "ensure_workspace_image", return_value="fixture") as image,
@@ -157,7 +160,7 @@ class LaunchPreflightTests(K3sRuntimeTest):
 class PrepareTests(K3sRuntimeTest):
     def setUp(self):
         super().setUp()
-        self.enterContext(mock.patch.object(runtime.k3s, "inspect", return_value=None))
+        self.enterContext(mock.patch.object(runtime.k3s, "check_replacement", return_value=None))
 
     def prepare(self, *, box_running):
         box = {"State": {"Status": "running"}} if box_running else None
@@ -444,6 +447,19 @@ class StopCommandTests(K3sRuntimeTest):
         output = self.stop("--cluster-data")
         self.assertIn("no k3s cluster or data", output)
         self.assertNotIn("removed", output)
+
+    def test_cluster_data_reports_managed_files_left_without_podman_resources(self):
+        """A partial removal can leave only credentials, mirrors or interrupted writes."""
+        for filename, label in (("kubeconfig", "kubeconfig"), ("registries.yaml", "registries.yaml"),
+                                (".agent-box.tmp.abcd1234", "temporary")):
+            with self.subTest(filename=filename):
+                self.state.mkdir(parents=True)
+                (self.state / filename).write_text("managed")
+                output = self.stop("--cluster-data")
+                self.assertIn(f"removed k3s {label}", output)
+                self.assertNotIn("no k3s cluster or data", output)
+                self.assertFalse(self.state.exists())
+                self.assertIn("no k3s cluster or data", self.stop("--cluster-data"))
 
     def test_cluster_data_reports_only_the_resources_left_after_an_interruption(self):
         """Cleaning up a leftover network cannot imply deletion of a data volume."""

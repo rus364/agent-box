@@ -78,8 +78,9 @@ def read_shared_file(path, *, allow_link=False, preserve_special=False):
         raise OSError(exc.errno, exc.strerror, str(path)) from exc
 
 
-def retire_temporary_writes(directory: Path, *, min_age: int = 86400) -> None:
+def retire_temporary_writes(directory: Path, *, min_age: int = 86400) -> bool:
     """A killed writer leaves a file; its kernel lock distinguishes it from a slow live writer."""
+    removed = False
     cutoff = time.time() - min_age
     for path in directory.glob(".agent-box.tmp.*"):
         if not re.fullmatch(r"\.agent-box\.tmp\.[a-z0-9_]{8}", path.name):
@@ -94,12 +95,14 @@ def retire_temporary_writes(directory: Path, *, min_age: int = 86400) -> None:
             current = path.lstat()
             if (current.st_dev, current.st_ino) == (os.fstat(fd).st_dev, os.fstat(fd).st_ino):
                 path.unlink()
+                removed = True
         except OSError:
             # Cleanup is best-effort; a locked or concurrently replaced file belongs to its writer.
             pass
         finally:
             if fd is not None:
                 os.close(fd)
+    return removed
 
 
 def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:

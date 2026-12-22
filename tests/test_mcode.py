@@ -893,7 +893,8 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             current = {"restarted": ("cluster", "later"), "replaced": ("new", "now")}.get(case, instance)
             owners = {"owners": {"host": {}}, "box": {"k3s": prior.box.k3s.to_dict()}} if case == "host" else None
             box = {"State": {"Status": "running"}} if case == "box" else None
-            with (self.subTest(case=case), mock.patch.object(runtime, "prepare_k3s",
+            with (self.subTest(case=case), mock.patch.object(runtime, "prepare_network"),
+                  mock.patch.object(runtime, "prepare_k3s",
                   return_value=None if case == "reused" else runtime.k3s.PreparedCluster(instance, False, True)),
                   mock.patch.object(runtime, "workspace_container_spec", side_effect=AgentBoxError("mount refused")),
                   mock.patch.object(runtime, "last_box_config", return_value=None if case == "unreadable" else prior),
@@ -917,6 +918,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         state.root.mkdir(parents=True, exist_ok=True)
         (state.root / "box-damaged.json").write_text("{")
         with (mock.patch.object(runtime, "inspect_workspace_container", return_value=None),
+              mock.patch.object(runtime, "prepare_network"),
               mock.patch.object(runtime.k3s, "ensure") as start,
               self.assertRaisesRegex(AgentBoxError, "unreadable")):
             runtime.runtime_main(["mcode", "exec"], runtime.PACKAGE_ROOT)

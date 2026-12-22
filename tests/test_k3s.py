@@ -432,16 +432,23 @@ class EnsureTests(SidecarTestCase):
 
     def test_the_cluster_names_its_project_on_its_volume_and_container(self):
         """agent-box workspaces reads the directory back from these; the id alone cannot give it."""
-        k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
+        with mock.patch.object(paths, "STATE_ROOT", self.state.parent):
+            k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
         label = f"--label={k3s.WORKSPACE_PATH_LABEL}={self.root.resolve()}"
-        self.assertIn(label, self.podman.did("volume", "create")[0])
-        self.assertIn(label, self.podman.did("create")[0])
+        state_label = f"--label=io.agent-box.state-dir={self.state.parent.resolve()}"
+        volume = self.podman.did("volume", "create")[0]
+        container = self.podman.did("create")[0]
+        self.assertIn(label, volume)
+        self.assertIn(label, container)
+        self.assertIn(state_label, volume)
+        self.assertNotIn(state_label, container)
 
-    def test_outdated_means_a_sidecar_exists_with_other_settings(self):
-        self.assertFalse(k3s.is_outdated(WID, K3sConfig(enabled=True), self.state, self.root))
+    def test_reusing_a_running_cluster_checks_the_recipe_but_ignores_lifetime(self):
+        """Changing lifetime alone must not force a restart or image download."""
         k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
-        self.assertFalse(k3s.is_outdated(WID, K3sConfig(enabled=True, lifetime="box"), self.state, self.root))
-        self.assertTrue(k3s.is_outdated(WID, K3sConfig(enabled=True, traefik=True), self.state, self.root))
+        self.podman.calls.clear()
+        k3s.ensure(WID, K3sConfig(enabled=True, lifetime="box"), self.state, self.root)
+        self.assertFalse(self.podman.did("image", "exists") or self.podman.did("start") or self.podman.did("rm"))
 
     def test_a_host_without_delegated_controllers_is_refused_before_anything_is_created(self):
         self.podman.controllers = ["memory", "pids"]

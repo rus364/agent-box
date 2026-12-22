@@ -368,6 +368,18 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                         self.assertEqual(str(error.exception), message)
                         self.launch.assert_not_called()
 
+    def test_information_joins_leave_the_mounted_antigravity_profile_alone(self):
+        """A query for any agent must not finish a previous session's profile setup."""
+        created = self.plan_launch(["shell"], LaunchOptions(agy_state=True)).args[0]
+        existing = replace(created, admitted_id="fixture", creation_config=self.join_policy(),
+                           setup_agy=False, requires_agy_profile=False)
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=existing):
+            for args in (["claude", "--help"], ["codex", "--version"], ["doctor"], ["agy", "--version"]):
+                with self.subTest(args=args):
+                    spec = self.plan_launch(args).args[0]
+                    self.assertFalse(spec.setup_agy or spec.requires_agy_profile)
+            self.assertTrue(self.plan_launch(["shell"]).args[0].setup_agy)
+
     def test_join_snapshots_and_doctor_flags_require_the_managed_bind(self):
         """A shell join keeps the box's state grant, while a native account bind grants nothing."""
         self.target.mkdir(parents=True)

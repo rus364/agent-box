@@ -104,12 +104,14 @@ class OwnershipTests(NestedPodmanDataTestCase):
         """The id is a one-way hash: without the path label nothing can say whose data it is."""
         runtime.ensure_nested_podman_volume(self.id, "/home/u/project")
         self.assertEqual(self.podman.volumes[self.volume],
-                         {runtime.NESTED_PODMAN_LABEL: self.id, runtime.WORKSPACE_PATH_LABEL: "/home/u/project"})
+                         {runtime.NESTED_PODMAN_LABEL: self.id, runtime.WORKSPACE_PATH_LABEL: "/home/u/project",
+                          "io.agent-box.state-dir": str(runtime.STATE_ROOT.resolve())})
 
     def test_an_existing_own_volume_is_reused(self):
         self.own_volume(marker="kept")
         runtime.ensure_nested_podman_volume(self.id, "/p")
         self.assertEqual(self.podman.volumes[self.volume]["marker"], "kept")
+        self.assertNotIn("io.agent-box.state-dir", self.podman.volumes[self.volume])
 
     def test_a_volume_agent_box_did_not_create_is_neither_used_nor_deleted(self):
         self.podman.volumes[self.volume] = {}

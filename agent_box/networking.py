@@ -87,10 +87,14 @@ def problems(network, k3s):
     return errors
 
 
+def forwards_k3s_api(network, enabled):
+    return enabled and network.mode != "host"
+
+
 def arguments(network, api_port=None):
     published = ports(network.ports)
     forwarded = ports(network.host_ports, forward=True)
-    if api_port is not None and network.mode != "host":
+    if forwards_k3s_api(network, api_port is not None):
         if any(p.container == api_port and p.protocol == "tcp" for p in published + forwarded):
             raise ValueError(f"workspace port {api_port}/tcp is reserved for the k3s API forward")
         forwarded.insert(0, Port("127.0.0.1", api_port, api_port, "tcp"))
@@ -148,7 +152,7 @@ def inspection_problem(network, current, api_port=None):
             return "expected host network"
     elif mode == "host" or mode == "none" or mode.startswith(("container:", "ns:")):
         return "expected isolated networking"
-    if network.mode != "host" and (network.host_ports or api_port):
+    elif network.host_ports or api_port is not None:
         if mode != "pasta":
             return "expected pasta forwarding"
         command = current.get("Config", {}).get("CreateCommand", [])

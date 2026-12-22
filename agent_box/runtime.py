@@ -44,7 +44,7 @@ from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
-from .config import environment_overrides
+from .config import K3sConfig, environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, HerdrStateUnavailable,
@@ -531,7 +531,7 @@ def ensure_nested_podman_volume(workspace_id: str, workspace_path: str) -> None:
     if owner is None:
         command = ["podman", "volume", "create", f"--label={NESTED_PODMAN_LABEL}={workspace_id}",
                    f"--label={WORKSPACE_PATH_LABEL}={workspace_path}",
-                   nested_podman_volume(workspace_id)]
+                   f"--label={host_podman.volume_state_label(STATE_ROOT)}", nested_podman_volume(workspace_id)]
         try:
             created = subprocess.run(command, text=True, capture_output=True)
         except OSError as exc:
@@ -560,11 +560,7 @@ def remove_nested_podman_volume(workspace_id: str) -> bool:
 
 def nested_podman_workspaces() -> list[str]:
     """Workspace ids with a nested Podman volume agent-box created, for uninstall."""
-    result = subprocess.run(["podman", "volume", "ls", f"--filter=label={NESTED_PODMAN_LABEL}",
-                             "--format={{.Name}}"], text=True, capture_output=True)
-    if result.returncode:
-        raise AgentBoxError(f"cannot list Podman volumes: {result.stderr.strip()}")
-    return sorted(match.group(1) for line in result.stdout.splitlines()
+    return sorted(match.group(1) for line in host_podman.volume_names(NESTED_PODMAN_LABEL)
                   if (match := re.fullmatch(r"agent-box-podman-([0-9a-f]{16})", line.strip())))
 
 
@@ -2181,12 +2177,15 @@ def network_arguments(config, api_port=None):
 
 
 def prepare_network(config):
-    if config.box.network.host_ports:
+    api_forward = networking.forwards_k3s_api(config.box.network, config.box.k3s.enabled)
+    if config.box.network.host_ports or api_forward:
         try:
             backend = nested_podman.host_info().get("rootlessNetworkCmd")
         except ValueError as exc:
             raise AgentBoxError(str(exc)) from None
         if backend != "pasta":
+            if api_forward:
+                raise AgentBoxError("k3s API forwarding requires host Podman's pasta backend")
             raise AgentBoxError("selected host-service forwarding requires host Podman's pasta backend; "
                                 "clear --host-port with --no-host-ports or configure pasta")
 
@@ -2233,24 +2232,22 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
             # Recreation will reject unreadable policy. Do so before touching
             # the sidecar and repeat under the later box creation lock.
             last_box_config(runtime_state, config, require_readable=True)
-            k3s.check_replacement(runtime_state.root, config.box.k3s, workspace.host_root, allow_pull=allow_pull)
-            retained = host_k3s.load(runtime_state.root)
-            if retained and not retained["owners"]:
-                host_k3s.cleanup(runtime_state.root, retained)
-            else:
-                release_k3s(workspace, config, runtime_state)
-            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root, allow_pull=allow_pull)
+            checked = release_k3s(workspace, config, runtime_state, replacement=config.box.k3s, allow_pull=allow_pull)
+            return k3s.ensure(workspace_id, config.box.k3s, state_dir, workspace.host_root,
+                              allow_pull=allow_pull, checked_spec=checked)
 
 
 def release_k3s(workspace: Workspace, config: Config | None = None,
                 runtime_state: WorkspaceRuntimeState | None = None, *,
-                failed_start: k3s.PreparedCluster | None = None) -> None:
+                failed_start: k3s.PreparedCluster | None = None, replacement: K3sConfig | None = None,
+                allow_pull=True) -> str | None:
     """Stop the sidecar once no box uses it, unless the configuration keeps it.
 
     ``persistent`` keeps a running cluster between boxes. A cluster the
     configuration no longer asks for, or one bound to its box, stops as soon
     as agent-box sees the box gone. A box that ended on its own is only
-    noticed by the next agent-box command for the workspace.
+    noticed by the next agent-box command for the workspace. On relaunch,
+    return the spec checked before stopping so ensure can reuse the image.
     """
     runtime_state = runtime_state or workspace_runtime_state(workspace)
     state_dir = k3s_state_dir(runtime_state)
@@ -2280,9 +2277,12 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
     if settings.enabled and settings.lifetime != "box":
         return
     if not settings.enabled:
+        # A disabled host environment owns no cluster to retire before a new start.
+        if retained and replacement is not None:
+            return
         # Switching the cluster off is not asking for its data to go.
         settings = replace(settings, persistent_data=True)
-    if retained and retained["box"]["k3s"]["enabled"]:
+    if retained and (retained["box"]["k3s"]["enabled"] or replacement is not None):
         host_k3s.local_podman()
     box = inspect_workspace_container(workspace_container_name(workspace))
     if not workspace_box_recreatable(box):
@@ -2292,8 +2292,12 @@ def release_k3s(workspace: Workspace, config: Config | None = None,
             return
         if box["Config"]["Labels"].get(WORKSPACE_CONTAINER_K3S_LABEL) != "false":
             return
+    checked = None
+    if replacement is not None:
+        checked = k3s.check_replacement(runtime_state.root, replacement, workspace.host_root, allow_pull=allow_pull)
     if k3s.stop(workspace_id, settings, state_dir, rollback=failed_start is not None):
         print(f"agent-box: stopped the k3s cluster {k3s.name(workspace_id)}", file=sys.stderr)
+    return checked
 
 
 def box_policy_path(root: Path) -> Path:
@@ -4297,7 +4301,7 @@ if [[ -d "${agent_skills}" ]]; then
   broken=0; shared=0
   while IFS= read -r -d "" link; do
     if [[ ! -e "${link}" ]]; then echo "BROKEN agent skill: ${link} -> $(readlink "${link}")"; broken=1; fi
-  done < <(find "${agent_skills}" -maxdepth 1 -type l -print0)
+  done < <(find -H "${agent_skills}" -maxdepth 1 -type l -print0)
   # Claude's copies are only expected when the configuration asks for them;
   # an unlinked tree is a deliberate answer, not a fault.
   if [[ "${AGENT_BOX_CLAUDE_SKILL_LINKS:-1}" == "1" ]]; then
@@ -4308,7 +4312,7 @@ if [[ -d "${agent_skills}" ]]; then
       agent_real="$(readlink -f -- "${skill}")"; claude_real="$(readlink -f -- "${claude_skill}")"
       if [[ "${agent_real}" != "${claude_real}" ]]; then echo "MISMATCH Claude skill: ${claude_skill} -> ${claude_real} (expected ${agent_real})"; broken=1; continue; fi
       shared=$((shared + 1))
-    done < <(find "${agent_skills}" -mindepth 1 -maxdepth 1 -print0)
+    done < <(find -H "${agent_skills}" -mindepth 1 -maxdepth 1 -print0)
     [[ "${broken}" -eq 0 ]] && echo "shared agent skills: OK (${shared})"
   else
     [[ "${broken}" -eq 0 ]] && echo "shared agent skills: not linked into Claude (turned off in 'agent-box config')"
@@ -4612,9 +4616,9 @@ def _runtime_main(
         freehand.check_image_mounts(binds)
     protect_mounts(binds, notify_workspace_source=event_directory, freehand_state=has_freehand)
     # Joining a running workspace never consults or replaces its image.
-    allow_pull = not information_invocation(agent, rest)
+    information = information_invocation(agent, rest)
     selected_image = (existing.image if existing is not None else
-                      ensure_workspace_image(script_dir, config, allow_pull=allow_pull))
+                      ensure_workspace_image(script_dir, config, allow_pull=not information))
     if (config.box.network.mode != "default" or config.box.network.ports or config.box.network.host_ports
             or config.box.k3s.enabled and config.box.k3s.ports):
         for line in networking.summary(config.box.network, config.box.k3s):
@@ -4751,7 +4755,7 @@ def _runtime_main(
             raise AgentBoxError(f"No workspace command for {agent}")
         if existing is None:
             # The sidecar port enters the box identity, but its bind plan is already final.
-            started_cluster = prepare_k3s(config, workspace, runtime_state, allow_pull=allow_pull)
+            started_cluster = prepare_k3s(config, workspace, runtime_state, allow_pull=not information)
             spec = workspace_container_spec(workspace, extra_mounts, bundle, config, options.kvm, image=selected_image,
                                             scoped_handoffs=scoped_git and not codex_remote, binds=binds,
                                             cluster_start=started_cluster, check_mcode=admits_mcode, check_agy=admits_agy)
@@ -4759,8 +4763,8 @@ def _runtime_main(
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
         # Herdr must compare the original native policy before setup can change it.
         setup_agy = (apply_integrations and not herdr.recovering() and has_agy_state
-                     and agent != "doctor" and not (agy_call and agy_call.read_only))
-        if setup_agy or requested_agy:
+                     and not (agy_call and agy_call.read_only))
+        if not information and (setup_agy or requested_agy):
             spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy,
                            agy_conversation=bool(agy_call and agy_call.conversation))
         if herdr_terminal:
@@ -6063,6 +6067,25 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
     for name in names:
         require_workspace_state(inspect_workspace_container(name))
     done: list[str] = []
+    cluster_ids, clusters, podman_data = [], [], []
+    local_volumes = set()
+    if podman:
+        try:
+            # An interrupted stop can leave an admission without any Podman resources.
+            cluster_ids = sorted(admissions.union(k3s.all_workspaces()))
+            clusters = [workspace_id for workspace_id in cluster_ids if k3s.has_volume(workspace_id)]
+        except AgentBoxError as exc:
+            print(f"agent-box: cannot list k3s resources: {exc}. Check Podman and retry uninstall.")
+            return 1
+        try:
+            podman_data = nested_podman_workspaces()
+            if purge and (clusters or podman_data):
+                local_volumes = host_podman.volume_names(host_podman.volume_state_label(STATE_ROOT))
+        except AgentBoxError as exc:
+            if purge:
+                print(f"agent-box: incomplete volume inventory: {exc}. Check Podman and retry uninstall --purge.")
+                return 1
+            done.append(f"warning: nested Podman volumes were not listed: {exc}")
 
     from . import upgrades
     herdr.retire_records()
@@ -6080,24 +6103,10 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
                     path.unlink(missing_ok=True)
     if names:
         done.append(f"removed {len(names)} workspace box(es)")
-    # Containers and networks at both levels; the clusters' data is
-    # agent-box state, so its volumes go only after --purge is confirmed.
-    clusters: list[str] = []
-    if podman:
-        # A stop can remove the last Podman resource before releasing ownership.
-        # Keep the profile and its retry directory until both operations succeed.
-        for workspace_id in sorted(admissions.union(k3s.all_workspaces())):
-            if k3s.has_volume(workspace_id):
-                clusters.append(workspace_id)
-            if message := k3s.remove(workspace_id, None, data=False):
-                done.append(message)
-    # Nested Podman data is agent-box state like a cluster's, kept until --purge.
-    podman_data: list[str] = []
-    if podman:
-        try:
-            podman_data = nested_podman_workspaces()
-        except AgentBoxError as exc:
-            done.append(f"warning: nested Podman volumes were not listed: {exc}")
+    # Containers and networks go now. Volumes wait for purge confirmation.
+    for workspace_id in cluster_ids:
+        if message := k3s.remove(workspace_id, None, data=False):
+            done.append(message)
 
     settings = CLAUDE_HOME / "settings.json"
     profile_errors = []
@@ -6157,20 +6166,21 @@ def _uninstall(purge: bool, assume_yes: bool) -> int:
         transient = launch_state()
         purge_roots = (transient, private, STATE_ROOT, CONFIG_ROOT)
         if clusters or podman_data:
-            # Podman labels identify a project, never the state profile that created it.
-            print("Purge deletes these Podman volumes shared across AGENT_BOX_STATE_DIR profiles:")
-            local, unrecorded = [], []
+            local, other = [], []
             for label, workspaces, name_for in (("k3s cluster data", clusters, k3s.name),
                                                 ("nested Podman data", podman_data, nested_podman_volume)):
                 for workspace_id in workspaces:
-                    record = workspace_state_root(workspace_id) / WORKSPACE_PATH_FILE
-                    group = local if record.is_file() else unrecorded
-                    group.append(f"  {label}: {name_for(workspace_id)}")
-            for line in local:
-                print(line)
-            if unrecorded:
-                print("No workspace record in this profile. These volumes may belong to another profile:")
-                for line in unrecorded:
+                    volume = name_for(workspace_id)
+                    group = local if volume in local_volumes else other
+                    group.append(f"  {label}: {volume}")
+            print("Purge deletes the listed Podman volumes in both groups across AGENT_BOX_STATE_DIR profiles.")
+            if local:
+                print(f"Created by this state directory ({STATE_ROOT}):")
+                for line in local:
+                    print(line)
+            if other:
+                print("Created by another or unknown state directory:")
+                for line in other:
                     print(line)
         if not assume_yes:
             print(f"This deletes {CONFIG_ROOT}, {STATE_ROOT}, {private} and {transient}, including any stored tokens.")

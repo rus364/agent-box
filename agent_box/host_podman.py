@@ -179,6 +179,18 @@ def _run(*args: str) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(["podman", *args], 127, "", str(exc))
 
 
+def volume_state_label(state_root: Path) -> str:
+    """Volume provenance survives a later launch of the project in another profile."""
+    return f"io.agent-box.state-dir={state_root.resolve()}"
+
+
+def volume_names(label: str) -> set[str]:
+    result = _run("volume", "ls", f"--filter=label={label}", "--format={{.Name}}")
+    if result.returncode:
+        raise AgentBoxError(f"cannot list Podman volumes: {result.stderr.strip()}")
+    return set(result.stdout.splitlines())
+
+
 def problem() -> str | None:
     """Why the host's Podman cannot run agent-box boxes, with the fix; None when it can."""
     if os.geteuid() == 0:

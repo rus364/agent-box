@@ -83,6 +83,9 @@ class NetworkingTests(unittest.TestCase):
         config.box.k3s.enabled = True
         config.box.k3s.ports = ["8080:80"]
         self.assertEqual(runtime.network_arguments(config, 24443), ["--network=host"])
+        with mock.patch.object(runtime.nested_podman, "host_info") as info:
+            runtime.prepare_network(config)
+            info.assert_not_called()
         for attr in ("ports", "host_ports"):
             setattr(config.box.network, attr, ["8081:80"])
             with self.assertRaisesRegex(AgentBoxError, "clear.*--no-publish"):

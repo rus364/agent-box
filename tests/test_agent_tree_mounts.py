@@ -226,9 +226,12 @@ class NormalizedAgentPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             selected = root / "custom agents"
-            for directory, name in ((root / ".agents", "wrong-tree"), (selected, "selected-tree")):
-                (directory / "skills").mkdir(parents=True)
-                (directory / "skills" / name).symlink_to("missing")
+            (root / ".agents/skills").mkdir(parents=True)
+            (root / ".agents/skills/wrong-tree").symlink_to("missing")
+            selected.mkdir()
+            (root / "shared").mkdir()
+            (selected / "skills").symlink_to(root / "shared", target_is_directory=True)
+            (selected / "skills/selected-tree").symlink_to("missing")
             (selected / "skills" / "working").mkdir()
             (selected / "skills" / "working" / "SKILL.md").touch()
             env = {"HOME": tmp, "AGENT_BOX_AGENTS_DIR": str(selected), "AGENT_BOX_CLAUDE_SKILL_LINKS": "1"}

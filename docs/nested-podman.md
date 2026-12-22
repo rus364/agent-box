@@ -39,10 +39,10 @@ lands on the physical host. See [workspace networking](networking.md).
 Bind mounts can use paths visible inside the workspace. Images, build cache,
 containers and named volumes live in a dedicated outer volume named
 `agent-box-podman-<workspace id>`, independently of the host engine's existing
-images and containers. agent-box creates it before the box with two labels:
-`io.agent-box.podman` holds the workspace id and `io.agent-box.path` the
-project directory, so `agent-box workspaces` shows every such volume, its
-size and the project it belongs to. A volume of that name
+images and containers. agent-box labels the volume with the workspace id
+(`io.agent-box.podman`), project directory (`io.agent-box.path`) and creating
+state directory (`io.agent-box.state-dir`). `agent-box workspaces` shows each
+volume's size and project. A volume of that name
 that agent-box did not create is refused, never used or deleted. Source files
 stay in the mounted project directory.
 
@@ -58,8 +58,8 @@ project in `.agent-box.json`:
 | `agent-box uninstall --purge` | deleted after you confirm or pass `--yes` | deleted after you confirm or pass `--yes` |
 
 Purge lists nested Podman volumes by name. The Podman store spans
-`AGENT_BOX_STATE_DIR` profiles, so check the separate list of projects
-without a workspace record in this profile before confirming.
+`AGENT_BOX_STATE_DIR` profiles. Check the separate group of volumes created
+by another or unknown state directory. Confirmation deletes both groups.
 
 A box keeps the setting it was created with: changing it while the box runs,
 or before a detached box is cleaned up, takes effect with the next box. Data
