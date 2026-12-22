@@ -7,6 +7,10 @@
   default 3) sets how many. It is advice and never blocks a command. Inspecting
   a parent and finishing a subtask list the subtasks that can start now.
 
+- The Telegram bot answers `/usage` with the remaining limits of every enabled
+  subscription and script, with fill bars and reset times. Run
+  `agent-box notify menu` on the host to add it to the bot menu.
+
 ## 0.5.1
 
 - Freehand is available as an agent on the host and in workspace boxes

@@ -172,6 +172,7 @@ def telegram_install_menu(credentials, *, proxy):
         ("sessions", "List live agent-box sessions"),
         ("status", "Check the selected session"),
         ("screen", "Show the selected session's pane"),
+        ("usage", "Show remaining limits of all agents"),
         ("help", "Show agent-box Telegram help"),
     ):
         merged.setdefault(command, description)

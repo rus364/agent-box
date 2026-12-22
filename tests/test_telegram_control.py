@@ -258,7 +258,8 @@ class TelegramControlTests(unittest.TestCase):
                     ("/deny", "reply to the permission notice"),
                     ("/select", "/select ID"), ("/select bad", "unavailable"),
                     ("/status extra", "without arguments"), ("/screen extra", "without arguments"),
-                    ("/help extra", "without arguments"), ("/unknown", "Unknown command"),
+                    ("/help extra", "without arguments"), ("/usage extra", "without arguments"),
+                    ("/unknown", "Unknown command"),
                     ("/start", "/sessions"),
                 ):
                     with self.subTest(selected=bool(selected), value=value):
@@ -275,6 +276,47 @@ class TelegramControlTests(unittest.TestCase):
             self.assertEqual(self.api.call_args.args[2]["text"], control.HELP)
             capture.assert_not_called()
             send.assert_not_called()
+
+    def usage_threads(self):
+        """Hold the usage thread so a test can act while providers are still answering."""
+        thread = mock.patch.object(control, "Thread").start()
+        self.addCleanup(mock.patch.stopall)
+        return thread
+
+    def test_usage_answers_without_a_selection_and_once_while_running(self):
+        """Limits belong to the account, and a repeated command must not start more provider requests."""
+        thread = self.usage_threads()
+        with mock.patch.object(control.usage_message, "message", return_value="<b>Claude</b>") as message:
+            self.handle("/usage")
+            self.handle("/usage", reply=11)
+            message.assert_not_called()
+            thread.assert_called_once()
+            thread.call_args.kwargs["target"]()
+            sent, = self.requests("sendMessage")
+            self.assertEqual((sent["text"], sent["parse_mode"], sent["chat_id"]), ("<b>Claude</b>", "HTML", -101))
+            self.handle("/usage")
+            self.assertEqual(thread.call_count, 2)
+
+    def test_usage_is_sent_only_to_the_identity_that_asked(self):
+        """Account limits must not reach strangers or a chat configured while providers were answering."""
+        thread = self.usage_threads()
+        with mock.patch.object(control.usage_message, "message", return_value="limits"):
+            self.handle("/usage", user=999)
+            thread.assert_not_called()
+            self.handle("/usage")
+            self.one.control_user = 303
+            thread.call_args.kwargs["target"]()
+        self.assertEqual(self.requests("sendMessage"), [])
+
+    def test_failed_usage_reports_once_and_allows_a_retry(self):
+        """An unexpected failure must neither stay silent nor block the command until a restart."""
+        thread = self.usage_threads()
+        with mock.patch.object(control.usage_message, "message", side_effect=RuntimeError("private detail")):
+            self.handle("/usage")
+            thread.call_args.kwargs["target"]()
+        self.assertEqual([body["text"] for body in self.requests("sendMessage")], [control.USAGE_FAILED])
+        self.handle("/usage")
+        self.assertEqual(thread.call_count, 2)
 
     def test_selection_and_live_session_errors_do_not_silently_retarget(self):
         """A stale selection differs from a missing one, even during the last poll."""

@@ -381,7 +381,7 @@ class TelegramCommandTests(unittest.TestCase):
                     commands = api.call_args.args[2]["commands"]
                     self.assertEqual(commands[:len(base_commands)], base_commands)
                     self.assertEqual([item["command"] for item in commands[len(base_commands):]],
-                                     ["sessions", "status", "help"])
+                                     ["sessions", "status", "usage", "help"])
 
     def test_notify_menu_guards_settings_and_fails_safely_on_fetch_error(self):
         """An unapproved destination never reaches Telegram, and a failed read prevents a write."""

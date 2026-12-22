@@ -11,12 +11,12 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
-from threading import Thread
+from threading import Lock, Thread
 from typing import TYPE_CHECKING
 import time
 import unicodedata
 
-from . import host_podman, sessions
+from . import host_podman, sessions, usage_message
 from .errors import AgentBoxError
 from .notify import ASK_PERMISSION, SCREEN_BUTTON, inline_keyboard
 from .notify_service import AGENTS, Turn
@@ -33,6 +33,7 @@ SESSION_PAGE_SIZE = 20
 HELP = (
     "/sessions lists enabled sessions. Use /sessions 2 for the next page if available. "
     "Tap a session or use /select ID. /status checks it. "
+    "/usage shows the remaining limits of all agents. "
     "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
     "Freehand needs an idle pane. Other busy sessions queue one message. "
     "Tap Cancel to withdraw it or send new text to replace it. "
@@ -51,6 +52,7 @@ CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
 UNSURE = "Cannot verify an empty input field. Check /screen."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 TURN_CHANGED = "The turn changed. Please resend."
+USAGE_FAILED = "Could not read the limits. Run agent-box usage all on the host."
 UNCONFIRMED = "Input unconfirmed. Check /screen before retrying."
 
 
@@ -546,6 +548,7 @@ class Bot:
         self.selected = None
         self.connected = False
         self.last_message_id = 0
+        self.usage_running = Lock()
 
     def start(self):
         Thread(target=self.poll, daemon=True).start()
@@ -760,6 +763,10 @@ class Bot:
         if command == "/help" and not arg:
             self.say(HELP)
             return
+        # Limits belong to the account, so a reply to some session notice changes nothing.
+        if command == "/usage" and not arg:
+            self.show_usage()
+            return
         # Telegram can include a reply to another chat or forum. It can
         # never turn into a message for the selected local session.
         if "reply_to_message" in message or "external_reply" in message:
@@ -775,7 +782,7 @@ class Bot:
 
         if command in {"/allow", "/deny"}:
             self.say(f"Use {command} as a reply to the permission notice.")
-        elif command in {"/screen", "/status", "/help"} and arg:
+        elif command in {"/screen", "/status", "/help", "/usage"} and arg:
             self.say(f"Use {command} without arguments.")
         elif command == "/sessions":
             self.show_sessions(entries, arg.strip())
@@ -806,6 +813,29 @@ class Bot:
             self.refuse(message_id, "No session selected. Choose one with /sessions." if entries else NO_SESSIONS)
         else:
             self.accept_text(self.selected, value, message_id)
+
+    def show_usage(self):
+        """Providers can take seconds to answer, so neither polling nor queued texts wait for them."""
+        if not self.usage_running.acquire(blocking=False):
+            return  # The answer already on its way covers a repeated command.
+        identity = self.chat, self.user
+
+        def answer():
+            try:
+                self.request(self.token, "sendChatAction", {"chat_id": identity[0], "action": "typing"},
+                             proxy=self.proxy, timeout=5)
+                try:
+                    text = usage_message.message()
+                except Exception:
+                    text = USAGE_FAILED
+                with self.service.lock:
+                    current = (self.chat, self.user) == identity and self.identity_matches(self.registrations_locked())
+                if current:
+                    self.say(text, screen=True)
+            finally:
+                self.usage_running.release()
+
+        Thread(target=answer, daemon=True).start()
 
     def handle_callback(self, query):
         message, query_id = query.get("message"), query.get("id")

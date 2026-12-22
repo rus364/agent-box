@@ -146,7 +146,7 @@ relaunching to adopt the new transport and clear the old notification environmen
 Optionally run `agent-box notify menu` on the host. It requires session control
 and a positive private chat ID equal to your user ID. Telegram stores the menu
 for that chat across restarts. It adds any missing entries for `/sessions`,
-`/status`, `/screen` and `/help` to the first nonempty unlocalized menu found
+`/status`, `/screen`, `/usage` and `/help` to the first nonempty unlocalized menu found
 for the chat, private chats or the bot default, in that order. It removes
 the retired `/send` command and reply-only `/allow` and `/deny` from the chat menu.
 Other commands and their descriptions stay intact. Run the command again
@@ -155,6 +155,12 @@ to refresh an existing menu.
 Send `/help` or `/sessions`. The list shows up to 20 sessions per page and
 includes commands for adjacent pages, such as `/sessions 2`. Tap a session or
 send `/select 7e28d91c052a` using its ID. Use `/status` to check the selection.
+
+Send `/usage` to see what is left of every enabled subscription limit, with a
+bar and the time until reset. It needs no selected session. The bot reads the
+same sources as `agent-box usage all`, including your scripts, so the answer can
+take several seconds. Limits kept from an earlier read after a failed request
+show their age. Choose what appears in **agent-box config → Usage**.
 
 Tap **Screen** or send `/screen` to see the selected session's visible pane.
 Agent-box renders a PNG with the terminal's columns, colors and bold text,
