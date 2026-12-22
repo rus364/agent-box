@@ -161,7 +161,8 @@ bar and the time until reset. It needs no selected session. The bot reads the
 same sources as `agent-box usage all`, including your scripts, so the answer can
 take several seconds. For built-in providers, `/usage` uses the saved
 **Agents → HTTP proxy** settings. The service does not inherit your shell's
-`HTTPS_PROXY`. Limits kept after a failed request show their age. A leading
+`HTTPS_PROXY` and always reads the default configuration directory, not
+`AGENT_BOX_CONFIG_DIR`. Limits kept after a failed request show their age. A leading
 `~` marks a script value kept from an earlier run. Script text in agent-box's own
 format, such as `95/98 · 3h29m/5d14h`, becomes a five-hour and a weekly row. Other
 text appears as printed. The answer has

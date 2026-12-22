@@ -14,7 +14,7 @@ UNAVAILABLE = "no data"
 HEADER = "Limit left · resets in"
 _POOLS = {"agy": [], "agy-third-party": ["3p"]}
 # Scripts may print the same shape as the built-in providers: 95/98 · 3h29m/5d14h.
-_SCRIPT = re.compile(r"(~?)((?:\d{1,3}|—)(?:/(?:\d{1,3}|—))*) · ((?:[\ddhm]+|—)(?:/(?:[\ddhm]+|—))*)")
+_SCRIPT = re.compile(r"(~?)((?:\d{1,3}|[∞—])(?:/(?:\d{1,3}|[∞—]))*) · ((?:[\ddhm]+|—)(?:/(?:[\ddhm]+|—))*)")
 
 
 def _window_name(window):
@@ -29,9 +29,13 @@ def _window_name(window):
 def _row(window, now):
     name = _window_name(window)
     if window.get("unlimited"):
-        return f"{name:<6}   ∞"
+        return _unlimited(name)
     reset = "" if window.get("unstarted") else usage.compact_time(window["reset_at"] - now)
     return _line(name, int(window["remaining"]), reset)
+
+
+def _unlimited(name):
+    return f"{name:<6}   ∞"
 
 
 def _line(name, percent, reset):
@@ -50,13 +54,14 @@ def _script_rows(text):
     if match:
         old, values, resets = match.groups()
         values, resets = values.split("/"), resets.split("/")
-        if len(values) == len(resets) and all(value == "—" or int(value) <= 100 for value in values):
+        if len(values) == len(resets) and all(value in "∞—" or int(value) <= 100 for value in values):
             rows = []
             for index, (value, reset) in enumerate(zip(values, resets)):
                 # A missing value still occupies its original window.
                 if value != "—":
                     name = ("5h", "week")[index] if len(values) == 2 else f"#{index + 1}"
-                    rows.append(_line(old + name, int(value), "" if reset == "—" else reset))
+                    rows.append(_unlimited(old + name) if value == "∞" else
+                                _line(old + name, int(value), "" if reset == "—" else reset))
             return rows
     return [text] if text and text != usage.CUSTOM_PLACEHOLDER else []
 

@@ -135,13 +135,14 @@ class UsageMessageTests(unittest.TestCase):
             ("83/— · 3h24m/—", ["5h"]),
             ("—/83 · —/3h24m", ["week"]),
             ("~95/98 · 3h29m/5d14h", ["~5h", "~week"]),
+            ("∞/72 · —/5d0h", ["5h", "week"]),
             ("95/—/19 · 3h29m/—/4d0h", ["#1", "#3"]),
             ("~80 · 2h", ["~#1"]),
         ):
             with self.subTest(value=value):
                 rows = usage_message._script_rows(value)
                 self.assertEqual([row.split()[0] for row in rows], labels)
-                self.assertTrue(all(row.index("%") == 9 and len(row) <= 28 for row in rows))
+                self.assertTrue(all((row.endswith("∞") or row.index("%") == 9) and len(row) <= 28 for row in rows))
 
     def test_wide_script_headings_and_values_wrap_without_losing_text(self):
         """A wide glyph needs two cells and an accent must stay with the last base character."""
