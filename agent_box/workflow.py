@@ -1696,13 +1696,11 @@ def report_parent_base_change(result, root, config, parent, info):
     """Parent drift is advice while the child works against the parent tip."""
     try:
         with gw.offline_reads():
-            change = task_base_change(root, config, parent, parent, info, {}, prefer_fetched_base=True)
-            if config.workflow.merge_mode == "local":
-                local = task_base_change(root, config, parent, parent, info, {})
-                # Landing uses the local base, so its conflicts outrank a clean fetched preview.
-                if not change or (local and local.get("preview", {}).get("status") == "conflicts"
-                                  and change.get("preview", {}).get("status") != "conflicts"):
-                    change = local
+            change = (task_base_change(root, config, parent, parent, info, {})
+                      if config.workflow.merge_mode == "local" else None)
+            # Landing uses the local base, so its conflicts outrank a fetched origin advance.
+            if not change or change.get("preview", {}).get("status") != "conflicts":
+                change = task_base_change(root, config, parent, parent, info, {}, prefer_fetched_base=True) or change
     except (AgentBoxError, OSError, subprocess.TimeoutExpired):
         result.setdefault("warnings", []).append("Could not inspect the parent branch against the default base")
         return

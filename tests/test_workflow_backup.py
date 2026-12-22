@@ -396,12 +396,15 @@ class TaskBackupTests(LandingCase):
                     self.assertEqual(change["preview"]["paths"], ["'change.py'"])
                     self.assertIn(change["message"], result["warnings"])
 
-    def test_local_conflicts_outrank_a_clean_fetched_preview(self):
-        """An unrelated origin advance must not hide the paths that will block the local landing."""
+    def test_local_conflicts_outrank_fetched_advice(self):
+        """An origin advance, even a conflicting one, must not hide the paths that will block the local landing."""
+        (self.root / "shared.py").write_text("value = 1\n")
+        gw.git(self.root, "add", "shared.py")
+        gw.git(self.root, "commit", "-m", "parent work")
         other = clone(self.temporary.name)
-        (other / "unrelated.py").write_text("value = 1\n")
-        gw.git(other, "add", "unrelated.py")
-        gw.git(other, "commit", "-m", "unrelated origin change")
+        (other / "shared.py").write_text("value = 2\n")
+        gw.git(other, "add", "shared.py")
+        gw.git(other, "commit", "-m", "conflicting origin change")
         gw.git(other, "push", "origin", "main")
         gw.git(self.root, "fetch", "origin")
         gw.git(self.root, "switch", "main")
