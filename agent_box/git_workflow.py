@@ -213,6 +213,29 @@ def _query_origin(cwd: Path, branch: str, remote_url: str, *, failure=None) -> R
     state.branch_symbolic = branch_symbolic
     return state
 
+
+def remote_task_refs(root, url, prefix, *, failure="Cannot read live origin refs"):
+    """Read the live default and all names in the task namespace together."""
+    rows = _remote_git(root, "ls-remote", "--symref", url, "HEAD", f"refs/heads/{prefix}*",
+                       url=url, timeout=REMOTE_QUERY_TIMEOUT, failure=failure)
+    refs, symbols, default, base_head = {}, set(), None, None
+    for row in rows.splitlines():
+        value, ref = row.split("\t", 1)
+        if value.startswith("ref: "):
+            if ref == "HEAD":
+                if value.startswith("ref: refs/heads/"):
+                    default = value.removeprefix("ref: refs/heads/")
+            else:
+                symbols.add(ref)
+        elif ref == "HEAD":
+            base_head = value
+        elif ref.startswith(f"refs/heads/{prefix}"):
+            refs[ref.removeprefix("refs/heads/")] = value
+    if not default or not base_head:
+        raise AgentBoxError("Cannot establish origin's live default branch and published head")
+    return refs, symbols, default, base_head
+
+
 def _worktree_clean(cwd: Path) -> bool:
     try:
         return not worktree_changes(cwd)
@@ -353,14 +376,16 @@ def _preview_status(result):
     return {"status": "unavailable"}
 
 
-def base_change(root, branch, base, head, base_head, task_id, *, advisory=False, worktree=None):
+def base_change(root, branch, base, head, base_head, task_id, *, advisory=False, worktree=None, fetched_base=False):
     """Use the branch's actual integration target, with no fetch or ref updates."""
     if not head or not base_head or _is_ancestor(root, base_head, head):
         return None
     change = {"branch": branch, "base": base, "head": head, "base_head": base_head}
+    base_label = f"Fetched origin/{base}" if fetched_base else f"Base {base}"
     if _is_ancestor(root, head, base_head):
+        position = f"at {base_head[:12]}" if fetched_base else f"advanced to {base_head[:12]} and"
         return {**change, "status": "advanced",
-                "message": f"Base {base} advanced to {base_head[:12]} and already contains {branch} at {head[:12]}."}
+                "message": f"{base_label} {position} already contains {branch} at {head[:12]}."}
     try:
         preview = _integration_preview(root, head, base_head)
     except (AgentBoxError, OSError, subprocess.SubprocessError):
@@ -374,10 +399,12 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
         detail = "The integration preview is clean"
     else:
         detail = "No safe integration preview is available"
-    message = f"Base {base} at {base_head[:12]} and {branch} at {head[:12]} have diverged. {detail}. "
+    message = f"{base_label} at {base_head[:12]} and {branch} at {head[:12]} have diverged. {detail}. "
     recheck = f"agent-box workflow inspect {task_id}, then validate and follow the reported review requirement."
     if advisory:
         message += "Check the pull request's mergeability and branch protection. If you integrate the base, run " + recheck
+    elif fetched_base:
+        message += "Check live origin and reconcile the local base before reviewing the parent. Run " + recheck
     elif worktree is not None:
         message += (f"Merge or rebase {base} in the task worktree at {worktree} and resolve any conflicts there. Run "
                     + recheck + f" Then retry agent-box workflow finish {task_id}.")
@@ -1052,9 +1079,15 @@ def _add_task_worktree(root, path, branch, source, *, tracking=False):
     verify_task_worktree(root, path, branch)
 
 
-def check_branch_start(root, branch, *, resume, existing_only=False):
-    """Check both refs before claiming work and again when switching to it."""
+def check_branch_start(root, branch, *, resume, existing_only=False, verified_head=None):
+    """Check refs before the claim and switch, preferring a verified live checkpoint."""
     git(root, "check-ref-format", "--branch", branch)
+    if verified_head is not None:
+        ref = f"refs/heads/{branch}"
+        if (_run(["git", "symbolic-ref", "-q", ref], cwd=root).returncode != 1
+                or local_branch_head(root, branch, required=False) != verified_head):
+            raise AgentBoxError(f"Verified task branch {branch} changed; inspect it before resuming")
+        return True, False
     local = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
     remote = _run(["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], root).returncode == 0
     if local:
@@ -1094,9 +1127,11 @@ def check_switch_files(root, target):
                             "Move them away and retry")
 
 
-def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None, preserve_checkout=False):
+def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None, preserve_checkout=False,
+                  verified_head=None):
     git(root, "check-ref-format", "--branch", base)
-    local, remote = check_branch_start(root, branch, resume=resume, existing_only=existing_only or preserve_checkout)
+    local, remote = check_branch_start(root, branch, resume=resume, existing_only=existing_only or preserve_checkout,
+                                       verified_head=verified_head)
     source = None
     start = not (local or remote)
     if local:
@@ -1194,40 +1229,46 @@ def push_task_heads(root, url, branches):
                     url=url, timeout=30, failure="Origin rejected or did not confirm the task branch push")
 
 
-def publish_task_branch(root, branch, head):
+def publish_task_branch(root, task_id, branch, head):
     """Publish an exact local tip to the frozen origin destination."""
     ref = f"refs/heads/{branch}"
     git(root, "check-ref-format", ref)
+    prefix = branch_prefix(task_id)
+    if not branch.startswith(prefix):
+        raise AgentBoxError("Branch is outside the task namespace")
     if (_run(["git", "symbolic-ref", "-q", ref], cwd=root).returncode != 1
             or local_branch_head(root, branch) != head):
         raise AgentBoxError("Local task branch moved, is symbolic, or is unreadable")
     if branch == tracking_base(root, allow_missing=True):
         raise AgentBoxError("Refusing to back up the recorded default branch")
     url = push_destination(root)
-    state = _query_origin(root, branch, url, failure="Cannot inspect the task branch at origin's push destination")
-    if state is None:
-        raise AgentBoxError("Cannot verify the live origin branch")
-    if branch == state.default_branch or state.branch_symbolic:
+    branches, symbols, default, _ = remote_task_refs(
+        root, url, prefix, failure="Cannot inspect the task branch at origin's push destination")
+    other_branches = (set(branches) | {name.removeprefix("refs/heads/") for name in symbols}) - {branch}
+    if other_branches:
+        names = ", ".join(sorted(other_branches))
+        raise AgentBoxError(f"Task branch {branch} conflicts with existing branches at origin: {names}")
+    if branch == default or ref in symbols:
         raise AgentBoxError("Refusing to back up a default or symbolic branch at origin")
-    remote_head = state.branch_sha
+    remote_head = branches.get(branch)
     if remote_head == head:
         return {"status": "up-to-date", "head": head}
     if remote_head and not checkpoint_can_update(root, branch, head, remote_head):
         raise AgentBoxError("Preserving origin branch head: it is ahead of the local tip or its history is unfamiliar")
     push_task_heads(root, url, [{"branch": branch, "head": head, "remote_head": remote_head}])
-    verified = _query_origin(root, branch, url, failure="Cannot verify the task branch at origin after pushing")
-    if (verified is None or verified.default_branch != state.default_branch
-            or verified.branch_symbolic or verified.branch_sha != head):
+    verified, symbols, live_default, _ = remote_task_refs(
+        root, url, prefix, failure="Cannot verify the task branch at origin after pushing")
+    if live_default != default or symbols or verified != {branch: head}:
         raise AgentBoxError("Cannot verify the exact task head at origin after pushing")
     return {"status": "published", "head": head}
 
 
-def backup_task_branch(root, branch, head):
+def backup_task_branch(root, task_id, branch, head):
     """In-progress publication is advisory and cannot affect task acceptance."""
     try:
         if "origin" not in git(root, "remote").splitlines():
             return {"status": "skipped", "reason": "No origin configured"}
-        return publish_task_branch(root, branch, head)
+        return publish_task_branch(root, task_id, branch, head)
     except AgentBoxError as exc:
         return {"status": "failed", "reason": str(exc)}
     except (OSError, subprocess.TimeoutExpired):

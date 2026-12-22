@@ -155,6 +155,22 @@ class PauseTests(WorkflowCase):
         self.assertEqual(self.stop('--push')['preservation'], 'remote-verified')
         self.assertEqual(gw.local_branch_head(self.origin, self.branch), rebased)
 
+    def test_resume_uses_live_checkpoint_when_begin_sees_a_stale_tracking_tip(self):
+        """Live verification permits resume without changing the cached ref ordinary begin checks."""
+        self.stop("--push")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "unrelated local base advance")
+        stale = gw.head_sha(self.root)
+        tracking = f"refs/remotes/origin/{self.branch}"
+        gw.git(self.root, "update-ref", tracking, stale)
+
+        with self.assertRaisesRegex(AgentBoxError, "have diverged"):
+            self.run_workflow("begin", self.task.id, "--resume")
+        result = self.run_workflow("resume", self.task.id)
+
+        self.assertEqual((result["branch"], result["task_branch_head"]), (self.branch, self.head))
+        self.assertEqual(gw.local_branch_head(self.origin, self.branch), self.head)
+        self.assertEqual(gw.git(self.root, "rev-parse", tracking), stale)
+
     def test_remote_ahead_or_diverged_is_preserved_without_force(self):
         """An unseen commit from another checkout must stop publication, even if the task is ours."""
         other = clone(self.directory.name)

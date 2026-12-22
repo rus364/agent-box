@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 from . import git_workflow as gw
 from .config import ScoutConfig
 from .errors import AgentBoxError
+from .git_workflow import remote_task_refs
 from .repo_binding import git_dir
 from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key, task_lock
 
@@ -39,26 +40,6 @@ def _local_refs(root, prefix):
             name = ref.removeprefix("refs/remotes/origin/")
         names.add(name)
     return local, names
-
-
-def _remote_refs(root, url, prefix):
-    rows = gw._remote_git(root, "ls-remote", "--symref", url, "HEAD", f"refs/heads/{prefix}*",
-                          url=url, timeout=gw.REMOTE_QUERY_TIMEOUT, failure="Cannot read live origin refs")
-    refs, symbols, default, base_head = {}, set(), None, None
-    for row in rows.splitlines():
-        value, ref = row.split("\t", 1)
-        if value.startswith("ref: "):
-            if ref == "HEAD":
-                default = value.removeprefix("ref: refs/heads/")
-            else:
-                symbols.add(ref)
-        elif ref == "HEAD":
-            base_head = value
-        elif ref.startswith(f"refs/heads/{prefix}"):
-            refs[ref.removeprefix("refs/heads/")] = value
-    if not default or not base_head:
-        raise AgentBoxError("Cannot establish origin's live default branch and published head")
-    return refs, symbols, default, base_head
 
 
 def _inaccessible_file_origin(root, url):
@@ -190,7 +171,7 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
                     snapshot = gw._tracking_snapshot(root, candidate, url, existing_only=True)
                     if snapshot.get("ref") == f"refs/remotes/origin/{candidate}":
                         tracking = snapshot
-                remote, symbols, remote_base, published = _remote_refs(root, url, prefix)
+                remote, symbols, remote_base, published = remote_task_refs(root, url, prefix)
                 names.update(remote)
             except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
                 if url and getattr(config, "_session_container", False) and _inaccessible_file_origin(root, url):
@@ -274,7 +255,7 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
             if not tracking_only:
                 result[kind] = {"status": "deleted", "head": head}
             if kind == "remote" and tracking.get("old") == head:
-                gw._sync_tracking(root, branch, url, None, tracking)
+                result[kind]["tracking"] = gw._sync_tracking(root, branch, url, None, tracking)
     except Exception as exc:
         # Cleanup cannot undo a successful merge and tracker write, even if an
         # unexpected transport response prevents us from constructing proof.

@@ -1,4 +1,5 @@
 """Task backups preserve committed heads without changing the workflow's acceptance gates."""
+import subprocess
 import sys
 import tempfile
 from contextlib import redirect_stderr
@@ -65,9 +66,10 @@ class TaskBackupTests(LandingCase):
             with self.subTest(mode=mode):
                 self.config.workflow.merge_mode = mode
                 gw.git(self.root, "commit", "--allow-empty", "-m", f"child work in {mode} mode")
-                with self.assertRaisesRegex(AgentBoxError, "exit code 23"):
+                head = gw.head_sha(self.root)
+                with self.assertRaisesRegex(AgentBoxError, rf"exit code 23.*backup.*published.*{head}"):
                     self.validate_at_origin(child, exit_code=23)
-                self.assertEqual(gw.local_branch_head(self.origin, "ab/8-child"), gw.head_sha(self.root))
+                self.assertEqual(gw.local_branch_head(self.origin, "ab/8-child"), head)
 
     def test_disabled_backups_leave_validation_and_finish_local(self):
         """Disabling auto-push keeps both unfinished branch refs off origin."""
@@ -110,11 +112,47 @@ class TaskBackupTests(LandingCase):
         """The caller still sees a backup failure when validation produces only an error."""
         self.reject_task_pushes()
         with tempfile.TemporaryFile(mode="w+") as stderr, redirect_stderr(stderr):
-            with self.assertRaisesRegex(AgentBoxError, "exit code 17"):
+            with self.assertRaisesRegex(AgentBoxError, "exit code 17.*backup.*failed.*pre-receive hook declined"):
                 self.dispatch(["validate", self.parent.id, "--", sys.executable, "-c", "raise SystemExit(17)"])
             stderr.seek(0)
             self.assertIn("backup", stderr.read())
         self.assertEqual(gw.remote_branches(self.root, "ab/*"), {})
+
+    def test_validation_timeout_reports_the_published_backup(self):
+        """A timed-out check still reports the verified head it left on origin."""
+        head = gw.head_sha(self.root)
+        command = ["validation-fixture"]
+        run = subprocess.run
+
+        def time_out(args, *positional, **kwargs):
+            if args == command:
+                self.assertEqual(gw.local_branch_head(self.origin, self.info["branch"]), head)
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return run(args, *positional, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=time_out):
+            with self.assertRaisesRegex(AgentBoxError, rf"timed out.*backup.*published.*{head}"):
+                self.dispatch(["validate", self.parent.id, "--", *command])
+
+    def test_backup_preserves_an_unfetched_branch_in_the_same_task_namespace(self):
+        """A different title on origin must not let validation publish a second task branch."""
+        task_branch = self.info["branch"]
+        other_branch = "ab/7-original-title"
+        other = clone(self.temporary.name)
+        gw.git(other, "switch", "-c", other_branch)
+        gw.git(other, "commit", "--allow-empty", "-m", "independent task work")
+        foreign = gw.head_sha(other)
+        gw.git(other, "push", "origin", other_branch)
+        self.assertEqual(gw.branch_refs(self.root, other_branch), [])
+
+        result = self.dispatch(["validate", self.parent.id, "--", "true"])
+
+        self.assertEqual(result["validation"]["exit"], 0)
+        self.assertEqual(result["backup"]["status"], "failed")
+        for branch in (task_branch, other_branch):
+            self.assertIn(branch, result["backup"]["reason"])
+        self.assertIn(result["backup"]["reason"], result["warnings"][0])
+        self.assertEqual(gw.remote_branches(self.root, "ab/7-*"), {other_branch: foreign})
 
     def test_rejected_backup_reports_a_bounded_reason_without_url_credentials(self):
         """A bare origin can reject a push and echo a credential-bearing URL in its diagnostic."""
@@ -267,3 +305,32 @@ class TaskBackupTests(LandingCase):
             self.assertEqual((change["status"], change["base"]), ("diverged", "main"))
             self.assertEqual(change["preview"]["paths"], ["'change.py'"])
             self.assertIn(change["message"], result["warnings"])
+
+    def test_local_child_advice_uses_fetched_base_without_changing_local_acceptance(self):
+        """The fetched default can reveal conflicts while the local default still governs landing."""
+        child = self.add_child()
+        local_base = gw.local_branch_head(self.root, "main")
+        other = clone(self.temporary.name)
+        (other / "change.py").write_text("value = 2\n")
+        gw.git(other, "add", "change.py")
+        gw.git(other, "commit", "-m", "conflicting origin change")
+        fetched_base = gw.head_sha(other)
+        gw.git(other, "push", "origin", "main")
+        gw.git(self.root, "fetch", "origin")
+
+        with patch.object(workflow, "claim", return_value=(child, False)):
+            with patch.object(gw, "_remote_git", side_effect=AssertionError("queried origin for advice")):
+                inspected = self.dispatch(["inspect", child.id])
+                begun = self.dispatch(["begin", child.id, "--resume"])
+            resumed = self.dispatch(["resume", child.id])
+        self.assertTrue(inspected["acceptance"]["available"])
+        for result in (inspected, begun, resumed):
+            self.assertEqual(result["integration_target"], self.info["branch"])
+            change = result["parent_base_change"]
+            self.assertEqual((change["status"], change["base_head"]), ("diverged", fetched_base))
+            self.assertEqual(change["preview"]["paths"], ["'change.py'"])
+            self.assertIn("Fetched origin/main", change["message"])
+            self.assertIn(change["message"], result["warnings"])
+        parent = self.dispatch(["inspect", self.parent.id])
+        self.assertIsNone(parent["base_change"])
+        self.assertEqual(parent["integration_target_head"], local_base)

@@ -1661,7 +1661,7 @@ def task_base_blocks(config, task, parent):
     return task.id != parent.id or config.workflow.merge_mode == "local"
 
 
-def task_base_change(root, config, task, parent, info, current):
+def task_base_change(root, config, task, parent, info, current, *, prefer_fetched_base=False):
     child = task.id != parent.id
     advisory = not task_base_blocks(config, task, parent)
     branch, base = ((current.get("branch"), info["branch"]) if child else (info["branch"], info["base"]))
@@ -1677,7 +1677,7 @@ def task_base_change(root, config, task, parent, info, current):
     task_ref = gw.base_ref(root, branch, required=False)
     if not task_ref:
         return None
-    if advisory:
+    if advisory or prefer_fetched_base:
         # A fetched origin advance can be visible before the local default branch moves.
         refs = gw.branch_refs(root, base)
         base_ref = refs[0] if refs else None
@@ -1687,15 +1687,16 @@ def task_base_change(root, config, task, parent, info, current):
         base_ref = gw.base_ref(root, base, required=False) if child else None
     if base_ref:
         base_head = gw.git(root, "rev-parse", base_ref)
+    fetched_base = prefer_fetched_base and not advisory and base_ref == f"refs/remotes/origin/{base}"
     return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
-                          base_head, task.id, advisory=advisory)
+                          base_head, task.id, advisory=advisory, fetched_base=fetched_base)
 
 
 def report_parent_base_change(result, root, config, parent, info):
     """Parent drift is advice while the child works against the parent tip."""
     try:
         with gw.offline_reads():
-            change = task_base_change(root, config, parent, parent, info, {})
+            change = task_base_change(root, config, parent, parent, info, {}, prefer_fetched_base=True)
     except (AgentBoxError, OSError, subprocess.TimeoutExpired):
         result.setdefault("warnings", []).append("Could not inspect the parent branch against the default base")
         return
@@ -3225,15 +3226,17 @@ def require_plain_start_checkout(root, task, *, resume=False):
     return managed
 
 
-def begin(root, adapter, task, resume, *, existing_only=False, config=None, reserved_parent=None, worktree=False):
-    preserve_checkout = not worktree and require_plain_start_checkout(root, task, resume=existing_only)
+def begin(root, adapter, task, resume, *, verified_heads=None, config=None, reserved_parent=None, worktree=False):
+    preserve_checkout = not worktree and require_plain_start_checkout(root, task, resume=verified_heads is not None)
     parent, info, current, _ = resolve(root, adapter, task, config=config, allow_missing=True)
     if reserved_parent is not None and parent.id != reserved_parent:
         raise AgentBoxError("The task moved to a different parent; inspect the tracker and retry")
     base, existing = info["base"], info["branch"]
     is_child = task.id != parent.id
-    if existing_only and (not existing or is_child and not current["branch"]):
-        raise AgentBoxError("Existing task branches are required; recover lost work before resuming")
+    if verified_heads is not None:
+        names = {existing, current["branch"]} if is_child else {existing}
+        if names != verified_heads.keys():
+            raise AgentBoxError("Verified task branch names changed; inspect them before resuming")
     branch = existing or gw.branch_name(parent)
     if branch == base:
         raise AgentBoxError("Task branch cannot be the base branch")
@@ -3263,12 +3266,12 @@ def begin(root, adapter, task, resume, *, existing_only=False, config=None, rese
                     gw.verify_task_worktree(root, path, name)
                     if name == task_branch:
                         gw.require_clean(path)
-        return _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths,
-                      preserve_checkout=preserve_checkout)
+        return _begin(root, adapter, task, parent, info, current, branch, resume, config, paths,
+                      preserve_checkout=preserve_checkout, verified_heads=verified_heads or {})
 
 
-def _begin(root, adapter, task, parent, info, current, branch, resume, existing_only, config, paths, *,
-           preserve_checkout):
+def _begin(root, adapter, task, parent, info, current, branch, resume, config, paths, *,
+           preserve_checkout, verified_heads):
     base, existing = info["base"], info["branch"]
     is_child = task.id != parent.id
     task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
@@ -3291,9 +3294,9 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
         if task_branch == branch:
             raise AgentBoxError("Subtask branch cannot be the parent branch")
         if current["branch"]:
-            gw.check_branch_start(root, task_branch, resume=resume, existing_only=existing_only)
+            gw.check_branch_start(root, task_branch, resume=resume, verified_head=verified_heads.get(task_branch))
     if existing:
-        gw.check_branch_start(root, branch, resume=True, existing_only=existing_only)
+        gw.check_branch_start(root, branch, resume=True, verified_head=verified_heads.get(branch))
     if not paths and (current.get("branch") if is_child else existing):
         occupant, operation = gw.branch_occupant(root, task_branch, *gw.worktree_inventory(root))
         if operation:
@@ -3323,7 +3326,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
         if parent.state != "In progress" or parent.assignees != [user]:
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
     parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
-                                    existing_only=existing_only, worktree=parent_worktree,
+                                    verified_head=verified_heads.get(branch), worktree=parent_worktree,
                                     preserve_checkout=keep_parent)
     if parent_start:
         parent_saved = read_evidence(root, parent)
@@ -3336,7 +3339,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
         child = existing_child or gw.branch_name(task)
         if child == branch:
             raise AgentBoxError("Subtask branch cannot be the parent branch")
-        if paths and child != task_branch:
+        if (paths and child != task_branch) or (verified_heads and existing_child != task_branch):
             raise AgentBoxError("The task branch changed while starting; inspect Git and retry")
         saved = read_evidence(root, task)
         if starting and not existing_child:
@@ -3357,7 +3360,7 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
             saved.pop("branch_root", None)
             save_evidence(root, task, saved)
             created = True
-        start = gw.switch_branch(root, child, branch, resume=resume or created, existing_only=existing_only,
+        start = gw.switch_branch(root, child, branch, resume=resume or created, verified_head=verified_heads.get(child),
                                  worktree=paths.get(child), preserve_checkout=preserve_checkout)
         if created:
             start = {"branch": child, "from_branch": branch, "commit": pending["head"]}
@@ -3838,7 +3841,7 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
                 f"{base} already contains {branch} at {head[:12]}. Publication failed: {exc}. "
                 f"Preserve both branches, resolve publication and rerun agent-box workflow finish {task.id}") from None
     elif config.workflow.auto_push:
-        result["backup"] = gw.backup_task_branch(root, base, parent_head)
+        result["backup"] = gw.backup_task_branch(root, parent.id, base, parent_head)
         if warning := backup_warning(base, result["backup"]):
             result["warnings"] = [warning]
     if config.workflow.auto_push and (
@@ -5069,16 +5072,25 @@ def _task_command(args, root, binding, config, adapter, task):
                 previous = read_evidence(root, task)
                 if previous.get("scope") == fingerprint and previous.pop("validation", None) is not None:
                     save_evidence(root, task, previous)
-            backup, warnings = None, []
+            backup, backup_note, warnings = None, "", []
             if config.workflow.auto_push and "Done" not in (task.state, parent.state):
-                backup = gw.backup_task_branch(root, branch, head)
-                if warning := backup_warning(branch, backup):
+                backup = gw.backup_task_branch(root, task.id, branch, head)
+                warning = backup_warning(branch, backup)
+                if warning:
                     warnings.append(warning)
                     print(warning, file=sys.stderr)
-            result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
-                                    timeout=config.workflow.timeout_seconds)
+                detail = backup.get("reason") or backup["head"]
+                backup_note = f". Task branch backup for {branch} {backup['status']}: {detail}"
+            try:
+                result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
+                                        timeout=config.workflow.timeout_seconds)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if not backup_note:
+                    raise
+                raise AgentBoxError(f"{exc}{backup_note}") from None
             if result.returncode:
-                raise AgentBoxError(f"Validation failed with exit code {result.returncode}. Fix the failure and rerun validation")
+                raise AgentBoxError(f"Validation failed with exit code {result.returncode}. "
+                                    f"Fix the failure and rerun validation{backup_note}")
             with (lock(root, "validation-result", task=task.id, blocking=True),
                   lock(root, "review-budget", task=task.id, blocking=True)):
                 require_task_branch(root, gw.current_branch(root), branch)

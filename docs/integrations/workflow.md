@@ -210,8 +210,9 @@ branch, including one adopted from an origin tracking ref, `branch_start` is
 null and `task_branch_head` gives its commit. These observations use the
 checkout's local and tracking refs. For a subtask, inspect, begin and resume
 report known parent drift from the default base in `parent_base_change`,
-including conflicting paths when available. This advice leaves the subtask’s
-integration target and acceptance checks on its parent branch.
+including conflicting paths when available. The preview uses the fetched
+default tip when it is ahead of or diverged from the local default. The subtask’s
+integration target and acceptance checks use its parent branch.
 
 Inspect a parent with open subtasks to see which to finish first. To start
 a new Ready child while its parent is In review, check ownership and use
@@ -1236,12 +1237,14 @@ fast-forwards. Local mode cannot squash or rebase.
 exact parent or subtask head to the effective origin before validation
 starts. Subtask finish also backs up the integrated parent in local mode
 and in GitHub mode without GitHub integration. The command reports
-`backup`. A failed backup warns and allows the workflow to continue. Git
-transport warnings include a short reason with URLs redacted. A rebased branch
-can replace a divergent backup when its local branch reflog proves that the
-live head was an earlier tip. Every update uses an exact lease. Origin heads
-that are strictly ahead or have unfamiliar histories are preserved. A push
-can start CI configured for every branch.
+`backup` on success and includes the backup outcome when the validation
+command fails or times out. A failed backup warns and allows the workflow to
+continue. A differently named live branch for the same task prevents the
+backup and is named in the warning. Git transport warnings include a short
+reason with URLs redacted. A rebased branch can replace a divergent backup
+when its local branch reflog proves that the live head was an earlier tip.
+Every update uses an exact lease. Origin heads that are strictly ahead or have
+unfamiliar histories are preserved. A push can start CI configured for every branch.
 
 From separate task checkouts, subtask finish and local land can advance the
 target branch without switching the task checkout. They fast-forward an
@@ -1340,7 +1343,9 @@ published base, and GitHub landing cleanup uses the merged pull request.
 When origin fetches from the push destination, cleanup also removes the
 matching `refs/remotes/origin/` ref if it still points at the deleted head.
 If the remote branch is already absent, the tracking head needs its own
-integration proof.
+integration proof. When cleanup attempts to delete the tracking ref,
+`remote.tracking` reports `deleted` or `failed` separately from the live
+branch status.
 A cleanup failure never undoes the merge or Done.
 If a workspace box cannot reach a filesystem path used by origin, remote
 cleanup reports `skipped`. On the host, run `agent-box workflow land PARENT cleanup`
@@ -1686,6 +1691,7 @@ Resume reads live origin and reuses existing local/remote branches, including
 in a fresh clone. A rebased branch can resume when the live head is an earlier
 tip in that branch's local reflog. Resume refuses missing work, stale-only
 tracking refs, unknown or strictly ahead remote heads, and foreign ownership.
+The verified live head takes precedence over a stale tracking tip for that branch.
 If untracked files block a plain resume, preserve them or use
 `workflow resume TASK --worktree` with worktrees enabled and the task branch free.
 Resume claims the task through the normal begin path. A task deliberately

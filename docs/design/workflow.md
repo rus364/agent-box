@@ -88,13 +88,17 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
 - In either merge mode, auto-push also backs up the exact task head before
   validation runs. A missing origin is a quiet skip. An unverified backup is
   a warning and leaves validation and acceptance evidence independent. Backup
-  transport failures report a short Git reason with URLs redacted. Like pause,
-  validation can replace a divergent tip recorded in the branch reflog, and
+  transport failures report a short Git reason with URLs redacted. A validation
+  command error or timeout includes the backup outcome. The live lookup reads
+  the whole task namespace and refuses a different branch name. Like pause,
+  validation can replace a divergent tip recorded in the branch reflog and
   preserves a strictly ahead tip even after a local reset.
   Backup pushes can start CI configured for every branch.
-- Subtask inspect, begin and resume report known parent drift in
+- Subtask inspect, begin, resume and finish report known parent drift in
   `parent_base_change`, including any conflict paths. The preview uses
-  available Git objects and is advisory for the subtask.
+  available Git objects and prefers the fetched default tip when it is ahead
+  of or diverged from the local default. Local acceptance and landing use the
+  local base.
 
 ## Pause and resume
 
@@ -113,8 +117,8 @@ because a checkpoint or journal entry may already exist. Plain resume finds
 the registered task checkout. If its directory is missing, resume checks
 the registration again under the task locks and uses `--worktree` recovery.
 Resume fetches missing remote objects without applying ambient fetch
-mappings and invokes begin with existing-only branch switching. Every
-restored branch comes from a verified existing commit.
+mappings and passes the verified branch heads to begin. Begin checks the local
+heads against that snapshot. Ordinary begin checks tracking refs.
 
 For `--worktree` recovery, begin or resume reserves the planned checkout's
 work lock. A container asks for a host retry because the missing path may be
@@ -826,7 +830,8 @@ records the verdict without provider usage or reviewer wall time.
   the matching `refs/remotes/origin/` ref, cleanup removes that ref with a
   compare-and-swap against the deleted head. If origin already lacks the branch,
   cleanup applies the same integration proof to the tracking head before
-  deleting it. A moved ref or tracking failure leaves the remote outcome intact.
+  deleting it. `remote.tracking` reports the tracking deletion attempt separately
+  from the remote status, including failure when the ref moved.
 
 ## Cloud review in the pull request
 

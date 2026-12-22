@@ -303,7 +303,7 @@ class CleanupTests(unittest.TestCase):
         self.integrated()
         _, branch = self.descendant('8')
         self.config.workflow.cleanup_remote_branches = False
-        with patch.object(cleanup, '_remote_refs') as remote:
+        with patch.object(cleanup, 'remote_task_refs') as remote:
             first = self.descendant_outcomes(self.run_cleanup())['8']
         self.assertEqual([first[k]['status'] for k in ('local', 'remote')], ['deleted', 'disabled'])
         self.assertEqual(gw.local_branch_head(self.origin, branch), self.head)
@@ -353,7 +353,7 @@ class CleanupTests(unittest.TestCase):
         gw.git(self.root, 'update-ref', '-d', 'refs/remotes/origin/' + self.branch)
         self.config.workflow.merge_mode = 'github'
         self.config.credentials.github.token = False
-        original_remote = cleanup._remote_refs
+        original_remote = cleanup.remote_task_refs
         reason = 'Task 8 is In progress, not Done'
         for scenario in ('unique', 'ambiguous-local', 'ambiguous-remote', 'absent', 'remote-error'):
             for local_enabled, remote_enabled in ((True, True), (True, False), (False, True)):
@@ -371,7 +371,7 @@ class CleanupTests(unittest.TestCase):
                     before = [gw.git(root, 'show-ref') for root in (self.root, self.origin)]
                     remote_effect = (AgentBoxError('origin unavailable') if scenario == 'remote-error'
                                      else original_remote)
-                    with patch.object(cleanup, '_remote_refs', side_effect=remote_effect) as remote, \
+                    with patch.object(cleanup, 'remote_task_refs', side_effect=remote_effect) as remote, \
                          patch.object(cleanup, '_merged_parent') as merged_parent, \
                          patch.object(cleanup, '_merged_head') as merged, \
                          patch.object(cleanup, '_integrated_head') as integrated, \
@@ -445,7 +445,7 @@ class CleanupTests(unittest.TestCase):
     def test_absent_parent_refs_do_not_stop_local_child_cleanup_when_origin_fails(self):
         """A missing parent branch and an unavailable origin leave base ancestry to answer."""
         branch = self.land_with_occupied_child()
-        with patch.object(cleanup, '_remote_refs', side_effect=AgentBoxError('origin unavailable')):
+        with patch.object(cleanup, 'remote_task_refs', side_effect=AgentBoxError('origin unavailable')):
             result = self.descendant_outcomes(self.dispatch_land('cleanup')['cleanup'])['8']
         self.assertEqual(result['local']['status'], 'deleted')
         self.assertIn('origin unavailable', result['remote']['reason'])
@@ -540,7 +540,7 @@ class CleanupTests(unittest.TestCase):
         """An unavailable remote must not suppress proven local descendant deletion."""
         self.integrated()
         _, branch = self.descendant('8')
-        with patch.object(cleanup, '_remote_refs', side_effect=AgentBoxError('origin unavailable')):
+        with patch.object(cleanup, 'remote_task_refs', side_effect=AgentBoxError('origin unavailable')):
             child = self.descendant_outcomes(self.run_cleanup())['8']
         self.assertEqual(child['local']['status'], 'deleted')
         self.assertIn('origin unavailable', child['remote']['reason'])
@@ -626,8 +626,10 @@ class CleanupTests(unittest.TestCase):
                 if reason:
                     self.assertIn(reason, result['local']['reason'])
                 else:
-                    for kind in ('local', 'remote'):
-                        self.assertEqual(result[kind], {'status': 'deleted', 'head': self.head})
+                    deleted = {'status': 'deleted', 'head': self.head}
+                    self.assertEqual(result['local'], deleted)
+                    self.assertEqual(result['remote'], {**deleted, 'tracking': {
+                        'status': 'deleted', 'ref': f'refs/remotes/origin/{self.branch}'}})
                     github.view.assert_called_with(self.root, 'o/r', 9)
         # The last copy can survive only on origin, with a tracking ref that is missing or names an older merge.
         tracking = 'refs/remotes/origin/' + self.branch
@@ -660,7 +662,7 @@ class CleanupTests(unittest.TestCase):
         self.run_cleanup()
         gw.git(self.root, 'update-ref', '-d', 'refs/remotes/origin/' + self.branch)
         _, branch = self.descendant('8')
-        with patch.object(cleanup, '_remote_refs', side_effect=AgentBoxError('origin unavailable')):
+        with patch.object(cleanup, 'remote_task_refs', side_effect=AgentBoxError('origin unavailable')):
             result = self.dispatch_land('cleanup')['cleanup']
         child = self.descendant_outcomes(result)['8']
         self.assertEqual(child['local'], {'status': 'deleted', 'head': self.head})
@@ -684,7 +686,7 @@ class CleanupTests(unittest.TestCase):
                                  (AgentBoxError('GitHub unavailable'), 'GitHub unavailable')):
             with self.subTest(reason=reason, response=response):
                 options = {'side_effect': response} if isinstance(response, Exception) else {'return_value': [pr_page(response)]}
-                with patch.object(cleanup, '_remote_refs', side_effect=AgentBoxError('origin unavailable')), \
+                with patch.object(cleanup, 'remote_task_refs', side_effect=AgentBoxError('origin unavailable')), \
                      patch.object(github, 'gh', **options):
                     child = self.descendant_outcomes(self.dispatch_land('cleanup')['cleanup'])['8']
                 self.assertEqual(child['local']['status'], 'error')
@@ -730,7 +732,7 @@ class CleanupTests(unittest.TestCase):
     def test_each_opt_in_is_independent(self):
         self.integrated()
         self.config.workflow.cleanup_remote_branches = False
-        with patch.object(cleanup, '_remote_refs') as remote:
+        with patch.object(cleanup, 'remote_task_refs') as remote:
             result = self.run_cleanup()
         self.assertEqual(result['local']['status'], 'deleted')
         self.assertTrue(self.exists(remote=True))
@@ -842,11 +844,13 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(gw.git(self.root, 'symbolic-ref', tracking), 'refs/heads/unrelated')
 
     def test_remote_deletion_removes_its_matching_tracking_ref(self):
-        """An explicit URL push must also remove the tracking ref for the deleted head."""
+        """An explicit URL push must also remove and report the tracking ref for the deleted head."""
         self.integrated()
         tracking = 'refs/remotes/origin/' + self.branch
         self.assertEqual(gw.git(self.root, 'rev-parse', tracking), self.head)
-        self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
+        remote = self.run_cleanup()['remote']
+        self.assertEqual(remote, {'status': 'deleted', 'head': self.head,
+                                  'tracking': {'status': 'deleted', 'ref': tracking}})
         self.assertFalse(gw.git(self.root, 'for-each-ref', '--format=%(refname)', tracking))
 
     def test_already_absent_remote_prunes_tracking_only_with_integration_proof(self):
@@ -857,7 +861,8 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(self.run_cleanup()['remote']['status'], 'absent')
         self.assertEqual(gw.git(self.root, 'rev-parse', tracking), self.head)
         gw.git(self.root, 'push', 'origin', 'refs/heads/main')
-        self.assertEqual(self.run_cleanup()['remote']['status'], 'absent')
+        remote = self.run_cleanup()['remote']
+        self.assertEqual(remote, {'status': 'absent', 'tracking': {'status': 'deleted', 'ref': tracking}})
         self.assertFalse(gw.git(self.root, 'for-each-ref', '--format=%(refname)', tracking))
 
     def test_remote_deletion_preserves_tracking_from_a_different_fetch_destination(self):
@@ -870,7 +875,7 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(gw.git(self.root, 'rev-parse', tracking), self.head)
 
     def test_remote_deletion_preserves_a_tracking_ref_that_moves_during_push(self):
-        """The remote lease cannot authorize deleting a newer local tracking value."""
+        """A newer tracking value survives and its reported failure leaves remote deletion successful."""
         self.integrated()
         tracking = 'refs/remotes/origin/' + self.branch
         gw.git(self.root, 'commit', '--allow-empty', '-m', 'new tracking tip')
@@ -884,7 +889,9 @@ class CleanupTests(unittest.TestCase):
             return result
 
         with patch.object(gw, 'git', side_effect=move_tracking_after_push):
-            self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
+            remote = self.run_cleanup()['remote']
+        self.assertEqual(remote['status'], 'deleted')
+        self.assertEqual(remote['tracking']['status'], 'failed')
         self.assertEqual(gw.git(self.root, 'rev-parse', tracking), moved)
 
     def test_expected_merge_head_preserves_refs_that_moved_after_merge(self):
@@ -970,12 +977,12 @@ class CleanupTests(unittest.TestCase):
         self.integrated()
         gw.git(self.root, 'config', 'remote.origin.url', 'cleanup-test:repo')
         gw.git(self.root, 'config', 'url.' + str(self.origin) + '.pushInsteadOf', 'cleanup-test:repo')
-        original = cleanup._remote_refs
+        original = cleanup.remote_task_refs
         def change_origin(root, url, prefix):
             proof = original(root, url, prefix)
             gw.git(root, 'config', 'remote.origin.pushurl', str(self.directory / 'new-destination'))
             return proof
-        with patch.object(cleanup, '_remote_refs', side_effect=change_origin):
+        with patch.object(cleanup, 'remote_task_refs', side_effect=change_origin):
             result = self.run_cleanup()
         self.assertEqual(result['remote']['status'], 'deleted')
         self.assertFalse(self.exists(remote=True))
@@ -1018,7 +1025,7 @@ class CleanupTests(unittest.TestCase):
         """A failed query for a visible origin remains an error even inside a box."""
         self.integrated()
         self.config._session_container = True
-        with patch.object(cleanup, '_remote_refs', side_effect=AgentBoxError('origin unavailable')):
+        with patch.object(cleanup, 'remote_task_refs', side_effect=AgentBoxError('origin unavailable')):
             result = self.run_cleanup()
         self.assertEqual(result['local']['status'], 'deleted')
         self.assertEqual(result['remote'], {'status': 'error', 'reason': 'origin unavailable'})

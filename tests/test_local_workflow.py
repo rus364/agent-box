@@ -406,7 +406,7 @@ class LocalLandTests(LandingCase):
         self.dispatch(["finish", "7"])
         self.adapter.set_state.assert_called_with(self.parent, "In review")
         self.parent.state = "In review"
-        with patch("agent_box.branch_cleanup._remote_refs", side_effect=AgentBoxError("SSH host key unavailable")):
+        with patch("agent_box.branch_cleanup.remote_task_refs", side_effect=AgentBoxError("SSH host key unavailable")):
             result = self.dispatch(["land", "7", "merge"])
         self.assertEqual(result["state"], "Done")
         self.assertEqual(result["cleanup"]["local"]["status"], "deleted")
@@ -748,7 +748,8 @@ class LocalLandTests(LandingCase):
         self.dispatch(["validate", "8", "--", "true"])
         finished = self.dispatch(["finish", "8"])
         self.assertEqual(finished["state"], "Done")
-        self.assertNotIn("parent_base_change", finished)
+        self.assertEqual(finished["parent_base_change"]["base_head"], known)
+        self.assertIn("Fetched origin/main", finished["parent_base_change"]["message"])
         self.assertIn(warning, finished["warnings"])
 
         gw.git(self.root, "switch", "main")

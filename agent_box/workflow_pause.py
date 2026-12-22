@@ -4,7 +4,6 @@ from __future__ import annotations
 import subprocess
 
 from . import git_workflow as gw
-from .branch_cleanup import _remote_refs
 from .errors import AgentBoxError
 from .tracker.core import blocking_reasons, root_task
 from .repo_binding import git_dir
@@ -23,7 +22,7 @@ def owned_tasks(adapter, task):
 
 def checkpoint_refs(root, url, task_id):
     try:
-        return _remote_refs(root, url, gw.branch_prefix(task_id))
+        return gw.remote_task_refs(root, url, gw.branch_prefix(task_id))
     except AgentBoxError as exc:
         raise AgentBoxError(f"Cannot verify origin checkpoint refs: {exc}") from None
 
@@ -212,10 +211,10 @@ def resume(root, adapter, task, *, config=None, reserved_parent=None, worktree=F
             gw.git(root, "branch", item["branch"], item["head"])
             item["local"] = True
     verify_local(root, branches)
-    # Existing begin owns claim/resume and provenance. It may not create a new
-    # base-derived branch here: both expected refs were resolved and preserved.
-    result = begin(root, adapter, adapter.get(task.id), resume=True, existing_only=True, config=config,
-                   reserved_parent=reserved_parent, worktree=worktree)
+    # Begin owns the claim and switch. The live snapshot supersedes tracking refs.
+    verified_heads = {item["branch"]: item["head"] for item in branches}
+    result = begin(root, adapter, adapter.get(task.id), resume=True, verified_heads=verified_heads,
+                   config=config, reserved_parent=reserved_parent, worktree=worktree)
     next_step = (result["worktree"]["continue"] if "worktree" in result else
                  f"Run agent-box workflow inspect {task.id}; revalidate if the accepted scope changed")
     return {**result, "warnings": warnings + result["warnings"], "next": next_step}
