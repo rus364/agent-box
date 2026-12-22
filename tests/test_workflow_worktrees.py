@@ -1816,6 +1816,19 @@ class ManagedWorktreeTests(unittest.TestCase):
         taken.assignees = [str(self.adapter.identity()["id"])]
         self.assertNotIn("next_step", self.dispatch("inspect", self.parent.id)["parallel"])
 
+    def test_parallel_report_offers_only_what_begin_accepts_but_shows_all_running_work(self):
+        """Begin refuses under a running parent nobody owns, and a subtask outside the binding still runs."""
+        foreign, free = self.child("8"), self.child("9")
+        self.config.workflow.worktrees = True
+        self.parent.state, self.parent.assignees = "In progress", []
+        foreign.state, foreign.project = "In progress", ""
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual((report["in_progress"], report["can_start"]), ([foreign.id], []))
+        with self.assertRaises(AgentBoxError):
+            self.begin(free.id)
+        self.parent.assignees = [str(self.adapter.identity()["id"])]
+        self.assertEqual(self.dispatch("inspect", self.parent.id)["parallel"]["can_start"], [free.id])
+
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""
         self.config.workflow.merge_mode = "local"

@@ -333,11 +333,11 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
         # Tasks outside the binding stay readable, but the adapter refuses to claim them.
         bound = set(adapter.subtree(binding.project, binding.recursive))
         subtasks = [task for task in known.values() if task.id != root_id and task.project in bound]
-        active = [task.id for task in subtasks if task.state == "In progress"]
+        running = [task for task in known.values() if task.id != root_id and task.state == "In progress"]
+        active = [task.id for task in running]
         user = str(adapter.identity()["id"])
         # The limit is this coordinator's. Work claimed by someone else takes none of it.
-        others = sum(task.state == "In progress" and bool(task.assignees) and task.assignees != [user]
-                     for task in subtasks)
+        others = sum(bool(task.assignees) and task.assignees != [user] for task in running)
         startable, resumable = [], []
         # Begin also enters the root task. Only continuing earlier work reopens one In review.
         top = root_task(known[root_id], lookup)
@@ -347,7 +347,7 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
                 # sends the coordinator to inspect instead of naming a command that may refuse.
                 if gw.task_branch(root, task):
                     resumable.append(task.id)
-                elif top.state != "In review":
+                elif top.state == "Ready" or top.state == "In progress" and top.assignees == [user]:
                     startable.append(task.id)
     except Exception as exc:
         # Finish has already integrated the work and still has to clean up, so nothing
