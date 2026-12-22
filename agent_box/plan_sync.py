@@ -635,8 +635,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             raise AgentBoxError("No pending native sync assignment")
         if workflow.gw.head_sha(root) not in (result["head"], result.get("checkout_head", result["head"])):
             raise AgentBoxError(
-                f"Repository head changed during plan sync. Submit --result from the dispatch checkout at "
-                f"{result.get('checkout_head', result['head'])} or the recorded commit {result['head']}. "
+                f"Repository head changed during plan sync. --result needs {root} at "
+                f"{result.get('checkout_head', result['head'])}. "
                 f"Otherwise verify affected tasks and journals, then run agent-box workflow sync {task.id} --reconcile FILE")
         result["backend"] = "native"
         complete(root, task, scope, config, result, Path(result_file).read_text())

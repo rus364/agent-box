@@ -62,9 +62,14 @@ class Interrupted(Exception):
     pass
 
 
+# A background shell may have ignored SIGINT. The detached provider must still
+# stop when its launcher receives a cancellation signal.
+CANCEL_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGTSTP)
+
+
 @contextlib.contextmanager
 def cancellable():
-    """Outside a provider exchange, SIGTERM and SIGHUP cancel like Ctrl-C.
+    """Outside a provider exchange, every cancellation signal acts like Ctrl-C.
 
     Their default action skips every handler, so a caller that already reserved
     a round or a sync could not record that it was cancelled during setup.
@@ -75,9 +80,8 @@ def cancellable():
     handlers = {}
     try:
         if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGTERM, signal.SIGHUP):
-                if signal.getsignal(signum) is not signal.SIG_IGN:
-                    handlers[signum] = signal.signal(signum, interrupt)
+            for signum in CANCEL_SIGNALS:
+                handlers[signum] = signal.signal(signum, interrupt)
         yield
     finally:
         for signum, handler in handlers.items():
@@ -109,9 +113,7 @@ def _managed_signals():
 
     try:
         if threading.current_thread() is threading.main_thread():
-            # A background shell may have ignored SIGINT. The detached provider
-            # must still stop when its launcher receives a cancellation signal.
-            for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGTSTP):
+            for signum in CANCEL_SIGNALS:
                 handlers[signum] = signal.signal(signum, interrupt)
         yield communicate
     except (Interrupted, KeyboardInterrupt):

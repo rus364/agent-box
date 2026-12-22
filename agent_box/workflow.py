@@ -4241,19 +4241,15 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         handoff, _ = json.JSONDecoder().raw_decode(prompt.split("Delegation handoff:\n", 1)[1])
         return prompt, handoff["manifest"]["sha256"]
 
-    def current_scope():
+    def round_evidence():
         require_task_branch(root, gw.current_branch(root), identity["branch"])
         gw.require_clean(root)
-        head, fork = gw.head_sha(root), gw.base_commit(root, base)
-        if head != identity["head"] or scope_fingerprint(head, fork) != fingerprint:
-            raise AgentBoxError("Code or base changed before review; start a review of the current head")
-        return head, fork
-
-    def round_evidence():
-        head, fork = current_scope()
         if task.id != parent.id or config.workflow.merge_mode == "local":
             _, latest, child, _ = resolve(root, adapter, task, config=config)
             require_current_task_base(root, config, task, parent, latest, child)
+        head, fork = gw.head_sha(root), gw.base_commit(root, base)
+        if head != identity["head"] or scope_fingerprint(head, fork) != fingerprint:
+            raise AgentBoxError("Code or base changed before review; start a review of the current head")
         current = {**evidence(root, task, fingerprint), "head": head, "base_head": fork}
         if final_review_status(settings, current) != final:
             raise AgentBoxError("Review stage changed before launch; inspect the task and retry")
@@ -4283,6 +4279,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             else:
                 descriptor, prompt, manifest_sha256 = prepared
             try:
+                if prepared is None:
+                    round_evidence()  # As in the managed path, after a possible brief summary.
                 if expected:
                     descriptor["native"] = {**expected, "managed": managed_retry}
                 bind_delegation_input(root, descriptor, prompt, local_evidence=True,
@@ -4434,8 +4432,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 agent_proxy_environment(config, os.environ)
             prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor, select_reviewer)
             selected, route, preflight_failures = select_reviewer()
-            # The brief summary can take minutes, long enough for a commit to arrive.
-            current_scope()
+            # The brief summary can take minutes, long enough for a commit or a landing.
+            round_evidence()
             if route:
                 expected = {key: selected[key] for key in ("provider", "model", "effort")}
                 expected["profile"] = route["native"][selected["provider"]]

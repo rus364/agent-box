@@ -2223,15 +2223,16 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_termination_during_provider_setup_abandons_the_round(self):
         """The default SIGTERM action would skip the record and leave a round nobody can explain."""
-        def setup(*args, **kwargs):
-            signal.raise_signal(signal.SIGTERM)
-
-        previous = signal.getsignal(signal.SIGTERM)
-        with patch.object(workflow, "run", side_effect=setup), self.assertRaises(KeyboardInterrupt):
-            self.run_workflow("review", "1", "--managed")
-        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
-        with self.assertRaisesRegex(AgentBoxError, "abandoned"):
-            self.run_workflow("review-result", "1")
+        for signum in provider_runner.CANCEL_SIGNALS:
+            # A background shell starts its commands with SIGINT ignored.
+            previous = signal.signal(signum, signal.SIG_IGN)
+            self.addCleanup(signal.signal, signum, previous)
+            with self.subTest(signum=signum), self.assertRaises(KeyboardInterrupt), \
+                    patch.object(workflow, "run", side_effect=lambda *args, **kwargs: signal.raise_signal(signum)):
+                self.run_workflow("review", "1", "--managed")
+            self.assertIs(signal.getsignal(signum), signal.SIG_IGN)
+            with self.assertRaisesRegex(AgentBoxError, "abandoned"):
+                self.run_workflow("review-result", "1")
 
     def test_interrupt_between_launches_also_abandons_the_round(self):
         """Ctrl+C outside the provider's signal guard still ends a live dispatch."""

@@ -103,11 +103,12 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             workflow.gw.git(self.root, "commit", "--allow-empty", "-m", "Move during the summary")
             return "Brief summary."
 
-        with patch.object(workflow, "run", side_effect=summarize) as run, \
-                self.assertRaisesRegex(AgentBoxError, "Code or base changed before review"):
-            self.run_workflow("review", "1", "--managed", "--brief", str(self.review_brief))
-        run.assert_called_once()
-        self.assertFalse(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
+        for route in ("--managed", "--native"):
+            with self.subTest(route=route), patch.object(workflow, "run", side_effect=summarize) as run, \
+                    self.assertRaisesRegex(AgentBoxError, "Code or base changed before review"):
+                self.run_workflow("review", "1", route, "--brief", str(self.review_brief))
+            run.assert_called_once()
+            self.assertFalse(workflow.read_review_state(self.root, BINDING, self.task).get("pending"))
 
     def test_unsupported_managed_provider_cannot_spend_a_brief_summary(self):
         """A CLI that cannot start must be refused before the scout receives the notes."""
