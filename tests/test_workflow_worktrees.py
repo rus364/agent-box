@@ -1789,6 +1789,33 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertIn("KeyError", result["parallel"]["error"])
         self.assertFalse(target.exists())
 
+    def test_failed_inventory_for_the_parallel_report_does_not_stop_finish(self):
+        """Only the hint needs the main checkout, so losing it must not refuse integration."""
+        child = self.finish_child_with_blocked_sibling()
+        inventory = gw.worktree_inventory
+
+        def fail_for_the_report(root, **options):
+            if sys._getframe(1).f_code.co_name == "finish":
+                raise AgentBoxError("Git operation failed: TimeoutExpired")
+            return inventory(root, **options)
+
+        with patch.object(gw, "worktree_inventory", fail_for_the_report):
+            result = self.dispatch("finish", child.id)
+        self.assertEqual((result["state"], child.state), ("Done", "Done"))
+        self.assertIn("parallel", result)
+
+    def test_work_claimed_by_someone_else_leaves_the_parallel_limit_to_the_coordinator(self):
+        """A teammate's claim used to suppress the advice for a coordinator with nothing in progress."""
+        taken, free = self.child("8"), self.child("9")
+        self.config.workflow.worktrees = True
+        self.config.workflow.parallel_tasks = 1
+        self.parent.state, taken.state, taken.assignees = "Ready", "In progress", ["someone-else"]
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual((report["in_progress"], report["can_start"]), ([taken.id], [free.id]))
+        self.assertIn("next_step", report)
+        taken.assignees = [str(self.adapter.identity()["id"])]
+        self.assertNotIn("next_step", self.dispatch("inspect", self.parent.id)["parallel"])
+
     def test_finish_from_main_removes_the_worktree_before_optional_branch_cleanup(self):
         """An integrated child releases its worktree and branch even after creation is disabled."""
         self.config.workflow.merge_mode = "local"

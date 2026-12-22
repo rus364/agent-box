@@ -334,11 +334,15 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
         bound = set(adapter.subtree(binding.project, binding.recursive))
         subtasks = [task for task in known.values() if task.id != root_id and task.project in bound]
         active = [task.id for task in subtasks if task.state == "In progress"]
+        user = str(adapter.identity()["id"])
+        # The limit is this coordinator's. Work claimed by someone else takes none of it.
+        others = sum(task.state == "In progress" and bool(task.assignees) and task.assignees != [user]
+                     for task in subtasks)
         startable, resumable = [], []
         # Begin also enters the root task. Only continuing earlier work reopens one In review.
         top = root_task(known[root_id], lookup)
         if top.project in bound and top.state in ("Ready", "In progress", "In review"):
-            for task in ready_tasks(subtasks, lookup, str(adapter.identity()["id"])):
+            for task in ready_tasks(subtasks, lookup, user):
                 # Deferred work left a branch. Its state decides how to continue, so the hint
                 # sends the coordinator to inspect instead of naming a command that may refuse.
                 if gw.task_branch(root, task):
@@ -356,7 +360,7 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
     if resumable:
         result["can_resume"] = resumable
         commands.append("continue the existing branches of can_resume tasks after agent-box workflow inspect ID")
-    if commands and len(active) < limit:
+    if commands and len(active) - others < limit:
         result["next_step"] = (f"While fewer than {limit} tasks are in progress across all your work, "
                                + " and ".join(commands))
     return result
@@ -3125,7 +3129,10 @@ def finish(root, config, adapter, task_id, *, binding=None):
     with task_lock(root, task_id, "finish"):
         checkout = task_checkout(root, SimpleNamespace(id=task_id), allow_missing=True)
         # Finish may remove the task's checkout, while the main one keeps every branch readable.
-        main, _ = gw.worktree_inventory(checkout)
+        try:
+            main = gw.worktree_inventory(checkout)[0] if config.workflow.worktrees else None
+        except AgentBoxError:
+            main = None  # Only the advisory report needs it, so finish goes on.
         with checkout_context(checkout):
             result = _finish(checkout, config, adapter, task_id, binding=binding)
         if config.workflow.worktrees and "parent" in result:
