@@ -828,7 +828,9 @@ records the verdict without provider usage or reviewer wall time.
   that command. Worktree occupancy is rechecked just before deletion.
   When origin's fetch and push destinations match and its fetch mapping names
   the matching `refs/remotes/origin/` ref, cleanup removes that ref with a
-  compare-and-swap against the deleted head. If origin already lacks the branch,
+  compare-and-swap against its observed value. The value must be the deleted head,
+  its ancestor or a tip recorded in the local branch reflog, since backups pushed
+  by URL do not advance the ref. If origin already lacks the branch,
   cleanup applies the same integration proof to the tracking head before
   deleting it. `remote.tracking` reports the tracking deletion attempt separately
   from the remote status, including failure when the ref moved.

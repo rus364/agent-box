@@ -214,6 +214,8 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
             raise AgentBoxError("Preserving the base/default branch")
         _unoccupied(root, branch, base)
         merged_head = merged() if merged is not None else None
+        # Local deletion removes the reflog that identifies a superseded backup after a rebase.
+        own_tracking = "old" in tracking and branch in local and gw.branch_had_tip(root, branch, tracking["old"])
         for kind in enabled:
             tracking_only = kind == "remote" and stale_tracking
             if not tracking_only and result[kind]["status"] != "pending":
@@ -254,8 +256,13 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
                 continue
             if not tracking_only:
                 result[kind] = {"status": "deleted", "head": head}
-            if kind == "remote" and tracking.get("old") == head:
-                result[kind]["tracking"] = gw._sync_tracking(root, branch, url, None, tracking)
+            if kind == "remote" and "old" in tracking:
+                # Backups are pushed by URL, so a fetch between them leaves the ref at an earlier tip.
+                if own_tracking or gw._is_ancestor(root, tracking["old"], head):
+                    result[kind]["tracking"] = gw._sync_tracking(root, branch, url, None, tracking)
+                else:
+                    result[kind]["tracking"] = {"status": "preserved", "ref": tracking["ref"], "reason":
+                                                "Its commits are not part of the deleted branch"}
     except Exception as exc:
         # Cleanup cannot undo a successful merge and tracker write, even if an
         # unexpected transport response prevents us from constructing proof.

@@ -1342,11 +1342,11 @@ head. In either mode a finished subtask's remote head must be included in the
 live published parent or default base. Local landing cleanup uses the live
 published base, and GitHub landing cleanup uses the merged pull request.
 When origin fetches from the push destination, cleanup also removes the
-matching `refs/remotes/origin/` ref if it still points at the deleted head.
-If the remote branch is already absent, the tracking head needs its own
-integration proof. When cleanup attempts to delete the tracking ref,
-`remote.tracking` reports `deleted` or `failed` separately from the live
-branch status.
+matching `refs/remotes/origin/` ref if it points at the deleted head, one of its
+ancestors or an earlier tip of the same local branch. A ref with other commits
+is kept. If the remote branch is already absent, the tracking head needs its own
+integration proof. `remote.tracking` reports `deleted`, `preserved` or `failed`
+separately from the live branch status.
 A cleanup failure never undoes the merge or Done.
 If a workspace box cannot reach a filesystem path used by origin, remote
 cleanup reports `skipped`. On the host, run `agent-box workflow land PARENT cleanup`

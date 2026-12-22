@@ -853,6 +853,37 @@ class CleanupTests(unittest.TestCase):
                                   'tracking': {'status': 'deleted', 'ref': tracking}})
         self.assertFalse(gw.git(self.root, 'for-each-ref', '--format=%(refname)', tracking))
 
+    def test_remote_deletion_removes_tracking_left_at_an_earlier_backup(self):
+        """A fetch between backups must not leave a ref that looks like a live branch, even after a rebase."""
+        tracking = 'refs/remotes/origin/' + self.branch
+        base = gw.git(self.root, 'rev-parse', self.head + '^')
+        gw.git(self.root, 'switch', self.branch)
+        gw.git(self.root, 'commit', '--allow-empty', '--amend', '-m', 'tip replaced by a rebase')
+        replaced = gw.head_sha(self.root)
+        gw.git(self.root, 'reset', '--hard', self.head)
+        gw.git(self.root, 'switch', 'main')
+        self.integrated()
+        for name, earlier in (('ancestor', base), ('rebased', replaced)):
+            with self.subTest(name):
+                if not self.exists():
+                    gw.git(self.root, 'branch', self.branch, replaced)
+                    gw.git(self.root, 'branch', '-f', self.branch, self.head)
+                gw.git(self.origin, 'update-ref', self.ref, self.head)
+                gw.git(self.root, 'update-ref', tracking, earlier)
+                self.assertEqual(self.run_cleanup()['remote'], {
+                    'status': 'deleted', 'head': self.head, 'tracking': {'status': 'deleted', 'ref': tracking}})
+                self.assertFalse(gw.git(self.root, 'for-each-ref', '--format=%(refname)', tracking))
+
+    def test_remote_deletion_keeps_and_reports_tracking_with_foreign_commits(self):
+        """The tracking ref can be the only local copy of work another checkout pushed."""
+        self.integrated()
+        tracking = 'refs/remotes/origin/' + self.branch
+        foreign = gw.git(self.root, 'commit-tree', self.head + '^{tree}', '-p', self.head, '-m', 'foreign work')
+        gw.git(self.root, 'update-ref', tracking, foreign)
+        remote = self.run_cleanup()['remote']
+        self.assertEqual((remote['status'], remote['tracking']['status']), ('deleted', 'preserved'))
+        self.assertEqual(gw.git(self.root, 'rev-parse', tracking), foreign)
+
     def test_already_absent_remote_prunes_tracking_only_with_integration_proof(self):
         """Retry can clean a stale tracking ref after publication; absence alone proves nothing."""
         tracking = 'refs/remotes/origin/' + self.branch
