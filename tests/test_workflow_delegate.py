@@ -653,6 +653,44 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual((result["route"]["provider"], result["response"]), ("claude", ANSWER))
             self.assertEqual(run.call_args.args[0]["fallbacks"], [])
 
+    def test_worker_reserve_refusal_names_each_fallback_that_requires_grants(self):
+        """A reserve refusal gives the coordinator a way to use excluded backups."""
+        scoped = [candidate("mcode", "minimax/MiniMax-M3", "default"),
+                  candidate("freehand", "role-model", "high")]
+        self.config.workflow.worker.models.extend(scoped)
+        self.config.workflow.balance = BalanceConfig("weighted", {"claude": 1, "mcode": 1, "freehand": 1})
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        with (patch.object(workflow, "usage_snapshot", return_value=exhausted),
+              patch.object(workflow, "balance_vendor") as turn,
+              patch.object(workflow, "run") as run,
+              self.assertRaisesRegex(AgentBoxError, "at or below the 5% usage reserve") as caught):
+            self.delegate("worker", "--managed")
+        turn.assert_not_called()
+        run.assert_not_called()
+        error = str(caught.exception)
+        for spec in scoped:
+            self.assertIn(workflow.candidate_label(spec), error)
+        self.assertIn("--write-path PATH", error)
+
+    def test_worker_exhaustion_reports_skipped_candidates_with_structured_failures(self):
+        """Excluded backups remain visible after every eligible provider fails."""
+        scoped = candidate("freehand", "role-model", "high")
+        self.config.workflow.worker.models.extend([scoped, candidate("codex", "worker-backup", "high")])
+        quota = provider_runner.ProviderFailure("Quota exhausted", "quota", stage="initial-rejection")
+        quota.diagnostic = {"artifact": "provider-failures/fixture.json"}
+        unavailable = provider_runner.ProviderFailure("CLI unavailable", "unavailable", stage="launch")
+        with (patch.object(workflow, "run", side_effect=[quota, unavailable]) as run,
+              self.assertRaisesRegex(workflow.ProviderFailures, "No provider produced a valid answer") as caught):
+            self.delegate("worker", "--managed")
+        self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["claude", "codex"])
+        self.assertEqual(caught.exception.failures, [
+            {"provider": "claude", "category": "quota",
+             "diagnostic": str(workflow.WORKFLOW_STATE / "provider-failures/fixture.json")},
+            {"provider": "codex", "category": "unavailable"},
+        ])
+        self.assertIn(workflow.candidate_label(scoped), caught.exception.message)
+        self.assertIn("--write-path PATH", caught.exception.message)
+
     def test_explicit_worker_grants_apply_to_the_weighted_pick_and_any_fallback(self):
         """Every candidate in a granted run receives the same scoped tools across a provider rejection."""
         opener = candidate("claude", "worker-model", "high")
@@ -1231,14 +1269,19 @@ class DelegateCommandTests(WorkflowCase):
 
     def test_clean_workers_still_stop_on_failures_other_than_quota_or_unavailability(self):
         """A clean tree alone does not authorize retrying authentication, settings or execution errors."""
-        self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
-        for category in ("authentication", "timeout", "provider-error", "unsupported", "invalid-report"):
+        scoped = candidate("freehand", "role-model", "high")
+        self.config.workflow.worker.models.extend([candidate("codex", "worker-fallback", "high"), scoped])
+        for category in ("authentication", "timeout", "provider-error", "unsupported", "invalid-report", "interrupted"):
             failure = provider_runner.ProviderFailure("Worker failed", category, stage="execution")
             with self.subTest(category=category), patch.object(workflow, "run", side_effect=failure) as run, \
-                 self.assertRaisesRegex(workflow.ProviderFailures, "reconcile files and task progress"):
+                 self.assertRaisesRegex(workflow.ProviderFailures, "reconcile files and task progress") as caught:
                 self.delegate("worker", "--managed")
             run.assert_called_once()
             self.assertTrue(gw._worktree_clean(self.root))
+            self.assertIn(workflow.candidate_label(scoped), caught.exception.message)
+            self.assertIn("--write-path PATH", caught.exception.message)
+            if category == "interrupted":
+                self.assertIn("interrupted by a signal", caught.exception.message)
 
     def test_refusal_before_launch_still_names_its_reason_and_diagnostic(self):
         """Settings refused before a process starts still name why and where the private diagnostic is."""

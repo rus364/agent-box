@@ -312,6 +312,7 @@ Run the printed worker command with your brief path. Without `--write-path`,
 the command skips MiniMax, Antigravity and Freehand before selection and
 lists each skip in `skipped_candidates`. Codex and Claude Code keep their
 usual tools, including project commands, and can still run natively.
+Launch errors also name the candidates skipped for missing grants.
 If all candidates need grants, the command refuses and shows how to add them.
 Pass `--write-path PATH` to include those providers or enforce file scope.
 Supply one grant per writable file or subtree relative to the checkout.
@@ -392,24 +393,25 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   or an allowed managed-run failure occurs. Every managed role tries the next
   candidate when its CLI shows the provider rejected the first request before
   the agent could act, for example on an expired login or an exhausted quota.
-  A worker whose failed attempt could have edited files checks that its working
-  tree is clean before switching. Pre-existing edits allow a retry when the
-  provider rejected the attempt before work.
-  With [Freehand](#managed-freehand-roles) anywhere on the list, every role
-  needs evidence of unavailability or rejection before work to switch.
-  This rule also applies to scoped workers and scouts, including scouts
-  summarizing supplied pages. On lists without Freehand, read-only reviewers
-  can also switch after quota, timeout, unavailability or an invalid verdict.
+  Pre-existing edits allow a retry when the provider rejected the worker
+  before work. After possible work, an unscoped worker can switch on
+  unavailability, model unavailability or quota failure with a clean tree.
+  With [Freehand](#managed-freehand-roles) in the effective list after
+  worker grant filtering, every role needs evidence of unavailability or
+  rejection before work to switch. Scoped workers and scouts also require
+  this evidence, including scouts summarizing supplied pages. On lists without
+  Freehand, reviewer fallback can also follow quota, timeout, unavailability
+  or an invalid verdict, subject to scope and evidence checks.
   Stopping a managed run ends its provider group and stops fallback. An
   interrupted review is abandoned without charging either counter.
-  [Plan sync](#plan-sync) on those lists can switch after a verified
-  read-only failure. Permission and evidence checks still apply to every
-  candidate.
-  CLI, reserve and version filtering preserve these rules. Managed candidates
-  share the assigned scope across fallbacks. Workers retain the
-  same write paths and exclusive worker lock. Reviewers retain the evidence
-  directory and recorded head. Ambiguous effects stop the chain. Inspect the attempt's
-  diagnostics and reconcile any changes before launching again.
+  On lists without Freehand, [Plan sync](#plan-sync) can switch after a
+  verified read-only failure. Permission and evidence checks still apply to
+  every candidate. CLI, reserve and version filtering preserve the effective
+  list's retry rules. Managed candidates share the assigned scope across
+  fallbacks. Workers retain the same write paths and exclusive worker lock.
+  Reviewers retain the evidence directory and recorded head. Ambiguous
+  effects stop the chain. Inspect the attempt's diagnostics and reconcile any
+  changes before launching again.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
   applicable shared or model-specific window has that percentage or less
@@ -710,11 +712,11 @@ compound commands first; the delegate diagnostics count it as
 `refused_commands`. A command Freehand itself declines to run, such as one
 with an invalid timeout, is ignored. A refused command that names another MCP
 server or a tool outside the role fails the run even at exit zero.
-A refused path read alone leaves a diagnostic and no reading credit. A list containing Freehand
-can switch candidates only on confirmed unavailability or rejection before
-work. Ambiguous activity, invalid evidence and malformed streams stop the
-chain. Cancellation stops Bash, MCP and tracker descendants and closes the
-broker.
+A refused path read alone leaves a diagnostic and no reading credit. If
+Freehand is in the effective list after worker grant filtering, switching
+candidates requires confirmed unavailability or rejection before work.
+Ambiguous activity, invalid evidence and malformed streams stop the chain.
+Cancellation stops Bash, MCP and tracker descendants and closes the broker.
 
 ### Delegation approvals
 

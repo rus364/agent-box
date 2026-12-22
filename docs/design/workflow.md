@@ -160,9 +160,10 @@ while existing managed worktrees remain usable.
   counts its native scouts itself.
 - Without `--write-path`, inspection and launch drop `agy`, `freehand` and
   `mcode` from the effective worker list, including a pin or `--model`.
-  They report each skip in `skipped_candidates`. If the list becomes empty,
-  launch refuses before selection and shows the command with a grant
-  placeholder. Explicit grants force managed execution even with `--native`.
+  They report each skip in `skipped_candidates`, and launch errors name the
+  skipped candidates and the grant option. If the list becomes empty, launch
+  refuses before selection and shows the command with a grant placeholder.
+  Explicit grants force managed execution even with `--native`.
   Each candidate gets the same scoped tools and cannot run project commands,
   even if availability or reserve checks remove the scoped provider.
 - When weights can change the opener, inspection reports `balanced: true`
@@ -640,19 +641,23 @@ records the verdict without provider usage or reviewer wall time.
   Codex must end its first turn with a recognized provider error and no agent
   items or final answer. [Plan sync](#plan-sync) also uses the tracker receipts
   to determine whether a failed attempt was read-only.
+- Freehand in the effective list after worker grant filtering restricts
+  fallback for every role to confirmed unavailability or rejection before
+  work. CLI, reserve and preflight filtering preserve that rule.
 - A managed worker can advance past a verified initial rejection even with
-  pre-existing edits. After possible work, unavailability, model unavailability
-  or quota failure allows a retry only with a clean tree. Other failures stop
-  for reconciliation.
-- A managed reviewer advances immediately within the round on unavailability,
-  quota or timeout, including after read-only work begins. Cancellation
-  stops the provider group and the candidate chain. A handled review stop
-  clears the reservation and leaves the abandoned round available for diagnosis.
+  pre-existing edits. After possible work, an unscoped worker can switch on
+  unavailability, model unavailability or quota failure with a clean tree.
+  Other failures stop for reconciliation.
+- A managed reviewer on an effective list without Freehand can advance within
+  the round on unavailability, quota or timeout, including after read-only
+  work begins. An invalid answer permits fallback after any eligible repair.
   Each fallback starts with the original assignment and evidence grants.
-  An invalid answer also permits fallback after any eligible repair.
   Authentication keeps the route's existing retry checks. Unknown errors,
   permission denials, evidence violations and unsupported settings stop the run.
   A valid verdict never triggers fallback.
+- Cancellation stops the provider group and the candidate chain. A handled
+  review stop clears the reservation and leaves the abandoned round available
+  for diagnosis.
 - `other_vendor_first` orders candidates by vendor: an external API name, else
   the CLI. Workflow does not track commit authorship, so the coordinator names
   authors with `--author`; without it inspect reports `authors-required` and a

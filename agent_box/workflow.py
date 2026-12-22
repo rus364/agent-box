@@ -4169,7 +4169,6 @@ def _delegate(args, root, slots, adapter, config, task):
                             f"itself in its own session; switch it on, or pass --model for one launch")
     brief = read_brief(args.brief)
     writes = list(getattr(args, "write_path", None) or [])
-    native = args.native and not writes
     if writes and (args.role != "worker" or any(not p or Path(p).is_absolute() or
                    set(Path(p).parts) & {"..", ".git", ".agent-box.json"} for p in writes)):
         raise AgentBoxError("--write-path requires a worker and relative project paths outside Git and the binding")
@@ -4193,8 +4192,27 @@ def _delegate(args, root, slots, adapter, config, task):
         path, models = "--model", parse_spec("--model", args.model)
     managed = delegate_command(args.task, args.role, args.brief, model=args.model, managed=True, output=args.output)
     models, skipped = (models, []) if writes else grantless_candidates(args.role, models)
+    skipped_reason = (f"Skipped {', '.join(item['candidate'] for item in skipped)} because they require --write-path PATH."
+                      if skipped else "")
     if skipped and not models:
-        raise AgentBoxError(f"{WORKER_GRANT_HELP}\n{managed} --write-path PATH")
+        raise AgentBoxError(f"{WORKER_GRANT_HELP}. {skipped_reason}\n{managed} --write-path PATH")
+    try:
+        return _launch_delegate(args, root, slots, config, task, tier=tier, model_source=(path, models),
+                                brief=brief, writes=writes, managed=managed, skipped=skipped)
+    except (AgentBoxError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        if skipped_reason:
+            if isinstance(exc, AgentBoxError):
+                exc.args = (f"{exc}\n{skipped_reason}",)
+                if isinstance(exc, ProviderFailures):
+                    exc.message += f"\n{skipped_reason}"
+            else:
+                exc.add_note(skipped_reason)
+        raise
+
+
+def _launch_delegate(args, root, slots, config, task, *, tier, model_source, brief, writes, managed, skipped):
+    _, models = model_source
+    native = args.native and not writes
     if args.role == "scout":
         slot = scout_slot(root, config.workflow.scout.limit)
     else:
@@ -4235,7 +4253,7 @@ def _delegate(args, root, slots, adapter, config, task):
         selected = models[0]
         require_native_reserve(config.workflow, route, selected)
     elif args.model is None:
-        selected = candidates(config, args.role, tier, **({"model_source": (path, models)} if skipped else {}))
+        selected = candidates(config, args.role, tier, **({"model_source": model_source} if skipped else {}))
         route = None if args.managed or writes else launch_native_route(
             config, args.role, tier, task.id, selected, brief=args.brief)
     assignment = {"writes": writes}
@@ -5088,5 +5106,5 @@ def main(argv):
         print(json.dumps({"error": str(exc), "category": exc.category, "retryable": exc.retryable}))
         return 2
     except (AgentBoxError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        print(json.dumps({"error": str(exc)}))
+        print(json.dumps({"error": "\n".join([str(exc), *getattr(exc, "__notes__", ())])}))
         return 2
