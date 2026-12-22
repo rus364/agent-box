@@ -171,8 +171,7 @@ HELP = {
     "workflow.scout.limit": "Maximum number of concurrent read-only scouts, from 1 through 16.",
     "workflow.scout.delegate": "Send bounded research questions to the scout Models. Off: the coordinator researches itself in its own session and the Models stay saved; oversized texts still use them for a summary. A --scout launch pin or one-launch --model still delegates. A project may override it.",
     "workflow.scout.models": "Scout candidates in preference order. Balance may change the opener. With an empty list or Delegate off, the coordinator researches in its own session. Scouts have no tiers. Native scouting requires an eligible matching profile in Claude Code, Codex CLI or MiniMax Code. Lists containing Antigravity or Freehand use managed scope tools.",
-    "workflow.auto_push": "Within the opt-in workflow, publish the parent task in GitHub mode or the accepted base after a local fast-forward. Turning this off keeps completion local.",
-    "workflow.pause_push": "On explicit workflow pause, publish and verify unfinished task branches in either merge mode. Off preserves locally only; --push/--no-push overrides one pause. Never changes task lifecycle.",
+    "workflow.auto_push": "Back up unfinished task branches to origin before validation, on pause and after subtask integration. Publish the accepted base on local landing. Branch pushes can start CI. --push or --no-push overrides one pause.",
     "workflow.timeout_seconds": "Maximum delegated agent runtime in seconds, from 30 through 86400.",
     "workflow.worker": "Worker delegation and model selection for workflow delegate.",
     "workflow.worker.delegate": "Send implementation to the worker Models. Off: the coordinator implements in its own session and the Models and tiers stay saved. A --worker launch pin or one-launch --model still delegates. A project may override it.",
@@ -382,7 +381,7 @@ MENU_GROUPS = {
     ),
     ("workflow",): (
         ("Workflow", ("enabled", "worktrees", "parallel_tasks")),
-        ("Delivery", ("merge_mode", "auto_push", "pause_push", "cleanup_local_branches", "cleanup_remote_branches")),
+        ("Delivery", ("merge_mode", "auto_push", "cleanup_local_branches", "cleanup_remote_branches")),
         ("Project text", ("language", "tracker_language")),
         ("Roles", ("use_tiers", "reserve_percent", "balance", "worker", "scout", "review", "sync")),
         ("Delegation", ("delegation_grant", "timeout_seconds", "text_max_bytes", "text_retention_days")),

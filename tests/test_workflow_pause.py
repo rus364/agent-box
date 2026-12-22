@@ -3,7 +3,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_box import branch_cleanup, git_workflow as gw, workflow, workflow_pause as pause
-from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.tracker.core import Task
 from workflow_fixtures import WorkflowCase, clone, origin_path, accepted_evidence
@@ -73,13 +72,13 @@ class PauseTests(WorkflowCase):
 
     def test_one_pause_can_disable_configured_checkpoint_publication(self):
         """The opt-out must win over persisted policy and not push unrelated unfinished code."""
-        self.config.workflow.pause_push = True
+        self.config.workflow.auto_push = True
         self.stop('--no-push')
         self.assertEqual(gw.remote_branches(self.root, self.branch), {})
 
     def test_configured_checkpoint_is_honoured_without_a_flag(self):
-        """Explicit project/user opt-in must survive the dispatcher and reach actual publication."""
-        self.config.workflow.pause_push = True
+        """The auto-push policy must reach pause without requiring an explicit flag."""
+        self.config.workflow.auto_push = True
         self.assertEqual(self.stop()['preservation'], 'remote-verified')
 
     def test_dirty_tree_stops_before_any_publication_or_journal(self):
@@ -113,6 +112,48 @@ class PauseTests(WorkflowCase):
         self.assertEqual(result['preservation'], 'local-only')
         self.assertTrue(result['warnings'])
         self.assertEqual(gw.local_branch_head(self.root, self.branch), self.head)
+
+    def test_default_pause_keeps_local_checkpoint_when_origin_is_unreachable(self):
+        """A transport failure must not prevent the automatic pause from journaling local work."""
+        self.config.workflow.auto_push = True
+        gw.git(self.root, 'remote', 'set-url', 'origin', str(self.origin.with_name('unreachable.git')))
+        result = self.stop()
+        self.assertEqual(result['preservation'], 'local-only')
+        self.assertTrue(any('origin could not be verified' in warning for warning in result['warnings']))
+        self.assertEqual(gw.current_branch(self.root), 'main')
+        self.adapter.comment.assert_called_once()
+
+    def test_rejected_default_pause_push_keeps_local_checkpoint(self):
+        """The same rejected push fails explicit publication and warns on automatic pause."""
+        self.config.workflow.auto_push = True
+        hook = self.origin / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with self.assertRaisesRegex(AgentBoxError, "Origin rejected"):
+            self.stop("--push")
+        self.adapter.comment.assert_not_called()
+        result = self.stop()
+        self.assertEqual(result["preservation"], "local-only")
+        self.assertTrue(any("Origin rejected" in warning for warning in result["warnings"]))
+        self.assertEqual(gw.current_branch(self.root), "main")
+        self.adapter.comment.assert_called_once()
+
+    def test_rebased_checkpoint_can_resume_with_its_old_tracking_and_live_tips(self):
+        """A rebase can resume and replace the previous checkout's own backup with a lease."""
+        self.stop('--push')
+        gw.git(self.root, 'fetch', 'origin')
+        gw.git(self.root, 'commit', '--allow-empty', '-m', 'new base tip')
+        gw.git(self.root, 'switch', self.branch)
+        gw.git(self.root, 'rebase', 'main')
+        rebased = gw.head_sha(self.root)
+        self.assertNotEqual(rebased, self.head)
+        gw.git(self.root, 'switch', 'main')
+
+        resumed = self.run_workflow('resume', self.task.id)
+        self.assertEqual(resumed['task_branch_head'], rebased)
+        self.assertEqual(gw.local_branch_head(self.origin, self.branch), self.head)
+        self.assertEqual(self.stop('--push')['preservation'], 'remote-verified')
+        self.assertEqual(gw.local_branch_head(self.origin, self.branch), rebased)
 
     def test_remote_ahead_or_diverged_is_preserved_without_force(self):
         """An unseen commit from another checkout must stop publication, even if the task is ours."""
@@ -363,11 +404,4 @@ class PauseTests(WorkflowCase):
         self.assertEqual(gw.head_sha(self.root), head)
 
 
-class PauseConfigTests(WorkflowCase):
-    def test_omitted_checkpoint_option_remains_off_across_config_roundtrips(self):
-        """Existing auto_push opt-in must not silently start publishing unfinished branches."""
-        for flag in (False, True):
-            config = Config.from_dict({'workflow': {'auto_push': flag}})
-            self.assertFalse(config.workflow.pause_push)
-            config.workflow.pause_push = True
-            self.assertTrue(Config.from_dict(config.to_dict()).workflow.pause_push)
+

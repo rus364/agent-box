@@ -1,0 +1,226 @@
+"""Task backups preserve committed heads without changing the workflow's acceptance gates."""
+import sys
+import tempfile
+from contextlib import redirect_stderr
+from unittest.mock import patch
+
+from agent_box import git_workflow as gw, workflow
+from agent_box.errors import AgentBoxError
+from agent_box.tracker.core import Task
+from workflow_fixtures import LandingCase, clone, origin_path
+
+
+class TaskBackupTests(LandingCase):
+    def setUp(self):
+        super().setUp()
+        self.origin = origin_path(self.temporary.name)
+        self.config.workflow.auto_push = True
+        self.config.workflow.sync.policy = "off"
+        self.adapter.set_state.side_effect = self.set_state
+
+    @staticmethod
+    def set_state(task, state):
+        task.state = state
+        return task
+
+    def add_child(self):
+        self.parent.state = "In progress"
+        self.parent.children = ["8"]
+        child = Task("8", "1", "Child", state="In progress", assignees=["1"],
+                     parent="7", description="- [x] accepted")
+        self.adapter.get.side_effect = {"7": self.parent, "8": child}.__getitem__
+        gw.git(self.root, "switch", "-c", "ab/8-child")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "child work")
+        return child
+
+    def validate_at_origin(self, task, *, exit_code=0):
+        head = gw.head_sha(self.root)
+        branch = gw.current_branch(self.root)
+        command = (
+            "import subprocess, sys\n"
+            "live = subprocess.check_output(['git', '-C', sys.argv[1], 'rev-parse', sys.argv[2]], text=True).strip()\n"
+            "assert live == sys.argv[3], live\n"
+            "raise SystemExit(int(sys.argv[4]))"
+        )
+        return self.dispatch(["validate", task.id, "--", sys.executable, "-c", command,
+                              str(self.origin), f"refs/heads/{branch}", head, str(exit_code)])
+
+    def reject_task_pushes(self, *, reject_parent_only=False):
+        hook = self.origin / "hooks/pre-receive"
+        pattern = "refs/heads/ab/7-parent" if reject_parent_only else "refs/heads/ab/*"
+        hook.write_text("#!/bin/sh\nwhile read -r old new ref; do\n"
+                        f"  case \"$ref\" in {pattern}) exit 1;; esac\ndone\n")
+        hook.chmod(0o755)
+
+    def test_validate_publishes_exact_parent_and_child_before_checks_in_both_modes(self):
+        """The command itself can read the exact head, including when a check later fails."""
+        for mode in ("local", "github"):
+            with self.subTest(mode=mode):
+                self.config.workflow.merge_mode = mode
+                gw.git(self.root, "commit", "--allow-empty", "-m", f"work in {mode} mode")
+                result = self.validate_at_origin(self.parent)
+                self.assertEqual(result["backup"], {"status": "published", "head": gw.head_sha(self.root)})
+        child = self.add_child()
+        for mode in ("local", "github"):
+            with self.subTest(mode=mode):
+                self.config.workflow.merge_mode = mode
+                gw.git(self.root, "commit", "--allow-empty", "-m", f"child work in {mode} mode")
+                with self.assertRaisesRegex(AgentBoxError, "exit code 23"):
+                    self.validate_at_origin(child, exit_code=23)
+                self.assertEqual(gw.local_branch_head(self.origin, "ab/8-child"), gw.head_sha(self.root))
+
+    def test_disabled_backups_leave_validation_and_finish_local(self):
+        """Disabling auto-push keeps both unfinished branch refs off origin."""
+        child = self.add_child()
+        self.config.workflow.auto_push = False
+        self.assertNotIn("backup", self.dispatch(["validate", child.id, "--", "true"]))
+        self.assertNotIn("backup", self.dispatch(["finish", child.id]))
+        self.assertEqual(gw.remote_branches(self.root, "ab/*"), {})
+
+    def test_validation_on_a_retained_done_branch_does_not_restore_its_backup(self):
+        """Remote-only cleanup leaves a local branch that can still be checked without republishing."""
+        branch = self.info["branch"]
+        self.config.workflow.cleanup_remote_branches = True
+        self.validate_at_origin(self.parent)
+        self.dispatch(["land", self.parent.id, "merge"])
+        self.assertEqual(self.parent.state, "Done")
+        gw.git(self.root, "switch", branch)
+        result = self.dispatch(["validate", self.parent.id, "--", "true"])
+        self.assertNotIn("backup", result)
+        self.assertEqual(gw.remote_branches(self.root, branch), {})
+
+    def test_unreachable_origin_warns_without_failing_validation(self):
+        """An unreachable checkpoint destination does not invalidate a successful check."""
+        gw.git(self.root, "remote", "set-url", "origin", str(self.origin.with_name("missing.git")))
+        result = self.dispatch(["validate", self.parent.id, "--", "true"])
+        self.assertEqual(result["validation"]["exit"], 0)
+        self.assertEqual(result["backup"]["status"], "failed")
+        self.assertTrue(any("backup" in warning for warning in result["warnings"]))
+        self.assertNotIn("backup", workflow.read_evidence(self.root, self.parent))
+
+    def test_missing_origin_is_a_quiet_skip_when_the_base_is_known(self):
+        """The retained local base is enough to validate in a repository with no origin configured."""
+        gw.git(self.root, "config", "--remove-section", "remote.origin")
+        result = self.dispatch(["validate", self.parent.id, "--", "true"])
+        self.assertEqual(result["backup"]["status"], "skipped")
+        self.assertNotIn("warnings", result)
+
+    def test_failed_validation_prints_warning_when_backup_was_rejected(self):
+        """The caller still sees a backup failure when validation produces only an error."""
+        self.reject_task_pushes()
+        with tempfile.TemporaryFile(mode="w+") as stderr, redirect_stderr(stderr):
+            with self.assertRaisesRegex(AgentBoxError, "exit code 17"):
+                self.dispatch(["validate", self.parent.id, "--", sys.executable, "-c", "raise SystemExit(17)"])
+            stderr.seek(0)
+            self.assertIn("backup", stderr.read())
+        self.assertEqual(gw.remote_branches(self.root, "ab/*"), {})
+
+    def test_rebased_own_backup_is_replaced_and_foreign_head_is_preserved(self):
+        """Only a former tip of this branch authorizes replacing a divergent backup."""
+        branch = self.info["branch"]
+        old = self.validate_at_origin(self.parent)["backup"]["head"]
+        gw.git(self.root, "switch", "main")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "base advance")
+        gw.git(self.root, "switch", branch)
+        gw.git(self.root, "rebase", "main")
+        rebased = self.validate_at_origin(self.parent)["backup"]["head"]
+        self.assertNotEqual(rebased, old)
+        self.assertFalse(gw._is_ancestor(self.root, old, rebased))
+
+        other = clone(self.temporary.name)
+        gw.git(other, "switch", "-c", branch)
+        gw.git(other, "commit", "--allow-empty", "-m", "independent remote work")
+        foreign = gw.head_sha(other)
+        gw.git(other, "push", f"--force-with-lease=refs/heads/{branch}:{rebased}", "origin", branch)
+        gw.git(self.root, "fetch", "origin")
+        result = self.dispatch(["validate", self.parent.id, "--", "true"])
+        self.assertEqual(result["backup"]["status"], "failed")
+        self.assertIn("Preserving origin branch head", result["backup"]["reason"])
+        self.assertEqual(gw.local_branch_head(self.origin, branch), foreign)
+
+    def test_absence_lease_preserves_a_branch_created_after_live_read(self):
+        """A newly created remote ref wins the race even when its head is an ancestor."""
+        branch = self.info["branch"]
+        base = gw.local_branch_head(self.origin, "main")
+        push = gw.push_task_heads
+
+        def create_then_push(root, url, branches):
+            gw.git(self.origin, "update-ref", f"refs/heads/{branch}", base)
+            return push(root, url, branches)
+
+        with patch.object(gw, "push_task_heads", side_effect=create_then_push):
+            result = self.dispatch(["validate", self.parent.id, "--", "true"])
+        self.assertEqual(result["backup"]["status"], "failed")
+        self.assertEqual(gw.local_branch_head(self.origin, branch), base)
+
+    def test_finish_and_landing_clean_up_the_backups_with_live_proof(self):
+        """A published parent proves child cleanup even before the origin base includes it."""
+        child = self.add_child()
+        self.config.workflow.cleanup_local_branches = True
+        self.config.workflow.cleanup_remote_branches = True
+        origin_base = gw.local_branch_head(self.origin, "main")
+        self.validate_at_origin(child)
+        head = gw.head_sha(self.root)
+        finished = self.dispatch(["finish", child.id])
+        self.assertEqual(finished["backup"], {"status": "published", "head": head})
+        self.assertEqual(finished["cleanup"]["remote"]["status"], "deleted")
+        self.assertEqual(gw.local_branch_head(self.origin, "main"), origin_base)
+        self.assertEqual(gw.remote_branches(self.root, "ab/*"), {self.info["branch"]: head})
+
+        self.assertEqual(self.validate_at_origin(self.parent)["backup"]["status"], "up-to-date")
+        self.dispatch(["finish", self.parent.id])
+        landed = self.dispatch(["land", self.parent.id, "merge"])
+        self.assertEqual(landed["cleanup"]["remote"]["status"], "deleted")
+        self.assertEqual(gw.local_branch_head(self.origin, "main"), head)
+        self.assertEqual(gw.remote_branches(self.root, "ab/*"), {})
+
+    def test_finish_keeps_remote_child_until_live_origin_proves_integration(self):
+        """A rejected parent push and a misleading tracking ref cannot authorize child deletion."""
+        child = self.add_child()
+        child_branch = gw.current_branch(self.root)
+        head = gw.head_sha(self.root)
+        self.config.workflow.cleanup_remote_branches = True
+        self.reject_task_pushes(reject_parent_only=True)
+        self.validate_at_origin(child)
+        gw.git(self.root, "update-ref", f"refs/remotes/origin/{self.info['branch']}", head)
+        finished = self.dispatch(["finish", child.id])
+        self.assertEqual(finished["state"], "Done")
+        self.assertEqual(finished["backup"]["status"], "failed")
+        self.assertEqual(finished["cleanup"]["remote"]["status"], "error")
+        self.assertEqual(gw.local_branch_head(self.origin, child_branch), head)
+
+        self.dispatch(["validate", self.parent.id, "--", "true"])
+        self.dispatch(["finish", self.parent.id])
+        landed = self.dispatch(["land", self.parent.id, "merge"])
+        self.assertEqual(landed["cleanup"]["descendants"][0]["remote"]["status"], "deleted")
+        self.assertEqual(gw.local_branch_head(self.origin, "main"), head)
+
+    def test_github_finish_without_integration_backs_up_parent(self):
+        """Git transport suffices for an advisory parent backup without GitHub integration."""
+        child = self.add_child()
+        self.config.workflow.merge_mode = "github"
+        self.validate_at_origin(child)
+        finished = self.dispatch(["finish", child.id])
+        self.assertEqual(finished["backup"]["status"], "published")
+        self.assertEqual(gw.local_branch_head(self.origin, self.info["branch"]), finished["integrated_head"])
+
+    def test_child_inspect_begin_and_resume_report_conflicting_parent_drift(self):
+        """Parent drift adds advice while acceptance and continuation remain against the parent."""
+        child = self.add_child()
+        gw.git(self.root, "switch", "main")
+        (self.root / "change.py").write_text("value = 2\n")
+        gw.git(self.root, "add", "change.py")
+        gw.git(self.root, "commit", "-m", "conflicting base change")
+        gw.git(self.root, "switch", "ab/8-child")
+        with patch.object(gw, "_query_origin", side_effect=AssertionError("inspect queried origin")):
+            inspected = self.dispatch(["inspect", child.id])
+        self.assertTrue(inspected["acceptance"]["available"])
+        with patch.object(workflow, "claim", return_value=(child, False)):
+            begun = self.dispatch(["begin", child.id, "--resume"])
+            resumed = self.dispatch(["resume", child.id])
+        for result in (inspected, begun, resumed):
+            self.assertEqual(result["integration_target"], self.info["branch"])
+            change = result["parent_base_change"]
+            self.assertEqual((change["status"], change["base"]), ("diverged", "main"))
+            self.assertEqual(change["preview"]["paths"], ["change.py"])
+            self.assertIn(change["message"], result["warnings"])

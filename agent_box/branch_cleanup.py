@@ -163,7 +163,7 @@ def _merged_parent(root, config, task, branch, base, expected_head):
 
 
 def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expected_head=None,
-                    merged=None, exact=True, preserve_reason=None):
+                    merged=None, exact=True, preserve_reason=None, allow_published_parent=False):
     """Return independent outcomes, including failures, after a successful Done write.
 
     A missing ref permits only a no-op; every surviving candidate proves its own
@@ -242,7 +242,13 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
                         raise AgentBoxError(f"Live origin defaults to {remote_base}; local landing targets {default}. "
                                             "Verify the default before retrying remote cleanup")
                     if not gw._is_ancestor(root, head, published):
-                        raise AgentBoxError("Task head is not proven in the live published origin base; publish the base or fetch missing objects, then retry")
+                        if not allow_published_parent or base == default:
+                            raise AgentBoxError("Task head is not proven in the live published origin base; publish the base or fetch missing objects, then retry")
+                        parent = gw._query_origin(root, base, url)
+                        if (parent is None or parent.default_branch != remote_base or parent.branch_symbolic
+                                or not parent.branch_sha or not gw._is_ancestor(root, head, parent.branch_sha)):
+                            raise AgentBoxError("Task head is not proven in the live published parent or origin base; "
+                                                "publish the integration target or fetch missing objects, then retry")
                 _unoccupied(root, branch, base)
                 if kind == "local":
                     gw.git(root, "update-ref", "--no-deref", "-d", ref, head)
@@ -416,7 +422,7 @@ def cleanup_child(root, config, task, branch, base, *, expected_head=None, held_
     reason = "The parent branch is missing; try land cleanup on the Done parent" if base is None else None
     outcome = _cleanup_worktree(root, config, task, worktrees, retry=retry, held_checkout=held_checkout,
                                 preserve_reason=reason, **identity)
-    result = _cleanup_branch(root, config, task, retry=retry, **identity)
+    result = _cleanup_branch(root, config, task, retry=retry, allow_published_parent=True, **identity)
     if outcome is not None:
         result["worktree"] = outcome
     return result

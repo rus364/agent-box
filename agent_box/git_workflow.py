@@ -1033,8 +1033,10 @@ def check_branch_start(root, branch, *, resume, existing_only=False):
     if local:
         if not resume:
             raise AgentBoxError(f"Branch {branch} already exists; inspect it and use --resume")
-        if remote and not _is_ancestor(root, f"refs/remotes/origin/{branch}", f"refs/heads/{branch}"):
-            raise AgentBoxError(f"Branch {branch} and origin/{branch} have diverged; reconcile them before continuing")
+        if remote:
+            remote_head = git(root, "rev-parse", f"refs/remotes/origin/{branch}")
+            if not checkpoint_can_update(root, branch, local_branch_head(root, branch), remote_head):
+                raise AgentBoxError(f"Branch {branch} and origin/{branch} have diverged; reconcile them before continuing")
     elif existing_only:
         raise AgentBoxError(f"Existing task branch {branch} disappeared; recover it before resuming")
     return local, remote
@@ -1137,6 +1139,78 @@ def push_parent(root, branch, base, *, accepted_head=None):
         raise AgentBoxError("Remote branch diverged; refusing automatic repair")
     git(root, *_push_config_args(), "push", *options, "origin", f"{source}:refs/heads/{branch}", timeout=120)
     return {"branch": branch, "head": head, "pushed": True}
+
+
+def branch_had_tip(root, branch, head):
+    """Only the branch's own reflog can authorize replacing a non-ancestor."""
+    return head in git(root, "reflog", "show", "--format=%H", f"refs/heads/{branch}").splitlines()
+
+
+def checkpoint_can_update(root, branch, head, remote_head):
+    """A checkpoint can follow a fast-forward or a rebase of its earlier tip."""
+    return (_is_ancestor(root, remote_head, head)
+            or not _is_ancestor(root, head, remote_head) and branch_had_tip(root, branch, remote_head))
+
+
+def push_task_heads(root, url, branches):
+    """Send only changed checkpoint refs, each guarded by its live value."""
+    leases, refspecs = [], []
+    for item in branches:
+        head, remote_head = item["head"], item["remote_head"]
+        if head != remote_head:
+            ref = f"refs/heads/{item['branch']}"
+            leases.append(f"--force-with-lease={ref}:{remote_head or ''}")
+            refspecs.append(f"{head}:{ref}")
+    if refspecs:
+        try:
+            git(root, *_url_push_config_args(root, url), "push", "--no-mirror", "--no-follow-tags",
+                "--recurse-submodules=no", *leases, url, *refspecs, timeout=30)
+        except (AgentBoxError, OSError, subprocess.TimeoutExpired):
+            # Transport errors and timeouts can include the credential-bearing URL.
+            raise AgentBoxError("Origin rejected or did not confirm the task branch push") from None
+
+
+def publish_task_branch(root, branch, head):
+    """Publish an exact local tip to the frozen origin destination."""
+    ref = f"refs/heads/{branch}"
+    git(root, "check-ref-format", ref)
+    if (_run(["git", "symbolic-ref", "-q", ref], cwd=root).returncode != 1
+            or local_branch_head(root, branch) != head):
+        raise AgentBoxError("Local task branch moved, is symbolic, or is unreadable")
+    if branch == tracking_base(root, allow_missing=True):
+        raise AgentBoxError("Refusing to back up the recorded default branch")
+    try:
+        url = push_destination(root)
+        state = _query_origin(root, branch, url)
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired):
+        raise AgentBoxError("Cannot inspect the task branch at origin's push destination") from None
+    if state is None:
+        raise AgentBoxError("Cannot verify the live origin branch")
+    if branch == state.default_branch or state.branch_symbolic:
+        raise AgentBoxError("Refusing to back up a default or symbolic branch at origin")
+    remote_head = state.branch_sha
+    if remote_head == head:
+        return {"status": "up-to-date", "head": head}
+    if remote_head and not (_is_ancestor(root, remote_head, head) or branch_had_tip(root, branch, remote_head)):
+        raise AgentBoxError("Preserving origin branch head: it is neither an ancestor nor a recorded local tip")
+    push_task_heads(root, url, [{"branch": branch, "head": head, "remote_head": remote_head}])
+    verified = _query_origin(root, branch, url)
+    if (verified is None or verified.default_branch != state.default_branch
+            or verified.branch_symbolic or verified.branch_sha != head):
+        raise AgentBoxError("Cannot verify the exact task head at origin after pushing")
+    return {"status": "published", "head": head}
+
+
+def backup_task_branch(root, branch, head):
+    """In-progress publication is advisory and cannot affect task acceptance."""
+    try:
+        if "origin" not in git(root, "remote").splitlines():
+            return {"status": "skipped", "reason": "No origin configured"}
+        return publish_task_branch(root, branch, head)
+    except AgentBoxError as exc:
+        return {"status": "failed", "reason": str(exc)}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"status": "failed", "reason": "Could not complete Git task backup"}
 
 
 def _tracking_target(root, base, url):

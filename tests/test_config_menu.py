@@ -72,7 +72,7 @@ class ConfigMenuTests(unittest.TestCase):
             ('box',): ['tools', 'network', 'browser', 'k3s', 'podman', 'persistent_cache', 'audio', 'links', 'env'],
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'claude_skill_links'],
-            ('workflow',): ['enabled', 'worktrees', 'parallel_tasks', 'merge_mode', 'auto_push', 'pause_push', 'cleanup_local_branches',
+            ('workflow',): ['enabled', 'worktrees', 'parallel_tasks', 'merge_mode', 'auto_push', 'cleanup_local_branches',
                            'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync',
                            'delegation_grant', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
             ('workflow', 'worker'): ['delegate', 'models', 'tiers'],

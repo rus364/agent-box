@@ -1115,10 +1115,10 @@ class BalanceConfig:
 class WorkflowConfig:
     """Optional workflow policy; only enabled integrations may publish or delegate.
 
-    auto_push defaults on *within this opt-in workflow*, as requested, and
-    publishes task branches only with GitHub integration in GitHub mode. Local
-    mode publishes the accepted base using available Git transport credentials;
-    it neither enables credentials nor publishes task branches.
+    Within this opt-in workflow, auto_push defaults on. Validation, pause
+    and subtask finish back up task work to origin using Git credentials.
+    Local landing publishes the accepted base. With GitHub integration,
+    subtask finish requires successful parent publication in GitHub mode.
     """
     MAX_PARALLEL_TASKS = 16
     enabled: bool = False
@@ -1141,8 +1141,6 @@ class WorkflowConfig:
     balance: BalanceConfig = field(default_factory=BalanceConfig)
     scout: ScoutConfig = field(default_factory=ScoutConfig)
     auto_push: bool = True
-    #: Checkpoints can publish unfinished code in either delivery mode; explicit opt-in only.
-    pause_push: bool = False
     timeout_seconds: int = 3600
     review: ReviewConfig = field(default_factory=ReviewConfig)
     sync: PlanSyncConfig = field(default_factory=PlanSyncConfig)
@@ -1323,7 +1321,7 @@ class WorkflowConfig:
         result.merge_mode = _str(data, "merge_mode") or result.merge_mode
         for name in ("text_max_bytes", "text_retention_days", "reserve_percent", "parallel_tasks"):
             setattr(result, name, data.get(name, getattr(result, name)))
-        for key in ("worktrees", "delegation_grant", "use_tiers", "auto_push", "pause_push",
+        for key in ("worktrees", "delegation_grant", "use_tiers", "auto_push",
                     "cleanup_local_branches", "cleanup_remote_branches"):
             setattr(result, key, _bool(data, key, getattr(result, key)))
         result.timeout_seconds = _number(data, "timeout_seconds", result.timeout_seconds)

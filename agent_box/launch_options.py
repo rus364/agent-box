@@ -57,7 +57,7 @@ OPTIONS = (
     Option("review", WORKFLOW, "When review is required", "off|auto|always", choices=("off", "auto", "always")),
     Option("rounds", WORKFLOW, "Review attempt limit per task", "N"),
     Option("merge", WORKFLOW, "Delivery route", "github|local", choices=("github", "local")),
-    Option("push", WORKFLOW, "Publish after integration", form="pair"),
+    Option("push", WORKFLOW, "Back up task branches and publish integrated work", form="pair"),
     Option("workflow", WORKFLOW, "Start without workflow and tracker", form="negated"),
     Option("tracker", TRACKER, "Tracker server; the token is read from VIKUNJA_TOKEN by name", "URL"),
     Option("project", TRACKER, "Tracker project ID", "ID"),

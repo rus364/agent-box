@@ -1552,7 +1552,7 @@ def integrated_local_evidence(root, task, base, head, saved):
 
 def configuration_summary(config):
     return {"source": effective_config_source(), "merge_mode": config.workflow.merge_mode,
-            "auto_push": config.workflow.auto_push, "pause_push": config.workflow.pause_push,
+            "auto_push": config.workflow.auto_push,
             "worktrees": config.workflow.worktrees,
             "parallel_tasks": config.workflow.parallel_tasks if config.workflow.worktrees else 1,
             "use_tiers": config.workflow.use_tiers,
@@ -1689,6 +1689,19 @@ def task_base_change(root, config, task, parent, info, current):
         base_head = gw.git(root, "rev-parse", base_ref)
     return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
                           base_head, task.id, advisory=advisory)
+
+
+def report_parent_base_change(result, root, config, parent, info):
+    """Parent drift is advice while the child works against the parent tip."""
+    try:
+        with gw.offline_reads():
+            change = task_base_change(root, config, parent, parent, info, {})
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired):
+        result.setdefault("warnings", []).append("Could not inspect the parent branch against the default base")
+        return
+    if change:
+        result["parent_base_change"] = change
+        result.setdefault("warnings", []).append(change["message"])
 
 
 def require_task_branch(root, actual, expected):
@@ -2157,6 +2170,8 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
         result["warnings"].append(advisory)
     if change and not task_base_blocks(config, task, parent):
         result["warnings"].append(change["message"])
+    if task.id != parent.id:
+        report_parent_base_change(result, root, config, parent, info)
     if task.id == parent.id and config.workflow.merge_mode == "local":
         if warning := gw.tracking_base_warning(root, info["base"]):
             result["warnings"].append(warning)
@@ -3370,6 +3385,8 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
     result = {"task": task.id, "parent": parent.id, "branch": gw.current_branch(task_root), "base": base,
               "integration_target": preview["integration_target"], "task_branch_head": gw.head_sha(task_root),
               "branch_start": start, "parent_branch_start": parent_start if is_child else None, "warnings": warnings}
+    if is_child and config is not None:
+        report_parent_base_change(result, root, config, parent, info)
     if paths or preserve_checkout:
         result["worktree"] = worktree_status(task_root, "managed", task.id)
     return result
@@ -3470,7 +3487,7 @@ def parser():
             cmd.add_argument("--reason", required=True, help="Why work is stopping; human journal only")
             cmd.add_argument("--resume-when", required=True, help="Concrete condition for continuing work")
             cmd.add_argument("--push", action=argparse.BooleanOptionalAction, default=None,
-                             help="Verify a remote checkpoint, overriding workflow.pause_push; --no-push preserves locally only")
+                             help="Require a verified origin checkpoint; --no-push overrides workflow.auto_push for this pause")
         if name == "approve":
             cmd.add_argument("--reason", required=True, help="The user's explicit acceptance of the current head, recorded by the coordinator")
         if name == "delegate":
@@ -3712,11 +3729,10 @@ def _finish(root, config, adapter, task_id, *, binding=None):
             raise AgentBoxError("Cannot finish: " + "; ".join(reasons))
         if task.id != parent.id:
             result = finish_child(root, config, adapter, task, parent, info, current["branch"], tasks)
-            if change := task_base_change(root, config, parent, parent, info, {}):
-                result["parent_base_change"] = change
+            report_parent_base_change(result, root, config, parent, info)
             if config.workflow.merge_mode == "local":
                 if warning := gw.tracking_base_warning(root, info["base"]):
-                    result["warnings"] = [warning]
+                    result.setdefault("warnings", []).append(warning)
             _schedule_after(root, binding, adapter, config, task, result)
             result["cleanup"] = release_branch(root, config, task, current["branch"], info["branch"],
                                                expected_head=result["integrated_head"], held_checkout=root)
@@ -3804,13 +3820,12 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
             gw.advance_local_base(root, base, head, base_head)
     if not (managed or separate_checkout) and current != base:
         gw.git(root, "switch", "--no-overwrite-ignore", base)
-    if (gw.local_branch_head(root, branch) != head
-            or gw.local_branch_head(root, base) != (base_head if integrated else head)):
+    parent_head = base_head if integrated else head
+    if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head:
         raise AgentBoxError("Child or parent head changed during integration; reconcile before completion")
     result = {"task": task.id, "state": "Done", "parent": parent.id, "parent_branch": base, "integrated_head": head}
     if (config.workflow.merge_mode == "github" and config.workflow.auto_push
             and (config.credentials.github.token or config.credentials.github.config)):
-        parent_head = base_head if integrated else head
         if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head:
             raise AgentBoxError("Child or parent head changed before publication; inspect before completion")
         try:
@@ -3822,8 +3837,13 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
             raise AgentBoxError(
                 f"{base} already contains {branch} at {head[:12]}. Publication failed: {exc}. "
                 f"Preserve both branches, resolve publication and rerun agent-box workflow finish {task.id}") from None
-        if gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head:
-            raise AgentBoxError("Child or parent head changed during publication; inspect before completion")
+    elif config.workflow.auto_push:
+        result["backup"] = gw.backup_task_branch(root, base, parent_head)
+        if warning := backup_warning(base, result["backup"]):
+            result["warnings"] = [warning]
+    if config.workflow.auto_push and (
+            gw.local_branch_head(root, branch) != head or gw.local_branch_head(root, base) != parent_head):
+        raise AgentBoxError("Child or parent head changed during publication; inspect before completion")
     adapter.set_state(task, "Done")
     from .branch_cleanup import discard_review_streams
     return discard_review_streams(result, root, task)
@@ -4965,7 +4985,8 @@ def _dispatch(args, *, resolved_binding=None):
                   lock(root, "work", operation="pause", work_task=task.id)):
                 task = adapter.get(task.id)
                 result = workflow_pause.pause(root, adapter, task,
-                                              push=config.workflow.pause_push if args.push is None else args.push,
+                                              push=config.workflow.auto_push if args.push is None else args.push,
+                                              advisory=args.push is None and config.workflow.auto_push,
                                               reason=args.reason, resume_when=args.resume_when,
                                               local_mode=config.workflow.merge_mode == "local")
             return report_checkout(result, root, invocation)
@@ -4979,6 +5000,12 @@ def _dispatch(args, *, resolved_binding=None):
                 result = _approve(checkout, binding, config, adapter, task.id, args.reason)
         return report_checkout(result, checkout, invocation)
     raise AgentBoxError("Unknown workflow command")
+
+
+def backup_warning(branch, backup):
+    if backup["status"] == "failed":
+        return f"Task branch backup for {branch} failed: {backup['reason']}"
+    return None
 
 
 def _task_command(args, root, binding, config, adapter, task):
@@ -5036,11 +5063,18 @@ def _task_command(args, root, binding, config, adapter, task):
             # dirty result must not leave an already open completion gate behind.
             with (lock(root, "validation-result", task=task.id, blocking=True),
                   lock(root, "review-budget", task=task.id, blocking=True)):
-                if committed_scope(root, base) != fingerprint:
+                head = gw.head_sha(root)
+                if scope_fingerprint(head, gw.base_commit(root, base)) != fingerprint:
                     raise AgentBoxError("Code or base changed before validation. Inspect Git and retry")
                 previous = read_evidence(root, task)
                 if previous.get("scope") == fingerprint and previous.pop("validation", None) is not None:
                     save_evidence(root, task, previous)
+            backup, warnings = None, []
+            if config.workflow.auto_push and "Done" not in (task.state, parent.state):
+                backup = gw.backup_task_branch(root, branch, head)
+                if warning := backup_warning(branch, backup):
+                    warnings.append(warning)
+                    print(warning, file=sys.stderr)
             result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
                                     timeout=config.workflow.timeout_seconds)
             if result.returncode:
@@ -5064,11 +5098,15 @@ def _task_command(args, root, binding, config, adapter, task):
                         and delta_accepted(review_changes(root, config, task, tasks, saved))):
                     saved["delta_head"] = saved["head"]
                 save_evidence(root, task, saved)
+        result = dict(saved)
+        if backup is not None:
+            result["backup"] = backup
         if changes:
-            warning = ("Validation left untracked files. Preserve or remove the output before review or finish. "
-                       f"Changes: {gw.change_sample(changes)}")
-            return {**saved, "warnings": [warning]}
-        return saved
+            warnings.append("Validation left untracked files. Preserve or remove the output before review or finish. "
+                            f"Changes: {gw.change_sample(changes)}")
+        if warnings:
+            result["warnings"] = warnings
+        return result
     if args.command == "review":
         return review(args, root, binding, adapter, config, task, parent, tasks, base, fingerprint, identity)
     raise AgentBoxError("Unknown workflow command")

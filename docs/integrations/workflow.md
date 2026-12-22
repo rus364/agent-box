@@ -208,7 +208,10 @@ receive the work. Inspect previews a new branch in `branch_start` with its
 begin will create the parent. Begin reports actual starts. For an existing
 branch, including one adopted from an origin tracking ref, `branch_start` is
 null and `task_branch_head` gives its commit. These observations use the
-checkout's local and tracking refs.
+checkout's local and tracking refs. For a subtask, inspect, begin and resume
+report known parent drift from the default base in `parent_base_change`,
+including conflicting paths when available. This advice leaves the subtask’s
+integration target and acceptance checks on its parent branch.
 
 Inspect a parent with open subtasks to see which to finish first. To start
 a new Ready child while its parent is In review, check ownership and use
@@ -1213,10 +1216,11 @@ acceptance and merges with `--match-head-commit`. Branch protection is never
 bypassed. GitHub identifies the pull request by head and base. With a GitHub
 Projects tracker, `workflow pr` replaces closing keywords with `Refs` in new
 bodies and lists the changes in `body_rewrites`. An existing body with closing
-keywords requires the owner's edit. With `workflow.auto_push` on (default),
-the parent branch is pushed after integrating each subtask and before
-marking it Done. If publication fails, keep both branches and rerun
-`agent-box workflow finish CHILD` after resolving the failure.
+keywords requires the owner's edit. With `workflow.auto_push` on (default)
+and GitHub integration enabled in GitHub mode, finish requires publication
+of the integrated parent before marking the subtask Done. If publication
+fails, keep both branches and rerun `agent-box workflow finish CHILD` after
+resolving the failure.
 `workflow pr` checks for a merged pull request before pushing the branch.
 Parent resume, return from a child and `workflow inspect PARENT` report
 known default-branch drift as advice. The pull request's mergeability,
@@ -1227,6 +1231,16 @@ accepted head and, with `auto_push` on, pushes exactly that commit to origin
 before marking the parent Done. All review rounds are local, and publication
 updates only the origin base branch. An explicit `--method merge` also
 fast-forwards. Local mode cannot squash or rebase.
+
+**Task branch backups.** In either mode, `workflow.auto_push` backs up the
+exact parent or subtask head to the effective origin before validation
+starts. Subtask finish also backs up the integrated parent in local mode
+and in GitHub mode without GitHub integration. The command reports
+`backup`. A failed backup warns and allows the workflow to continue.
+A rebased branch can replace a backup when its local branch reflog proves
+that the live head was an earlier tip. Every update uses an exact lease.
+Branches with unfamiliar divergent heads are preserved. A push can start
+CI configured for every branch.
 
 From separate task checkouts, subtask finish and local land can advance the
 target branch without switching the task checkout. They fast-forward an
@@ -1318,9 +1332,11 @@ subtask with `workflow finish TASK`.
 **Branch cleanup.** `workflow.cleanup_local_branches` and
 `workflow.cleanup_remote_branches` (both off by default) delete the parent's
 and its subtasks' branches after landing, and a subtask's own branch when it
-finishes. A branch is deleted only when its integration is proven — through
-the merged pull request or the local base — and only if it still points where
-expected. A cleanup failure never undoes the merge or Done.
+finishes. Every deletion requires integration proof and an unchanged branch
+head. In local mode a finished subtask's remote head must be included in the
+live published parent or default base. Local landing cleanup uses the live
+published base, and GitHub landing cleanup uses the merged pull request.
+A cleanup failure never undoes the merge or Done.
 If a workspace box cannot reach a filesystem path used by origin, remote
 cleanup reports `skipped`. On the host, run `agent-box workflow land PARENT cleanup`
 for the landed task and its descendants, or `agent-box workflow finish TASK`
@@ -1335,8 +1351,7 @@ for a subtask that just finished.
 | `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
 | `workflow.parallel_tasks` | 3 | Tasks a coordinator works on at once with worktrees on, 1 through 16; advice, never a refusal |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
-| `workflow.auto_push` | on | Publish the parent (GitHub) or the landed base (local) |
-| `workflow.pause_push` | off | Publish and verify unfinished task branches on an explicit pause |
+| `workflow.auto_push` | on | Back up task branches during validation, subtask finish and pause. Publish the accepted base on local landing |
 | `workflow.cleanup_local_branches`, `cleanup_remote_branches` | off | Delete integrated task branches |
 | `workflow.use_tiers` | off | Let task tiers select model lists |
 | `workflow.reserve_percent` | 5 | Skip subscription usage at or below this percentage, 0–99 (global only) |
@@ -1645,16 +1660,16 @@ it switches the clean checkout to origin's default base; it also works from
 the base to retry a partially completed pause, and an occupied base worktree
 requires releasing it first. A task in a managed worktree keeps that worktree
 on its task branch and switches no other checkout; `workflow resume` continues
-there. Other task branches are untouched. Foreign ownership or
-ambiguous/diverged branches require reconciliation.
+there. Other task branches are untouched. Foreign ownership and ambiguous
+branch names require reconciliation.
 
-`workflow.pause_push` defaults **off**, independently of delivery `auto_push`.
-Use `--push` to publish unfinished branches for this pause, or `--no-push` to
-keep them local. Publication uses explicit non-force refs at origin's actual
-push destination and rereads their heads before reporting `remote-verified`.
-Without it, `local-only` does not protect against disk loss or manual deletion.
-An unavailable origin permits only local preservation of existing local refs,
-using the last known default base, and reports that origin was not verified.
+Pause follows `workflow.auto_push`. Use `--push` to require a verified remote
+checkpoint for this pause or `--no-push` to keep the checkpoint local.
+Publication uses exact leases at origin's effective push destination and
+rereads its heads before reporting `remote-verified`. If an automatic backup
+fails, pause warns and reports `local-only` using the existing local refs.
+Remove the retired pause-specific setting from any project overrides and use
+`workflow.auto_push` or the command flags for publication policy.
 
 On failure, inspect the reported current branch, Git refs and tracker journal
 before retrying: a push or comment may have succeeded despite a lost response.
@@ -1663,8 +1678,9 @@ new changes. Normal cleanup still requires integration proof for every ref;
 even an incorrect Done status cannot authorize deleting unmerged commits.
 
 Resume reads live origin and reuses existing local/remote branches, including
-in a fresh clone. It refuses missing work, stale-only tracking refs, diverged
-history and foreign ownership instead of recreating a branch from the base.
+in a fresh clone. A rebased branch can resume when the live head is an earlier
+tip in that branch's local reflog. Resume refuses missing work, stale-only
+tracking refs, unknown or strictly ahead remote heads, and foreign ownership.
 If untracked files block a plain resume, preserve them or use
 `workflow resume TASK --worktree` with worktrees enabled and the task branch free.
 Resume claims the task through the normal begin path. A task deliberately
@@ -1716,5 +1732,6 @@ which records nothing.
   only an independent review or your explicit acceptance of the complete
   implementation can complete the parent; its diff alone is empty.
 - **A branch was already pushed from another machine:** `begin` adopts
-  `origin/ab/<id>-…` instead of starting over, and stops if local and remote
-  disagree.
+  `origin/ab/<id>-…` when no local branch exists. If both branches exist
+  and have diverged, resume requires the live head to be an earlier tip in
+  the local branch's reflog.

@@ -1627,7 +1627,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         child = self.child()
         target = Path(self.begin(child.id)["worktree"]["path"])
         parent, _ = gw.task_worktree(gw.branch_name(self.parent), *gw.worktree_inventory(self.root))
-        command = ("pause", child.id, "--reason", "Interrupted", "--resume-when", "Ready")
+        command = ("pause", child.id, "--reason", "Interrupted", "--resume-when", "Ready", "--no-push")
         with workflow_state.lock(target, "work", operation="delegate worker", work_task=child.id):
             with self.assertRaisesRegex(workflow_state.BusyWorkflowLock, "uncommitted edits"):
                 self.dispatch(*command)

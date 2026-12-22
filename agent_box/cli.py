@@ -341,8 +341,8 @@ def _show_notes(config) -> dict[str, str]:
         "box.tools": _image_note(config),
         "box.browser.enabled": _browser_note(config),
         "box.k3s.enabled": _k3s_note(config),
-        "workflow.auto_push": (" (accepted base after local merge)" if config.workflow.merge_mode == "local"
-                               else " (parent task branch after subtask integration)"),
+        "workflow.auto_push": (" (task backups and accepted local base)" if config.workflow.merge_mode == "local"
+                               else " (task backups and parent publication after subtask integration)"),
     }
     return notes
 

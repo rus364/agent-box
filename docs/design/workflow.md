@@ -81,16 +81,29 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   an integrated child began without commits.
 - Child finish saves acceptance before integration and publication, so
   `workflow finish CHILD` can be retried after a failed Done write; it rechecks
-  the accepted head, base and current review policy. In GitHub mode auto-push
-  publishes the current parent tip containing the accepted child before Done.
+  the accepted head, base and current review policy. With auto-push, finish
+  publishes the parent tip containing the accepted child before Done. GitHub
+  mode with GitHub integration requires publication. The other routes report
+  the backup as advice.
+- In either merge mode, auto-push also backs up the exact task head before
+  validation runs. A missing origin is a quiet skip. An unverified backup is
+  a warning and leaves validation and acceptance evidence independent.
+  Backup pushes can start CI configured for every branch.
+- Subtask inspect, begin and resume report known parent drift in
+  `parent_base_change`, including any conflict paths. The preview uses
+  available Git objects and is advisory for the subtask.
 
 ## Pause and resume
 
 Pause and resume reuse Git namespaces and tracker ownership, with no persisted
 pause-state schema or machine-readable tracker comments. Pause deliberately
 does not change lifecycle: blocking/deferral requires a separate explicit user
-decision. Its optional checkpoint publication freezes the push URL and object
-IDs, uses non-force explicit refs, and verifies live remote heads. A regular
+decision. Checkpoint publication follows auto-push unless overridden. It
+freezes the push URL, sends explicit object IDs with exact leases and verifies
+live remote heads. A branch-specific reflog can prove an earlier tip after
+a rebase. Pause and resume refuse unknown or strictly ahead remote tips as
+checkpoint candidates. A failed automatic backup leaves a local-only pause
+with a warning. Explicit `--push` requires verification. A regular
 checkout returns to the base. A paused managed checkout keeps its branch,
 as it does after cancellation or a crash. Retries read Git and tracker state
 because a checkpoint or journal entry may already exist. Plain resume finds
@@ -707,7 +720,7 @@ records the verdict without provider usage or reviewer wall time.
   both block landing. Inspection reports the local divergence even when
   publication might succeed. Integrate a moved base on the task branch,
   validate and follow the carry or review decision.
-- Publication pushes only the accepted base head to the unique effective
+- Landing publication pushes only the accepted base head to the unique effective
   origin, after checking the live default branch and fast-forward ancestry,
   with force, mirror, tag and submodule side pushes disabled. Unknown or
   diverged remote heads and server rejection stop completion. Afterwards only
@@ -738,8 +751,8 @@ records the verdict without provider usage or reviewer wall time.
 ## GitHub landing
 
 - `workflow pr` and `workflow land` run in the parent checkout, which they
-  find from any checkout of the repository. Publish
-  only the parent branch. One PR represents the complete parent. Commands
+  find from any checkout of the repository. PR publication uses the parent
+  branch. One PR represents the complete parent. Commands
   find it by head branch and base without storing its number. An existing open
   PR is reused and a merged one answers a repeated merge. When a reused branch
   has several merged PRs, the one that merged its current head is used; several
@@ -796,10 +809,11 @@ records the verdict without provider usage or reviewer wall time.
   its ancestors, so squashing the parent does not erase their proof. A missing
   parent ref can recover proof from a unique merged PR in its namespace.
   Cleanup checks every page of open and merged PRs into the base. Local
-  mode needs every head to be an ancestor of the local base. Remote deletion
-  also needs the head in the live published base; an unpublished merge or
-  missing object preserves the remote branch. Done alone is never merge
-  evidence.
+  mode needs every head to be an ancestor of the local integration target.
+  Subtask finish can prove remote inclusion through the live published parent
+  or default base at the same destination. Landing cleanup uses the live
+  published base. An unpublished integration or missing object preserves the
+  remote branch. Done alone is never merge evidence.
 - **Deletion** compares the expected head: `git update-ref --no-deref -d REF
   EXPECTED` locally and an exact `--force-with-lease=REF:EXPECTED` with one
   deletion refspec remotely. The push URL must be unique and unchanged by

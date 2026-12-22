@@ -48,6 +48,21 @@ class DefaultsAreSafeTests(unittest.TestCase):
             config = load_config(Path(tmp) / "missing.json")
             self.assertFalse(config.credentials.github.token)
 
+    def test_retired_pause_setting_leaves_other_saved_workflow_settings_intact(self):
+        """Loading a saved host configuration with the retired option preserves the user's settings."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            original = json.dumps({"version": config_module.VERSION, "workflow": {
+                "pause_push": True, "auto_push": False, "merge_mode": "local", "cleanup_remote_branches": True,
+            }})
+            path.write_text(original)
+            config = load_config(path)
+            self.assertFalse(config.workflow.auto_push)
+            self.assertEqual(config.workflow.merge_mode, "local")
+            self.assertTrue(config.workflow.cleanup_remote_branches)
+            self.assertNotIn("pause_push", config.to_dict()["workflow"])
+            self.assertEqual(path.read_text(), original)
+
     def test_partial_file_does_not_silently_enable_anything(self):
         """Omitting an optional current setting must not enable credential exposure."""
         with tempfile.TemporaryDirectory() as tmp:
