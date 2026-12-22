@@ -42,8 +42,8 @@ def _local_refs(root, prefix):
 
 
 def _remote_refs(root, url, prefix):
-    rows = gw.git(root, "ls-remote", "--symref", url, "HEAD", f"refs/heads/{prefix}*",
-                  timeout=gw.REMOTE_QUERY_TIMEOUT)
+    rows = gw._remote_git(root, "ls-remote", "--symref", url, "HEAD", f"refs/heads/{prefix}*",
+                          url=url, timeout=gw.REMOTE_QUERY_TIMEOUT, failure="Cannot read live origin refs")
     refs, symbols, default, base_head = {}, set(), None, None
     for row in rows.splitlines():
         value, ref = row.split("\t", 1)
@@ -166,8 +166,8 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
                     merged=None, exact=True, preserve_reason=None, allow_published_parent=False):
     """Return independent outcomes, including failures, after a successful Done write.
 
-    A missing ref permits only a no-op; every surviving candidate proves its own
-    inclusion in the base again, whatever the caller already established.
+    Each candidate proves its own integration, even a tracking ref whose
+    remote branch vanished before this attempt.
     """
     enabled = {"local": config.workflow.cleanup_local_branches,
                "remote": config.workflow.cleanup_remote_branches}
@@ -178,10 +178,18 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
     try:
         prefix = gw.branch_prefix(task.id)
         local, names = _local_refs(root, prefix)
+        if branch:
+            names.add(branch)
+        tracking = {}
         remote, symbols, url, published, remote_base = {}, set(), None, None, None
         if enabled["remote"]:
             try:
                 url = gw.push_destination(root)
+                if preserve_reason is None and len(names) == 1:
+                    candidate, = names
+                    snapshot = gw._tracking_snapshot(root, candidate, url, existing_only=True)
+                    if snapshot.get("ref") == f"refs/remotes/origin/{candidate}":
+                        tracking = snapshot
                 remote, symbols, remote_base, published = _remote_refs(root, url, prefix)
                 names.update(remote)
             except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
@@ -205,15 +213,14 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
                     result[kind] = {"status": "error", "reason": "Ambiguous task namespace; " + preserve_reason,
                                     "candidates": candidates}
             return result
-        if branch:
-            names.add(branch)
         if len(names) > 1:
             raise AgentBoxError("Ambiguous task namespace; preserving all candidates: " + ", ".join(sorted(names)))
         branch = next(iter(names), None)
         for kind, refs in (("local", local), ("remote", remote)):
             if result[kind]["status"] == "pending" and branch not in refs:
                 result[kind] = {"status": "absent"}
-        if not any(result[k]["status"] == "pending" for k in enabled):
+        stale_tracking = result["remote"]["status"] == "absent" and "old" in tracking
+        if not stale_tracking and not any(result[k]["status"] == "pending" for k in enabled):
             return result
         if not branch.startswith(prefix):
             raise AgentBoxError("Branch is outside the task namespace")
@@ -227,24 +234,28 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
         _unoccupied(root, branch, base)
         merged_head = merged() if merged is not None else None
         for kind in enabled:
-            if result[kind]["status"] != "pending":
+            tracking_only = kind == "remote" and stale_tracking
+            if not tracking_only and result[kind]["status"] != "pending":
                 continue
             try:
                 ref = f"refs/heads/{branch}"
-                head = local[branch][0] if kind == "local" else remote[branch]
+                if kind == "local":
+                    head = local[branch][0]
+                else:
+                    head = tracking["old"] if tracking_only else remote[branch]
                 if (kind == "local" and local[branch][1]) or (kind == "remote" and ref in symbols):
                     raise AgentBoxError("Preserving symbolic ref")
                 if expected_head is not None and head != expected_head:
                     raise AgentBoxError("Branch head moved since merge; preserving new work")
                 _integrated_head(root, head, base, merged_head, exact=exact)
-                if local_mode and kind == "remote":
-                    if remote_base != default:
+                if kind == "remote" and (local_mode or allow_published_parent):
+                    if local_mode and remote_base != default:
                         raise AgentBoxError(f"Live origin defaults to {remote_base}; local landing targets {default}. "
                                             "Verify the default before retrying remote cleanup")
                     if not gw._is_ancestor(root, head, published):
                         if not allow_published_parent or base == default:
                             raise AgentBoxError("Task head is not proven in the live published origin base; publish the base or fetch missing objects, then retry")
-                        parent = gw._query_origin(root, base, url)
+                        parent = gw._query_origin(root, base, url, failure="Cannot inspect the live published parent")
                         if (parent is None or parent.default_branch != remote_base or parent.branch_symbolic
                                 or not parent.branch_sha or not gw._is_ancestor(root, head, parent.branch_sha)):
                             raise AgentBoxError("Task head is not proven in the live published parent or origin base; "
@@ -252,13 +263,18 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
                 _unoccupied(root, branch, base)
                 if kind == "local":
                     gw.git(root, "update-ref", "--no-deref", "-d", ref, head)
-                else:
+                elif not tracking_only:
                     gw.git(root, *gw._url_push_config_args(root, url), "push", "--no-mirror", "--no-follow-tags",
                            "--recurse-submodules=no", f"--force-with-lease={ref}:{head}",
                            url, f":{ref}", timeout=120)
-                result[kind] = {"status": "deleted", "head": head}
             except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
-                result[kind] = {"status": "error", "reason": str(exc)}
+                if not tracking_only:
+                    result[kind] = {"status": "error", "reason": str(exc)}
+                continue
+            if not tracking_only:
+                result[kind] = {"status": "deleted", "head": head}
+            if kind == "remote" and tracking.get("old") == head:
+                gw._sync_tracking(root, branch, url, None, tracking)
     except Exception as exc:
         # Cleanup cannot undo a successful merge and tracker write, even if an
         # unexpected transport response prevents us from constructing proof.

@@ -498,8 +498,9 @@ class ChildBranchReleaseTests(LandingCase):
         self.assertTrue(self.branch_exists(self.root))
 
     def test_finish_releases_a_published_child_branch_only_where_it_exists(self):
-        """A pushed subtask branch is released on origin too, and only then."""
+        """A pushed subtask branch is released on origin once the published parent contains it."""
         self.config.workflow.merge_mode = "github"
+        self.config.workflow.auto_push = True
         self.config.workflow.cleanup_local_branches = True
         self.config.workflow.cleanup_remote_branches = True
         gw.git(self.root, "push", "origin", "refs/heads/ab/8-child")

@@ -136,7 +136,9 @@ def push_destination(root):
         raise AgentBoxError("Cannot freeze origin destination: unsafe URL or remote alias")
     # Passing an already rewritten URL to Git applies insteadOf once more.
     # Refuse chained rewrites rather than read one repository and mutate another.
-    if git(root, "ls-remote", "--get-url", url) != url:
+    resolved = _remote_git(root, "ls-remote", "--get-url", url, url=url, timeout=REMOTE_QUERY_TIMEOUT,
+                           failure="Cannot resolve origin's push destination")
+    if resolved.strip() != url:
         raise AgentBoxError("Cannot freeze origin destination: chained URL rewrites")
     rules = _run(["git", "config", "--null", "--get-regexp",
                      r"^url\..*\.pushinsteadof$"], cwd=root)
@@ -152,20 +154,45 @@ def push_destination(root):
     return url
 
 
-def _query_origin(cwd: Path, branch: str, remote_url: str) -> RemoteState | None:
-    branch_ref = f'refs/heads/{branch}'
+def _remote_git(root, *args, url, timeout, failure=None):
+    """Return transport output or a short diagnostic safe to report in workflow results."""
     try:
-        result = _run(['git', 'ls-remote', '--symref', remote_url, 'HEAD', branch_ref], cwd=cwd, timeout=REMOTE_QUERY_TIMEOUT)
+        result = _run(["git", *args], cwd=root, timeout=timeout, text=False)
     except subprocess.TimeoutExpired:
+        if failure:
+            raise AgentBoxError(f"{failure}: Git timed out after {timeout}s") from None
         return None
-    if result.returncode != 0:
+    except OSError as exc:
+        if failure:
+            raise AgentBoxError(f"{failure}: Git could not start ({type(exc).__name__})") from None
+        raise
+    if result.returncode == 0:
+        return os.fsdecode(result.stdout)
+    if failure is None:
+        return None
+    # Push reports per-ref rejection reasons on stdout with --porcelain.
+    rejected = [line.rsplit("\t", 1)[-1] for line in os.fsdecode(result.stdout).splitlines() if line.startswith("!\t")]
+    detail = " ".join([*rejected, os.fsdecode(result.stderr)])
+    if ("://" not in url and "@" in url) or any(char.isspace() for char in url):
+        detail = detail.replace(url, "<origin URL>")
+    # Server and proxy messages can contain URLs other than the configured destination.
+    detail = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", "<URL>", detail)
+    reason = " ".join(detail.split())[:240] or f"Git exited with status {result.returncode}"
+    raise AgentBoxError(f"{failure}: {reason}")
+
+
+def _query_origin(cwd: Path, branch: str, remote_url: str, *, failure=None) -> RemoteState | None:
+    branch_ref = f'refs/heads/{branch}'
+    output = _remote_git(cwd, 'ls-remote', '--symref', remote_url, 'HEAD', branch_ref,
+                         url=remote_url, timeout=REMOTE_QUERY_TIMEOUT, failure=failure)
+    if output is None:
         return None
     default_branch: str | None = None
     default_branch_sha: str | None = None
     branch_sha: str | None = None
     branch_exists = False
     branch_symbolic = False
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         if line.startswith('ref:'):
             rest = line[len('ref:'):].strip()
             ref, _, target = rest.rpartition('\t')
@@ -1162,12 +1189,9 @@ def push_task_heads(root, url, branches):
             leases.append(f"--force-with-lease={ref}:{remote_head or ''}")
             refspecs.append(f"{head}:{ref}")
     if refspecs:
-        try:
-            git(root, *_url_push_config_args(root, url), "push", "--no-mirror", "--no-follow-tags",
-                "--recurse-submodules=no", *leases, url, *refspecs, timeout=30)
-        except (AgentBoxError, OSError, subprocess.TimeoutExpired):
-            # Transport errors and timeouts can include the credential-bearing URL.
-            raise AgentBoxError("Origin rejected or did not confirm the task branch push") from None
+        _remote_git(root, *_url_push_config_args(root, url), "push", "--porcelain", "--no-mirror",
+                    "--no-follow-tags", "--recurse-submodules=no", *leases, url, *refspecs,
+                    url=url, timeout=30, failure="Origin rejected or did not confirm the task branch push")
 
 
 def publish_task_branch(root, branch, head):
@@ -1179,11 +1203,8 @@ def publish_task_branch(root, branch, head):
         raise AgentBoxError("Local task branch moved, is symbolic, or is unreadable")
     if branch == tracking_base(root, allow_missing=True):
         raise AgentBoxError("Refusing to back up the recorded default branch")
-    try:
-        url = push_destination(root)
-        state = _query_origin(root, branch, url)
-    except (AgentBoxError, OSError, subprocess.TimeoutExpired):
-        raise AgentBoxError("Cannot inspect the task branch at origin's push destination") from None
+    url = push_destination(root)
+    state = _query_origin(root, branch, url, failure="Cannot inspect the task branch at origin's push destination")
     if state is None:
         raise AgentBoxError("Cannot verify the live origin branch")
     if branch == state.default_branch or state.branch_symbolic:
@@ -1191,10 +1212,10 @@ def publish_task_branch(root, branch, head):
     remote_head = state.branch_sha
     if remote_head == head:
         return {"status": "up-to-date", "head": head}
-    if remote_head and not (_is_ancestor(root, remote_head, head) or branch_had_tip(root, branch, remote_head)):
-        raise AgentBoxError("Preserving origin branch head: it is neither an ancestor nor a recorded local tip")
+    if remote_head and not checkpoint_can_update(root, branch, head, remote_head):
+        raise AgentBoxError("Preserving origin branch head: it is ahead of the local tip or its history is unfamiliar")
     push_task_heads(root, url, [{"branch": branch, "head": head, "remote_head": remote_head}])
-    verified = _query_origin(root, branch, url)
+    verified = _query_origin(root, branch, url, failure="Cannot verify the task branch at origin after pushing")
     if (verified is None or verified.default_branch != state.default_branch
             or verified.branch_symbolic or verified.branch_sha != head):
         raise AgentBoxError("Cannot verify the exact task head at origin after pushing")
@@ -1250,7 +1271,7 @@ def _tracking_target(root, base, url):
     return target
 
 
-def _tracking_snapshot(root, base, url):
+def _tracking_snapshot(root, base, url, *, existing_only=False):
     """Capture the ref before reading origin so a concurrent fetch can win the update."""
     try:
         target = _tracking_target(root, base, url)
@@ -1261,6 +1282,8 @@ def _tracking_snapshot(root, base, url):
                 if len(fields) != 2:
                     raise AgentBoxError("Remote-tracking ref is symbolic")
                 return {"ref": target, "old": fields[1]}
+        if existing_only:
+            return {"status": "skipped", "reason": "No local remote-tracking ref"}
         return {"ref": target, "old": "0" * len(head_sha(root))}
     except AgentBoxError as exc:
         return {"status": "skipped", "reason": str(exc)}
@@ -1275,7 +1298,8 @@ def _update_direct_ref(root, target, head, old, *, reflog=None):
                           env={**os.environ, **ORIGINAL_OBJECTS}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, bufsize=0) as process:
         try:
-            process.stdin.write(f"start\nupdate {target} {head} {old}\nprepare\n".encode())
+            change = f"delete {target} {old}" if head is None else f"update {target} {head} {old}"
+            process.stdin.write(f"start\n{change}\nprepare\n".encode())
             output = b""
             while not output.endswith(b"prepare: ok\n"):
                 if not select.select([process.stdout], [], [], 10)[0]:
@@ -1381,11 +1405,15 @@ def _sync_tracking(root, base, url, head, snapshot):
         return snapshot
     try:
         if _tracking_target(root, base, url) != snapshot["ref"]:
-            raise AgentBoxError("Fetch mapping changed during publication")
+            raise AgentBoxError("Fetch mapping changed during the remote operation")
         target = snapshot["ref"]
         _update_direct_ref(root, target, head, snapshot["old"])
+        if head is None:
+            return {"status": "deleted", "ref": target}
         return {"status": "updated", "ref": target, "head": head}
     except (AgentBoxError, OSError, subprocess.TimeoutExpired):
+        if head is None:
+            return {"status": "failed", "reason": "Local tracking deletion failed or its configuration/ref changed"}
         return {"status": "failed", "reason": "Published successfully; local tracking update failed or its configuration/ref changed"}
 
 

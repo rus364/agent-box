@@ -24,8 +24,8 @@ def owned_tasks(adapter, task):
 def checkpoint_refs(root, url, task_id):
     try:
         return _remote_refs(root, url, gw.branch_prefix(task_id))
-    except (AgentBoxError, OSError, subprocess.TimeoutExpired):
-        raise AgentBoxError("Cannot verify origin checkpoint refs") from None
+    except AgentBoxError as exc:
+        raise AgentBoxError(f"Cannot verify origin checkpoint refs: {exc}") from None
 
 
 def snapshot(root, tasks, *, local_mode=False, local_only=False, advisory=False):
@@ -46,13 +46,13 @@ def snapshot(root, tasks, *, local_mode=False, local_only=False, advisory=False)
             if not url:
                 raise AgentBoxError("No verified origin destination")
             remote, symbols, default, _ = checkpoint_refs(root, url, task.id)
-        except AgentBoxError:
+        except AgentBoxError as exc:
             if not ((local_only or advisory) and local):
                 raise
             remote, symbols = {}, set()
             default = live_base or recorded or gw.tracking_base(root)
             can_publish = False
-            warnings.append(f"Task {task.id}: origin could not be verified; only the local copy is preserved")
+            warnings.append(f"Task {task.id}: origin could not be verified; only the local copy is preserved. {exc}")
         if live_base is not None and live_base != default:
             raise AgentBoxError("Origin's default branch changed during inspection; retry")
         live_base = default

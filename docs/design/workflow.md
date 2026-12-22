@@ -87,7 +87,10 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   the backup as advice.
 - In either merge mode, auto-push also backs up the exact task head before
   validation runs. A missing origin is a quiet skip. An unverified backup is
-  a warning and leaves validation and acceptance evidence independent.
+  a warning and leaves validation and acceptance evidence independent. Backup
+  transport failures report a short Git reason with URLs redacted. Like pause,
+  validation can replace a divergent tip recorded in the branch reflog, and
+  preserves a strictly ahead tip even after a local reset.
   Backup pushes can start CI configured for every branch.
 - Subtask inspect, begin and resume report known parent drift in
   `parent_base_change`, including any conflict paths. The preview uses
@@ -804,21 +807,26 @@ records the verdict without provider usage or reviewer wall time.
 - Unfinished descendants get read-only discovery. It reports `preserved`,
   `absent`, `skipped` or `error` with candidates when available. Hierarchy
   read failures appear in `cleanup.descendants_error`.
-- **Proof.** GitHub mode needs one exact merged PR with merge timestamp and
+- **Proof.** GitHub landing needs one exact merged PR with merge timestamp and
   commit; the parent tip must equal the merged head and descendant heads must be
   its ancestors, so squashing the parent does not erase their proof. A missing
   parent ref can recover proof from a unique merged PR in its namespace.
   Cleanup checks every page of open and merged PRs into the base. Local
-  mode needs every head to be an ancestor of the local integration target.
-  Subtask finish can prove remote inclusion through the live published parent
-  or default base at the same destination. Landing cleanup uses the live
-  published base. An unpublished integration or missing object preserves the
-  remote branch. Done alone is never merge evidence.
+  landing needs every head to be an ancestor of the local integration target
+  and requires the live published base for remote cleanup. Subtask finish in
+  either mode requires the head in the local parent and proves remote inclusion
+  through the live published parent or default base at the same destination.
+  Missing integration evidence preserves the remote branch.
 - **Deletion** compares the expected head: `git update-ref --no-deref -d REF
   EXPECTED` locally and an exact `--force-with-lease=REF:EXPECTED` with one
   deletion refspec remotely. The push URL must be unique and unchanged by
   chained rewrites; tag following, submodule and mirror pushes are disabled for
   that command. Worktree occupancy is rechecked just before deletion.
+  When origin's fetch and push destinations match and its fetch mapping names
+  the matching `refs/remotes/origin/` ref, cleanup removes that ref with a
+  compare-and-swap against the deleted head. If origin already lacks the branch,
+  cleanup applies the same integration proof to the tracking head before
+  deleting it. A moved ref or tracking failure leaves the remote outcome intact.
 
 ## Cloud review in the pull request
 

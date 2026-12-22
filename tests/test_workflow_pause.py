@@ -170,13 +170,11 @@ class PauseTests(WorkflowCase):
 
     def test_push_with_unknown_outcome_can_be_retried_without_overwriting(self):
         """A lost push reply can leave a valid checkpoint; retry reads its real head instead of forcing."""
-        real_git = gw.git
+        push = gw.push_task_heads
         def lost_reply(root, *args, **kwargs):
-            value = real_git(root, *args, **kwargs)
-            if 'push' in args:
-                raise AgentBoxError('lost push reply')
-            return value
-        with patch.object(gw, 'git', side_effect=lost_reply):
+            push(root, *args, **kwargs)
+            raise AgentBoxError('lost push reply')
+        with patch.object(gw, 'push_task_heads', side_effect=lost_reply):
             with self.assertRaisesRegex(AgentBoxError, 'push may have succeeded'):
                 self.stop('--push')
         self.assertEqual(gw.current_branch(self.root), self.branch)
@@ -210,14 +208,12 @@ class PauseTests(WorkflowCase):
 
     def test_remote_checkpoint_must_match_after_a_successful_push(self):
         """A push exit code cannot certify a remote branch that changed before verification."""
-        real_git = gw.git
+        push = gw.push_task_heads
         def moved_remote(root, *args, **kwargs):
-            value = real_git(root, *args, **kwargs)
-            if 'push' in args:
-                real_git(self.origin, 'update-ref', 'refs/heads/' + self.branch,
-                         gw.local_branch_head(self.origin, 'main'))
-            return value
-        with patch.object(gw, 'git', side_effect=moved_remote):
+            push(root, *args, **kwargs)
+            gw.git(self.origin, 'update-ref', 'refs/heads/' + self.branch,
+                   gw.local_branch_head(self.origin, 'main'))
+        with patch.object(gw, 'push_task_heads', side_effect=moved_remote):
             with self.assertRaisesRegex(AgentBoxError, 'checkpoint could not be verified'):
                 self.stop('--push')
         self.assertEqual(gw.current_branch(self.root), self.branch)

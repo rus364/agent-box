@@ -702,7 +702,7 @@ class LocalLandTests(LandingCase):
                     self.dispatch(command)
             query.assert_not_called()
             self.assertEqual(self.dispatch(["validate", "7", "--", "true"])["base_head"], self.saved["base_head"])
-            query.assert_called_once()
+            self.assertEqual(sum(call.args[1] == "HEAD" for call in query.call_args_list), 1)
             query.reset_mock()
             gw.git(self.root, "update-ref", ref, self.saved["base_head"])
             with self.assertRaisesRegex(AgentBoxError, "Invalid refs/remotes/origin/HEAD"):

@@ -841,6 +841,52 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(gw.local_branch_head(self.root, 'unrelated'), self.head)
         self.assertEqual(gw.git(self.root, 'symbolic-ref', tracking), 'refs/heads/unrelated')
 
+    def test_remote_deletion_removes_its_matching_tracking_ref(self):
+        """An explicit URL push must also remove the tracking ref for the deleted head."""
+        self.integrated()
+        tracking = 'refs/remotes/origin/' + self.branch
+        self.assertEqual(gw.git(self.root, 'rev-parse', tracking), self.head)
+        self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
+        self.assertFalse(gw.git(self.root, 'for-each-ref', '--format=%(refname)', tracking))
+
+    def test_already_absent_remote_prunes_tracking_only_with_integration_proof(self):
+        """Retry can clean a stale tracking ref after publication; absence alone proves nothing."""
+        tracking = 'refs/remotes/origin/' + self.branch
+        self.integrated(published=False)
+        gw.git(self.origin, 'update-ref', '-d', self.ref, self.head)
+        self.assertEqual(self.run_cleanup()['remote']['status'], 'absent')
+        self.assertEqual(gw.git(self.root, 'rev-parse', tracking), self.head)
+        gw.git(self.root, 'push', 'origin', 'refs/heads/main')
+        self.assertEqual(self.run_cleanup()['remote']['status'], 'absent')
+        self.assertFalse(gw.git(self.root, 'for-each-ref', '--format=%(refname)', tracking))
+
+    def test_remote_deletion_preserves_tracking_from_a_different_fetch_destination(self):
+        """The origin name alone does not identify which repository supplied the tracking ref."""
+        self.integrated()
+        tracking = 'refs/remotes/origin/' + self.branch
+        gw.git(self.root, 'remote', 'set-url', '--push', 'origin', str(self.origin))
+        gw.git(self.root, 'remote', 'set-url', 'origin', str(self.directory / 'other-origin.git'))
+        self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
+        self.assertEqual(gw.git(self.root, 'rev-parse', tracking), self.head)
+
+    def test_remote_deletion_preserves_a_tracking_ref_that_moves_during_push(self):
+        """The remote lease cannot authorize deleting a newer local tracking value."""
+        self.integrated()
+        tracking = 'refs/remotes/origin/' + self.branch
+        gw.git(self.root, 'commit', '--allow-empty', '-m', 'new tracking tip')
+        moved = gw.head_sha(self.root)
+        real_git = gw.git
+
+        def move_tracking_after_push(root, *args, **kwargs):
+            result = real_git(root, *args, **kwargs)
+            if 'push' in args:
+                real_git(root, 'update-ref', tracking, moved, self.head)
+            return result
+
+        with patch.object(gw, 'git', side_effect=move_tracking_after_push):
+            self.assertEqual(self.run_cleanup()['remote']['status'], 'deleted')
+        self.assertEqual(gw.git(self.root, 'rev-parse', tracking), moved)
+
     def test_expected_merge_head_preserves_refs_that_moved_after_merge(self):
         self.integrated()
         gw.git(self.root, 'commit', '--allow-empty', '-m', 'new work')

@@ -1236,11 +1236,12 @@ fast-forwards. Local mode cannot squash or rebase.
 exact parent or subtask head to the effective origin before validation
 starts. Subtask finish also backs up the integrated parent in local mode
 and in GitHub mode without GitHub integration. The command reports
-`backup`. A failed backup warns and allows the workflow to continue.
-A rebased branch can replace a backup when its local branch reflog proves
-that the live head was an earlier tip. Every update uses an exact lease.
-Branches with unfamiliar divergent heads are preserved. A push can start
-CI configured for every branch.
+`backup`. A failed backup warns and allows the workflow to continue. Git
+transport warnings include a short reason with URLs redacted. A rebased branch
+can replace a divergent backup when its local branch reflog proves that the
+live head was an earlier tip. Every update uses an exact lease. Origin heads
+that are strictly ahead or have unfamiliar histories are preserved. A push
+can start CI configured for every branch.
 
 From separate task checkouts, subtask finish and local land can advance the
 target branch without switching the task checkout. They fast-forward an
@@ -1333,9 +1334,13 @@ subtask with `workflow finish TASK`.
 `workflow.cleanup_remote_branches` (both off by default) delete the parent's
 and its subtasks' branches after landing, and a subtask's own branch when it
 finishes. Every deletion requires integration proof and an unchanged branch
-head. In local mode a finished subtask's remote head must be included in the
+head. In either mode a finished subtask's remote head must be included in the
 live published parent or default base. Local landing cleanup uses the live
 published base, and GitHub landing cleanup uses the merged pull request.
+When origin fetches from the push destination, cleanup also removes the
+matching `refs/remotes/origin/` ref if it still points at the deleted head.
+If the remote branch is already absent, the tracking head needs its own
+integration proof.
 A cleanup failure never undoes the merge or Done.
 If a workspace box cannot reach a filesystem path used by origin, remote
 cleanup reports `skipped`. On the host, run `agent-box workflow land PARENT cleanup`

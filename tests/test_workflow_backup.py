@@ -45,11 +45,11 @@ class TaskBackupTests(LandingCase):
         return self.dispatch(["validate", task.id, "--", sys.executable, "-c", command,
                               str(self.origin), f"refs/heads/{branch}", head, str(exit_code)])
 
-    def reject_task_pushes(self, *, reject_parent_only=False):
+    def reject_task_pushes(self, *, reject_parent_only=False, message=""):
         hook = self.origin / "hooks/pre-receive"
         pattern = "refs/heads/ab/7-parent" if reject_parent_only else "refs/heads/ab/*"
         hook.write_text("#!/bin/sh\nwhile read -r old new ref; do\n"
-                        f"  case \"$ref\" in {pattern}) exit 1;; esac\ndone\n")
+                        f"  case \"$ref\" in {pattern}) echo '{message}' >&2; exit 1;; esac\ndone\n")
         hook.chmod(0o755)
 
     def test_validate_publishes_exact_parent_and_child_before_checks_in_both_modes(self):
@@ -95,6 +95,7 @@ class TaskBackupTests(LandingCase):
         result = self.dispatch(["validate", self.parent.id, "--", "true"])
         self.assertEqual(result["validation"]["exit"], 0)
         self.assertEqual(result["backup"]["status"], "failed")
+        self.assertIn("does not appear to be a git repository", result["backup"]["reason"])
         self.assertTrue(any("backup" in warning for warning in result["warnings"]))
         self.assertNotIn("backup", workflow.read_evidence(self.root, self.parent))
 
@@ -114,6 +115,31 @@ class TaskBackupTests(LandingCase):
             stderr.seek(0)
             self.assertIn("backup", stderr.read())
         self.assertEqual(gw.remote_branches(self.root, "ab/*"), {})
+
+    def test_rejected_backup_reports_a_bounded_reason_without_url_credentials(self):
+        """A bare origin can reject a push and echo a credential-bearing URL in its diagnostic."""
+        self.reject_task_pushes(message="Branch policy rejected https://hook-user:hook-secret@example.invalid/"
+                               "repo?token=query-secret " + "x" * 1000)
+        result = self.dispatch(["validate", self.parent.id, "--", "true"])
+        reason = result["backup"]["reason"]
+        self.assertIn("pre-receive hook declined", reason)
+        self.assertIn("Branch policy rejected", reason)
+        self.assertLess(len(reason), 350)
+        for credential in ("hook-user", "hook-secret", "query-secret"):
+            self.assertNotIn(credential, reason)
+            self.assertNotIn(credential, " ".join(result["warnings"]))
+
+    def test_reset_cannot_roll_back_a_newer_origin_backup(self):
+        """A newer origin tip remains protected even when it appears in this branch's reflog."""
+        branch = self.info["branch"]
+        gw.git(self.root, "commit", "--allow-empty", "-m", "backed-up work")
+        newer = self.validate_at_origin(self.parent)["backup"]["head"]
+        gw.git(self.root, "reset", "--hard", "HEAD^")
+        result = self.dispatch(["validate", self.parent.id, "--", "true"])
+        self.assertEqual(result["validation"]["exit"], 0)
+        self.assertEqual(result["backup"]["status"], "failed")
+        self.assertIn("ahead", result["backup"]["reason"])
+        self.assertEqual(gw.local_branch_head(self.origin, branch), newer)
 
     def test_rebased_own_backup_is_replaced_and_foreign_head_is_preserved(self):
         """Only a former tip of this branch authorizes replacing a divergent backup."""
@@ -199,10 +225,27 @@ class TaskBackupTests(LandingCase):
         """Git transport suffices for an advisory parent backup without GitHub integration."""
         child = self.add_child()
         self.config.workflow.merge_mode = "github"
+        self.config.workflow.cleanup_remote_branches = True
         self.validate_at_origin(child)
         finished = self.dispatch(["finish", child.id])
         self.assertEqual(finished["backup"]["status"], "published")
         self.assertEqual(gw.local_branch_head(self.origin, self.info["branch"]), finished["integrated_head"])
+        self.assertEqual(finished["cleanup"]["remote"]["status"], "deleted")
+
+    def test_github_finish_preserves_remote_child_if_parent_backup_is_rejected(self):
+        """With advisory publication, a local integration alone cannot release the child's remote copy."""
+        child = self.add_child()
+        branch = gw.current_branch(self.root)
+        head = gw.head_sha(self.root)
+        self.config.workflow.merge_mode = "github"
+        self.config.workflow.cleanup_remote_branches = True
+        self.reject_task_pushes(reject_parent_only=True)
+        self.validate_at_origin(child)
+        finished = self.dispatch(["finish", child.id])
+        self.assertEqual(finished["state"], "Done")
+        self.assertEqual(finished["backup"]["status"], "failed")
+        self.assertEqual(finished["cleanup"]["remote"]["status"], "error")
+        self.assertEqual(gw.local_branch_head(self.origin, branch), head)
 
     def test_child_inspect_begin_and_resume_report_conflicting_parent_drift(self):
         """Parent drift adds advice while acceptance and continuation remain against the parent."""
@@ -222,5 +265,5 @@ class TaskBackupTests(LandingCase):
             self.assertEqual(result["integration_target"], self.info["branch"])
             change = result["parent_base_change"]
             self.assertEqual((change["status"], change["base"]), ("diverged", "main"))
-            self.assertEqual(change["preview"]["paths"], ["change.py"])
+            self.assertEqual(change["preview"]["paths"], ["'change.py'"])
             self.assertIn(change["message"], result["warnings"])
