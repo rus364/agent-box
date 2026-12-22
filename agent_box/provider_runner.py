@@ -2097,8 +2097,11 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 if scoped and exc.before_work and (failed.exists() or (private / "tool-called").exists()):
                     exc.stage = "execution"
                 if (reviewer or freehand) and scoped and failed.exists():
-                    # A tool failure stops the chain whatever else ended the run.
-                    exc.category = "denied"
+                    # Cancellation also stops fallback and tells the caller to abandon the round.
+                    if exc.category == "interrupted":
+                        exc.reason = "denied"
+                    else:
+                        exc.category = "denied"
                 if scoped and role == "sync":
                     exc.sync_read_only = sync_read_only()
                     if not exc.sync_read_only or (private / "tracker-read").exists() or any(private.glob("pending-read-*")):

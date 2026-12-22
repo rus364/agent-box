@@ -86,6 +86,17 @@ class ChildFinishTests(LandingCase):
         result = workflow.finish(linked, self.config, self.adapter, "8", binding=BINDING)
         self.assertEqual((result["plan_sync"]["status"], result["plan_sync"]["head"]), ("REQUIRED", self.head))
 
+    def test_done_finish_skips_sync_when_the_parent_does_not_contain_the_validated_child(self):
+        """Done alone cannot identify which child work to sync from the parent."""
+        self.child.state = "Done"
+        self.config.workflow.sync.policy = "always"
+        parent = gw.local_branch_head(self.root, "ab/7-parent")
+        self.assertFalse(gw._is_ancestor(self.root, self.head, parent))
+        result = self.dispatch(["finish", "8"])["plan_sync"]
+        self.assertEqual(result["status"], "SKIPPED")
+        self.assertIn("validated subtask head", result["reason"])
+        self.assertNotIn("head", result)
+
     def begin_ready_child(self, *, snapshot_state=None, resume=False):
         initial = replace(self.child, state=snapshot_state or self.child.state)
         authoritative = self.child

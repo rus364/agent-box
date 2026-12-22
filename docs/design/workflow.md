@@ -799,9 +799,9 @@ records the verdict without provider usage or reviewer wall time.
   Progress checklist lines are not findings. Missing base evidence fails
   the answer. Zero or multiple verdict lines trigger one follow-up referencing
   the original answer and both commits. The reservation prevents duplicate
-  posts while the comment is absent from the listing. A failed post releases
-  the reservation for retry. A timeout keeps it because publication is uncertain.
-  A repair must answer
+  posts while the comment is absent from the listing. Retry only if `gh`
+  could not start or GitHub refused the post with HTTP 4xx. Other failures
+  leave publication uncertain and keep the reservation. A repair must answer
   the same scope after that follow-up.
 - **Codex's answer**: a COMMENTED review bound to the commit with priority
   badges (P0 → CRITICAL … P3 → LOW), otherwise a comment naming the reviewed
@@ -810,11 +810,11 @@ records the verdict without provider usage or reviewer wall time.
   the commit, a head already asked about another base cannot be asked again.
 - Only answers published after the request and naming this commit count.
   After `wait_seconds` of silence, the poll closes the round without charging
-  an attempt or failure and returns an explicit local command. Only the
-  coordinator knows the effective transfer approvals. It reports the switch
-  and runs that command automatically within scope, obtaining consent first
-  for any uncovered transfer. A configured list uses `--managed` and an empty
-  list uses `--native`, both bypassing further PR polling.
+  an attempt or failure. The local command uses `--managed` for a configured
+  list or `--native` for an empty list when the session supports it. Both
+  bypass further PR polling. If neither route is available, the poll names
+  the missing reviewer setting. The coordinator reports the switch and runs
+  the command within scope, obtaining consent first for any uncovered transfer.
 - Live verification on 2026-09-17 read both bots' answers on a throwaway pull
   request and recorded a verdict end to end. The `Reviewed-Base` line was added
   later and has not been observed live; publishing and the timeout are covered

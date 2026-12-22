@@ -14,8 +14,8 @@ from . import git_workflow as gw
 from .branch_cleanup import _merged_head, after_done, merged_identity
 
 
-class GitHubTimeout(AgentBoxError):
-    """An interrupted wait cannot establish whether GitHub accepted a write."""
+class GitHubRefusal(AgentBoxError):
+    """Only a definite refusal makes a paid request safe to repeat."""
 
 
 def gh(root, *args, json_output=False, stdin=None):
@@ -23,11 +23,16 @@ def gh(root, *args, json_output=False, stdin=None):
         result = subprocess.run(["gh", *map(str, args)], cwd=root, capture_output=True,
                                 input=stdin, encoding="utf-8", timeout=90)
     except subprocess.TimeoutExpired:
-        raise GitHubTimeout("GitHub CLI timed out") from None
-    except OSError:
-        raise AgentBoxError("GitHub CLI unavailable") from None
+        raise AgentBoxError("GitHub CLI timed out") from None
+    except OSError as exc:
+        # A pipe error after launch cannot rule out a successful POST.
+        if exc.filename is not None or isinstance(exc, (FileNotFoundError, PermissionError, NotADirectoryError)):
+            raise GitHubRefusal("GitHub CLI unavailable") from None
+        raise AgentBoxError("GitHub CLI communication failed") from None
     if result.returncode:
-        raise AgentBoxError("GitHub command failed: " + result.stderr.strip()[:1500])
+        status = re.search(r"\bHTTP ([0-9]{3})\b", result.stderr)
+        error = GitHubRefusal if status and status[1].startswith("4") else AgentBoxError
+        raise error("GitHub command failed: " + result.stderr.strip()[:1500])
     if json_output:
         try:
             return json.loads(result.stdout)

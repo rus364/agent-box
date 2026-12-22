@@ -563,7 +563,7 @@ class ReviewWorkflowTests(WorkflowCase):
             accepted = self.run_workflow("review", "1", "--result", str(self.report),
                                          "--provider", "codex", "--model", "selected", "--effort", "high")
             self.assertEqual((accepted["verdict"], accepted["reconciliation"]["status"]), ("PASS", "applied"))
-            third = self.run_workflow("review", "1")
+            third = self.run_workflow("review", "1", "--brief", str(self.review_brief))
             self.assertEqual(turn.call_count, 3)
             self.assertEqual(run.call_count, 2)
         self.assertEqual((first["route"]["provider"], third["route"]["provider"]), ("claude", "claude"))
@@ -2091,7 +2091,8 @@ class ReviewWorkflowTests(WorkflowCase):
         usage.assert_called_once_with("claude", no_cache=True)
         run.assert_not_called()
         self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
-        self.assertFalse((workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs").exists())
+        inputs = workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs"
+        self.assertEqual(list(inputs.glob("*")), [])
         self.assertFalse((workflow.WORKFLOW_STATE / "texts").exists())
 
     def test_managed_selection_cannot_review_an_obsolete_head(self):
@@ -2110,7 +2111,7 @@ class ReviewWorkflowTests(WorkflowCase):
         """Local constraints observed before launch neither open a round nor count as failures."""
         for cause in ("unavailable", "unsupported", "busy"):
             with self.subTest(cause=cause), \
-                 patch.object(workflow, "reviewer_handoff") as handoff, \
+                 patch.object(workflow, "bind_delegation_input") as bind, \
                  patch.object(workflow, "run") as provider, \
                  patch.object(provider_runner.shutil, "which", return_value=None if cause == "unavailable" else "cli"):
                 if cause == "unsupported":
@@ -2126,8 +2127,10 @@ class ReviewWorkflowTests(WorkflowCase):
                 else:
                     with self.assertRaisesRegex(AgentBoxError, "Cannot find claude CLI"):
                         self.run_workflow("review", "1", "--managed")
-                handoff.assert_not_called()
+                bind.assert_not_called()
                 provider.assert_not_called()
+                inputs = workflow.WORKFLOW_STATE / workflow_state.family_directory(self.root) / "review-inputs"
+                self.assertEqual(list(inputs.glob("*")), [])
         self.assertFalse(workflow.review_budget_path(self.root, BINDING, self.task).exists())
 
     def test_infrastructure_and_abandoned_native_rounds_preserve_the_answer_streak(self):

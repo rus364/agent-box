@@ -10,6 +10,7 @@ request asks for it now, and the probe answers predate that request form.
 import datetime
 import json
 import shlex
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -141,12 +142,14 @@ class CloudReviewTests(LandingCase):
     def review(self, *flags):
         from agent_box import github_workflow as github
         self.requests = []
+        gh = github.gh
 
         def command(*args, **kwargs):
             # The body file lives in a temporary directory that is gone by the assertion.
             if args[1:3] == ("pr", "comment"):
                 if self.post_error:
-                    raise AgentBoxError(self.post_error)
+                    with patch.object(subprocess, "run", side_effect=[self.post_error]):
+                        return gh(*args, **kwargs)
                 self.requests.append(Path(args[-1]).read_text())
             if args[1] == "api" and "/compare/" in args[2]:
                 return self.live_fork
@@ -556,26 +559,32 @@ class CloudReviewTests(LandingCase):
         opened = self.review()
         self.comments.append(self.request_comment())
         self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."))
-        self.post_error = "comment send failed"
-        with self.assertRaisesRegex(AgentBoxError, "send failed"):
-            self.review()
+        for error in (FileNotFoundError(), subprocess.CompletedProcess("gh", 1, stderr="HTTP 403: Forbidden")):
+            self.post_error = error
+            with self.subTest(error=error), self.assertRaises(AgentBoxError):
+                self.review()
         self.post_error = None
         self.assertEqual(self.review()["round"], opened["round"])
         self.assertIn("exactly one Verdict:", self.published())
         self.review()
         self.assertIsNone(self.published())
 
-    def test_repair_post_timeout_waits_for_a_possibly_accepted_comment(self):
+    def test_uncertain_repair_post_waits_for_a_possibly_accepted_comment(self):
         """A lost acknowledgement is insufficient evidence to republish a paid request."""
-        from agent_box import github_workflow
-        self.review()
-        self.comments.append(self.request_comment())
-        self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."))
-        with patch.object(github_review, "post_comment", side_effect=github_workflow.GitHubTimeout("timeout")), \
-                self.assertRaisesRegex(AgentBoxError, "timeout"):
-            self.review()
-        self.review()
-        self.assertIsNone(self.published())
+        for error in (subprocess.TimeoutExpired("gh", 90), ConnectionResetError(),
+                      subprocess.CompletedProcess("gh", 1, stderr="connection reset by peer"),
+                      subprocess.CompletedProcess("gh", 1, stderr="HTTP 502: Bad Gateway")):
+            with self.subTest(error=error):
+                self.commit_action(f"uses: anthropics/claude-code-action@v1\n# {error}\n")
+                self.review()
+                self.comments.append(self.request_comment())
+                self.answer(CLAUDE_PASS.replace("Verdict: PASS", "All clear."))
+                self.post_error = error
+                with self.assertRaises(AgentBoxError):
+                    self.review()
+                self.post_error = None
+                self.review()
+                self.assertIsNone(self.published())
 
     def test_a_missing_repair_comment_has_its_own_bounded_wait_and_no_second_post(self):
         """An older request must not time out a just-posted repair or make an ambiguous post retryable."""
@@ -792,7 +801,7 @@ class CloudReviewTests(LandingCase):
         settings = self.config.workflow.review
         settings.github_model, settings.wait_seconds = "opus", 1
         self.commit_action("uses: anthropics/claude-code-action@v1\n  claude_args: '--model opus'\n")
-        self.post_error = "fixture comment send failed"
+        self.post_error = subprocess.CompletedProcess("gh", 1, stderr="fixture comment send failed")
         with self.assertRaisesRegex(AgentBoxError, "comment send failed"):
             self.review()
         self.post_error = None
@@ -848,6 +857,16 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(historical["reconciliation"]["status"], "applied")
         self.assertNotIn("stage", historical["final_review"])
         self.assertEqual(historical["review_budget"]["used"], 1)
+
+    def test_approved_parent_needs_no_bot_review_even_under_always_policy(self):
+        """Approval clears the blocker even though the diff still meets the review policy."""
+        with patch("agent_box.github_workflow.completed_pr_fork", return_value=None):
+            self.dispatch(["approve", "7", "--reason", "Accept this exact scope."])
+            inspected = self.dispatch(["inspect", "7"])
+            finished = self.dispatch(["finish", "7"])
+        self.assertTrue(inspected["review"]["human_accepted"])
+        self.assertNotIn("workflow review 7", inspected["next_step"])
+        self.assertEqual(inspected["next_step"], finished["next"])
 
     def test_explicit_staged_approval_does_not_instruct_an_extra_cloud_round(self):
         """The next-step hints agree with exact-scope acceptance before the opening verdict."""
@@ -931,10 +950,26 @@ class CloudReviewTests(LandingCase):
         self.config.workflow.review.wait_seconds = 1
         self.review()
         self.comments.append(self.request_comment(created=when(3600)))
-        expired = self.review()
+        with routing_session("claude"):
+            expired = self.review()
+            local = self.review(*shlex.split(expired["local_command"])[4:])
+        self.assertEqual(local["launch"], "native")
         self.assertEqual(expired["local_command"], "agent-box workflow review 7 --native")
         self.assertNotIn("verdict", expired)
         self.assertNotIn("review", workflow.read_evidence(self.root, self.parent))
+
+    def test_timeout_names_missing_models_when_the_session_cannot_review_natively(self):
+        """An unusable native command would strand the coordinator after a paid bot timeout."""
+        self.config.workflow.review.wait_seconds = 1
+        for session, reason in (("mcode", "MiniMax"), ("codex", "profile"), (None, "CLI")):
+            with self.subTest(session=session), patch.object(workflow, "session_provider", return_value=session):
+                self.review()
+                self.comments[:] = [self.request_comment(created=when(3600))]
+                expired = self.review()
+                self.assertNotIn("local_command", expired)
+                self.assertIn("workflow.review.models", expired["next"])
+                self.assertIn(reason, expired["next"])
+                self.assertNotIn("--native", expired["next"])
 
     def test_a_pinned_model_is_refused_before_anything_is_published(self):
         """Codex cannot pin a model, and a Claude Action pins it in the workflow, not in a comment."""

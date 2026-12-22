@@ -397,7 +397,7 @@ def _require_request_head(root, head, event, request):
 def schedule(root, binding, adapter, config, task, event, *, head=None, recover_head=None):
     """Use the integration result for after-events.
 
-    With the task lock held, a recovered request names the target's head or the merged PR's source head.
+    A later parent tip can contain unrelated work. Recover a subtask only at its validated commit.
     """
     settings = config.workflow.sync
     if reason := _disabled_event_reason(settings, event):
@@ -419,9 +419,9 @@ def schedule(root, binding, adapter, config, task, event, *, head=None, recover_
         prior_status = prior.get("status") if prior else None
         queued = queued_request(root, task, scope)
         if event == "after" and head is None:
-            return {"status": "SKIPPED",
-                    "reason": "Could not resolve the integration target's head or the merged PR's source head "
-                              "for the after request"}
+            source = ("the validated subtask head in its parent" if task.parent else
+                      "the integration target's head or the merged PR's source head")
+            return {"status": "SKIPPED", "reason": f"Could not resolve {source} for the after request"}
         required, reason = decision(root, task, settings, event, source_head=head)
         if not required:
             return {"status": "SKIPPED", "reason": reason}

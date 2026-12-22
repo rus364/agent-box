@@ -232,13 +232,15 @@ class InspectTests(unittest.TestCase):
         self.assertIn("ab-land", self.inspect_readonly()["next_step"])
         self.config.workflow.merge_mode = "github"
         self.assertIn("ab-pr", self.inspect_readonly()["next_step"])
-        # On the cloud route the verdict comes from the pull request, so the
-        # parent is sent through it rather than to a local round it cannot open.
+        # A PASS covers this head on every route; another paid round would add nothing.
         self.config.workflow.review.github_provider = "codex"
+        self.assertNotIn("workflow review 1", self.inspect_readonly()["next_step"])
+        # Without one, the verdict comes from the pull request rather than from
+        # a local round the parent cannot open.
+        workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
         self.assertIn("workflow review 1", self.inspect_readonly()["next_step"])
         self.assertNotIn("--native", self.inspect_readonly()["next_step"])
         self.task.state = "In progress"
-        workflow.save_evidence(self.root, self.task, {"scope": self.scope, "validation": {"exit": 0}})
         self.assertIn("workflow finish 1", self.inspect_readonly()["next_step"])
 
     def test_findings_and_budget_stops_do_not_prompt_an_automatic_repeat(self):

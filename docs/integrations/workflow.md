@@ -61,7 +61,8 @@ Run `validate`, `approve`, `review` (including `--result`), `review-result`,
 in the family.
 They use the requested task's managed checkout and report its path when they
 route there. Native handoffs name it as well. Without a managed checkout,
-`validate` and `review` also find a unique user checkout on the task branch.
+`validate`, `review` and `review-result TASK --reconcile` also find a unique
+user checkout on the task branch.
 Check out that branch before validating or starting a review if no checkout
 holds it. Use the path from `workflow inspect TASK` for direct edits and Git
 commands. Inspect reports the shared
@@ -964,14 +965,17 @@ enabled, the bot's PASS starts the local final stage. Subtasks keep their
 local rounds. Antigravity can coordinate either PR review path or act as a
 local managed reviewer. The cloud bot options are Codex and Claude.
 Claude gets one follow-up comment for missing or repeated verdict lines.
-Poll again after a failed post. A timed-out post may already have reached
-GitHub, so polling waits for it to appear.
+Poll again after a failed post. Polling retries if `gh` could not start or
+GitHub refused the post with HTTP 4xx. Otherwise it waits for the comment
+because GitHub may already have accepted it.
 Codex uses its commit and priority badges.
 After `wait_seconds` (default 3600) without an answer, the poll returns
-`fallback: local` with a `local_command`. If the command includes
-`--author unknown`, supply the authors’ vendors when known. The coordinator reports the switch
-and runs it immediately if the [approval scope](#delegation-approvals) covers
-the local route and fallbacks. Uncovered transfers need consent first.
+`fallback: local` with a `local_command` when available. If the reviewer list
+is empty and native review is unavailable, `next` names the setting to configure.
+Replace `--author unknown` with the authors’ vendors when known.
+The coordinator reports the switch and runs the command immediately if the
+[approval scope](#delegation-approvals) covers the local route and fallbacks.
+Uncovered transfers need consent first.
 A timeout spends no attempt and adds no failure. With `auto` or `local`,
 every round is local.
 

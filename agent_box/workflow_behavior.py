@@ -50,7 +50,8 @@ COORDINATOR_REVIEW = (
     "submit its reply unchanged. With --result the sole pending native round is the default, including staged review. "
     "On quota, timeout, interruption or unavailability use the next configured reviewer immediately. "
     "Only invalid answers count toward the two-failure stop. Ask the user at that stop or on verdict budget exhaustion. "
-    "On PR bot timeout report the switch and run local_command automatically within the approved scope. "
+    "On PR bot timeout, if local_command is present, report the switch and run local_command automatically within the approved scope. "
+    "Otherwise report the missing reviewer setting. "
     "Obtain consent first for uncovered transfers.\n"
 )
 

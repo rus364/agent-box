@@ -1117,6 +1117,28 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), str(self.root))
         self.assertEqual(gw.current_branch(other), "explore")
 
+    def test_printed_reconcile_command_from_main_follows_the_user_task_checkout(self):
+        """A dirty user checkout must not force another review after the caller clears it."""
+        self.dispatch("begin", "7")
+        gw.git(self.root, "switch", "main")
+        target = self.directory / "user-checkout"
+        gw.git(self.root, "worktree", "add", str(target), "ab/7-parent")
+        self.commit(target, "task.txt", "reviewed")
+        draft = target / "draft"
+
+        def reviewer(*args, **kwargs):
+            draft.touch()
+            return answer()
+
+        self.use_managed_reviewer(reviewer)
+        saved = self.dispatch("review", "7", "--managed")
+        self.assertEqual(saved["reconciliation"]["status"], "blocked")
+        draft.unlink()
+        applied = self.dispatch(*shlex.split(saved["next_step"])[2:])
+        self.assertEqual(applied["reconciliation"]["status"], "applied")
+        self.assertEqual(applied["checkout"], str(target))
+        self.assertEqual(applied["review_budget"]["used"], 1)
+
     def test_occupied_task_branch_names_the_checkout_holding_it(self):
         """Git refuses to switch to a branch checked out elsewhere, so the hint must point there instead."""
         self.dispatch("begin", "7")

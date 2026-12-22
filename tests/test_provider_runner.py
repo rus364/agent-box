@@ -2549,14 +2549,13 @@ print(json.dumps(dict(type="turn.completed")))
         for role in ("worker", "scout", "reviewer", "sync"):
             with self.subTest(role=role):
                 self.assertEqual(self.fail_response(b"", code=-signal.SIGTERM, role=role).category, "interrupted")
-        # An earlier scope refusal outranks the interruption, so the chain stops instead of falling back.
+        # An earlier scope refusal outranks an outage, so the chain stops instead of falling back.
         from agent_box import role_tools
         (self.root / "failed").write_text("")
         route = dict(self.route, scope_required=True, assignment={"required_reads": {"pages": ["digest"]}})
         late_quota = json.dumps({"is_error": True, "num_turns": 2, "result": "API Error: 429 Too Many Requests"}).encode()
-        for output, code in ((b"", -signal.SIGTERM), (late_quota, 1)):
-            with self.subTest(code=code), patch.object(role_tools, "server", return_value=({}, self.root / "failed")):
-                self.assertEqual(self.fail_response(output, code=code, route=route).category, "denied")
+        with patch.object(role_tools, "server", return_value=({}, self.root / "failed")):
+            self.assertEqual(self.fail_response(late_quota, code=1, route=route).category, "denied")
 
     def test_claude_text_only_outage_after_activity_allows_only_reviewer_fallback(self):
         """An API error prefix identifies an outage without proving the agent did no work."""
@@ -2895,6 +2894,24 @@ print(json.dumps(dict(result="Verdict: PASS")))
                     child.kill()
                     child.wait()
                     child.stdin.close()
+
+    def test_scoped_reviewer_interruption_preserves_the_tool_denial(self):
+        """A denied tool must still let the caller abandon the cancelled round."""
+        from agent_box import role_tools
+
+        def denied(route, role, private, *args, **kwargs):
+            failed = private / "tool-failed"
+            failed.touch()
+            code = "tool_outside_scope"
+            role_tools._record_diagnostic(failed, tool="save_file", code=code,
+                                          message=role_tools.DIAGNOSTIC_MESSAGES[code])
+            return {}, failed
+
+        with patch.object(role_tools, "server", side_effect=denied):
+            failure = self.fail_response(b"", route=dict(self.route, scope_required=True), code=-signal.SIGTERM)
+        self.assertEqual(failure.category, "interrupted")
+        self.assertEqual(failure.diagnostic["reason"], "denied")
+        self.assertEqual(failure.diagnostic["tool_diagnostics"][0]["code"], "tool_outside_scope")
 
     def test_signal_to_the_runner_stops_its_cli_and_records_an_interruption(self):
         """The CLI runs in its own session: a SIGTERM that only reached the runner

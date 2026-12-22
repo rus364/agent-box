@@ -75,6 +75,39 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 self.assertEqual(workflow.read_review_state(self.root, BINDING, self.task), before)
                 self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
+    def test_mandatory_review_overflow_precedes_candidate_selection(self):
+        """A mandatory handoff that cannot fit on any route must leave the balance turn unused."""
+        self.task.description = "é" * 33000
+        for flags in ((), ("--managed",)):
+            with self.subTest(flags=flags), patch.object(workflow, "candidates", wraps=workflow.candidates) as select:
+                with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED.*including evidence"):
+                    self.run_workflow("review", "1", *flags)
+                select.assert_not_called()
+
+    def test_unsupported_managed_provider_cannot_spend_a_brief_summary(self):
+        """A CLI that cannot start must be refused before the scout receives the notes."""
+        self.review_brief.write_text("x" * 70000)
+        for role in ("worker", "scout", "reviewer"):
+            args = ("review", "1") if role == "reviewer" else ("delegate", "1", "--role", role)
+            failure = provider_runner.ProviderFailure("unsupported version", "unsupported", stage="preflight")
+            with (self.subTest(role=role), patch.object(workflow, "preflight", side_effect=failure),
+                  patch.object(workflow, "run", return_value="Brief summary.") as run):
+                with self.assertRaisesRegex(AgentBoxError, "unsupported version"):
+                    self.run_workflow(*args, "--managed", "--brief", str(self.review_brief))
+                run.assert_not_called()
+
+    def test_oversized_brief_can_still_reach_an_available_worker_fallback(self):
+        """An unavailable opener must not block a summary that a configured backup can use."""
+        self.config.workflow.worker.models.append(candidate("claude", "backup", "high"))
+        self.review_brief.write_text("x" * 70000)
+        missing = provider_runner.ProviderFailure("wrong CLI version", "unavailable", stage="preflight")
+        with (patch.object(workflow, "preflight", side_effect=[missing, None]) as check,
+              patch.object(workflow, "run", side_effect=["Brief summary.", missing, "Done."])):
+            result = self.run_workflow("delegate", "1", "--role", "worker", "--managed", "--brief", str(self.review_brief))
+        self.assertEqual([call.args[0]["model"] for call in check.call_args_list], ["fixture", "backup"])
+        self.assertEqual(result["route"]["model"], "backup")
+        self.assertEqual(result["failures"][0]["category"], "unavailable")
+
     def test_the_reviewed_task_counts_with_the_assignment_instead_of_resetting_its_budget(self):
         """Paging related requirements must not let the inline task text escape the delivery limit."""
         self.task.description = "T" * 2000

@@ -67,6 +67,7 @@ REVIEW_HANDOFF_MAX_BYTES = 32768
 # This fixed bound only stops a round whose mandatory reading alone would crowd out the review.
 REVIEW_READING_MAX_BYTES = 262144
 REVIEW_FAILURE_LIMIT = 2
+PREWORK_RETRY = {"unavailable", "model-unavailable", "authentication", "quota"}
 REVIEW_UNAVAILABLE = {"unavailable", "model-unavailable", "quota", "limit", "timeout"}
 REVIEW_EVIDENCE_FILES = ("descriptor.json", "handoff.txt", "manifest.json", "task.md", "parent.md", "full.diff",
                          "changed-paths.txt", "author-report.md", "recorded-validation.json",
@@ -1779,8 +1780,7 @@ def recorded_step(task, parent, config, saved, blockers, review, *, no_work, mer
             return f"Validate this head with {validate}"
         return f"Ask the user to accept this integrated head before agent-box workflow approve {task.id} --reason TEXT"
     final = final_review_status(config.workflow.review, saved)
-    cloud = (review["required"] and config.workflow.review.policy != "off" and not merged_recovery
-             and cloud_opening_round(config, task, parent, final))
+    cloud = bool(blockers) and not merged_recovery and cloud_opening_round(config, task, parent, final)
     if blockers and pending_round:
         # Relaunching review on any route, including a cloud request after a native
         # fallback, would replace the round already open for this head.
@@ -2333,7 +2333,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 if exc.category == "invalid-report" and exc.stage == "verdict":
                     continue
             # Scope applies to the assignment, even when only a backup needs the tool server.
-            retryable = exc.category in ("unavailable", "model-unavailable", "authentication", "quota")
+            retryable = exc.category in PREWORK_RETRY
             before_work = exc.before_work
             settings_error = (f"Managed {role} failed before work started ({exc.category}). "
                               "Correct the candidate settings before rerunning." if before_work else None)
@@ -2901,7 +2901,7 @@ def check_required_reading(directory, manifest, recorded_directory):
 
 
 def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, delegation, language="", *,
-                     text_settings, text_config=None, focus=None, findings=None):
+                     text_settings, text_config=None, focus=None, findings=None, before_summary=None):
     """Compose the same neutral, complete review input for native and managed runs.
 
     Keep the original evidence/descriptor lifecycle while delivering one canonical
@@ -2920,16 +2920,18 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
         root, task.id, delegation, boundaries, descriptions, brief,
         saved.get("validation"), config=text_config)
     try:
-        return _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language,
-                                        text_settings, text_config)
+        prompt = _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language)
+        prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root,
+                                 before_summary=before_summary)
+        atomic_write_text(evidence_path / "handoff.txt", prompt, 0o400)
+        return prompt
     except BaseException:
         with contextlib.suppress(AgentBoxError, OSError):
             cleanup_input_directory(evidence_path, manifest_sha256=manifest_sha256)
         raise
 
 
-def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language,
-                             text_settings, text_config):
+def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, review_context, language):
     manifest_data = json.loads((evidence_path / "manifest.json").read_bytes())
     reading = manifest_data["required_reading"]
     nav = manifest_data["navigation"]
@@ -3015,12 +3017,10 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
     if len(prompt.encode()) > REVIEW_HANDOFF_MAX_BYTES:
         raise AgentBoxError(
             f"Compact reviewer handoff exceeds {REVIEW_HANDOFF_MAX_BYTES} bytes; shorten repository path metadata")
-    prompt = review_delivery(evidence_path, prompt, text_settings, config=text_config, root=root)
-    atomic_write_text(evidence_path / "handoff.txt", prompt, 0o400)
     return prompt
 
 
-def review_delivery(directory, prompt, settings, *, config=None, root=None):
+def review_delivery(directory, prompt, settings, *, config=None, root=None, before_summary=None):
     """The reviewed task and notes travel with the assignment; related requirements are paged
     required reading, and path and diff evidence is inspected on demand."""
     from .text_delivery import check_size
@@ -3059,8 +3059,12 @@ def review_delivery(directory, prompt, settings, *, config=None, root=None):
         text = raw.decode("utf-8")
         if supplemental:
             from .text_summary import compact
-            text, _ = compact(text, config, root, label="review notes", suggest_cut=True,
-                              budget=settings.text_max_bytes - size - len(header.encode("utf-8")))
+            budget = settings.text_max_bytes - size - len(header.encode("utf-8"))
+            if before_summary:
+                selected, native, _ = before_summary()
+                if not native:
+                    budget -= prompt_overhead([selected, *selected["fallbacks"]])
+            text, _ = compact(text, config, root, label="review notes", suggest_cut=True, budget=budget)
         part = header + text
         size += len(part.encode("utf-8"))
         parts.append(part)
@@ -3399,7 +3403,7 @@ def _recover_integrated_head(root, config, task, result):
                     and saved.get("validation", {}).get("exit") == 0
                     and gw._has_commit(root, head) and gw._is_ancestor(root, head, parent)):
                 return head
-            return parent
+            return None
         if config.workflow.merge_mode == "local":
             target = gw.tracking_base(root, allow_missing=True)
             local = gw.local_branch_head(root, target, required=False) if target else None
@@ -4068,9 +4072,19 @@ def _delegate(args, root, slots, adapter, config, task):
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
         overhead = prompt_overhead([selected, *selected["fallbacks"]])
     from .text_summary import compact
+    budget = config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead
+    if not route and len(brief.encode("utf-8")) > budget:
+        # Check that a delegate can use the summary. Execution still owns fallback and diagnostics.
+        chain = [selected, *selected["fallbacks"]]
+        for candidate in chain:
+            try:
+                preflight(candidate)
+                break
+            except ProviderFailure as exc:
+                if exc.category not in PREWORK_RETRY or candidate is chain[-1]:
+                    raise
     brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
-                                   scout_fds=scout_fds,
-                                   budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead)
+                                   scout_fds=scout_fds, budget=budget)
     prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
     prompt += assignment_scope
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment", suggest_cut=True)
@@ -4201,14 +4215,14 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     tier = config.workflow.effective_tier(task.tier)
     round_id = secrets.token_urlsafe(18)
 
-    def prepare_local_handoff(saved, descriptor):
+    def prepare_local_handoff(saved, descriptor, before_summary=None):
         nonlocal focus
 
         def render(context):
             return reviewer_handoff(root, base, task, parent, tasks, brief, saved, context, round_id,
                                     config.workflow.languages().engineering,
                                     text_settings=config.workflow, text_config=config,
-                                    focus=focus, findings=changes.get("findings"))
+                                    focus=focus, findings=changes.get("findings"), before_summary=before_summary)
 
         try:
             prompt = render(review_context)
@@ -4244,16 +4258,18 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             return {**route, "managed": route["managed"] + " " + shlex.join(retry_options)}
         return route
 
-    def open_native(route, expected, unpinned_profile=None):
+    def open_native(route, expected, unpinned_profile=None, *, prepared=None):
         managed_retry = retry_route(route)["managed"] + " --managed" if expected else None
         # Launch-time selection already holds the execution lock.
         with lock(root, "review", task=task.id) if args.native else contextlib.nullcontext():
-            saved = round_evidence()
-            require_review_budget(task, read_review_budget(root, binding, task, limit))
-            if args.native:
+            if prepared is None:
+                saved = round_evidence()
+                require_review_budget(task, read_review_budget(root, binding, task, limit))
                 prepare(config)
-            descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
-            prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
+                descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
+                prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
+            else:
+                descriptor, prompt, manifest_sha256 = prepared
             try:
                 if expected:
                     descriptor["native"] = {**expected, "managed": managed_retry}
@@ -4329,7 +4345,13 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                  identity, brief, review_context, whole_diff=args.whole_diff, retry=retry)
         if result.get("fallback") == "local":
             # Approval belongs to the coordinator. Explicit local flags prevent another bot poll.
-            _, models = config.workflow.models_for("reviewer", tier)
+            path, models = config.workflow.models_for("reviewer", tier)
+            if not models:
+                limitation = execution(config, "reviewer", tier, task.id).get("native_limitation")
+                if limitation or not session_provider():
+                    result["next"] = (f"Report the timeout. Set {path} for local review. "
+                                      + (limitation or "Cannot detect this session's CLI."))
+                    return result
             command = ["agent-box", "workflow", "review", task.id, "--managed" if models else "--native"]
             if args.whole_diff:
                 command.append("--whole-diff")
@@ -4367,6 +4389,23 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
     package_path = delegation_input_path(root, descriptor)
 
+    @cache
+    def select_reviewer():
+        # Spend one turn after mandatory evidence fits, before any paid brief summary.
+        selected = candidates(config, "reviewer", tier, authors=authors or (), **selection)
+        if not args.managed:
+            route = (final_execution(config, task, final_reviewer) if final_reviewer else
+                     launch_native_route(config, "reviewer", tier, task.id, selected, authors))
+            profile = route["native"].get(selected["provider"]) if route else None
+            if profile and (profile != PROJECT_REVIEWER_PROFILE or (selected["model"], selected["effort"]) in supported_spawns):
+                round_evidence()
+                require_review_budget(task, read_review_budget(root, binding, task, limit))
+                return selected, route, []
+            agent_proxy_environment(config, os.environ)
+        selected, failures = managed_review_route(selected)
+        round_evidence()
+        return selected, None, failures
+
     def completed(value):
         # The runner reports a verdict before its own cleanup, so a later crash cannot lose it.
         nonlocal output
@@ -4377,25 +4416,17 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
 
     try:
         with lock(root, "review", task=task.id) as review_fds:
-            round_evidence()
+            saved = round_evidence()
             prepare(config)
             if args.managed:
                 agent_proxy_environment(config, os.environ)
-            selected = candidates(config, "reviewer", tier, authors=authors or (), **selection)
-            route = None
-            if not args.managed:
-                route = (final_execution(config, task, final_reviewer) if final_reviewer else
-                         launch_native_route(config, "reviewer", tier, task.id, selected, authors))
-            profile = route["native"].get(selected["provider"]) if route else None
-            if profile and (profile != PROJECT_REVIEWER_PROFILE or (selected["model"], selected["effort"]) in supported_spawns):
+            prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor, select_reviewer)
+            selected, route, preflight_failures = select_reviewer()
+            if route:
                 expected = {key: selected[key] for key in ("provider", "model", "effort")}
-                expected["profile"] = profile
-                return open_native(route, expected)
-            if not args.managed:
-                agent_proxy_environment(config, os.environ)
-            selected, preflight_failures = managed_review_route(selected)
-            saved = round_evidence()
-            prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
+                expected["profile"] = route["native"][selected["provider"]]
+                output = open_native(route, expected, prepared=(descriptor, prompt, manifest_sha256))
+                return output
             required_reads = {}
             assignment = {"review_head": saved["head"], "required_reads": required_reads}
             managed_prompt(config.workflow, selected, "reviewer", root, prompt, assignment=assignment)
@@ -4663,8 +4694,9 @@ def _dispatch(args, *, resolved_binding=None):
     invocation = repository_root() if routes_checkout else None
     root = invocation
     read_review_result = args.command == "review-result" and not args.reconcile
-    route_user_checkout = args.command in ("validate", "review") or (
-        args.command == "land" and args.action != "cleanup")
+    route_user_checkout = (args.command in ("validate", "review")
+                           or args.command == "review-result" and args.reconcile
+                           or args.command == "land" and args.action != "cleanup")
     if args.command == "delegate-result" and args.mcode_scout is not None:
         from .mcode_scout import result_checkout
         root = result_checkout(args.mcode_scout, invocation)

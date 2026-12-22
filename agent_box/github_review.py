@@ -449,7 +449,7 @@ def post_comment(root, repo, number, body):
 def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity, brief,
            review_context, repo, number, pr, head, base_head, settings, whole_diff, retry):
     """Open or continue the one round this scope's published request belongs to."""
-    from .github_workflow import GitHubTimeout, fork_mismatch, pr_fork
+    from .github_workflow import GitHubRefusal, fork_mismatch, pr_fork
     from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, end_unanswered_review, evidence,
                            final_review_status, read_review_budget, read_review_state, reserve_review_repair,
                            review_descriptions, review_descriptor, review_evidence_path, review_result, review_update_lock,
@@ -518,10 +518,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                     if reserve_review_repair(root, binding, task, round_id):
                         try:
                             post_comment(root, repo, number, repair)
-                        except GitHubTimeout:
-                            # The accepted comment may not yet be visible in the thread.
-                            raise
-                        except (AgentBoxError, OSError):
+                        except GitHubRefusal:
                             with review_update_lock(root, task):
                                 current = unanswered_review_state(root, binding, task, round_id)
                                 current.pop("pending_repair", None)
