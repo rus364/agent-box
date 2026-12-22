@@ -297,6 +297,14 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("/usage")
             self.assertEqual(thread.call_count, 2)
 
+    def test_usage_that_cannot_start_leaves_the_bot_polling(self):
+        """A failed thread start would otherwise end polling and block every later /usage."""
+        thread = self.usage_threads()
+        thread.return_value.start.side_effect = RuntimeError("can't start new thread")
+        for _ in range(2):
+            self.handle("/usage")
+        self.assertEqual([sent["text"] for sent in self.requests("sendMessage")], [control.USAGE_FAILED] * 2)
+
     def test_usage_is_sent_only_to_the_identity_that_asked(self):
         """Account limits must not reach strangers or a chat configured while providers were answering."""
         thread = self.usage_threads()

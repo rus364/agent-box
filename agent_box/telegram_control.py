@@ -844,7 +844,11 @@ class Bot:
             finally:
                 self.usage_running.release()
 
-        Thread(target=answer, daemon=True).start()
+        try:
+            Thread(target=answer, daemon=True).start()
+        except RuntimeError:  # Out of threads: this command fails, polling must go on.
+            self.usage_running.release()
+            self.say(USAGE_FAILED)
 
     def handle_callback(self, query):
         message, query_id = query.get("message"), query.get("id")
