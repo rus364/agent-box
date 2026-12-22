@@ -481,9 +481,13 @@ class RepositoryGuidanceTests(unittest.TestCase):
         self.assertEqual(gw.git(self.root, "status", "--porcelain", "--", "AGENTS.md"), "")
 
         self.path.write_text("Project rules\n")
+        alternate = self.root / ".git/alternate-index"
+        alternate.write_bytes((self.root / ".git/index").read_bytes())
         gw.git(self.root, "add", "AGENTS.md")
-        self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "current")
-        self.assertEqual(self.path.read_text(), "Project rules\n", "a staged removal belongs to the user")
+        for env in ({}, {"GIT_INDEX_FILE": str(alternate)}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.assertEqual(upgrades.repository_guidance(self.settings, self.root)["status"], "current")
+                self.assertEqual(self.path.read_text(), "Project rules\n", "a staged removal belongs to the user")
 
     def test_detached_task_busy_and_github_launches_leave_guidance_unchanged(self):
         """Only an idle, checked-out local base receives launch-time commits."""

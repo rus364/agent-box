@@ -119,9 +119,11 @@ class SetupScopeTests(unittest.TestCase):
 
         def fail_on_claude(path, *args):
             if path.name == "CLAUDE.md":
-                agents.write_text("Saved after setup\n")
                 raise OSError("No space left on device")
+            rollback = path.read_text() != "Agent rules\n"
             write(path, *args)
+            if not rollback:
+                path.write_text("Saved after setup\n")
 
         with patch.object(repo_binding, "atomic_write_text", side_effect=fail_on_claude):
             with self.assertRaisesRegex(OSError, "No space left"):

@@ -305,7 +305,8 @@ def refresh_guidance(root: Path, *, auto_push):
             return current
         block = block_text(AGENT_RULES, "workflow")
         # An interrupted refresh leaves the index at HEAD. Staged edits are the user's.
-        if match and match[0] == block or gw.git(root, "diff", "--cached", "--name-only", "--", name):
+        if (match and match[0] == block or os.environ.get("GIT_INDEX_FILE")
+                or gw.git(root, "diff", "--cached", "--name-only", "--", name)):
             return current
         repaired = bom + _replace_block(text, match, block)
     if operation := gw.worktree_operation(root):
