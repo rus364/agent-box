@@ -471,15 +471,23 @@ def dispatch(args):
             raise TrackerError("Fix the board lifecycle first: " + "; ".join(
                 f"project {entry['project']}: {', '.join(entry['problems'])}" for entry in broken),
                 "configuration")
+        outcome, deferred = None, None
         if config.workflow.merge_mode == "local":
-            written, outcome = commit_setup(root, binding, workflow_enabled=config.workflow.enabled)
-        elif config.workflow.enabled:
-            written = write_setup(root, binding)
+            from ..project_commit import ProjectCommitDeferred
+
+            try:
+                written, outcome = commit_setup(root, binding, workflow_enabled=config.workflow.enabled)
+            except ProjectCommitDeferred as exc:
+                deferred = str(exc)
+        if outcome is None:
+            if config.workflow.enabled:
+                written = write_setup(root, binding)
+            else:
+                write_binding(root, binding)
+                written = [str(root / BINDING_FILE)]
             outcome = {"commit_on_branch": written}
-        else:
-            write_binding(root, binding)
-            written = [str(root / BINDING_FILE)]
-            outcome = {"commit_on_branch": written}
+            if deferred is not None:
+                outcome["commit_deferred"] = deferred
         note = session_check_note()
         return {"written": written, **outcome, "binding": asdict(binding), "lifecycle": report,
                 **({"note": note} if note else {})}

@@ -1151,7 +1151,7 @@ def switch_branch(root, branch, base, *, resume=False, existing_only=False, work
         if source.startswith("refs/remotes/"):
             source = git(root, "rev-parse", source)
         if prepare_source is not None:
-            source = prepare_source(git(root, "rev-parse", source))
+            source = prepare_source(source)
     if worktree is not None:
         _add_task_worktree(root, worktree, branch, source, tracking=remote and not local)
     elif source is None:

@@ -233,9 +233,13 @@ def verified_block(original: str, name: str, path: Path):
 def update_block(original: str, body: str, name: str, path: Path):
     bom, text = split_instruction_bom(original)
     match = verified_block(text, name, path)
+    return bom + _replace_block(text, match, block_text(body, name))
+
+
+def _replace_block(text, match, replacement):
     if match is None:
-        return bom + block_text(body, name) + "\n" + text
-    return bom + text[:match.start()] + block_text(body, name) + text[match.end():]
+        return replacement + "\n" + text
+    return text[:match.start()] + replacement + text[match.end():]
 
 
 AGENT_RULES = f"""Read the tracked task before work; .agent-box.json binds this repository to its tracker project.
@@ -249,6 +253,25 @@ Tracker comments are a human journal. Branch, base branch, and pull request come
 {COORDINATOR_LANGUAGE}Literal project labels may stay quoted in the project language. Write tracker text in the `language` from `agent-box tracker status`. When null, use the user's language for new tasks and preserve existing tasks' language. Write code comments, docstrings, documentation, commits, PRs and review replies in `configuration.engineering_language` from `agent-box workflow inspect`. Report conflicts with repository language requirements before editing and preserve user-owned instructions.
 Complete subtasks only after validation and integration into the parent branch; complete parents only after merge into the base branch.
 """
+
+
+def guidance_update(root, head, original, path):
+    """A previously committed installed marker means an automatic update would roll guidance back."""
+    from . import git_workflow as gw
+
+    bom, text = split_instruction_bom(original)
+    match = verified_block(text, "workflow", path)
+    block = block_text(AGENT_RULES, "workflow")
+    marker = block.split("\n", 1)[0]
+    if match and match[0].split("\n", 1)[0] != marker:
+        try:
+            seen = gw.git(root, "log", "--full-history", "--no-patch", "--no-show-signature", "--no-textconv",
+                          "--format=%H", "-1", f"-S{marker}", head, "--", path.name)
+        except AgentBoxError as exc:
+            raise AgentBoxError(f"Cannot read {path.name} history: {exc}") from exc
+        if seen:
+            raise AgentBoxError("The project has newer workflow guidance. Update agent-box on this machine")
+    return bom + _replace_block(text, match, block), match is None
 
 
 def refresh_guidance(root: Path, *, auto_push):
@@ -266,7 +289,7 @@ def refresh_guidance(root: Path, *, auto_push):
     if not entry:
         return None
     original = owned.tree_content(root, entry).decode()
-    updated = update_block(original, AGENT_RULES, "workflow", path)
+    updated, restored = guidance_update(root, head, original, path)
     if original == updated:
         return {"status": "current", "path": str(path)}
     if operation := gw.worktree_operation(root):
@@ -291,7 +314,6 @@ def refresh_guidance(root: Path, *, auto_push):
     working = update_block(before[0].decode(), AGENT_RULES, "workflow", path).encode()
     report = owned.commit_project_files(root, branch, head, {name: updated.encode()}, {name: (before, working)},
                                        owned.GUIDANCE_MESSAGE, publish=auto_push and origin)
-    restored = verified_block(split_instruction_bom(original)[1], "workflow", path) is None
     destination = " and published it to origin" if report["published"] else " locally"
     message = f"agent-box committed workflow guidance from the installed package ({report['commit'][:12]}){destination}."
     return {"status": "restored" if restored else "updated", "path": str(path), **report,
@@ -373,8 +395,8 @@ def commit_setup(root: Path, binding: Binding, *, workflow_enabled):
     from .project_config import validate
 
     branch, head = gw.current_branch(root), gw.head_sha(root)
-    if not branch or branch.startswith("ab/") or not head:
-        raise AgentBoxError("Local setup requires a checked-out non-task branch with a committed HEAD")
+    if not head:
+        raise owned.ProjectCommitDeferred("Local setup has no committed HEAD")
     names = (BINDING_FILE, "AGENTS.md", "CLAUDE.md") if workflow_enabled else (BINDING_FILE,)
     originals = {name: owned.snapshot(root / name) for name in names}
     if workflow_enabled:
@@ -403,6 +425,10 @@ def commit_setup(root: Path, binding: Binding, *, workflow_enabled):
         if desired != committed or working != originals[name][0]:
             content[name] = desired
             worktree[name] = originals[name], working
+    if not branch:
+        raise owned.ProjectCommitDeferred("HEAD is detached")
+    if branch.startswith("ab/"):
+        raise owned.ProjectCommitDeferred(f"{branch} is a task branch")
     report = (owned.commit_project_files(root, branch, head, content, worktree, owned.SETUP_MESSAGE)
               if content else {"commit": None, "published": False, "notices": []})
     return [str(path) for path in plan], report

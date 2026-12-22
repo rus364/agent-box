@@ -713,11 +713,17 @@ records the verdict without provider usage or reviewer wall time.
 - A host launch in a local base checkout refreshes tracked `AGENTS.md` from
   its committed version. An isolated index builds the owned change with the
   user's Git identity and a guarded ref transaction advances the local base.
+  When the installed marker appears in reachable `AGENTS.md` history and the
+  current block is intact and differs, the project keeps the newer guidance.
+  A failed history read defers the refresh.
   With `auto_push`, the candidate commit is pushed with a lease on the old base
   and confirmed on origin before advancing the local base. An unreachable or
   different live base defers the refresh. The checkout update preserves unstaged
   project text and leaves other index entries alone. A race after publication
   is reported with the commit to reconcile.
+- Explicit local setup writes its files for a later commit when a Git
+  precondition prevents committing. Managed-block integrity and regular-file
+  checks still apply. A reconciliation error after the ref advances is raised.
 - `land merge` runs in the parent's checkout, which it finds from any checkout
   of the repository. Under the base's family target
   lock it verifies that the local base can fast-forward to the exact accepted
@@ -765,6 +771,9 @@ records the verdict without provider usage or reviewer wall time.
 
 ## GitHub landing
 
+- `workflow begin` applies the same guidance history check when preparing the
+  first commit of a parent branch. A deferred refresh leaves the branch at its
+  original source and adds a warning to the begin result.
 - `workflow pr` and `workflow land` run in the parent checkout, which they
   find from any checkout of the repository. PR publication uses the parent
   branch. One PR represents the complete parent. Commands

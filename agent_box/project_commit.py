@@ -16,6 +16,10 @@ SETUP_MESSAGE = "chore: bind the project to agent-box"
 INDEX_OPTIONS = ("-c", "core.fsmonitor=false", "-c", "core.splitIndex=false")
 
 
+class ProjectCommitDeferred(AgentBoxError):
+    """A Git precondition prevented the commit before any checkout or ref update."""
+
+
 def tree_entry(root, head, name):
     entry = gw.git(root, "ls-tree", "-z", head, "--", name)
     if not entry:
@@ -71,20 +75,23 @@ def _build_commit(root, head, content, modes, message):
     return commit, entries
 
 
-def guidance_start(root, head):
-    """Supply the initial tip before Git creates a GitHub task branch or its checkout."""
-    from .repo_binding import AGENT_RULES, update_block
+def guidance_start(root, source, *, warnings):
+    """Keep branch creation independent of the optional guidance commit."""
+    from .repo_binding import guidance_update
 
     name = "AGENTS.md"
-    entry = tree_entry(root, head, name)
-    if not entry:
-        return head
-    original = tree_content(root, entry)
-    updated = update_block(original.decode(), AGENT_RULES, "workflow", root / name).encode()
-    if updated == original:
-        return head
-    candidate, _ = _build_commit(root, head, {name: updated}, {name: entry[0]}, GUIDANCE_MESSAGE)
-    return candidate
+    head = source
+    try:
+        head = gw.git(root, "rev-parse", source)
+        if entry := tree_entry(root, head, name):
+            original = tree_content(root, entry).decode()
+            updated, _ = guidance_update(root, head, original, root / name)
+            if updated != original:
+                candidate, _ = _build_commit(root, head, {name: updated.encode()}, {name: entry[0]}, GUIDANCE_MESSAGE)
+                return candidate
+    except (AgentBoxError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        warnings.append(f"Workflow guidance refresh deferred: {exc}.")
+    return head
 
 
 def _check_checkout(root, branch, head):
@@ -92,7 +99,7 @@ def _check_checkout(root, branch, head):
     if attached != f"refs/heads/{branch}" or gw.head_sha(root) != head:
         raise AgentBoxError("Git branch or HEAD changed during the project update; retry")
     if operation := gw.worktree_operation(root):
-        raise gw.busy_worktree(root, operation)
+        raise ProjectCommitDeferred(str(gw.busy_worktree(root, operation)))
 
 
 def commit_project_files(root, branch, head, content, worktree, message, *, publish=False):
@@ -101,14 +108,16 @@ def commit_project_files(root, branch, head, content, worktree, message, *, publ
     target = f"refs/heads/{branch}"
     gw.git(root, "check-ref-format", target)
     if os.environ.get("GIT_INDEX_FILE"):
-        raise AgentBoxError("An alternate GIT_INDEX_FILE is active; retry with the checkout's index")
+        raise ProjectCommitDeferred("An alternate GIT_INDEX_FILE is active; retry with the checkout's index")
     _check_checkout(root, branch, head)
     index = Path(gw.git(root, "rev-parse", "--path-format=absolute", "--git-path", "index"))
     lock = index.with_name("index.lock")
     try:
         fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     except FileExistsError:
-        raise AgentBoxError("Git index is locked; retry when the other Git operation finishes") from None
+        raise ProjectCommitDeferred("Git index is locked; retry when the other Git operation finishes") from None
+    except OSError as exc:
+        raise ProjectCommitDeferred(f"Cannot lock the Git index: {exc}") from exc
     installed = published = False
     head_updated = False
     candidate = None
@@ -120,12 +129,16 @@ def commit_project_files(root, branch, head, content, worktree, message, *, publ
                 expected = f"H {entry[0]} {entry[1]} 0\t{name}\0" if entry else ""
                 staged = gw.git(root, *INDEX_OPTIONS, "ls-files", "-v", "--stage", "-z", "--", name)
                 if staged != expected:
-                    raise AgentBoxError(f"Staged changes or special index flags on {name}; retry with its HEAD entry restored")
+                    raise ProjectCommitDeferred(f"Staged changes or special index flags on {name}; "
+                                                "retry with its HEAD entry restored")
                 if not entry and ignored(root, name):
-                    raise AgentBoxError(f"Git ignores {name}; cannot commit the setup files")
+                    raise ProjectCommitDeferred(f"Git ignores {name}; cannot commit the setup files")
                 info = worktree[name][0][1]
                 modes[name] = entry[0] if entry else "100755" if info and info.st_mode & stat.S_IXUSR else "100644"
-            candidate, entries = _build_commit(root, head, content, modes, message)
+            try:
+                candidate, entries = _build_commit(root, head, content, modes, message)
+            except (AgentBoxError, OSError) as exc:
+                raise ProjectCommitDeferred(str(exc)) from exc
             prepared = Path(directory) / "index"
             if index.exists():
                 shutil.copyfile(index, prepared)
@@ -159,10 +172,10 @@ def commit_project_files(root, branch, head, content, worktree, message, *, publ
                 verify_checkout()
                 if gw.push_destination(root) != url:
                     raise AgentBoxError("Origin destination changed during the project update; retry")
-                gw.git(root, *gw._url_push_config_args(root, url), "-c", "core.hooksPath=/dev/null",
-                       "push", "--no-verify", "--no-signed", "--no-force", "--no-mirror",
-                       f"--force-with-lease={target}:{head}", "--", url, f"{candidate}:{target}",
-                       timeout=gw.REMOTE_QUERY_TIMEOUT)
+                gw._remote_git(root, *gw._url_push_config_args(root, url), "-c", "core.hooksPath=/dev/null",
+                               "push", "--porcelain", "--no-verify", "--no-signed", "--no-force", "--no-mirror",
+                               f"--force-with-lease={target}:{head}", "--", url, f"{candidate}:{target}",
+                               url=url, timeout=gw.REMOTE_QUERY_TIMEOUT, failure="Cannot publish the project commit")
                 confirmed = gw._query_origin(root, branch, url)
                 if (confirmed is None or confirmed.default_branch != branch or confirmed.branch_symbolic
                         or confirmed.branch_sha != candidate or confirmed.default_branch_sha != candidate):

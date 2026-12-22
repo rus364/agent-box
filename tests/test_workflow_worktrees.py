@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_box import (
-    git_workflow as gw, migrations, project_config, provider_runner, review_results, role_tools, text_delivery,
+    git_workflow as gw, migrations, project_config, provider_runner, repo_binding, review_results, role_tools, text_delivery,
     workflow, workflow_state,
 )
 from agent_box.config import Config, ScoutConfig, effective_config
@@ -91,6 +91,77 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(workflow.diff_stats(target, "main", self.config.workflow.review), ([], 0))
         self.commit(target, "AGENTS.md", (target / "AGENTS.md").read_text() + "Human edit\n")
         self.assertEqual(workflow.diff_stats(target, "main", self.config.workflow.review)[0], ["AGENTS.md"])
+
+    def test_github_begin_uses_original_source_when_committed_guidance_is_unusable(self):
+        """Content that cannot be safely refreshed must still be usable as the parent branch source."""
+        agents = self.root / "AGENTS.md"
+        block = repo_binding.block_text("Old guidance\n", "workflow").encode()
+        cases = (
+            ("User-edited block", block.replace(b"Old guidance", b"Edited guidance")),
+            ("Malformed", block + block),
+            ("can't decode", b"\xff"),
+            ("non-regular Git entry", None),
+        )
+        for ident, (reason, data) in enumerate(cases, 10):
+            with self.subTest(reason=reason):
+                if data is None:
+                    agents.unlink()
+                    agents.symlink_to("README.md")
+                else:
+                    agents.write_bytes(data)
+                gw.git(self.root, "add", "AGENTS.md")
+                gw.git(self.root, "commit", "-m", "Unusable guidance")
+                gw.git(self.root, "push", "origin", "main")
+                base = gw.head_sha(self.root)
+                task = self.tasks[str(ident)] = Task(str(ident), "1", f"Parent {ident}", state="Ready")
+
+                result = self.begin(task.id)
+
+                self.assertEqual(result["branch_start"]["commit"], base)
+                self.assertEqual(gw.head_sha(self.root), base)
+                self.assertEqual(len(result["warnings"]), 1)
+                self.assertIn(reason, result["warnings"][0])
+
+    def test_github_begin_uses_original_source_without_git_identity_or_after_timeout(self):
+        """An unattended guidance commit may fail while the normal branch creation still succeeds."""
+        base = self.commit(self.root, "AGENTS.md", repo_binding.block_text("Old guidance\n", "workflow"))
+        gw.git(self.root, "push", "origin", "main")
+        gw.git(self.root, "config", "--unset", "user.name")
+        gw.git(self.root, "config", "--unset", "user.email")
+        result = self.dispatch("begin", self.parent.id)
+        self.assertEqual(result["branch_start"]["commit"], base)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("identity", result["warnings"][0].lower())
+
+        gw.git(self.root, "switch", "main")
+        task = self.tasks["10"] = Task("10", "1", "Another parent", state="Ready")
+        run = gw._run
+
+        def timed_out(args, *positional, **kwargs):
+            if args[:2] == ["git", "log"] and args[-1] == "AGENTS.md":
+                raise subprocess.TimeoutExpired(args, 30)
+            return run(args, *positional, **kwargs)
+
+        with patch.object(gw, "_run", side_effect=timed_out):
+            result = self.begin(task.id)
+        self.assertEqual(result["branch_start"]["commit"], base)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("Cannot read AGENTS.md history", result["warnings"][0])
+        self.assertIn("TimeoutExpired", result["warnings"][0])
+        self.assertEqual(gw.head_sha(self.root), base)
+
+    def test_github_begin_with_older_package_keeps_the_newer_source_guidance(self):
+        """Neither a new parent nor its base should acquire a rollback commit from an older runtime."""
+        older = "Previous package\n"
+        self.commit(self.root, "AGENTS.md", repo_binding.block_text(older, "workflow"))
+        base = self.commit(self.root, "AGENTS.md", repo_binding.block_text("New guidance\n", "workflow"))
+        gw.git(self.root, "push", "origin", "main")
+        with patch.object(repo_binding, "AGENT_RULES", older):
+            result = self.begin()
+        self.assertEqual(result["branch_start"]["commit"], base)
+        self.assertEqual(gw.head_sha(self.root), base)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("newer workflow guidance", result["warnings"][0])
 
     def child(self, ident="8", title="Child", *, parent=None):
         parent = self.parent if parent is None else parent

@@ -3339,11 +3339,12 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, config, p
         user = str(adapter.identity()["id"])
         if parent.state != "In progress" or parent.assignees != [user]:
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
+    warnings = [advisory] if advisory else []
     prepare_source = None
     if config is not None and config.workflow.enabled and config.workflow.merge_mode == "github":
         from .project_commit import guidance_start
 
-        prepare_source = partial(guidance_start, root)
+        prepare_source = partial(guidance_start, root, warnings=warnings)
     parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
                                     verified_head=verified_heads.get(branch), worktree=parent_worktree,
                                     preserve_checkout=keep_parent, prepare_source=prepare_source)
@@ -3395,7 +3396,6 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, config, p
             # The known move is reconciled. Later advances of this parent are ordinary progress.
             saved["branch_root"] = parent.id
             save_evidence(root, task, saved)
-    warnings = [advisory] if advisory else []
     if config is not None:
         info["branch"] = branch
         change = task_base_change(root, config, task, parent, info, {"branch": child} if is_child else {})

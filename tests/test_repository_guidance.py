@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -119,6 +120,8 @@ class RepositoryGuidanceTests(unittest.TestCase):
 
     def test_missing_block_is_restored_without_rewriting_binding_or_claude(self):
         """Only AGENTS guidance belongs to this lazy upgrade, not all repository setup."""
+        self.path.write_text(repo_binding.block_text(repo_binding.AGENT_RULES, "workflow"))
+        self.commit_instructions()
         self.path.write_text("User instructions\n")
         self.commit_instructions()
         binding = self.root.joinpath(".agent-box.json").read_bytes()
@@ -127,6 +130,52 @@ class RepositoryGuidanceTests(unittest.TestCase):
         self.assertTrue(self.path.read_text().endswith("User instructions\n"))
         self.assertEqual(self.root.joinpath(".agent-box.json").read_bytes(), binding)
         self.assertFalse(self.root.joinpath("CLAUDE.md").exists())
+
+    def test_older_package_launch_keeps_the_guidance_published_by_a_newer_clone(self):
+        """After both clones see the new base, an older package cannot publish its block again."""
+        older_rules = "Previous package\n"
+        self.path.write_text(repo_binding.block_text(older_rules, "workflow") + "Project rules\n")
+        base = self.commit_instructions()
+        newer = clone(self.tmp.name, "newer")
+        older = clone(self.tmp.name, "older")
+
+        runtime.prepare_repository_guidance(self.settings, Workspace(newer, newer), "codex", [])
+        published = gw.head_sha(newer)
+        self.assertEqual(gw.git(newer, "rev-parse", "HEAD^"), base)
+        gw.git(older, "pull", "--ff-only")
+        index = (older / ".git/index").read_bytes()
+        with patch.object(repo_binding, "AGENT_RULES", older_rules), patch.object(runtime, "warn") as warn:
+            runtime.prepare_repository_guidance(self.settings, Workspace(older, older), "codex", [])
+
+        result = workflow_behavior.describe(self.settings, "coordinator")["startup_guidance"]
+        self.assertEqual(result["status"], "warning")
+        self.assertIn("newer workflow guidance. Update agent-box", result["message"])
+        warn.assert_called_once_with(result["message"])
+        self.assertEqual((older / ".git/index").read_bytes(), index)
+        self.assertEqual((older / "AGENTS.md").read_bytes(), (newer / "AGENTS.md").read_bytes())
+        self.assertEqual(gw.git(older, "status", "--porcelain"), "")
+        self.assertEqual(gw.head_sha(older), published)
+        self.assertEqual(gw.head_sha(origin_path(self.tmp.name)), published)
+
+    def test_failed_history_read_defers_launch_without_publishing(self):
+        """A history error cannot establish that the installed block is safe to commit."""
+        old = repo_binding.block_text("Old rules\n", "workflow")
+        self.path.write_text(old)
+        base = self.commit_instructions()
+        run = gw._run
+
+        def failed_history(args, *positional, **kwargs):
+            if args[:2] == ["git", "log"]:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: history is unavailable")
+            return run(args, *positional, **kwargs)
+
+        with patch.object(gw, "_run", side_effect=failed_history):
+            result = upgrades.repository_guidance(self.settings, self.root)
+        self.assertIn("Cannot read AGENTS.md history", result["message"])
+        self.assertIn("history is unavailable", result["message"])
+        self.assertEqual(gw.head_sha(self.root), base)
+        self.assertEqual(gw.head_sha(origin_path(self.tmp.name)), base)
+        self.assertEqual(self.path.read_text(), old)
 
     def test_edited_malformed_duplicate_and_symlinked_instructions_are_preserved(self):
         """Package updates cannot decide which manually changed instructions to discard."""
@@ -287,9 +336,13 @@ class RepositoryGuidanceTests(unittest.TestCase):
         self.assertIn("live base differs", upgrades.repository_guidance(self.settings, self.root)["message"])
         gw.git(origin, "update-ref", "refs/heads/main", base)
         hook = origin / "hooks/pre-receive"
-        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.write_text("#!/bin/sh\nprintf '%s\\n' 'Rejected by https://fixture-user:fixture-secret@example.invalid/path' >&2\nexit 1\n")
         hook.chmod(0o755)
-        self.assertIn("pre-receive hook declined", upgrades.repository_guidance(self.settings, self.root)["message"])
+        rejection = upgrades.repository_guidance(self.settings, self.root)["message"]
+        self.assertIn("pre-receive hook declined", rejection)
+        self.assertIn("Rejected by <URL>", rejection)
+        self.assertNotIn("fixture-user", rejection)
+        self.assertNotIn("fixture-secret", rejection)
         self.assertEqual(index.read_bytes(), before)
         self.assertEqual(self.path.read_bytes(), b"Original\n")
         self.assertEqual(gw.head_sha(self.root), base)

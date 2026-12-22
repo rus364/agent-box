@@ -1,15 +1,16 @@
 """Refreshing managed instructions must not silently narrow a repository's tracker scope."""
 import json
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_box import completion, git_workflow as gw, project_config
+from agent_box import completion, git_workflow as gw, project_commit, project_config, repo_binding
 from agent_box.config import Config, TrackerConnection
 from agent_box.errors import AgentBoxError
 from agent_box.repo_binding import Binding, block_text, write_setup
 from agent_box.tracker import cli
-from workflow_fixtures import origin_path, repository
+from workflow_fixtures import clone, origin_path, repository
 
 
 class SetupScopeTests(unittest.TestCase):
@@ -95,6 +96,127 @@ class SetupScopeTests(unittest.TestCase):
         self.assertEqual(gw.changed_paths(self.root, base, "HEAD"), [".agent-box.json", "AGENTS.md"])
         self.assertEqual(gw.git(self.root, "status", "--porcelain"), "")
         self.assertEqual(gw.head_sha(origin_path(self.directory)), base)
+
+    def test_local_setup_writes_files_when_git_cannot_commit_them(self):
+        """Git preconditions defer the commit while preserving setup, the index and every ref."""
+        self.config.workflow.merge_mode = "local"
+        origin = origin_path(self.directory)
+        live = gw.head_sha(origin)
+        cases = {
+            "unborn": "no committed HEAD",
+            "detached": "HEAD is detached",
+            "task": "is a task branch",
+            "staged": "Staged changes",
+            "ignored": "Git ignores AGENTS.md",
+            "identity": "identity",
+            "merge": "merge in progress",
+        }
+        for case, reason in cases.items():
+            with self.subTest(case=case):
+                if case == "unborn":
+                    root = Path(self.directory) / case
+                    gw.git(None, "init", "-b", "main", root)
+                    gw.git(root, "remote", "add", "origin", origin)
+                else:
+                    root = clone(self.directory, case)
+                agents, claude = root / "AGENTS.md", root / "CLAUDE.md"
+                agents.write_text("Project rules\n")
+                claude.write_text("Claude rules\n")
+                if case == "detached":
+                    gw.git(root, "switch", "--detach")
+                elif case == "task":
+                    gw.git(root, "switch", "-c", "ab/12-task")
+                elif case == "staged":
+                    gw.git(root, "add", "AGENTS.md")
+                elif case == "ignored":
+                    (root / ".git/info/exclude").write_text("/AGENTS.md\n")
+                elif case == "identity":
+                    gw.git(root, "config", "--unset", "user.name")
+                    gw.git(root, "config", "--unset", "user.email")
+                elif case == "merge":
+                    gw.git(root, "switch", "-c", "side")
+                    gw.git(root, "commit", "--allow-empty", "-m", "Side change")
+                    gw.git(root, "switch", "main")
+                    gw.git(root, "merge", "--no-ff", "--no-commit", "side")
+                head = gw.head_sha(root)
+                refs = gw.git(root, "for-each-ref")
+                index = root / ".git/index"
+                before = index.read_bytes() if index.exists() else None
+
+                with patch.object(cli, "repository_root", return_value=root):
+                    result = self.setup("--apply")
+
+                self.assertEqual(result["commit_on_branch"], result["written"])
+                self.assertIn(reason, result["commit_deferred"])
+                self.assertEqual(Binding.load(root).project, "12")
+                self.assertEqual(agents.read_text(), block_text(repo_binding.AGENT_RULES, "workflow") + "\nProject rules\n")
+                self.assertEqual(claude.read_text(), block_text("@AGENTS.md\n", "instructions") + "\nClaude rules\n")
+                self.assertEqual(gw.head_sha(root), head)
+                self.assertEqual(gw.git(root, "for-each-ref"), refs)
+                self.assertEqual(index.read_bytes() if index.exists() else None, before)
+                self.assertEqual(gw.head_sha(origin), live)
+
+    def test_tracker_only_local_setup_falls_back_to_binding_only(self):
+        """A deferred tracker-only setup must work without creating workflow instructions."""
+        self.config.workflow.merge_mode = "local"
+        self.config.workflow.enabled = False
+        gw.git(self.root, "switch", "--detach")
+
+        result = self.setup("--apply")
+
+        self.assertEqual(result["commit_on_branch"], [str(self.path)])
+        self.assertIn("detached", result["commit_deferred"])
+        self.assertEqual(Binding.load(self.root).project, "12")
+        self.assertFalse((self.root / "AGENTS.md").exists())
+
+    def test_local_setup_fallback_still_refuses_unsafe_instruction_files(self):
+        """A blocked commit gives setup no license to overwrite edits, malformed blocks or links."""
+        self.config.workflow.merge_mode = "local"
+        root = Path(self.directory) / "fresh"
+        gw.git(None, "init", "-b", "main", root)
+        agents = root / "AGENTS.md"
+        malformed = "<!-- BEGIN AGENT-BOX workflow -->\n"
+        edited = block_text("Old\n", "workflow").replace("Old", "User edit")
+        with patch.object(cli, "repository_root", return_value=root):
+            for reason, data in (("Malformed", malformed), ("User-edited", edited)):
+                with self.subTest(reason=reason):
+                    agents.write_text(data)
+                    with self.assertRaisesRegex(AgentBoxError, reason):
+                        self.setup("--apply")
+                    self.assertEqual(agents.read_text(), data)
+                    self.assertFalse((root / ".agent-box.json").exists())
+            agents.unlink()
+            agents.symlink_to("missing.md")
+            with self.assertRaisesRegex(AgentBoxError, "Refusing to replace"):
+                self.setup("--apply")
+            self.assertTrue(agents.is_symlink())
+            self.assertFalse((root / ".agent-box.json").exists())
+
+    def test_local_setup_raises_reconciliation_failure_after_the_ref_advances(self):
+        """Once the commit exists, setup must report partial reconciliation instead of rewriting files."""
+        self.config.workflow.merge_mode = "local"
+        base = gw.head_sha(self.root)
+        with patch.object(project_commit, "write_shared_text", side_effect=OSError("Checkout write failed")):
+            with self.assertRaisesRegex(AgentBoxError, "checkout reconciliation failed: Checkout write failed"):
+                self.setup("--apply")
+        self.assertEqual(gw.git(self.root, "rev-parse", "HEAD^"), base)
+        self.assertFalse(self.path.exists())
+
+    def test_explicit_local_setup_can_reinstall_an_older_guidance_block(self):
+        """The automatic rollback guard must allow an explicit setup to select the installed version."""
+        self.config.workflow.merge_mode = "local"
+        agents = self.root / "AGENTS.md"
+        older = "Old rules\n"
+        for body in (older, "New rules\n"):
+            agents.write_text(block_text(body, "workflow"))
+            gw.git(self.root, "add", "AGENTS.md")
+            gw.git(self.root, "commit", "-m", "Project guidance")
+
+        with patch.object(repo_binding, "AGENT_RULES", older):
+            result = self.setup("--apply")
+
+        self.assertEqual(result["commit"], gw.head_sha(self.root))
+        self.assertEqual(agents.read_text(), block_text(older, "workflow"))
 
     def test_setup_inside_a_session_names_the_settings_it_was_checked_against(self):
         """The host may use another tracker by now, so its next launch can reject this binding."""

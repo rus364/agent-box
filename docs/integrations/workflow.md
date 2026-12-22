@@ -1634,15 +1634,20 @@ pre-refresh local base. With publication off or no origin, the commit stays loca
 
 The launch snapshot carries any commit or deferral under `startup_guidance` in
 `workflow behavior --role coordinator`. Resolve the reported condition and
-relaunch to retry. Staged `AGENTS.md` edits or malformed, edited or symlinked
-guidance defer the refresh. A host launch can start a host or box session. Help,
+relaunch to retry. If the installed block appears in the current commit's history
+and the current block is different and intact, update agent-box before retrying.
+Staged `AGENTS.md` edits or malformed, edited or symlinked guidance defer the
+refresh. A host launch can start a host or box session. Help,
 diagnostics, shell launches and already-running sessions skip the refresh.
 
 In GitHub merge mode, `workflow begin` includes a needed refresh as the first
-commit of a new parent branch. A verified managed-block change alone adds no
-path or line review trigger. `tracker setup --apply` commits setup files locally
-in local mode. In GitHub mode, `ab-setup` requires committing the reported setup
-changes on a branch for a pull request.
+commit of a new parent branch. If the refresh is deferred, begin uses the
+original source and reports the reason in `warnings`. A verified managed-block
+change alone adds no path or line review trigger. `tracker setup --apply` writes
+the installed block explicitly and commits setup files in local mode when Git
+allows it. If the result lists `commit_on_branch`, the coordinator must commit
+those files. Local mode reports the reason under `commit_deferred`. GitHub mode
+uses a branch for a pull request.
 
 Instruction-delivery tests verify which rules are supplied. They do not establish
 that every model always follows them; bounded scenario checks provide separate
