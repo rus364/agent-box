@@ -972,7 +972,16 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                         record.update(status="blocked", changes=["base"], reason=change["message"])
                         save_review_state(root, binding, task, state)
                         return summary_result()
-                    base, _ = review_base(root, config, current_task, parent, info, base)
+                    # An interrupted write of this same round still finishes; a late one
+                    # must not replace the acceptance that already landed.
+                    applied = read_evidence(root, task).get("review", {}).get("round") == record["round"]
+                    try:
+                        base, _ = review_base(root, config, current_task, parent, info, base,
+                                              writing_for=None if applied else tree(adapter, current_task))
+                    except AcceptanceIntegrated as exc:
+                        record.update(status="superseded", changes=["acceptance"], reason=str(exc))
+                        save_review_state(root, binding, task, state)
+                        return summary_result()
                     head, current_scope = receipt_scope(root, base, config.workflow.review, descriptor)
                     if current_scope != descriptor["scope"] or change and change["status"] == "diverged":
                         record.update(status="stale", changes=["head" if head != descriptor["head"] else "base"],
@@ -1586,6 +1595,10 @@ def resolve(root, adapter, task, *, config=None, allow_missing=False, require_re
     return parent, info, {"branch": child}, branch
 
 
+class AcceptanceIntegrated(AgentBoxError):
+    """The accepted head already landed; only its completion is left."""
+
+
 def integrated_step(task, parent):
     if task.id != parent.id:
         return f"Parent already contains this head. Retry agent-box workflow finish {task.id}"
@@ -1635,11 +1648,11 @@ def review_base(root, config, task, parent, info, base, *, writing_for=None):
         return base, False
     if writing_for is not None and previous.get("base_head") == recovered:
         if approved and previous.get("validation", {}).get("exit") == 0:
-            raise AgentBoxError(integrated_step(task, parent))
+            raise AcceptanceIntegrated(integrated_step(task, parent))
         changes = review_changes(root, config, task, writing_for, previous, head=head, fork=recovered)
         if not acceptance_reasons(root, settings, writing_for, {**previous, **changes}, head, recovered,
                                   task_id=task.id):
-            raise AgentBoxError(integrated_step(task, parent))
+            raise AcceptanceIntegrated(integrated_step(task, parent))
     return recovered, approved
 
 
@@ -1877,8 +1890,10 @@ def inspect(root, binding, adapter, task, config, authors=None):
         if path is not None and (ownership == "managed" or config.workflow.worktrees):
             result["worktree"] = worktree_status(path, ownership, task.id)
             if ownership == "managed" and gw.worktree_missing(path):
+                # Resume needs the assignment that a Ready task may not have yet.
+                restart = task.state == "Ready" and not (len(task.assignees) == 1 and task.assignees == parent.assignees)
                 result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(
-                    task.id, path=path, done=task.state == "Done", parent=not task.parent)
+                    task.id, path=path, done=task.state == "Done", parent=not task.parent, restart=restart)
                 return result
             elif path != root and "Done" not in (task.state, parent.state):
                 result["next_step"] = result["worktree"]["continue"]
@@ -1964,7 +1979,7 @@ def inspect_worktrees(root, main, worktrees, task, task_branch, provider):
     return entries
 
 
-def missing_worktree_hint(task_id, *, path=None, done=False, parent=True):
+def missing_worktree_hint(task_id, *, path=None, done=False, parent=True, restart=False):
     ident = shlex.quote(str(task_id))
     if done and path is not None:
         # A Done task cannot resume; only its leftover registration needs cleanup.
@@ -1972,7 +1987,8 @@ def missing_worktree_hint(task_id, *, path=None, done=False, parent=True):
         retry = f"agent-box workflow land {ident} cleanup" if parent else f"agent-box workflow finish {ident}"
         return (f"Task {task_id} is Done and its checkout {shlex.quote(str(path))} is not visible here. "
                 f"From the host, run {retry}; it reports how to release the registration safely")
-    return f"From an accessible checkout on the host, run agent-box workflow resume {ident}"
+    command = f"begin {ident} --resume --worktree" if restart else f"resume {ident}"
+    return f"From an accessible checkout on the host, run agent-box workflow {command}"
 
 
 def worktree_status(path, ownership, task_id):
@@ -3265,6 +3281,17 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
             raise gw.busy_worktree(occupant, operation)
         if occupant is not None and occupant != root:
             raise AgentBoxError(gw.task_branch_hint(root, task_branch))
+    # A parent branch already exists once its first subtask started; that is not
+    # the interrupted-work case --resume is for.
+    keep_parent = preserve_checkout or (bool(paths) and parent_worktree is None)
+    if is_child and existing and parent_worktree is None and not keep_parent:
+        occupant, _ = gw.branch_occupant(root, branch, *gw.worktree_inventory(root))
+        keep_parent = occupant is not None and occupant != root
+    if not paths and not preserve_checkout:
+        parent_ref = gw.base_ref(root, branch if existing else base)
+        child_ref = gw.base_ref(root, task_branch) if is_child and current["branch"] else parent_ref
+        for ref in dict.fromkeys((child_ref,) if keep_parent else (parent_ref, child_ref)):
+            gw.check_switch_files(root, ref)
     for name, path in paths.items():
         if gw.worktree_missing(path):
             gw.recover_missing_worktree(root, path, name,
@@ -3276,12 +3303,6 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, existing_
         user = str(adapter.identity()["id"])
         if parent.state != "In progress" or parent.assignees != [user]:
             raise AgentBoxError("Parent must be In progress and assigned to the current user")
-    # A parent branch already exists once its first subtask started; that is not
-    # the interrupted-work case --resume is for.
-    keep_parent = preserve_checkout or (bool(paths) and parent_worktree is None)
-    if is_child and existing and parent_worktree is None and not keep_parent:
-        occupant, _ = gw.branch_occupant(root, branch, *gw.worktree_inventory(root))
-        keep_parent = occupant is not None and occupant != root
     parent_start = gw.switch_branch(root, branch, base, resume=resume or bool(existing),
                                     existing_only=existing_only, worktree=parent_worktree,
                                     preserve_checkout=keep_parent)

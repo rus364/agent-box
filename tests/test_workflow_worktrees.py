@@ -287,6 +287,34 @@ class ManagedWorktreeTests(unittest.TestCase):
                     if case != "parent behind":
                         self.assertIsNone(gw.task_branch(self.root, self.parent))
 
+    def test_untracked_collisions_refuse_a_child_before_claiming_its_parent(self):
+        """Git would refuse the switch only after the tracker already shows both tasks as started."""
+        child = self.child()
+        branch = gw.branch_name(self.parent)
+        gw.git(self.root, "switch", "-c", branch)
+        (self.root / "folder").mkdir()
+        self.commit(self.root, "folder/tracked.txt", "committed")
+        gw.git(self.root, "switch", "main")
+        for name, ignored in (("folder/tracked.txt", False), ("folder/tracked.txt", True), ("folder", False)):
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("mine")
+            exclude = self.root / ".git/info/exclude"
+            exclude.write_text("tracked.txt\n" if ignored else "")
+            with self.subTest(name=name, ignored=ignored), self.assertRaisesRegex(AgentBoxError, f"overwritten.*{name}"):
+                self.dispatch("begin", child.id, "--resume")
+            self.assertEqual(path.read_text(), "mine")
+            self.adapter.update.assert_not_called()
+            self.adapter.set_state.assert_not_called()
+            self.assertEqual((self.parent.state, gw.current_branch(self.root)), ("Ready", "main"))
+            path.unlink()
+            if name != "folder":
+                path.parent.rmdir()
+        (self.root / "folder").mkdir()
+        (self.root / "folder/draft").write_text("keep")
+        self.assertEqual(self.dispatch("begin", child.id, "--resume")["branch"], gw.branch_name(child))
+        self.assertEqual((self.root / "folder/draft").read_text(), "keep")
+
     def test_unclaimable_child_never_starts_its_ready_parent(self):
         """A blocked, deferred or foreign task cannot justify starting the deliverable."""
         self.config.workflow.worktrees = True
@@ -1896,6 +1924,12 @@ class ManagedWorktreeTests(unittest.TestCase):
         result = self.dispatch("begin", "8", "--resume", "--worktree")
         self.assertEqual(result["worktree"]["path"], checkout)
         self.assertEqual(child.assignees, ["1"])
+        # The same claim restores a checkout that disappeared; resume would refuse the missing owner.
+        child.state, child.assignees = "Ready", []
+        shutil.rmtree(checkout)
+        self.assertIn("workflow begin 8 --resume --worktree", self.dispatch("inspect", child.id)["next_step"])
+        self.assertEqual(self.dispatch("begin", "8", "--resume", "--worktree")["worktree"]["path"], checkout)
+        self.assertTrue(Path(checkout).is_dir())
 
     def test_ready_subtask_with_earlier_work_is_offered_for_inspection_not_a_fresh_start(self):
         """Existing work, local or only on origin, needs inspection before it continues, not a fresh start."""

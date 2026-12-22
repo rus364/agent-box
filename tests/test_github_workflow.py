@@ -275,7 +275,6 @@ class LandingFreshnessTests(LandingCase):
         """GitHub may delete the merged head, so even an idempotent-looking push can undo cleanup."""
         from unittest.mock import patch
         from agent_box import github_workflow as github
-        from agent_box.errors import AgentBoxError
 
         args = ["pr", "7", "--title", "Parent", "--body-file", "/unused"]
         with (patch.object(github.gw, "github_origin", return_value="o/r"),
@@ -286,11 +285,32 @@ class LandingFreshnessTests(LandingCase):
             self.assertEqual(result["state"], "MERGED")
             self.assertIn("workflow land 7 merge", result["next_step"])
             self.assertIn("all", gh.call_args.args)
-            self.merged["headRefOid"] = "f" * 40
-            with self.assertRaisesRegex(AgentBoxError, "not merged"):
-                self.dispatch(args)
             push.assert_not_called()
             self.adapter.set_state.assert_not_called()
+
+    def test_reused_branch_opens_a_new_pr_despite_its_old_merge(self):
+        """The old merge says nothing about a later validated head, so it must not block its PR."""
+        from pathlib import Path
+        from unittest.mock import patch
+        from agent_box import github_workflow as github
+
+        body = Path(self.temporary.name) / "body.md"
+        body.write_text("Accepted parent work.")
+        self.merged["headRefOid"] = "f" * 40
+        commands = []
+
+        def gh(root, *command, **options):
+            commands.append(command[:2])
+            return [self.merged] if command[:2] == ("pr", "list") else None
+
+        with (patch.object(github.gw, "github_origin", return_value="o/r"),
+              patch.object(github.gw, "push_parent") as push,
+              patch.object(github, "gh", side_effect=gh),
+              patch.object(github, "view", side_effect=[self.merged, self.pr])):
+            result = self.dispatch(["pr", "7", "--title", "Parent", "--body-file", str(body)])
+        self.assertEqual(result["state"], "OPEN")
+        push.assert_called_once()
+        self.assertEqual(commands, [("pr", "list"), ("pr", "create")])
 
     def test_linked_worktree_cannot_open_a_second_pr_during_the_first_lookup(self):
         """Publishing a task reserves its PR lookup and create as one operation across worktrees."""

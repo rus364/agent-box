@@ -364,8 +364,10 @@ def _operate(args, root, config, adapter, task, parent, info, saved, tasks, *, b
         if existing and existing["state"] == "MERGED":
             pr = view(root, repo, existing["number"])
             merged_identity(pr, info["branch"], info["base"])
-            _current_head(root, pr)
-            return {**pr, "next_step": f"Already merged. Reconcile with agent-box workflow land {task.id} merge"}
+            if pr["headRefOid"] == gw.head_sha(root):
+                return {**pr, "next_step": f"Already merged. Reconcile with agent-box workflow land {task.id} merge"}
+            # A reused branch: the old merge does not hold this head, which needs its own PR.
+            existing = None
         if task.state != "In review" or saved.get("validation", {}).get("exit") != 0:
             raise AgentBoxError("Finish parent acceptance and validation before opening a PR")
         if any(child.state != "Done" for child in tasks if child.id != task.id):

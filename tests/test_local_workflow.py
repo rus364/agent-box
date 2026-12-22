@@ -195,6 +195,30 @@ class LocalLandTests(LandingCase):
             self.assertEqual(workflow.read_evidence(self.root, self.parent), accepted)
         self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
 
+    def test_late_verdict_cannot_withdraw_the_acceptance_that_already_landed(self):
+        """A round left pending under a human approval may answer between the merge and a retried Done."""
+        review = self.config.workflow.review
+        review.policy, review.models = "always", [candidate("codex", "gpt-review", "high")]
+        install_profiles(self.config)
+        workflow.save_evidence(self.root, self.parent, self.saved)
+        report = Path(self.temporary.name) / "report.md"
+        report.write_text("Verdict: NEEDS_WORK\n\n- [HIGH] change.py:1 — Late finding.\n")
+        with routing_session("codex"):
+            self.dispatch(["review", "7", "--native", "--author", "claude"])
+            self.dispatch(["approve", "7", "--reason", "Accepted without waiting"])
+            self.adapter.set_state.side_effect = AgentBoxError("tracker unavailable")
+            with self.assertRaisesRegex(AgentBoxError, "tracker unavailable"):
+                self.dispatch(["land", "7", "merge"])
+            self.adapter.set_state.side_effect = None
+            accepted = workflow.read_evidence(self.root, self.parent)
+            gw.git(self.root, "switch", self.info["branch"])
+            late = self.dispatch(["review", "7", "--result", str(report), "--provider", "codex", "--model", "gpt-review",
+                                  "--effort", "high"])
+        self.assertEqual((late["verdict"], late["reconciliation"]["status"]), ("NEEDS_WORK", "superseded"))
+        self.assertIn("workflow land 7 merge", late["reconciliation"]["reason"])
+        self.assertEqual(workflow.read_evidence(self.root, self.parent), accepted)
+        self.assertEqual(self.dispatch(["land", "7", "merge"])["state"], "Done")
+
     def test_failed_revalidation_withdraws_success_but_keeps_review(self):
         """A failing rerun on the same commit must close the gate even if a PASS is still current."""
         self.saved["review"] = {"verdict": "PASS"}

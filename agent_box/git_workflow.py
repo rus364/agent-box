@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 from .atomicio import atomic_write_file
 from .errors import AgentBoxError
@@ -1038,6 +1038,26 @@ def check_branch_start(root, branch, *, resume, existing_only=False):
     elif existing_only:
         raise AgentBoxError(f"Existing task branch {branch} disappeared; recover it before resuming")
     return local, remote
+
+
+def check_switch_files(root, target):
+    """Name files, ignored ones included, that git switch would refuse to overwrite, before anything is claimed."""
+    added = git(root, "diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", "HEAD", target).split("\0")
+    tracked = set(git(root, "ls-files", "-z").split("\0"))
+    blocked = set()
+    for name in filter(None, added):
+        for path in (*list(PurePosixPath(name).parents)[-2::-1], PurePosixPath(name)):
+            local = root / path
+            if not os.path.lexists(local):
+                break
+            if not local.is_dir() or local.is_symlink():
+                if str(path) not in tracked:
+                    blocked.add(str(path))
+                break
+    if blocked:
+        names = ", ".join(sorted(blocked)[:5]) + (f" and {len(blocked) - 5} more" if len(blocked) > 5 else "")
+        raise AgentBoxError(f"Files in this checkout would be overwritten by the task branch: {names}. "
+                            "Move them away and retry")
 
 
 def switch_branch(root, branch, base, *, resume=False, existing_only=False, worktree=None, preserve_checkout=False):
