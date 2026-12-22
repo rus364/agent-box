@@ -526,7 +526,7 @@ class UsagePanelTests(unittest.TestCase):
             self.assertFalse(paths.named_usage_cache("command:off").exists())
 
     def test_status_line_queues_expired_scripts_in_both_modes(self):
-        """Cold or expired redraws show placeholders and leave the shell to the refresh worker."""
+        """Without usable output, redraws show placeholders and leave the shell to the refresh worker."""
         self.layout.commands = {
             "command:line": {"name": "Line", "command": "printf 12", "enabled": True},
             "command:multi": {"name": "Multi", "command": "multi fixture", "enabled": True, "output": "multi"},
@@ -556,6 +556,73 @@ class UsagePanelTests(unittest.TestCase):
                     self.assertEqual(statusline.render("{}"), "prompt │ Line 12 │ quota 8")
                     self.refresh.assert_not_called()
         self.assertFalse(paths.named_usage_cache("command:off").exists())
+
+    def test_failed_scripts_keep_the_original_observation_through_retries(self):
+        """Neither a failed refresh nor its cooldown may hide recent output or extend its lifetime."""
+        self.layout.commands["command:balance"] = {"name": "Balance", "command": "printf 12", "enabled": True}
+        self.custom({"id": "builds", "text": "8"}, {"id": "reports", "text": "4"})
+        caches = [paths.named_usage_cache(key) for key in self.layout.commands]
+        original = "Balance 12 │ builds 8 │ reports 4"
+        marked = "Balance ~12 │ builds ~8 │ reports ~4"
+        observed = 1_800_000_000
+
+        def stamp_caches(when):
+            # The filesystem clock is independent of the simulated redraw time.
+            for cache in caches:
+                os.utime(cache, (when, when))
+
+        with (mock.patch.dict(os.environ, {"NO_COLOR": "1"}),
+              mock.patch.object(usage.time, "time", return_value=observed) as clock):
+            self.assertEqual(self.cli("all"), (original, ""))
+            stamp_caches(observed)
+            self.command.return_value = None
+            queued = [mock.call(key, paths.named_usage_cache(key)) for key in self.layout.commands]
+            for age, expected, turn in ((60, original, "Balance 12 │ builds 8"),
+                                        (120, original, "Balance 12 │ reports 4"),
+                                        (600, marked, "Balance ~12 │ builds ~8")):
+                with self.subTest(age=age):
+                    clock.return_value = observed + age
+                    self.command.reset_mock()
+                    self.refresh.reset_mock()
+                    self.assertEqual(statusline.render("{}"), f"prompt │ {expected}")
+                    self.command.assert_not_called()
+                    self.assertCountEqual(self.refresh.call_args_list, queued)
+
+                    line, errors = self.cli("--panel")
+                    stamp_caches(clock.return_value)
+                    self.assertEqual(line, turn)
+                    self.assertIn("Balance: Usage unavailable", errors)
+                    self.assertIn("Custom: Usage unavailable", errors)
+
+                    clock.return_value += 59
+                    self.refresh.reset_mock()
+                    self.assertEqual(statusline.render("{}"), f"prompt │ {expected}")
+                    self.refresh.assert_not_called()
+                    self.assertEqual(self.cli(), (turn, errors))
+                    self.assertEqual(self.command.call_count, 2)
+
+            clock.return_value = observed + 3599
+            self.assertEqual(statusline.render("{}"), f"prompt │ {marked}")
+            clock.return_value = observed + 3600
+            self.assertEqual(statusline.render("{}"), "prompt │ Balance — │ Custom —")
+            self.assertEqual(self.cli("--panel")[0], "Balance — │ Custom —")
+
+    def test_changed_script_cannot_inherit_output_from_a_failed_refresh(self):
+        """A replacement command must start empty even if the previous command has retained values."""
+        self.layout.commands["command:balance"] = {"name": "Balance", "command": "printf 12", "enabled": True}
+        self.custom({"id": "builds", "text": "8"})
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertEqual(self.cli("all"), ("Balance 12 │ builds 8", ""))
+            expired = time.time() - 900
+            for key in self.layout.commands:
+                os.utime(paths.named_usage_cache(key), (expired, expired))
+            self.command.return_value = None
+            self.assertEqual(self.cli("--panel")[0], "Balance ~12 │ builds ~8")
+            for command in self.layout.commands.values():
+                command["command"] += " # changed"
+            self.assertEqual(statusline.render("{}"), "prompt │ Balance — │ Custom —")
+            self.assertEqual(self.cli("--panel")[0], "Balance — │ Custom —")
+            self.assertEqual(statusline.render("{}"), "prompt │ Balance — │ Custom —")
 
     def test_provider_machine_modes_skip_command_collection_and_leave_cursors(self):
         """Disabling both pools suppresses aggregate requests while explicit queries remain available."""
@@ -691,5 +758,5 @@ class UsagePanelTests(unittest.TestCase):
                     labeled = {label: value for _, _, label, _, value in active}
                     diagnostic = " / ".join(f"{label} {labeled.get(label, usage.PLACEHOLDER_USAGE)}"
                                             for _, _, label, _, _ in live)
-                    self.assertEqual(self.cli("agy"), (diagnostic, ""))
+                    self.assertEqual(self.cli("agy"), (diagnostic, f"{error}\n"))
                     self.assertEqual(json.loads(self.cli("agy", "--json")[0]), snapshot)

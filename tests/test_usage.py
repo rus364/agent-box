@@ -80,6 +80,26 @@ class UsageFormattingTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 1)
                 self.assertEqual(dict(os.environ), env)
 
+    def test_plain_provider_failure_reports_the_reason_beside_cached_quota(self):
+        """An explicit read must explain a failed refresh without losing usable stdout or failing the command."""
+        import contextlib
+        import io
+        from agent_box import cli
+
+        now = 1_800_000_000
+        window = {"seconds": 18000, "remaining": 75, "reset_at": now + 600, "models": []}
+        for provider in usage.PROVIDERS:
+            error = f"{provider}: quota request failed"
+            snapshot = {"provider": provider, "fresh": False, "source": "cache", "observed_at": now - 600,
+                        "windows": [window], "error": error}
+            with (self.subTest(provider=provider), mock.patch.object(usage.time, "time", return_value=now),
+                  mock.patch.object(usage, "usage_snapshot", return_value=snapshot),
+                  contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err):
+                cli.usage_command([provider])
+                label = "Gemini " if provider == "agy" else ""
+                self.assertEqual(out.getvalue(), f"{label}~75/— · 10m/—\n")
+                self.assertEqual(err.getvalue(), f"{error}\n")
+
     def test_invalid_cached_window_cannot_block_a_forced_live_lookup(self):
         """Even syntactically valid JSON can exceed the range used for quota arithmetic."""
         import contextlib
@@ -159,8 +179,8 @@ class UsageFormattingTests(unittest.TestCase):
                   mock.patch.object(usage, "http_json", return_value=data)):
                 self.assertEqual(usage.usage_snapshot("codex")["source"], "live")
 
-    def test_cache_only_keeps_current_claude_and_codex_windows_until_cache_ttl(self):
-        """A reset calls for refresh, while a surviving window stays displayable within the original TTL."""
+    def test_cache_only_keeps_current_claude_and_codex_windows_during_refreshes(self):
+        """A dash for a limit observed minutes ago tells less than the limit, but its age must show."""
         now = 1_800_000_000
         claude = {"five_hour": {"utilization": 25, "resets_at": now + 3600},
                   "seven_day": {"utilization": 40, "resets_at": now}}
@@ -182,11 +202,15 @@ class UsageFormattingTests(unittest.TestCase):
                 self.assertEqual(len(partial["windows"]), 1)
                 self.assertEqual(usage.format_snapshot(partial), expected)
 
-                read.return_value = (data, now - 60)
-                expired = usage.usage_snapshot(provider, _cache_only=True)
-                self.assertEqual(expired["windows"], [])
                 self.assertTrue(partial["refresh_cache"])
-                self.assertEqual(partial["refresh_cache"], expired["refresh_cache"])
+                for age, text in ((60, expected), (599, expected), (600, f"~{expected}"),
+                                  (86399, f"~{expected}"), (86400, usage.PLACEHOLDER_USAGE)):
+                    with self.subTest(age=age):
+                        read.return_value = (data, now - age)
+                        old = usage.usage_snapshot(provider, _cache_only=True)
+                        self.assertEqual(usage.format_snapshot(old), text)
+                        self.assertFalse(old.get("fresh", False))
+                        self.assertEqual(old["refresh_cache"], partial["refresh_cache"])
                 http.assert_not_called()
 
     def test_compact_time(self):

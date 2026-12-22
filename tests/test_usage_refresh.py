@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from agent_box import paths, statusline, usage, usage_refresh
+from agent_box import agy, paths, runtime, statusline, usage, usage_refresh
 from agent_box.config import Config, save_config
 from agent_box.external_launch import BASELINE_ENV
 from run_suite import isolated_environment
@@ -164,6 +164,71 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertEqual(observed["source"], "live")
         self.assertEqual(observed["windows"][0]["remaining"], 72)
         self.assertEqual(requests, [("/builtin", "Bearer fixture")] * 2)
+
+    def test_antigravity_refresh_checks_both_pool_switches_and_the_leased_login(self):
+        """Either pool needs the shared quota, but a queued lookup must respect opt-out and account changes."""
+        layout = usage.Layout({})
+        quota = {"gemini-5h": {"remaining_fraction": 0.5, "reset_in_seconds": 3600},
+                 "3p-5h": {"remaining_fraction": 0.25, "reset_in_seconds": 3600}}
+        result = subprocess.CompletedProcess([], 0, json.dumps({"quota": quota}), "")
+        with (
+            mock.patch.dict(os.environ, self.env, clear=True),
+            mock.patch.object(paths, "CONTAINER_AGY_ROOT", self.root / "profile"),
+            mock.patch.object(paths, "AGY_USAGE_CACHE_DIR", self.root / "cache"),
+            mock.patch.object(usage, "configured_usage_layout", return_value=layout),
+            mock.patch.object(runtime, "runtime_config_base", return_value=Config()),
+            mock.patch.object(agy, "in_managed_workspace", return_value=False),
+            mock.patch.object(agy, "executable", return_value="/fixture/agy"),
+            mock.patch.object(subprocess, "run", return_value=result) as run,
+            mock.patch.object(time, "time", return_value=10_000) as clock,
+        ):
+            token = paths.agy_oauth_paths()[0]
+            token.parent.mkdir(parents=True)
+            token.write_text("first login")
+            cache = Path(usage.usage_snapshot("agy", _cache_only=True)["refresh_cache"])
+            self.assertTrue(usage_refresh._refresh("agy", cache, None))
+            run.assert_not_called()
+
+            for pools in (["agy"], ["agy-third-party"], ["agy", "agy-third-party"]):
+                with self.subTest(enabled=pools):
+                    layout.builtins = pools
+                    self.assertTrue(usage_refresh._refresh("agy", cache, None))
+                    current = usage.usage_snapshot("agy", _cache_only=True)
+                    self.assertTrue(current["fresh"])
+                    self.assertEqual(current["observed_at"], clock.return_value)
+                    self.assertCountEqual([w["remaining"] for w in current["windows"]], [50, 25])
+                    self.assertTrue(usage_refresh._refresh("agy", cache, None))
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0], ["/fixture/agy", "usage", "--json"])
+                    run.reset_mock()
+                    clock.return_value += 300
+
+            run.return_value = subprocess.CompletedProcess([], 1, "", "offline")
+            self.assertFalse(usage_refresh._refresh("agy", cache, None))
+            run.assert_called_once()
+            self.assertEqual(usage.usage_snapshot("agy", _cache_only=True)["windows"], current["windows"])
+
+            token.write_text("second login")
+            run.reset_mock()
+            self.assertTrue(usage_refresh._refresh("agy", cache, None))
+            run.assert_not_called()
+            self.assertEqual(usage.usage_snapshot("agy", _cache_only=True)["windows"], [])
+
+    def test_antigravity_retries_a_failed_launch_after_a_minute(self):
+        """Starting a CLI on every retry warrants a longer cooldown than an HTTP request."""
+        for source, delay in (("agy", 60), ("codex", 15)):
+            cache = self.root / f"{source}.json"
+            with (self.subTest(source=source),
+                  mock.patch.object(subprocess, "Popen", side_effect=OSError("cannot spawn")) as launch):
+                usage_refresh.start(source, cache)
+                launch.assert_called_once()
+                failed = paths.usage_refresh_lock(cache).stat().st_mtime
+                with mock.patch.object(time, "time", return_value=failed + delay - 1) as clock:
+                    usage_refresh.start(source, cache)
+                    launch.assert_called_once()
+                    clock.return_value = failed + delay
+                    usage_refresh.start(source, cache)
+                    self.assertEqual(launch.call_count, 2)
 
     def test_native_claude_publication_runs_during_http_401_cooldown(self):
         """A failed passive lookup must leave native quota free to update the cache."""

@@ -526,7 +526,9 @@ including either Antigravity pool, directly from **Usage**. `usage all --json`
 and `usage all --no-cache` collect enabled built-in providers in provider
 snapshot format. `--no-cache` requests live usage. The explicit commands
 `usage claude`, `usage codex`, `usage mcode` and `usage agy` query the chosen
-provider regardless of its display setting. Claude tokens are renewed on
+provider regardless of its display setting. If a lookup fails, these commands
+print the reason to stderr and keep any usable limits on stdout. With
+`--json`, check the snapshot's `error` field. Claude tokens are renewed on
 demand, after expiry or HTTP 401 and at most once per call.
 
 MiniMax usage reads the selected profile's unexpired file login. On the host
@@ -553,13 +555,23 @@ as a regular launch, including a workspace shell’s proxy handoff.
 Plain and JSON output identify Gemini and third-party pools when
 returned. Gemini API-key billing has no subscription quota. In a managed
 workspace box, both billing detection and quota probes use `GEMINI_API_KEY`
-only with an explicit environment grant. A short-lived
-quota cache is tied to the current file-backed login. For other credential
-stores, explicit usage checks the native Google OAuth login before and after
-the request and keeps the result in memory. Status redraws display quota from
-the running process’s native payload or a fresh cache from the current
-file-backed login. They never launch Antigravity to retrieve quota. A pane’s
-payload stays local to that redraw because the pane can outlive a profile login.
+only with an explicit environment grant.
+
+Both pools share one quota lookup. With a file-backed login, the cache is
+specific to the profile and token files. Explicit usage commands can reuse
+that result for 60 seconds by default. With a system credential store,
+agent-box checks the Google OAuth account before and after each successful
+lookup and saves an account fingerprint with the quota. Only status-line
+redraws may display that account's cached limits without checking the login.
+After an account switch, the previous limits can remain visible until the
+next lookup detects the change.
+
+Enabling either pool lets the [status line](#status-line) refresh both
+through `agy usage --json` in the background. Once signed in, you can see
+limits in Claude Code without opening an Antigravity session first. When
+Antigravity supplies quota for its own pane, the redraw uses it directly.
+That quota stays out of the shared cache because a pane can outlive a login
+change.
 
 ### Panel widgets and rotation
 
@@ -618,10 +630,16 @@ usage display. The editor shows tabs as ⇥. Use trusted commands, pass secrets
 through environment variables and keep them out of stdout. Enabled scripts
 may run concurrently, with a five-second timeout and an 8 KiB stdout limit per
 command. Display text is stripped of nonprintable characters and limited to
-40 characters. Results and failures are cached by command fingerprint for
-60 seconds. A failed refresh displays a dash. Status-line redraws queue a
-background refresh for enabled scripts of either output mode when their cache
-is missing or expired. Each script still has five seconds to finish.
+40 characters.
+
+In both output modes, agent-box caches successes and failures for 60 seconds.
+When the cache is missing or expired, a status-line redraw queues the script
+in the background. While a refresh runs or after it fails, the display keeps
+the last successful output. Each value gets a `~` prefix at 10 minutes and
+disappears one hour after the last success. Repeated failures do not extend
+that hour. A changed command or output mode starts with a dash until it
+produces a result. Bare `agent-box usage` and `agent-box usage --panel`
+report failures on stderr even when a value remains visible.
 
 #### Multiple values from one script
 
@@ -670,15 +688,24 @@ footer stays enabled. The version of Antigravity and its terminal layout
 determine where its custom command appears. Antigravity's `/statusline`
 toggle controls visibility.
 
-On a cold redraw, the line shows the prompt, available native quota and
-placeholders for enabled indicators whose cache is missing or expired. Enabled
-Claude, Codex, MiniMax and script refreshes run independently in the background
-when eligible. A later redraw uses each result as soon as it is cached.
-Claude shows each current native quota window and a placeholder for an absent
-or expired window. Native observations are published to the cache in the
-background. Repeated redraws share in-progress refreshes, and failed refreshes
-can retry after a 15-second cooldown. Status-line reads never renew credentials.
-Explicit usage and panel commands still wait for their results.
+A redraw shows the prompt and available native quota immediately. Claude's
+native limits update its cache in the background. When the line uses cached
+limits, it keeps each window visible while a refresh runs or fails. A `~`
+prefix marks observations at least 10 minutes old. A window shows a dash
+when it resets, when its observation reaches 24 hours or when no value is
+available. [Named scripts](#named-script-indicators) have a one-hour limit.
+These display rules leave workflow reserve checks unchanged.
+
+Redraws queue independent background refreshes for enabled indicators and
+share any refresh already in progress. By default, Claude, Codex and MiniMax
+are due after 60 seconds. Antigravity is due after five minutes. A missing
+cache or a window reset can trigger an earlier lookup. After a failed lookup,
+the next redraw can retry after 15 seconds for Claude, Codex and MiniMax,
+or 60 seconds for Antigravity. Scripts cache failures for 60 seconds.
+
+Redraws never wait for a provider CLI or script. Agent-box never renews
+credentials from a status-line read. Explicit usage and panel commands wait
+for their results.
 
 `AGENT_BOX_STATUSLINE=0` leaves status-line settings alone while applying.
 `agent-box uninstall` removes the agent-box line from Claude. In Antigravity,

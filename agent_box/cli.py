@@ -192,13 +192,9 @@ def usage_command(args: list[str]) -> None:
         if "--no-cache" in rest and any(not snapshot["fresh"] for snapshot in snapshots):
             raise SystemExit(1)
         return
-    if provider == "mcode":
-        snapshot = usage_module.usage_snapshot("mcode", allow_refresh=True)
-        print(usage_module.format_snapshot(snapshot))
-        if snapshot.get("error"):
-            print(snapshot["error"], file=sys.stderr)
-    elif provider != "all":
-        print(getattr(usage_module, f"{provider}_usage")())
+    if provider != "all":
+        collect = getattr(usage_module, f"{provider}_usage")
+        print(collect(report=lambda message: print(message, file=sys.stderr)))
     elif positional:
         print(usage_module.join_segments(*usage_module.usage_segments()))
     else:

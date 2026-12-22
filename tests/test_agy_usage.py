@@ -1,4 +1,4 @@
-"""Antigravity quota keeps subscription pools distinct and never refreshes on redraw."""
+"""Antigravity keeps subscription pools distinct without blocking redraws on its CLI."""
 
 import contextlib
 import io
@@ -187,7 +187,7 @@ class AgyUsageTests(unittest.TestCase):
                   mock.patch("agent_box.usage_refresh.start") as refresh,
                   mock.patch.object(usage, "XDG_CACHE_HOME", self.root / "cold-cache")):
                 self.assertEqual(statusline.render("{}"), f"prompt │ {line.replace('Codex fixture', usage.PLACEHOLDER_USAGE)}")
-                self.assertEqual([call.args[0] for call in refresh.call_args_list], ["codex"])
+                self.assertEqual([call.args[0] for call in refresh.call_args_list], ["codex", "agy"])
             self.assertEqual(err.getvalue(), "")
             run.assert_not_called()
         self.assertFalse(self.cache.exists())
@@ -213,18 +213,80 @@ class AgyUsageTests(unittest.TestCase):
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
         self.assertEqual(len(list(self.cache.iterdir())), 1)
 
-    def test_native_store_without_token_files_requires_live_identity_and_never_caches(self):
-        """Only the explicit request can verify a native store that redraw cannot inspect."""
+    def native_account(self, name):
+        return subprocess.CompletedProcess([], 0, f"Signed in as {name}@example.invalid (Google OAuth).\n".encode(), b"")
+
+    def test_native_store_without_token_files_feeds_redraws_from_the_last_verified_lookup(self):
+        """A keyring login left the status line without quota forever. Only a redraw may skip the login check."""
         self.token.unlink()
-        account = subprocess.CompletedProcess([], 0, b"Signed in as agy@example.invalid (Google OAuth).\n", b"")
-        with mock.patch.object(usage.subprocess, "run", side_effect=[account, self.quota_result(), account]) as run:
+        first, second = self.native_account("first"), self.native_account("second")
+        failure = subprocess.CompletedProcess([], 1, "", "backend failed")
+
+        def redraw():
+            with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+                return usage.usage_snapshot("agy", _cache_only=True)["windows"]
+
+        self.assertEqual(redraw(), [])
+        for _ in range(2):
+            with mock.patch.object(usage.subprocess, "run", side_effect=[first, self.quota_result(), first]) as run:
+                self.assertEqual(usage.usage_snapshot("agy")["source"], "live")
+                self.assertEqual([call.args[0][1] for call in run.call_args_list], ["login", "usage", "login"])
+        self.assertEqual(redraw()[0]["remaining"], 50)
+        cache, = self.cache.iterdir()
+        self.assertNotIn("first@", cache.read_text())
+        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("reserve check queried provider")):
+            self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
+        with mock.patch.object(usage.subprocess, "run", side_effect=[first, failure]):
+            self.assertEqual(usage.usage_snapshot("agy")["windows"][0]["remaining"], 50)
+        self.assertEqual(redraw()[0]["remaining"], 50)
+
+        # Another account's quota is withdrawn even when its replacement cannot be read.
+        with mock.patch.object(usage.subprocess, "run", side_effect=[second, failure]):
+            self.assertEqual(usage.usage_snapshot("agy")["windows"], [])
+        self.assertEqual(redraw(), [])
+
+        with mock.patch.object(usage.subprocess, "run", side_effect=[second, self.quota_result(), second]):
             self.assertTrue(usage.usage_snapshot("agy")["fresh"])
-            self.assertEqual([call.args[0][1] for call in run.call_args_list], ["login", "usage", "login"])
         logout = subprocess.CompletedProcess([], 1, b"Sign in first.", b"")
-        for results in ([logout], [account, self.quota_result(), logout]):
-            with mock.patch.object(usage.subprocess, "run", side_effect=results):
-                self.assertEqual(usage.usage_snapshot("agy")["windows"], [])
-        self.assertFalse(self.cache.exists())
+        with mock.patch.object(usage.subprocess, "run", side_effect=[logout]):
+            self.assertIn("Sign in", usage.usage_snapshot("agy")["error"])
+        self.assertEqual(redraw(), [])
+
+    def test_keyring_quota_requires_verification_and_is_withdrawn_on_a_login_change(self):
+        """Only redraws may trust the last login, and only until a lookup detects a switch or logout."""
+        self.token.unlink()
+        first, second = self.native_account("first"), self.native_account("second")
+        signed_out = subprocess.CompletedProcess([], 1, "", "Sign in first.")
+        for event, responses in (("switch", [first, self.quota_result(), second]), ("logout", [first, signed_out])):
+            with self.subTest(event=event):
+                with mock.patch.object(subprocess, "run", side_effect=[first, self.quota_result(), first]):
+                    self.assertTrue(usage.usage_snapshot("agy")["fresh"])
+                with mock.patch.object(agy, "executable", return_value=None):
+                    self.assertEqual(usage.usage_snapshot("agy")["windows"], [])
+                self.assertTrue(usage.usage_snapshot("agy", _cache_only=True)["windows"])
+                with mock.patch.object(subprocess, "run", side_effect=responses):
+                    rejected = usage.usage_snapshot("agy", _background=True)
+                self.assertFalse(rejected["fresh"])
+                self.assertEqual(rejected["windows"], [])
+                self.assertEqual(usage.usage_snapshot("agy", _cache_only=True)["windows"], [])
+
+    def test_redraw_requests_a_background_lookup_at_most_every_five_minutes(self):
+        """Each lookup starts the Antigravity CLI, so redraws show the cache between spaced refreshes."""
+        with (mock.patch.object(usage.time, "time", return_value=1000),
+              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result())):
+            usage.usage_snapshot("agy")
+        with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
+            for now, refresh, text in ((1061, False, "50/— · 8m/—"), (1299, False, "50/— · 5m/—"),
+                                       (1300, True, "50/— · 5m/—"), (1601, True, "")):
+                with self.subTest(now=now), mock.patch.object(usage.time, "time", return_value=now):
+                    snapshot = usage.usage_snapshot("agy", _cache_only=True)
+                    self.assertEqual("refresh_cache" in snapshot, refresh)
+                    self.assertEqual(usage.format_snapshot(snapshot),
+                                     f"Gemini {text}" if text else usage.PLACEHOLDER_USAGE)
+        with (mock.patch.object(usage.time, "time", return_value=1300),
+              mock.patch.object(usage.subprocess, "run", return_value=self.quota_result()) as run):
+            self.assertEqual(usage.usage_snapshot("agy", _background=True)["source"], "live")
+            run.assert_called_once()
 
     def test_live_usage_probes_require_a_grant_for_inherited_provider_keys_in_boxes(self):
         """OAuth quota probes preserve credential grants and avoid inheriting a Gemini backend."""

@@ -46,6 +46,15 @@ CUSTOM_PLACEHOLDER = "—"
 CUSTOM_TIMEOUT_SECONDS = 5
 CUSTOM_CACHE_TTL = 60
 CUSTOM_MAX_WIDTH = 40
+#: Redraws keep an old observation while its refresh runs. It is marked once a
+#: reader could be misled, and dropped when refreshes have failed for a day.
+STALE_MARK = "~"
+STALE_MARK_SECONDS = 600
+STALE_LIMIT_SECONDS = 86400
+#: Script text carries no reset time that could end its validity earlier.
+STALE_SCRIPT_SECONDS = 3600
+#: Each Antigravity refresh starts its CLI, unlike the plain requests of other providers.
+AGY_BACKGROUND_SECONDS = 300
 CUSTOM_MAX_BYTES = 8192
 CUSTOM_MAX_SEGMENTS = len(usage_display.CUSTOM)
 _CUSTOM_CACHE_MISS = object()
@@ -338,6 +347,7 @@ def _command_blocks(layout, *, report, redraw):
         if report is not None and not value:
             reason = "refresh is busy" if busy else "check exit status, output and the five-second timeout"
             diagnostic = f"{label}: Usage unavailable ({reason})."
+        value = value or _retained_command_usage(cache, fingerprint, structured=multiple)
         if multiple:
             members = {f"{fingerprint}:{item['id']}":
                        Segment(item["text"], usage_display.CUSTOM[item["color"]], item["id"])
@@ -381,31 +391,54 @@ def _command_usage(cache, command, key, *, structured):
         return _command_values(command, {}, structured)[0], False
 
 
-def _cached_command_usage(cache, key, *, keep_colors=False, structured=True):
+def _read_command_cache(cache, key):
+    """The private record of this exact command and its write time, or an empty record."""
     try:
         with open(cache, encoding="utf-8",
                   opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
             info = os.fstat(stream.fileno())
-            fresh = time.time() - info.st_mtime < CUSTOM_CACHE_TTL
-            if not stat.S_ISREG(info.st_mode) or not (fresh or keep_colors):
-                return _CUSTOM_CACHE_MISS, {}
-            if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
-                return _CUSTOM_CACHE_MISS, {}
-            cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 2))
-            if not isinstance(cached, dict) or cached.get("command") != key:
-                return _CUSTOM_CACHE_MISS, {}
-            if fresh and "values" in cached:
-                if cached["values"] is None:
-                    return None, {}
-                value, _ = (_structured_values(cached["values"], {}) if structured
-                            else (_command_text(cached["values"]), {}))
-                if value:
-                    return value, {}
-            if keep_colors:
-                return _CUSTOM_CACHE_MISS, _cached_command_colors(cached.get("colors"))
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and not info.st_mode & 0o077 and info.st_nlink == 1):
+                cached = json.loads(stream.read(CUSTOM_MAX_BYTES * 4))
+                if isinstance(cached, dict) and cached.get("command") == key:
+                    return cached, info.st_mtime
     except (OSError, ValueError, RecursionError):
         pass
-    return _CUSTOM_CACHE_MISS, {}
+    return {}, 0
+
+
+def _checked_command_values(value, structured):
+    return _structured_values(value, {})[0] if structured else _command_text(value) or None
+
+
+def _cached_command_usage(cache, key, *, keep_colors=False, structured=True):
+    cached, written = _read_command_cache(cache, key)
+    if "values" in cached and time.time() - written < CUSTOM_CACHE_TTL:
+        if cached["values"] is None:
+            return None, {}
+        if value := _checked_command_values(cached["values"], structured):
+            return value, {}
+    return _CUSTOM_CACHE_MISS, _cached_command_colors(cached.get("colors")) if keep_colors else {}
+
+
+def _last_command_values(cache, key):
+    """The last successful output and when it was observed, across later failures."""
+    cached, written = _read_command_cache(cache, key)
+    if cached.get("values") is not None:
+        return cached["values"], written
+    observed = cached.get("last_observed_at")
+    return (cached.get("last_values"), observed) if finite(observed) else (None, 0)
+
+
+def _retained_command_usage(cache, key, *, structured):
+    values, observed = _last_command_values(cache, key)
+    age = time.time() - observed
+    value = _checked_command_values(values, structured) if age < STALE_SCRIPT_SECONDS else None
+    if not value or age < STALE_MARK_SECONDS:
+        return value
+    if structured:
+        return [{**row, "text": STALE_MARK + row["text"]} for row in value]
+    return STALE_MARK + value
 
 
 def _cached_command_colors(hints):
@@ -434,8 +467,12 @@ def _refresh_command_usage(cache, command, key, *, structured):
         value, colors = _cached_command_usage(cache, key, keep_colors=structured, structured=structured)
         if value is _CUSTOM_CACHE_MISS:
             value, colors = _command_values(command, colors, structured)
+            record = {"command": key, "values": value, "colors": colors}
+            if value is None:
+                # The failure stays cached for its cooldown, but redraws can still show the last output.
+                record["last_values"], record["last_observed_at"] = _last_command_values(cache, key)
             try:
-                atomic_write_json(cache, {"command": key, "values": value, "colors": colors}, 0o600)
+                atomic_write_json(cache, record, 0o600)
             except OSError:
                 pass
         return value
@@ -691,7 +728,19 @@ def _agy_file_identity():
     return hashlib.sha256(repr((info.st_dev, info.st_ino, tokens)).encode()).hexdigest()
 
 
-def _cache_agy_usage(cache, observations, observed):
+def _agy_native_cache():
+    """Quota of a login kept in the system credential store, which leaves no token file to key by.
+
+    A redraw cannot afford to ask Antigravity who is signed in, so it shows the
+    account the last refresh recorded. The next background refresh replaces it.
+    """
+    root = paths.CONTAINER_AGY_ROOT
+    info = root.stat() if root.exists() else None
+    name = hashlib.sha256(repr((info and (info.st_dev, info.st_ino), "native")).encode()).hexdigest()
+    return paths.AGY_USAGE_CACHE_DIR / f"{name}.json"
+
+
+def _cache_agy_usage(cache, observations, observed, account=None):
     quota = {}
     for fraction, window in observations:
         pool = "3p" if window["models"] else "gemini"
@@ -699,7 +748,8 @@ def _cache_agy_usage(cache, observations, observed):
         quota[f"{pool}-{label}"] = {"remaining_fraction": fraction,
                                     "reset_time": window["reset_at"]}
     try:
-        atomic_write_json(cache, {"quota": quota, "observed_at": observed}, 0o600)
+        atomic_write_json(cache, {"quota": quota, "observed_at": observed,
+                                  **({"account": account} if account else {})}, 0o600)
     except OSError:
         pass
 
@@ -714,7 +764,7 @@ def _agy_display(payload, *, allow_refresh=True, report=None):
     if not windows:
         snapshot = (_statusline_snapshot("agy") if payload is not None else
                     _display_snapshot("agy", report, allow_refresh=allow_refresh))
-        windows = snapshot["windows"]
+        return _agy_segments(snapshot["windows"], time.time(), observed=snapshot.get("observed_at"))
     return _agy_segments(windows, time.time())
 
 
@@ -725,7 +775,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
     )
 
     cached_windows, observed = [], 0
-    identity = None
+    identity = account = status = None
     try:
         bundled = agy.in_managed_workspace()
         config = runtime_config_base()
@@ -737,22 +787,29 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
                 raise AgentBoxError(agy.API_KEY_REQUIRED)
             raise AgentBoxError("API-key billing has no Antigravity subscription quota")
         identity = _agy_file_identity()
-        cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else None
-        if cache is not None:
-            try:
-                saved = _read_usage_cache(cache, bounded=True)[0] if cache_only else read_json(cache)
-                if isinstance(saved, dict) and finite(saved.get("observed_at")):
-                    observed = saved["observed_at"]
-                    cached_windows = agy_usage_windows(saved, observed)
-            except (OSError, ValueError, RecursionError):
-                pass
+        cache = paths.AGY_USAGE_CACHE_DIR / f"{identity}.json" if identity else _agy_native_cache()
+        try:
+            saved = _read_usage_cache(cache, bounded=True)[0] if cache_only else read_json(cache)
+            if isinstance(saved, dict) and finite(saved.get("observed_at")):
+                observed = saved["observed_at"]
+                cached_windows = agy_usage_windows(saved, observed)
+                account = saved.get("account")
+        except (OSError, ValueError, RecursionError):
+            pass
         now = time.time()
         ttl = int(os.environ.get("AGY_USAGE_CACHE_TTL", "60"))
-        if (not no_cache and cached_windows and 0 <= now - observed < ttl
-                and all(current_window(window, now) for window in cached_windows)
+        complete = bool(cached_windows) and all(current_window(window, now) for window in cached_windows)
+        # Without a token file only a redraw may trust the cache; other callers verify the account first.
+        if (not no_cache and complete and 0 <= now - observed < ttl and (identity or cache_only)
                 and identity == _agy_file_identity()):
             return {"provider": "agy", "fresh": True, "source": "cache", "observed_at": observed,
                     "windows": cached_windows}
+        if cache_only:
+            result = {"provider": "agy", "observed_at": observed,
+                      "windows": _displayable_windows(cached_windows, observed, now)}
+            if not complete or not 0 <= now - observed < max(ttl, AGY_BACKGROUND_SECONDS):
+                result["refresh_cache"] = str(cache.absolute())
+            return result
         if not allow_refresh:
             cached_windows = []
             raise AgentBoxError("No fresh cached Antigravity usage")
@@ -765,26 +822,36 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
         assignments = config.box.env.overlay(environ=env).set
         env = agy.native_probe_environment(provider_transport_environment(config, env))
         env.update({name: assignments[name] for name in PROVIDER_API_KEY_ENV if name in assignments})
+
+        def discard_cached_quota():
+            nonlocal cached_windows
+            cached_windows = []
+            # Only keyring logins share a path that redraws trust without an account check.
+            if identity is None:
+                cache.unlink(missing_ok=True)
+
         status = agy.oauth_status_fingerprint(executable, env) if identity is None else None
+        if identity is None and account != status:
+            discard_cached_quota()
         if identity is None and status is None:
             raise AgentBoxError("Sign in with agy login to check subscription quota")
         result = subprocess.run([executable, "usage", "--json"], input="", env=env,
                                 text=True, capture_output=True, timeout=10)
         if result.returncode:
             if "sign in" in result.stderr.lower():
-                cached_windows = []
+                discard_cached_quota()
                 raise AgentBoxError("Sign in with agy login to check subscription quota")
             raise AgentBoxError("Antigravity usage command failed")
         if (identity != _agy_file_identity() or
                 (status is not None and status != agy.oauth_status_fingerprint(executable, env))):
+            discard_cached_quota()
             raise AgentBoxError("Antigravity login changed during usage lookup. Retry the command")
         data = json.loads(result.stdout)
         now = time.time()
         observations = list(_agy_quota_observations(data, now))
         if not observations:
             raise AgentBoxError("No recognizable Antigravity usage windows")
-        if cache is not None:
-            _cache_agy_usage(cache, observations, now)
+        _cache_agy_usage(cache, observations, now, account=status)
         windows = [window for _, window in observations]
         return {"provider": "agy", "fresh": True, "source": "live", "observed_at": now, "windows": windows}
     except subprocess.TimeoutExpired as exc:
@@ -795,7 +862,7 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
 
     if cached_windows:
         try:
-            if identity != _agy_file_identity():
+            if (identity is None and status is None) or identity != _agy_file_identity():
                 cached_windows = []
         except (AgentBoxError, OSError, ValueError):
             cached_windows = []
@@ -803,8 +870,8 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
             "observed_at": observed if cached_windows else 0, "windows": cached_windows, "error": f"agy: {error}"}
 
 
-def agy_usage(*, allow_refresh=True):
-    return format_snapshot(usage_snapshot("agy", allow_refresh=allow_refresh))
+def agy_usage(*, allow_refresh=True, report=None):
+    return format_snapshot(_display_snapshot("agy", report, allow_refresh=allow_refresh))
 
 
 def usage_windows(provider, data, observed_at):
@@ -847,6 +914,13 @@ def usage_windows(provider, data, observed_at):
             windows.append({"seconds": 18000 if name == "five_hour" else 604800,
                             "remaining": max(0, min(100, 100 - used)), "reset_at": reset, "models": models})
     return windows
+
+
+def _displayable_windows(windows, observed, now):
+    """What a redraw may show of an old observation: a reset window says nothing about today."""
+    if now - observed >= STALE_LIMIT_SECONDS:
+        return []
+    return [window for window in windows if current_window(window, now)]
 
 
 def current_window(window, now):
@@ -945,7 +1019,7 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
     if os.environ.get(BASELINE_ENV):
         return _builtin_snapshot(builtin_environment(os.environ), provider, no_cache, allow_refresh, **options)
     if provider == "agy":
-        return _agy_snapshot(no_cache, allow_refresh, cache_only=_cache_only)
+        return _agy_snapshot(no_cache, allow_refresh or _background, cache_only=_cache_only)
     config = None
     if provider == "mcode":
         from .runtime import runtime_config_base
@@ -977,7 +1051,8 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             return {"provider": provider, "fresh": True, "source": "cache", "observed_at": observed,
                     "windows": current_windows}
     if _cache_only:
-        return {"provider": provider, "windows": current_windows, "refresh_cache": str(cache.absolute())}
+        return {"provider": provider, "observed_at": observed, "refresh_cache": str(cache.absolute()),
+                "windows": _displayable_windows(cached_windows, observed, now)}
     try:
         if not _transport_ready:
             from .runtime import provider_transport_environment, runtime_config_base
@@ -1071,23 +1146,25 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
 def format_snapshot(snapshot):
     now = time.time()
     windows = snapshot["windows"]
+    observed = snapshot.get("observed_at")
     if snapshot.get("provider") == "agy":
-        pools = _agy_segments(windows, now, include_expired_pools=True)
+        pools = _agy_segments(windows, now, include_expired_pools=True, observed=observed)
         return " / ".join(f"{s.label} {s.text}" for s in pools.values()) or PLACEHOLDER_USAGE
-    return _format_usage_windows([w for w in windows if not w["models"] and current_window(w, now)], now)
+    return _format_usage_windows([w for w in windows if not w["models"] and current_window(w, now)], now,
+                                 observed=observed)
 
 
-def _agy_segments(windows, now, *, include_expired_pools=False):
+def _agy_segments(windows, now, *, include_expired_pools=False, observed=None):
     segments = {}
     for key, models in (("agy", []), ("agy-third-party", ["3p"])):
         pool = [w for w in windows if w["models"] == models]
         current = [w for w in pool if current_window(w, now)]
         if current or (include_expired_pools and pool):
-            segments[key] = Segment(_format_usage_windows(current, now), COLORS[key], POOLS[key])
+            segments[key] = Segment(_format_usage_windows(current, now, observed=observed), COLORS[key], POOLS[key])
     return segments
 
 
-def _format_usage_windows(windows, now):
+def _format_usage_windows(windows, now, *, observed=None):
     def segment(weekly):
         window = next((w for w in windows if (w["seconds"] > 86400) == weekly), None)
         if window and window.get("unlimited"):
@@ -1097,4 +1174,5 @@ def _format_usage_windows(windows, now):
         return (str(int(window["remaining"])), compact_time(window["reset_at"] - now)) if window else ("—", "—")
     a, ar = segment(False)
     b, br = segment(True)
-    return f"{a}/{b} · {ar}/{br}"
+    mark = STALE_MARK if windows and observed and now - observed >= STALE_MARK_SECONDS else ""
+    return f"{mark}{a}/{b} · {ar}/{br}"

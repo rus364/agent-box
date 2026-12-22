@@ -15,6 +15,7 @@ from pathlib import Path
 from . import paths, usage
 
 _RETRY_SECONDS = 15
+_AGY_RETRY_SECONDS = 60  # Every attempt starts the Antigravity CLI.
 
 
 class RefreshTimeout(BaseException):
@@ -47,7 +48,8 @@ def start(source, cache, *, environment=None, payload=None):
                 return
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(fd)
-            if info.st_size and time.time() - info.st_mtime < _RETRY_SECONDS:
+            retry = _AGY_RETRY_SECONDS if source == "agy" else _RETRY_SECONDS
+            if info.st_size and time.time() - info.st_mtime < retry:
                 return
             # A killed child still leaves a retry delay when startup or publication fails.
             os.pwrite(fd, b"1", 0)
@@ -86,7 +88,7 @@ def _refresh(source, cache, payload_fd):
                 payload = json.load(stream)
             return usage._write_background_usage_cache(cache, payload["data"], payload["observed_at"])
         return True
-    if not layout.enabled(source):
+    if not layout.provider_enabled(source):
         return True
     if source in layout.commands:
         target, command, fingerprint, structured = usage._command_source(layout, source)
@@ -95,7 +97,7 @@ def _refresh(source, cache, payload_fd):
         usage._refresh_command_usage(cache, command, fingerprint, structured=structured)
         value, _ = usage._cached_command_usage(cache, fingerprint, structured=structured)
         return value is not usage._CUSTOM_CACHE_MISS
-    if source in ("claude", "codex", "mcode"):
+    if source in usage.PROVIDERS:
         snapshot = usage.usage_snapshot(source, allow_refresh=False, _cache_only=True)
         if snapshot.get("refresh_cache") != str(cache):
             return True
