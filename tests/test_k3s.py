@@ -643,12 +643,13 @@ class StopAndRemoveTests(SidecarTestCase):
         self.assertFalse(k3s.remove(WID, self.state, data=True))
 
     def test_remove_reports_unexpected_state_instead_of_erasing_user_files(self):
-        """A successful cleanup must leave no discovery directory, even on retry."""
-        self.state.mkdir()
+        """A retry finds the volume gone, so only this error can say that it was deleted."""
+        k3s.ensure(WID, K3sConfig(enabled=True), self.state, self.root)
         extra = self.state / "notes"
         extra.write_text("keep")
-        with self.assertRaisesRegex(AgentBoxError, "k3s.*directory"):
+        with self.assertRaisesRegex(AgentBoxError, "removed .*data volume.* but could not remove state directory"):
             k3s.remove(WID, self.state, data=True)
+        self.assertEqual(self.podman.volumes, set())
         self.assertEqual(extra.read_text(), "keep")
         extra.unlink()
         self.assertFalse(k3s.remove(WID, self.state, data=True))

@@ -632,7 +632,9 @@ def remove(workspace_id: str, state_dir: Path | None, *, data: bool) -> str | No
         except FileNotFoundError:
             pass
         except OSError as exc:
-            raise AgentBoxError(f"k3s: could not remove state directory {state_dir}: {exc}") from exc
+            # A retry finds these resources gone and could no longer name them.
+            done = f"removed {', '.join(removed)}, but " if removed else ""
+            raise AgentBoxError(f"k3s: {done}could not remove state directory {state_dir}: {exc}") from exc
     return f"removed k3s {', '.join(removed)} for {resource}" if removed else None
 
 
