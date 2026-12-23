@@ -10,8 +10,9 @@
 
 - New setting `workflow.cleanup_ignored_paths` (empty by default) lists globs of
   ignored files your project can always regenerate, such as `target/**`. Cleanup
-  may delete them with a finished worktree. Other ignored files still preserve
-  it. Set it globally or in `.agent-box.json`.
+  may delete them with a finished worktree, as it already does with tool caches,
+  installed dependencies and files identical to the main checkout. Other ignored
+  files still preserve the worktree. Set it globally or in `.agent-box.json`.
   [Settings](docs/integrations/workflow.md#settings)
 
 - Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
