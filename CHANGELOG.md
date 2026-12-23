@@ -6,9 +6,10 @@
   `workflow.cleanup_local_branches` and `workflow.cleanup_remote_branches` from
   the project settings in the main checkout. Before, it used the task branch's
   copy, so branches created before you changed a setting ignored the change.
-  Without `.agent-box.json` in the main checkout, the task's settings still
-  apply. If the main settings are invalid or a box cannot see them, cleanup
-  keeps the worktree and branches and says why.
+  If the main checkout has no `.agent-box.json`, the task's settings still
+  apply. If that file is invalid, or cleanup cannot confirm that it is absent
+  (for example, a box cannot see it), the worktree and branches are kept with
+  the reason.
   [Managed checkout cleanup](docs/integrations/workflow.md#landing)
 
 - `agent-box version`, `-v` and `-V` now print the agent-box version, as
