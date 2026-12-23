@@ -1,5 +1,17 @@
 # Release notes
 
+## 0.5.6
+
+- A managed reviewer that opens an image or another file it cannot read as text
+  no longer loses its verdict. Before, the finished review was discarded as
+  `invalid-report` and counted toward the two-failure stop. The reviewer now
+  names the file in its coverage note and judges the rest of the change. Damaged
+  review pages still leave only INCONCLUSIVE.
+  [Reviews](docs/integrations/workflow.md#review)
+
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
+  reopen host sessions.
+
 ## 0.5.5
 
 - Cleanup after finish and landing now reads `workflow.cleanup_ignored_paths`,
