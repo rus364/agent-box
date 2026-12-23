@@ -1562,7 +1562,14 @@ def integrated_local_evidence(root, task, base, head, saved):
     return saved
 
 
-def configuration_summary(config):
+def configuration_summary(config, root):
+    from .branch_cleanup import current_cleanup_settings
+
+    cleanup, problem = config, {}
+    try:
+        cleanup = current_cleanup_settings(config, gw.worktree_inventory(root)[0])
+    except (AgentBoxError, OSError) as exc:
+        problem = {"cleanup_error": f"Cleanup will preserve worktrees and branches: {exc}"}
     return {"source": effective_config_source(), "merge_mode": config.workflow.merge_mode,
             "auto_push": config.workflow.auto_push,
             "worktrees": config.workflow.worktrees,
@@ -1570,9 +1577,9 @@ def configuration_summary(config):
             "use_tiers": config.workflow.use_tiers,
             "native_agent_wait": config.agents.codex.native_agent_wait.to_dict(),
             **scout_diagnostics(config),
-            "cleanup_local_branches": config.workflow.cleanup_local_branches,
-            "cleanup_remote_branches": config.workflow.cleanup_remote_branches,
-            "cleanup_ignored_paths": config.workflow.cleanup_ignored_paths,
+            "cleanup_local_branches": cleanup.workflow.cleanup_local_branches,
+            "cleanup_remote_branches": cleanup.workflow.cleanup_remote_branches,
+            "cleanup_ignored_paths": cleanup.workflow.cleanup_ignored_paths, **problem,
             "language": config.workflow.language or None,
             "tracker_language": config.workflow.languages().tracker,
             "engineering_language": config.workflow.languages().engineering}
@@ -2162,7 +2169,7 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
         if review_state.get("pending_repair"):
             review["pending_round"]["repair"] = REVIEW_REPAIR if backend == "native" else "requested"
     result = {"task": task.id, **info, **starts, "task_branch": expected, "current_branch": branch,
-              "head": head, "scope": None, "configuration": configuration_summary(config),
+              "head": head, "scope": None, "configuration": configuration_summary(config, root),
               "session_provider": session_provider(),
               "resume_blocker": mismatch, "base_change": change,
               "acceptance": {"available": not unavailable, "reasons": unavailable},
@@ -4868,7 +4875,7 @@ def _start(args, root, binding, config, adapter, task):
             else:
                 result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id,
                                worktree=worktree)
-            result["configuration"] = configuration_summary(config)
+            result["configuration"] = configuration_summary(config, root)
         if sync_enabled:
             from .plan_sync import schedule
             checkout = Path(result["worktree"]["path"]) if "worktree" in result else root

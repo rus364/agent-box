@@ -2409,6 +2409,89 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertTrue(target.is_dir())
                 self.assertEqual(self.tasks[child.id].state, "In progress")
 
+    def project_settings(self, checkout, **settings):
+        """Write project workflow settings to one checkout and read them as the CLI does."""
+        document = binding_document(checkout, BINDING)
+        document["workflow"] = {"merge_mode": "local", **settings}
+        project_config.save(checkout / BINDING_FILE, document)
+
+    def real_settings(self):
+        return patch.object(workflow, "effective_config",
+                            side_effect=lambda **kwargs: effective_config(self.config, **kwargs))
+
+    def child_older_than_main_settings(self, *, child=None, main):
+        """A validated child whose branch carries its own, older project settings."""
+        self.config.workflow.merge_mode = "local"
+        task = self.child()
+        target = Path(self.begin(task.id)["worktree"]["path"])
+        self.commit(target, ".gitignore", "target/\n")
+        self.project_settings(target, **(child or {}))
+        gw.git(target, "add", BINDING_FILE)
+        gw.git(target, "commit", "-m", "older project settings")
+        self.validate(task, target)
+        (target / "target").mkdir()
+        (target / "target" / "artifact").write_text("regenerable")
+        self.project_settings(self.root, **main)
+        return task, target
+
+    def test_finish_uses_cleanup_settings_newer_than_the_task_branch(self):
+        """A branch started before the project declared its output kept the checkout forever."""
+        child, target = self.child_older_than_main_settings(
+            main={"cleanup_ignored_paths": ["target/**"], "cleanup_local_branches": True})
+        with self.real_settings():
+            shown = self.dispatch("inspect", child.id)["configuration"]
+            cleanup = self.dispatch("finish", child.id)["cleanup"]
+
+        self.assertEqual(shown["cleanup_ignored_paths"], ["target/**"])
+        self.assertTrue(shown["cleanup_local_branches"])
+        self.assertEqual(cleanup["worktree"]["status"], "removed")
+        self.assertEqual(cleanup["local"]["status"], "deleted")
+        self.assertFalse(target.exists())
+
+    def test_finish_ignores_deletion_the_main_checkout_no_longer_allows(self):
+        """An old branch must not delete files or refs the project has since chosen to keep."""
+        child, target = self.child_older_than_main_settings(
+            child={"cleanup_ignored_paths": ["target/**"], "cleanup_local_branches": True}, main={})
+        with self.real_settings():
+            cleanup = self.dispatch("finish", child.id)["cleanup"]
+
+        self.assertEqual(cleanup["worktree"]["status"], "preserved")
+        self.assertIn("reads it from the main checkout", cleanup["worktree"]["reason"])
+        self.assertEqual(cleanup["local"]["status"], "disabled")
+        self.assertTrue((target / "target" / "artifact").exists())
+
+    def test_landing_cleanup_reads_the_main_checkout_settings(self):
+        """Landing removes finished subtasks too, so it needs the same source as finish."""
+        child, target = self.child_older_than_main_settings(main={})
+        with self.real_settings():
+            self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "preserved")
+            (self.root / BINDING_FILE).unlink()
+            gw.git(self.root, "switch", "main")
+            gw.git(self.root, "merge", "--ff-only", gw.branch_name(child))
+            self.parent.state = "Done"
+            # The command starts in a checkout that still has the older settings.
+            sibling = self.directory / "older checkout"
+            gw.git(self.root, "worktree", "add", "--detach", sibling, "main")
+            self.project_settings(self.root, cleanup_ignored_paths=["target/**"])
+            result = self.dispatch("land", self.parent.id, "cleanup", cwd=sibling)
+        row, = result["cleanup"]["descendants"]
+        self.assertEqual((row["task"], row["worktree"]["status"]), (child.id, "removed"), row)
+        self.assertFalse(target.exists())
+
+    def test_invalid_main_settings_preserve_the_worktree_and_keep_done(self):
+        """Unreadable permission to delete is no permission, but the integration already happened."""
+        child, target = self.child_older_than_main_settings(child={"cleanup_ignored_paths": ["target/**"]}, main={})
+        (self.root / BINDING_FILE).write_text("{")
+        with self.real_settings():
+            shown = self.dispatch("inspect", child.id, cwd=target)["configuration"]
+            result = self.dispatch("finish", child.id, cwd=target)
+
+        self.assertIn("Invalid project configuration", shown["cleanup_error"])
+        self.assertEqual(result["state"], "Done")
+        self.assertEqual(result["cleanup"]["worktree"]["status"], "preserved")
+        self.assertIn("Invalid project configuration", result["cleanup"]["worktree"]["reason"])
+        self.assertTrue(target.is_dir())
+
     def test_finish_keeps_a_nested_repository_not_covered_by_the_glob(self):
         """Git lists it as one entry, so a name match would delete files the glob never covered."""
         child, target = self.finished_child(ignored="target/\n")

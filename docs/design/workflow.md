@@ -815,6 +815,11 @@ records the verdict without provider usage or reviewer wall time.
   preserve the checkout. The result names up to ten paths and gives the manual
   removal command to use after saving local files. Non-force Git removal
   checks the registration, Git lock and final working tree state.
+- The cleanup settings come from the main checkout's project configuration,
+  unlike other settings, which come from the task checkout. A task branch can
+  predate a change to them. Its stale copy would keep declared output or delete
+  branches the project now keeps. An invalid main configuration preserves
+  everything and leaves Done intact.
 - The invocation directory and current directories of visible processes
   protect live checkouts. A workspace container cannot see processes outside
   its namespace. Cleanup there relies on the workflow locks shared with the host:

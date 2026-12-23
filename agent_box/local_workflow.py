@@ -133,7 +133,7 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
                 "head": task_head, "base_head": base_head,
                 "integrated": integrated, "base_change": change, "blockers": reasons,
                 "warnings": warnings,
-                "configuration": configuration_summary(config), "scope": saved.get("scope"),
+                "configuration": configuration_summary(config, root), "scope": saved.get("scope"),
                 "review": statistics, "max_rounds": review.max_rounds}
     if reasons:
         raise AgentBoxError("Cannot merge locally: " + "; ".join(reasons))

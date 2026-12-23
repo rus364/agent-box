@@ -21,7 +21,7 @@ An explicit `claude`, `codex`, `mcode`, `agy` or `freehand` always wins. The def
 receives only options: a prompt needs the agent named, and a word that is not
 a command is refused rather than sent as a prompt.
 
-Run `agent-box --version` to print the installed package version without
+Run `agent-box version` (or `--version`, `-v`, `-V`) to print the installed package version without
 building an image or starting an agent. A workspace bundle without package
 metadata prints `unknown`.
 

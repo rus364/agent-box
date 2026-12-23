@@ -144,7 +144,7 @@ COMMANDS = {
     "uninstall": fixed("--purge", "--yes"),
     "tracker": argparse_command(tracker_parser), "workflow": argparse_command(workflow_parser),
     "text": argparse_command(text_parser),
-    "completion": fixed(*SHELLS), "selftest": fixed(), "help": fixed(),
+    "completion": fixed(*SHELLS), "selftest": fixed(), "version": fixed(), "help": fixed(),
 }
 #: Hook entry points and help spellings: dispatched, but not something a person types.
 HIDDEN = {"statusline", "-h", "--help"}

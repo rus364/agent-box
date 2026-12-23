@@ -1,10 +1,12 @@
 """Optional task-tree cleanup with live integration proof for every ref it deletes."""
 from __future__ import annotations
 
+import copy
 import os
 import shlex
 import subprocess
 from contextlib import ExitStack
+from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -13,7 +15,7 @@ from . import git_workflow as gw
 from .config import ScoutConfig
 from .errors import AgentBoxError
 from .git_workflow import remote_task_refs
-from .repo_binding import git_dir
+from .repo_binding import BINDING_FILE, git_dir
 from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key, task_lock
 
 
@@ -295,6 +297,28 @@ def _require_idle_worktree(path):
             raise AgentBoxError(f"Process {entry.name} is using the checkout; leave it or stop that session")
 
 
+def current_cleanup_settings(config, main):
+    """Take the cleanup settings from the main checkout's project configuration.
+
+    ``config`` comes from the task checkout, whose branch can predate a change to
+    these settings. A stale copy would keep declared output, or delete branches the
+    project has since chosen to keep. Merge mode stays with the task because the
+    integration proof depends on it. Without a project file in the main checkout,
+    as in a bare family, the task's own settings are the only ones there are.
+    """
+    from .workflow import effective_config
+
+    if main is None or not ((main / BINDING_FILE).exists() or (main / BINDING_FILE).is_symlink()):
+        return config
+    current = effective_config(project_root=main)
+    if errors := current.workflow.validate(current.agents.external_apis):
+        raise AgentBoxError("; ".join(errors))
+    result = copy.copy(config)
+    result.workflow = replace(config.workflow, **{name: getattr(current.workflow, name) for name in (
+        "cleanup_local_branches", "cleanup_remote_branches", "cleanup_ignored_paths")})
+    return result
+
+
 def _disposable_ignored_path(root, main, relative):
     path = root / relative
     directories = relative.parts if path.is_dir() and not path.is_symlink() else relative.parts[:-1]
@@ -338,7 +362,7 @@ def _require_disposable_ignored_paths(path, main, patterns=()):
         raise AgentBoxError(f"Ignored paths may contain local data: {paths}. "
                             f"Review and save any local files you need, then run {command}. "
                             "If the project always regenerates them, list their globs in "
-                            "workflow.cleanup_ignored_paths")
+                            f"workflow.cleanup_ignored_paths; cleanup reads it from the main checkout {shlex.quote(str(main))}")
 
 
 def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=None,
@@ -418,18 +442,18 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
         return {**outcome, "reason": str(exc)}
 
 
-def cleanup_context(root):
-    """Use a stable checkout for cleanup that can remove the task's checkout."""
+def cleanup_context(root, config):
+    """Use a stable checkout and current settings for cleanup that can remove the task's checkout."""
     main, inventory = gw.worktree_inventory(root)
     worktrees = {path: branch for path, branch in inventory.items()
                  if gw.is_managed_worktree(main, path, branch) or gw.worktree_location_task(main, path) is not None}
-    return (main if root in worktrees else root), worktrees
+    return (main if root in worktrees else root), worktrees, current_cleanup_settings(config, main)
 
 
 def cleanup_child(root, config, task, branch, base, *, expected_head=None, held_checkout=None):
     retry = f"finish {shlex.quote(str(task.id))}"
     try:
-        root, worktrees = cleanup_context(root)
+        root, worktrees, config = cleanup_context(root, config)
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         return {"worktree": {"status": "preserved", "reason": str(exc), "retry": f"agent-box workflow {retry}"}}
     identity = {"branch": branch, "base": base, "expected_head": expected_head}
@@ -518,7 +542,7 @@ def discard_review_streams(result, root, task):
 
 def _completion_cleanup(root, config, task, adapter, *, held_checkout, retry=False, **identity):
     try:
-        root, worktrees = cleanup_context(root)
+        root, worktrees, config = cleanup_context(root, config)
     except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         return {"worktree": {"status": "preserved", "reason": str(exc),
                              "retry": f"agent-box workflow land {shlex.quote(str(task.id))} cleanup"}}

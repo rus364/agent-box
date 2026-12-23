@@ -52,7 +52,8 @@ def usage_text() -> None:
   agent-box uninstall [--purge] [--yes]
   agent-box completion bash|zsh
   agent-box tracker COMMAND | workflow COMMAND | text COMMAND
-  agent-box selftest | help | --version
+  agent-box selftest | help
+  agent-box version | --version | -v | -V
 
 Options go before the agent; everything after it reaches the agent unchanged,
 and '--' ends them early. Without an agent name the default agent starts
@@ -1075,7 +1076,7 @@ def selftest() -> None:
 # -- main ----------------------------------------------------------------
 
 NON_RUNTIME = {
-    "usage", "statusline", "notify", "config", "selftest", "help", "-h", "--help",
+    "usage", "statusline", "notify", "config", "selftest", "version", "help", "-h", "--help",
     "build", "update", "rebuild", "tracker", "workflow", "text", "attach", "stop", "uninstall",
     "completion", "links", "workspaces",
 }
@@ -1122,11 +1123,19 @@ def _read_only_launch(args):
     return runtime.information_invocation(agent, rest)
 
 
+def version_command(args: list[str]) -> None:
+    if args:
+        die("agent-box version takes no arguments; name the agent to ask for its version: agent-box codex --version")
+    from .runtime_bundle import package_version
+    print(package_version(Path(__file__).parent) or "unknown")
+
+
 @herdr.host_publisher
 def main() -> None:
-    if sys.argv[1:] == ["--version"]:
-        from .runtime_bundle import package_version
-        print(package_version(Path(__file__).parent) or "unknown")
+    # Any other leading option reaches the default agent, so "-v" would start a box to
+    # ask that agent, and Codex refuses it.
+    if sys.argv[1:2] in (["version"], ["--version"], ["-v"], ["-V"]):
+        version_command(sys.argv[2:])
         return
     if sys.argv[1:2] in (["_agy-start"], ["_agy-watch"]):
         from . import agy_bridge
@@ -1275,6 +1284,8 @@ def main() -> None:
             selftest(); return
         if args and args[0] in {"help", "-h", "--help"}:
             usage_text(); return
+        if args and args[0] == "version":  # after "--"; the plain form returned before configuration loaded
+            version_command(args[1:]); return
         if args and args[0] in {"build", "update", "rebuild"}:
             if len(args) != 1: die(f"agent-box {args[0]} takes no arguments")
             from . import host_podman, runtime
