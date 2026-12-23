@@ -1,5 +1,23 @@
 # Release notes
 
+## 0.5.4
+
+- Finished task worktrees are now removed from inside a workspace box too.
+  Before, a box always left the checkout behind and asked for a retry on the
+  host. Workflow locks still protect agent-box work running elsewhere, but a box
+  cannot see a terminal or editor open in the checkout on the host.
+  [Managed checkout cleanup](docs/integrations/workflow.md#landing)
+
+- New setting `workflow.cleanup_ignored_paths` (empty by default) lists globs of
+  ignored files your project can always regenerate, such as `target/**`. Cleanup
+  may delete them with a finished worktree. Other ignored files still preserve
+  it. Set it globally or in `.agent-box.json`.
+  [Settings](docs/integrations/workflow.md#settings)
+
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
+  reopen host sessions. Do this before adding the new setting to
+  `.agent-box.json`, because older versions refuse unknown project fields.
+
 ## 0.5.3
 
 - Unfinished task branches are now backed up to origin. With
