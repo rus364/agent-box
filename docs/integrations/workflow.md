@@ -1326,11 +1326,15 @@ available. Cleanup can
 remove ignored tool caches and installed dependencies from a built-in list
 (such as `__pycache__`, `.pytest_cache`, `node_modules` and `.venv`), plus ignored
 regular files that match the bytes of the same file in the main checkout.
+A project can add globs for output it always regenerates, such as `target/**`,
+in `workflow.cleanup_ignored_paths`.
 Other ignored paths preserve the worktree. The result lists up to ten such
 paths and gives the exact `git worktree remove --force` command to use after
 saving local files. If cleanup preserves a worktree, the result gives the
-reason and a retry command. Leave the checkout before retrying. Run cleanup
-from the host when a workspace container cannot check other sessions. Retry parent and Done
+reason and a retry command. Leave the checkout before retrying. Cleanup works
+the same in a workspace box, but there it sees only the box's own processes.
+Workflow locks still protect agent-box work running elsewhere; a terminal or
+editor open in the checkout on the host does not. Retry parent and Done
 descendant worktrees with `workflow land PARENT cleanup`, or a finished
 subtask with `workflow finish TASK`.
 
@@ -1364,6 +1368,7 @@ for a subtask that just finished.
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Back up task branches during validation, subtask finish and pause. Publish the accepted base on local landing |
 | `workflow.cleanup_local_branches`, `cleanup_remote_branches` | off | Delete integrated task branches |
+| `workflow.cleanup_ignored_paths` | `[]` | Globs of regenerable ignored files that managed checkout cleanup may delete, matched like `workflow.review.ignored_paths` |
 | `workflow.use_tiers` | off | Let task tiers select model lists |
 | `workflow.reserve_percent` | 5 | Skip subscription usage at or below this percentage, 0–99 (global only) |
 | `workflow.balance.mode` | `off` | `off` preserves list order; `weighted` spreads workflow launches by vendor (global only) |

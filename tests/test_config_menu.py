@@ -73,7 +73,7 @@ class ConfigMenuTests(unittest.TestCase):
             ('credentials',): ['git', 'github', 'gitlab', 'registries', 'kubernetes', 'cloud'],
             ('host',): ['notifications', 'personal_browser', 'claude_skill_links'],
             ('workflow',): ['enabled', 'worktrees', 'parallel_tasks', 'merge_mode', 'auto_push', 'cleanup_local_branches',
-                           'cleanup_remote_branches', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync',
+                           'cleanup_remote_branches', 'cleanup_ignored_paths', 'language', 'tracker_language', 'use_tiers', 'reserve_percent', 'balance', 'worker', 'scout', 'review', 'sync',
                            'delegation_grant', 'timeout_seconds', 'text_max_bytes', 'text_retention_days'],
             ('workflow', 'worker'): ['delegate', 'models', 'tiers'],
             ('workflow', 'scout'): ['delegate', 'limit', 'models'],

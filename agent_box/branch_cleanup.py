@@ -20,7 +20,8 @@ from .workflow_state import BusyWorkflowLock, lock, managed_checkout_key, task_l
 # Common generated paths can be recreated by the tools that produced them.
 # Only tool caches and installed dependencies are known to be regenerable. General
 # output directories (build/, dist/, target/) can hold a one-off capture, so their
-# contents keep the worktree and are listed for the agent instead.
+# contents keep the worktree and are listed for the agent instead, unless the project
+# declares them regenerable in workflow.cleanup_ignored_paths.
 _DISPOSABLE_IGNORED_PATHS = (
     "__pycache__/", "*.pyc", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".tox/", ".nox/",
     "node_modules/", ".venv/", "venv/", "*.egg-info/", ".coverage",
@@ -273,17 +274,16 @@ def _cleanup_branch(root, config, task, *, retry, branch=None, base=None, expect
     return result
 
 
-def _require_idle_worktree(path, config):
+def _require_idle_worktree(path):
     cwd = Path.cwd()
     if cwd.is_relative_to(path):
         raise AgentBoxError("Leave the task checkout before retrying")
-    if getattr(config, "_session_container", False):
-        raise AgentBoxError("Retry on the host to check for sessions outside this container")
 
-    # The caller can only prove that a checkout is idle from the host PID namespace.
-    # Processes whose cwd is unreadable (non-dumpable desktop daemons, other users)
-    # are skipped: failing closed on them would keep every worktree on a desktop,
-    # and the checkout is clean and integrated, so removal loses no work.
+    # Best effort: agent-box's own work, scout and review locks already cover the host and
+    # every box. Processes outside a box's PID namespace, and those whose cwd is unreadable
+    # (non-dumpable desktop daemons, other users), are skipped: failing closed on them would
+    # keep every worktree, and the checkout is clean and integrated, so removal loses no
+    # committed work.
     for entry in Path("/proc").iterdir():
         if not entry.name.isdecimal():
             continue
@@ -316,12 +316,15 @@ def _disposable_ignored_path(root, main, relative):
         return not original.read(1)
 
 
-def _require_disposable_ignored_paths(path, main):
+def _require_disposable_ignored_paths(path, main, patterns=()):
+    from .workflow import path_matches
+
     rows = gw.git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", raw=True)
     retained = []
     for row in filter(None, rows.split(b"\0")):
         relative = Path(os.fsdecode(row))
-        if not _disposable_ignored_path(path, main, relative):
+        if (not any(path_matches(str(relative), pattern) for pattern in patterns)
+                and not _disposable_ignored_path(path, main, relative)):
             retained.append(shlex.quote(str(relative)))
             if len(retained) == 10:
                 break
@@ -329,7 +332,9 @@ def _require_disposable_ignored_paths(path, main):
         command = f"git worktree remove --force -- {shlex.quote(str(path))}"
         paths = ", ".join(retained)
         raise AgentBoxError(f"Ignored paths may contain local data: {paths}. "
-                            f"Review and save any local files you need, then run {command}")
+                            f"Review and save any local files you need, then run {command}. "
+                            "If the project always regenerates them, list their globs in "
+                            "workflow.cleanup_ignored_paths")
 
 
 def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=None,
@@ -399,8 +404,8 @@ def _cleanup_worktree(root, config, task, worktrees, *, retry, held_checkout=Non
             except BusyWorkflowLock as exc:
                 raise AgentBoxError(f"{exc}. Wait for the review to finish before retrying") from None
             # Liveness first: removal advice for unknown ignored files must never reach a busy checkout.
-            _require_idle_worktree(path, config)
-            _require_disposable_ignored_paths(path, main)
+            _require_idle_worktree(path)
+            _require_disposable_ignored_paths(path, main, config.workflow.cleanup_ignored_paths)
             gw.git(root, "worktree", "remove", "--", path)
         return {"status": "removed", "path": str(path), "branch": registered}
     except Exception as exc:

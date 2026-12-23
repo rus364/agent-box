@@ -809,14 +809,17 @@ records the verdict without provider usage or reviewer wall time.
   An unfinished Git operation and index flags that can hide local changes
   preserve the checkout. Ignored paths can be removed if they match the
   built-in list of tool caches and installed dependencies (general output
-  directories such as `build/` are not on it) or are regular files byte-identical
+  directories such as `build/` are not on it), match the project's
+  `workflow.cleanup_ignored_paths`, or are regular files byte-identical
   to the corresponding files in the main checkout. Other ignored paths
   preserve the checkout. The result names up to ten paths and gives the manual
   removal command to use after saving local files. Non-force Git removal
   checks the registration, Git lock and final working tree state.
-- The invocation directory and current directories of visible host processes
-  protect live checkouts. A workspace container cannot verify processes
-  outside its namespace and reports a host retry. `land PARENT cleanup`
+- The invocation directory and current directories of visible processes
+  protect live checkouts. A workspace container cannot see processes outside
+  its namespace. Cleanup there relies on the workflow locks shared with the host:
+  removing a clean, integrated checkout loses no committed work, while deferring
+  to the host left a checkout behind after every subtask. `land PARENT cleanup`
   retries managed worktree and branch cleanup over the live hierarchy.
   If a box cannot access origin's filesystem path, the remote step reports
   `skipped` with the host retry command. Local cleanup proceeds independently.

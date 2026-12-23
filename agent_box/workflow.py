@@ -1572,6 +1572,7 @@ def configuration_summary(config):
             **scout_diagnostics(config),
             "cleanup_local_branches": config.workflow.cleanup_local_branches,
             "cleanup_remote_branches": config.workflow.cleanup_remote_branches,
+            "cleanup_ignored_paths": config.workflow.cleanup_ignored_paths,
             "language": config.workflow.language or None,
             "tracker_language": config.workflow.languages().tracker,
             "engineering_language": config.workflow.languages().engineering}

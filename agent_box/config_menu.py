@@ -210,6 +210,7 @@ HELP = {
     "workflow.review.wait_seconds": "How long a cloud review round waits for the bot's answer in the pull request, in seconds (default 3600). Past it the round ends without a verdict and the coordinator switches to the local route when it is within the approval scope, reporting the switch; silence is never approval. Must be a positive integer.",
     "workflow.cleanup_local_branches": "Delete a proven merged local parent branch after Done. Checked-out and unproven branches are preserved.",
     "workflow.cleanup_remote_branches": "Delete a proven merged parent branch on origin with an exact head lease. Disabled by default.",
+    "workflow.cleanup_ignored_paths": "JSON list of glob patterns for git-ignored files that cleanup may delete with a finished managed worktree, e.g. [\"target/**\"]. Same matching as review ignored paths. List only output the project can regenerate; other ignored files preserve the worktree.",
 }
 ACTION_HELP = {
     "save": "Validate the draft, save it, and apply selected host integrations. This is the only menu action that writes changes.",
@@ -381,7 +382,8 @@ MENU_GROUPS = {
     ),
     ("workflow",): (
         ("Workflow", ("enabled", "worktrees", "parallel_tasks")),
-        ("Delivery", ("merge_mode", "auto_push", "cleanup_local_branches", "cleanup_remote_branches")),
+        ("Delivery", ("merge_mode", "auto_push", "cleanup_local_branches", "cleanup_remote_branches",
+                      "cleanup_ignored_paths")),
         ("Project text", ("language", "tracker_language")),
         ("Roles", ("use_tiers", "reserve_percent", "balance", "worker", "scout", "review", "sync")),
         ("Delegation", ("delegation_grant", "timeout_seconds", "text_max_bytes", "text_retention_days")),

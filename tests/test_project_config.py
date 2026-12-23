@@ -162,6 +162,8 @@ class ProjectConfigTests(unittest.TestCase):
                      {'workflow': {'review': {'sensitive_paths': [None]}}},
                      {'workflow': {'review': {'ignored_paths': [None]}}},
                      {'workflow': {'review': {'ignored_paths': '**/*.md'}}},
+                     {'workflow': {'cleanup_ignored_paths': [None]}},
+                     {'workflow': {'cleanup_ignored_paths': 'target/**'}},
                      {'workflow': {'tiers': {'0': {'codex': {'effort': ''}}}}},
                      {'tracker': {'connections': {'vikunja': {'url': 'https://u:secret@host'}}}},
                      {'box': {'k3s': {'version': 'v1.33'}}}, {'box': {'k3s': {'lifetime': 'forever'}}},

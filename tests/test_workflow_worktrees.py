@@ -2311,28 +2311,86 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
         self.assertFalse(target.exists())
 
-    def test_finish_cli_retains_checkout_when_the_runtime_snapshot_is_a_container(self):
-        """The project overlay keeps the session marker used to protect host processes."""
+    def finished_child(self, ignored=None):
+        """A validated child whose integrated checkout is ready for finish to remove."""
         self.config.workflow.merge_mode = "local"
         child = self.child()
         target = Path(self.begin(child.id)["worktree"]["path"])
-        head = self.commit(target, "integrated", "accepted work")
+        if ignored:
+            self.commit(target, ".gitignore", ignored)
+        self.commit(target, "integrated", "accepted work")
         self.validate(child, target)
+        return child, target
+
+    def finish_in_box(self, child):
+        """Finish through the CLI with the snapshot and project overlay a workspace box uses."""
         snapshot = self.directory / "runtime.json"
         snapshot.write_text(json.dumps(self.config.to_dict() | {"container": True}), encoding="utf-8")
         output = StringIO()
-
         with (chdir(self.root), patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
               patch.object(workflow, "effective_config", effective_config), redirect_stdout(output)):
             status = workflow.main(["finish", child.id])
-
         result = json.loads(output.getvalue())
-        self.assertEqual(status, 0, result)
-        cleanup = result["cleanup"]["worktree"]
-        self.assertEqual((result["state"], cleanup["status"]), ("Done", "preserved"))
-        self.assertIn("Retry on the host", cleanup["reason"])
-        self.assertEqual(gw.head_sha(target), head)
-        self.assertEqual(gw.current_branch(target), gw.branch_name(child))
+        self.assertEqual((status, result.get("state")), (0, "Done"), result)
+        return result["cleanup"]["worktree"]
+
+    def test_finish_in_a_box_removes_the_integrated_worktree(self):
+        """Deferring to the host left a checkout behind after every subtask finished in a box."""
+        child, target = self.finished_child()
+
+        self.assertEqual(self.finish_in_box(child)["status"], "removed")
+        self.assertFalse(target.exists())
+        self.assertNotIn(target, gw.worktree_inventory(self.root)[1])
+
+    def test_finish_in_a_box_preserves_a_worktree_in_use(self):
+        """A box still sees its own processes and the locks it shares with the host."""
+        child, target = self.finished_child()
+        with workflow_state.lock(target, "review", task=child.id):
+            self.assertIn("Wait for the review", self.finish_in_box(child)["reason"])
+        process = subprocess.Popen(["sleep", "60"], cwd=target)
+        try:
+            cleanup = self.finish_in_box(child)
+        finally:
+            process.kill()
+            process.wait()
+        self.assertEqual(cleanup["status"], "preserved")
+        self.assertIn(f"Process {process.pid} is using the checkout", cleanup["reason"])
+        self.assertTrue(target.is_dir())
+
+        self.assertEqual(self.finish_in_box(child)["status"], "removed")
+
+    def test_finish_in_a_box_keeps_the_registration_of_a_missing_worktree(self):
+        """The directory may only be outside the box's mounts, with work still in it."""
+        child, target = self.finished_child()
+        with workflow_state.lock(target, "review", task=child.id):
+            self.finish_in_box(child)
+        moved = self.directory / "unmounted"
+        target.rename(moved)
+
+        cleanup = self.finish_in_box(child)
+
+        self.assertEqual(cleanup["status"], "preserved")
+        self.assertIn("Registered directory is missing", cleanup["reason"])
+        self.assertIn(target, gw.worktree_inventory(self.root)[1])
+
+    def test_finish_removes_only_ignored_output_the_project_declared_regenerable(self):
+        """A project knows its build output; one undeclared file must still keep the whole checkout."""
+        self.config.workflow.cleanup_ignored_paths = ["target/**"]
+        child, target = self.finished_child(ignored="target/\n.env\n")
+        (target / "target" / "debug").mkdir(parents=True)
+        (target / "target" / "debug" / "artifact").write_text("regenerable")
+        # Build tools cache whole repositories, which Git lists as one directory entry.
+        gw.git(target, "init", "-q", "target/advisory-db")
+        (target / ".env").write_text("LOCAL=1\n")
+
+        reason = self.dispatch("finish", child.id)["cleanup"]["worktree"]["reason"]
+        self.assertIn("local data: .env. ", reason)
+        self.assertIn("workflow.cleanup_ignored_paths", reason)
+        self.assertTrue((target / "target" / "debug" / "artifact").exists())
+
+        (target / ".env").unlink()
+        self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
+        self.assertFalse(target.exists())
 
     def test_child_after_sync_opens_from_main_after_finish_removes_its_checkout(self):
         """A finished child's source stays readable from main while its parent holds the integrated branch."""

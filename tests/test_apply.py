@@ -1856,6 +1856,7 @@ class ApplyConfigTests(unittest.TestCase):
             ("host.notifications.telegram_token", {"value": "private-marker"}),
             ("workflow.review.max_files", "5"),
             ("workflow.review.ignored_paths", ["docs/**", 1]),
+            ("workflow.cleanup_ignored_paths", ["target/**", 1]),
             ("workflow.worker.models", [{"provider": "codex", "model": ["private-marker"], "speed": "fast"}]),
             ("workflow.merge_mode", ""),
             ("agents.default", "private-marker"),

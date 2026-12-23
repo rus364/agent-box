@@ -1146,6 +1146,8 @@ class WorkflowConfig:
     sync: PlanSyncConfig = field(default_factory=PlanSyncConfig)
     cleanup_local_branches: bool = False
     cleanup_remote_branches: bool = False
+    #: Empty by default: only the project knows which of its ignored output is regenerable.
+    cleanup_ignored_paths: list[str] = field(default_factory=list)
     worker: WorkerConfig = field(default_factory=WorkerConfig)
     #: Engineering language and tracker fallback, preserving existing configurations.
     #: Empty keeps English engineering and each task's own tracker language.
@@ -1324,6 +1326,8 @@ class WorkflowConfig:
         for key in ("worktrees", "delegation_grant", "use_tiers", "auto_push",
                     "cleanup_local_branches", "cleanup_remote_branches"):
             setattr(result, key, _bool(data, key, getattr(result, key)))
+        if isinstance(data.get("cleanup_ignored_paths"), list):
+            result.cleanup_ignored_paths = [s for s in data["cleanup_ignored_paths"] if isinstance(s, str)]
         result.timeout_seconds = _number(data, "timeout_seconds", result.timeout_seconds)
         result.scout = ScoutConfig.from_dict(data.get("scout"))
         result.balance = BalanceConfig.from_dict(data.get("balance"))
