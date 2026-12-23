@@ -2379,7 +2379,6 @@ class ManagedWorktreeTests(unittest.TestCase):
         child, target = self.finished_child(ignored="target/\n.env\n")
         (target / "target" / "debug").mkdir(parents=True)
         (target / "target" / "debug" / "artifact").write_text("regenerable")
-        # Build tools cache whole repositories, which Git lists as one directory entry.
         gw.git(target, "init", "-q", "target/advisory-db")
         (target / ".env").write_text("LOCAL=1\n")
 
@@ -2391,6 +2390,40 @@ class ManagedWorktreeTests(unittest.TestCase):
         (target / ".env").unlink()
         self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
         self.assertFalse(target.exists())
+
+    def test_malformed_cleanup_globs_stop_finish_before_anything_changes(self):
+        """The list authorizes deletion, so a hand edit is reported instead of partly applied."""
+        child, target = self.finished_child()
+        for value in (["target/**", 1], "target/**", [""]):
+            self.config.workflow.cleanup_ignored_paths = value
+            snapshot = self.directory / "runtime.json"
+            snapshot.write_text(json.dumps(self.config.to_dict()), encoding="utf-8")
+            output = StringIO()
+            with self.subTest(value=value):
+                with (chdir(self.root), redirect_stdout(output),
+                      patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}),
+                      patch.object(workflow, "effective_config", effective_config)):
+                    status = workflow.main(["finish", child.id])
+                self.assertNotEqual(status, 0)
+                self.assertIn("workflow.cleanup_ignored_paths must be a list", output.getvalue())
+                self.assertTrue(target.is_dir())
+                self.assertEqual(self.tasks[child.id].state, "In progress")
+
+    def test_finish_keeps_a_nested_repository_matched_only_by_its_own_name(self):
+        """Git lists it as one entry, so a name match would delete files the glob never covered."""
+        self.config.workflow.cleanup_ignored_paths = ["target/*-db"]
+        child, target = self.finished_child(ignored="target/\n")
+        gw.git(target, "init", "-q", "target/advisory-db")
+        notes = target / "target" / "advisory-db" / "notes.txt"
+        notes.write_text("only copy")
+
+        cleanup = self.dispatch("finish", child.id)["cleanup"]["worktree"]
+        self.assertEqual(cleanup["status"], "preserved")
+        self.assertIn("target/advisory-db", cleanup["reason"])
+        self.assertTrue(notes.exists())
+
+        self.config.workflow.cleanup_ignored_paths = ["target/*-db/**"]
+        self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
 
     def test_child_after_sync_opens_from_main_after_finish_removes_its_checkout(self):
         """A finished child's source stays readable from main while its parent holds the integrated branch."""

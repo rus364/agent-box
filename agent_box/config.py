@@ -1236,6 +1236,9 @@ class WorkflowConfig:
             errors.append("workflow.sync.events must list before, after, or plan")
         if not isinstance(self.sync.paths, list) or any(not isinstance(path, str) or not path for path in self.sync.paths):
             errors.append("workflow.sync.paths must be a list of nonempty glob patterns")
+        if (not isinstance(self.cleanup_ignored_paths, list)
+                or any(not isinstance(path, str) or not path for path in self.cleanup_ignored_paths)):
+            errors.append("workflow.cleanup_ignored_paths must be a list of nonempty glob patterns")
         if self.review.policy not in ("off", "auto", "always"):
             errors.append("workflow.review.policy must be off, auto, or always")
         if self.review.final_review and not self.review.final_reviewer.get("model"):
@@ -1326,8 +1329,8 @@ class WorkflowConfig:
         for key in ("worktrees", "delegation_grant", "use_tiers", "auto_push",
                     "cleanup_local_branches", "cleanup_remote_branches"):
             setattr(result, key, _bool(data, key, getattr(result, key)))
-        if isinstance(data.get("cleanup_ignored_paths"), list):
-            result.cleanup_ignored_paths = [s for s in data["cleanup_ignored_paths"] if isinstance(s, str)]
+        # Kept raw for validate(): this list authorizes deletion, so a malformed one must stop.
+        result.cleanup_ignored_paths = data.get("cleanup_ignored_paths", result.cleanup_ignored_paths)
         result.timeout_seconds = _number(data, "timeout_seconds", result.timeout_seconds)
         result.scout = ScoutConfig.from_dict(data.get("scout"))
         result.balance = BalanceConfig.from_dict(data.get("balance"))
