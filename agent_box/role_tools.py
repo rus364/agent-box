@@ -1843,10 +1843,15 @@ def serve(config, work_fds=()):
                 else:
                     code = "source_encoding" if isinstance(exc, UnicodeDecodeError) else "source_permission"
                 if role == "reviewer":
-                    # A tool error ends the MiniMax turn. Keep the missing
-                    # evidence explicit while allowing a reasoned refusal.
-                    failed.with_name("unreadable-source").touch()
-                    message = DIAGNOSTIC_MESSAGES[code] + ". Explain the limitation and report INCONCLUSIVE."
+                    # A tool error ends the MiniMax turn, so the reviewer gets a hint.
+                    # Only damaged round evidence limits the verdict. Images and other
+                    # unreadable project files do not invalidate the rest of the review.
+                    if code == "unreadable_navigation":
+                        failed.with_name("damaged-evidence").touch()
+                        advice = "Explain the limitation and report INCONCLUSIVE."
+                    else:
+                        advice = "Name the file and this limitation in Coverage, then judge the rest of the change."
+                    message = f"{DIAGNOSTIC_MESSAGES[code]}. {advice}"
                     result = {"content": [{"type": "text", "text": message}]}
                 else:
                     result = refuse(code)

@@ -3145,6 +3145,8 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
         "(start/limit in inspect_path, offset/limit in Read). "
         "If recovery fails, return INCONCLUSIVE with the unresolved page and line range.\n"
         "Check every path in the assigned patch, including renames. Read deleted code in the patch. "
+        "Images and other binary files have no text to read: check their path, mode and references, "
+        "and name them in Coverage. An unreadable project file alone does not require INCONCLUSIVE. "
         "Inspect relevant source and tests. If the checkout differs, inspect source at the recorded head. "
         "For permitted native Git reads use GIT_GRAFT_FILE= git --no-replace-objects. "
         "You work read-only and the test suite cannot be run from this round. "

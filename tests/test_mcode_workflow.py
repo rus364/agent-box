@@ -2575,7 +2575,7 @@ open('consumed', 'w').close()
             page = index.with_name("f0001-p000001.txt")
             route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
             server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
-            unreadable = private / "unreadable-source"
+            damaged = private / "damaged-evidence"
             receipt = private / "read-patch"
 
             for options in (dict(start=0), dict(limit=9999), dict(start=0, limit=9999), dict(offset=-1)):
@@ -2587,7 +2587,7 @@ open('consumed', 'w').close()
                     self.assertEqual(text, "Invalid navigation slice arguments: start >= 1, "
                                            "1 <= limit <= 2000, offset >= 0")
                     self.assertFalse(failed.exists())
-                    self.assertFalse(unreadable.exists())
+                    self.assertFalse(damaged.exists())
                     self.assertFalse(receipt.exists())
 
             reply = self.inspect_reply(server, page)
@@ -2595,7 +2595,7 @@ open('consumed', 'w').close()
             self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
             self.assertTrue(receipt.exists())
             self.assertFalse(failed.exists())
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
 
     def test_navigation_recovery_past_page_end_allows_corrected_read(self):
         """A cursor past the page end must leave the reviewer able to earn patch credit."""
@@ -2606,7 +2606,7 @@ open('consumed', 'w').close()
             page = index.with_name("f0001-p000001.txt")
             route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
             server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
-            unreadable = private / "unreadable-source"
+            damaged = private / "damaged-evidence"
             receipt = private / "read-patch"
 
             reply = self.inspect_reply(server, page, start=151)
@@ -2615,7 +2615,7 @@ open('consumed', 'w').close()
             self.assertTrue(text.startswith("End of navigation page."), text)
             self.assertTrue(nav.nav_page_fits(text.encode()))
             self.assertFalse(failed.exists())
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
             self.assertFalse(receipt.exists())
 
             reply = self.inspect_reply(server, page)
@@ -2623,7 +2623,7 @@ open('consumed', 'w').close()
             self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
             self.assertTrue(receipt.exists())
             self.assertFalse(failed.exists())
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
 
     def test_missing_or_changed_navigation_evidence_allows_inconclusive(self):
         """Even a previously delivered page must match the round on each read."""
@@ -2639,13 +2639,13 @@ open('consumed', 'w').close()
                 original = page.read_bytes()
                 route = {"assignment": {"required_reads": dict(pages=[], changes=True)}}
                 server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
-                unreadable = private / "unreadable-source"
+                damaged = private / "damaged-evidence"
 
                 reply = self.inspect_reply(server, page)
                 self.assertNotIn("isError", reply)
                 self.assertEqual(reply["content"][0]["text"].encode(), numbered(original))
                 self.assertTrue((private / "read-patch").exists())
-                self.assertFalse(unreadable.exists())
+                self.assertFalse(damaged.exists())
 
                 if damage == "missing":
                     page.unlink()
@@ -2662,7 +2662,7 @@ open('consumed', 'w').close()
                 reply = self.inspect_reply(server, page)
                 self.assertNotIn("isError", reply)
                 self.assertEqual(reply["content"][0]["text"], diagnostic)
-                self.assertTrue(unreadable.exists())
+                self.assertTrue(damaged.exists())
                 self.assertFalse(failed.exists())
 
     def test_unlisted_navigation_page_allows_corrected_read(self):
@@ -2677,13 +2677,13 @@ open('consumed', 'w').close()
                            nav_scope="base...head")
             route = {"assignment": {"required_reads": reading}}
             server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
-            unreadable = private / "unreadable-source"
+            damaged = private / "damaged-evidence"
             receipt = private / "read-patch"
 
             reply = self.inspect_reply(server, index.with_name("f0099-p000001.txt"))
             self.assertNotIn("isError", reply)
             self.assertEqual(reply["content"][0]["text"], "Not found")
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
             self.assertFalse(failed.exists())
             self.assertFalse(receipt.exists())
 
@@ -2691,7 +2691,7 @@ open('consumed', 'w').close()
             self.assertNotIn("isError", reply)
             self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
             self.assertTrue(receipt.exists())
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
             self.assertFalse(failed.exists())
 
     def test_malformed_navigation_selector_allows_corrected_read(self):
@@ -2706,7 +2706,7 @@ open('consumed', 'w').close()
                            nav_scope="base...head")
             route = {"assignment": {"required_reads": reading}}
             server, failed = role_tools.server(route, "reviewer", private, self.root, [package])
-            unreadable = private / "unreadable-source"
+            damaged = private / "damaged-evidence"
             receipt = private / "read-patch"
 
             reply = self.inspect_reply(server, index.with_name("f001-p000001.txt"))
@@ -2716,7 +2716,7 @@ open('consumed', 'w').close()
             self.assertEqual(text, "Invalid navigation page selector. "
                                    "Use exact filenames linked from nav/index-000001.txt.")
             self.assertFalse(failed.exists())
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
             self.assertFalse(receipt.exists())
 
             overlong_index = index.with_name("index-" + "0" * 300 + "1.txt")
@@ -2727,7 +2727,7 @@ open('consumed', 'w').close()
             self.assertTrue(text.startswith("Invalid navigation page selector. "), text)
             self.assertIn("Use exact filenames linked from nav/index-000001.txt.", text)
             self.assertFalse(failed.exists())
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
             self.assertFalse(receipt.exists())
 
             reply = self.inspect_reply(server, page)
@@ -2735,7 +2735,7 @@ open('consumed', 'w').close()
             self.assertEqual(reply["content"][0]["text"].encode(), numbered(page.read_bytes()))
             self.assertTrue(receipt.exists())
             self.assertFalse(failed.exists())
-            self.assertFalse(unreadable.exists())
+            self.assertFalse(damaged.exists())
 
             self.assertFalse(self.inspect_reply(server, index.parent).get("isError"))
             self.assertFalse(failed.exists())
@@ -2781,7 +2781,7 @@ open('consumed', 'w').close()
             self.assertEqual(reply["content"][0]["text"],
                              "Review navigation evidence is missing, changed, or invalid. "
                              "Explain the limitation and report INCONCLUSIVE.")
-            self.assertTrue((private / "unreadable-source").exists())
+            self.assertTrue((private / "damaged-evidence").exists())
             self.assertFalse((private / "read-patch").exists())
             self.assertFalse(failed.exists())
 
@@ -2928,7 +2928,7 @@ open('consumed', 'w').close()
                             reply = self.inspect_reply(server, path)
                             self.assertIn(path.read_text(), reply["content"][0]["text"])
                             self.assertFalse(failed.exists())
-                            self.assertFalse(failed.with_name("unreadable-source").exists())
+                            self.assertFalse(failed.with_name("damaged-evidence").exists())
                     for entry in ("inactive/private", "INACTIVE/PRIVATE"):
                         with self.assertRaises(ValueError):
                             role_tools.file_tool(self.root, [], "inspect_path", dict(path=entry), protected=protected)
@@ -2938,7 +2938,7 @@ open('consumed', 'w').close()
                 with self.assertRaises(OSError):
                     role_tools.file_tool(self.root, [], "inspect_path", dict(path="AGENTS.md"), protected=protected)
 
-    def test_only_authorized_review_reads_can_report_permission_denied_as_inconclusive(self):
+    def test_permission_denied_on_an_authorized_review_read_is_only_a_limitation(self):
         """Protected names receive only a refusal. Unverified reads remain failures."""
         nested = self.root / "nested"
         nested.mkdir()
@@ -2976,8 +2976,8 @@ open('consumed', 'w').close()
                 protected = ".git" in Path(entry).parts
                 self.assertEqual(reply.get("isError", False), not (allowed or protected))
                 self.assertNotIn("instructions", reply["content"][0]["text"])
-                self.assertEqual("INCONCLUSIVE" in reply["content"][0]["text"], allowed)
-                self.assertEqual(failed.with_name("unreadable-source").exists(), allowed)
+                self.assertEqual("limitation in Coverage" in reply["content"][0]["text"], allowed)
+                self.assertFalse(failed.with_name("damaged-evidence").exists())
                 self.assertEqual(failed.exists(), not (allowed or protected))
 
     def test_live_and_recorded_text_preserve_endings_and_report_invalid_utf8(self):
@@ -3000,9 +3000,9 @@ open('consumed', 'w').close()
                 self.assertEqual(page["content"][0]["text"], "2\tsecond\r[more at line 3]")
                 self.assertFalse(bad.get("isError"))
                 self.assertIn("UTF-8", bad["content"][0]["text"])
-                self.assertIn("INCONCLUSIVE", bad["content"][0]["text"])
+                self.assertIn("limitation in Coverage", bad["content"][0]["text"])
                 self.assertFalse(failed.exists())
-                failed.with_name("unreadable-source").unlink()
+                self.assertFalse(failed.with_name("damaged-evidence").exists())
 
     def test_scoped_history_requires_reachable_commits_even_in_a_shared_store(self):
         """An alternate can contain another project's commits as well as this repository's HEAD."""
@@ -3950,11 +3950,18 @@ for entry in extra:
             self.assertEqual(refused["verdict"], "INCONCLUSIVE")
             self.assertEqual(refused["reconciliation"]["status"], "applied")
             self.assertEqual(workflow.read_evidence(self.root, self.task)["review"]["verdict"], "INCONCLUSIVE")
-            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + incomplete + answer)
-            with self.assertRaisesRegex(workflow.ProviderFailures, "unreadable source"):
+            damaged = "extra = []\n" + reader + r"""
+page = root / "nav" / patch
+page.parent.chmod(0o700)
+page.unlink()
+inspect(page)
+"""
+            (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + damaged + answer)
+            with self.assertRaisesRegex(workflow.ProviderFailures, "navigation evidence was damaged"):
                 self.run_workflow("review", "1", "--managed", "--author", "claude")
             outside = str(self.root.parent / "unassigned-source")
-            complete = f"extra = {[outside, '.git/config']!r}\n" + reader
+            # An image or other binary file in the change must not cost the reviewer its verdict.
+            complete = f"extra = {[outside, '.git/config', str(self.root / 'binary')]!r}\n" + reader
             (bin_dir / "mcode").write_text("#!/usr/bin/env python3\n" + version + complete + answer)
             with patch.object(role_tools, "server", wraps=role_tools.server) as server:
                 result = self.run_workflow("review", "1", "--managed", "--author", "claude")

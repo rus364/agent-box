@@ -915,9 +915,10 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   text hunks. Otherwise read the binary, mode or path changes. File headers,
   context and line numbers alone do not count. Without those reads only
   INCONCLUSIVE is accepted.
-  If permissions prevent traversing an assigned path or reading the file,
-  or its contents fail UTF-8 decoding, identify the path and return
-  INCONCLUSIVE. Scope violations still stop the run.
+  Damaged navigation evidence also leaves only INCONCLUSIVE. A project file
+  that permissions block or that is not UTF-8 text, such as an image, does not
+  limit the verdict. The reviewer names it in Coverage and judges the rest.
+  Scope violations still stop the run.
   This checks delivery, not how thoroughly a reviewer assessed the changes.
   PASS may include LOW notes. The result keeps these under `notes`, separate
   from findings that require work. A higher severity conflicts with PASS,

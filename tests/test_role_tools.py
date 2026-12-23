@@ -128,7 +128,7 @@ class RecordedSourceTests(unittest.TestCase):
                 self.assertIn("+fix", shown["delta.diff"])
                 self.assertIn(r"+caf\xe9 and \\xe9", shown["base-overlap.diff"])
                 self.assertTrue(role_tools.reading_delivered(private, reading))
-                self.assertFalse((private / "unreadable-source").exists())
+                self.assertFalse((private / "damaged-evidence").exists())
 
     def test_missing_workflow_page_points_to_grant_without_credit_or_denial(self):
         """Omitting the round directory must allow a retry, and only the real page earns credit."""

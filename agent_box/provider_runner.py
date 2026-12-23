@@ -2089,8 +2089,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 if reviewer:
                     # A format-only turn cannot establish that the original reviewer read the evidence.
                     evidence_error = repair.evidence_error if repair else None
-                    if scoped and (private / "unreadable-source").exists():
-                        evidence_error = "reviewer encountered unreadable source and must report INCONCLUSIVE"
+                    if scoped and (private / "damaged-evidence").exists():
+                        evidence_error = "review navigation evidence was damaged, so only INCONCLUSIVE is accepted"
                     elif scoped and not repair and reading is not None and not role_tools.reading_delivered(private, reading):
                         evidence_error = "scoped reviewer did not read required pages or change evidence"
                     try:
