@@ -1241,8 +1241,8 @@ def main() -> None:
             from .provider_runner import require_sync_coordinator
             require_sync_coordinator()
         # A redraw has its own Git budget and reads usage settings without project overrides.
-        # Live attach uses its admitted policy. Role guidance comes from the package.
-        if args[:1] not in (["attach"], ["statusline"]) and args[:2] != ["workflow", "behavior"]:
+        # A version query works in a broken project. Live attach uses its admitted policy. Role guidance comes from the package.
+        if args[:1] not in (["attach"], ["statusline"], ["version"]) and args[:2] != ["workflow", "behavior"]:
             from . import project_config
 
             project_config.load()
@@ -1284,7 +1284,7 @@ def main() -> None:
             selftest(); return
         if args and args[0] in {"help", "-h", "--help"}:
             usage_text(); return
-        if args and args[0] == "version":  # after "--"; the plain form returned before configuration loaded
+        if args and args[0] == "version":  # after "--"
             version_command(args[1:]); return
         if args and args[0] in {"build", "update", "rebuild"}:
             if len(args) != 1: die(f"agent-box {args[0]} takes no arguments")

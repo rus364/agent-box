@@ -2478,6 +2478,22 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual((row["task"], row["worktree"]["status"]), (child.id, "removed"), row)
         self.assertFalse(target.exists())
 
+    def test_main_settings_a_box_cannot_see_preserve_branches(self):
+        """A box on a linked checkout sees main's Git directory, not its files; absent must not mean stale."""
+        child, target = self.child_older_than_main_settings(
+            child={"cleanup_ignored_paths": ["target/**"], "cleanup_local_branches": True}, main={})
+        gw.git(self.root, "branch", "integrated", gw.branch_name(child))
+        gw.git(self.root, "add", BINDING_FILE)
+        gw.git(self.root, "commit", "-m", "main settings")
+        (self.root / BINDING_FILE).unlink()
+        config = effective_config(self.config, project_root=target)
+        self.assertTrue(config.workflow.cleanup_local_branches)
+        with self.real_settings():
+            result = workflow.release_branch(target, config, child, gw.branch_name(child), "integrated")
+
+        self.assertIsNotNone(gw.local_branch_head(self.root, gw.branch_name(child)), result)
+        self.assertIn("tracked but not visible here", result["worktree"]["reason"])
+
     def test_invalid_main_settings_preserve_the_worktree_and_keep_done(self):
         """Unreadable permission to delete is no permission, but the integration already happened."""
         child, target = self.child_older_than_main_settings(child={"cleanup_ignored_paths": ["target/**"]}, main={})

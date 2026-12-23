@@ -818,8 +818,9 @@ records the verdict without provider usage or reviewer wall time.
 - The cleanup settings come from the main checkout's project configuration,
   unlike other settings, which come from the task checkout. A task branch can
   predate a change to them. Its stale copy would keep declared output or delete
-  branches the project now keeps. An invalid main configuration preserves
-  everything and leaves Done intact.
+  branches the project now keeps. An invalid main configuration, or a tracked
+  one that a box cannot see, preserves everything and leaves Done intact. A
+  command started in the checkout with the invalid file is refused before any change.
 - The invocation directory and current directories of visible processes
   protect live checkouts. A workspace container cannot see processes outside
   its namespace. Cleanup there relies on the workflow locks shared with the host:

@@ -308,7 +308,14 @@ def current_cleanup_settings(config, main):
     """
     from .workflow import effective_config
 
-    if main is None or not ((main / BINDING_FILE).exists() or (main / BINDING_FILE).is_symlink()):
+    if main is None:
+        return config
+    path = main / BINDING_FILE
+    if not (path.exists() or path.is_symlink()):
+        # A box opened on a linked checkout mounts the shared Git directory without main's files.
+        if gw.git(main, "ls-files", "--", BINDING_FILE):
+            raise AgentBoxError(f"The project configuration {path} is tracked but not visible here. "
+                                "Restore it, or retry on the host if this is a workspace box")
         return config
     current = effective_config(project_root=main)
     if errors := current.workflow.validate(current.agents.external_apis):

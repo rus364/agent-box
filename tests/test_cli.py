@@ -119,9 +119,9 @@ class LaunchOptionDispatchTests(unittest.TestCase):
     def test_version_prints_the_installed_version_without_starting_an_agent(self):
         """A version query must work outside a valid project without preparing or launching a box."""
         from agent_box import cli, project_config, runtime
-        for spelling in ("version", "--version", "-v", "-V"):
+        for spelling in (["version"], ["--version"], ["-v"], ["-V"], ["--", "version"]):
             with self.subTest(spelling=spelling):
-                with unittest.mock.patch("sys.argv", ["agent-box", spelling]), \
+                with unittest.mock.patch("sys.argv", ["agent-box", *spelling]), \
                      unittest.mock.patch("importlib.metadata.version", return_value="2.3.4") as version, \
                      unittest.mock.patch.object(project_config, "load", side_effect=AgentBoxError("broken project")), \
                      unittest.mock.patch("agent_box.upgrades.before_launch") as prepare, \
