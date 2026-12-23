@@ -306,6 +306,7 @@ def current_cleanup_settings(config, main):
     integration proof depends on it. Without a project file in the main checkout,
     as in a bare family, the task's own settings are the only ones there are.
     """
+    from .agy import mount_entries
     from .workflow import effective_config
 
     if main is None:
@@ -314,7 +315,9 @@ def current_cleanup_settings(config, main):
     if not (path.exists() or path.is_symlink()):
         # A box opened on a linked checkout can mount main's .git alone, which hides even an
         # untracked configuration. Elsewhere a tracked file may only be missing from disk.
-        if os.path.ismount(main / ".git") or gw.git(main, "ls-files", "--", BINDING_FILE):
+        # os.path.ismount misses a bind mount within one filesystem.
+        mounted = any(mount == main / ".git" for mount, _ in mount_entries(Path("/proc/self/mountinfo")))
+        if mounted or gw.git(main, "ls-files", "--", BINDING_FILE):
             raise AgentBoxError(f"Cannot confirm the project configuration {path}: it is not visible here. "
                                 "Retry on the host if this is a workspace box, or restore the file")
         return config

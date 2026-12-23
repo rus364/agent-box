@@ -2494,7 +2494,7 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertIn("not visible here", result["worktree"]["reason"])
 
         with (self.subTest("untracked file, only .git mounted"),
-              patch.object(os.path, "ismount", side_effect=lambda path: Path(path) == self.root / ".git")):
+              patch("agent_box.agy.mount_entries", return_value=[(self.root / ".git", {b"rw"})])):
             release()
         with self.subTest("tracked file missing from disk"):
             self.project_settings(self.root)
