@@ -1327,7 +1327,8 @@ remove ignored tool caches and installed dependencies from a built-in list
 (such as `__pycache__`, `.pytest_cache`, `node_modules` and `.venv`), plus ignored
 regular files that match the bytes of the same file in the main checkout.
 A project can add globs for output it always regenerates, such as `target/**`,
-in `workflow.cleanup_ignored_paths`.
+in `workflow.cleanup_ignored_paths`. An ignored nested Git repository needs a
+glob ending in `*`, so that it covers the repository's contents.
 Other ignored paths preserve the worktree. The result lists up to ten such
 paths and gives the exact `git worktree remove --force` command to use after
 saving local files. If cleanup preserves a worktree, the result gives the

@@ -2416,7 +2416,7 @@ class ManagedWorktreeTests(unittest.TestCase):
         notes = target / "target" / "advisory-db" / "notes.txt"
         notes.write_text("only copy")
 
-        for pattern in ("target/*-db", "target/*-db?", "target/*-db[/]"):
+        for pattern in ("target/*-db", "target/*-db/", "target/*-db?", "target/*-db[/]"):
             with self.subTest(pattern=pattern):
                 self.config.workflow.cleanup_ignored_paths = [pattern]
                 cleanup = self.dispatch("finish", child.id)["cleanup"]["worktree"]
