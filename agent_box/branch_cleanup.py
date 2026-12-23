@@ -322,11 +322,12 @@ def _require_disposable_ignored_paths(path, main, patterns=()):
     rows = gw.git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", raw=True)
     retained = []
     for row in filter(None, rows.split(b"\0")):
-        # Git lists a nested repository as one entry ending in "/". Matching with the slash
-        # requires a glob that covers the subtree instead of just the directory's name.
+        # Git lists a nested repository as one entry ending in "/". Only a glob ending in "*",
+        # which then matches everything below, or in "/", which names the directory, covers it.
         name = os.fsdecode(row)
         relative = Path(name)
-        if (not any(path_matches(name, pattern) for pattern in patterns)
+        covering = [pattern for pattern in patterns if not name.endswith("/") or pattern.endswith(("*", "/"))]
+        if (not any(path_matches(name, pattern) for pattern in covering)
                 and not _disposable_ignored_path(path, main, relative)):
             retained.append(shlex.quote(str(relative)))
             if len(retained) == 10:

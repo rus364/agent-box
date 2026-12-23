@@ -2409,18 +2409,20 @@ class ManagedWorktreeTests(unittest.TestCase):
                 self.assertTrue(target.is_dir())
                 self.assertEqual(self.tasks[child.id].state, "In progress")
 
-    def test_finish_keeps_a_nested_repository_matched_only_by_its_own_name(self):
+    def test_finish_keeps_a_nested_repository_not_covered_by_the_glob(self):
         """Git lists it as one entry, so a name match would delete files the glob never covered."""
-        self.config.workflow.cleanup_ignored_paths = ["target/*-db"]
         child, target = self.finished_child(ignored="target/\n")
         gw.git(target, "init", "-q", "target/advisory-db")
         notes = target / "target" / "advisory-db" / "notes.txt"
         notes.write_text("only copy")
 
-        cleanup = self.dispatch("finish", child.id)["cleanup"]["worktree"]
-        self.assertEqual(cleanup["status"], "preserved")
-        self.assertIn("target/advisory-db", cleanup["reason"])
-        self.assertTrue(notes.exists())
+        for pattern in ("target/*-db", "target/*-db?", "target/*-db[/]"):
+            with self.subTest(pattern=pattern):
+                self.config.workflow.cleanup_ignored_paths = [pattern]
+                cleanup = self.dispatch("finish", child.id)["cleanup"]["worktree"]
+                self.assertEqual(cleanup["status"], "preserved")
+                self.assertIn("target/advisory-db", cleanup["reason"])
+                self.assertTrue(notes.exists())
 
         self.config.workflow.cleanup_ignored_paths = ["target/*-db/**"]
         self.assertEqual(self.dispatch("finish", child.id)["cleanup"]["worktree"]["status"], "removed")
