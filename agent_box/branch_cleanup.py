@@ -312,10 +312,11 @@ def current_cleanup_settings(config, main):
         return config
     path = main / BINDING_FILE
     if not (path.exists() or path.is_symlink()):
-        # A box opened on a linked checkout mounts the shared Git directory without main's files.
-        if gw.git(main, "ls-files", "--", BINDING_FILE):
-            raise AgentBoxError(f"The project configuration {path} is tracked but not visible here. "
-                                "Restore it, or retry on the host if this is a workspace box")
+        # A box opened on a linked checkout can mount main's .git alone, which hides even an
+        # untracked configuration. Elsewhere a tracked file may only be missing from disk.
+        if os.path.ismount(main / ".git") or gw.git(main, "ls-files", "--", BINDING_FILE):
+            raise AgentBoxError(f"Cannot confirm the project configuration {path}: it is not visible here. "
+                                "Retry on the host if this is a workspace box, or restore the file")
         return config
     current = effective_config(project_root=main)
     if errors := current.workflow.validate(current.agents.external_apis):

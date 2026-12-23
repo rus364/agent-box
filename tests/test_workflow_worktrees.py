@@ -2483,16 +2483,24 @@ class ManagedWorktreeTests(unittest.TestCase):
         child, target = self.child_older_than_main_settings(
             child={"cleanup_ignored_paths": ["target/**"], "cleanup_local_branches": True}, main={})
         gw.git(self.root, "branch", "integrated", gw.branch_name(child))
-        gw.git(self.root, "add", BINDING_FILE)
-        gw.git(self.root, "commit", "-m", "main settings")
         (self.root / BINDING_FILE).unlink()
         config = effective_config(self.config, project_root=target)
         self.assertTrue(config.workflow.cleanup_local_branches)
-        with self.real_settings():
-            result = workflow.release_branch(target, config, child, gw.branch_name(child), "integrated")
 
-        self.assertIsNotNone(gw.local_branch_head(self.root, gw.branch_name(child)), result)
-        self.assertIn("tracked but not visible here", result["worktree"]["reason"])
+        def release():
+            with self.real_settings():
+                result = workflow.release_branch(target, config, child, gw.branch_name(child), "integrated")
+            self.assertIsNotNone(gw.local_branch_head(self.root, gw.branch_name(child)), result)
+            self.assertIn("not visible here", result["worktree"]["reason"])
+
+        with (self.subTest("untracked file, only .git mounted"),
+              patch.object(os.path, "ismount", side_effect=lambda path: Path(path) == self.root / ".git")):
+            release()
+        with self.subTest("tracked file missing from disk"):
+            self.project_settings(self.root)
+            gw.git(self.root, "add", BINDING_FILE)
+            (self.root / BINDING_FILE).unlink()
+            release()
 
     def test_invalid_main_settings_preserve_the_worktree_and_keep_done(self):
         """Unreadable permission to delete is no permission, but the integration already happened."""
