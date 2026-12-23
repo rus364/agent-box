@@ -1,5 +1,24 @@
 # Release notes
 
+## 0.5.5
+
+- Cleanup after finish and landing now reads `workflow.cleanup_ignored_paths`,
+  `workflow.cleanup_local_branches` and `workflow.cleanup_remote_branches` from
+  the project settings in the main checkout. Before, it used the task branch's
+  copy, so branches created before you changed a setting ignored the change.
+  Without `.agent-box.json` in the main checkout, the task's settings still
+  apply. If the main settings are invalid or a box cannot see them, cleanup
+  keeps the worktree and branches and says why.
+  [Managed checkout cleanup](docs/integrations/workflow.md#landing)
+
+- `agent-box version`, `-v` and `-V` now print the agent-box version, as
+  `--version` does. Before, `-v` and `-V` started the default agent, and
+  `version` was refused. To ask an agent for its version, name it:
+  `agent-box codex --version`. [Usage](docs/usage.md)
+
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
+  reopen host sessions.
+
 ## 0.5.4
 
 - Finished task worktrees are now removed from inside a workspace box too.
