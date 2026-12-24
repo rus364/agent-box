@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from agent_box import (
-    agy, cli, config as config_module, external_launch, herdr, launch_options, paths, project_config, runtime,
+    agy, cli, config as config_module, external_launch, herdr, launch_options, paths, personal_config, project_config, runtime,
     statusline, usage,
 )
 from agent_box.config import AGENT_PROXY_FILE, Config
@@ -414,6 +414,7 @@ class AgyUsageTests(unittest.TestCase):
         project_config.save(binding, {"box": {"persistent_cache": True}})
         workspace = runtime.workspace_runtime_state(Workspace(self.root, self.root))
         with (mock.patch.object(project_config, "project_path", return_value=binding),
+              mock.patch.object(personal_config, "current", return_value=({}, [])),
               mock.patch.object(runtime, "POLICY_RUNTIME_DIR", self.root / "policy"),
               mock.patch.object(agy, "state_mounted", return_value=True),
               mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("queried provider"))):

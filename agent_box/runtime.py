@@ -383,9 +383,10 @@ def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dic
     # A host session's snapshot omits proxy settings. Its next launch can
     # read the live global choice; a workspace only has the launch handoff.
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
-        from . import personal_config
-        saved = load_config()
-        return personal_config.layered(saved, {}, personal_config.host_settings()).agents.proxy.environment()
+        from .project_config import merge
+        personal = getattr(getattr(config, "_project_base", config), "_personal", None)
+        chosen = {"agents": {"proxy": personal["proxy"] if personal else {}}}
+        return Config.from_dict(merge(load_config().to_dict(), chosen)).agents.proxy.environment()
     return config.agents.proxy.environment(inherited)
 
 
@@ -1354,7 +1355,6 @@ def launch_config(options=None, *, box_policy=None):
     base = runtime_config_base()
     overrides = {**getattr(base, "_launch", {}), **options.overrides}
     config = effective_config(base)
-    personal_config.leave_environment(config, os.environ)
     if "notify" in options.overrides:
         personal_config.speak_by_flag(config)
     if overrides.get("notify"):
@@ -6344,8 +6344,6 @@ def _host_main(
     options = options or LaunchOptions()
     workspace = resolved_workspace(options.workspace)
     config = launch_config(options)
-    from .personal_config import leave_environment
-    leave_environment(config, env)
     from .external_config import model_warnings
     for problem in model_warnings(config):
         warn(problem)

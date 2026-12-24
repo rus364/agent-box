@@ -1308,7 +1308,8 @@ def main() -> None:
         # Native hooks use their payload and rendered credentials even in a project with broken configuration.
         notify_command(sys.argv[2:])
         return
-    from . import launch_options, mcode
+    from . import launch_options, mcode, personal_config
+    personal_config.leave_session()
     mcode.restore_account(os.environ)
     try:
         options, args = launch_options.parse(sys.argv[1:])

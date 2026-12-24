@@ -11,12 +11,16 @@ import copy
 import hashlib
 import json
 import os
+import re
+import stat
+import sys
 from pathlib import Path
 
 from . import config as config_module, migrations
-from .config import Config
+from .atomicio import read_json
+from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, Config
 from .errors import AgentBoxError
-from .repo_binding import repository_root, without_git_redirects
+from .repo_binding import launch_root
 from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, field_rule, merge)
 from .project_config import apply as apply_project
 
@@ -43,6 +47,10 @@ GRANT_FIELDS = {
 PERSONAL_FIELDS = merge({key: value for key, value in PROJECT_FIELDS.items() if key != "tracker"}, GRANT_FIELDS)
 #: Sections a session snapshot omits, because it never needs them and some hold environment values.
 _HOST_ONLY = (("host",), ("agents", "proxy"), ("box", "env", "set"))
+
+
+#: Variables that name places, such as PATH, HOME or XDG_CONFIG_HOME.
+_LOCATION = re.compile(r"(?:.*_)?(?:PATH|HOME|DIR)")
 
 
 def personal_field(path):
@@ -86,7 +94,7 @@ def project_root(root=None):
     from .workflow_state import managed_main_checkout
 
     if root is None:
-        root = repository_root(Path.cwd(), fallback=True, environ=without_git_redirects())
+        root = launch_root(Path.cwd())
     root = Path(root)
     return managed_main_checkout(root) or root
 
@@ -136,12 +144,17 @@ def load(root):
 
 def _read(path):
     """One checked file, or None when absent; a FIFO or device could block the read forever."""
-    if path.is_symlink():
-        raise AgentBoxError(f"Refusing symlink: {path}")
-    if not path.exists():
-        return None
     try:
-        if not path.is_file():
+        kind = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        # Inheriting here would drop what the owner turned off for this project.
+        raise AgentBoxError(f"Cannot read personal project settings: {path}: {exc.strerror}") from None
+    if stat.S_ISLNK(kind):
+        raise AgentBoxError(f"Refusing symlink: {path}")
+    try:
+        if not stat.S_ISREG(kind):
             raise ValueError
         data = json.loads(path.read_text(), object_pairs_hook=_unique_object)
     except (OSError, ValueError):
@@ -182,11 +195,6 @@ def current(base, root=None):
     return ({} if inside_box() else load(root)), names
 
 
-def host_settings():
-    """The current project's saved file, for host readers of settings a session snapshot omits."""
-    return load(project_root()) if directory().is_dir() else {}
-
-
 def layered(base, project, settings, names=()):
     """Global < project file < personal settings, with grants beneath the project file."""
     grants, overrides = split(settings)
@@ -201,13 +209,16 @@ def layered(base, project, settings, names=()):
         granted = Config.from_dict(merge(before, grants))
         # Session policy travels as private attributes, which the schema does not carry.
         granted.__dict__.update({key: value for key, value in base.__dict__.items() if key.startswith("_")})
-        opened = opened or {"environment": (), "silenced": False, "restore": {}}
+        opened = opened or {"environment": (), "silenced": False, "restore": {},
+                            "proxy": settings.get("agents", {}).get("proxy", {})}
         changed = {name for name, value in granted.box.env.set.items() if base.box.env.set.get(name) != value}
         granted._personal = {
             "projects": list(names), "settings": copy.deepcopy(settings), "silenced": opened["silenced"],
             "environment": sorted({*opened["environment"], *changed}),
-            # Another project cannot start without these, and unlike other variables they hold no secrets.
-            "restore": {**{name: os.environ[name] for name in ("PATH", "HOME") if name in changed & os.environ.keys()},
+            # Kept apart from the settings: a session has no address or login to use it with.
+            "proxy": copy.deepcopy(opened["proxy"]),
+            # Another project must find its programs and settings again. Other variables may hold secrets.
+            "restore": {**{name: os.environ[name] for name in changed & os.environ.keys() if _LOCATION.fullmatch(name)},
                         **opened["restore"]},
             "global": _nested((path, _lookup(before, path)) for path, _ in _leaves(grants, GRANT_FIELDS))}
         if "credentials" in grants:
@@ -236,14 +247,64 @@ def snapshot(personal):
 
 def from_snapshot(data):
     """A checked session copy; ValueError marks a snapshot of another shape."""
-    if (not isinstance(data, dict) or data.keys() != {"projects", "settings", "global", "environment", "silenced", "restore"}
+    if (not isinstance(data, dict) or data.keys() != {"projects", "settings", "global", "environment", "silenced", "restore", "proxy"}
             or not isinstance(data["restore"], dict) or not all(isinstance(value, str) for value in data["restore"].values())
             or any(not isinstance(data[key], list) or not all(isinstance(name, str) for name in data[key])
                    for key in ("projects", "environment"))):
         raise ValueError
     for name in ("settings", "global"):
         validate(data[name], "session snapshot")
+    validate({"agents": {"proxy": data["proxy"]}}, "session snapshot")
     return data
+
+
+def _present(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass  # Reading it will say what is wrong.
+    return True
+
+
+def _left(opened, root):
+    """Whether ``root`` is another project than the host session's, and either has personal settings."""
+    if opened is not None and set(_names(root)) & set(opened["projects"]):
+        return False
+    if opened is not None and any(opened[key] for key in ("settings", "environment", "silenced", "proxy")):
+        return True
+    return _present(file_for(root))
+
+
+def leave_session():
+    """Restart this command without what another project's host session put into its environment.
+
+    Undoing it later cannot work: paths and proxy logins are read before the
+    new project's settings, and its own session would record the old values.
+    """
+    from .runtime import inside_box
+
+    if not (snapshot_file := os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) or inside_box():
+        return
+    try:
+        opened = read_json(Path(snapshot_file)).get("personal")
+        opened = from_snapshot(opened) if opened is not None else None
+        if not _left(opened, project_root()):
+            return
+    except (AgentBoxError, OSError, ValueError, AttributeError):
+        return  # Loading the configuration reports it.
+    environment = dict(os.environ)
+    if environment.pop(AGENT_PROXY_ACTIVE, None) == "1":
+        for name in AGENT_PROXY_VARIABLES:
+            environment.pop(name, None)
+    environment.pop(AGENT_PROXY_FILE, None)
+    if opened is not None:
+        for name in opened["environment"]:
+            environment.pop(name, None)
+        environment.update(opened["restore"])
+    if environment != dict(os.environ):
+        os.execve(sys.executable, sys.orig_argv, environment)
 
 
 def reopened(base, launch, root=None):
@@ -257,17 +318,10 @@ def reopened(base, launch, root=None):
     from .runtime import inside_box
 
     opened = getattr(base, "_personal_snapshot", None)
-    if inside_box() or opened is None and not directory().is_dir():
+    # A session without a snapshot of its project is older than the first personal settings.
+    if inside_box() or opened is None and not _present(directory()):
         return base, launch
-    root = project_root(root)
-    if opened is None:
-        # This session is older than the first personal settings, so it cannot say whose it is.
-        if not os.path.lexists(file_for(root)):
-            return base, launch
-        opened = {"silenced": False, "environment": (), "restore": {}}
-    elif (set(_names(root)) & set(opened["projects"])
-          or not any(opened[key] for key in ("settings", "environment", "silenced"))
-          and not os.path.lexists(file_for(root))):
+    if not _left(opened, project_root(root)):
         return base, launch
     fresh = config_module.load_config()
     for name in ("_private_paths", "_workflow_guidance"):
@@ -275,18 +329,9 @@ def reopened(base, launch, root=None):
             setattr(fresh, name, getattr(base, name))
     if "tracker" in launch:
         fresh.tracker.connections = copy.deepcopy(base.tracker.connections)
-    if opened["silenced"]:
+    if opened and opened["silenced"]:
         launch = {key: value for key, value in launch.items() if key != "notify"}
-    fresh._left_environment = {name: opened["restore"].get(name) for name in opened["environment"]}
     return fresh, launch
-
-
-def leave_environment(config, environment):
-    """Undo variables the previous project's settings put into this process."""
-    for name, value in getattr(getattr(config, "_project_base", config), "_left_environment", {}).items():
-        environment.pop(name, None)
-        if value is not None:
-            environment[name] = value
 
 
 def silence(config):

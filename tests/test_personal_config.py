@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,21 @@ class PersonalConfigTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             cli.config_command(["set", *args])
         return output.getvalue()
+
+    def move(self, directory):
+        """Run the next command elsewhere, as the entry point does; True when it had to restart itself."""
+        os.chdir(directory)
+        with patch.object(personal_config.os, "execve") as restart:
+            personal_config.leave_session()
+            if not restart.called:
+                return False
+            environment = restart.call_args.args[2]
+            os.environ.clear()
+            os.environ.update(environment)
+            restart.reset_mock()
+            personal_config.leave_session()
+            restart.assert_not_called()
+        return True
 
     def session(self, config, *, container=False):
         """Enter the session a launch with ``config`` would render."""
@@ -154,9 +170,45 @@ class PersonalConfigTests(unittest.TestCase):
         save_config(saved)
         personal_config.save(self.first, {"agents": {"proxy": {"enabled": False}}}, baseline=saved)
         with self.session(runtime.launch_config()):
-            self.assertEqual(runtime.agent_proxy_environment(effective_config(), {}), {})
+            # The session keeps its choice when the file changes, although it never holds the address.
+            personal_config.save(self.first, {}, baseline=saved)
+            with self.session(runtime.launch_config()):
+                self.assertEqual(runtime.agent_proxy_environment(runtime.launch_config(), {}), {})
+            self.assertNotIn("proxy.example", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
             os.chdir(self.second)
-            self.assertTrue(runtime.agent_proxy_environment(effective_config(), {}))
+            self.assertTrue(runtime.agent_proxy_environment(runtime.launch_config(), {}))
+
+    def test_one_projects_proxy_login_never_reaches_the_next_project(self):
+        """A project that forwards HTTPS_PROXY means its own shell's value, not another project's account."""
+        saved = Config()
+        saved.agents.proxy.url, saved.agents.proxy.username, saved.agents.proxy.password = "http://proxy.example:8080", "a", "b"
+        save_config(saved)
+        personal_config.save(self.first, {"agents": {"proxy": {"enabled": True}}}, baseline=saved)
+        personal_config.save(self.second, {"box": {"env": {"forward": ["HTTPS_PROXY"]}}}, baseline=saved)
+        launched = runtime.launch_config()
+        with self.session(launched):
+            os.environ.update(runtime.agent_proxy_environment(launched, {}))
+            self.assertIn("a:b@", os.environ["HTTPS_PROXY"])
+            self.assertFalse(self.move(self.first / "src"))
+            self.assertTrue(self.move(self.second))
+            self.assertFalse(any("proxy.example" in value for value in os.environ.values()))
+            self.assertEqual(runtime.agent_proxy_environment(runtime.launch_config(), {}), {})
+
+    def test_a_command_in_another_project_restarts_before_it_reads_any_settings(self):
+        """In a process that already resolved its paths, the first project's variables would choose the second's settings."""
+        home = self.root / "xdg"
+        environment = {**os.environ, "XDG_CONFIG_HOME": str(home), "NO_COLOR": "1"}
+        environment.pop("AGENT_BOX_CONFIG_DIR", None)
+        with patch.dict(os.environ, environment, clear=True), \
+             patch.object(config_module, "CONFIG_FILE", home / "agent-box/config.json"):
+            self.save({"box": {"env": {"set": {"XDG_CONFIG_HOME": str(self.root / "wrong"), "STAGE": "first"}}}})
+            self.save({"workflow": {"parallel_tasks": 7}}, self.second)
+            with self.session(runtime.launch_config()):
+                os.environ.update(XDG_CONFIG_HOME=str(self.root / "wrong"), STAGE="first")
+                result = subprocess.run([sys.executable, "-m", "agent_box", "config", "describe", "workflow.parallel_tasks"],
+                                        cwd=self.second, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["fields"][0]["effective"], 7)
 
     def test_a_project_opened_from_another_ones_session_starts_from_saved_host_settings(self):
         """Dropped accounts, published ports, variables and silence all belong to the project that chose them."""
@@ -168,18 +220,21 @@ class PersonalConfigTests(unittest.TestCase):
         save_config(saved)
         personal_config.save(self.first, {
             "tracker": {"enabled": False}, "host": {"notifications": {"enabled": False}},
-            "box": {"network": {"ports": ["0.0.0.0:8080:80"]}, "env": {"set": {"STAGE": "first", "PATH": "/first"}}}}, baseline=saved)
-        before = os.environ["PATH"]
+            "box": {"network": {"ports": ["0.0.0.0:8080:80"]},
+                    "env": {"set": {"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first"}}}}, baseline=saved)
+        before = {name: os.environ[name] for name in ("PATH", "XDG_CONFIG_HOME")}
         launched = runtime.launch_config(LaunchOptions(overrides={"api-keys": True}))
         self.assertEqual(launched.box.network.ports, ["0.0.0.0:8080:80"])
         with self.session(launched):
-            os.environ.update({"STAGE": "first", "PATH": "/first", "AGENT_BOX_NOTIFY_OFF": "1"})
+            os.environ.update({"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "AGENT_BOX_NOTIFY_OFF": "1"})
+            self.assertFalse(self.move(self.first))
             again = runtime.launch_config()
             self.assertEqual((again.tracker.enabled, again._launch["notify"]), (False, False))
             self.assertEqual(os.environ["STAGE"], "first")
             self.assertEqual(again._project_base._personal["environment"], launched._project_base._personal["environment"])
             self.assertTrue(again._project_base._personal["silenced"])
-            os.chdir(self.second)
+            os.environ["PATH"] = before["PATH"]  # The entry point runs Git before it can restore anything.
+            self.assertTrue(self.move(self.second))
             there = runtime.launch_config()
             self.assertEqual(config_module.session_account(there).connection("vikunja").token, "token")
             self.assertTrue(there.tracker.enabled)
@@ -187,7 +242,7 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertEqual(there._launch, {"api-keys": True})
             self.assertNotIn("STAGE", os.environ)
             self.assertNotIn("AGENT_BOX_NOTIFY_OFF", os.environ)
-            self.assertEqual(os.environ["PATH"], before)
+            self.assertEqual({name: os.environ[name] for name in before}, before)
 
     def test_a_session_of_a_project_without_personal_settings_also_starts_the_next_one_afresh(self):
         """Its snapshot omits the account of a tracker that is off globally, which the next project turns on."""
@@ -245,6 +300,14 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertTrue(runtime.launch_config().tracker.enabled)
         self.assertFalse(effective_config().tracker.enabled)
 
+    def test_a_checkout_that_names_another_worktree_gets_no_grants(self):
+        """Its metadata is written by whoever made the checkout, not by the owner of the other project."""
+        self.save(GRANTS)
+        subprocess.run(["git", "-C", self.second, "config", "core.worktree", self.first], check=True)
+        os.chdir(self.second)
+        self.assertFalse(effective_config().credentials.github.token)
+        self.assertEqual(resolve_workspace().host_root, self.second)
+
     def test_a_redirected_git_command_cannot_lend_another_projects_grants(self):
         """Git answers for the project its environment names, wherever the launch happens."""
         self.save(GRANTS)
@@ -269,7 +332,7 @@ class PersonalConfigTests(unittest.TestCase):
                 os.environ.update({"STAGE": "first", "AGENT_BOX_NOTIFY_OFF": "1"})
                 again = runtime.launch_config(LaunchOptions(overrides=flags))
                 with self.session(again):
-                    os.chdir(self.second)
+                    self.assertTrue(self.move(self.second))
                     there = runtime.launch_config()
                     self.assertNotIn("STAGE", os.environ)
                     self.assertEqual(there._launch.get("notify") is False, silent)
@@ -279,7 +342,7 @@ class PersonalConfigTests(unittest.TestCase):
         self.save({"host": {"notifications": {"enabled": False}}})
         with self.session(runtime.launch_config(LaunchOptions(overrides={"notify": False}))):
             os.environ["AGENT_BOX_NOTIFY_OFF"] = "1"
-            os.chdir(self.second)
+            self.move(self.second)
             self.assertFalse(runtime.launch_config()._launch["notify"])
             self.assertIn("AGENT_BOX_NOTIFY_OFF", os.environ)
 
@@ -387,6 +450,19 @@ class PersonalConfigTests(unittest.TestCase):
             personal_config.save(self.first, {"box": {"network": {"mode": "host"}}}, baseline=Config(),
                                  project={"box": {"network": {"ports": ["8080:80"]}}})
         self.assertFalse(personal_config.file_for(self.first).exists())
+
+    def test_settings_that_cannot_be_reached_stop_the_launch(self):
+        """Inheriting instead would bring back what the owner turned off for this project."""
+        self.save({"host": {"personal_browser": {"enabled": False}}})
+        real = Path.lstat
+
+        def denied(path):
+            if path.parent == personal_config.directory():
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+
+        with patch.object(Path, "lstat", denied), self.assertRaisesRegex(AgentBoxError, "Permission denied"):
+            runtime.launch_config()
 
     def test_damaged_foreign_or_newer_files_stop_and_are_never_overwritten(self):
         """Reading one as empty would drop the owner's restrictions, and saving would delete them."""
