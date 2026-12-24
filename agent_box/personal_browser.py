@@ -1,15 +1,19 @@
 """Open the official extension's consent page on the local desktop."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import sys
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from .errors import AgentBoxError
@@ -32,29 +36,137 @@ s.on('error', () => process.exitCode = 1);
 """
 
 
-def command(config):
-    """Fail before image work when the selected desktop cannot grant consent."""
+BROWSERS = {"chrome": ("google-chrome-stable", "google-chrome"), "chromium": ("chromium", "chromium-browser")}
+ALL = "all"
+#: The browser holds this lock while a profile is loaded, whether or not a window is visible.
+PROFILE_LOCK = "Extension State/LOCK"
+PROFILE_START_TIMEOUT = 20
+#: A freshly loaded profile registers its extensions a moment after taking the lock.
+EXTENSION_START_DELAY = 3
+
+
+def require_desktop():
+    """Fail before image work when no local desktop can grant consent."""
     from .runtime import inside_box
     if (inside_box() or any(os.environ.get(k) for k in
             ("SSH_CONNECTION", "SSH_TTY", "CODER_AGENT_URL", "CODER_WORKSPACE_NAME", "CODESPACES", "FLATPAK_ID", "SNAP", "AGENT_BOX_SYNC_EXECUTOR"))
             or not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))):
         raise AgentBoxError("personal browser needs a local graphical host session; "
                             "remote, nested and headless sessions are unsupported")
-    choices = {"auto": ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"),
-               "chrome": ("google-chrome-stable", "google-chrome"),
-               "chromium": ("chromium", "chromium-browser")}
-    if config.browser not in choices:
+
+
+def preferred_browsers(browser):
+    """Browsers to try for a bare directory or the last-used profile."""
+    if browser == "auto":
+        return list(BROWSERS)
+    if browser not in BROWSERS:
         raise AgentBoxError("choose auto, chrome or chromium in Host > Personal browser")
-    executable = next((p for name in choices[config.browser] if (p := shutil.which(name))), None)
-    if not executable:
+    return [browser]
+
+
+def executable(names):
+    """The first installed browser of ``names`` as ``(name, path)``."""
+    found = next(((name, path) for name in names for program in BROWSERS[name] if (path := shutil.which(program))), None)
+    if found is None:
         raise AgentBoxError("desktop Chrome/Chromium not found; install it and its official "
                             f"Playwright extension: {STORE}")
-    path = Path(executable).resolve()
+    name, path = found[0], Path(found[1]).resolve()
     if any(part in {"snap", "flatpak"} for part in path.parts):
         raise AgentBoxError("Snap/Flatpak browsers are unsupported; select a native Chrome/Chromium installation")
-    if problems := config.validate():
-        raise AgentBoxError(problems[0])
-    return [str(path), *([f"--profile-directory={config.profile}"] if config.profile else [])]
+    return name, str(path)
+
+
+def valid_directory(value):
+    return (isinstance(value, str) and bool(value) and value not in {".", ".."}
+            and not any(char in value for char in "/\\\0\n\r,:"))
+
+
+def split_choice(choice):
+    """``chrome:Profile 1`` names the browser; a bare directory belongs to the preferred one."""
+    browser, separator, directory = choice.partition(":")
+    return (browser, directory) if separator else ("", choice)
+
+
+def local_state(root):
+    """Profile names and the last-used directory; ValueError when the browser's own file is unreadable."""
+    try:
+        data = json.loads((root / "Local State").read_text())["profile"]
+        names = {directory: entry.get("name") if isinstance(entry, dict) else None
+                 for directory, entry in data.get("info_cache", {}).items() if valid_directory(directory)}
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError(f"cannot read profile names from {root / 'Local State'}") from None
+    last = data.get("last_used")
+    return names, last if valid_directory(last) else ""
+
+
+def discover():
+    """Every profile of the installed browsers: ``[(id, name, extension status)]`` and what could not be read."""
+    found, problems = [], []
+    for name in BROWSERS:
+        try:
+            root = browser_user_data_dir(executable([name])[1])
+            names, _ = local_state(root) if root is not None else ({}, "")
+        except AgentBoxError:
+            continue  # Not installed, or a sandboxed build that cannot be used.
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
+        for directory in sorted(names, key=lambda item: (item != "Default", len(item), item)):
+            label = names[directory] if isinstance(names[directory], str) and names[directory] else directory
+            found.append((f"{name}:{directory}", label, extension_status(root / directory)))
+    return found, problems
+
+
+def canonical(chosen, browser="auto"):
+    """Add the browser a bare directory stands for, so the menu ticks the row it means."""
+    try:
+        preferred = executable(preferred_browsers(browser))[0]
+    except AgentBoxError:
+        return list(chosen)
+    return list(dict.fromkeys(choice if choice == ALL or ":" in choice else f"{preferred}:{choice}" for choice in chosen))
+
+
+STATUS_HELP = {"registered": "Playwright Extension is registered.",
+               "missing": f"Playwright Extension is not installed in this profile. Install it there: {STORE}",
+               "disabled": "Playwright Extension is disabled. Enable it at chrome://extensions in this profile.",
+               "unknown": "Could not read whether Playwright Extension is installed."}
+
+
+#: The menu row that opens a text field, for a browser whose own files cannot be read.
+MANUAL = "manual"
+
+
+def names(text):
+    """A typed or command-line list."""
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
+def choices(chosen):
+    """Menu options, their labels, details, marks and problems, like the other host pickers."""
+    found, problems = discover()
+    ready = sum(status == "registered" for _, _, status in found)
+    options, labels = [ALL], ["All profiles"]
+    details = ["Every detected profile, including ones you add later. One without the extension offers to install it on first use."]
+    marks = [f"{ready} ready"]
+    for ident, label, status in found:
+        options.append(ident)
+        labels.append(f"{label} ({ident})")
+        details.append(f"{label}\n{ident}\n{STATUS_HELP[status]}")
+        marks.append("ready" if status == "registered" else f"extension {status}")
+    for ident in chosen:
+        if ident not in options:
+            options.append(ident)
+            labels.append(ident)
+            details.append("Selected earlier but not found on this computer; untick it to drop it.")
+            marks.append("missing")
+    options.append(MANUAL)
+    labels.append("Type profile names…")
+    details.append("\n".join([*problems, "Name a profile that is not listed: its directory from Profile Path at "
+                              "chrome://version, such as chrome:Profile 2."]))
+    marks.append("some could not be read" if problems else "")
+    return options, labels, details, marks, problems
 
 
 def extension_status(profile):
@@ -89,41 +201,173 @@ def extension_status(profile):
     return "registered"
 
 
+def last_used(root):
+    """Freeze the browser's last-used profile for one launch, not in saved config."""
+    try:
+        return local_state(root)[1] if root is not None else ""
+    except ValueError:
+        return ""
+
+
+def resolve(choice, browser):
+    """One selected profile as the opener needs it, with its extension status."""
+    prefix, directory = split_choice(choice)
+    name, path = executable([prefix] if prefix else preferred_browsers(browser))
+    root = browser_user_data_dir(path)
+    directory = directory or last_used(root)
+    label = directory or "last-used profile"
+    if root is not None and directory:
+        with suppress(ValueError):
+            label = local_state(root)[0].get(directory) or directory
+        folder = root / directory
+        status = extension_status(folder) if folder.is_dir() else "absent"
+    else:
+        folder, status = None, "unknown"
+    return {"id": f"{name}:{directory}" if directory else name, "label": str(label),
+            "argv": [path, *([f"--profile-directory={directory}"] if directory else [])],
+            "directory": str(folder) if folder is not None else ""}, status
+
+
 def prepare(config):
     """Keep profile metadata and installation UI on the host in both launch modes."""
     if not config.enabled:
-        return [], ""
-    desktop = command(config)
-    root = browser_user_data_dir(desktop[0])
-    profile = config.profile
-    if root is not None and not profile:
-        try:
-            profile = json.loads((root / "Local State").read_text())["profile"]["last_used"]
-        except (OSError, ValueError, KeyError, TypeError):
-            profile = ""
-        if (not isinstance(profile, str) or profile in {".", ".."} or
-                any(c in profile for c in "/\\\0\n\r")):
-            profile = ""
-        if profile:
-            # Freeze the resolved last-used choice for this launch, not in saved config.
-            desktop.append(f"--profile-directory={profile}")
-    status = extension_status(root / profile) if root is not None and profile else "unknown"
+        return {}, ""
+    require_desktop()
+    if problems := config.validate():
+        raise AgentBoxError(problems[0])
+    if len(config.profiles) > 1 or config.profiles == [ALL]:
+        return prepare_several(config)
+    return prepare_single(*resolve(config.profiles[0] if config.profiles else "", config.browser))
+
+
+def prepare_single(profile, status, note=""):
+    selection = {"profiles": [profile], "note": note}
+    suffix = f". {note}" if note else ""
+    name = f"{profile['label']!r} ({profile['id']})"
+    if status == "absent":
+        raise AgentBoxError(f"profile {profile['id']} no longer exists; choose another in agent-box config")
     if status == "missing":
-        try:
-            subprocess.Popen([*desktop, STORE], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-            action = "opened its installation page"
-        except OSError:
-            action = "could not open its installation page"
-        raise AgentBoxError(f"Playwright extension is not registered in profile {profile!r}; {action}. "
-                            f"Install it there, then start a new agent-box session: {STORE}")
+        action = "opened its installation page" if open_store(profile) else "could not open its installation page"
+        raise AgentBoxError(f"Playwright extension is not registered in profile {name}; {action}. "
+                            f"Install it there, then start a new agent-box session: {STORE}{suffix}")
     if status == "disabled":
-        raise AgentBoxError(f"Playwright extension is disabled in profile {profile!r}; "
-                            "enable it at chrome://extensions, then start a new agent-box session")
+        raise AgentBoxError(f"Playwright extension is disabled in profile {name}; "
+                            f"enable it at chrome://extensions, then start a new agent-box session{suffix}")
     if status == "unknown":
-        return desktop, ("could not verify extension registration; install/enable Playwright Extension "
-                         f"in the selected profile: {STORE}. Approve access when its consent page opens")
-    return desktop, "Playwright Extension is registered; approve access when its consent page opens"
+        return selection, ("could not verify extension registration; install/enable Playwright Extension "
+                           f"in the selected profile: {STORE}. Approve access when its consent page opens{suffix}")
+    return selection, f"Playwright Extension is registered; approve access when its consent page opens{suffix}"
+
+
+def open_store(profile):
+    try:
+        subprocess.Popen([*profile["argv"], STORE], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
+#: What the agent and the launch message say about a profile that cannot connect yet.
+NOT_READY = {"missing": "extension not installed", "disabled": "extension disabled", "absent": "no longer exists"}
+
+
+def readiness(profile):
+    """The profile's state now: the user may install the extension while the session runs."""
+    if not profile["directory"]:
+        return "unknown"
+    folder = Path(profile["directory"])
+    return extension_status(folder) if folder.is_dir() else "absent"
+
+
+def require_extension(profile, asked):
+    """Refuse a first call at once with the way out; its consent page would only time out.
+
+    ``asked`` holds the profiles whose installation page this session has opened:
+    an agent that repeats the call must not fill the browser with tabs.
+    """
+    status = readiness(profile)
+    if status == "missing":
+        opened = profile["id"] in asked or open_store(profile)
+        if opened:
+            asked.add(profile["id"])
+        raise AgentBoxError(
+            "Playwright Extension is not installed in it. "
+            + ("Its installation page is open in this profile. " if opened else "")
+            + f"Ask the user to install it there from {STORE}, then repeat the call; no new session is needed. "
+            "The browser may save the installation up to 10 seconds later")
+    if status == "disabled":
+        raise AgentBoxError("Playwright Extension is disabled in it. Ask the user to enable it at chrome://extensions "
+                            "in this profile, then repeat the call; no new session is needed")
+    if status == "absent":
+        raise AgentBoxError("it no longer exists on this computer")
+
+
+def prepare_several(config):
+    """Profiles without the extension stay selectable: their first call helps the user install it."""
+    wanted, problems = config.profiles, []
+    if wanted == [ALL]:
+        found, problems = discover()
+        wanted = [ident for ident, _, _ in found]
+        if not wanted:
+            return prepare(replace(config, profiles=[]))
+    chosen, skipped, waiting = {}, list(problems), []
+    for choice in wanted:
+        try:
+            profile, status = resolve(choice, config.browser)
+        except AgentBoxError as exc:
+            skipped.append(f"{choice}: {exc}")
+            continue
+        if profile["id"] in chosen:
+            continue
+        name = f"{profile['id']} ({profile['label']})"
+        if status == "absent":
+            skipped.append(f"{name}: {NOT_READY[status]}")
+            continue
+        chosen[profile["id"]] = profile, status
+        if status in NOT_READY:
+            waiting.append(f"{name}: {NOT_READY[status]}")
+    if not chosen:
+        raise AgentBoxError(f"no selected browser profile is usable. {'; '.join(skipped)}. "
+                            "Choose others in agent-box config")
+    note = "Not available: " + "; ".join(skipped) if skipped else ""
+    if len(chosen) == 1:
+        profile, status = next(iter(chosen.values()))
+        return prepare_single(profile, status, note)
+    notice = [f"{', '.join(chosen)}; approve access in each when its consent page opens"]
+    if waiting:
+        notice.append(f"Needs attention on first use: {'; '.join(waiting)}")
+    return {"profiles": [profile for profile, _ in chosen.values()], "note": note}, ". ".join([*notice, *([note] if note else [])])
+
+
+def loaded(directory):
+    """Whether the browser has this profile open; None when that cannot be told."""
+    try:
+        fd = os.open(Path(directory) / PROFILE_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        query = fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0))
+        return struct.unpack("hhqqi4x", query)[0] != fcntl.F_UNLCK
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def open_profile(profile, stopped):
+    """Load a closed profile first: its extension page cannot open before the extension is running."""
+    directory = profile["directory"]
+    if not directory or loaded(directory) is not False:
+        return
+    subprocess.Popen(profile["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + PROFILE_START_TIMEOUT
+    while loaded(directory) is False and time.monotonic() < deadline and not stopped.wait(.25):
+        pass
+    stopped.wait(EXTENSION_START_DELAY)
 
 
 def connection_url(value):
@@ -148,9 +392,9 @@ def connection_url(value):
 
 
 @contextmanager
-def opener(argv, desktop):
+def opener(argv, profile):
     """Keep host-opening policy outside the workspace and live only with MCP."""
-    if not desktop:
+    if not profile:
         yield argv
         return
     root = STATE_ROOT / "runtime/browser-openers"
@@ -189,7 +433,8 @@ def opener(argv, desktop):
                             if len(data) > 16384:
                                 raise ValueError("oversized opener request")
                         url = connection_url(json.loads(data)["url"])
-                        subprocess.Popen([*desktop, url], stdin=subprocess.DEVNULL,
+                        open_profile(profile, stopped)
+                        subprocess.Popen([*profile["argv"], url], stdin=subprocess.DEVNULL,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          start_new_session=True)
                 except (OSError, ValueError, KeyError, TypeError):

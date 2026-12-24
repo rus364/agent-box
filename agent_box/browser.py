@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,12 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
-from . import host_podman, runtime_bundle, personal_browser
+from . import browser_profiles, host_podman, runtime_bundle, personal_browser
+from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .mounts import MountSpec, plan_mounts
 from .paths import PACKAGE_ROOT, STATE_ROOT
@@ -125,7 +128,108 @@ def owner_alive(owner):
     return False
 
 
-def serve(directory, argv, owner, desktop=()):
+def renamed(argv):
+    """Overlapping containers from one prepared command must not share the name that cleanup removes."""
+    argv = list(argv)
+    argv[argv.index("--name") + 1] = "agent-box-browser-" + uuid.uuid4().hex[:20]
+    return argv
+
+
+def browser_tools(argv, client, started=lambda _process: None, *, cleanup=None):
+    """The pinned image's tools, read once without starting any profile's connection."""
+    cache = STATE_ROOT / "runtime" / "browser-tools" / f"{IMAGE.rsplit(':', 1)[1]}.json"
+    with suppress(OSError, ValueError):
+        tools = json.loads(cache.read_text())
+        if isinstance(tools, list) and tools:
+            return tools
+    argv = renamed(argv)
+    process = timer = None
+    try:
+        process = subprocess.Popen(create_container(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        started(process)
+        timer = threading.Timer(browser_profiles.START_TIMEOUT, process.kill)
+        timer.start()
+        for message in ({"id": 1, "method": "initialize", "params": client}, {"method": "notifications/initialized"},
+                        {"id": 2, "method": "tools/list", "params": {}}):
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+        process.stdin.flush()
+        for line in process.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == 2:
+                tools = reply["result"]["tools"]
+                cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                atomic_write_json(cache, tools, 0o600)
+                return tools
+        raise ValueError("the browser container ended before listing its tools")
+    except KeyError:
+        raise ValueError("the browser container returned no tool list") from None
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if process is not None:
+            browser_profiles.end_process(process)
+        (cleanup or remove_container)(argv)
+
+
+def relay(argv, desktop, source, sink):
+    """One connection over several profiles, each with its own container and opener."""
+    profiles = {profile["id"]: profile for profile in desktop["profiles"]}
+    asked, left = set(), []
+
+    def remove_or_retry(own):
+        try:
+            remove_container(own)
+        except subprocess.TimeoutExpired:
+            # The relay can keep answering while cleanup waits for the session to end.
+            left.append(own)
+
+    def start(ident):
+        personal_browser.require_extension(profiles[ident], asked)
+        own = renamed(argv)
+        opening = personal_browser.opener(own, profiles[ident])
+        actual = opening.__enter__()
+
+        def release():
+            opening.__exit__(None, None, None)
+            remove_or_retry(own)
+
+        try:
+            return subprocess.Popen(create_container(actual), stdin=subprocess.PIPE, stdout=subprocess.PIPE), release
+        except BaseException:
+            release()
+            raise
+
+    def finished():
+        for own in left:
+            try:
+                remove_container(own)
+            except subprocess.TimeoutExpired:
+                print("agent-box: a personal browser container could not be removed in time", file=sys.stderr)
+
+    def tools(client):
+        def started(process):
+            session.probe = process
+            if session.stopping:
+                process.kill()
+
+        return browser_tools(argv, client, started, cleanup=remove_or_retry)
+
+    session = browser_profiles.Relay(source, sink, [(ident, profile["label"]) for ident, profile in profiles.items()],
+                                  start, tools, desktop["note"],
+                                     lambda ident: personal_browser.NOT_READY.get(personal_browser.readiness(profiles[ident])))
+    session.finished = finished
+    return session
+
+
+def several(desktop):
+    return bool(desktop) and len(desktop["profiles"]) > 1
+
+
+def single(desktop):
+    return desktop["profiles"][0] if desktop else None
+
+
+def serve(directory, argv, owner, desktop=None):
     """Fixed launch policy is received at spawn, never from a workspace-writable file."""
     directory = Path(directory)
     os.chdir(directory)
@@ -146,7 +250,10 @@ def serve(directory, argv, owner, desktop=()):
                     connection, _ = listener.accept()
                 except socket.timeout:
                     continue
-                with connection, personal_browser.opener(argv, desktop) as actual:
+                if several(desktop):
+                    serve_relay(connection, argv, desktop, owner)
+                    continue
+                with connection, personal_browser.opener(argv, single(desktop)) as actual:
                     try:
                         command = create_container(actual)
                     except AgentBoxError as exc:
@@ -171,12 +278,27 @@ def serve(directory, argv, owner, desktop=()):
         (directory / "mcp.sock").unlink(missing_ok=True)
 
 
+def serve_relay(connection, argv, desktop, owner):
+    with connection, connection.makefile("rb") as source, connection.makefile("wb") as sink:
+        session = relay(argv, desktop, source, sink)
+        work = threading.Thread(target=session.run, daemon=True)
+        work.start()
+        try:
+            while work.is_alive() and owner_alive(owner):
+                work.join(.5)
+        finally:
+            session.abandon()
+            with suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+            work.join(SHUTDOWN_TIMEOUT)
+
+
 def box_client(directory):
     """Resolve the relay independently of the provider's PATH and Python startup hooks."""
     return ["/usr/bin/python3", "-I", "-S", str(directory / "client.py"), str(directory / "mcp.sock")]
 
 
-def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", session="", desktop=(), output_dir=None,
+def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", session="", desktop=None, output_dir=None,
             host_root=None):
     """Prepare one invocation; host stdio naturally follows the agent/tmux lifetime."""
     ensure_image()
@@ -215,11 +337,10 @@ def prepare(directory, project, cwd, mounts=(), *, container="", workspace="", s
     return command
 
 
-def run(argv, desktop=()):
+def run(argv, desktop=None):
     # Codex may reuse one MCP command across overlapping resumed threads.
     # Identity and cleanup must belong to this process, not the prepared command.
-    argv = list(argv)
-    argv[argv.index("--name") + 1] = "agent-box-browser-" + uuid.uuid4().hex[:20]
+    argv = renamed(argv)
     stopping = False
 
     def stop(_signum, _frame):
@@ -228,9 +349,18 @@ def run(argv, desktop=()):
             stopping = True
             raise SystemExit(0)
 
+    def finish():
+        nonlocal stopping
+        stopping = True
+
     signal.signal(signal.SIGTERM, stop)
     try:
-        with personal_browser.opener(argv, desktop) as actual:
+        if several(desktop):
+            session = relay(argv, desktop, sys.stdin.buffer, sys.stdout.buffer)
+            session.finishing = finish
+            session.run()
+            return 0
+        with personal_browser.opener(argv, single(desktop)) as actual:
             try:
                 return subprocess.call(create_container(actual))
             finally:
@@ -277,12 +407,12 @@ def main(args=None):
     sub.add_parser("freehand")
     direct = sub.add_parser("run")
     direct.add_argument("command")
-    direct.add_argument("desktop", nargs="?", default="[]")
+    direct.add_argument("desktop", nargs="?", default="null")
     broker = sub.add_parser("serve")
     broker.add_argument("directory")
     broker.add_argument("command")
     broker.add_argument("owner")
-    broker.add_argument("desktop", nargs="?", default="[]")
+    broker.add_argument("desktop", nargs="?", default="null")
     options = parser.parse_args(args)
     if options.action == "freehand":
         from . import browser_client
