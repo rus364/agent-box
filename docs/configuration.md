@@ -458,8 +458,8 @@ another repository that joins the box through the same `--workspace`. A session
 never stores `box.env.set` values. A host session keeps your shell's value of a
 place variable that the project replaced, to return to it. A new box started
 from a host session of the same project gets the project's variables from that
-session's own environment, but not the global ones: pass `--env` or use a new
-terminal. The same goes for commands you run in another project from that
+session's own environment, but not the global ones, whether set or forwarded:
+pass `--env` or use a new terminal. The same goes for commands you run in another project from that
 session. A launch from a host session
 uses your saved personal browser choice for its project. The session keeps its
 project's proxy choice. `config describe` shows both there as `host-only`.
