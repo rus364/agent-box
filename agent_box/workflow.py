@@ -1253,7 +1253,7 @@ def review_reasons(config, tasks, files, lines, *, delta=False):
     """Share the decision with diagnostics so thresholds cannot be misreported.
 
     A fix and its test already make two files, so a delta after an accepted
-    round is judged by its lines and sensitive paths alone.
+    round ignores ``max_files``; every other trigger still applies.
     """
     if config.policy == "off":
         return []
