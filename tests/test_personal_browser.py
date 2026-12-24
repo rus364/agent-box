@@ -27,12 +27,17 @@ def consent_url(**extra):
     return f"chrome-extension://{personal_browser.EXTENSION}/connect.html?{urlencode(query)}"
 
 
+def opening(*argv):
+    """One profile as prepare() returns it, with no directory to check for a running browser."""
+    return {"id": "chrome:Test", "label": "Test", "argv": list(argv), "directory": ""}
+
+
 class PersonalBrowserTests(unittest.TestCase):
     def test_old_configuration_stays_off_and_roundtrip_preserves_selection(self):
         """An upgrade cannot convert isolated browsing into access to signed-in sites."""
         old = Config.from_dict({"box": {"browser": {"enabled": True}}})
         self.assertFalse(old.host.personal_browser.enabled)
-        old.host.personal_browser = PersonalBrowserConfig(True, "chromium", "Profile 2")
+        old.host.personal_browser = PersonalBrowserConfig(True, "chromium", ["Profile 2", "chrome:Default"])
         self.assertEqual(Config.from_dict(old.to_dict()).host.personal_browser, old.host.personal_browser)
 
     def test_launch_overrides_are_independent_from_isolated_browser(self):
@@ -67,7 +72,7 @@ class PersonalBrowserTests(unittest.TestCase):
                     {"DISPLAY": ":0", "CODER_AGENT_URL": "remote"}):
             with patch.dict(os.environ, env, clear=True), patch.object(runtime, "inside_box", return_value=False), \
                     patch.object(personal_browser.shutil, "which") as which, self.assertRaises(AgentBoxError):
-                personal_browser.command(PersonalBrowserConfig(True))
+                personal_browser.prepare(PersonalBrowserConfig(True))
             which.assert_not_called()
 
     def test_selected_profile_is_one_argument_without_profile_reading(self):
@@ -75,10 +80,11 @@ class PersonalBrowserTests(unittest.TestCase):
         with patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True), \
                 patch.object(runtime, "inside_box", return_value=False), \
                 patch.object(personal_browser.shutil, "which", return_value="/usr/bin/test-chrome"):
-            command = personal_browser.command(PersonalBrowserConfig(True, "chrome", "Profile 2"))
-            self.assertEqual(command, ["/usr/bin/test-chrome", "--profile-directory=Profile 2"])
-            with self.assertRaises(AgentBoxError):
-                personal_browser.command(PersonalBrowserConfig(True, "chrome", "../Default"))
+            desktop, _ = personal_browser.prepare(PersonalBrowserConfig(True, "chrome", ["Profile 2"]))
+            self.assertEqual(desktop["profiles"][0]["argv"], ["/usr/bin/test-chrome", "--profile-directory=Profile 2"])
+            for value in ("../Default", "--flag/x", "edge:Default", "chrome:", ""):
+                with self.subTest(value=value), self.assertRaises(AgentBoxError):
+                    personal_browser.prepare(PersonalBrowserConfig(True, "chrome", [value]))
 
     def test_missing_or_sandboxed_browser_has_no_fallback(self):
         """A selected browser's failure cannot silently move consent to another profile."""
@@ -86,10 +92,10 @@ class PersonalBrowserTests(unittest.TestCase):
                 patch.object(runtime, "inside_box", return_value=False):
             with patch.object(personal_browser.shutil, "which", return_value=None), \
                     self.assertRaisesRegex(AgentBoxError, "not found"):
-                personal_browser.command(PersonalBrowserConfig(True, "chrome"))
+                personal_browser.prepare(PersonalBrowserConfig(True, "chrome"))
             with patch.object(personal_browser.shutil, "which", return_value="/snap/chromium/browser"), \
                     self.assertRaisesRegex(AgentBoxError, "Snap/Flatpak"):
-                personal_browser.command(PersonalBrowserConfig(True, "chromium"))
+                personal_browser.prepare(PersonalBrowserConfig(True, "chromium"))
 
     def test_extension_container_uses_host_loopback_without_profile_mounts_or_tokens(self):
         """The real desktop lives on the host, even when its MCP client is in a workspace."""
@@ -120,8 +126,8 @@ class PersonalBrowserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(personal_browser, "STATE_ROOT", Path(temporary)):
             root = Path(temporary) / "runtime/browser-openers"
             with self.assertRaisesRegex(OSError, "start failed"):
-                with personal_browser.opener(["podman", "run", "image"], ["/browser"]) as first, \
-                        personal_browser.opener(["podman", "run", "image"], ["/browser"]) as second:
+                with personal_browser.opener(["podman", "run", "image"], opening("/browser")) as first, \
+                        personal_browser.opener(["podman", "run", "image"], opening("/browser")) as second:
                     self.assertNotEqual(first[3], second[3])
                     self.assertEqual(len(list(root.iterdir())), 2)
                     for directory in root.iterdir():
@@ -135,7 +141,7 @@ class PersonalBrowserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(personal_browser, "STATE_ROOT", Path(temporary)):
             opened = threading.Event()
             with patch.object(personal_browser.subprocess, "Popen", side_effect=lambda *a, **kw: opened.set()) as popen, \
-                    personal_browser.opener(["podman", "run", "image"], ["/browser", "--profile-directory=Profile 2"]):
+                    personal_browser.opener(["podman", "run", "image"], opening("/browser", "--profile-directory=Profile 2")):
                 directory = next((Path(temporary) / "runtime/browser-openers").iterdir())
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.connect(str(directory / "open.sock"))
@@ -153,6 +159,13 @@ class ExtensionPreflightTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.profile = self.root / "Default"
         self.profile.mkdir()
+        self.data = self.root
+        for patcher in (patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True),
+                        patch.object(runtime, "inside_box", return_value=False),
+                        patch.object(personal_browser, "browser_user_data_dir", side_effect=lambda _path: self.data),
+                        patch.object(personal_browser.shutil, "which", side_effect=lambda name: f"/opt/{name}")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def prefs(self, entries, filename="Preferences"):
         (self.profile / filename).write_text(json.dumps({"extensions": {"settings": entries}}))
@@ -187,12 +200,10 @@ class ExtensionPreflightTests(unittest.TestCase):
         """Installation must stay in the user's selected browser and require their interaction."""
         self.prefs({})
         before = (self.profile / "Preferences").read_bytes()
-        desktop = ["/usr/bin/chromium", "--profile-directory=Default"]
-        with patch.object(personal_browser, "command", return_value=desktop), \
-                patch.object(personal_browser, "browser_user_data_dir", return_value=self.root), \
-                patch.object(personal_browser.subprocess, "Popen") as opened, \
+        desktop = ["/opt/chromium", "--profile-directory=Default"]
+        with patch.object(personal_browser.subprocess, "Popen") as opened, \
                 self.assertRaisesRegex(AgentBoxError, "Install it there, then start a new"):
-            personal_browser.prepare(PersonalBrowserConfig(True, "chromium", "Default"))
+            personal_browser.prepare(PersonalBrowserConfig(True, "chromium", ["Default"]))
         self.assertEqual(opened.call_args.args[0], [*desktop, personal_browser.STORE])
         self.assertEqual((self.profile / "Preferences").read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["Default"])
@@ -202,32 +213,29 @@ class ExtensionPreflightTests(unittest.TestCase):
         (self.root / "Local State").write_text(json.dumps({"profile": {"last_used": "Default"}}))
         self.prefs({personal_browser.EXTENSION: {"state": 1}})
         config = PersonalBrowserConfig(True, "chrome")
-        with patch.object(personal_browser, "command", return_value=["/usr/bin/google-chrome"]), \
-                patch.object(personal_browser, "browser_user_data_dir", return_value=self.root), \
-                patch.object(personal_browser.subprocess, "Popen") as opened:
+        with patch.object(personal_browser.subprocess, "Popen") as opened:
             desktop, notice = personal_browser.prepare(config)
         opened.assert_not_called()
-        self.assertEqual(desktop, ["/usr/bin/google-chrome", "--profile-directory=Default"])
+        self.assertEqual(desktop["profiles"][0]["argv"], ["/opt/google-chrome-stable", "--profile-directory=Default"])
         self.assertIn("approve", notice)
-        self.assertEqual(config.profile, "")
+        self.assertEqual(config.profiles, [])
 
     def test_unknown_registration_guides_installation_without_claiming_absence(self):
         """Custom or unreadable profiles still get the normal consent flow and a visible link."""
-        with patch.object(personal_browser, "command", return_value=["/custom-browser"]), \
-                patch.object(personal_browser, "browser_user_data_dir", return_value=None), \
-                patch.object(personal_browser.subprocess, "Popen") as opened:
+        self.data = None
+        with patch.object(personal_browser.subprocess, "Popen") as opened:
             desktop, notice = personal_browser.prepare(PersonalBrowserConfig(True))
         opened.assert_not_called()
-        self.assertEqual(desktop, ["/custom-browser"])
+        self.assertEqual(desktop["profiles"][0]["argv"], ["/opt/google-chrome-stable"])
         self.assertIn("could not verify", notice)
         self.assertIn(personal_browser.STORE, notice)
 
     def test_disabled_integration_performs_no_discovery_or_opening(self):
         """Default-off and a negative session override cannot inspect personal profile metadata."""
-        with patch.object(personal_browser, "command") as command, \
+        with patch.object(personal_browser.shutil, "which") as command, \
                 patch.object(personal_browser, "browser_user_data_dir") as directory, \
                 patch.object(personal_browser.subprocess, "Popen") as opened:
-            self.assertEqual(personal_browser.prepare(PersonalBrowserConfig()), ([], ""))
+            self.assertEqual(personal_browser.prepare(PersonalBrowserConfig()), ({}, ""))
         command.assert_not_called()
         directory.assert_not_called()
         opened.assert_not_called()
@@ -235,11 +243,9 @@ class ExtensionPreflightTests(unittest.TestCase):
     def test_disabled_extension_guides_enablement_without_opening_store(self):
         """Registration with a disabled state requires enablement, not another install."""
         self.prefs({personal_browser.EXTENSION: {"state": 0}})
-        with patch.object(personal_browser, "command", return_value=["/usr/bin/chromium"]), \
-                patch.object(personal_browser, "browser_user_data_dir", return_value=self.root), \
-                patch.object(personal_browser.subprocess, "Popen") as opened, \
+        with patch.object(personal_browser.subprocess, "Popen") as opened, \
                 self.assertRaisesRegex(AgentBoxError, "enable it at chrome://extensions"):
-            personal_browser.prepare(PersonalBrowserConfig(True, profile="Default"))
+            personal_browser.prepare(PersonalBrowserConfig(True, profiles=["Default"]))
         opened.assert_not_called()
 
     def test_browser_paths_match_native_environment_precedence_without_trusting_home(self):
@@ -271,7 +277,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
             profile.mkdir()
             for host, request in product((False, True), ("missing", "registered", "disabled", "version")):
                 config = Config()
-                config.host.personal_browser = PersonalBrowserConfig(True, "chromium", "Default")
+                config.host.personal_browser = PersonalBrowserConfig(True, "chromium", ["Default"])
                 before = config.to_dict()
                 entries = {personal_browser.EXTENSION: {"state": 1}} if request == "registered" else {}
                 (profile / "Preferences").write_text(json.dumps({"extensions": {"settings": entries}}))
@@ -295,7 +301,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                     stack.enter_context(patch.object(runtime.shutil, "which", return_value="/test/native-browser"))
                     stack.enter_context(patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True))
                     stack.enter_context(patch.object(project_config, "load", return_value={}))
-                    selected = stack.enter_context(patch.object(personal_browser, "command", wraps=personal_browser.command))
+                    selected = stack.enter_context(patch.object(personal_browser, "resolve", wraps=personal_browser.resolve))
                     stack.enter_context(patch.object(personal_browser, "browser_user_data_dir", return_value=root))
                     opened = stack.enter_context(patch.object(personal_browser.subprocess, "Popen"))
                     stack.enter_context(patch.object(runtime.subprocess, "call", return_value=0))
@@ -311,7 +317,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                     desktop = ["/test/native-browser", "--profile-directory=Profile 1"]
                     if request == "registered":
                         prepared.assert_called_once()
-                        self.assertEqual(prepared.call_args.kwargs["desktop"], desktop)
+                        self.assertEqual([item["argv"] for item in prepared.call_args.kwargs["desktop"]["profiles"]], [desktop])
                         opened.assert_not_called()
                     elif request == "missing":
                         prepared.assert_not_called()
@@ -343,7 +349,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                         patch.object(runtime, "HOST_SESSIONS_ROOT", root / "sessions"), \
                         patch.object(runtime, "record_workspace_path"), \
                         patch.object(runtime.shutil, "which", return_value=f"/usr/bin/{agent}"), \
-                        patch.object(personal_browser, "command", return_value=["/usr/bin/test-browser"]), \
+                        patch.object(personal_browser, "prepare", return_value=({"profiles": [opening("/x")], "note": ""}, "")), \
                         patch.object(browser, "prepare", side_effect=prepare) as prepared, \
                         patch.object(runtime.subprocess, "call", return_value=0) as called:
                     runtime.host_main(agent, ["--print", "hello"] if agent == "claude" else ["exec", "hello"],

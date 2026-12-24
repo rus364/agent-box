@@ -108,9 +108,9 @@ HELP = {
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
     "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
-    "host.personal_browser.enabled": "Requires Playwright Extension in the chosen profile. At launch, missing registration opens its store page; install it and start a new session. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
+    "host.personal_browser.enabled": "Requires Playwright Extension in each chosen profile. A single profile without it opens the store page at launch; install it and start a new session. With several, the page opens on the agent's first call to that profile, and the session continues after you install it. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
     "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",
-    "host.personal_browser.profile": "Optional profile directory name, e.g. Default or Profile 2 (from Profile Path at chrome://version). Empty uses the browser's last-used profile. The host reads profile-selection and extension-registration metadata only; no profile data is copied or mounted.",
+    "host.personal_browser.profiles": "Chrome and Chromium profiles found on this computer. Tick one, several, or all; nothing ticked uses the browser's last-used profile. With several, the agent names a profile for each action and each asks for its own browser consent. Without detected profiles, type a list such as [\"chrome:Profile 2\"]. The host reads profile names and extension registration only; no profile data is copied or mounted.",
     "host.claude_skill_links": "Link agent-box's managed shared skills into Claude's skill directory when applying configuration.",
     "box.tools": "Tool groups baked into the workspace image. Each group changes box identity and may make the image larger; a changed selection takes effect after the image is rebuilt.",
     "box.k3s": "Shared per-project k3s in rootless Podman for host and container sessions. Both inherit the active project choice and use one managed kubeconfig. Host mode needs local Podman and kubectl.",
@@ -357,7 +357,7 @@ MULTI_CHOICES = {
 #: Lists ticked from what the host holds, found when the field is opened.
 HOST_CHOICES = {("credentials", "registries", "hosts"), ("credentials", "registries", "helm_repositories"),
                 ("credentials", "kubernetes", "files"), ("credentials", "cloud", "yc", "profiles"),
-                ("credentials", "cloud", "aws", "profiles")}
+                ("credentials", "cloud", "aws", "profiles"), ("host", "personal_browser", "profiles")}
 
 # Presentation follows the user's decisions, not dataclass serialization order.
 MENU_GROUPS = {
@@ -520,6 +520,14 @@ def label_for(key, path=()):
     if len(path) == 2 and path[0] == "workflow" and key == "tiers":
         return "Models by tier"
     return LABELS.get(key, f"Tier {key}" if key.isdigit() else key.replace("_", " ").capitalize()).replace('Api', 'API')
+
+
+def typed_choice(path, data):
+    """Profiles of a browser with an unreadable or unusual layout can still be named by hand."""
+    if path != ("host", "personal_browser", "profiles"):
+        return False
+    from . import personal_browser
+    return not personal_browser.discover(data["browser"])[0]
 
 
 def json_field(path):
@@ -1764,8 +1772,14 @@ def edit(config, *, project=None):
                     if edit_candidates(screen, value, full):
                         notice = "Draft updated; save to keep changes"
                         accepted = True
-                elif full in HOST_CHOICES and isinstance(value, list):
-                    if name == "files":
+                elif full in HOST_CHOICES and isinstance(value, list) and not typed_choice(full, data):
+                    labels = None
+                    if full == ("host", "personal_browser", "profiles"):
+                        from . import personal_browser
+                        value = personal_browser.canonical(value, data["browser"])
+                        options, labels, details, marks, problems = personal_browser.choices(value, data["browser"])
+                        empty = ""
+                    elif name == "files":
                         from . import kubeconfigs
                         options, details, marks, problems = kubeconfigs.choices(value)
                         empty = f"No kubeconfig found in {kubeconfigs.KUBECONFIG_DIR}"
@@ -1785,8 +1799,10 @@ def edit(config, *, project=None):
                         notice = (problems or [empty])[0]
                         continue
                     picked = check(screen, options, ".".join(full), value, details,
-                                   "\n\n".join([help_for(full), *problems]), marks)
+                                   "\n\n".join([help_for(full), *problems]), marks, labels)
                     if picked is not None:
+                        if full[:2] == ("host", "personal_browser") and personal_browser.ALL in picked:
+                            picked = [personal_browser.ALL]
                         section[name], notice = picked, "Draft updated; save to keep changes"
                         accepted = True
                 elif list_vocabulary(full) and isinstance(value, list):
