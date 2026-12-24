@@ -3,6 +3,7 @@ import io
 import json
 import os
 import unittest
+from pathlib import Path
 import urllib.error
 from unittest.mock import patch
 
@@ -435,7 +436,7 @@ class CommandTests(unittest.TestCase):
         tracker, _ = adapter([issue(1, status="Ready", title="One"), issue(2, status="Backlog")])
         binding = Binding("github", api.DEFAULT_API, "octo/2")
         with patch.object(cli, "make_adapter", return_value=tracker), \
-                patch.object(cli, "repository_root", return_value="/repo"), \
+                patch.object(cli, "repository_root", return_value=Path("/repo")), \
                 patch.object(cli.Binding, "session", return_value=binding):
             return cli.dispatch(cli.parser().parse_args(list(argv)))
 

@@ -411,8 +411,8 @@ agent-box config set --personal --reset host.personal_browser
 The global menu also opens it under **Personal project settings**. Values are
 stored with mode 0600 in `~/.config/agent-box/projects/`, one file per project
 path; the repository does not change. Moving the project leaves its settings
-behind under the old path. A task worktree created by agent-box uses the main
-checkout's personal settings. Other worktrees and clones have their own.
+behind under the old path. All worktrees of a repository share the personal
+settings of its main checkout. Other clones have their own.
 The current directory selects the settings, also with `--workspace`; an
 inherited `GIT_DIR` or `GIT_WORK_TREE` does not.
 

@@ -227,7 +227,7 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                 from agent_box.repo_binding import repository_root, Binding
                 from agent_box import project_config
                 self.assertEqual(repository_root(outside), checkout)
-                self.assertEqual(project_config.project_path(outside), checkout / ".agent-box.json")
+                self.assertEqual(project_config.project_path(outside), outside / ".agent-box.json")
                 self.assertEqual(Binding.load(repository_root(outside)).project, "1")
                 self.assertEqual(resolve_workspace(outside), Workspace(outside, outside))
                 self.assertEqual(runtime.codex_workflow_storage(settings, [], outside, root / "state"), [])
