@@ -445,8 +445,10 @@ A session keeps the settings it started with. If you open another project from
 a host session whose project has personal settings, that launch reads your saved
 settings as a new terminal would and keeps only the flags you gave the session.
 Variables the first project set are removed, not returned to the values your
-shell had before. Inside a box, personal settings apply only to the project the
-box was started for: the box cannot read the host's files. As with the global
+shell had before; only `PATH` and `HOME` are restored. Inside a box, personal
+settings apply only to the project the box was started for: the box cannot read
+the host's files. Everything started in that box, in any directory, shares the
+network, variables and credentials given to it. As with the global
 values, a launch from inside an existing session does not carry `host` settings
 such as the personal browser; pass `--personal-browser` or use a new terminal.
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from . import config as config_module, migrations
@@ -122,19 +123,31 @@ def validate(settings, path, *, baseline=None, project=None):
 
 def load(root):
     path = file_for(root)
+    data = _read(path)
+    if data is None:
+        return {}
+    if data["path"] != str(root.resolve()):
+        raise AgentBoxError(f"Invalid personal project settings: {path}: expected settings for {root.resolve()}")
+    return data["settings"]
+
+
+def _read(path):
+    """One checked file, or None when absent; a FIFO or device could block the read forever."""
     if path.is_symlink():
         raise AgentBoxError(f"Refusing symlink: {path}")
+    if not path.exists():
+        return None
     try:
+        if not path.is_file():
+            raise ValueError
         data = json.loads(path.read_text(), object_pairs_hook=_unique_object)
-    except FileNotFoundError:
-        return {}
     except (OSError, ValueError):
         raise AgentBoxError(f"Invalid personal project settings: {path}: cannot read JSON object") from None
     data = migrations.PERSONAL_CONFIG.prepare(data)
-    if data.get("path") != str(root.resolve()) or data.keys() - {"version", "path", "settings"}:
-        raise AgentBoxError(f"Invalid personal project settings: {path}: expected settings for {root.resolve()}")
-    validate(data.get("settings"), path)
-    return data["settings"]
+    if data.keys() != {"version", "path", "settings"}:
+        raise AgentBoxError(f"Invalid personal project settings: {path}: unexpected fields")
+    validate(data["settings"], path)
+    return data
 
 
 def save(root, settings, *, baseline, project=None):
@@ -176,17 +189,24 @@ def host_settings():
 def layered(base, project, settings, names=()):
     """Global < project file < personal settings, with grants beneath the project file."""
     grants, overrides = split(settings)
-    if settings:
+    # A snapshot renders neither variables nor silence, but a launch inside its session still runs
+    # under both, even when those are all the project's owner chose and the settings look empty.
+    opened = getattr(base, "_personal_snapshot", None)
+    if opened is not None and not set(names) & set(opened["projects"]):
+        opened = None
+    if settings or opened:
         before = base.to_dict()
         granted = Config.from_dict(merge(before, grants))
         # Session policy travels as private attributes, which the schema does not carry.
         granted.__dict__.update({key: value for key, value in base.__dict__.items() if key.startswith("_")})
-        # A snapshot renders neither, but a launch inside its session still runs under both.
-        opened = getattr(base, "_personal_snapshot", None) or {"environment": (), "silenced": False}
+        opened = opened or {"environment": (), "silenced": False, "restore": {}}
+        changed = {name for name, value in granted.box.env.set.items() if base.box.env.set.get(name) != value}
         granted._personal = {
             "projects": list(names), "settings": copy.deepcopy(settings), "silenced": opened["silenced"],
-            "environment": sorted({*opened["environment"], *(name for name, value in granted.box.env.set.items()
-                                                 if base.box.env.set.get(name) != value)}),
+            "environment": sorted({*opened["environment"], *changed}),
+            # Another project cannot start without these, and unlike other variables they hold no secrets.
+            "restore": {**{name: os.environ[name] for name in ("PATH", "HOME") if name in changed & os.environ.keys()},
+                        **opened["restore"]},
             "global": _nested((path, _lookup(before, path)) for path, _ in _leaves(grants, GRANT_FIELDS))}
         if "credentials" in grants:
             # Selecting other files for this project must not declassify the global ones.
@@ -207,7 +227,8 @@ def snapshot(personal):
 
 def from_snapshot(data):
     """A checked session copy; ValueError marks a snapshot of another shape."""
-    if (not isinstance(data, dict) or data.keys() != {"projects", "settings", "global", "environment", "silenced"}
+    if (not isinstance(data, dict) or data.keys() != {"projects", "settings", "global", "environment", "silenced", "restore"}
+            or not isinstance(data["restore"], dict) or not all(isinstance(value, str) for value in data["restore"].values())
             or any(not isinstance(data[key], list) or not all(isinstance(name, str) for name in data[key])
                    for key in ("projects", "environment"))):
         raise ValueError
@@ -237,15 +258,16 @@ def reopened(base, launch, root=None):
         fresh.tracker.connections = copy.deepcopy(base.tracker.connections)
     if opened["silenced"]:
         launch = {key: value for key, value in launch.items() if key != "notify"}
-    fresh._left_environment = tuple(opened["environment"])
+    fresh._left_environment = {name: opened["restore"].get(name) for name in opened["environment"]}
     return fresh, launch
 
 
 def leave_environment(config, environment):
-    """Drop variables the previous project's settings put into this process."""
-    for name in getattr(getattr(config, "_project_base", config), "_left_environment", ()):
-        if name not in ("PATH", "HOME"):  # Without these the next launch cannot even start.
-            environment.pop(name, None)
+    """Undo variables the previous project's settings put into this process."""
+    for name, value in getattr(getattr(config, "_project_base", config), "_left_environment", {}).items():
+        environment.pop(name, None)
+        if value is not None:
+            environment[name] = value
 
 
 def silence(config):
@@ -258,8 +280,14 @@ def silence(config):
     return True
 
 
+def speak_by_flag(config):
+    """An explicit choice for this launch replaces the project's, so it follows the session everywhere."""
+    if personal := getattr(config._project_base, "_personal", None):
+        personal["silenced"] = False
+
+
 def enabled_anywhere(config):
-    """``config`` with the tracker or workflow on if any project turned it on.
+    """``config`` with the tracker or workflow on if any project turned it on, and files it could not read.
 
     Their skills and native profiles live in homes all projects share, so one
     project's choice must install them and another's must not remove them.
@@ -268,9 +296,9 @@ def enabled_anywhere(config):
     problems = []
     for path in sorted(directory().glob("*.json")) if directory().is_dir() else ():
         try:
-            settings = load(Path(json.loads(path.read_text())["path"]))
-        except (AgentBoxError, OSError, ValueError, KeyError, TypeError):
-            problems.append(f"skipped unreadable personal project settings: {path}")
+            settings = _read(path)["settings"]
+        except (AgentBoxError, OSError, TypeError) as exc:
+            problems.append(f"skipped personal project settings, keeping installed skills and profiles: {exc}")
             continue
         for section in ("tracker", "workflow"):
             if settings.get(section, {}).get("enabled"):

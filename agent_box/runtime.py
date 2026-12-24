@@ -1353,6 +1353,8 @@ def launch_config(options=None, *, box_policy=None):
     overrides = {**getattr(base, "_launch", {}), **options.overrides}
     config = effective_config(base)
     personal_config.leave_environment(config, os.environ)
+    if "notify" in options.overrides:
+        personal_config.speak_by_flag(config)
     if overrides.get("notify"):
         config.host.notifications.enabled = base.host.notifications.enabled
     elif "notify" not in overrides and personal_config.silence(config):
@@ -5616,7 +5618,7 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
         raise AgentBoxError("\n".join(errors + report))
 
 
-def _freehand_integrations(config, report, *, cleanup_errors=None):
+def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
     from . import freehand_settings
 
     home = paths.FREEHAND_HOME
@@ -5629,7 +5631,7 @@ def _freehand_integrations(config, report, *, cleanup_errors=None):
         if skills.is_symlink():
             report.append(f"warning: preserved symlinked Freehand skills directory {skills}")
         else:
-            sync_managed_skills(config, skills)
+            sync_managed_skills(config, skills, remove=retire)
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"Cannot reconcile Freehand skills in {home} ({exc})")
     try:
@@ -5776,14 +5778,15 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
             report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
         sync_tracker_runtime(config)
 
-    shared = saved
+    shared, retire = saved, False
     if not session:
         from .personal_config import enabled_anywhere
         shared, problems = enabled_anywhere(saved)
         report.extend(problems)
+        retire = not problems
     wanted = managed_skills(shared)
-    # A session knows one project's settings, which cannot say that no other project needs a skill.
-    sync_managed_skills(shared, remove=not session)
+    # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
+    sync_managed_skills(shared, remove=retire)
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 
@@ -5811,13 +5814,12 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     # the other usable, but neither failure can advance the package marker.
     if include_freehand and freehand_error is None:
         try:
-            _freehand_integrations(shared, report)
+            _freehand_integrations(shared, report, retire=retire)
         except FreehandRefreshError as exc:
             freehand_error = exc
     from . import agent_profiles
     try:
-        if not session or shared.workflow.enabled:
-            report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME))
+        report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME, retire=retire))
     except ProfileRefreshError as exc:
         if freehand_error is None:
             raise

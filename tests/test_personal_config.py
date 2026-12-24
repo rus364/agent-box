@@ -168,10 +168,11 @@ class PersonalConfigTests(unittest.TestCase):
         personal_config.save(self.first, {
             "tracker": {"enabled": False}, "host": {"notifications": {"enabled": False}},
             "box": {"network": {"ports": ["0.0.0.0:8080:80"]}, "env": {"set": {"STAGE": "first", "PATH": "/first"}}}}, baseline=saved)
+        before = os.environ["PATH"]
         launched = runtime.launch_config(LaunchOptions(overrides={"api-keys": True}))
         self.assertEqual(launched.box.network.ports, ["0.0.0.0:8080:80"])
         with self.session(launched):
-            os.environ.update({"STAGE": "first", "PATH": "/usr/bin:/bin", "AGENT_BOX_NOTIFY_OFF": "1"})
+            os.environ.update({"STAGE": "first", "PATH": "/first", "AGENT_BOX_NOTIFY_OFF": "1"})
             again = runtime.launch_config()
             self.assertEqual((again.tracker.enabled, again._launch["notify"]), (False, False))
             self.assertEqual(os.environ["STAGE"], "first")
@@ -185,7 +186,21 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertEqual(there._launch, {"api-keys": True})
             self.assertNotIn("STAGE", os.environ)
             self.assertNotIn("AGENT_BOX_NOTIFY_OFF", os.environ)
-            self.assertEqual(os.environ["PATH"], "/usr/bin:/bin")
+            self.assertEqual(os.environ["PATH"], before)
+
+    def test_repeated_launches_in_one_project_still_let_the_next_project_go(self):
+        """The session copy of these settings is empty, which once dropped the record of what to undo."""
+        self.save({"host": {"notifications": {"enabled": False}}, "box": {"env": {"set": {"STAGE": "first"}}}})
+        for flags, silent in (({}, False), ({"notify": False}, True)):
+            os.chdir(self.first)
+            with self.subTest(flags=flags), self.session(runtime.launch_config()):
+                os.environ.update({"STAGE": "first", "AGENT_BOX_NOTIFY_OFF": "1"})
+                again = runtime.launch_config(LaunchOptions(overrides=flags))
+                with self.session(again):
+                    os.chdir(self.second)
+                    there = runtime.launch_config()
+                    self.assertNotIn("STAGE", os.environ)
+                    self.assertEqual(there._launch.get("notify") is False, silent)
 
     def test_an_explicit_no_notify_still_covers_every_project_of_the_session(self):
         """The flag is about the session, unlike the project's own choice."""
@@ -210,9 +225,33 @@ class PersonalConfigTests(unittest.TestCase):
             with self.session(runtime.launch_config(), container=True):
                 runtime.apply_config(effective_config(), session=True)
             self.assertTrue((skills / "ab-work").is_dir())
+            # Tier 2 is this project's; a session of the first one was rendered without it.
+            tier = {"2": [{"provider": "claude", "model": "second", "effort": "high"}]}
+            profile = self.root / "claude" / "agents" / "ab-worker-2.md"
+            self.save({"workflow": {"enabled": True, "parallel_tasks": 2}})
+            stale = runtime.launch_config()
+            host = Config()
+            host.workflow.enabled, host.workflow.worker.tiers = True, tier
+            runtime.apply_config(host)
+            self.assertTrue(profile.is_file())
+            with self.session(stale, container=True):
+                runtime.apply_config(effective_config(), session=True)
+            self.assertTrue(profile.is_file())
+
+            self.save({"workflow": {"enabled": False}})
+            path = personal_config.file_for(self.second)
+            saved = path.read_text()
+            path.unlink()
+            for damage in (lambda: path.write_text("{"), lambda: os.mkfifo(path), lambda: path.symlink_to(self.root / "gone")):
+                damage()
+                report = "\n".join(runtime.apply_config(Config()))
+                self.assertIn("keeping installed skills and profiles", report)
+                self.assertTrue((skills / "ab-work").is_dir() and profile.is_file())
+                path.unlink()
+            path.write_text(saved)
             self.save({}, self.second)
             runtime.apply_config(Config())
-            self.assertFalse((skills / "ab-work").exists())
+            self.assertFalse((skills / "ab-work").exists() or profile.exists())
 
     def test_config_ai_checks_the_agent_it_will_start(self):
         """Freehand cannot run the setup skill, whichever layer selected it."""
