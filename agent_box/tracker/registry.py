@@ -5,12 +5,12 @@ from pathlib import Path
 from ..atomicio import read_json
 
 from ..config import IMPLEMENTED_TRACKERS, TRACKER_PROVIDERS, effective_config, session_account
-from ..repo_binding import server_identity
+from ..repo_binding import command_root, server_identity
 from .core import TrackerError
 
 
 def make_adapter(binding=None, provider=None, config=None):
-    config = config or effective_config()
+    config = config or effective_config(project_root=command_root())
     provider = provider or (binding.provider if binding else config.tracker.provider)
     if not config.tracker.enabled:
         raise TrackerError("Tracker is disabled; enable it with agent-box config", "disabled")

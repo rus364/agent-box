@@ -577,6 +577,22 @@ class PersonalConfigTests(unittest.TestCase):
             # Both layers must describe one project, or their combination can be one that nobody chose.
             self.assertEqual(project_config.effective_path(), self.first / ".agent-box.json")
 
+    def test_a_redirected_command_takes_its_settings_with_its_binding(self):
+        """Tracker access that the owner gave one project must not open the board of another."""
+        from agent_box.tracker import cli as tracker_cli
+        saved = Config()
+        saved.tracker.connections["vikunja"] = TrackerConnection("http://tracker.local", "token")
+        save_config(saved)
+        self.save({"tracker": {"enabled": True}})
+        for root, project in ((self.first, "1"), (self.second, "2")):
+            project_config.save(root / ".agent-box.json", {"tracker": {
+                "provider": "vikunja", "project": project, "connections": {"vikunja": {"url": "http://tracker.local"}}}})
+        os.chdir(self.first)
+        self.assertEqual(tracker_cli.context()[1].project, "1")
+        with patch.dict(os.environ, {"GIT_DIR": str(self.second / ".git"), "GIT_WORK_TREE": str(self.second)}), \
+             self.assertRaisesRegex(AgentBoxError, "Tracker is disabled"):
+            tracker_cli.context()
+
     def test_a_nested_checkout_naming_its_parent_as_worktree_keeps_its_own_settings(self):
         """Its own box would otherwise receive what the owner granted the parent."""
         nested = self.first / "vendor/nested"
@@ -770,7 +786,7 @@ class PersonalConfigTests(unittest.TestCase):
         saved.host.notifications.enabled = True
         keys = [*select("host"), "\n", *select("notifications", ("host",)), "g", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
         result, screen = self.edit(keys, {}, {}, config=saved)
-        self.assertIn("turning notifications on stays inherited", "\n".join(screen.drawn))
+        self.assertIn("Notifications follow the global setting", "\n".join(screen.drawn))
         self.assertFalse(result.personal.get("host", {}).get("notifications", {}).get("enabled"))
 
 

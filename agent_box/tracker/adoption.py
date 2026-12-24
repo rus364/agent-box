@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .. import migrations
 from ..paths import WORKFLOW_STATE
-from ..repo_binding import (BINDING_FILE, Binding, server_identity, setup_content,
+from ..repo_binding import (BINDING_FILE, Binding, command_root, server_identity, setup_content,
                             write_binding, write_setup)
 from .audit import audit_project
 from .core import TrackerError, relation_key
@@ -185,14 +185,14 @@ def delete_project(root, path, adapter, project):
 
 def working_language():
     from ..config import effective_config
-    return effective_config().workflow.languages().tracker
+    return effective_config(project_root=command_root()).workflow.languages().tracker
 
 
 def start(root, project, path=None, provider=None, apply=False):
     root = root.resolve()
     if path is None:
         from ..config import effective_config
-        adapter = make_adapter(provider=provider or effective_config().tracker.provider)
+        adapter = make_adapter(provider=provider or effective_config(project_root=root).tracker.provider)
         path = receipts(root) / f"{adapter.project(project)['id']}.json"
     path = path.resolve() if not path.is_symlink() else path
     if path in {root / name for name in (BINDING_FILE, "AGENTS.md", "CLAUDE.md")} or root / ".git" in path.parents:
@@ -205,7 +205,7 @@ def start(root, project, path=None, provider=None, apply=False):
             raise TrackerError("Source was renamed; inspect cutover instead of cloning again", "conflict")
     else:
         from ..config import effective_config
-        config = effective_config()
+        config = effective_config(project_root=root)
         provider = provider or config.tracker.provider
         adapter = make_adapter(provider=provider)
         if not {"clone_project_tree", "rename_project"} <= adapter.capabilities:
