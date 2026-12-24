@@ -612,7 +612,9 @@ class Receipt:
     def current_text(self):
         # The latest finished turn and its report still identify a busy session. Once a
         # newer completion arrives, replies to the old turn can only request a screen.
-        return self.text and self.generation >= self.entry.replies_since
+        # Freehand reports no start, so a picture of its turn shares the previous report's generation.
+        pictured = self.entry.pane_only and self.pictured_turn and self.pictured_turn[0] == self.generation
+        return self.text and self.generation >= self.entry.replies_since - bool(pictured)
 
     @property
     def accepts(self):

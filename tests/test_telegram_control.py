@@ -815,10 +815,15 @@ class TelegramControlTests(unittest.TestCase):
         """Freehand reports no start, so a picture of the next turn looks like the previous report."""
         self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
         self.advance("finished")
-        self.receipt(self.one, 11)
+        generation = self.one.generation
+        report = control.Receipt(self.one, generation)
+        picture = replace(report, pictured_turn=(generation, 0))
+        reopened = replace(report, pictured_turn=(generation + 1, 0))
         for valid in (True, False):
             self.advance("finished")
-            self.assertEqual(self.bot.receipts[11].current_text(), valid)
+            self.assertEqual(picture.current_text(), valid)
+            self.assertFalse(report.current_text())
+            self.assertFalse(reopened.current_text())
 
     def test_escape_on_an_idle_freehand_picture_spares_a_turn_started_later(self):
         """No start event tells the turns apart, so only a picture of a running turn may skip the frame check."""
