@@ -563,6 +563,17 @@ class PersonalConfigTests(unittest.TestCase):
         os.chdir(claimed)
         self.assertFalse(effective_config().credentials.github.token)
 
+    def test_a_task_worktree_finds_its_settings_despite_an_inherited_git_directory(self):
+        """Falling back to its own path would silently drop what the owner turned off."""
+        git = ["git", "-C", str(self.first), "-c", "user.email=a@example.com", "-c", "user.name=a"]
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "first"], check=True)
+        worktree = self.first / ".agent-box/worktrees/5-task"
+        subprocess.run([*git, "worktree", "add", "-q", "-b", "ab/5-task", str(worktree)], check=True)
+        os.chdir(worktree)
+        self.assertEqual(personal_config.project_root(), self.first)
+        with patch.dict(os.environ, {"GIT_DIR": str(self.second / ".git")}):
+            self.assertEqual(personal_config.project_root(), self.first)
+
     def test_the_repository_file_still_cannot_name_any_granting_field(self):
         """Widening the owner's layer must not widen what a cloned project can ask for."""
         def leaves(rule, path=()):
@@ -705,13 +716,13 @@ class PersonalConfigTests(unittest.TestCase):
                 field = next(field for field in cli.config_description("host.personal_browser.profile")["fields"])
                 self.assertEqual((field["source"], "personal" in field), ("host-only", False))
 
-    def edit(self, keys, project, personal):
+    def edit(self, keys, project, personal, *, config=None):
         import curses
         screen = Screen(keys)
         with patch.object(config_menu.sys.stdin, "isatty", return_value=True), \
              patch.object(config_menu.sys.stdout, "isatty", return_value=True), \
              patch.object(curses, "wrapper", side_effect=lambda callback: callback(screen)), patch.object(curses, "curs_set"):
-            return config_menu.edit(Config(), project=project, personal=personal), screen
+            return config_menu.edit(config or Config(), project=project, personal=personal), screen
 
     def test_the_menu_records_only_personal_choices_over_the_project_file(self):
         """Values inherited from the repository must keep following it."""
@@ -736,6 +747,14 @@ class PersonalConfigTests(unittest.TestCase):
         result, _ = self.edit(keys, project, {})
         self.assertEqual(result.personal, project)
 
+    def test_copying_notifications_leaves_the_global_switch_inherited(self):
+        """The layer can only silence a project, so a copied `true` would block saving."""
+        import curses
+        saved = Config()
+        saved.host.notifications.enabled = True
+        keys = [*select("host"), "\n", *select("notifications", ("host",)), "g", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, _ = self.edit(keys, {}, {}, config=saved)
+        self.assertFalse(result.personal.get("host", {}).get("notifications", {}).get("enabled"))
 
 
 if __name__ == "__main__":

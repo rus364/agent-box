@@ -20,7 +20,7 @@ from . import config as config_module, migrations
 from .atomicio import read_json
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, Config
 from .errors import AgentBoxError
-from .repo_binding import launch_root
+from .repo_binding import direct_git_environment, launch_root
 from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, check_tracker_server, field_rule, merge)
 from .project_config import apply as apply_project
 
@@ -96,7 +96,7 @@ def project_root(root=None):
     if root is None:
         root = launch_root(Path.cwd())
     root = Path(root)
-    return managed_main_checkout(root) or root
+    return managed_main_checkout(root, environ=direct_git_environment()) or root
 
 
 def directory():

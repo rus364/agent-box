@@ -162,14 +162,18 @@ def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, re
     raise NoWorktree("Run this command inside a Git worktree")
 
 
+def direct_git_environment():
+    """Git must answer for the directory it is asked about, not for one an inherited variable names."""
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def launch_root(directory):
     """The project a launch directory belongs to; its box and its owner's grants must both use this answer.
 
     An inherited GIT_DIR, or a checkout whose metadata names another worktree,
     would otherwise pair one project's grants with another one's box.
     """
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    return repository_root(directory, fallback=True, require_inside=True, environ=environment)
+    return repository_root(directory, fallback=True, require_inside=True, environ=direct_git_environment())
 
 
 def git_dir(cwd: Path | None = None, *, common=False, environ=None) -> Path:

@@ -1607,6 +1607,9 @@ def edit(config, *, project=None, personal=None):
                                               for name in ("project", "recursive")
                                               if name in overrides.get("tracker", {})})
                             record(full, value)
+                            if overrides.get("host", {}).get("notifications", {}).get("enabled"):
+                                # The personal layer can only silence them, so the global choice stays inherited.
+                                remove_override(("host", "notifications", "enabled"))
                             current = merge(inherited, overrides)
                             for part in full:
                                 current = current[part]

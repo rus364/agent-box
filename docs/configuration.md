@@ -452,7 +452,8 @@ k3s cluster. They do not return to the values your shell had before, except
 `KUBECONFIG` and those that name places and end in `PATH`, `HOME` or `DIR`. Inside a box, personal
 settings apply only to the project the box was started for: the box cannot read
 the host's files. Everything started in that box, in any directory, shares the
-network, variables and credentials given to it. A session never stores
+network, variables and credentials given to it. That includes a launch from
+another repository that joins the box through the same `--workspace`. A session never stores
 `box.env.set` values. A new box started from a host session of the same project
 gets the project's variables from that session's own environment, but not the
 global ones: pass `--env` or use a new terminal. A launch from a host session
