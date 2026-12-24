@@ -1884,6 +1884,33 @@ print(json.dumps(dict(type="turn.completed")))
             failure = self.fail_response(data, code=1, route={**self.route, "provider": "codex"}, result=b"")
         self.assertEqual(failure.category, "unavailable")
 
+    def test_a_completed_turn_keeps_its_answer_when_a_call_has_no_recorded_end(self):
+        """A lost read event changes nothing, while a lost write or a cut turn leaves the result unknown."""
+        def stream(tool, last):
+            events = [{"type": "turn.started"},
+                      {"type": "item.started", "item": {"type": "mcp_tool_call", "id": "1", "server": "scope",
+                                                        "tool": tool, "arguments": {"entry": "README"}}}, *last]
+            return b"\n".join(json.dumps(event).encode() for event in events)
+
+        completed = [{"type": "turn.completed", "usage": {}}]
+        for tool, last, category in (("history", completed, None), ("inspect_path", completed, None),
+                                     ("history", [], "invalid-report"), ("edit_file", completed, "denied")):
+            with self.subTest(tool=tool, last=last):
+                data = stream(tool, last)
+                counters = self.r.codex_usage(io.BytesIO(data), scope_tools=[f"mcp__scope__{tool}"])
+                diagnostics = {}
+                call = dict(route={**self.route, "provider": "codex"}, result=self.text.encode())
+                # The scoped launch is covered elsewhere.
+                with patch.object(self.r, "codex_usage", return_value=counters):
+                    if category:
+                        failure = self.fail_response(data, **call)
+                        self.assertEqual(failure.category, category)
+                        diagnostics = failure.diagnostic
+                    else:
+                        self.assertEqual(self.run_response(data, diagnostics=diagnostics, **call)["verdict"], "PASS")
+                self.assertEqual(diagnostics["provider_tool_issues"],
+                                 [{"category": "operation_incomplete", "tool": tool}])
+
     def test_a_repair_turn_that_cannot_fit_stays_a_counted_reviewer_failure(self):
         """A long malformed answer must reach the failure and fallback policy, not end the round."""
         answer = "Verdict: PASS\nVerdict: PASS\n" + "x" * 70000

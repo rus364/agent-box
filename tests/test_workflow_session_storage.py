@@ -400,8 +400,8 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
                                                     runtime.PACKAGE_ROOT, settings, kvm=False)
             self.assertIsNone(runtime.workflow_mount_source(spec.binds, sub, box_checkout(sub)))
 
-    def test_linked_worktree_needs_box_access_to_its_git_metadata(self):
-        """An explicit metadata mount enables the same checkout without automatically exposing its parent."""
+    def test_linked_worktree_box_reaches_its_git_metadata_without_a_manual_mount(self):
+        """Handoffs need the shared metadata, which the box gets without exposing the main checkout."""
         from agent_box.mounts import MountSpec
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -415,17 +415,17 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             workspace = Workspace(linked, linked)
             settings = Config()
             settings.workflow.enabled = True
-            for mounts, expected in (([], False), ([MountSpec(primary / ".git", True)], True)):
+            for mounts, read_only in (([], False), ([MountSpec(primary / ".git", True)], True)):
                 with self.subTest(mounts=mounts):
                     spec = runtime.workspace_container_spec(workspace, mounts, runtime.PACKAGE_ROOT, settings, kvm=False)
+                    self.assertEqual(spec.binds[primary / ".git"], (primary / ".git", read_only))
+                    self.assertNotIn(primary, spec.binds)
                     source = runtime.workflow_mount_source(spec.binds, linked, box_checkout(linked))
-                    self.assertEqual(source is not None, expected)
+                    self.assertIsNotNone(source)
                     grants = runtime.codex_workflow_storage(settings, [], linked, source)
-                    self.assertEqual(bool(grants), expected)
-                    if expected:
-                        primary_grants = runtime.codex_workflow_storage(settings, [], primary, source)
-                        family = source / workflow_state.family_directory(primary)
-                        self.assertEqual(set(grants) & set(primary_grants), {family})
+                    primary_grants = runtime.codex_workflow_storage(settings, [], primary, source)
+                    family = source / workflow_state.family_directory(primary)
+                    self.assertEqual(set(grants) & set(primary_grants), {family})
 
     def test_box_mount_planning_survives_git_discovery_refusal(self):
         """Optional Codex handoffs cannot break an ordinary shell with a projected mount."""

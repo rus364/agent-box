@@ -50,7 +50,7 @@ _HOST_ONLY = (("host",), ("agents", "proxy"), ("box", "env", "set"))
 
 
 #: Variables that name places, such as PATH, HOME or XDG_CONFIG_HOME.
-_LOCATION = re.compile(r".*(?:PATH|HOME|DIR)|KUBECONFIG")
+_LOCATION = re.compile(r".*(?:PATH|HOME|DIR)|KUBECONFIG|AGENT_BOX_WORKFLOW_STATE")
 
 
 def personal_field(path):
@@ -237,7 +237,9 @@ def layered(base, project, settings, names=()):
         granted.__dict__.update({key: value for key, value in base.__dict__.items() if key.startswith("_")})
         opened = opened or {"environment": (), "silenced": False, "restore": {},
                             "proxy": settings.get("agents", {}).get("proxy", {})}
-        changed = {name for name, value in granted.box.env.set.items() if base.box.env.set.get(name) != value}
+        # Only a recorded name forwards an empty value, even one the global settings share.
+        changed = {name for name, value in granted.box.env.set.items()
+                   if base.box.env.set.get(name) != value or not value}
         granted._personal = {
             "projects": list(names), "settings": copy.deepcopy(settings), "silenced": opened["silenced"],
             "environment": sorted({*opened["environment"], *changed}),
@@ -266,9 +268,11 @@ def rendered(settings):
     return result
 
 
-def snapshot(personal):
+def snapshot(personal, *, container):
     """What a session keeps, including the global values another project opened from it returns to."""
-    return {**personal, "settings": rendered(personal["settings"]), "global": rendered(personal["global"])}
+    return {**personal, "settings": rendered(personal["settings"]), "global": rendered(personal["global"]),
+            # Only a host session changes projects, so a box does not learn the values it replaced.
+            "restore": {} if container else personal["restore"]}
 
 
 def from_snapshot(data):

@@ -630,6 +630,13 @@ def review_report(text):
     return {"verdict": verdict[1], "findings": findings}
 
 
+def review_finding_texts(text):
+    """Locate the numbered finding descriptions in a previously parsed report."""
+    fences = report_fences(text, VERDICT_LINE, FINDING) or {}
+    return [line[match.end():].split("\n", 1)[0].strip()
+            for line in marker_lines(text, fences) if (match := FINDING.match(line))]
+
+
 def coverage_lines(text):
     """Extract standalone top-level Coverage: disclosures using the shared Markdown boundary parser."""
     lines = text.splitlines()
@@ -1297,7 +1304,8 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
         scope_failed |= not read_only
     if issues:
         counters.update(scope_failed=scope_failed, **issues)
-        if active and not scope_failed:
+        # Codex can finish its turn without reporting how a read ended. The answer is still whole.
+        if active and not scope_failed and event.get("type") != "turn.completed":
             counters["incomplete_read"] = True
     return counters
 

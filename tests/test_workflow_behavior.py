@@ -129,7 +129,7 @@ class BehaviorConfigTests(unittest.TestCase):
         cases = {
             "review-result": ("may use a scout", "summary is missing or too large"),
             "sync": ("may use a scout for an oversized report", "may use a scout only for an oversized FILE"),
-            "review": ("post task descriptions and any brief", "GitHub PR"),
+            "review": ("post task descriptions, any brief and dismissal reasons", "GitHub PR"),
         }
         for command, details in cases.items():
             with contextlib.redirect_stdout(io.StringIO()) as stdout, \

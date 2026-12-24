@@ -3,12 +3,14 @@ import json
 import shlex
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
 from agent_box import role_tools, workflow
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
+from agent_box.tracker.core import TrackerError
 from workflow_fixtures import BINDING, WorkflowCase, answer, candidate, install_profiles, managed_runner, routing_session
 
 
@@ -87,6 +89,27 @@ class DeltaReviewTests(WorkflowCase):
         self.assertEqual((carried["round"], carried["head"], carried["threshold"]), (source, accepted, True))
         self.config.workflow.review.incremental = "off"
         self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
+
+    def test_a_delta_counts_lines_and_sensitive_paths_but_not_files(self):
+        """A fix with its test is two files; only its size or a sensitive path makes it worth a round."""
+        review = self.config.workflow.review
+        review.max_files = 2
+        self.config.workflow.review.sensitive_paths = ["guarded/*"]
+        for path in ("second.py", "third.py"):
+            self.commit(path, 1)
+        self.assertIn("changed files 3 >= max_files 2", self.run_workflow("inspect", "1")["review"]["reasons"])
+        self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo")
+        for path in ("change.py", "second.py", "third.py"):
+            self.commit(path, 1)
+        accepted = gw.head_sha(self.root)
+        self.assertFalse(self.run_workflow("inspect", "1")["review"]["required"])
+        for path, lines, reason in ("guarded/rule", 1, "sensitive path"), ("change.py", review.max_lines, "changed lines"):
+            with self.subTest(path=path):
+                self.commit(path, lines)
+                found = self.run_workflow("inspect", "1")["review"]
+                self.assertTrue(found["required"])
+                self.assertIn(reason, " ".join(found["reasons"]))
+                gw.git(self.root, "reset", "--hard", accepted)
 
     def test_extra_edit_and_retiring_round_both_prevent_carry(self):
         """Resetting to a mechanical merge after another round opens must not revive the old PASS."""
@@ -260,9 +283,12 @@ class DeltaReviewTests(WorkflowCase):
 
     def test_managed_fallback_reuses_the_pending_native_fix_scope_and_findings(self):
         """Reserving the native attempt retired the source ID, but the fallback still owes the same review."""
-        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits"
+        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits\n- [MEDIUM] change.py:2 — Missing cleanup"
+        self.config.workflow.review.dismiss = "MEDIUM"
         self.commit("shared.py", 1)
         source = self.reviewed(findings)
+        reason = "The context manager releases the resource."
+        self.dismiss(2, reason)
         self.move_base("shared.py")
         self.commit("change.py", 1)
         self.config.workflow.review.models.append(candidate("codex", "fallback", "high"))
@@ -272,6 +298,7 @@ class DeltaReviewTests(WorkflowCase):
             package, = kwargs["read_paths"]
             self.assertIn("whether the delta introduces defects", prompt)
             self.assertEqual((package / "previous-findings.md").read_text(), findings)
+            self.assertIn(reason, (package / "previous-dismissals.md").read_text())
             self.assertEqual((package / "delta.diff").read_bytes(), delta)
             self.check_overlap_required(package, route["assignment"]["required_reads"])
             return answer()
@@ -368,6 +395,147 @@ class DeltaReviewTests(WorkflowCase):
         self.assertEqual((inspected["blockers"], inspected["review"]["delta"]["round"]), ([], round_id))
         self.assertIsNone(inspected["review"]["verdict"])
         self.assertEqual(self.run_workflow("land", "1", "merge")["state"], "Done")
+
+    def dismiss(self, number, reason="The caller already validates this value.", *flags):
+        return self.run_workflow("review-dismiss", "1", "--finding", str(number), "--reason", reason, *flags)
+
+    def test_dismissing_a_medium_accepts_the_same_head_and_carries_through_landing(self):
+        """A recorded reason releases an empty delta without changing the sealed NEEDS_WORK result."""
+        self.config.workflow.merge_mode, self.config.workflow.auto_push = "local", False
+        self.task.description = "## Acceptance\n- [x] requirement"
+        self.run_workflow("validate", "1", "--", "true")
+        source = self.reviewed("Verdict: NEEDS_WORK\n- [MEDIUM] change.py:1 — Missing validation")
+        report = self.run_workflow("review-result", "1")
+        self.assertEqual(report["numbered_findings"], [
+            {"number": 1, "severity": "MEDIUM", "location": "change.py:1", "text": "Missing validation"}])
+        receipt = Path(report["result_path"]).read_bytes()
+        settings = self.config.workflow.review
+        settings.dismiss = "MEDIUM"
+        result = self.dismiss(1, "Existing caller validates.", f"--round={source}")
+        self.assertFalse(result["review_required"])
+        self.assertEqual(result["remaining_findings"], [])
+        self.assertIn("workflow finish 1", result["next_step"])
+        self.dismiss(1, "The caller checks bounds before opening the file.")
+        inspected = self.run_workflow("inspect", "1")
+        self.assertEqual(inspected["configuration"]["dismiss"], "MEDIUM")
+        self.assertEqual(inspected["review"]["dismiss"], "MEDIUM")
+        self.assertEqual(inspected["review"]["independent_verdict"], "NEEDS_WORK")
+        self.assertEqual(inspected["review"]["delta"]["lines"], 0)
+        self.assertIn("workflow finish 1", inspected["next_step"])
+        [entry] = inspected["review"]["dismissals"]
+        self.assertEqual((entry["round"], entry["number"], entry["severity"], entry["reason"]),
+                         (source, 1, "MEDIUM", "The caller checks bounds before opening the file."))
+        journal = self.adapter.comment.call_args.args[1]
+        for part in (source, "[MEDIUM]", "change.py:1", entry["reason"]):
+            self.assertIn(part, journal)
+        self.assertEqual(Path(report["result_path"]).read_bytes(), receipt)
+        self.assertEqual(self.budget_used(), 1)
+        for policy, labels, dismiss in (("always", [], "MEDIUM"), ("auto", [settings.label], "MEDIUM"),
+                                         ("auto", [], "LOW"), ("auto", [], "off")):
+            with self.subTest(policy=policy, labels=labels, dismiss=dismiss):
+                settings.policy, self.task.labels, settings.dismiss = policy, labels, dismiss
+                self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
+        settings.dismiss = "MEDIUM"
+        self.move_base(rebase=True)
+        carried = self.run_workflow("inspect", "1")["review"]["carried"]
+        self.assertEqual((carried["round"], carried["threshold"]), (source, True))
+        settings.dismiss = "off"
+        self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
+        settings.dismiss = "MEDIUM"
+        self.run_workflow("validate", "1", "--", "true")
+        self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+        self.task.state = "In review"
+        self.assertEqual(self.run_workflow("land", "1", "merge")["state"], "Done")
+
+    def test_dismissal_and_incremental_thresholds_independently_gate_followup_commits(self):
+        """A permitted dismissal can release a small fix, and larger severities still count."""
+        self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — Typo\n- [MEDIUM] change.py:2 — Limits")
+        self.commit("change.py", 2)
+        with self.assertRaisesRegex(AgentBoxError, "dismiss is off"):
+            self.dismiss(1)
+        settings = self.config.workflow.review
+        settings.dismiss = "LOW"
+        result = self.dismiss(1)
+        self.assertTrue(result["review_required"])
+        self.assertEqual([item["number"] for item in result["remaining_findings"]], [2])
+        with self.assertRaisesRegex(AgentBoxError, "MEDIUM.*reviewer.*workflow approve"):
+            self.dismiss(2)
+        settings.dismiss = "MEDIUM"
+        self.assertFalse(self.dismiss(2)["review_required"])
+        delta = self.run_workflow("review", "1")["delta"]
+        self.assertEqual((delta["lines"], delta["dismissed"]), (2, [1, 2]))
+        self.native_round("--whole-diff")
+        self.native_result("Verdict: NEEDS_WORK\n- [HIGH] change.py:3 — Data loss\n- [CRITICAL] change.py:4 — Corruption")
+        for number, severity in ((1, "HIGH"), (2, "CRITICAL")):
+            with self.subTest(severity=severity), self.assertRaisesRegex(AgentBoxError, f"{severity}.*reviewer.*workflow approve"):
+                self.dismiss(number)
+
+    def test_next_focused_and_whole_assignments_carry_reasons_and_each_result_starts_fresh(self):
+        """Two rounds can number the same finding independently while the handoff retains the prior decision."""
+        self.config.workflow.review.dismiss = "MEDIUM"
+        report = "Verdict: NEEDS_WORK\n- [MEDIUM] change.py:1 — Limits\n- [MEDIUM] change.py:2 — Validation"
+        source = self.reviewed(report)
+        reason = "The limit is applied in the caller."
+        self.dismiss(1, reason)
+        self.commit("change.py", 1)
+        opened = self.native_round()
+        directory = self.delegation_input(opened).parent
+        self.assertEqual(opened["focused"]["source"]["round"], source)
+        self.assertIn(reason, (directory / "previous-dismissals.md").read_text())
+        self.assertIn("previous-dismissals.md", (directory / "handoff.txt").read_text())
+        with self.assertRaisesRegex(AgentBoxError, "latest applied NEEDS_WORK"):
+            self.dismiss(1)
+        self.assertNotIn("dismissals", self.native_result(report))
+        # The owner still sees the earlier decision, although it no longer counts.
+        self.assertEqual([(item["round"], item["reason"]) for item in self.run_workflow("inspect", "1")["review"]["dismissals"]],
+                         [(source, reason)])
+        with self.assertRaisesRegex(AgentBoxError, "matching latest applied"):
+            self.dismiss(1, reason, f"--round={source}")
+        self.dismiss(2, "Validation runs at the public entry point.")
+        whole = self.native_round("--whole-diff")
+        self.assertNotIn("focused", whole)
+        note = self.delegation_input(whole).with_name("previous-dismissals.md").read_text()
+        self.assertIn("Validation runs at the public entry point.", note)
+        self.assertNotIn(reason, note)
+
+    def test_dismissal_refuses_unusable_rounds_settings_and_number_or_reason(self):
+        """Only a valid decision on a live finding can change review state or its journal."""
+        settings = self.config.workflow.review
+        settings.dismiss = "LOW"
+        with self.assertRaisesRegex(AgentBoxError, "latest applied NEEDS_WORK"):
+            self.dismiss(1)
+        self.reviewed("Verdict: PASS")
+        with self.assertRaisesRegex(AgentBoxError, "latest applied NEEDS_WORK"):
+            self.dismiss(1)
+        self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — Typo")
+        with self.assertRaisesRegex(AgentBoxError, "non-empty --reason"):
+            self.dismiss(1, "  ")
+        with self.assertRaisesRegex(AgentBoxError, r"Unknown finding 2.*1 \[LOW\]"):
+            self.dismiss(2)
+        settings.incremental = "off"
+        with self.assertRaisesRegex(AgentBoxError, "incremental enabled"):
+            self.dismiss(1)
+        settings.incremental, settings.final_review = "LOW", True
+        settings.final_reviewer = settings.models[0].copy()
+        with self.assertRaisesRegex(AgentBoxError, "Final review off"):
+            self.dismiss(1)
+        settings.final_review = False
+        self.move_base(rebase=True)
+        with self.assertRaisesRegex(AgentBoxError, "stale or superseded"):
+            self.dismiss(1)
+        self.adapter.comment.assert_not_called()
+
+    def test_a_failed_journal_write_cannot_grant_acceptance(self):
+        """A dismissal must have a visible reason before it can release the current head."""
+        self.config.workflow.review.dismiss = "LOW"
+        source = self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — Typo")
+        with patch.object(self.adapter, "comment", side_effect=TrackerError("service unavailable")):
+            with self.assertRaisesRegex(AgentBoxError, "Journal write.*could not be confirmed"):
+                self.dismiss(1)
+        review = self.run_workflow("inspect", "1")["review"]
+        self.assertTrue(review["required"])
+        self.assertNotIn("dismissals", review)
+        self.assertFalse(self.dismiss(1, "The spelling follows the public API.", f"--round={source}")["review_required"])
 
     def test_numbered_high_finding_cannot_be_cleared_by_a_small_followup_commit(self):
         """A LOW bullet cannot conceal a HIGH numbered finding from the incremental ceiling."""

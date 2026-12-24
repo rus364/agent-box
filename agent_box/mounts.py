@@ -14,7 +14,9 @@ none of the validation logic saw.
 from __future__ import annotations
 
 from contextlib import suppress
+import csv
 from dataclasses import dataclass
+import io
 import os
 from pathlib import Path
 
@@ -80,13 +82,21 @@ def _is_within(inner: Path, outer: Path) -> bool:
     return inner == outer or outer in inner.parents
 
 
+def bind_mount_argument(source, destination, read_only):
+    """Podman reads --mount as one CSV record, so a comma in a path needs quoting."""
+    record = io.StringIO()
+    csv.writer(record, lineterminator="").writerow(
+        ["type=bind", f"src={source}", f"dst={destination}", *(["ro=true"] if read_only else [])])
+    return record.getvalue()
+
+
 def podman_bind_mounts(argv):
     """Read the --mount pairs emitted by the container launchers."""
     binds = {}
     for index, option in enumerate(argv):
         if option == "--mount":
             try:
-                fields = dict(field.split("=", 1) for field in argv[index + 1].split(","))
+                fields = dict(field.split("=", 1) for field in next(csv.reader([argv[index + 1]])))
                 if fields["type"] == "bind":
                     binds[fields["dst"]] = (fields["src"], fields.get("ro") == "true")
             except (IndexError, KeyError, ValueError) as exc:

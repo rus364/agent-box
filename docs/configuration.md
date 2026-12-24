@@ -115,10 +115,10 @@ review scratch files. The sandbox already grants the current workspace write
 access. For an opted-in workflow checkout opened from the host, agent-box can add
 a linked worktree’s common `.git` directory with a launch-scoped `--add-dir`.
 The directory must be a user-owned, ordinary Git directory, with a matching
-worktree backlink and writable access in the launch environment. Workspace
-boxes need an existing writable mount of that metadata, such as an explicit
-`--mount /path/to/main/.git`. Replacing a mounted Git directory at the same
-path requires a box restart to restore the grant. Agent-box keeps the native
+worktree backlink and writable access in the launch environment. A workspace
+box [opened from a linked worktree](integrations/workflow.md#git-worktrees)
+mounts that directory automatically. Replacing a mounted Git directory at the
+same path requires a box restart to restore the grant. Agent-box keeps the native
 permission rules and any existing `--add-dir` options. A session using `--settings` retains its
 own policy. If verification fails, the CLI keeps its existing sandbox access.
 The workflow directory must be dedicated to agent-box. Apply rejects broad paths,
@@ -450,16 +450,22 @@ a host session, and either project has personal settings, that launch reads your
 settings as a new terminal would and keeps only the flags you gave the session.
 Variables the first project set are removed, together with its proxy. So is the login of its
 k3s cluster. They do not return to the values your shell had before, except
-`KUBECONFIG` and those that name places and end in `PATH`, `HOME` or `DIR`. Inside a box, personal
+`KUBECONFIG`, `AGENT_BOX_WORKFLOW_STATE` and those that name places and end in
+`PATH`, `HOME` or `DIR`. Inside a box, personal
 settings apply only to the project the box was started for: the box cannot read
 the host's files. Everything started in that box, in any directory, shares the
 network, variables and credentials given to it. That includes a launch from
-another repository that joins the box through the same `--workspace`. A session never stores
-`box.env.set` values. A new box started from a host session of the same project
-gets the project's variables from that session's own environment, but not the
-global ones: pass `--env` or use a new terminal. A launch from a host session
+another repository that joins the box through the same `--workspace`. A session
+never stores `box.env.set` values. A host session keeps your shell's value of a
+place variable that the project replaced, to return to it. A new box started
+from a host session of the same project gets the project's variables from that
+session's own environment, but not the global ones, whether set or forwarded:
+pass `--env` or use a new terminal. The same goes for commands you run in another project from that
+session. A launch from a host session
 uses your saved personal browser choice for its project. The session keeps its
 project's proxy choice. `config describe` shows both there as `host-only`.
+A session keeps the names of the variables you set, without their values, so
+`config describe` lists them there under `box.env.forward`.
 
 Variables also reach the agent-box commands that an agent runs. A project that
 sets `XDG_CONFIG_HOME` or a `PATH` without Git changes where those commands look

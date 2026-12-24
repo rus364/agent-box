@@ -95,6 +95,27 @@ with the session's launch options. If a managed checkout lacks
 land need access to the integration target's checkout to fast-forward it in
 place.
 
+A box opened from a linked worktree, including a task worktree, also mounts the
+repository's common Git directory, writable like the project. An `--mount` that
+covers that directory keeps its own access mode. The main checkout's working
+files are not mounted:
+
+- A task worktree without its own `.agent-box.json` takes the main checkout's
+  file, which the box cannot see, so agent-box commands there find none of its
+  project settings or tracker binding. Settings the host applied while creating
+  the box still apply.
+- Creating task worktrees and updating a branch checked out in the main checkout
+  need that checkout's files.
+
+Git in a box does not prune worktrees during automatic maintenance, because it
+cannot see the other checkouts. A `gc.worktreePruneExpire` set in the repository
+itself still applies, as does a Git configuration you pass instead of the box's
+own with `--env GIT_CONFIG_GLOBAL=…`. An explicit `git worktree prune` there
+would also unregister them; run it on the host.
+
+For settings and branches of the main checkout, use a host session or mount the
+whole checkout with `--mount /path/to/main`.
+
 Turning off **Git worktrees** stops creating or recreating task worktrees. Existing managed
 checkouts still support pause, resume, finish and landing. The `worktrees`
 field in `workflow inspect TASK` lists the family's managed checkouts with
@@ -761,9 +782,6 @@ scratch, work locks and scout slots. The main checkout's family grant covers
 worktrees created after launch. Its box mount already includes them and their
 Git metadata. Handoffs require the host store and its box mount to be outside
 the checkout. Box recreation preserves the configured tracker and storage.
-A box launched separately from a linked worktree needs its Git metadata in
-the workspace or in an explicit mount such as `--mount /path/to/main/.git:ro`
-for read-only Git operations.
 
 Codex workspace-write can require approval for Git metadata writes, including
 `git worktree add`, and for protected review text outside the family grant.
@@ -986,8 +1004,21 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   `agent-box workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
 - **Incremental review.** `workflow.review.incremental` (`off` by default, or a
   severity) lets a small fix after a round with only minor findings be judged
-  by the size of the fix instead of the whole diff. A fix that triggers nothing
-  is *accepted by the delta threshold* — enough to finish, never a PASS.
+  by the size of the fix instead of the whole diff. The same triggers apply,
+  except `max_files`: a fix and its test should not need a round for being two
+  files. A fix that triggers nothing is *accepted by the delta threshold* — enough to finish, never a PASS.
+- **Dismissing a finding.** With incremental review enabled and Final review
+  off, set `workflow.review.dismiss` to `LOW` or `MEDIUM` to let the
+  coordinator dismiss a finding that the code contradicts, that lies outside
+  the task or that the task records as an accepted limit. Run `agent-box
+  workflow review-dismiss TASK --finding N --reason TEXT [--round=ROUND]`
+  using `numbered_findings` from the latest applied `NEEDS_WORK` result. A
+  repeated dismissal replaces its reason. The task journal, `workflow inspect`
+  and the next review assignment show the reasons. While the setting allows
+  the dismissed severity, incremental review evaluates the remaining findings
+  and can accept the reviewed head with an empty delta. `always` and the
+  review label still trigger review. HIGH and CRITICAL require another
+  reviewer round or your explicit approval. Dismissal records no PASS.
 - **Your approval.** Instead of a required review you may accept the current
   head yourself: `agent-box workflow approve TASK --reason TEXT`. It needs
   successful validation and can carry over a proven base move.
@@ -1001,7 +1032,7 @@ With `workflow.review.github_provider` set to `codex` or `claude` in GitHub
 merge mode, the parent's review defaults to its pull request. Before the
 opening round, `finish` asks only for validation. `ab-pr` opens the pull request, and
 `workflow review PARENT` posts one `@codex review` or `@claude review` comment
-for the exact head, with the task descriptions and any brief. Include the bot,
+for the exact head, with the task descriptions, any brief and dismissal reasons. Include the bot,
 GitHub and everyone who can read the PR in the
 [approval scope](#delegation-approvals). Later runs read the bot's answer back into
 the same budget. `workflow review PARENT --managed` runs configured local reviewer
@@ -1411,6 +1442,7 @@ for a subtask that just finished.
 | `workflow.review.sensitive_paths`, `ignored_paths` | — | Globs that always trigger or never count |
 | `workflow.review.max_rounds` | 3 | Verdicts per task |
 | `workflow.review.incremental` | `off` | Judge small follow-up fixes by their delta |
+| `workflow.review.dismiss` | `off` | `off`, `LOW` or `MEDIUM`. Highest severity the coordinator can dismiss with a reason |
 | `workflow.review.final_review` | off | Require a PASS from the globally selected final reviewer |
 | `workflow.review.final_reviewer` | — | Candidate selected in the global review model list |
 | `workflow.review.other_vendor_first` | off | Prefer reviewers of another vendor |

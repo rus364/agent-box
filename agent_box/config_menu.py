@@ -203,7 +203,8 @@ HELP = {
     "workflow.review.max_rounds": "Maximum review verdicts, local or read back from a pull request, before explicit user allowance is required. A round that ended without a verdict spends none of them. Only the reviewer's own invalid answer counts toward the two-failure stop; quota, timeout, interruption and unavailability move to the next candidate.",
     "workflow.review.sensitive_paths": "JSON list of glob patterns that always trigger automatic review regardless of size thresholds, e.g. [\"**/auth/**\", \".github/**\"]. Paths are repository-relative and * also matches /.",
     "workflow.review.ignored_paths": "JSON list of glob patterns excluded from automatic-review file/line counts, e.g. [\"**/*.md\", \"docs/**\"]. Same matching as sensitive paths, which still win. The reviewer still sees the whole diff.",
-    "workflow.review.incremental": "After an applied review round, decide whether new commits need another round from their delta to that round's head instead of the whole task diff. Off uses the whole diff. A level accepts a NEEDS_WORK round whose findings are all at or below it; a PASS always counts. The delta uses the same triggers and records no PASS.",
+    "workflow.review.incremental": "Judge follow-up commits from the last applied PASS or NEEDS_WORK round whose remaining findings are at or below this level. A counted dismissal also allows an empty delta. The delta ignores file count and records no PASS. Off uses the whole diff.",
+    "workflow.review.dismiss": "Highest severity the coordinator may dismiss with a reason from the latest applied NEEDS_WORK round. Requires incremental review and Final review off. HIGH and CRITICAL need another reviewer round or the user's approval.",
     "workflow.review.label": "Tracker label that forces review for a task when the review policy is automatic.",
     "workflow.review.github_provider": "Provider requested for GitHub PR review: auto/local uses local review, Codex cannot pin model or effort, and Claude uses its configured Action.",
     "workflow.review.github_model": "Model expected in a Claude GitHub Action. Codex GitHub review rejects model overrides; leave empty unless the Claude Action pins it.",
@@ -314,10 +315,15 @@ OPTION_HELP = {
     },
     "workflow.review.incremental": {
         "off": "After an applied round, new commits are reviewed against the whole task diff.",
-        "LOW": "A NEEDS_WORK round with only LOW findings lets its fixes be judged by their delta.",
-        "MEDIUM": "A NEEDS_WORK round with findings up to MEDIUM lets its fixes be judged by their delta.",
-        "HIGH": "A NEEDS_WORK round with findings up to HIGH lets its fixes be judged by their delta.",
+        "LOW": "A NEEDS_WORK round with at most LOW remaining lets its fixes be judged by their delta.",
+        "MEDIUM": "A NEEDS_WORK round with at most MEDIUM remaining lets its fixes be judged by their delta.",
+        "HIGH": "A NEEDS_WORK round with at most HIGH remaining lets its fixes be judged by their delta.",
         "CRITICAL": "Any NEEDS_WORK round lets its fixes be judged by their delta.",
+    },
+    "workflow.review.dismiss": {
+        "off": "All findings count toward the incremental threshold.",
+        "LOW": "The coordinator may dismiss LOW findings with evidence and a reason.",
+        "MEDIUM": "The coordinator may dismiss LOW and MEDIUM findings with evidence and a reason.",
     },
     "workflow.review.github_provider": {
         "auto": "Use local review; the same as local.",
@@ -419,7 +425,7 @@ MENU_GROUPS = {
         ("Models", ("models", "tiers")),
     ),
     ("workflow", "review"): (
-        ("Review triggers", ("policy", "max_files", "max_lines", "sensitive_paths", "ignored_paths", "label", "incremental")),
+        ("Review triggers", ("policy", "max_files", "max_lines", "sensitive_paths", "ignored_paths", "label", "incremental", "dismiss")),
         ("Models", ("models", "tiers", "final_review", "other_vendor_first")),
         ("Review attempts", ("max_rounds",)),
         ("GitHub review", ("github_provider", "github_model", "github_effort", "wait_seconds")),

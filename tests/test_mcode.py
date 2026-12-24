@@ -26,12 +26,13 @@ def _image_versions(directory):
         (None, 0, "missing"),
         ("0.8.5", 0, "0.8.5 is too old"),
         ("0.7.99", 0, "0.7.99 is too old"),
-        ("0.9.0", 0, "0.9.0 is incompatible"),
         ("0.8.10-rc.1", 0, "malformed"),
         ("0.8.9", 7, "probe failed (exit 7, reported 0.8.9)"),
         ("0.8.8", 0, None),
         ("0.8.9", 0, None),
         ("0.8.10", 0, None),
+        ("0.9.0", 0, None),
+        ("1.0.0", 0, None),
     ):
         if version:
             cli.write_text('#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\n'
@@ -53,7 +54,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(self.config.agents.default, "mcode")
         self.real_launch_config = runtime.launch_config
         for name, value in (("resolve_workspace", self.workspace), ("launch_config", self.config),
-                            ("ensure_workspace_image", "sha256:test-image")):
+                            ("ensure_workspace_image", "sha256:test-image"), ("linked_common_directory", None)):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
         self.enterContext(mock.patch.object(runtime.k3s, "check_start"))

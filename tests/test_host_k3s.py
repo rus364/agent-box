@@ -1261,7 +1261,7 @@ class SharedPolicyTests(K3sRuntimeTest):
             # A launch in another project leaves this cluster by what its session recorded.
             session = json.loads(Path(environment["AGENT_BOX_RUNTIME_CONFIG"]).read_text())["personal"]
             self.assertLessEqual({"KUBECONFIG", host_k3s.ENV}, set(session["environment"]))
-            self.assertEqual(session["restore"], {"KUBECONFIG": "/user/original"})
+            self.assertEqual(session["restore"]["KUBECONFIG"], "/user/original")
 
     def test_missing_prerequisites_refuse_before_the_package_hook_and_guidance(self):
         """A pending package update must not rewrite integrations for a launch that cannot start."""
