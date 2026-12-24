@@ -33,6 +33,35 @@ class ReviewResultTests(unittest.TestCase):
     def native(self):
         return self.native_result(self.response()["text"])
 
+    def test_applied_managed_findings_offer_the_task_tier_worker_command(self):
+        """A receipt follows the current worker route even when only the task tier has models."""
+        worker = self.config.workflow.worker
+        worker.tiers["1"] = [fixtures.candidate("codex", "tier-worker", "high")]
+        with patch.object(workflow, "run", return_value=self.response("NEEDS_WORK")):
+            result = self.review()
+        self.assertEqual(result["reconciliation"]["status"], "applied")
+        command = result["next_step"].split("`")[1]
+        route = self.run_workflow("inspect", "1")["execution"]["worker"]
+        self.assertEqual(command, route["managed"])
+        args = workflow.parser().parse_args(shlex.split(command)[2:])
+        self.assertEqual((args.command, args.task, args.role), ("delegate", "1", "worker"))
+        self.assertIn("ab-work step 2", result["next_step"])
+
+        receipt = ("review-result", "1", f"--round={result['round']}")
+        self.assertEqual(self.run_workflow(*receipt)["next_step"], result["next_step"])
+        with patch.object(self.adapter, "get", side_effect=AgentBoxError("tracker offline")):
+            offline = self.run_workflow(*receipt)
+        self.assertEqual(offline["verdict"], "NEEDS_WORK")
+        self.assertNotIn("next_step", offline)
+        with patch.object(workflow, "managed_task_worktree", return_value=(self.root / "missing", "ab/1-task")), \
+             patch.object(self.adapter, "get", side_effect=AssertionError("missing checkout needs no task lookup")):
+            missing = self.run_workflow(*receipt)
+        self.assertEqual(missing["verdict"], "NEEDS_WORK")
+        self.assertNotIn("next_step", missing)
+        worker.delegate = False
+        self.assertEqual(self.run_workflow("inspect", "1")["execution"]["worker"]["mode"], "self")
+        self.assertNotIn("next_step", self.run_workflow(*receipt))
+
     def test_related_edit_during_provider_preserves_response_and_one_attempt(self):
         """Informational links cannot discard a completed response or charge a second round."""
         def provider(*args, **kwargs):
@@ -398,12 +427,15 @@ class ReviewResultTests(unittest.TestCase):
 
     def test_dirty_tree_blocks_only_application_and_can_reconcile_the_same_round(self):
         """A report file in the checkout does not change the committed review scope."""
+        self.config.workflow.worker.models = [fixtures.candidate("codex", "worker", "high")]
         self.native_round()
         untracked = self.root / "REPORT.md"
-        untracked.write_text(self.response()["text"])
-        result = self.native()
+        answer = self.response("NEEDS_WORK")["text"]
+        untracked.write_text(answer)
+        result = self.native_result(answer)
         self.assertEqual(result["reconciliation"]["status"], "blocked")
         self.assertEqual(result["reconciliation"]["changes"], ["working_tree"])
+        self.assertEqual(result["next_step"], f"agent-box workflow review-result 1 --round={result['round']} --reconcile")
         self.assertIn(result["next_step"], self.run_workflow("inspect", "1")["next_step"])
         with self.assertRaises(AgentBoxError) as stopped:
             self.native_round()
@@ -414,6 +446,8 @@ class ReviewResultTests(unittest.TestCase):
             recovered = self.retry(result)
         self.assertEqual(recovered["reconciliation"]["status"], "applied")
         self.assertEqual(recovered["review_budget"]["used"], 1)
+        worker = self.run_workflow("inspect", "1")["execution"]["worker"]["managed"]
+        self.assertIn(worker, recovered["next_step"])
         run.assert_not_called()
         reserve.assert_not_called()
 

@@ -45,6 +45,7 @@ DELEGATION_APPROVAL = (
 )
 
 COORDINATOR_REVIEW = (
+    "Route review fixes and merge conflicts through ab-work step 2. "
     "Keep LOW notes on PASS as optional observations. Treat an omitted line number as an unknown location. "
     "Zero or multiple verdict lines get one free format repair. Send a native repair to the same reviewer and "
     "submit its reply unchanged. With --result the sole pending native round is the default, including staged review. "

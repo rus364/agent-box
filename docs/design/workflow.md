@@ -65,10 +65,10 @@ repaired 2 of 4 cases with Codex `gpt-6-luna/low`. The shipped text was retained
   Any subtask checkout can fast-forward a parent checked out elsewhere in place.
   Tracked or staged changes and divergent history block that update. Git checks
   whether untracked files would be overwritten and reports the paths it preserves.
-  If a moved parent blocks finish, merge or rebase it in the subtask worktree
-  and resolve conflicts there. Inspect the resulting scope, validate it and
-  follow the review decision below. Conflict resolution holds no integration
-  lock and leaves other targets available.
+  If a moved parent blocks finish, integrate it in the subtask worktree and
+  follow [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work) for conflicts.
+  Inspect the resulting scope, validate it and follow the review decision below.
+  Conflict resolution holds no integration lock and leaves other targets available.
 - `workflow begin CHILD` records the initial head for a new branch claimed
   from Ready. A separate `tracker claim` counts as a first start when the
   child is In progress, assigned only to the caller and has no branch or

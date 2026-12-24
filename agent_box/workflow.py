@@ -949,8 +949,10 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                     raise AgentBoxError(f"{exc}\nRound {record['round']} saved at {path}. "
                                         f"Run {reconcile_command(task, record['round'])}") from exc
 
+        current_task = task
+
         def summary_result(current_final=None):
-            return review_result_summary(task, config, state, record, value, path, root,
+            return review_result_summary(current_task, config, state, record, value, path, root, adapter=adapter,
                                          current_final=current_final, report_pages=report_pages)
 
         if state is None:
@@ -1112,7 +1114,7 @@ def applied_final_status(root, adapter, task, config, descriptor):
     return None
 
 
-def review_result_summary(task, config, state, record, value, path, root, *, current_final=None, report_pages=None):
+def review_result_summary(task, config, state, record, value, path, root, *, adapter, current_final=None, report_pages=None):
     descriptor, output = value["descriptor"], value["output"]
     findings = output["report"]["findings"]
     streams = review_results.stream_path(WORKFLOW_STATE, root, task.id, record["round"])
@@ -1173,6 +1175,14 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
             result["report"] = report
     if record["status"] in ("saved", "error", "blocked"):
         result["next_step"] = reconcile_command(task, record["round"])
+    elif (record["status"] == "applied" and result["verdict"] == "NEEDS_WORK" and findings
+          and len(dismissed_findings(config.workflow.review, findings, record.get("dismissals", ()))) < len(findings)):
+        # A receipt stays readable when the current task or worker route is unavailable.
+        with contextlib.suppress(AgentBoxError, OSError, ValueError, subprocess.TimeoutExpired):
+            worker = delegate_routes(root, task, config, adapter=adapter)["worker"]
+            if worker["mode"] == "delegate":
+                result["next_step"] = (f"Verify the findings, then hand accepted ones to the worker with `{worker['managed']}`. "
+                                       "Edit directly only within the ab-work step 2 boundary.")
     return result
 
 
@@ -2193,7 +2203,7 @@ def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
     return path
 
 
-def delegate_routes(root, task, config):
+def delegate_routes(root, task, config, *, adapter=None):
     """Routes from the settings ``delegate`` will read: a task branch may carry another project file."""
     try:
         checkout = task_checkout(root, task)
@@ -2201,6 +2211,8 @@ def delegate_routes(root, task, config):
             config = effective_config(project_root=checkout)
             if errors := config.workflow.validate(config.agents.external_apis):
                 raise AgentBoxError("; ".join(errors))
+        if adapter is not None and isinstance(task, SimpleNamespace):
+            task = adapter.get(task.id)
     except MissingManagedWorktree:
         # Recovery depends on the task's state, which next_step already takes into account.
         reason = f"The managed worktree of task {task.id} is missing. Follow next_step"

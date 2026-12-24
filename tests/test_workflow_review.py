@@ -1127,6 +1127,7 @@ class ReviewWorkflowTests(WorkflowCase):
 
     def test_native_format_repair_uses_the_pending_round_and_preserves_low_notes(self):
         """A successful restatement spends exactly one verdict and leaves no work on a PASS."""
+        self.config.workflow.worker.models = [candidate("codex", "worker", "high")]
         opened = self.native_round()
         repair = self.native_result("Looks fine, except for a spelling issue.")
         self.assertEqual(repair["round"], opened["round"])
@@ -1138,6 +1139,7 @@ class ReviewWorkflowTests(WorkflowCase):
         result = self.native_result(text)
         self.assertEqual((result["round"], result["verdict"]), (opened["round"], "PASS"))
         self.assertEqual((result["findings"], result["notes"]), ({}, {"LOW": 1}))
+        self.assertNotIn("next_step", result)
         receipt = json.loads(Path(result["result_path"]).read_text())
         self.assertEqual(receipt["output"]["report"]["text"], text)
         self.assertEqual(receipt["output"]["report"]["notes"], [{"severity": "LOW", "location": None}])
@@ -1768,11 +1770,14 @@ class ReviewWorkflowTests(WorkflowCase):
     def test_in_flight_verdict_keeps_ordinary_approval_retirement_with_final_review_off(self):
         """The optional final stage cannot change how a single round applies its verdict."""
         self.config.workflow.review.policy = "always"
+        self.config.workflow.worker.models = [candidate("codex", "worker", "high")]
         self.run_workflow("validate", "1", "--", "true")
         self.native_round()
         self.run_workflow("approve", "1", "--reason", "Accepted this head while review was open.")
         result = self.native_result("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — Wrong value\n")
         self.assertEqual(result["reconciliation"]["status"], "applied")
+        worker = self.run_workflow("inspect", "1")["execution"]["worker"]["managed"]
+        self.assertIn(worker, result["next_step"])
         self.assertNotIn("human_acceptance", workflow.read_evidence(self.root, self.task))
         with self.assertRaisesRegex(AgentBoxError, "fresh independent PASS"):
             self.run_workflow("finish", "1")

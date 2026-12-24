@@ -71,6 +71,8 @@ acceptance against its current branch and working tree. Scoped file tools show
 only the assigned checkout and give a path hint for another worktree's files.
 A plain `review-result TASK` can read the family receipt even if the task
 directory is missing. Restore the task checkout before using `--reconcile`.
+Use [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work) to route
+implementation, review fixes and merge conflicts.
 
 The workflow creates or reuses `<main checkout>/.agent-box/worktrees/<task id>-<slug>`.
 The main checkout is the first worktree listed by Git. A managed worktree is
@@ -1336,12 +1338,12 @@ Local landing inspection lists divergence as a blocker for the local
 fast-forward even when publication alone might still succeed.
 A diverged base can have a clean integration preview or conflicts reported by
 path. The preview can be unavailable when Git reports external attributes,
-custom merge settings, or missing objects. Integrate the current base on the
-task worktree and resolve conflicts there. If a sibling's finish moves the
-parent and blocks your subtask, merge or rebase the parent in your subtask
-worktree. Inspect again, validate the new scope and follow the
-[review decision](#base-moves-and-fixes) before retrying finish or land. Check the parent
-against its own base when you return to it.
+custom merge settings, or missing objects. Integrate the current base in the
+task worktree and follow [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work)
+for conflicts. If a sibling's finish moves the parent and blocks your subtask,
+integrate the parent in your subtask worktree. Inspect again, validate the new
+scope and follow the [review decision](#base-moves-and-fixes) before retrying
+finish or land. Check the parent against its own base when you return to it.
 
 Parent resume, return from a child, and both parent inspect commands warn
 when the last known `refs/remotes/origin/<base>` contains commits outside the
