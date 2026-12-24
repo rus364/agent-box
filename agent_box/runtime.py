@@ -4656,7 +4656,8 @@ def _runtime_main(
         common = linked_common_directory(workspace)
         if common and not any(common.is_relative_to(path) for path in binds):
             warn(f"the running box does not contain this worktree's repository {common}, so Git fails there. "
-                 "Leave its sessions, run 'agent-box stop' and start again.")
+                 f"Leave its sessions, run '{shlex.join(['agent-box', '--workspace', str(workspace.host_root), 'stop'])}' "
+                 "and start again.")
     admit_binds(binds)
     # Joining a running workspace never consults or replaces its image.
     information = information_invocation(agent, rest)

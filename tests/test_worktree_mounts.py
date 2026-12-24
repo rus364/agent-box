@@ -79,7 +79,7 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
             box = mock.Mock(binds={worktree: (worktree, False), present: (present, False)}, image="sha256:test")
             with self.subTest(present=present.name), \
                     mock.patch.object(runtime.host_podman, "require"), \
-                    mock.patch.object(runtime, "resolve_workspace", return_value=resolve_workspace(worktree)), \
+                    mock.patch.object(runtime, "resolve_workspace", return_value=resolve_workspace(worktree, str(self.root))), \
                     mock.patch.object(runtime, "launch_config", return_value=Config()), \
                     mock.patch.object(runtime, "existing_workspace_spec", return_value=box), \
                     mock.patch.object(runtime.host_k3s, "inherit"), \
@@ -87,7 +87,10 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
                     mock.patch.object(runtime, "session_runtime", side_effect=SystemExit), \
                     mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit):
                 runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT)
-            self.assertEqual(any(str(common) in call.args[0] for call in warn.call_args_list), warned)
+            messages = [call.args[0] for call in warn.call_args_list if str(common) in call.args[0]]
+            self.assertEqual(len(messages), warned)
+            if warned:  # A plain stop would look for a box of this worktree alone.
+                self.assertIn(f"agent-box --workspace {self.root} stop", messages[0])
 
     def test_maintenance_in_a_box_keeps_the_worktrees_it_cannot_see(self):
         """Git would drop an old sibling's registration and with it the changes staged there."""
