@@ -56,7 +56,6 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
                 main, common = self.repository(name, bare=bare)
                 worktree = self.worktree(main, self.root / location)
                 (worktree / "sub/.git").mkdir(parents=True)  # An interrupted init, which Git passes over.
-                (worktree / "sub/.git/HEAD").write_text("ref: refs/heads/main\n")
                 for cwd in (worktree, worktree / "sub"):
                     self.assertEqual(self.binds(cwd), {worktree: False, common: False})
 
@@ -67,6 +66,8 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         area.mkdir()
         worktree = self.worktree(main, area / "linked")
         self.assertEqual(self.binds(worktree, override=str(area)), {area: False, common: False})
+        (worktree / "sub").mkdir()  # Without the checkout's .git file the metadata is of no use.
+        self.assertEqual(self.binds(worktree / "sub", override=str(worktree / "sub")), {worktree / "sub": False})
 
     def test_maintenance_in_a_box_keeps_the_worktrees_it_cannot_see(self):
         """Git would drop an old sibling's registration and with it the changes staged there."""

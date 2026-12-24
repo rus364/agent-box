@@ -72,19 +72,19 @@ def linked_common_directory(workspace: Workspace) -> Path | None:
     """The shared Git directory outside the linked worktree a launch starts in, or None.
 
     A ``.git`` file is project content and can name any directory, so only an
-    administrative entry that points back to this checkout counts. The files are
-    read directly: inherited ``GIT_*`` variables must not choose what a box
-    mounts. Anything else is left for Git inside the box to report.
+    administrative entry that points back to this checkout counts. Inherited
+    ``GIT_*`` variables must not choose what a box mounts. Anything else is left
+    for Git inside the box to report.
     """
     # --workspace can name a wider tree than the checkout.
-    inside = [path for path in (workspace.cwd, *workspace.cwd.parents) if path.is_relative_to(workspace.host_root)]
-    # Git passes over a .git directory that is no repository, as an interrupted init leaves it.
-    root = next((path for path in inside if os.path.lexists(path / ".git") and (
-        not (path / ".git").is_dir()
-        or all((path / ".git" / name).exists() for name in ("HEAD", "objects", "refs")))), workspace.host_root)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        root = repository_root(workspace.cwd, environ=environment, require_inside=True)
+    except AgentBoxError:
+        return None
     marker = root / ".git"
     try:
-        if marker.is_symlink() or not marker.is_file():
+        if not root.is_relative_to(workspace.host_root) or marker.is_symlink() or not marker.is_file():
             return None
         pointer = os.fsdecode(marker.read_bytes()).rstrip("\r\n")
         if not pointer.startswith("gitdir: "):

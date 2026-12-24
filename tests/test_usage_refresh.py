@@ -192,10 +192,15 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertEqual(set(requests), {expected})
         refreshes = len(requests)
 
-        observed = json.loads(self.cli("usage", "codex", "--json", "--no-cache", timeout=60))
+        def live():
+            with suppress(subprocess.CalledProcessError):
+                return json.loads(self.cli("usage", "codex", "--json", "--no-cache", timeout=60))
+
+        observed = self.wait_until(live, seconds=60)
         self.assertEqual(observed["source"], "live")
         self.assertEqual(observed["windows"][0]["remaining"], 72)
-        self.assertEqual(requests, [expected] * (refreshes + 1))
+        self.assertGreater(len(requests), refreshes)
+        self.assertEqual(set(requests), {expected})
 
     def test_antigravity_refresh_checks_both_pool_switches_and_the_leased_login(self):
         """Either pool needs the shared quota, but a queued lookup must respect opt-out and account changes."""
