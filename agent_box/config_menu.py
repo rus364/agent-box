@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import (AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, CHOICES, EXTERNAL_ENDPOINTS, REVIEW_PRESETS,
+from .config import (AGENT_EFFORTS, AGENT_LABELS, AGENT_PROVIDERS, CHOICES, EXTERNAL_ENDPOINTS, REVIEW_PRESETS, PersonalBrowserConfig,
                      TOOL_GROUP_HELP, TRACKER_PROVIDERS, AgentProxyConfig, Config, CredentialsConfig, EnvConfig,
                      TrackerConnection, candidate_label, candidate_list, model_entry, reviewer_list_contains, validate)
 from . import api_models, freehand, speed
@@ -110,7 +110,7 @@ HELP = {
     "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
     "host.personal_browser.enabled": "Requires Playwright Extension in each chosen profile. A single profile without it opens the store page at launch; install it and start a new session. With several, the page opens on the agent's first call to that profile, and the session continues after you install it. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
     "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",
-    "host.personal_browser.profiles": "Chrome and Chromium profiles found on this computer. Tick one, several, or all; nothing ticked uses the browser's last-used profile. With several, the agent names a profile for each action and each asks for its own browser consent. Without detected profiles, type a list such as [\"chrome:Profile 2\"]. The host reads profile names and extension registration only; no profile data is copied or mounted.",
+    "host.personal_browser.profiles": "Chrome and Chromium profiles found on this computer. Tick one, several, or all; nothing ticked uses the browser's last-used profile. With several, the agent names a profile for each action and each asks for its own browser consent. A profile that is not listed can be typed by hand. The host reads profile names and extension registration only; no profile data is copied or mounted.",
     "host.claude_skill_links": "Link agent-box's managed shared skills into Claude's skill directory when applying configuration.",
     "box.tools": "Tool groups baked into the workspace image. Each group changes box identity and may make the image larger; a changed selection takes effect after the image is rebuilt.",
     "box.k3s": "Shared per-project k3s in rootless Podman for host and container sessions. Both inherit the active project choice and use one managed kubeconfig. Host mode needs local Podman and kubectl.",
@@ -520,14 +520,6 @@ def label_for(key, path=()):
     if len(path) == 2 and path[0] == "workflow" and key == "tiers":
         return "Models by tier"
     return LABELS.get(key, f"Tier {key}" if key.isdigit() else key.replace("_", " ").capitalize()).replace('Api', 'API')
-
-
-def typed_choice(path, data):
-    """Profiles of a browser with an unreadable or unusual layout can still be named by hand."""
-    if path != ("host", "personal_browser", "profiles"):
-        return False
-    from . import personal_browser
-    return not personal_browser.discover(data["browser"])[0]
 
 
 def json_field(path):
@@ -1772,7 +1764,7 @@ def edit(config, *, project=None):
                     if edit_candidates(screen, value, full):
                         notice = "Draft updated; save to keep changes"
                         accepted = True
-                elif full in HOST_CHOICES and isinstance(value, list) and not typed_choice(full, data):
+                elif full in HOST_CHOICES and isinstance(value, list):
                     labels = None
                     if full == ("host", "personal_browser", "profiles"):
                         from . import personal_browser
@@ -1800,9 +1792,16 @@ def edit(config, *, project=None):
                         continue
                     picked = check(screen, options, ".".join(full), value, details,
                                    "\n\n".join([help_for(full), *problems]), marks, labels)
-                    if picked is not None:
-                        if full[:2] == ("host", "personal_browser") and personal_browser.ALL in picked:
+                    if picked is not None and full[:2] == ("host", "personal_browser"):
+                        if personal_browser.MANUAL in picked:
+                            picked.remove(personal_browser.MANUAL)
+                            typed = input_value(screen, "Profiles, separated by commas", ", ".join(picked))
+                            picked = None if typed is None else personal_browser.names(typed)
+                        if picked and personal_browser.ALL in picked:
                             picked = [personal_browser.ALL]
+                        if error := next(iter(PersonalBrowserConfig(profiles=picked or []).validate()), ""):
+                            picked, notice = None, error
+                    if picked is not None:
                         section[name], notice = picked, "Draft updated; save to keep changes"
                         accepted = True
                 elif list_vocabulary(full) and isinstance(value, list):

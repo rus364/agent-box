@@ -266,7 +266,10 @@ def apply(config, overrides):
         elif key == "personal-browser":
             config.host.personal_browser.enabled = value
         elif key == "personal-browser-profile":
-            config.host.personal_browser.profiles = [item.strip() for item in value.split(",") if item.strip()]
+            from .personal_browser import names
+            if not (chosen := names(value)):
+                raise AgentBoxError("--personal-browser-profile needs a profile, such as chrome:Default, or all")
+            config.host.personal_browser.profiles = chosen
         elif key == "browser":
             config.box.browser.off = True
         elif key == "remote-control":

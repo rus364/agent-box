@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agent_box import browser, browser_profiles, config_menu, personal_browser, runtime
+from agent_box import browser, browser_profiles, config_menu, launch_options, personal_browser, runtime
 from agent_box.config import Config, PersonalBrowserConfig
 from agent_box.errors import AgentBoxError
 from test_config_menu import Screen, select
@@ -136,7 +136,7 @@ class RelayTests(unittest.TestCase):
 
     def test_a_missing_or_unknown_profile_is_never_guessed(self):
         """Falling back to some profile would act in an account nobody chose."""
-        for ident, profile in ((2, None), (3, "chrome:Profile 2")):
+        for ident, profile in ((2, None), (3, "chrome:Profile 2"), (4, ["chrome:Default"]), (5, {"id": 1})):
             with self.subTest(profile=profile):
                 self.call(ident, "https://a", profile)
                 answer = self.answer()
@@ -168,6 +168,28 @@ class RelayTests(unittest.TestCase):
         self.call(6, "https://b", "chromium:Default")
         self.assertIn("https://b", self.text(self.answer(), 6))
         self.assertEqual(self.started.count("chromium:Default"), 1)
+
+    def test_a_queued_call_is_answered_once_after_the_one_before_it_failed(self):
+        """Reporting it as failed and running it later would make the agent repeat the action."""
+        entered, go = threading.Event(), threading.Event()
+        start = self.relay.profiles["chrome:Default"].start
+
+        def first_start_fails(ident):
+            self.relay.profiles[ident].start = start
+            entered.set()
+            go.wait(20)
+            raise AgentBoxError("not ready yet")
+
+        self.relay.profiles["chrome:Default"].start = first_start_fails
+        self.call(2, "https://a", "chrome:Default")
+        self.assertTrue(entered.wait(20))
+        self.call(3, "https://b", "chrome:Default")
+        while len(self.relay.profiles["chrome:Default"].pending) < 2:
+            threading.Event().wait(.02)
+        go.set()
+        self.assertIn("not ready yet", self.text(self.answer(), 2))
+        self.assertEqual(self.text(self.answer(), 3), "chrome:Default {'url': 'https://b'}")
+        self.assertTrue(self.answers.empty())
 
     def test_a_question_from_one_profiles_server_gets_its_own_answer(self):
         """Both servers number their questions from zero, so an unmarked answer could reach either."""
@@ -245,7 +267,7 @@ class DiscoveryTests(Desktop):
         self.browser("chrome", {"Default": ("Work", {"state": 1}), "Profile 2": ("Work", {"state": 1})})
         self.browser("chromium", {"Default": ("Work", {"state": 1})})
         labels = personal_browser.choices([])[1]
-        self.assertEqual(labels[1:], ["Work (chrome:Default)", "Work (chrome:Profile 2)", "Work (chromium:Default)"])
+        self.assertEqual(labels[1:-1], ["Work (chrome:Default)", "Work (chrome:Profile 2)", "Work (chromium:Default)"])
 
     def test_a_damaged_browser_file_hides_neither_the_other_browser_nor_the_reason(self):
         """An empty list would read as a computer without profiles."""
@@ -255,6 +277,34 @@ class DiscoveryTests(Desktop):
                 found, problems = personal_browser.discover()
                 self.assertEqual([ident for ident, _, _ in found], ["chromium:Default"])
                 self.assertIn("chrome/Local State", problems[0])
+
+    def test_a_profile_that_cannot_be_listed_can_be_typed_beside_the_listed_ones(self):
+        """Chrome's damaged file must not leave only Chromium to choose from."""
+        import curses
+
+        (self.root / "chrome/Local State").write_text("{")
+        config = Config()
+        path = ("host", "personal_browser")
+        for typed, expected in (("chrome:Default, chromium:Default", ["chrome:Default", "chromium:Default"]), ("../x", [])):
+            with self.subTest(typed=typed):
+                screen = Screen([*select("host"), "\n", *select("personal_browser", ("host",)), "\n",
+                                 *select("profiles", path), "\n", curses.KEY_END, " ", "\n", *typed, "\n",
+                                 "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"])
+                with patch.object(config_menu.sys.stdin, "isatty", return_value=True), \
+                        patch.object(config_menu.sys.stdout, "isatty", return_value=True), \
+                        patch.object(curses, "wrapper", side_effect=lambda callback: callback(screen)), \
+                        patch.object(curses, "curs_set"):
+                    result = config_menu.edit(config)
+                self.assertEqual(result.config.host.personal_browser.profiles, expected)
+        self.assertIn("chrome/Local State", personal_browser.choices([])[2][-1])
+
+    def test_a_malformed_selection_is_named_before_anything_uses_it(self):
+        """A stray comma must not fall back to the last-used account, nor a hand edit hide the settings."""
+        config = Config.from_dict({"host": {"personal_browser": {"profiles": None}}})
+        self.assertIsNone(config.to_dict()["host"]["personal_browser"]["profiles"])
+        self.assertIn("profiles must be a list", config.host.personal_browser.validate()[0])
+        with self.assertRaisesRegex(AgentBoxError, "needs a profile"):
+            launch_options.apply(Config(), {"personal-browser-profile": " , "})
 
     def test_the_menu_ticks_detected_profiles_and_keeps_a_missing_choice_visible(self):
         """Dropping an unknown entry silently would widen or lose the owner's selection."""
@@ -425,6 +475,37 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual(browser.browser_tools(self.ARGV, {}), [{"name": "x"}])
             self.assertEqual((created.call_count, removed.call_count), (1, 1))
             opener.assert_not_called()
+
+    def test_a_tool_listing_that_cannot_attach_or_is_abandoned_leaves_no_container(self):
+        """Session cleanup knows only the prepared name, not this container's own."""
+        with tempfile.TemporaryDirectory() as temporary, patch.object(browser, "STATE_ROOT", Path(temporary)), \
+                patch.object(browser, "create_container", side_effect=lambda argv: argv), \
+                patch.object(browser, "remove_container") as removed:
+            with patch.object(browser.subprocess, "Popen", side_effect=OSError("no podman")), self.assertRaises(OSError):
+                browser.browser_tools(self.ARGV, {})
+            removed.assert_called_once()
+            self.assertNotEqual(removed.call_args.args[0][3], "prepared")
+            session = browser.relay(self.ARGV, {"note": "", "profiles": []}, [], None)
+            with patch.object(browser, "create_container", return_value=[sys.executable, "-c", "import time; time.sleep(60)"]):
+                waiting = threading.Thread(target=lambda: self.assertRaises(ValueError, session.tools, {}), daemon=True)
+                waiting.start()
+                while session.probe is None:
+                    threading.Event().wait(.02)
+                session.abandon()
+                waiting.join(10)
+            self.assertFalse(waiting.is_alive())
+            self.assertEqual(removed.call_count, 2)
+
+    def test_a_slow_container_removal_does_not_end_the_profile(self):
+        """Its worker would stop answering for the rest of the session."""
+        desktop = {"note": "", "profiles": [{"id": "chrome:Default", "label": "Work", "argv": [], "directory": ""}]}
+        with patch.object(browser.personal_browser, "opener", side_effect=lambda argv, _profile: contextmanager(lambda: iter([argv]))()), \
+                patch.object(browser, "create_container", side_effect=lambda argv: argv), \
+                patch.object(browser, "remove_container", side_effect=subprocess.TimeoutExpired("podman", 20)), \
+                patch.object(browser.subprocess, "Popen"):
+            session = browser.relay(self.ARGV, desktop, [], None)
+            session.profiles["chrome:Default"].start("chrome:Default")[1]()
+            session.run()
 
     def test_a_container_that_dies_before_listing_reports_it_and_is_removed(self):
         """A cached empty list would hide the browser from every later session."""

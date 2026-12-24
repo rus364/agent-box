@@ -135,7 +135,7 @@ def renamed(argv):
     return argv
 
 
-def browser_tools(argv, client):
+def browser_tools(argv, client, started=lambda _process: None):
     """The pinned image's tools, read once without starting any profile's connection."""
     cache = STATE_ROOT / "runtime" / "browser-tools" / f"{IMAGE.rsplit(':', 1)[1]}.json"
     with suppress(OSError, ValueError):
@@ -143,10 +143,12 @@ def browser_tools(argv, client):
         if isinstance(tools, list) and tools:
             return tools
     argv = renamed(argv)
-    process = subprocess.Popen(create_container(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    timer = threading.Timer(browser_profiles.START_TIMEOUT, process.kill)
-    timer.start()
+    process = timer = None
     try:
+        process = subprocess.Popen(create_container(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        started(process)
+        timer = threading.Timer(browser_profiles.START_TIMEOUT, process.kill)
+        timer.start()
         for message in ({"id": 1, "method": "initialize", "params": client}, {"method": "notifications/initialized"},
                         {"id": 2, "method": "tools/list", "params": {}}):
             process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
@@ -162,8 +164,10 @@ def browser_tools(argv, client):
     except KeyError:
         raise ValueError("the browser container returned no tool list") from None
     finally:
-        timer.cancel()
-        browser_profiles.end_process(process)
+        if timer is not None:
+            timer.cancel()
+        if process is not None:
+            browser_profiles.end_process(process)
         remove_container(argv)
 
 
@@ -180,7 +184,11 @@ def relay(argv, desktop, source, sink):
 
         def release():
             opening.__exit__(None, None, None)
-            remove_container(own)
+            try:
+                remove_container(own)
+            except subprocess.TimeoutExpired:
+                # The next call must still get a connection; stopping the session removes what is left.
+                print("agent-box: a personal browser container could not be removed in time", file=sys.stderr)
 
         try:
             return subprocess.Popen(create_container(actual), stdin=subprocess.PIPE, stdout=subprocess.PIPE), release
@@ -188,9 +196,18 @@ def relay(argv, desktop, source, sink):
             release()
             raise
 
-    return browser_profiles.Relay(source, sink, [(ident, profile["label"]) for ident, profile in profiles.items()],
-                                  start, lambda client: browser_tools(argv, client), desktop["note"],
-                                  lambda ident: personal_browser.NOT_READY.get(personal_browser.readiness(profiles[ident])))
+    def tools(client):
+        def started(process):
+            session.probe = process
+            if session.stopping:
+                process.kill()
+
+        return browser_tools(argv, client, started)
+
+    session = browser_profiles.Relay(source, sink, [(ident, profile["label"]) for ident, profile in profiles.items()],
+                                  start, tools, desktop["note"],
+                                     lambda ident: personal_browser.NOT_READY.get(personal_browser.readiness(profiles[ident])))
+    return session
 
 
 def several(desktop):
@@ -253,7 +270,8 @@ def serve(directory, argv, owner, desktop=None):
 
 def serve_relay(connection, argv, desktop, owner):
     with connection, connection.makefile("rb") as source, connection.makefile("wb") as sink:
-        work = threading.Thread(target=relay(argv, desktop, source, sink).run, daemon=True)
+        session = relay(argv, desktop, source, sink)
+        work = threading.Thread(target=session.run, daemon=True)
         work.start()
         try:
             while work.is_alive() and owner_alive(owner):
@@ -261,6 +279,7 @@ def serve_relay(connection, argv, desktop, owner):
         finally:
             with suppress(OSError):
                 connection.shutdown(socket.SHUT_RDWR)
+            session.abandon()
             work.join(SHUTDOWN_TIMEOUT)
 
 

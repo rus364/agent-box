@@ -1648,7 +1648,7 @@ class PersonalBrowserConfig:
     profiles: list[str] = field(default_factory=list)
 
     def to_dict(self):
-        return {"enabled": self.enabled, "browser": self.browser, "profiles": list(self.profiles)}
+        return {"enabled": self.enabled, "browser": self.browser, "profiles": list(self.profiles) if isinstance(self.profiles, list) else self.profiles}
 
     @classmethod
     def from_dict(cls, data):

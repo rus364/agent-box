@@ -134,6 +134,15 @@ STATUS_HELP = {"registered": "Playwright Extension is registered.",
                "unknown": "Could not read whether Playwright Extension is installed."}
 
 
+#: The menu row that opens a text field, for a browser whose own files cannot be read.
+MANUAL = "manual"
+
+
+def names(text):
+    """A typed or command-line list."""
+    return [item.strip() for item in text.split(",") if item.strip()]
+
+
 def choices(chosen, browser="auto"):
     """Menu options, their labels, details, marks and problems, like the other host pickers."""
     found, problems = discover(browser)
@@ -152,6 +161,11 @@ def choices(chosen, browser="auto"):
             labels.append(ident)
             details.append("Selected earlier but not found on this computer; untick it to drop it.")
             marks.append("missing")
+    options.append(MANUAL)
+    labels.append("Type profile names…")
+    details.append("\n".join([*problems, "Name a profile that is not listed: its directory from Profile Path at "
+                              "chrome://version, such as chrome:Profile 2."]))
+    marks.append("some could not be read" if problems else "")
     return options, labels, details, marks, problems
 
 
