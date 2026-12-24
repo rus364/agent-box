@@ -300,6 +300,7 @@ class ExternalModelTests(unittest.TestCase):
         self.assertTrue(any('workflow.worker.tiers.1.0' in error and 'not supported' in error for error in errors))
         route = {**candidate, **ext.route_identity(config, 'deepseek', 'codex')}
         with patch('agent_box.config.effective_config', return_value=config), \
+                patch('agent_box.repo_binding.command_root', return_value=None), \
                 patch.object(provider_runner.subprocess, 'Popen') as process:
             for operation in (lambda: provider_runner.preflight(route),
                               lambda: provider_runner.run(route, 'reviewer', Path.cwd(), 'test')):

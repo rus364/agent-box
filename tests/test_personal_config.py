@@ -626,8 +626,8 @@ class PersonalConfigTests(unittest.TestCase):
                 tracker_cli.context()
             # The other repository's tests must not run with this project's variables either.
             with self.session(launched), patch.dict(os.environ, {"TOKEN": "first"}):
-                for command, restarted in ("config", False), ("workflow", True):
-                    with patch.object(sys, "argv", ["agent-box", command]):
+                for arguments, restarted in (["config"], False), (["--", "workflow"], True):
+                    with patch.object(sys, "argv", ["agent-box", *arguments]):
                         self.assertEqual(self.move(self.first), restarted)
                 self.assertNotIn("TOKEN", os.environ)
 

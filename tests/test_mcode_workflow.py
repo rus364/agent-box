@@ -2072,6 +2072,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
               patch.object(runtime, "runtime_config_base", return_value=settings),
               patch.object(provider_runner.shutil, "which", return_value="/fixture/mcode"),
               patch.object(mcode_launch, "host_binary", side_effect=binary) as probe,
+              patch("agent_box.repo_binding.command_root", return_value=Path(root)),
               patch.object(provider_runner.subprocess, "Popen", side_effect=start) as launch):
             provider_runner.preflight(route)
             self.assertEqual(provider_runner.run(route, "scout", root, "brief"), "Done")

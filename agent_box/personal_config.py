@@ -311,6 +311,7 @@ def leave_session():
     """
     from . import mcode
     from .external_launch import builtin_environment
+    from .launch_options import parse
     from .runtime import inside_box
 
     if not (snapshot_file := os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) or inside_box():
@@ -319,7 +320,7 @@ def leave_session():
         opened = read_json(Path(snapshot_file)).get("personal")
         opened = from_snapshot(opened) if opened is not None else None
         # These two commands follow Git, so what they run belongs to the project it names.
-        target = command_root() if sys.argv[1:2] in (["tracker"], ["workflow"]) else None
+        target = command_root() if parse(sys.argv[1:])[1][:1] in (["tracker"], ["workflow"]) else None
         if not _left(opened, project_root(target)):
             return
     except (AgentBoxError, OSError, ValueError, AttributeError):
