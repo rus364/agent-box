@@ -534,7 +534,7 @@ class DeltaReviewTests(WorkflowCase):
                 self.dismiss(1)
         review = self.run_workflow("inspect", "1")["review"]
         self.assertTrue(review["required"])
-        self.assertNotIn("dismissals", review["last_result"])
+        self.assertNotIn("dismissals", review)
         self.assertFalse(self.dismiss(1, "The spelling follows the public API.", f"--round={source}")["review_required"])
 
     def test_numbered_high_finding_cannot_be_cleared_by_a_small_followup_commit(self):
