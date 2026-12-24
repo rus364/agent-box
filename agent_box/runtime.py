@@ -1745,6 +1745,17 @@ def agy_runtime_admitted(config: Config, agent: str | None = None) -> bool:
     return selected == "agy" or getattr(config, "_agy_state", False)
 
 
+def _inherited_project_file(workspace: Workspace) -> Path | None:
+    from . import project_config
+
+    local = project_config.project_path(workspace.cwd)
+    source = project_config.effective_path(local.parent)
+    # A bind would follow a symlink that the project loader refuses.
+    if source != local and not source.is_symlink() and source.is_file():
+        return source
+    return None
+
+
 def workspace_binds(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None,
@@ -1780,6 +1791,9 @@ def workspace_binds(
     if common and not any(common.is_relative_to(path)
                           for path in (*(mount.path for mount in requested), CODEX_HOME, CLAUDE_HOME)):
         requested.append(MountSpec(common, False, "Git metadata"))
+    if common and (project_file := _inherited_project_file(workspace)) and not any(
+            project_file.is_relative_to(mount.path) for mount in requested):
+        requested.append(MountSpec(project_file, True, "inherited project configuration"))
     project_mounts = plan_mounts(requested)
     for mount in project_mounts:
         if freehand.overlaps(mount.path, paths.FREEHAND_HOME):
@@ -4707,13 +4721,17 @@ def _runtime_main(
         binds = render_binds(bundle)
     else:
         binds = existing.binds
-        common = linked_common_directory(workspace)
-        covering = max((path for path in binds if common and common.is_relative_to(path)),
-                       key=lambda path: len(path.parts), default=None)
-        if common and (covering is None or binds[covering][0] != covering):
-            warn(f"the running box does not contain this worktree's repository {common}, so Git fails there. "
-                 f"Leave its sessions, run '{shlex.join(['agent-box', '--workspace', str(workspace.host_root), 'stop'])}' "
-                 "and start again.")
+        if common := linked_common_directory(workspace):
+            required = ((common, "this worktree's Git metadata"),
+                        (_inherited_project_file(workspace), "the inherited project settings and tracker binding"))
+            for path, description in required:
+                if path is None:
+                    continue
+                covering = next((parent for parent in (path, *path.parents) if parent in binds), None)
+                if covering is None or binds[covering][0] != covering:
+                    warn(f"the running box is missing {description} at {path}. Leave its sessions, run "
+                         f"'{shlex.join(['agent-box', '--workspace', str(workspace.host_root), 'stop'])}' and start again.")
+                    break
     admit_binds(binds)
     # Joining a running workspace never consults or replaces its image.
     information = information_invocation(agent, rest)
