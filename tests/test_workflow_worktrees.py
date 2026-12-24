@@ -2019,23 +2019,19 @@ class ManagedWorktreeTests(unittest.TestCase):
         """Only a parent's report offered more work, so independent tasks queued behind one session."""
         settings = self.config.workflow
         settings.worktrees, settings.parallel_tasks = True, 2
-        settings.worker.models = [{"provider": "codex", "model": "worker", "effort": "high"}]
-        implementers = ((True, "Implement each by its execution.worker route"),
-                        (False, "delegate the others whose workflow inspect shows execution.worker.parallel"))
-        for settings.worker.delegate, text in implementers:
-            with self.subTest(delegate=settings.worker.delegate):
-                report = self.dispatch("inspect", self.parent.id)["parallel"]
-                self.assertEqual(report["limit"], 2)
-                self.assertIn("workflow begin ID --worktree", report["next_step"])
-                self.assertIn(text, report["next_step"])
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual(report["limit"], 2)
+        self.assertIn("workflow begin ID --worktree", report["next_step"])
+
         settings.parallel_tasks = 1
         self.assertNotIn("parallel", self.dispatch("inspect", self.parent.id))
         settings.parallel_tasks, settings.worktrees = 2, False
         self.assertNotIn("parallel", self.dispatch("inspect", self.parent.id))
 
-        settings.parallel_tasks, settings.worktrees, settings.worker.models = 2, True, []
+        settings.parallel_tasks, settings.worktrees = 2, True
         report = self.begin()["parallel"]
-        self.assertIn("implement them yourself", report["next_step"])
+        # Another task may have its own tier or project file, so this one's settings cannot answer for it.
+        self.assertIn("each task's own execution.worker", report["next_step"])
 
         # Its last subtask is done, so the parent only waits for its own validation and review.
         child = self.child()
@@ -2064,6 +2060,12 @@ class ManagedWorktreeTests(unittest.TestCase):
             self.assertNotIn("parallel", self.dispatch("inspect", self.parent.id)["execution"]["worker"])
             with self.assertRaisesRegex(AgentBoxError, "workflow.parallel_tasks is 1"):
                 self.dispatch("delegate", self.parent.id, "--role", "worker", "--brief", str(brief))
+            path = target / BINDING_FILE
+            path.write_text(path.read_text().replace('"parallel_tasks": 1', '"parallel_tasks": 99'))
+            for route in ("worker", "scout"):
+                shown = self.dispatch("inspect", self.parent.id)["execution"][route]
+                self.assertEqual(shown["mode"], "unavailable")
+                self.assertIn("parallel_tasks", shown["reason"])
 
     def test_subtasks_of_a_backlog_root_are_not_offered(self):
         """Begin also claims the root, so offering its subtasks before the root is Ready leads to a refusal."""

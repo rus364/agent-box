@@ -318,15 +318,9 @@ def tree(adapter, task):
     return sorted(tasks, key=lambda task: task.id)
 
 
-def parallel_implementers(settings):
-    """Who does the parallel tasks: advice that named only the limit left a lone session queueing them."""
-    path, models = settings.models_for("worker", None)
-    if not (models or settings.use_tiers and any(settings.worker.tiers.values())):
-        return "No worker Models are configured, so implement them yourself"
-    if delegation_off(settings, "worker", path):
-        return ("Implement one yourself and delegate the others whose workflow inspect shows execution.worker.parallel; "
-                "any other task is yours too")
-    return "Implement each by its execution.worker route"
+#: Only a task's own route knows who may implement it: its tier, checkout and project file can all differ.
+PARALLEL_IMPLEMENTERS = ("Follow each task's own execution.worker: delegate by it or by its parallel route, "
+                         "and implement one task without delegating yourself")
 
 
 def parallel_advice(config):
@@ -337,7 +331,7 @@ def parallel_advice(config):
     return {"limit": limit, "next_step": (
         f"While fewer than {limit} tasks are in progress across all your work, not counting tasks that wait for "
         "their own subtasks, start other unblocked tasks the user "
-        f"requested with agent-box workflow begin ID --worktree. {parallel_implementers(config.workflow)}. "
+        f"requested with agent-box workflow begin ID --worktree. {PARALLEL_IMPLEMENTERS}. "
         "Continue another task while one waits for validation, review or a worker")}
 
 
@@ -394,7 +388,7 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
                                + " and ".join(commands))
         if limit > 1:
             result["next_step"] += ("; other unblocked tasks the user requested may start too. "
-                                    + parallel_implementers(config.workflow))
+                                    + PARALLEL_IMPLEMENTERS)
     return result
 
 
@@ -2126,13 +2120,19 @@ def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
     return path
 
 
-def delegate_settings(root, task, config):
-    """The settings ``delegate`` will read: a task branch may carry another project file than this checkout."""
+def delegate_routes(root, task, config):
+    """Routes from the settings ``delegate`` will read: a task branch may carry another project file."""
     try:
         checkout = task_checkout(root, task, allow_missing=True)
-        return config if checkout == root else effective_config(project_root=checkout)
-    except AgentBoxError:
-        return config  # Delegation reports the broken checkout or file itself.
+        if checkout != root:
+            config = effective_config(project_root=checkout)
+            if errors := config.workflow.validate(config.agents.external_apis):
+                raise AgentBoxError("; ".join(errors))
+    except AgentBoxError as exc:
+        # Another checkout's settings would advertise a command that delegate refuses.
+        return dict.fromkeys(("worker", "scout"), {"mode": "unavailable", "reason": str(exc)})
+    return {"worker": execution(config, "worker", config.workflow.effective_tier(task.tier), task.id),
+            "scout": execution(config, "scout", None, task.id)}
 
 
 def report_checkout(result, checkout, invocation):
@@ -2203,15 +2203,13 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
             "status": "awaiting --result" if backend == "native" else "awaiting the pull request answer"}
         if review_state.get("pending_repair"):
             review["pending_round"]["repair"] = REVIEW_REPAIR if backend == "native" else "requested"
-    launch = delegate_settings(root, task, config)
     result = {"task": task.id, **info, **starts, "task_branch": expected, "current_branch": branch,
               "head": head, "scope": None, "configuration": configuration_summary(config, root),
               "session_provider": session_provider(),
               "resume_blocker": mismatch, "base_change": change,
               "acceptance": {"available": not unavailable, "reasons": unavailable},
               "review": review, "validation": None,
-              "execution": {"worker": execution(launch, "worker", launch.workflow.effective_tier(task.tier), task.id),
-                            "scout": execution(launch, "scout", None, task.id),
+              "execution": {**delegate_routes(root, task, config),
                             "reviewer": ({"mode": "cloud", "command": f"agent-box workflow review {task.id}"}
                                          if cloud_review(config, task, parent) else
                                          execution(config, "reviewer", config.workflow.effective_tier(task.tier),

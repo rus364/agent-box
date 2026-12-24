@@ -172,7 +172,9 @@ Who implements parallel tasks depends on the worker settings:
 With delegation off, inspect keeps `mode: self` and shows the worker route
 under `execution.worker.parallel`. That route needs worktrees on, a limit above 1 and
 models for the task, from its enabled tier or the worker list. Otherwise it is
-absent and `workflow delegate` refuses. The coordinator chooses which task to keep.
+absent and `workflow delegate` refuses. Worker and scout routes come
+from the task checkout's own settings; `mode: unavailable` names a problem that
+keeps them from being read. The coordinator chooses which task to keep.
 `begin` and inspecting a task without a parent repeat this advice under `parallel`.
 Inspecting a parent and finishing a subtask report `parallel`: the limit and,
 within that task tree, subtasks in progress and subtasks that can start now.
