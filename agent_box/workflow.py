@@ -320,7 +320,8 @@ def tree(adapter, task):
 
 #: Only a task's own route knows who may implement it: its tier, checkout and project file can all differ.
 PARALLEL_IMPLEMENTERS = ("Follow each task's own execution.worker: with mode delegate, delegate it; with mode self, "
-                         "implement one such task yourself and delegate the others by their parallel route")
+                         "implement it yourself, or delegate it by its parallel route, if it has one, while you "
+                         "implement another task")
 
 
 def parallel_advice(config):
@@ -2128,6 +2129,10 @@ def delegate_routes(root, task, config):
             config = effective_config(project_root=checkout)
             if errors := config.workflow.validate(config.agents.external_apis):
                 raise AgentBoxError("; ".join(errors))
+    except MissingManagedWorktree:
+        # Recovery depends on the task's state, which next_step already takes into account.
+        reason = f"The managed worktree of task {task.id} is missing. Follow next_step"
+        return dict.fromkeys(("worker", "scout"), {"mode": "unavailable", "reason": reason})
     except AgentBoxError as exc:
         # Another checkout's settings would advertise a command that delegate refuses.
         return dict.fromkeys(("worker", "scout"), {"mode": "unavailable", "reason": str(exc)})
