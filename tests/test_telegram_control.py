@@ -2364,6 +2364,28 @@ class TelegramControlTests(unittest.TestCase):
                     self.assertEqual(self.one.queued.value, "follow-up")
                     tmux.assert_called_once()
 
+    def test_a_turn_that_ends_during_the_redraw_keeps_its_picture_open_for_replies(self):
+        """A quick command finishes before the picture is back, and that picture is the one the owner answers."""
+        self.bot.selected = self.two
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        self.advance("started")
+        self.advance("permission")
+        with (mock.patch.object(control, "capture", return_value=(screen, CODEX_DIALOG)) as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n")):
+            self.bot.show(self.one)
+
+            def redraw(entry, _picture=None):
+                capture.return_value = screen, CLAUDE_EDITOR
+                self.advance("finished")
+                return control.Picture.capture(entry)
+
+            with mock.patch.object(control, "fresh_picture", side_effect=redraw):
+                self.press_key("Enter", 71)
+            self.assertIn("Reply with text", self.requests("editMessageMedia")[-1]["media"]["caption"])
+            with mock.patch.object(control, "send_text", return_value=True) as send:
+                self.handle("follow-up", reply=71)
+        send.assert_called_once()
+
     def test_volatile_rows_allow_keys_but_a_moving_pane_needs_a_refresh(self):
         """Clock and spinner changes are ignored, while broad redraws cannot authorize input."""
         self.one.origin = replace(self.one.origin, agent="codex")

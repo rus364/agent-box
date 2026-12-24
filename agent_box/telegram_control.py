@@ -1198,6 +1198,9 @@ class Bot:
             replaced = (answered and key in {"Enter", "Escape"} and kind in PERMISSION_NOTICES
                         and frame_changed and picture.dialog)
             forget_request |= replaced
+            if entry.generation == generation or entry.generation == entry.last_completion == generation + 1:
+                # The redrawn picture belongs to the live turn, even if that turn ended during the redraw.
+                receipt = replace(receipt, generation=entry.generation)
             if picture and entry.generation == generation:
                 if closed and entry.turn in (Turn.DIALOG, Turn.BUSY, Turn.UNKNOWN):
                     self.service.answer_dialog_locked(entry, None, interrupted=key == "Escape")
