@@ -452,9 +452,20 @@ class CloudReviewTests(LandingCase):
         body = self.published()
         self.assertIn(reason, body)
         self.assertIn(result["round"], body)
-        self.comments.append({**self.request_comment(), "body": body})
-        self.answer(CLAUDE_PASS)
-        self.assertEqual(self.review()["verdict"], "PASS")
+        # A silent bot must not cost the local reviewer that explanation.
+        settings.wait_seconds, settings.models = 1, [candidate("codex", "local-model", "high")]
+        self.comments.append({**self.request_comment(created=when(3600)), "body": body})
+        command = shlex.split(self.review("--whole-diff")["local_command"])
+
+        def local(*args, **kwargs):
+            package, = kwargs["read_paths"]
+            self.assertIn(reason, (package / "previous-dismissals.md").read_text())
+            return answer()
+
+        with routing_session("claude"), patch.object(workflow.shutil, "which", return_value="/fixture/codex"), \
+                patch.object(workflow, "run", side_effect=managed_runner(local)) as run:
+            self.assertEqual(self.review(*command[4:])["verdict"], "PASS")
+        run.assert_called_once()
 
     def test_codex_priorities_become_findings_of_the_commit_they_annotate(self):
         """Codex answers in its own form: a review of the commit, with priorities inline."""

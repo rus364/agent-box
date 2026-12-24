@@ -1311,11 +1311,10 @@ def dismissal_text(round_id, item):
             f"was dismissed by the coordinator.\n\n{item['reason']}")
 
 
-def review_dismissal_note(state, round_id):
+def review_dismissal_note(state):
+    """Reasons for the next reviewer. A round that ended without an answer, such as a bot timeout, leaves them due."""
     records = state.get("results", [])
-    if not records or records[-1]["round"] != round_id:
-        return ""
-    return "\n\n".join(dismissal_text(round_id, item) for item in records[-1].get("dismissals", ()))
+    return "\n\n".join(dismissal_text(records[-1]["round"], item) for item in records[-1].get("dismissals", ())) if records else ""
 
 
 def numbered_findings(report):
@@ -2269,8 +2268,9 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
     if review_state.get("results"):
         latest = review_state["results"][-1]
         review["last_result"] = {key: latest[key] for key in ("round", "status", "changes", "reason")}
-        if latest.get("dismissals"):
-            review["last_result"]["dismissals"] = latest["dismissals"]
+        if dismissals := [{"round": record["round"], **item} for record in review_state["results"]
+                          for item in record.get("dismissals", ())]:
+            review["dismissals"] = dismissals
         if latest.get("focused"):
             review["last_result"]["focused"] = latest["focused"]
         review["result_command"] = recovery or f"agent-box workflow review-result {task.id} --round={latest['round']}"
@@ -4578,7 +4578,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             return {"task": task.id, "scope": fingerprint, "delta": delta,
                     "outcome": f"accepted by the delta threshold of round {delta['round']}; not a PASS, no round started",
                     "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
-        dismissal_note = review_dismissal_note(read_review_state(root, binding, task), saved.get("review_round"))
+        dismissal_note = review_dismissal_note(read_review_state(root, binding, task))
     final = final_review_status(settings, saved)
     if final and final["stage"] == "complete" and not args.whole_diff:
         return {"task": task.id, "scope": fingerprint, **saved["review"], "final_review": final,
@@ -4631,8 +4631,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         nonlocal focus
 
         note = changes.get("dismissal_note", dismissal_note)
-        if args.round is None and note != review_dismissal_note(
-                read_review_state(root, binding, task), saved.get("review_round")):
+        if args.round is None and note != review_dismissal_note(read_review_state(root, binding, task)):
             raise AgentBoxError("Review dismissals changed before launch. Inspect the task and retry")
 
         def render(context):

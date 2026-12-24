@@ -422,9 +422,9 @@ class DeltaReviewTests(WorkflowCase):
         self.assertEqual(inspected["review"]["independent_verdict"], "NEEDS_WORK")
         self.assertEqual(inspected["review"]["delta"]["lines"], 0)
         self.assertIn("workflow finish 1", inspected["next_step"])
-        [entry] = inspected["review"]["last_result"]["dismissals"]
-        self.assertEqual((entry["number"], entry["severity"], entry["reason"]),
-                         (1, "MEDIUM", "The caller checks bounds before opening the file."))
+        [entry] = inspected["review"]["dismissals"]
+        self.assertEqual((entry["round"], entry["number"], entry["severity"], entry["reason"]),
+                         (source, 1, "MEDIUM", "The caller checks bounds before opening the file."))
         journal = self.adapter.comment.call_args.args[1]
         for part in (source, "[MEDIUM]", "change.py:1", entry["reason"]):
             self.assertIn(part, journal)
@@ -486,7 +486,9 @@ class DeltaReviewTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "latest applied NEEDS_WORK"):
             self.dismiss(1)
         self.assertNotIn("dismissals", self.native_result(report))
-        self.assertNotIn("dismissals", self.run_workflow("inspect", "1")["review"]["last_result"])
+        # The owner still sees the earlier decision, although it no longer counts.
+        self.assertEqual([(item["round"], item["reason"]) for item in self.run_workflow("inspect", "1")["review"]["dismissals"]],
+                         [(source, reason)])
         with self.assertRaisesRegex(AgentBoxError, "matching latest applied"):
             self.dismiss(1, reason, f"--round={source}")
         self.dismiss(2, "Validation runs at the public entry point.")

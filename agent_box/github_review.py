@@ -488,7 +488,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
         descriptor = pending_round(root, task, state, fingerprint, provider)
-        if dismissal_note != review_dismissal_note(state, evidence(root, task, fingerprint).get("review_round")):
+        if dismissal_note != review_dismissal_note(state):
             raise AgentBoxError("Review dismissals changed before launch. Inspect the task and retry")
     if dismissal_note:
         review_context += "\n\nVerify the coordinator's prior dismissal reasons against the code.\n\n" + dismissal_note
