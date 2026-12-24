@@ -91,7 +91,7 @@ Configuration:
   config --project        Edit this repository's .agent-box.json
   config --personal       Edit your own settings for this project, kept on this host outside the repository
   config show             Effective settings, tokens redacted
-  config describe [PATH]  Redacted JSON overview or details for a setting or section, with help and layered values
+  config describe [PATH]  Redacted JSON overview or setting details, with help, layered values and API catalog drill-down
   config set --project    Validate, diff and save .agent-box.json changes; values are JSON, --reset inherits again
   config set --personal   The same for your own project settings; runs in a host terminal outside agent sessions
   config set --global     Record checked global changes as this checkout's proposal; credentials stay in the menu
@@ -456,10 +456,10 @@ def config_description(prefix: str = "") -> dict:
     """Every setting as data for an agent: help, values by layer, project eligibility.
 
     Help, masking, order and eligibility follow ``agent-box config`` and
-    the project loader. The overview skips external API catalogs so model
-    counts don't determine the size of setup's first read. A snapshot renders
-    only some sections; the rest keep help and defaults but claim no global
-    value, instead of passing defaults off as the host's choices.
+    the project loader. External API settings, model IDs and individual model
+    settings have separate paths so an API's catalog does not flood its
+    settings view. Sections omitted from a snapshot keep help and defaults
+    but claim no global value.
     """
     from . import config_menu, personal_config, project_config
     from .config import TRACKER_PROVIDERS, Config, TrackerConnection
@@ -508,21 +508,39 @@ def config_description(prefix: str = "") -> dict:
     tree["tracker"].setdefault("recursive", False)
     fields = []
 
+    def external_summary(rel, dotted, value):
+        if not rel or dotted == prefix:
+            return None
+        command = f"Run `agent-box config describe {dotted}`"
+        if len(rel) == 1 and not prefix:
+            return f"{command} for this API's settings."
+        if rel[1:2] == ("models",):
+            if len(rel) == 2:
+                count = len(value)
+                return f"{count} {'model' if count == 1 else 'models'}. {command} to list model IDs."
+            if len(rel) == 3:
+                return f"{command} for this model's settings."
+        return None
+
     def walk(data, at=()):
         model_values = config_menu.menu_model_values(data, at, tree)
-        collapsed = not prefix and at == config_menu.EXTERNAL
         for key in config_menu.menu_keys(data, at, include_storage=True):
             value, full = data[key], (*at, key)
             dotted = ".".join(full)
             leaf = not isinstance(value, dict) or config_menu.json_field(full)
             selected = not prefix or dotted == prefix or dotted.startswith(prefix + ".")
             if selected:
+                rel = config_menu.external(full) if not leaf else None
+                summary = external_summary(rel, dotted, value)
+                if summary and len(rel) == 3:
+                    fields.append({"path": dotted, "type": "section", "help": summary})
+                    continue
                 shown = model_values[key] if model_values is not None else value
                 entry = {"path": dotted, "type": _DESCRIBED_TYPES[type(shown)] if leaf else "section",
                          "project_allowed": project_config.project_field(full) is not None,
                          "personal_allowed": personal_config.personal_field(full) is not None}
                 if leaf:
-                    choices = config_menu.value_choices(full, data, tree)
+                    choices = config_menu.value_choices(full, data, tree, include_model_ids=dotted == prefix)
                     if choices:
                         entry["choices"] = list(choices)
                     if config_menu.candidate_list(full):
@@ -564,10 +582,11 @@ def config_description(prefix: str = "") -> dict:
                             entry["source"] = "project"
                         else:
                             entry["source"] = "default" if layered == layers["default"] else "global"
-                entry["help"] = (f"Run `agent-box config describe {dotted}` for this API's settings and models."
-                                 if collapsed else config_menu.help_for(full))
+                entry["help"] = summary or config_menu.help_for(full)
                 fields.append(entry)
-            if not collapsed and not leaf and (selected or prefix.startswith(dotted + ".")):
+                if summary:
+                    continue
+            if not leaf and (selected or prefix.startswith(dotted + ".")):
                 walk(value, full)
 
     walk(tree)

@@ -5,7 +5,7 @@ description: Use when asked to set up agent-box here, configure agent-box for th
 
 # ab-setup
 
-Use the user's language. Read the repository instructions, stack, tests, CI and areas that need tighter review or access. Run `agent-box config describe` for the paths, help, defaults, choices and effective values. A `host-only` source means the saved value is unknown here. Use `agent-box config describe PATH` for narrower reads. If an external API matters to the user's goals, use its exact path or target a specific setting or model.
+Use the user's language. Read the repository instructions, stack, tests, CI and areas that need tighter review or access. Run `agent-box config describe` for the paths, help, defaults, choices and effective values. A `host-only` source means the saved value is unknown here. Use `agent-box config describe PATH` for narrower reads. For a relevant external API, follow the commands in its help to read the API settings, list model IDs and inspect an individual model.
 
 ## Match settings to the user's goals
 
@@ -20,6 +20,8 @@ Walk every section and its descendants in the overview. Use this map to interpre
 | `workflow` | Task coordination, review strictness, model quality, cost and speed, plan sync, worktrees and delivery |
 | `host` | Notifications, desktop browser access, terminal integration and skill discovery |
 | `usage` | Which usage and quota displays the user wants |
+
+Languages: the image has Python, Node.js, uv, Bun and mise. Declare other toolchains in the project through mise; `box.tools` holds only optional groups.
 
 Use goals the user already gave. Ask one question at a time only when the answer affects a meaningful choice. Offer viable options and a recommendation. For model candidates, use listed suggestions or a user-provided model ID and order candidates by preference. Availability depends on the account. Check the help for tiers and cross-CLI routing.
 

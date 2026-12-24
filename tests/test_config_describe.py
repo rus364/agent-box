@@ -59,9 +59,12 @@ class ConfigDescribeTests(unittest.TestCase):
         for config in (Config(), rich_config()):
             save_config(config, self.global_file)
             _, fields = self.describe()
-            for name in config.agents.external_apis:
-                _, provider_fields = self.describe(f"agents.external_apis.{name}")
-                fields.update(provider_fields)
+            for name, provider in config.agents.external_apis.items():
+                api = f"agents.external_apis.{name}"
+                catalog = api + ".models"
+                for path in (api, catalog, *(f"{catalog}.{model}" for model in provider.models)):
+                    _, detail = self.describe(path)
+                    fields.update(detail)
             data = config.to_dict()
             data.pop("version")
             check(data)
@@ -93,9 +96,47 @@ class ConfigDescribeTests(unittest.TestCase):
             for path in paths:
                 self.assertIn(f"agent-box config describe {path}", fields[path]["help"])
             self.assertNotIn(config.agents.external_apis["deepseek"].api_key, output)
-        _, detailed = self.describe(paths[0])
-        self.assertIn(paths[0] + ".models.v4-pro.effort", detailed)
-        self.assertTrue(all(path == paths[0] or path.startswith(paths[0] + ".") for path in detailed))
+
+    def test_external_api_drill_down_only_expands_the_requested_level(self):
+        """Catalog entries and model settings must stay out of the API view as the catalog grows."""
+        api = "agents.external_apis.deepseek"
+        catalog = api + ".models"
+        scopes = ("agents.external_apis", api)
+        data = rich_config().to_dict()
+        models = data["agents"]["external_apis"]["deepseek"]["models"]
+        save_config(Config.from_dict(data), self.global_file)
+        before = {scope: self.describe(scope)[1] for scope in scopes}
+
+        model_id = "vendor/v4.1"
+        models[model_id] = {"context_window": 32768}
+        models["v4-pro"]["display_name"] = "Updated model name"
+        save_config(Config.from_dict(data), self.global_file)
+        for scope in scopes:
+            with self.subTest(scope=scope):
+                _, fields = self.describe(scope)
+                self.assertIn(api + ".enabled", fields)
+                self.assertIn(api + ".model_defaults.effort", fields)
+                self.assertIn(f"{len(models)} models", fields[catalog]["help"])
+                self.assertIn(f"agent-box config describe {catalog}`", fields[catalog]["help"])
+                self.assertEqual([path for path in fields if path.startswith(catalog + ".")], [])
+                self.assertEqual({path: field for path, field in fields.items() if path != catalog},
+                                 {path: field for path, field in before[scope].items() if path != catalog})
+
+        _, fields = self.describe(catalog)
+        self.assertCountEqual([field["path"] for field in self.document["fields"]],
+                              [catalog, *(f"{catalog}.{name}" for name in models)])
+        for name in models:
+            path = f"{catalog}.{name}"
+            self.assertEqual(set(fields[path]), {"path", "type", "help"})
+            self.assertEqual(fields[path]["type"], "section")
+            self.assertIn(f"agent-box config describe {path}`", fields[path]["help"])
+
+        model = f"{catalog}.{model_id}"
+        setting = model + ".context_window"
+        for scope in (model, setting):
+            _, fields = self.describe(scope)
+            self.assertEqual(fields[setting]["effective"], 32768)
+            self.assertTrue(all(path == scope or path.startswith(scope + ".") for path in fields))
 
     def test_inherited_model_limits_show_their_effective_type_value_and_source(self):
         """A null override is editable as its effective type and never hides the published or fallback limit."""
@@ -206,11 +247,12 @@ class ConfigDescribeTests(unittest.TestCase):
         """A value the configured API model rejects must not be offered as allowed."""
         config = rich_config()
         save_config(config, self.global_file)
-        output, fields = self.describe("agents.external_apis.deepseek")
-        self.assertEqual(fields["agents.external_apis.deepseek.models.v4-pro.effort"]["choices"],
-                         ["default", "low", "high", "max"])
-        self.assertEqual(fields["agents.external_apis.deepseek.claude.default_model"]["choices"], ["", "v4-flash", "v4-pro"])
-        self.assertNotIn(config.agents.external_apis["deepseek"].api_key, output)
+        api = "agents.external_apis.deepseek"
+        for path, choices in ((api + ".models.v4-pro.effort", ["default", "low", "high", "max"]),
+                              (api + ".claude.default_model", ["", "v4-flash", "v4-pro"])):
+            output, fields = self.describe(path)
+            self.assertEqual(fields[path]["choices"], choices)
+            self.assertNotIn(config.agents.external_apis["deepseek"].api_key, output)
 
     def test_external_provider_objects_keep_the_same_show_and_describe_redaction(self):
         """Provider options and environment objects hide values while session settings stay visible."""
@@ -224,6 +266,7 @@ class ConfigDescribeTests(unittest.TestCase):
         self.assertEqual(fields[prefix + "provider_options"]["effective"], {"http_headers": "<redacted>"})
         self.assertEqual(fields[prefix + "env"]["effective"]["ENDPOINT_ONLY"], "<redacted>")
         self.assertEqual(fields[prefix + "config"]["effective"], {"web_search": "live"})
+        self.assertNotIn(config.agents.external_apis["deepseek"].api_key, output)
         self.assertNotIn("private-header-value", output)
 
         with (patch.object(runtime, "k3s_warnings", return_value=[]),

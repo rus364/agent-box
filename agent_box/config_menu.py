@@ -112,7 +112,8 @@ HELP = {
     "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",
     "host.personal_browser.profile": "Optional profile directory name, e.g. Default or Profile 2 (from Profile Path at chrome://version). Empty uses the browser's last-used profile. The host reads profile-selection and extension-registration metadata only; no profile data is copied or mounted.",
     "host.claude_skill_links": "Link agent-box's managed shared skills into Claude's skill directory when applying configuration.",
-    "box.tools": "Tool groups baked into the workspace image. Each group changes box identity and may make the image larger; a changed selection takes effect after the image is rebuilt.",
+    "box.tools": ("Optional groups baked into the workspace image. Python, Node.js, uv, Bun and mise are built in. "
+                  "Declare other toolchains in the project with mise. Changing groups changes box identity and takes effect after an image rebuild."),
     "box.k3s": "Shared per-project k3s in rootless Podman for host and container sessions. Both inherit the active project choice and use one managed kubeconfig. Host mode needs local Podman and kubectl.",
     "box.k3s.enabled": "Run the cluster and select its managed kubeconfig in host and container sessions. The agent becomes cluster-admin; privileged pods reach only the sidecar, never host files. kubectl comes from the kubernetes group in boxes; install it on the host for --host. Changes need a stopped project.",
     "box.k3s.lifetime": "persistent keeps the cluster running until `agent-box stop`, so deployments survive between sessions. box stops it after the box and last host session end; stale owners are recovered at the next project command. Detaching keeps the session active.",
@@ -734,8 +735,8 @@ def candidate_efforts(spec, tree):
     return effort_choices(model, levels, value)
 
 
-def value_choices(path, section, tree):
-    """The values the menu offers for ``path``, or None for free input; `config describe` reports the same."""
+def value_choices(path, section, tree, *, include_model_ids=True):
+    """Menu choices or None for free input. A section description can omit endpoint model lists."""
     name = path[-1]
     options = CHOICES.get(".".join(path))
     rel = external(path)
@@ -745,7 +746,7 @@ def value_choices(path, section, tree):
             options = effort_choices(section, EFFORTS, section[name])
         elif len(rel) == 3 and rel[1:] == ('mcode', 'api_format'):
             options = MCODE_FORMATS
-        elif len(rel) == 3 and rel[1] in EXTERNAL_ENDPOINTS and name == 'default_model':
+        elif include_model_ids and len(rel) == 3 and rel[1] in EXTERNAL_ENDPOINTS and name == 'default_model':
             connection = tree['agents']['external_apis'][rel[0]]
             gateway = bool(draft_agy_gateway(connection))
             options = ['', *(model for model in connection['models'] if valid_model(model, rel[1], gateway=gateway))]

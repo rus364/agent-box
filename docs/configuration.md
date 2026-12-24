@@ -528,9 +528,17 @@ agent-box config set --global [--dry-run] PATH=JSON... [--reset PATH]...
 agent-box config proposal [apply | discard]
 ```
 
-The overview lists each external API once. Run
-`agent-box config describe agents.external_apis.NAME` for that API's settings
-and models, or add a more specific path. For [personal project settings](#personal-project-settings),
+The overview lists each external API once. Use these paths with `agent-box config describe`.
+
+| Path | Details |
+| --- | --- |
+| `agents.external_apis` or `agents.external_apis.NAME` | API settings and model counts |
+| `agents.external_apis.NAME.models` | One entry per model ID, with a command for its settings |
+| `agents.external_apis.NAME.models.ID` | The model's settings. Use the full ID, including any dots. |
+
+To see the model choices for a specific endpoint, describe its exact
+`default_model` path, for example `agents.external_apis.NAME.codex.default_model`.
+For [personal project settings](#personal-project-settings),
 the agent gives you the exact `agent-box config set --personal` command to
 run in your own host terminal.
 
