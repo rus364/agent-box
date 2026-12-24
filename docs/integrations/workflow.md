@@ -97,16 +97,16 @@ land need access to the integration target's checkout to fast-forward it in
 place.
 
 A box opened from a linked worktree, including a task worktree, also mounts the
-repository's common Git directory, writable like the project. An `--mount` that
-covers that directory keeps its own access mode. The main checkout's working
-files are not mounted:
+repository's common Git directory, writable like the project. A managed task
+worktree without its own `.agent-box.json` also mounts the main checkout's file
+read-only. If a requested mount already covers either path, it keeps its own
+access mode. `agent-box config set --project` starts from the inherited settings
+and writes the worktree's own `.agent-box.json`. Podman pins the individually
+mounted file's inode, so after an atomic replacement on the host, run
+`agent-box stop` and relaunch to read the new version.
 
-- A task worktree without its own `.agent-box.json` takes the main checkout's
-  file, which the box cannot see, so agent-box commands there find none of its
-  project settings or tracker binding. Settings the host applied while creating
-  the box still apply.
-- Creating task worktrees and updating a branch checked out in the main checkout
-  need that checkout's files.
+Creating task worktrees and updating a branch checked out in the main checkout
+need separate access to that checkout's working files.
 
 Git in a box does not prune worktrees during automatic maintenance, because it
 cannot see the other checkouts. A `gc.worktreePruneExpire` set in the repository
