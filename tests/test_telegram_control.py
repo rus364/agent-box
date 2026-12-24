@@ -2573,6 +2573,22 @@ class TelegramControlTests(unittest.TestCase):
         send.assert_called_once()
         self.assertEqual(send.call_args.args[2], "follow-up")
 
+    def test_escape_interrupts_a_working_pane_that_never_holds_still(self):
+        """New output between the picture and the tap must not block it, but a new dialog still needs a look."""
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        for key, frame, sent in (("Escape", b"new\noutput\n" + CLAUDE_BUSY, True),
+                                 ("Enter", b"new\noutput\n" + CLAUDE_BUSY, False),
+                                 ("Escape", CODEX_DIALOG, False)):
+            with (self.subTest(key=key, sent=sent),
+                  mock.patch.object(control, "capture", return_value=(screen, CLAUDE_BUSY)) as capture,
+                  mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+                self.advance("started")
+                self.show()
+                capture.return_value = screen, frame
+                self.press_key(key, 71)
+                self.assertEqual(tmux.called, sent)
+
     def test_a_request_that_arrives_while_the_answer_is_redrawn_keeps_its_notice(self):
         """Its hook can beat the picture of the closed dialog, and the CLI will not report it again."""
         route = self.event_route()

@@ -1132,8 +1132,12 @@ class Bot:
         current = Picture.capture(entry)
 
         def matches(frame):
-            return (frame and frame.screen.accepts_keys and receipt.picture.matches(frame)
-                    and (value is None or frame.dialog))
+            if not frame or not frame.screen.accepts_keys:
+                return False
+            # The pane of a working agent never holds still, and interrupting it approves nothing.
+            interrupts = (key == "Escape" and not receipt.picture.dialog and not frame.dialog
+                          and frame.screen.identity == receipt.picture.screen.identity)
+            return (interrupts or receipt.picture.matches(frame)) and (value is None or frame.dialog)
 
         result = b"changed\n"
 
