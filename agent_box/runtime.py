@@ -798,14 +798,17 @@ def managed_skills(config: Config) -> set[str]:
 
 
 def sync_managed_skills(config: Config, directory: Path | None = None, *, remove=True) -> None:
-    """Bring one skill tree in line with what the configuration enables."""
+    """Bring one skill tree in line with what the configuration enables.
+
+    ``remove`` names the unwanted skills that may go; True means all of them.
+    """
     directory = directory or AGENT_SKILLS_DIR
     wanted = managed_skills(config)
     for name in sorted(wanted):
         install_managed_skill(name, directory)
     if remove and directory.is_dir():
         for target in sorted(directory.iterdir()):
-            if target.name not in wanted and not target.is_symlink():
+            if target.name not in wanted and (remove is True or target.name in remove) and not target.is_symlink():
                 remove_managed_skill(target.name, directory)
 
 
@@ -5687,7 +5690,7 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
         raise AgentBoxError("\n".join(errors + report))
 
 
-def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
+def _freehand_integrations(config, report, *, cleanup_errors=None, removable=True):
     from . import freehand_settings
 
     home = paths.FREEHAND_HOME
@@ -5700,7 +5703,7 @@ def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
         if skills.is_symlink():
             report.append(f"warning: preserved symlinked Freehand skills directory {skills}")
         else:
-            sync_managed_skills(config, skills, remove=retire)
+            sync_managed_skills(config, skills, remove=removable)
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"Cannot reconcile Freehand skills in {home} ({exc})")
     try:
@@ -5859,10 +5862,9 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
         retire = not problems
     wanted = managed_skills(shared)
     # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
-    sync_managed_skills(shared, remove=retire)
-    if not session and not saved.host.tool_skills:
-        for name in TOOL_SKILLS:  # No project's settings can turn this switch back on.
-            remove_managed_skill(name)
+    # Except for the tool skills the owner turned off: no project's settings can turn them back on.
+    removable = retire or (TOOL_SKILLS if not session and not saved.host.tool_skills else ())
+    sync_managed_skills(shared, remove=removable)
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 
@@ -5890,7 +5892,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     # the other usable, but neither failure can advance the package marker.
     if include_freehand and freehand_error is None:
         try:
-            _freehand_integrations(shared, report, retire=retire)
+            _freehand_integrations(shared, report, removable=removable)
         except FreehandRefreshError as exc:
             freehand_error = exc
     from . import agent_profiles

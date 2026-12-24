@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime, upgrades, workflow_state
+from agent_box import cli, config as config_module, config_menu, paths, personal_config, project_config, runtime, upgrades, workflow_state
 from agent_box.config import Config, TrackerConnection, effective_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -638,14 +638,20 @@ class PersonalConfigTests(unittest.TestCase):
                 self.assertEqual(applied(effective_config(), session=True), {"ab-yandex-cloud", "ab-kubernetes"})
             self.save({}, self.second)
             self.assertEqual(applied(), {"ab-kubernetes"})
-            for damaged in (False, True):
-                with self.subTest(damaged=damaged):
-                    saved.host.tool_skills = True
-                    self.assertEqual(applied(), {"ab-kubernetes"})
-                    if damaged:  # No project's file can turn the switch back on, so an unreadable one changes nothing.
-                        personal_config.file_for(self.second).write_text("{")
-                    saved.host.tool_skills = False
-                    self.assertEqual(applied(), set())
+            freehand = self.root / "freehand"
+            freehand.mkdir()
+            with patch.object(paths, "FREEHAND_HOME", freehand):
+                for damaged in (False, True):
+                    with self.subTest(damaged=damaged):
+                        saved.host.tool_skills = True
+                        self.assertEqual(applied(), {"ab-kubernetes"})
+                        self.assertTrue((freehand / "skills/ab-kubernetes").is_dir())
+                        if damaged:  # No project's file can turn the switch back on, so an unreadable one changes nothing.
+                            personal_config.file_for(self.second).write_text("{")
+                            (skills / "ab-aws").symlink_to(self.root / "own")  # The owner's link stays as it is.
+                        saved.host.tool_skills = False
+                        self.assertEqual(applied(), {"ab-aws"} if damaged else set())
+                        self.assertFalse((freehand / "skills/ab-kubernetes").exists())
 
     def test_saving_a_tool_installs_its_skill_at_once(self):
         """Launches do not install skills, so a saved choice would otherwise wait for an unrelated `config apply`."""

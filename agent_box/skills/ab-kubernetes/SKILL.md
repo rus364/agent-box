@@ -17,12 +17,15 @@ Before the first command that changes anything, and again after switching kubeco
 
 ## Get a locally built image into the project cluster
 
-The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one. The first line stops when `KUBECONFIG` is not the file agent-box made for this project; then ask the user. This needs Podman (tool group `podman`):
+The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one. Its node is named `agent-box-k3s-ID`; the script stops on any other cluster, then ask the user. This needs Podman (tool group `podman`):
 
 ```bash
-case "$KUBECONFIG" in "$HOME/.kube/k3s.yaml"|*/k3s/kubeconfig) ;; *) echo "not the project cluster"; false ;; esac &&
-command -v podman &&
-kubectl --context agent-box apply -f - <<'Y'
+(
+set -eu -o pipefail
+command -v podman
+k() { kubectl --context agent-box "$@"; }
+case "$(k get nodes -o name)" in node/agent-box-k3s-*) ;; *) echo "not the project cluster"; exit 1 ;; esac
+k apply -f - <<'Y'
 apiVersion: v1
 kind: Pod
 metadata: {name: image-loader, namespace: kube-system}
@@ -35,8 +38,9 @@ spec:
     volumeMounts: [{name: node, mountPath: /node}]
   volumes: [{name: node, hostPath: {path: /}}]
 Y
-kubectl --context agent-box -n kube-system wait --for=condition=Ready pod/image-loader --timeout=90s &&
-podman save localhost/app:dev | kubectl --context agent-box -n kube-system exec -i image-loader -- chroot /node /bin/ctr -n k8s.io images import -
+k -n kube-system wait --for=condition=Ready pod/image-loader --timeout=90s
+podman save localhost/app:dev | k -n kube-system exec -i image-loader -- chroot /node /bin/ctr -n k8s.io images import -
+)
 ```
 
 - Use the full name `localhost/app:dev` in manifests, with a tag other than `latest`: `latest` or no tag makes Kubernetes pull and fail with `ErrImagePull`. Otherwise set `imagePullPolicy: IfNotPresent`.
