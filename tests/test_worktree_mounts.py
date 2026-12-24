@@ -55,7 +55,7 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
             with self.subTest(name=name):
                 main, common = self.repository(name, bare=bare)
                 worktree = self.worktree(main, self.root / location)
-                (worktree / "sub").mkdir()
+                (worktree / "sub/.git").mkdir(parents=True)  # An interrupted init, which Git passes over.
                 for cwd in (worktree, worktree / "sub"):
                     self.assertEqual(self.binds(cwd), {worktree: False, common: False})
 
@@ -74,7 +74,14 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         os.rename(self.root / "sibling", self.root / "elsewhere")  # As if it were not mounted.
         for path in (common / "worktrees/sibling").iterdir():
             os.utime(path, (10**9, 10**9))
-        runtime.seed_git_config(self.root / "git", Config())
+        # The owner's own rule and one from an included file must not outlive the copy.
+        (self.root / "included").write_text("[gc]\n\tworktreePruneExpire = now\n")
+        (self.root / ".gitconfig").write_text(
+            f"[gc]\n\tworktreePruneExpire = now\n[include]\n\tpath = {self.root / 'included'}\n")
+        config = Config()
+        config.credentials.git.full_config = True
+        with mock.patch.object(runtime, "HOST_HOME", self.root):
+            runtime.seed_git_config(self.root / "git", config)
         env = {"GIT_CONFIG_GLOBAL": str(self.root / "git/config")}
         self.git("gc", "-q", cwd=main, **env)
         self.assertTrue((common / "worktrees/sibling/index").exists())

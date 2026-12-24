@@ -929,7 +929,9 @@ def seed_git_config(target: Path, config: Config) -> None:
                     lines.append(f"\t{key.split('.', 1)[1]} = {value}")
             if lines:
                 atomic_write_text(target / "config", "[user]\n" + "\n".join(lines) + "\n")
-    _set_git_config(target / "config", "gc.worktreePruneExpire", "never")
+    # The last value wins, so this has to follow any include in a copied configuration.
+    with (target / "config").open("a") as stream:
+        stream.write("\n[gc]\n\tworktreePruneExpire = never\n")
     if github_enabled(config):
         _set_git_config(target / "config", f"credential.{GH_CREDENTIAL_URL}.helper", GH_CREDENTIAL_HELPER)
         # SSH credentials never enter the box. Route the standard GitHub SSH

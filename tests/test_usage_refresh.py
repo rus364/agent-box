@@ -55,7 +55,11 @@ class UsageRefreshTests(unittest.TestCase):
 
     def redraw_until(self, check):
         """Redraw like a status line: a loaded machine can miss the built-in cache read and need another."""
-        self.wait_until(lambda: check(self.cli("statusline", timeout=30)), seconds=60)
+        def redraw():
+            with suppress(subprocess.TimeoutExpired):
+                return check(self.cli("statusline", timeout=30))
+
+        self.wait_until(redraw, seconds=60)
 
     def script_cache(self, name):
         digest = usage._command_key(f"command:{name}")
@@ -164,9 +168,13 @@ class UsageRefreshTests(unittest.TestCase):
             if not cache.exists() and lease.exists():
                 os.utime(lease, (0, 0))
 
+        before = []
+
         def pending(line):
-            # The client closes a request it gave up on. A redraw that waits for the quota call never beats that.
-            if select.select(waiting[-1:], [], [], 0)[0]:
+            # The client closes a request it gave up on. The same call must be open before and after the redraw.
+            spanned = before == waiting[-1:]
+            before[:] = waiting[-1:]
+            if not spanned or select.select(before, [], [], 0)[0]:
                 retry_now()
                 return False
             self.assertIn(usage.PLACEHOLDER_USAGE, line)

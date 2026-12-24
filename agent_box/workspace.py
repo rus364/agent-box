@@ -78,7 +78,9 @@ def linked_common_directory(workspace: Workspace) -> Path | None:
     """
     # --workspace can name a wider tree than the checkout.
     inside = [path for path in (workspace.cwd, *workspace.cwd.parents) if path.is_relative_to(workspace.host_root)]
-    root = next((path for path in inside if os.path.lexists(path / ".git")), workspace.host_root)
+    # Git passes over a .git directory that is no repository, as an interrupted init leaves it.
+    root = next((path for path in inside if os.path.lexists(path / ".git")
+                 and not ((path / ".git").is_dir() and not (path / ".git/HEAD").exists())), workspace.host_root)
     marker = root / ".git"
     try:
         if marker.is_symlink() or not marker.is_file():
