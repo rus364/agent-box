@@ -733,6 +733,8 @@ class Service:
                             entry.dialog_request = notice
                         elif notice.detail and entry.dialog_request.detail:
                             self.hold_dialog_locked(entry, notice)
+                        # The watcher must tell a resized frame of this dialog from the next request.
+                        entry.dialog_picture = picture
                         return
                     # Answered in the terminal: what waited behind that dialog is no longer known.
                     del entry.dialog_queue[:notice.behind]

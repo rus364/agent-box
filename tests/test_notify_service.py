@@ -644,11 +644,11 @@ notify_service.run(paths.HOST_LOCK_ROOT)
             send.assert_called_once()
             self.assertEqual([notice.detail for notice in entry.dialog_queue], ["make test"])
 
-            capture.return_value = resized, "›".encode()
-            with mock.patch.object(service.stopped, "wait", side_effect=[False, True]):
-                service.watch_dialog(entry)
+            # The next request can replace the answered one with no editor frame in between.
             second = resized_first.replace(b"make check", b"make test")
             capture.return_value = resized, second
+            with mock.patch.object(service.stopped, "wait", side_effect=[False, True]):
+                service.watch_dialog(entry)
             service.send_dialog(entry, "codex", service.deliveries.get_nowait()[-1])
 
             third = first.replace(b"make check", b"make install")
