@@ -1772,8 +1772,12 @@ CHOICES = {
 }
 
 
-def validate(config):
-    """Global drafts and hand-edited files must pass the same checks before applying."""
+def validate(config, *, reviewers=None):
+    """Global drafts and hand-edited files must pass the same checks before applying.
+
+    ``reviewers`` holds the global review settings when ``config`` includes a
+    project's: the final reviewer belongs to the global lists, not to its own.
+    """
     from .external_config import validate_connections
     from .repo_binding import server_identity
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
@@ -1786,7 +1790,7 @@ def validate(config):
                 server_identity(connection.url)
             except AgentBoxError as exc:
                 errors.append(f"tracker.connections.{provider}.url: {exc}")
-    if not errors and (problem := config.workflow.review.final_selection_error()):
+    if not errors and (problem := (reviewers or config.workflow.review).final_selection_error()):
         errors.append(problem)
     return errors
 
@@ -1912,8 +1916,8 @@ def apply_box_policy(config, policy):
 
 
 def effective_config(base=None, *, include_project=True, project_root=None) -> Config:
-    """Global (or snapshot) < project < this session's launch flags."""
-    from . import launch_options, project_config
+    """Global (or snapshot) < project < the owner's settings for it < this session's launch flags."""
+    from . import launch_options, personal_config, project_config
     runtime_file = os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
     launch = {}
     box_policy = getattr(base, "_box_policy", None)
@@ -1933,7 +1937,14 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
             # The snapshot is rendered once at launch; after a schema change in the
             # checkout it no longer loads or validates although nothing the user saved is wrong.
             try:
-                base = Config.from_dict(rendered)
+                personal = rendered.get("personal")
+                if personal is not None:
+                    personal = personal_config.from_snapshot(personal)
+                    # The snapshot renders one project's grants; another project opened here starts without them.
+                    base = Config.from_dict(project_config.merge(rendered, personal["global"]))
+                    base._personal_snapshot = personal
+                else:
+                    base = Config.from_dict(rendered)
                 exclusions = rendered.get("private_paths", [])
                 if not isinstance(exclusions, list) or not all(
                         isinstance(path, str) and "\0" not in path and Path(path).is_absolute() for path in exclusions):
@@ -1978,6 +1989,7 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
                 base._env_forward = env_forward
             if box_policy is not None:
                 apply_box_policy(base, box_policy)
+            base, launch = personal_config.reopened(base, launch, project_root)
     import copy
     base = copy.deepcopy(base)
     # The editor needs the original URLs, but a session must not retain an
@@ -1994,11 +2006,15 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
         raise AgentBoxError(problem)
     project = (project_config.load(project_config.effective_path(project_root))
                if project_root is not None else project_config.load())
-    result = project_config.apply(base, project)
+    settings, names = personal_config.current(base, project_root)
+    result = personal_config.layered(base, project, settings, names)
     if hasattr(base, "_network_policy"):
         result.box.network = copy.deepcopy(base._network_policy)
     if box_policy is not None:
         apply_box_policy(result, box_policy)
+        if settings:
+            # The rendered layer just gained this project's grants; the box admitted its own.
+            apply_box_policy(result._project_base, box_policy)
     if cluster_policy is not None:
         result.box.k3s = K3sConfig.from_dict(cluster_policy)
         result._cluster_policy = cluster_policy

@@ -10,7 +10,7 @@ import sys
 import time
 from unittest import mock
 
-from agent_box import host_k3s, k3s, paths, pidfd, runtime
+from agent_box import host_k3s, k3s, paths, personal_config, pidfd, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -1247,15 +1247,21 @@ class SharedPolicyTests(K3sRuntimeTest):
 
     def test_launch_uses_the_shared_file_without_changing_user_environment(self):
         """Both modes use one managed file, while the parent shell keeps its context."""
+        config = personal_config.layered(k3s_config(), {}, {}, ["/project"])
         with mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace), \
-             mock.patch.object(runtime, "launch_config", return_value=k3s_config()), \
+             mock.patch.object(runtime, "launch_config", return_value=config), \
              mock.patch.object(runtime, "tmux_enabled", return_value=False), \
              mock.patch.object(k3s, "check_host"), \
              mock.patch.object(runtime.subprocess, "call", return_value=0) as call, \
              mock.patch.dict(os.environ, {"KUBECONFIG": "/user/original"}):
             runtime.host_main("codex", ["exec", "test"])
-            self.assertEqual(call.call_args.kwargs["env"]["KUBECONFIG"], str(self.state / "kubeconfig"))
+            environment = call.call_args.kwargs["env"]
+            self.assertEqual(environment["KUBECONFIG"], str(self.state / "kubeconfig"))
             self.assertEqual(os.environ["KUBECONFIG"], "/user/original")
+            # A launch in another project leaves this cluster by what its session recorded.
+            session = json.loads(Path(environment["AGENT_BOX_RUNTIME_CONFIG"]).read_text())["personal"]
+            self.assertLessEqual({"KUBECONFIG", host_k3s.ENV}, set(session["environment"]))
+            self.assertEqual(session["restore"], {"KUBECONFIG": "/user/original"})
 
     def test_missing_prerequisites_refuse_before_the_package_hook_and_guidance(self):
         """A pending package update must not rewrite integrations for a launch that cannot start."""

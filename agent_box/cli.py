@@ -40,8 +40,8 @@ def usage_text() -> None:
   agent-box [OPTIONS] [{agents}|shell|doctor] [AGENT ARGS...]
   agent-box [OPTIONS] ext API [{external}] [AGENT ARGS...]
   agent-box [--host] [--workspace PATH] attach [SESSION] | stop
-  agent-box config [--project | show | describe [PATH] | check [mcode|agy] | apply]
-  agent-box config set --project|--global [--dry-run] PATH=JSON... [--reset PATH]...
+  agent-box config [--project | --personal | show | describe [PATH] | check [mcode|agy] | apply]
+  agent-box config set --project|--personal|--global [--dry-run] PATH=JSON... [--reset PATH]...
   agent-box config proposal [apply | discard]
   agent-box config ai [{"|".join(CONFIG_AI_AGENTS)}]
   agent-box usage [{"|".join(usage_module.PROVIDERS)}|all] [--no-cache] [--json]
@@ -91,9 +91,11 @@ Sessions:
 Configuration:
   config                  Interactive setup, saved to ~/.config/agent-box/config.json and applied
   config --project        Edit this repository's .agent-box.json
+  config --personal       Edit your own settings for this project, kept on this host outside the repository
   config show             Effective settings, tokens redacted
   config describe [PATH]  JSON per setting for agents: help, layered values, project eligibility; secrets redacted
   config set --project    Validate, diff and save .agent-box.json changes; values are JSON, --reset inherits again
+  config set --personal   The same for your own project settings; runs in a host terminal outside agent sessions
   config set --global     Record checked global changes as this checkout's proposal; credentials stay in the menu
   config proposal         Show the proposal; apply saves and applies it on the host after a y/N confirmation
   config ai [AGENT]       Configure agent-box with an agent session in the box; offers global proposals after it
@@ -462,7 +464,7 @@ def config_description(prefix: str = "") -> dict:
     only some sections; the rest keep help and defaults but claim no global
     value, instead of passing defaults off as the host's choices.
     """
-    from . import config_menu, project_config
+    from . import config_menu, personal_config, project_config
     from .config import TRACKER_PROVIDERS, Config, TrackerConnection
     from .launch_options import describe as describe_launch
     from .model_catalog import BUNDLED_MODELS
@@ -475,7 +477,8 @@ def config_description(prefix: str = "") -> dict:
     # Session flags apply last. Comparing with the same resolution without them
     # attributes a value to the session; loader normalization never does.
     actual = effective_config().to_dict()
-    unlaunched = project_config.apply(baseline, project).to_dict()
+    personal, _ = personal_config.current(baseline)
+    unlaunched = personal_config.layered(baseline, project, personal).to_dict()
     launch = getattr(baseline, "_launch", {})
     # The editor's baseline: a session's --tracker account is not a global value.
     global_urls = baseline._global_tracker_urls
@@ -489,6 +492,8 @@ def config_description(prefix: str = "") -> dict:
     if source["kind"] == "runtime":
         rendered = _snapshot_sections(source)
         known, resolved = _rendered_only(known, rendered), _rendered_only(actual, rendered)
+        # Read from the host's file when this session changed projects, unlike the copy a session starts with.
+        personal = personal_config.rendered(personal)
         # A snapshot carries every global URL on its own, but a token only for an account it renders.
         rendered_accounts = rendered.get("tracker", {}).get("connections", {})
         if "tracker" in known:
@@ -500,7 +505,7 @@ def config_description(prefix: str = "") -> dict:
         if "tracker" in known and name not in global_urls:
             known["tracker"]["connections"].setdefault(name, TrackerConnection().to_dict())
     defaults["tracker"]["connections"]["jira"]["username"] = ""
-    tree = project_config.merge(project_config.merge(defaults, known), project)
+    tree = project_config.merge(project_config.merge(project_config.merge(defaults, known), project), personal)
     tree.pop("version")
     tree["tracker"].setdefault("project", "")
     tree["tracker"].setdefault("recursive", False)
@@ -516,7 +521,8 @@ def config_description(prefix: str = "") -> dict:
             if selected:
                 shown = model_values[key] if model_values is not None else value
                 entry = {"path": dotted, "type": _DESCRIBED_TYPES[type(shown)] if leaf else "section",
-                         "project_allowed": project_config.project_field(full) is not None}
+                         "project_allowed": project_config.project_field(full) is not None,
+                         "personal_allowed": personal_config.personal_field(full) is not None}
                 if leaf:
                     choices = config_menu.value_choices(full, data, tree)
                     if choices:
@@ -524,11 +530,12 @@ def config_description(prefix: str = "") -> dict:
                     if config_menu.candidate_list(full):
                         entry["suggestions"] = {provider: list(models) for provider, models in BUNDLED_MODELS.items()}
                     layers = {layer: _lookup(values, full) for layer, values in
-                              (("default", defaults), ("global", known), ("project", project))}
+                              (("default", defaults), ("global", known), ("project", project), ("personal", personal))}
                     for layer, found in layers.items():
                         if found is not _MISSING:
                             entry[layer] = _masked(found, full)
-                    layered = layers["project"] if layers["project"] is not _MISSING else layers["global"]
+                    layered = next((layers[name] for name in ("personal", "project")
+                                    if layers[name] is not _MISSING), layers["global"])
                     # Project identity has no Config field: the file sets it, or the session's --project.
                     underlying, effective = _lookup(unlaunched, full), _lookup(actual, full)
                     underlying = layered if underlying is _MISSING else underlying
@@ -553,6 +560,8 @@ def config_description(prefix: str = "") -> dict:
                         entry["effective"] = _masked(effective, full)
                         if effective != underlying or bound:
                             entry["source"] = "session"
+                        elif layers["personal"] is not _MISSING:
+                            entry["source"] = "personal"
                         elif layers["project"] is not _MISSING:
                             entry["source"] = "project"
                         else:
@@ -566,6 +575,8 @@ def config_description(prefix: str = "") -> dict:
     if not fields:
         raise AgentBoxError(f"no setting {prefix}; 'agent-box config describe' lists every path")
     result = {"source": source, "project_file": str(project_file)}
+    if personal:
+        result["personal_file"] = str(personal_config.file_for(personal_config.project_root()))
     if getattr(baseline, "_launch", None):
         result["session_options"] = describe_launch(baseline._launch)
     return {**result, "fields": fields}
@@ -580,7 +591,7 @@ def config_describe(prefix: str = "") -> None:
     print("]}")
 
 
-CONFIG_SET_USAGE = "expected: agent-box config set --project|--global [--dry-run] PATH=JSON... [--reset PATH]..."
+CONFIG_SET_USAGE = "expected: agent-box config set --project|--personal|--global [--dry-run] PATH=JSON... [--reset PATH]..."
 CONFIG_PROPOSAL_USAGE = "expected: agent-box config proposal [apply | discard]"
 
 
@@ -592,6 +603,33 @@ def _setting_path(text: str, baseline: dict | None) -> tuple[str, ...]:
     return path
 
 
+def _refuse_personal_edit_in_session() -> None:
+    # These settings can grant credentials, so an agent may read them but only the owner writes them.
+    if _inside_session():
+        die("personal project settings can grant access, so only you can change them: run this in your own "
+            "host terminal, outside agent sessions; nothing changed")
+
+
+def _show_setting_changes(before: dict, after: dict, source: Path, file: Path) -> bool:
+    import difflib
+
+    def lines(data):
+        shown = project_masked(data)
+        return (json.dumps(shown, indent=2, ensure_ascii=False) + "\n").splitlines(keepends=True)
+
+    def project_masked(data, at=()):
+        # Literal environment values may be secrets; a changed one still shows as changed below.
+        return {key: project_masked(value, (*at, key)) if isinstance(value, dict) and at + (key,) != ("box", "env", "set")
+                else _masked(value, (*at, key)) for key, value in data.items()}
+
+    if before == after:
+        print(f"No changes: {file}")
+        return False
+    diff = "".join(difflib.unified_diff(lines(before), lines(after), f"{source} (current)", f"{file} (proposed)"))
+    print(diff or "Only hidden values changed: box.env.set\n", end="")
+    return True
+
+
 def config_set(args: list[str]) -> None:
     """``config set``: the checked, diffed write ``config ai`` agents use.
 
@@ -599,15 +637,16 @@ def config_set(args: list[str]) -> None:
     The whole resulting file passes the project loader's validation before
     anything is written; no apply, PATH or user directory is touched.
     """
-    import difflib
-    from . import project_config
-    project = global_scope = dry_run = False
+    from . import personal_config, project_config
+    project = personal = global_scope = dry_run = False
     assignments, resets = [], []
     rest = list(args)
     while rest:
         arg = rest.pop(0)
         if arg == "--project":
             project = True
+        elif arg == "--personal":
+            personal = True
         elif arg == "--global":
             global_scope = True
         elif arg == "--dry-run":
@@ -631,7 +670,7 @@ def config_set(args: list[str]) -> None:
                 "'workflow.language=\"English\"'; a value is never a separate argument")
         else:
             die(CONFIG_SET_USAGE)
-    if project == global_scope or not assignments and not resets:
+    if project + personal + global_scope != 1 or not assignments and not resets:
         die(CONFIG_SET_USAGE)
     baseline = effective_config(include_project=False).to_dict() if global_scope else None
     assignments = [(_setting_path(name, baseline), value) for name, value in assignments]
@@ -643,6 +682,19 @@ def config_set(args: list[str]) -> None:
     if global_scope:
         _propose_global(baseline, assignments, resets, dry_run)
         return
+    if personal:
+        _refuse_personal_edit_in_session()
+        root = personal_config.project_root()
+        source = file = personal_config.file_for(root)
+        before = personal_config.load(root)
+        after = project_config.changed(before, assignments, resets)
+        layers = {"baseline": effective_config(include_project=False), "project": project_config.load()}
+        personal_config.validate(after, f"{file} (proposed change; file unchanged)", **layers)
+        if _show_setting_changes(before, after, source, file) and not dry_run:
+            _save_personal(root, before, after, **layers)
+        elif dry_run and before != after:
+            print("Dry run: nothing written")
+        return
     file = project_config.project_path()
     source = project_config.effective_path(file.parent)
     before = project_config.load(source)
@@ -650,14 +702,8 @@ def config_set(args: list[str]) -> None:
     # The refusal is about the proposal; the file on disk was not changed and holds no such value.
     baseline = effective_config(include_project=False)
     project_config.validate(after, f"{file} (proposed change; file unchanged)", baseline=baseline)
-    diff = "".join(difflib.unified_diff(
-        (json.dumps(before, indent=2, ensure_ascii=False) + "\n").splitlines(keepends=True),
-        (json.dumps(after, indent=2, ensure_ascii=False) + "\n").splitlines(keepends=True),
-        f"{source} (current)", f"{file} (proposed)"))
-    if not diff:
-        print(f"No changes: {file}")
+    if not _show_setting_changes(before, after, source, file):
         return
-    print(diff, end="")
     if dry_run:
         print("Dry run: nothing written")
         return
@@ -877,7 +923,7 @@ def config_ai(args: list[str]) -> None:
         die("config ai starts its own agent session; run it in your own host terminal. Inside this session, ask "
             f"the agent to read {MANAGED_SKILLS_SOURCE / CONFIG_AI_SKILL} and follow it")
     _offer_global_proposal()
-    if not args and load_config().agents.default not in CONFIG_AI_AGENTS:
+    if not args and effective_config().agents.default not in CONFIG_AI_AGENTS:
         die(f"Choose an interactive setup agent with agent-box config ai [{'|'.join(CONFIG_AI_AGENTS)}]")
     skill = CONTAINER_LAUNCHER_ROOT / "agent_box/skills" / CONFIG_AI_SKILL
     prompt = f"Read {skill} completely and follow it to configure agent-box for this project with me."
@@ -946,6 +992,30 @@ def config_check() -> None:
           "UserPromptSubmit and Stop hooks if prompted.")
 
 
+def _save_personal(root, before: dict, after: dict, **layers) -> None:
+    from . import personal_config, upgrades
+    personal_config.save(root, after, **layers)
+    print(f"Saved your settings for {root}: {personal_config.file_for(root)}. New launches use them.")
+    if any(before.get(name, {}).get("enabled") != after.get(name, {}).get("enabled") for name in ("tracker", "workflow")):
+        # Their skills and agent profiles are installed on the host, not at launch.
+        for line in upgrades.reconcile(force=True):
+            print(line)
+
+
+def config_personal(*, baseline=None) -> None:
+    from . import config_menu, personal_config, project_config
+    _refuse_personal_edit_in_session()
+    baseline = baseline or load_config()
+    project = project_config.load()
+    root = personal_config.project_root()
+    before = personal_config.load(root)
+    result = config_menu.edit(baseline, project=project, personal=before)
+    if result is None:
+        print("Configuration unchanged.")
+        return
+    _save_personal(root, before, result.personal, baseline=baseline, project=project)
+
+
 def config_interactive(project=False, *, baseline=None) -> None:
     if not project and session_snapshot_only():
         die("refusing to edit the saved configuration: this session cannot manage host settings here; "
@@ -961,6 +1031,9 @@ def config_interactive(project=False, *, baseline=None) -> None:
         result = config_menu.edit(load_config())
     if result is None:
         print("Configuration unchanged.")
+        return
+    if result.open_personal:
+        config_personal(baseline=load_config())
         return
     if result.open_project:
         config_interactive(project=True, baseline=load_config())
@@ -1017,6 +1090,8 @@ def config_command(args: list[str]) -> None:
         config_interactive()
     elif args == ["--project"]:
         config_interactive(project=True)
+    elif args == ["--personal"]:
+        config_personal()
     elif args == ["show"]:
         config_show()
     elif args[:1] == ["describe"] and len(args) <= 2:
@@ -1049,7 +1124,7 @@ def config_command(args: list[str]) -> None:
     elif args == ["apply"]:
         config_apply()
     else:
-        die("expected: agent-box config [--project|show|describe [PATH]|set --project|--global ...|proposal|ai|check|apply]")
+        die("expected: agent-box config [--project|--personal|show|describe [PATH]|set --project|--personal|--global ...|proposal|ai|check|apply]")
 
 
 # -- completion --------------------------------------------------------
@@ -1233,7 +1308,11 @@ def main() -> None:
         # Native hooks use their payload and rendered credentials even in a project with broken configuration.
         notify_command(sys.argv[2:])
         return
-    from . import launch_options, mcode
+    from . import launch_options, mcode, personal_config
+    try:
+        personal_config.leave_session()
+    except AgentBoxError as exc:
+        die(str(exc))
     mcode.restore_account(os.environ)
     try:
         options, args = launch_options.parse(sys.argv[1:])

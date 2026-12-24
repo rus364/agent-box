@@ -267,7 +267,7 @@ class ConfigDescribeTests(unittest.TestCase):
         for output, fields in (self.describe(), self.in_session(config)):
             self.assertEqual([field for field in fields if field.startswith(path)], [path])
             self.assertEqual(fields[path], {
-                "path": path, "type": "object", "project_allowed": False, "default": {},
+                "path": path, "type": "object", "project_allowed": False, "personal_allowed": False, "default": {},
                 "global": "<redacted>", "effective": "<redacted>", "source": "global",
                 "help": config_menu.help_for(STORAGE),
             })

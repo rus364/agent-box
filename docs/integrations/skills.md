@@ -84,11 +84,13 @@ project's k3s cluster, what nested Podman cannot do, and mistakes that the
 tools do not report. They are not tutorials.
 
 Each follows the tool that brings it. It is installed when the tool is on in
-the global settings and removed when they turn it off. A tool enabled
+the global settings or in your [personal settings](../configuration.md#personal-project-settings)
+for any project, and removed when no settings enable the tool. A tool enabled
 only in a repository's `.agent-box.json` installs nothing, because a checkout
 must not change your home. A fresh installation installs no skills until you
 first save your settings in `agent-box config`. The skills also reach host
-sessions, which share the same tree. Turn off **Host → Tool skills** (`host.tool_skills`) to remove them all.
+sessions, which share the same tree. Turn off **Host → Tool skills**
+(`host.tool_skills`) to remove them all.
 
 The texts are our own. On 2026-12-24 we compared public skills for the same
 tools and kept only points that we could check against the tools:
