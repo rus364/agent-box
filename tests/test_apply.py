@@ -1861,7 +1861,7 @@ class ApplyConfigTests(unittest.TestCase):
             ("workflow.merge_mode", ""),
             ("agents.default", "private-marker"),
             ("host.personal_browser.browser", "private-marker"),
-            ("host.personal_browser.profile", "Profiles/private-marker"),
+            ("host.personal_browser.profiles", ["Profiles/private-marker"]),
             ("host.notifications", {"telegram_control": True, "telegram_user_id": "@private-marker"}),
             ("host.notifications", {"telegram_control": True, "telegram_user_id": "7", "telegram_chat_id": "@private-marker"}),
             ("tracker.provider", "private-marker"),
