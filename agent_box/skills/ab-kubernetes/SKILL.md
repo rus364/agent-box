@@ -17,10 +17,11 @@ Before the first command that changes anything, and again after switching kubeco
 
 ## Get a locally built image into the project cluster
 
-The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one: if `KUBECONFIG` was set by hand or came from the user's shell, the context name `agent-box` proves nothing, so stop and ask. This needs Podman (tool group `podman`):
+The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one. The first line stops when `KUBECONFIG` is not the file agent-box made for this project; then ask the user. This needs Podman (tool group `podman`):
 
 ```bash
-command -v podman && : "${KUBECONFIG:?no project cluster}" &&
+case "$KUBECONFIG" in "$HOME/.kube/k3s.yaml"|*/k3s/kubeconfig) ;; *) echo "not the project cluster"; false ;; esac &&
+command -v podman &&
 kubectl --context agent-box apply -f - <<'Y'
 apiVersion: v1
 kind: Pod

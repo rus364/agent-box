@@ -5860,6 +5860,9 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     wanted = managed_skills(shared)
     # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
     sync_managed_skills(shared, remove=retire)
+    if not session and not saved.host.tool_skills:
+        for name in TOOL_SKILLS:  # No project's settings can turn this switch back on.
+            remove_managed_skill(name)
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 

@@ -88,9 +88,9 @@ the global settings or in your [personal settings](../configuration.md#personal-
 for any project, and removed when no settings enable the tool. A tool enabled
 only in a repository's `.agent-box.json` installs nothing, because a checkout
 must not change your home. A fresh installation installs no skills until you
-first save your settings in `agent-box config`. The skills also reach host
-sessions, which share the same tree. Turn off **Host → Tool skills**
-(`host.tool_skills`) to remove them all.
+first save your settings in `agent-box config` or run `agent-box config apply`.
+The skills also reach host sessions, which share the same tree. Turn off
+**Host → Tool skills** (`host.tool_skills`) to remove them all.
 
 The texts are our own. On 2026-12-24 we compared public skills for the same
 tools and kept only points that we could check against the tools:

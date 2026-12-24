@@ -638,8 +638,14 @@ class PersonalConfigTests(unittest.TestCase):
                 self.assertEqual(applied(effective_config(), session=True), {"ab-yandex-cloud", "ab-kubernetes"})
             self.save({}, self.second)
             self.assertEqual(applied(), {"ab-kubernetes"})
-            saved.host.tool_skills = False
-            self.assertEqual(applied(), set())
+            for damaged in (False, True):
+                with self.subTest(damaged=damaged):
+                    saved.host.tool_skills = True
+                    self.assertEqual(applied(), {"ab-kubernetes"})
+                    if damaged:  # No project's file can turn the switch back on, so an unreadable one changes nothing.
+                        personal_config.file_for(self.second).write_text("{")
+                    saved.host.tool_skills = False
+                    self.assertEqual(applied(), set())
 
     def test_saving_a_tool_installs_its_skill_at_once(self):
         """Launches do not install skills, so a saved choice would otherwise wait for an unrelated `config apply`."""

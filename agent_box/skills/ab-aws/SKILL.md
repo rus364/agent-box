@@ -7,7 +7,7 @@ description: Use AWS CLI v2 from agent-box with the forwarded profiles. Use for 
 
 ## Know whose account it is
 
-- List profiles with `aws configure list-profiles`. Only the profiles the owner forwarded exist in a box, and there may be no `default`: pass `--profile NAME` in every command.
+- List profiles with `aws configure list-profiles`. A box has only the profiles the owner forwarded and the source profiles they depend on, and there may be no `default`: ask which one to use if the task does not say, and pass `--profile NAME` in every command.
 - Before the first change, run `aws sts get-caller-identity --profile NAME` and check the region with `aws configure get region --profile NAME`. State the account and region in your report.
 - A forwarded profile carries the whole account's rights. Read freely; create, change or delete only what the user asked for. Say what costs money before creating it.
 - On `ExpiredToken` or an SSO error, ask the user to sign in on the host and launch agent-box again. A login made in the box is lost at the next launch. Never ask for keys, and never print `~/.aws` or temporary credentials.
