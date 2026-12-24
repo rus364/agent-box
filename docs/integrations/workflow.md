@@ -989,6 +989,18 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   by the size of the fix instead of the whole diff. The same triggers apply,
   except `max_files`: a fix and its test should not need a round for being two
   files. A fix that triggers nothing is *accepted by the delta threshold* — enough to finish, never a PASS.
+- **Dismissing a finding.** With incremental review enabled and Final review
+  off, set `workflow.review.dismiss` to `LOW` or `MEDIUM` to let the
+  coordinator dismiss a finding that the code contradicts, that lies outside
+  the task or that the task records as an accepted limit. Run `agent-box
+  workflow review-dismiss TASK --finding N --reason TEXT [--round=ROUND]`
+  using `numbered_findings` from the latest applied `NEEDS_WORK` result. A
+  repeated dismissal replaces its reason. The task journal, `workflow inspect`
+  and the next review assignment show the reasons. While the setting allows
+  the dismissed severity, incremental review evaluates the remaining findings
+  and can accept the reviewed head with an empty delta. `always` and the
+  review label still trigger review. HIGH and CRITICAL require another
+  reviewer round or your explicit approval. Dismissal records no PASS.
 - **Your approval.** Instead of a required review you may accept the current
   head yourself: `agent-box workflow approve TASK --reason TEXT`. It needs
   successful validation and can carry over a proven base move.
@@ -1002,7 +1014,7 @@ With `workflow.review.github_provider` set to `codex` or `claude` in GitHub
 merge mode, the parent's review defaults to its pull request. Before the
 opening round, `finish` asks only for validation. `ab-pr` opens the pull request, and
 `workflow review PARENT` posts one `@codex review` or `@claude review` comment
-for the exact head, with the task descriptions and any brief. Include the bot,
+for the exact head, with the task descriptions, any brief and dismissal reasons. Include the bot,
 GitHub and everyone who can read the PR in the
 [approval scope](#delegation-approvals). Later runs read the bot's answer back into
 the same budget. `workflow review PARENT --managed` runs configured local reviewer
@@ -1412,6 +1424,7 @@ for a subtask that just finished.
 | `workflow.review.sensitive_paths`, `ignored_paths` | — | Globs that always trigger or never count |
 | `workflow.review.max_rounds` | 3 | Verdicts per task |
 | `workflow.review.incremental` | `off` | Judge small follow-up fixes by their delta |
+| `workflow.review.dismiss` | `off` | `off`, `LOW` or `MEDIUM`. Highest severity the coordinator can dismiss with a reason |
 | `workflow.review.final_review` | off | Require a PASS from the globally selected final reviewer |
 | `workflow.review.final_reviewer` | — | Candidate selected in the global review model list |
 | `workflow.review.other_vendor_first` | off | Prefer reviewers of another vendor |

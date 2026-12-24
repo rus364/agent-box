@@ -97,6 +97,14 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(project_config.apply(self.config, data).workflow.scout.limit, 2)
         self.assertEqual(self.config.workflow.scout.limit, 3)
 
+    def test_project_can_override_dismissal_alongside_incremental_review(self):
+        """A bound project can set both review thresholds independently of the global defaults."""
+        data = {"workflow": {"review": {"incremental": "LOW", "dismiss": "MEDIUM"}}}
+        project_config.validate(data, self.path)
+        review = project_config.apply(self.config, data).workflow.review
+        self.assertEqual((review.incremental, review.dismiss), ("LOW", "MEDIUM"))
+        self.assertEqual(self.config.workflow.review.dismiss, "off")
+
     def test_project_parallel_tasks_override_leaves_the_global_number(self):
         """A repository whose tasks often conflict may ask for less parallel work than the host default."""
         data = {'workflow': {'parallel_tasks': 1}}

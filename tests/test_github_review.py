@@ -431,6 +431,31 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(result["verdict"], "NEEDS_WORK")
         self.assertEqual(result["findings"], {"CRITICAL": 1})
 
+    def test_cloud_dismissal_releases_the_head_and_supplies_the_next_request(self):
+        """An applied bot result can be accepted by the threshold and its next request carries the reason."""
+        settings = self.config.workflow.review
+        settings.policy, settings.max_files = "auto", 1
+        settings.dismiss, settings.incremental = "MEDIUM", "LOW"
+        self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_NEEDS_WORK.replace("[CRITICAL]", "[MEDIUM]"))
+        result = self.review()
+        reason = "The passwd-derived path has no environment fallback."
+        with patch("agent_box.github_workflow.completed_pr_fork", return_value=None):
+            dismissed = self.dispatch(["review-dismiss", "7", "--finding", "1", "--reason", reason])
+        self.assertFalse(dismissed["review_required"])
+        self.assertEqual(dismissed["round"], result["round"])
+        self.assertIn("accepted by the delta threshold", self.review()["outcome"])
+        self.assertIsNone(self.published())
+        self.commit_action(self.action.read_text() + "# revisit workflow\n")
+        self.review("--whole-diff")
+        body = self.published()
+        self.assertIn(reason, body)
+        self.assertIn(result["round"], body)
+        self.comments.append({**self.request_comment(), "body": body})
+        self.answer(CLAUDE_PASS)
+        self.assertEqual(self.review()["verdict"], "PASS")
+
     def test_codex_priorities_become_findings_of_the_commit_they_annotate(self):
         """Codex answers in its own form: a review of the commit, with priorities inline."""
         self.config.workflow.review.github_provider = "codex"
@@ -447,6 +472,9 @@ class CloudReviewTests(LandingCase):
         result = self.review()
         self.assertEqual(result["verdict"], "NEEDS_WORK")
         self.assertEqual(result["findings"], {"HIGH": 1})
+        [numbered] = result["numbered_findings"]
+        self.assertEqual((numbered["number"], numbered["location"]), (1, "agent_box/paths.py:37"))
+        self.assertIn("Restore the passwd-derived host home", numbered["text"])
         text = Path(result["result_path"]).read_text()
         self.assertIn("[HIGH] agent_box/paths.py:37", text)
         self.assertIn("Restore the passwd-derived host home", text)

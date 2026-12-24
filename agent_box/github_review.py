@@ -206,7 +206,7 @@ def codex_findings(root, repo, number, head, since):
             continue
         line = comment.get("line") or comment.get("original_line")
         location = f"{comment['path']}:{line}" if line else None
-        findings.append({"severity": CODEX_SEVERITY[priority[1]], "location": location})
+        findings.append({"severity": CODEX_SEVERITY[priority[1]], "location": location, "text": comment["body"]})
         text.append(f"- [{CODEX_SEVERITY[priority[1]]}] {location or comment['path']} —\n\n{comment['body']}")
     return findings, text
 
@@ -383,7 +383,7 @@ def pending_round(root, task, state, fingerprint, provider):
 
 
 def review(root, binding, adapter, config, task, parent, tasks, base, fingerprint, identity,
-           brief, review_context, *, whole_diff=False, retry):
+           brief, review_context, *, whole_diff=False, retry, dismissal_note=""):
     """Publish one request per head, then read that head's verdict back.
 
     A timeout returns control to the coordinator, which knows the user's
@@ -435,7 +435,7 @@ def review(root, binding, adapter, config, task, parent, tasks, base, fingerprin
             return {**review_result(root, binding, adapter, task, config, saved["review"]["round"]),
                     "outcome": "this head already has a recorded verdict; no request published, no round started"}
         return _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity,
-                      brief, review_context, repo, number, pr, head, base_head, settings, whole_diff, retry)
+                      brief, review_context, repo, number, pr, head, base_head, settings, whole_diff, retry, dismissal_note)
 
 
 def post_comment(root, repo, number, body):
@@ -448,12 +448,13 @@ def post_comment(root, repo, number, body):
 
 
 def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, identity, brief,
-           review_context, repo, number, pr, head, base_head, settings, whole_diff, retry):
+           review_context, repo, number, pr, head, base_head, settings, whole_diff, retry, dismissal_note):
     """Open or continue the one round this scope's published request belongs to."""
     from .github_workflow import GitHubRefusal, fork_mismatch, pr_fork
     from .workflow import (REVIEW_FAILURE_LIMIT, bind_delegation_input, end_unanswered_review, evidence,
                            final_review_status, read_review_budget, read_review_state, reserve_review_repair,
-                           review_descriptions, review_descriptor, review_evidence_path, review_result, review_update_lock,
+                           review_descriptions, review_descriptor, review_dismissal_note, review_evidence_path,
+                           review_result, review_update_lock,
                            save_review_state, start_review, store_review_result, unanswered_review_state)
 
     comments = paginate(root, repo, f"issues/{number}/comments?per_page=100")
@@ -487,6 +488,10 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
     with review_update_lock(root, task):
         state = read_review_state(root, binding, task)
         descriptor = pending_round(root, task, state, fingerprint, provider)
+        if dismissal_note != review_dismissal_note(state, evidence(root, task, fingerprint).get("review_round")):
+            raise AgentBoxError("Review dismissals changed before launch. Inspect the task and retry")
+    if dismissal_note:
+        review_context += "\n\nVerify the coordinator's prior dismissal reasons against the code.\n\n" + dismissal_note
     # A request already in the thread is this round's only when its text is one of
     # ours; anything else is a stranger's question, and this run publishes its own.
     published = published_requests(root, task, provider, head, base_head)

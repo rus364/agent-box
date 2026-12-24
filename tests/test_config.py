@@ -151,6 +151,21 @@ class SectionedSchemaTests(unittest.TestCase):
 
 
 class RoundTripTests(unittest.TestCase):
+    def test_review_dismissal_round_trips_only_supported_severities(self):
+        """Review dismissal is opt-in and rejects values that could silently widen or disable it."""
+        config = Config()
+        self.assertEqual(config.workflow.review.dismiss, "off")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for level in ("LOW", "MEDIUM"):
+                config.workflow.review.dismiss = level
+                save_config(config, path)
+                self.assertEqual(load_config(path).workflow.review.dismiss, level)
+        for invalid in ("low", "HIGH", "CRITICAL", "", False, None):
+            with self.subTest(invalid=invalid):
+                config = Config.from_dict({"workflow": {"review": {"dismiss": invalid}}})
+                self.assertTrue(any("workflow.review.dismiss" in error for error in config.workflow.validate()))
+
     def test_default_global_file_is_sparse_and_reconstructs_all_program_defaults(self):
         """Saving defaults must leave later program defaults free to take effect."""
         with tempfile.TemporaryDirectory() as tmp:
