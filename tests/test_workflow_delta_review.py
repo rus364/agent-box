@@ -4,6 +4,7 @@ import shlex
 import subprocess
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent_box import git_workflow as gw
@@ -347,6 +348,59 @@ class DeltaReviewTests(WorkflowCase):
         self.native_result(findings)
         self.commit("change.py", 41)
         self.assertNotIn("focused", self.native_round())
+
+    def test_many_rounds_of_another_task_preserve_readable_findings_and_focused_reuse(self):
+        """A busy task cannot evict a quiet task's findings and force a full review of its fix."""
+        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits"
+        source = self.reviewed(findings)
+        other = SimpleNamespace(id="2")
+        identity = {"binding": workflow.review_binding(BINDING), "task": other.id,
+                    "repository": workflow.repository_family_key(self.root)}
+        for number in range(workflow.review_results.MAX_FILES + 1):
+            descriptor = {**identity, "delegation": f"busy-{number}"}
+            workflow.store_review_result(self.root, BINDING, other, descriptor, {}, "native")
+
+        saved = self.run_workflow("review-result", "1")
+        self.assertEqual(saved["round"], source)
+        self.assertIn("Check limits", Path(saved["result_path"]).read_text())
+        self.commit("change.py", 1)
+        self.assertEqual(self.native_round()["focused"]["whole_round"], source)
+
+    def test_many_focused_rounds_preserve_the_whole_diff_round_on_disk_and_in_the_index(self):
+        """Each fix still uses the original comparison after intermediate rounds fill the task history."""
+        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits"
+        self.config.workflow.review.max_rounds = 5
+        with patch.object(workflow.review_results, "MAX_FILES", 3):
+            whole = self.reviewed(findings)
+            for _ in range(3):
+                self.commit("change.py", 1)
+                self.assertEqual(self.native_round()["focused"]["whole_round"], whole)
+                self.native_result(findings)
+            records = workflow.read_review_state(self.root, BINDING, self.task)["results"]
+            self.assertEqual((len(records), records[0]["round"]), (3, whole))
+            self.assertEqual(self.run_workflow("review-result", "1", "--round=" + whole)["round"], whole)
+            self.commit("change.py", 1)
+            self.assertEqual(self.native_round()["focused"]["whole_round"], whole)
+
+    def test_missing_indexed_receipt_explains_lookup_and_whole_diff_fallback(self):
+        """Missing findings name the reason and a recovery command before the next full review."""
+        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits"
+        whole = self.reviewed(findings)
+        self.commit("change.py", 1)
+        self.assertEqual(self.native_round()["focused"]["whole_round"], whole)
+        focused = self.native_result(findings)
+        path = self.run_workflow("review-result", "1", "--round=" + whole)["result_path"]
+        Path(path).unlink()
+
+        error = r"Review result is missing .*workflow review 1 --whole-diff"
+        with self.assertRaisesRegex(AgentBoxError, error):
+            self.run_workflow("review-result", "1", "--round=" + whole)
+        self.assertEqual(self.run_workflow("review-result", "1")["round"], focused["round"])
+        self.commit("change.py", 1)
+        opened = self.native_round()
+        self.assertNotIn("focused", opened)
+        self.assertRegex(opened["carry_reason"], error)
+        self.assertIn(whole, opened["carry_reason"])
 
     def test_new_production_path_or_inconclusive_result_restores_whole_review(self):
         """A patch outside the original task or without actionable findings needs a fresh assessment."""

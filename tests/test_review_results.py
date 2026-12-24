@@ -185,7 +185,8 @@ class ReviewResultTests(unittest.TestCase):
                 if damage != "missing":
                     path.write_bytes(raw + (b" " if damage == "modified" else b""))
                     path.chmod(0o400)
-                with self.assertRaisesRegex(AgentBoxError, "missing|modified"):
+                reason = "is missing" if damage == "missing" else "was replaced or modified"
+                with self.assertRaisesRegex(AgentBoxError, fr"{reason}.*workflow review 1 --whole-diff"):
                     self.retry(result)
                 self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
 
@@ -252,11 +253,18 @@ class ReviewResultTests(unittest.TestCase):
         self.assertTrue(Path(result["result_path"]).exists())
         self.assertNotIn("review", workflow.read_evidence(self.root, self.task))
 
-    def test_retention_is_bounded_and_never_deletes_unowned_files(self):
-        """Expiry and count limits prune only marked private files, never links or foreign files."""
+    def save_receipt(self, task, round_id, *, binding=None, **data):
+        descriptor = {"binding": binding or workflow.review_binding(BINDING), "task": task, "delegation": round_id}
+        receipt = review_results.save(workflow.WORKFLOW_STATE, self.root, {"descriptor": descriptor, **data})
+        return review_results.read(workflow.WORKFLOW_STATE, self.root, receipt)[1]
+
+    def test_count_limit_is_per_bound_task_and_prunes_only_owned_files(self):
+        """New rounds can replace a task's history without deleting another task's newest receipt."""
         with patch.object(workflow, "run", return_value=self.response()):
             result = self.review()
         path = Path(result["result_path"])
+        other_task = self.save_receipt("2", "another-task")
+        other_project = self.save_receipt("1", "another-project", binding=["provider", "server", "other", False])
         unowned = path.parent / ("f" * 64 + ".json")
         unowned.write_text("not ours")
         target = Path(self.directory.name) / "user-owned"
@@ -268,10 +276,40 @@ class ReviewResultTests(unittest.TestCase):
             newer = self.review()
         self.assertFalse(path.exists())
         self.assertTrue(Path(newer["result_path"]).exists())
+        self.assertTrue(other_task.exists())
+        self.assertTrue(other_project.exists())
         self.assertEqual(unowned.read_text(), "not ours")
         self.assertTrue(link.is_symlink())
         self.assertEqual(target.read_text(), "keep")
         self.assertEqual(os.stat(newer["result_path"]).st_mode & 0o777, 0o400)
+
+    def test_family_byte_limit_removes_old_unprotected_receipts_first(self):
+        """A quiet task's result survives newer history until protected receipts alone exceed the cap."""
+        payload = "x" * 1024
+        quiet = self.save_receipt("1", "quiet", payload=payload)
+        oldest_history = self.save_receipt("2", "older", payload=payload)
+        recent_history = self.save_receipt("2", "recent", payload=payload)
+        latest = self.save_receipt("2", "newest", payload=payload)
+
+        def size():
+            return sum(path.stat().st_size for path in quiet.parent.iterdir() if path.is_file())
+
+        byte_limit = size() + 64
+        with patch.object(review_results, "MAX_TOTAL_BYTES", byte_limit):
+            other = self.save_receipt("3", "other", payload=payload)
+        self.assertLessEqual(size(), byte_limit)
+        self.assertFalse(oldest_history.exists())
+        self.assertFalse(oldest_history.with_suffix(".seal").exists())
+        self.assertTrue(all(path.exists() for path in (quiet, recent_history, latest, other)))
+
+        byte_limit = sum(path.stat().st_size for path in (other, other.with_suffix(".seal"))) * 2 + 64
+        with patch.object(review_results, "MAX_TOTAL_BYTES", byte_limit):
+            newest = self.save_receipt("4", "another", payload=payload)
+        self.assertLessEqual(size(), byte_limit)
+        self.assertTrue(other.exists())
+        self.assertTrue(newest.exists())
+        self.assertFalse(quiet.exists())
+        self.assertFalse(latest.exists())
 
     def test_raw_stream_retention_keeps_twenty_recent_runs_inside_workflow_state(self):
         """A task that never reaches Done cannot grow stream storage without bound or write through links."""
@@ -393,7 +431,7 @@ class ReviewResultTests(unittest.TestCase):
         result = self.native()
         self.assertEqual(result["review_budget"]["used"], 1)
         with patch.object(review_results.time, "time", return_value=10**12):
-            with self.assertRaisesRegex(AgentBoxError, "expired"):
+            with self.assertRaisesRegex(AgentBoxError, "expired after 7 days.*workflow review 1 --whole-diff"):
                 self.retry(result)
 
     def test_dirty_tree_blocks_only_application_and_can_reconcile_the_same_round(self):
