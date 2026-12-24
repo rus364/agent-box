@@ -170,8 +170,9 @@ Who implements parallel tasks depends on the worker settings:
 | any | none | The coordinator implements them all |
 
 With delegation off, inspect keeps `mode: self` and shows the worker route
-under `execution.worker.parallel`. The coordinator chooses which task to keep.
-`begin` and inspecting an independent task repeat this advice under `parallel`.
+under `execution.worker.parallel`. With the limit at 1 or without models for
+the task's tier, there is no such route and `workflow delegate` refuses. The coordinator chooses which task to keep.
+`begin` and inspecting a task without a parent repeat this advice under `parallel`.
 Inspecting a parent and finishing a subtask report `parallel`: the limit and,
 within that task tree, subtasks in progress and subtasks that can start now.
 Ready subtasks that already have a branch are listed as `can_resume`;
@@ -1385,7 +1386,7 @@ for a subtask that just finished.
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
 | `workflow.delegation_grant` | off | Maintain the [standing delegation grant](#delegation-approvals) in personal Codex, Claude Code and Freehand instructions for all projects (global only) |
 | `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
-| `workflow.parallel_tasks` | 3 | Tasks a coordinator works on at once with worktrees on, 1 through 16; advice, never a refusal |
+| `workflow.parallel_tasks` | 3 | Tasks a coordinator works on at once with worktrees on, 1 through 16; advice, never a refusal to start more. A limit above 1 also allows workers beside a coordinator with delegation off |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Back up task branches during validation, subtask finish and pause. Publish the accepted base on local landing |
 | `workflow.cleanup_local_branches`, `cleanup_remote_branches` | off | Delete integrated task branches |

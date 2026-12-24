@@ -324,7 +324,8 @@ def parallel_implementers(settings):
     if not (models or settings.use_tiers and any(settings.worker.tiers.values())):
         return "No worker Models are configured, so implement them yourself"
     if delegation_off(settings, "worker", path):
-        return "Implement one yourself and delegate the others by each task's execution.worker.parallel"
+        return ("Implement one yourself and delegate the others whose workflow inspect shows execution.worker.parallel; "
+                "any other task is yours too")
     return "Implement each by its execution.worker route"
 
 
@@ -334,7 +335,8 @@ def parallel_advice(config):
     if not config.workflow.worktrees or limit < 2:
         return None
     return {"limit": limit, "next_step": (
-        f"While fewer than {limit} tasks are in progress across all your work, start other unblocked tasks the user "
+        f"While fewer than {limit} tasks are in progress across all your work, not counting tasks that wait for "
+        "their own subtasks, start other unblocked tasks the user "
         f"requested with agent-box workflow begin ID --worktree. {parallel_implementers(config.workflow)}. "
         "Continue another task while one waits for validation, review or a worker")}
 
@@ -2214,8 +2216,9 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
     result["warnings"] = model_warnings(config)
     if config.workflow.worktrees and task.children:
         result["parallel"] = parallel_work(root, binding, config, adapter, task.id, tasks)
-    elif task.id == parent.id and task.state != "Done" and (advice := parallel_advice(config)):
-        result["parallel"] = advice
+    if task.id == parent.id and task.state != "Done" and (advice := parallel_advice(config)):
+        # A parent with nothing left to start below it still waits for its own validation and review.
+        result["parallel"] = {**advice, **result.get("parallel", {})}
     if advisory:
         result["warnings"].append(advisory)
     if change and not task_base_blocks(config, task, parent):
