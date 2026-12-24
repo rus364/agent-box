@@ -107,9 +107,10 @@ files are not mounted:
 - Creating task worktrees and updating a branch checked out in the main checkout
   need that checkout's files.
 
-Git in a box never prunes worktrees during automatic maintenance, because it
-cannot see the other checkouts. An explicit `git worktree prune` there would
-still unregister them; run it on the host.
+Git in a box does not prune worktrees during automatic maintenance, because it
+cannot see the other checkouts. A `gc.worktreePruneExpire` set in the repository
+itself still applies, and an explicit `git worktree prune` there would also
+unregister them; run it on the host.
 
 For settings and branches of the main checkout, use a host session or mount the
 whole checkout with `--mount /path/to/main`.
