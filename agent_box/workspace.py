@@ -12,9 +12,11 @@ what the user sees on the host.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 from .errors import AgentBoxError
+from .git_workflow import _linked_worktree_gitdirs
 from .paths import expand_user
 from .repo_binding import repository_root
 
@@ -65,3 +67,29 @@ def resolve_workspace(cwd: Path | None = None, override: str = "") -> Workspace:
     except AgentBoxError:
         root = pwd
     return Workspace(root, pwd)
+
+
+def linked_common_directory(root: Path) -> Path | None:
+    """The shared Git directory outside a linked worktree at ``root``, or None.
+
+    A ``.git`` file is project content and can name any directory, so only an
+    administrative entry that points back to this checkout counts. The files are
+    read directly: inherited ``GIT_*`` variables must not choose what a box
+    mounts. Anything else is left for Git inside the box to report.
+    """
+    marker = root / ".git"
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return None
+        pointer = os.fsdecode(marker.read_bytes()).rstrip("\r\n")
+        if not pointer.startswith("gitdir: "):
+            return None
+        entry = (root / pointer.removeprefix("gitdir: ")).resolve(strict=True)
+        common = entry.parent.parent
+        # Git follows commondir, so mounting any other directory would not help it.
+        shared = os.fsdecode((entry / "commondir").read_bytes()).rstrip("\r\n")
+        if (entry / shared).resolve() == common and (root, entry) in _linked_worktree_gitdirs(common):
+            return common
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None

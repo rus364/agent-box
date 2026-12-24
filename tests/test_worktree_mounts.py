@@ -1,0 +1,152 @@
+"""The repository a box needs when it opens from a linked worktree."""
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agent_box import paths, runtime
+from agent_box.config import Config
+from agent_box.errors import AgentBoxError
+from agent_box.mounts import MountSpec
+from agent_box.workspace import resolve_workspace
+from test_runtime import IsolatedRuntimeTest
+
+
+class LinkedWorktreeMountTests(IsolatedRuntimeTest):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("agent_tree_mounts", "tracker_mounts"):
+            self.enterContext(mock.patch.object(runtime, name, return_value=[]))
+
+    def git(self, *args, cwd):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       cwd=cwd, env=env, check=True, capture_output=True)
+
+    def repository(self, name="main", *, bare=False):
+        main = self.root / name
+        main.mkdir()
+        self.git("init", "-q", cwd=main)
+        self.git("commit", "-q", "--allow-empty", "-m", "base", cwd=main)
+        if not bare:
+            return main, main / ".git"
+        shared = self.root / f"{name}.git"
+        self.git("clone", "-q", "--bare", str(main), str(shared), cwd=self.root)
+        return shared, shared
+
+    def worktree(self, main, path, branch="task"):
+        self.git("worktree", "add", "-q", "-b", branch, str(path), cwd=main)
+        return path
+
+    def binds(self, cwd, *extra):
+        """The box's mounts inside this test's directory, as ``{destination: read_only}``."""
+        binds = runtime.workspace_binds(resolve_workspace(cwd), list(extra), runtime.PACKAGE_ROOT, Config())
+        self.assertTrue(all(src == dst for dst, (src, _) in binds.items() if dst.is_relative_to(self.root)), binds)
+        return {dst: read_only for dst, (_, read_only) in binds.items() if dst.is_relative_to(self.root)}
+
+    def test_linked_worktree_gets_only_the_common_git_directory(self):
+        """Without it Git and settings discovery fail; the other checkout's files must stay outside the box."""
+        for name, bare, location in (("managed", False, "managed/.agent-box/worktrees/1-task"),
+                                     ("sibling", False, "sibling-task"), ("bare", True, "bare-task")):
+            with self.subTest(name=name):
+                main, common = self.repository(name, bare=bare)
+                worktree = self.worktree(main, self.root / location)
+                (worktree / "sub").mkdir()
+                for cwd in (worktree, worktree / "sub"):
+                    self.assertEqual(self.binds(cwd), {worktree: False, common: False})
+
+    def test_relative_worktree_links_are_followed(self):
+        """Git can record both directions as relative paths, which still name the same repository."""
+        main, common = self.repository()
+        worktree = self.worktree(main, self.root / "linked")
+        (worktree / ".git").write_text("gitdir: ../main/.git/worktrees/linked\n")
+        (common / "worktrees/linked/gitdir").write_text("../../../../linked/.git\n")
+        self.assertEqual(self.binds(worktree), {worktree: False, common: False})
+
+    def test_inherited_git_variables_do_not_choose_the_mount(self):
+        """A launching shell's GIT_DIR must not put another repository into the box."""
+        main, common = self.repository()
+        other, other_common = self.repository("other")
+        worktree = self.worktree(main, self.root / "linked")
+        workspace = resolve_workspace(worktree)
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other_common), "GIT_COMMON_DIR": str(other_common)}):
+            binds = runtime.workspace_binds(workspace, [], runtime.PACKAGE_ROOT, Config())
+        self.assertIn(common, binds)
+        self.assertNotIn(other_common, binds)
+
+    def test_present_mounts_stay_when_the_metadata_is_already_reachable(self):
+        """A second or wider mount would change the box, or override the access the user chose."""
+        main, common = self.repository()
+        self.assertEqual(self.binds(main), {main: False})
+
+        inside = self.worktree(main, main / "nested", "nested")
+        self.assertEqual(self.binds(inside, MountSpec(main, False)), {main: False})
+
+        linked = self.worktree(main, self.root / "linked")
+        for target in (common, main):
+            for read_only in (False, True):
+                with self.subTest(target=target.name, read_only=read_only):
+                    self.assertEqual(self.binds(linked, MountSpec(target, read_only)),
+                                     {linked: False, target: read_only})
+
+    def test_metadata_inside_a_shared_agent_home_adds_no_mount(self):
+        """The agent home already carries it, so a second bind would only change the box."""
+        runtime.CODEX_HOME.mkdir(parents=True)
+        main = runtime.CODEX_HOME.resolve() / "repository"
+        main.mkdir()
+        self.git("init", "-q", cwd=main)
+        self.git("commit", "-q", "--allow-empty", "-m", "base", cwd=main)
+        linked = self.worktree(main, self.root / "linked")
+        with mock.patch.object(runtime, "CODEX_HOME", runtime.CODEX_HOME.resolve()):
+            binds = runtime.workspace_binds(resolve_workspace(linked), [], runtime.PACKAGE_ROOT, Config())
+        self.assertNotIn(main / ".git", binds)
+
+    def test_unverified_git_file_adds_no_mount_and_does_not_stop_the_launch(self):
+        """A .git file is project content: without the back-pointer it could mount any directory."""
+        main, common = self.repository()
+        worktree = self.worktree(main, self.root / "linked")
+        admin = common / "worktrees/linked"
+        foreign = self.root / "foreign"
+        (foreign / "worktrees/entry").mkdir(parents=True)
+        (foreign / "worktrees/entry/commondir").write_text("../..\n")
+        copied = self.root / "copied"
+        copied.mkdir()
+
+        cases = {
+            "a copy of another checkout's file": (copied, (worktree / ".git").read_text()),
+            "a directory without a back-pointer": (copied, f"gitdir: {foreign / 'worktrees/entry'}\n"),
+            "a directory that is not an entry": (copied, f"gitdir: {foreign}\n"),
+            "a missing target": (copied, f"gitdir: {self.root / 'gone/worktrees/entry'}\n"),
+            "no pointer": (copied, "not a Git file\n"),
+            "binary content": (copied, b"gitdir: \0\xff\n"),
+        }
+        for name, (checkout, content) in cases.items():
+            with self.subTest(name):
+                (checkout / ".git").write_bytes(content.encode() if isinstance(content, str) else content)
+                self.assertEqual(self.binds(checkout), {checkout: False})
+
+        for name, commondir in (("no commondir", None), ("commondir elsewhere", f"{foreign}\n")):
+            with self.subTest(name):
+                (admin / "commondir").unlink()
+                if commondir is not None:
+                    (admin / "commondir").write_text(commondir)
+                self.assertEqual(self.binds(worktree), {worktree: False})
+                (admin / "commondir").write_text("../..\n")
+        self.assertEqual(self.binds(worktree), {worktree: False, common: False})
+
+    def test_private_host_state_still_refuses_the_added_mount(self):
+        """An automatic mount must not be a way around the checks on explicit ones."""
+        main, common = self.repository()
+        worktree = self.worktree(main, self.root / "linked")
+        with mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", common / "private"):
+            binds = runtime.workspace_binds(resolve_workspace(worktree), [], runtime.PACKAGE_ROOT, Config())
+            with self.assertRaisesRegex(AgentBoxError, "overlaps private host state"):
+                runtime.protect_mounts(binds)
+
+
+if __name__ == "__main__":
+    unittest.main()

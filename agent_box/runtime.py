@@ -101,7 +101,7 @@ from .paths import (
 )
 from .sessions import (DESKTOP_RECOVERY_AGENTS, SESSION_ENV, desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
                        shell_status, tmux_argv, tmux_session_exists, tmux_sessions)
-from .workspace import Workspace, resolve_workspace
+from .workspace import Workspace, linked_common_directory, resolve_workspace
 
 IMAGE = os.environ.get("AGENT_BOX_IMAGE", "localhost/agent-box:latest")
 CHATGPT_DESKTOP_RESOURCES = "/usr/lib/chatgpt/resources/"
@@ -1713,7 +1713,15 @@ def workspace_binds(
     # the documented way to expose sibling repos); plan_mounts collapses
     # that deterministically instead of issuing two overlapping podman
     # --mount flags for the same tree.
-    project_mounts = plan_mounts([MountSpec(workspace.host_root, False, "project root"), *extra_mounts])
+    requested = [MountSpec(workspace.host_root, False, "project root"), *extra_mounts]
+    # A linked worktree keeps its repository elsewhere; neither Git nor settings
+    # discovery works without it. It is writable like the project, as in a box of
+    # the main checkout. A mount that already covers it keeps its access mode.
+    common = linked_common_directory(workspace.host_root)
+    if common and not any(common.is_relative_to(path)
+                          for path in (*(mount.path for mount in requested), CODEX_HOME, CLAUDE_HOME)):
+        requested.append(MountSpec(common, False, "Git metadata"))
+    project_mounts = plan_mounts(requested)
     for mount in project_mounts:
         if freehand.overlaps(mount.path, paths.FREEHAND_HOME):
             raise AgentBoxError("A workspace mount overlaps the Freehand home. Choose a narrower project or mount.")

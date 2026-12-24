@@ -14,7 +14,8 @@ The workspace root is chosen simply:
    tree.
 
 The box sees that root at the same absolute path as the host, plus explicit
-`--mount` paths, the host-backed agent state (`~/.claude`, `~/.codex`, the
+`--mount` paths, a linked worktree's common Git directory (writable), the
+host-backed agent state (`~/.claude`, `~/.codex`, the
 shared `~/.agents` tree) and what the integrations you enabled expose. Every
 credential and every optional capability is a switch that starts off; see the
 [integrations](integrations/README.md) for what each one exposes.
