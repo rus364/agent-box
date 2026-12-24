@@ -36,7 +36,8 @@ HELP = (
     "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
     "Freehand needs an idle pane. Other busy sessions queue one message. "
     "Tap Cancel to withdraw it or send new text to replace it. "
-    "Use the arrows, Enter, Tab, Space and Esc on a dialog picture. Each tap refreshes the picture. "
+    "The keys under a picture go to its terminal. Each tap refreshes the picture. "
+    "Tap Refresh under any picture to update it and see if the agent is working, PgUp and PgDn to read earlier output. "
     "Reply to the picture to fill a question or form, then tap Enter to submit. If a menu offers Tab to amend, tap it before replying. "
     "If the pane changed, review the refreshed picture before retrying. "
     "In MiniMax, the first row allows for this conversation. Esc interrupts the turn in Antigravity and Codex. "
@@ -47,9 +48,11 @@ UNAVAILABLE = "That session is unavailable. Use /sessions."
 OFFLINE = "The bot was offline. Please resend your commands and replies or tap the buttons again."
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
 DIALOG = "A dialog is open. Use its picture buttons or reply to the picture with text. Tap Screen or use /screen."
+ACTIVE_TURN = "The terminal shows an active turn. Wait for it to finish and check /screen."
 DRAFT = "The input contains a local draft. Clear it first."
 PANE_CHANGED = "The pane changed. Check /screen."
 SCREEN_CHANGED = "The screen changed. Review it before tapping again."
+PICTURE_GONE = "This picture is unavailable. Use /screen for a new one."
 PASTE_CHANGED = "The screen changed. Review it and resend your reply."
 CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
 UNSURE = "Cannot verify an empty input field. Check /screen."
@@ -305,7 +308,7 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=Fal
         return DRAFT
     # The status can be dimmed above the editor (Codex) or below it (Claude).
     if require_idle and (busy_footer or _ACTIVE_TURN.search("\n".join(visible[max(0, row - 3):]))):
-        return "The terminal shows an active turn. Wait for it to finish and check /screen."
+        return ACTIVE_TURN
     # The last line of a multiline draft can itself be a bare prompt marker.
     if lines[row].lstrip()[1:].strip() or (upper is not None and any(lines[upper + 1:row])):
         return DRAFT
@@ -359,12 +362,15 @@ _ELAPSED = re.compile(r"(?:\x1b\[[0-9;:]*m)* (?:·|\() ?(?:\d+[hm] ?)*\d+s\b(?:\
 DIALOG_KEYS = {f"key:{key}": key for row in _KEY_ROWS for _, key in row}
 
 
-def screen_keyboard(keys):
-    markup = inline_keyboard(SCREEN_BUTTON)
-    if keys:
-        rows = [[{"text": label, "callback_data": f"key:{key}"} for label, key in row] for row in _KEY_ROWS]
-        markup["inline_keyboard"][:0] = rows
-    return markup
+PAGE_KEYS = (("PgUp", "PPage"), ("PgDn", "NPage"))
+REFRESH_BUTTON = ("🔄 Refresh", "refresh")
+
+
+def screen_keyboard():
+    """Every picture carries the same menu: the owner sees what a key would act on."""
+    rows = [[{"text": label, "callback_data": f"key:{key}"} for label, key in row] for row in _KEY_ROWS]
+    row = [{"text": label, "callback_data": data} for label, data in (*PAGE_KEYS, REFRESH_BUTTON)]
+    return {"inline_keyboard": [*rows, row]}
 
 
 @dataclass(frozen=True)
@@ -373,6 +379,7 @@ class Picture:
     raw: bytes = field(repr=False)
     rows: tuple[bytes, ...] = field(repr=False)
     footer: frozenset[int] = field(repr=False)
+    refusal: str
     volatile: frozenset[int] = field(default_factory=frozenset, repr=False)
 
     @classmethod
@@ -384,7 +391,16 @@ class Picture:
         nonempty = [i for i, row in enumerate(visible_text(raw).split("\n")) if row.strip()]
         # A short capture may show only the dialog. Keep its rows comparable.
         footer = frozenset(nonempty[-2:]) if len(nonempty) > 2 else frozenset()
-        return cls(screen, raw, rows, footer)
+        refusal = input_refusal(entry.origin.agent, screen, raw, "text", for_keys=True)
+        if refusal not in (DIALOG, UNSURE):
+            # Enter would submit a draft, so an editor near the bottom has to match too.
+            footer = frozenset(i for i in footer if i > int(screen.fields["cursor_y"]))
+        return cls(screen, raw, rows, footer, refusal)
+
+    @property
+    def dialog(self):
+        """Text fills the open field instead of starting a turn."""
+        return self.screen.accepts_keys and self.refusal in (DIALOG, UNSURE)
 
     def changes(self, other):
         # Keep the color and attributes tmux captured. A selection can change
@@ -398,11 +414,8 @@ class Picture:
         changes = self.changes(other)
         return changes is not None and len(self.volatile) <= 3 and changes <= self.volatile
 
-    def refusal(self, entry):
-        return input_refusal(entry.origin.agent, self.screen, self.raw, "text", for_keys=True)
 
-    def has_keys(self, entry):
-        return self.screen.accepts_keys and self.refusal(entry) in (DIALOG, UNSURE)
+SAMPLE_PAUSE = 0.5
 
 
 def sample_picture(entry, picture=None, *, deadline=None):
@@ -416,7 +429,7 @@ def sample_picture(entry, picture=None, *, deadline=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(0.5, remaining))
+        time.sleep(min(SAMPLE_PAUSE, remaining))
         current = Picture.capture(entry)
         if current and previous:
             changes = previous.changes(current)
@@ -430,6 +443,10 @@ def sample_picture(entry, picture=None, *, deadline=None):
             picture = None
         previous = current
     return picture
+
+
+def fresh_picture(entry, picture=None):
+    return sample_picture(entry, picture) or Picture.capture(entry)
 
 
 def _screen_media(screen, raw):
@@ -503,6 +520,7 @@ class Receipt:
     generation: int
     text: bool = True
     picture: Picture | None = None
+    scroll: int = 0  # Lines above the live screen that the message shows.
     kind: str = "screen"
     detail: str = ""
     project: str = ""
@@ -517,7 +535,7 @@ class Receipt:
     def accepts(self, value, callback):
         if value == "/screen":
             return True
-        return not callback and (self.picture is not None or self.entry.generation == self.generation or self.current_text())
+        return not callback and (self.picture is not None and not self.text or self.entry.generation == self.generation or self.current_text())
 
     def caption(self, note=""):
         origin = self.entry.origin
@@ -871,6 +889,10 @@ class Bot:
             self.select(entry)
         elif data == "screen":
             self.reply(message_id, "/screen", source_id=None, callback=True)
+        elif data == "refresh":
+            self.refresh(message_id)
+        elif data in ("PPage", "NPage"):
+            self.page(message_id, data)
         elif key := DIALOG_KEYS.get(data):
             self.interact_picture(message_id, key=key)
         else:
@@ -935,14 +957,16 @@ class Bot:
 
     def send_picture(self, receipt, picture, note, *, edit_id=None, proxy=None):
         entry = receipt.entry
+        if edit_id:
+            # The time proves that a refresh happened, and Telegram rejects an unchanged message.
+            note += f"\nUpdated {time.strftime('%H:%M:%S')}"
         caption = receipt.caption(note)
         media = _screen_media(picture.screen, picture.raw)
         with self.service.lock:
             if not media or not self.has_entry_locked(entry) or self.service.stopped.is_set():
                 return None
         method, attachment = media
-        keys = receipt.picture is not None
-        markup = screen_keyboard(keys)
+        markup = screen_keyboard()
         request_options = {"chat": int(entry.credentials[1]), "proxy": proxy}
         message_id = None
         if edit_id:
@@ -962,7 +986,55 @@ class Bot:
             self.remember(message_id, receipt, notice=True)
         return message_id
 
-    def show(self, entry, *, generation=None):
+    def picture_receipt(self, message_id):
+        with self.service.lock:
+            receipt = self.receipts.get(message_id)
+            if (isinstance(receipt, Receipt) and receipt.picture and self.has_entry_locked(receipt.entry)
+                    and not self.service.stopped.is_set()):
+                return receipt
+        return None
+
+    def refresh(self, message_id):
+        if receipt := self.picture_receipt(message_id):
+            self.show(receipt.entry, refreshed=(message_id, receipt))
+        else:
+            self.say(PICTURE_GONE)
+
+    def page(self, message_id, key):
+        """A full-screen CLI scrolls itself. For the others tmux holds the history, so the pane stays untouched."""
+        receipt = self.picture_receipt(message_id)
+        if receipt is None:
+            self.say(PICTURE_GONE)
+            return
+        entry = receipt.entry
+        live = Picture.capture(entry)
+        scroll = 0
+        if live and live.screen.fields["alternate_on"] == "1":
+            # Scrolling answers nothing, so it needs no comparison with the displayed frame.
+            same = receipt.picture.matches(live)
+            with self.service.lock:
+                if live.screen.accepts_keys and self.has_entry_locked(entry) and not self.service.stopped.is_set():
+                    _tmux(entry.origin, _guarded_input(live.screen, f"send-keys -t {live.screen.fields['pane_id']} {key}"))
+            self.show(entry, refreshed=(message_id, receipt), same=same)
+            return
+        if live:
+            height = int(live.screen.fields["pane_height"])
+            step = max(1, height - 2)
+            scroll = min(int(live.screen.fields["history_size"]), receipt.scroll + (step if key == "PPage" else -step))
+        raw = _tmux(entry.origin, ("capture-pane", "-p", "-e", "-N", "-t", live.screen.fields["pane_id"],
+                                   "-S", str(-scroll), "-E", str(height - 1 - scroll))) if scroll > 0 else None
+        if raw is None:
+            self.show(entry, refreshed=(message_id, receipt))
+            return
+        receipt = replace(receipt, scroll=scroll)
+        with self.service.lock:
+            self.receipts[message_id] = receipt
+        shown = replace(live, raw=raw)
+        note = f"📜 {scroll} lines up. Tap Refresh for the live screen."
+        if not self.send_picture(receipt, shown, note, edit_id=message_id):
+            self.picture_fallback(receipt, shown, note)
+
+    def show(self, entry, *, generation=None, refreshed=None, same=False, note=""):
         with self.service.lock:
             registered = self.has_entry_locked(entry)
             capture_generation = entry.generation
@@ -970,21 +1042,25 @@ class Bot:
         if not registered:
             self.say(UNAVAILABLE)
             return
-        picture = Picture.capture(entry)
-        keys = picture and picture.has_keys(entry)
-        if keys:
-            sample = sample_picture(entry, picture)
-            picture = sample or Picture.capture(entry)
-            keys = sample is not None and sample.has_keys(entry)
+        picture = fresh_picture(entry)
         with self.service.lock:
             if not self.current_locked(entry, capture_generation):
                 picture = None
         if picture is None:
             self.say("The pane is unavailable or changed during capture. Try /screen again.")
             return
-        note = self.screen_note(entry, picture, generation, keys=keys)
-        receipt = Receipt(entry, generation, text=not picture.has_keys(entry), picture=picture if keys else None)
-        if self.send_picture(receipt, picture, note):
+        note = note or self.screen_note(entry, picture, generation)
+        receipt = Receipt(entry, generation, text=not picture.dialog, picture=picture)
+        edit_id = None
+        if refreshed:
+            edit_id, previous = refreshed
+            receipt = replace(receipt, project=previous.project)
+            # The request still describes the same dialog, but not whatever replaced it.
+            if picture.dialog and (same or previous.picture.matches(picture)):
+                receipt = replace(receipt, kind=previous.kind, detail=previous.detail)
+            with self.service.lock:
+                self.receipts[edit_id] = replace(previous, picture=None)
+        if self.send_picture(receipt, picture, note, edit_id=edit_id):
             return
         # The grant or turn can disappear while the upload is in flight.
         with self.service.lock:
@@ -996,11 +1072,19 @@ class Bot:
             return
         self.picture_fallback(receipt, picture, note)
 
-    def screen_note(self, entry, picture, generation, *, keys):
-        if keys:
+    def screen_note(self, entry, picture, generation):
+        if picture.dialog:
             return "Use the keys or reply to fill a text field. Tap Enter when ready."
-        if picture.has_keys(entry):
-            return "Tap Screen for a fresh picture."
+        return self.screen_state(entry, picture) + self.reply_note(entry, picture, generation)
+
+    @staticmethod
+    def screen_state(entry, picture):
+        refusal = input_refusal(entry.origin.agent, picture.screen, picture.raw, "text", require_idle=True)
+        if refusal == ACTIVE_TURN or entry.turn is Turn.BUSY:
+            return "⏳ Working. "
+        return "💤 Idle. " if refusal in ("", DRAFT) or entry.turn is Turn.WAITING else ""
+
+    def reply_note(self, entry, picture, generation):
         if entry.origin.provider_remote and not entry.codex_endpoint:
             return PROVIDER_REMOTE
         screen = picture.screen
@@ -1010,10 +1094,10 @@ class Bot:
                                                                     require_idle=True)))):
             single_line = not entry.codex_endpoint and screen.single_line_only
             return "Reply with text for this session" + (" (one line only)." if single_line else ".")
-        return "Input is unavailable for this screen. " + TERMINAL
+        return "Use the keys for this screen." if screen.accepts_keys else "Input is unavailable for this screen. " + TERMINAL
 
     def picture_fallback(self, receipt, picture, note):
-        if picture.has_keys(receipt.entry) and note.startswith("Use the keys"):
+        if note.startswith("Use the keys"):
             note = "Tap Screen for a fresh picture."
         caption = receipt.caption(note)
         body = visible_text(picture.raw)
@@ -1022,29 +1106,29 @@ class Bot:
         if len(body) > limit:
             body = "…\n" + body[-limit:]
         message_id = self.say(f"{caption}\n<pre>{escape(body or ' ')}</pre>", screen=True,
-                              reply_markup=screen_keyboard(False), chat=int(receipt.entry.credentials[1]))
+                              reply_markup=inline_keyboard(SCREEN_BUTTON), chat=int(receipt.entry.credentials[1]))
         if message_id:
             self.remember(message_id, replace(receipt, picture=None), notice=True)
 
     def interact_picture(self, message_id, *, key=None, value=None, source_id=None):
-        with self.service.lock:
-            receipt = self.receipts.get(message_id)
-            if (not isinstance(receipt, Receipt) or not receipt.picture
-                    or not self.has_entry_locked(receipt.entry) or self.service.stopped.is_set()):
-                receipt = None
-            else:
-                generation = receipt.entry.generation
+        receipt = self.picture_receipt(message_id)
         if receipt is None:
-            self.refuse(source_id, "This picture is unavailable. Tap Screen for a fresh picture.")
+            self.refuse(source_id, PICTURE_GONE)
             return
         if value is not None and (reason := text_refusal(value)):
             self.refuse(source_id, reason)
             return
         entry = receipt.entry
+        if receipt.scroll:
+            # The owner looked at history. Show what the input would reach first.
+            self.show(entry, refreshed=(message_id, receipt), note=PASTE_CHANGED if value is not None else SCREEN_CHANGED)
+            return
+        generation = entry.generation
         current = Picture.capture(entry)
 
         def matches(frame):
-            return frame and frame.has_keys(entry) and receipt.picture.matches(frame)
+            return (frame and frame.screen.accepts_keys and receipt.picture.matches(frame)
+                    and (value is None or frame.dialog))
 
         result = b"changed\n"
 
@@ -1087,13 +1171,8 @@ class Bot:
         note = "" if result == b"sent\n" else UNCONFIRMED
         if changed:
             note = PASTE_CHANGED if value is not None else SCREEN_CHANGED
-        picture = sample_picture(entry, current if changed else None)
-        if picture is None:
-            picture = Picture.capture(entry)
-            keys = None
-        else:
-            keys = picture if picture.has_keys(entry) else None
-        editor = picture and picture.refusal(entry) in ("", DRAFT)
+        picture = fresh_picture(entry, current if changed else None)
+        editor = picture and picture.refusal in ("", DRAFT)
         with self.service.lock:
             if not self.has_entry_locked(entry) or self.service.stopped.is_set():
                 return
@@ -1107,7 +1186,7 @@ class Bot:
                 elif (previous := entry.dialog_picture) and (previous is receipt.picture or previous.matches(receipt.picture)):
                     entry.dialog_picture = picture
         if not picture:
-            message = self.say(receipt.caption(note or PANE_CHANGED), screen=True, reply_markup=screen_keyboard(False),
+            message = self.say(receipt.caption(note or PANE_CHANGED), screen=True, reply_markup=inline_keyboard(SCREEN_BUTTON),
                                chat=int(entry.credentials[1]))
             if message:
                 self.remember(message, replace(receipt, picture=None, text=False), notice=True)
@@ -1115,12 +1194,11 @@ class Bot:
         if (value is not None and result == b"sent\n" and receipt.picture.matches(picture)
                 and all(current.screen.fields[name] == picture.screen.fields[name] for name in ("cursor_x", "cursor_y"))):
             note = "The dialog took no text."
-        receipt = replace(receipt, picture=keys, text=receipt.text or editor)
+        closed = editor and receipt.picture.dialog
+        receipt = replace(receipt, picture=picture, text=not picture.dialog)
         if not note:
-            note = self.screen_note(entry, picture, receipt.generation, keys=keys is not None)
-            if editor and keys is None:
-                # The caption still names the request, so say that it is over.
-                note = "The dialog closed. " + (note if note.startswith("Reply") else "Tap Screen for a fresh picture.")
+            # The caption still names the request, so say that it is over.
+            note = ("The dialog closed. " if closed else "") + self.screen_note(entry, picture, receipt.generation)
         if not self.send_picture(receipt, picture, note, edit_id=message_id):
             with self.service.lock:
                 if not self.has_entry_locked(entry) or self.service.stopped.is_set():
@@ -1141,7 +1219,7 @@ class Bot:
         entry = receipt.entry
         if value == "/screen":
             self.show(entry, generation=generation)
-        elif receipt.picture:
+        elif receipt.picture and not receipt.text:
             self.interact_picture(message_id, value=value, source_id=source_id)
         elif not receipt.text:
             self.refuse(source_id, DIALOG if entry.turn is Turn.DIALOG else "This notice is for /screen only.")

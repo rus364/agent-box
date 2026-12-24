@@ -192,14 +192,19 @@ as PNG files. If rendering or upload fails, the bot sends the last part of the
 pane as text.
 
 With session control, permission, question and input notices can show the
-dialog as a picture. The arrows, **Enter**, **Tab**, **Space** and **Esc** work on
-that picture and on a `/screen` picture when the pane shows a dialog or the
-bot cannot identify an editor. A tap sends the key and updates the same
-message. If the pane changed, the bot refreshes the picture. Review it before
-tapping again. The comparison ignores the footer and rows that visibly
-animate. **Esc** interrupts the turn in Antigravity and Codex. A dialog
-handled by automatic review stays silent. A failed capture or upload leaves
-a text notice with **Screen** when the session is controllable.
+dialog as a picture. Every picture, including `/screen`, has the same keys.
+The arrows, **Enter**, **Tab**, **Space** and **Esc** go to the terminal and
+update the same message. If the pane changed, the bot only refreshes the
+picture. Review it before tapping again. The comparison ignores the footer and
+rows that visibly animate. With an open editor, **Enter** submits the draft
+shown and **Esc** can interrupt the turn. In Antigravity and Codex, **Esc** in
+a dialog also interrupts the turn. **PgUp** and **PgDn** show earlier output:
+a full-screen CLI such as Claude scrolls itself, for the others the bot reads
+the tmux history without moving the terminal. **Refresh** returns to the live
+screen and tells whether the agent is working or idle. Pictures do not update
+on their own. The next dialog or the end of the turn sends its own notice. A
+dialog handled by automatic review stays silent. A failed capture or upload
+leaves a text notice with **Screen** when the session is controllable.
 
 Reply to a dialog picture to fill its text field. Question captions include
 the available question text and option labels. The bot pastes and refreshes

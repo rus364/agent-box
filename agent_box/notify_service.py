@@ -605,10 +605,10 @@ class Service:
                         break
                     possible = notice.possible
                 candidate = Picture.capture(entry)
-                if candidate and (candidate.refusal(entry) == DIALOG if possible else candidate.has_keys(entry)):
+                if candidate and (candidate.refusal == DIALOG if possible else candidate.dialog):
                     saw_dialog = True
                     picture = sample_picture(entry, candidate, deadline=deadline)
-                    if picture and (picture.refusal(entry) == DIALOG if possible else picture.has_keys(entry)):
+                    if picture and (picture.refusal == DIALOG if possible else picture.dialog):
                         break
                     picture = None
                 self.stopped.wait(0.1)
@@ -630,7 +630,7 @@ class Service:
             if picture:
                 receipt = Receipt(entry, generation, text=False, picture=picture, kind=notice.kind,
                                   detail=notice.detail, project=display_project)
-                if bot.send_picture(receipt, picture, bot.screen_note(entry, picture, generation, keys=True),
+                if bot.send_picture(receipt, picture, bot.screen_note(entry, picture, generation),
                                     proxy=entry.proxy):
                     return
             self.send_event(entry, agent, notice.kind, notice.detail, display_project, generation)
