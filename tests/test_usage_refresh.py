@@ -169,6 +169,12 @@ class UsageRefreshTests(unittest.TestCase):
             if not cache.exists() and lease.exists():
                 os.utime(lease, (0, 0))
 
+        def retry_script():
+            # A command that timed out under load stays cached as failed for a minute.
+            with suppress(FileNotFoundError):
+                if json.loads(self.script_cache("fast").read_text())["values"] is None:
+                    self.script_cache("fast").unlink()
+
         call = []
 
         def pending(line):
@@ -177,7 +183,10 @@ class UsageRefreshTests(unittest.TestCase):
                 retry_now()
                 return False
             self.assertIn(usage.PLACEHOLDER_USAGE, line)
-            return "Fast ready" in line
+            if "Fast ready" in line:
+                return True
+            retry_script()
+            return False
 
         self.redraw_until(pending, before=lambda: call.__setitem__(slice(None), waiting[-1:]))
         self.assertEqual(set(requests), {expected})

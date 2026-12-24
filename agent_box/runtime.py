@@ -1675,8 +1675,10 @@ def build_mounts(
 
 
 def mount_flags(binds):
+    from .mounts import bind_mount_argument
+
     return [arg for dst, (src, ro) in binds.items()
-            for arg in ("--mount", f"type=bind,src={src},dst={dst}" + (",ro=true" if ro else ""))]
+            for arg in ("--mount", bind_mount_argument(src, dst, ro))]
 
 
 def mcode_runtime_admitted(config: Config, agent: str | None = None) -> bool:

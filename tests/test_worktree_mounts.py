@@ -9,7 +9,7 @@ from unittest import mock
 from agent_box import paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
-from agent_box.mounts import MountSpec
+from agent_box.mounts import MountSpec, podman_bind_mounts
 from agent_box.workspace import resolve_workspace
 from test_runtime import IsolatedRuntimeTest
 
@@ -60,6 +60,15 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
                 (worktree / "sub/.git/HEAD").touch()
                 for cwd in (worktree, worktree / "sub"):
                     self.assertEqual(self.binds(cwd), {worktree: False, common: False})
+
+    def test_a_repository_path_with_a_comma_still_opens(self):
+        """Podman splits an unquoted --mount at commas, so the added mount would stop the launch."""
+        main, common = self.repository('Projects, "shared"')
+        binds = runtime.workspace_binds(resolve_workspace(self.worktree(main, self.root / "linked"), ""), [],
+                                        runtime.PACKAGE_ROOT, Config())
+        argv = runtime.mount_flags({common: binds[common]})
+        self.assertEqual(argv, ["--mount", 'type=bind,"src={0}","dst={0}"'.format(str(common).replace('"', '""'))])
+        self.assertEqual(podman_bind_mounts(argv), {str(common): (str(common), False)})
 
     def test_a_wider_workspace_still_gets_the_checkouts_repository(self):
         """--workspace can cover the checkout but not its repository, and Git would fail there."""

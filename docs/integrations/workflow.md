@@ -109,8 +109,9 @@ files are not mounted:
 
 Git in a box does not prune worktrees during automatic maintenance, because it
 cannot see the other checkouts. A `gc.worktreePruneExpire` set in the repository
-itself still applies, and an explicit `git worktree prune` there would also
-unregister them; run it on the host.
+itself still applies, as does a Git configuration you pass instead of the box's
+own with `--env GIT_CONFIG_GLOBAL=…`. An explicit `git worktree prune` there
+would also unregister them; run it on the host.
 
 For settings and branches of the main checkout, use a host session or mount the
 whole checkout with `--mount /path/to/main`.
