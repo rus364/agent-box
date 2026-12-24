@@ -1249,14 +1249,18 @@ def final_review_status(review, saved):
     return {"reviewer": final, "stage": stage or "initial", "started": bool(stage)}
 
 
-def review_reasons(config, tasks, files, lines):
-    """Share the decision with diagnostics so thresholds cannot be misreported."""
+def review_reasons(config, tasks, files, lines, *, delta=False):
+    """Share the decision with diagnostics so thresholds cannot be misreported.
+
+    A fix and its test already make two files, so a delta after an accepted
+    round is judged by its lines and sensitive paths alone.
+    """
     if config.policy == "off":
         return []
     reasons = []
     if config.policy == "always":
         reasons.append("review policy is always")
-    if len(files) >= config.max_files:
+    if not delta and len(files) >= config.max_files:
         reasons.append(f"changed files {len(files)} >= max_files {config.max_files}")
     if lines >= config.max_lines:
         reasons.append(f"changed lines {lines} >= max_lines {config.max_lines}")
@@ -1301,7 +1305,7 @@ def delta_review(root, review, tasks, descriptor, report, fork, head):
     files, lines = diff_stats(root, None, review, span=f"{reviewed}..{head}")
     return {"round": descriptor["delegation"], "verdict": report["verdict"],
             "reviewed_head": reviewed, "head": head, "files": len(files), "lines": lines,
-            "reasons": review_reasons(review, tasks, files, lines)}
+            "reasons": review_reasons(review, tasks, files, lines, delta=True)}
 
 
 def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, prepare=False):
