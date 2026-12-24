@@ -393,7 +393,8 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
                                "not counting tasks that wait for their own subtasks, "
                                + " and ".join(commands))
         if limit > 1:
-            result["next_step"] += f". {parallel_implementers(config.workflow)}"
+            result["next_step"] += ("; other unblocked tasks the user requested may start too. "
+                                    + parallel_implementers(config.workflow))
     return result
 
 

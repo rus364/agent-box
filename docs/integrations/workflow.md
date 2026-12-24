@@ -155,8 +155,8 @@ With `workflow.worktrees` enabled, the coordinator works on unblocked siblings
 and independent parents in parallel by default, within the work you requested.
 It starts each with `workflow begin TASK --worktree`, keeps up to
 `workflow.parallel_tasks` in progress and runs one implementation worker at a
-time in each checkout. The limit is advice: no command refuses because of it,
-and you can ask for more. A task waiting for its own subtasks does not count.
+time in each checkout. The limit is advice: starting more tasks is never
+refused, and you can ask for more. A task waiting for its own subtasks does not count.
 Set it to 1 to work on one task at a time.
 While a task waits for validation, review or a worker, the coordinator
 continues or starts another.
@@ -170,8 +170,9 @@ Who implements parallel tasks depends on the worker settings:
 | any | none | The coordinator implements them all |
 
 With delegation off, inspect keeps `mode: self` and shows the worker route
-under `execution.worker.parallel`. With the limit at 1 or without models for
-the task's tier, there is no such route and `workflow delegate` refuses. The coordinator chooses which task to keep.
+under `execution.worker.parallel`. That route needs worktrees on, a limit above 1 and
+models for the task, from its enabled tier or the worker list. Otherwise it is
+absent and `workflow delegate` refuses. The coordinator chooses which task to keep.
 `begin` and inspecting a task without a parent repeat this advice under `parallel`.
 Inspecting a parent and finishing a subtask report `parallel`: the limit and,
 within that task tree, subtasks in progress and subtasks that can start now.

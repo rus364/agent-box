@@ -2039,7 +2039,9 @@ class ManagedWorktreeTests(unittest.TestCase):
 
         # Its last subtask is done, so the parent only waits for its own validation and review.
         child = self.child()
-        self.assertIn("can_start tasks", self.dispatch("inspect", self.parent.id)["parallel"]["next_step"])
+        report = self.dispatch("inspect", self.parent.id)["parallel"]["next_step"]
+        self.assertIn("can_start tasks", report)
+        self.assertIn("other unblocked tasks the user requested", report)
         child.state = "Done"
         report = self.dispatch("inspect", self.parent.id)["parallel"]
         self.assertEqual(report["can_start"], [])
