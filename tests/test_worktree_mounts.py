@@ -75,9 +75,10 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         """A running box keeps its mounts, and Git's own error would not name the remedy."""
         main, common = self.repository()
         worktree = self.worktree(main, self.root / "linked")
-        for present, warned in (worktree, True), (common, False), (main, False):
-            box = mock.Mock(binds={worktree: (worktree, False), present: (present, False)}, image="sha256:test")
-            with self.subTest(present=present.name), \
+        for present, source, warned in ((worktree, worktree, True), (common, common, False), (main, main, False),
+                                        (main, self.root / "state", True)):
+            box = mock.Mock(binds={worktree: (worktree, False), present: (source, False)}, image="sha256:test")
+            with self.subTest(present=present.name, source=source.name), \
                     mock.patch.object(runtime.host_podman, "require"), \
                     mock.patch.object(runtime, "resolve_workspace", return_value=resolve_workspace(worktree, str(self.root))), \
                     mock.patch.object(runtime, "launch_config", return_value=Config()), \

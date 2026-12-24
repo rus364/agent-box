@@ -4654,7 +4654,9 @@ def _runtime_main(
     else:
         binds = existing.binds
         common = linked_common_directory(workspace)
-        if common and not any(common.is_relative_to(path) for path in binds):
+        covering = max((path for path in binds if common and common.is_relative_to(path)),
+                       key=lambda path: len(path.parts), default=None)
+        if common and (covering is None or binds[covering][0] != covering):
             warn(f"the running box does not contain this worktree's repository {common}, so Git fails there. "
                  f"Leave its sessions, run '{shlex.join(['agent-box', '--workspace', str(workspace.host_root), 'stop'])}' "
                  "and start again.")
