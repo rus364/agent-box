@@ -85,6 +85,14 @@ class ConfigDescribeTests(unittest.TestCase):
         goals = re.findall(r"^\| `([\w]+)` \| .+ \|$", skill, re.MULTILINE)
         self.assertCountEqual(goals, set(Config().to_dict()) - {"version"})
 
+    def test_browser_confirmation_is_an_owner_setting(self):
+        """The CLI guides the owner to personal settings instead of suggesting a repository override."""
+        _, fields = self.describe("host.personal_browser")
+        setting = fields["host.personal_browser.auto_connect"]
+        self.assertFalse(setting["global"])
+        self.assertFalse(setting["project_allowed"])
+        self.assertTrue(setting["personal_allowed"])
+
     def test_overview_size_does_not_depend_on_external_model_catalogs(self):
         """Setup can discover the available API paths without reading every model in each connection."""
         config = rich_config()

@@ -442,8 +442,14 @@ Besides everything a project file may set except `tracker`, the personal layer a
   `.agent-box.json` and the account in the global configuration. Turning either
   on for one project installs its skills and agent profiles in the homes your
   projects share, and turning it off for one keeps them for the others;
-- `host.personal_browser`, and `host.notifications.enabled=false` to silence a
-  project. Notifications must be set up and enabled globally.
+- `host.personal_browser.enabled`, `browser`, `profiles` and `auto_connect`, and
+  `host.notifications.enabled=false` to silence a project. Notifications must be
+  set up and enabled globally. In **Host → Personal browser**, use **Connect
+  without confirmation** to override the global checkbox for this project and
+  **Profiles** to narrow the selection. It starts off and requires no additional
+  setup. When enabled, new sessions with personal browser access can act in the
+  chosen signed-in profiles without a click. See [automatic connection, limits
+  and revocation](integrations/browser.md#connect-without-confirmation).
 
 Named entries such as `box.env.set` merge with the global ones. To cancel an
 inherited variable, set it to an empty string.

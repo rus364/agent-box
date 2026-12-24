@@ -468,6 +468,19 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertIn("host.personal_browser.profiles must be a list of names", "\n".join(screen.drawn))
         self.assertEqual(result.config.host.personal_browser.profiles, ["chrome:Default"])
 
+    def test_the_global_browser_menu_can_enable_connection_without_confirmation(self):
+        """The owner can change the global default through the personal browser menu."""
+        import curses
+
+        path = ("host", "personal_browser")
+        saved = Config()
+        enter = [*select("host"), "\n", *select("personal_browser", ("host",)), "\n"]
+        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, screen = self.edit(saved, [*enter, *select("auto_connect", path), " ", *save])
+        self.assertFalse(saved.host.personal_browser.auto_connect)
+        self.assertTrue(result.config.host.personal_browser.auto_connect)
+        self.assertIn("Connect without confirmation", "\n".join(screen.drawn))
+
     def test_project_git_worktrees_menu_can_override_enabled_global_default(self):
         """An explicit project opt-out survives reload instead of inheriting the global opt-in."""
         import curses

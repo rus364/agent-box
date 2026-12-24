@@ -1,4 +1,4 @@
-"""Open the official extension's consent page on the local desktop."""
+"""Connect through the official extension on the local desktop."""
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 import fcntl
@@ -14,15 +14,27 @@ import tempfile
 import sys
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .errors import AgentBoxError
+from .extension_token import EXTENSION, read_token
 from .paths import STATE_ROOT, browser_user_data_dir
 
 SERVER = "agent_box_personal_browser"
-EXTENSION = "mmlmfjhmonkocbjadbfplnigmagldckm"
 STORE = f"https://chromewebstore.google.com/detail/playwright-extension/{EXTENSION}"
+MANAGE_URL = f"chrome-extension://{EXTENSION}/manage.html"
 OPENER_SHUTDOWN_TIMEOUT = 3
+TOKEN_ENV = "PLAYWRIGHT_MCP_EXTENSION_TOKEN"
+TOKEN_PLACEHOLDER = "agent-box-host-token-placeholder"
+TOKEN_ARGUMENT = f"--env={TOKEN_ENV}={TOKEN_PLACEHOLDER}"
+# The server's 30 s deadline is for automatic connection; a person may approve the consent page later.
+CONSENT_ARGUMENT = "--env=PLAYWRIGHT_MCP_CDP_TIMEOUT=0"
+TOKEN_POLL_TIMEOUT = 12
+# A browser writing to its storage during the scan makes one read inconclusive.
+TOKEN_RETRY_TIMEOUT = 1.5
+# Leave the browser time to open the page before the pinned server's 30 s deadline.
+TOKEN_OPEN_BUDGET = 28
+TOKEN_TIMEOUT = "Playwright extension did not connect within 30s after opening the connect page."
 
 # The pinned MCP runtime invokes this as its browser executable. Only the
 # connection URL crosses the socket; the host alone selects browser and profile.
@@ -85,6 +97,32 @@ def split_choice(choice):
     """``chrome:Profile 1`` names the browser; a bare directory belongs to the preferred one."""
     browser, separator, directory = choice.partition(":")
     return (browser, directory) if separator else ("", choice)
+
+
+def explain_timeout(message, ident, label):
+    """Replace the pinned MCP error in place while preserving other results and protocol traffic."""
+    if not isinstance(message, dict) or "method" in message:
+        return False
+    fields = [(message.get("error"), "message")]
+    result = message.get("result")
+    if isinstance(result, dict) and result.get("isError") is True and isinstance(result.get("content"), list):
+        fields.extend((entry, "text") for entry in result["content"])
+    changed = False
+    for entry, key in fields:
+        value = entry.get(key) if isinstance(entry, dict) else None
+        if isinstance(value, str) and TOKEN_TIMEOUT in value:
+            # The rest is advice about options the agent cannot set, followed by a call log.
+            entry[key] = value[:value.index(TOKEN_TIMEOUT)] + (
+                f"The Playwright extension in profile {label} ({ident}) did not connect within 30s. Approve the "
+                "consent page if it is asking in that profile and check that the extension is enabled and up to date. "
+                "If its token was rotated within the last minute, wait a minute. Then repeat the call.")
+            changed = True
+    return changed
+
+
+def connection_policy(profile, config):
+    profile["auto_connect"] = config.auto_connect and bool(profile["directory"])
+    return profile
 
 
 def local_state(root):
@@ -237,7 +275,8 @@ def prepare(config):
         raise AgentBoxError(problems[0])
     if len(config.profiles) > 1 or config.profiles == [ALL]:
         return prepare_several(config)
-    return prepare_single(*resolve(config.profiles[0] if config.profiles else "", config.browser))
+    profile, status = resolve(config.profiles[0] if config.profiles else "", config.browser)
+    return prepare_single(connection_policy(profile, config), status)
 
 
 def prepare_single(profile, status, note=""):
@@ -253,16 +292,17 @@ def prepare_single(profile, status, note=""):
     if status == "disabled":
         raise AgentBoxError(f"Playwright extension is disabled in profile {name}; "
                             f"enable it at chrome://extensions, then start a new agent-box session{suffix}")
+    access = (f"Profile {name} connects without confirmation" if profile["auto_connect"] else
+              f"Profile {name} asks you to approve access when its consent page opens")
     if status == "unknown":
         return selection, ("could not verify extension registration; install/enable Playwright Extension "
-                           f"in the selected profile: {STORE}. Approve access when its consent page opens{suffix}")
-    return selection, f"Playwright Extension is registered; approve access when its consent page opens{suffix}"
+                           f"in the selected profile: {STORE}. {access}{suffix}")
+    return selection, f"Playwright Extension is registered. {access}{suffix}"
 
 
 def open_store(profile):
     try:
-        subprocess.Popen([*profile["argv"], STORE], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        launch_browser(profile, STORE)
     except OSError:
         return False
     return True
@@ -324,7 +364,7 @@ def prepare_several(config):
         if status == "absent":
             skipped.append(f"{name}: {NOT_READY[status]}")
             continue
-        chosen[profile["id"]] = profile, status
+        chosen[profile["id"]] = connection_policy(profile, config), status
         if status in NOT_READY:
             waiting.append(f"{name}: {NOT_READY[status]}")
     if not chosen:
@@ -334,7 +374,13 @@ def prepare_several(config):
     if len(chosen) == 1:
         profile, status = next(iter(chosen.values()))
         return prepare_single(profile, status, note)
-    notice = [f"{', '.join(chosen)}; approve access in each when its consent page opens"]
+    automatic = [ident for ident, (profile, _) in chosen.items() if profile["auto_connect"]]
+    consent = [ident for ident in chosen if ident not in automatic]
+    notice = []
+    if automatic:
+        notice.append(f"Connect without confirmation: {', '.join(automatic)}")
+    if consent:
+        notice.append(f"Approve access when the consent page opens for: {', '.join(consent)}")
     if waiting:
         notice.append(f"Needs attention on first use: {'; '.join(waiting)}")
     return {"profiles": [profile for profile, _ in chosen.values()], "note": note}, ". ".join([*notice, *([note] if note else [])])
@@ -357,20 +403,24 @@ def loaded(directory):
         os.close(fd)
 
 
+def launch_browser(profile, *args):
+    subprocess.Popen([*profile["argv"], *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def open_profile(profile, stopped):
     """Load a closed profile first: its extension page cannot open before the extension is running."""
     directory = profile["directory"]
     if not directory or loaded(directory) is not False:
         return
-    subprocess.Popen(profile["argv"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    launch_browser(profile)
     deadline = time.monotonic() + PROFILE_START_TIMEOUT
     while loaded(directory) is False and time.monotonic() < deadline and not stopped.wait(.25):
         pass
     stopped.wait(EXTENSION_START_DELAY)
 
 
-def connection_url(value):
+def connection_url(value, *, auto_connect=False):
     """A fixed extension page and loopback relay cannot become a general opener."""
     if not isinstance(value, str) or len(value) > 8192 or any(ord(c) < 32 for c in value):
         raise ValueError("invalid extension connection URL")
@@ -378,17 +428,20 @@ def connection_url(value):
     if (parsed.scheme != "chrome-extension" or parsed.netloc != EXTENSION
             or parsed.path != "/connect.html" or parsed.fragment):
         raise ValueError("not the official extension consent page")
-    query = parse_qs(parsed.query, strict_parsing=True)
-    if set(query) != {"mcpRelayUrl", "client", "protocolVersion"} or any(len(v) != 1 for v in query.values()):
-        raise ValueError("unexpected connection parameters; approval bypass is disabled")
+    query = parse_qs(parsed.query, strict_parsing=True, keep_blank_values=True)
+    placeholder = query.pop("token", None)
+    if placeholder is not None and (not auto_connect or placeholder != [TOKEN_PLACEHOLDER]):
+        raise ValueError("unexpected extension connection token")
+    if set(query) != {"mcpRelayUrl", "client", "protocolVersion"} or any(len(v) != 1 or not v[0] for v in query.values()):
+        raise ValueError("unexpected extension connection parameters")
     relay = urlsplit(query["mcpRelayUrl"][0])
     if (relay.scheme != "ws" or relay.hostname not in {"localhost", "127.0.0.1", "::1"}
             or not relay.port or relay.username or relay.password or relay.query or relay.fragment
             or not re.fullmatch(r"/extension/[0-9a-f-]{36}", relay.path)):
         raise ValueError("extension relay must be a private loopback endpoint")
-    if query["protocolVersion"][0] != "2":
+    if query["protocolVersion"][0] != "3":
         raise ValueError("unsupported extension protocol")
-    return value
+    return parsed._replace(query=urlencode(query, doseq=True)).geturl() if placeholder else value
 
 
 @contextmanager
@@ -397,6 +450,8 @@ def opener(argv, profile):
     if not profile:
         yield argv
         return
+    # The real token stays on the host: Podman records its arguments and environment.
+    auto_connect = bool(profile.get("auto_connect"))
     root = STATE_ROOT / "runtime/browser-openers"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix="session-", dir=root) as temporary:
@@ -415,6 +470,31 @@ def opener(argv, profile):
         listener.listen(1)
         listener.settimeout(.25)
         stopped = threading.Event()
+        tried_manage = False
+
+        def wait_token(deadline):
+            while (token := read_token(profile["directory"])) is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or stopped.wait(min(.25, remaining)):
+                    break
+            return token
+
+        def connect(url, use_token):
+            nonlocal tried_manage
+            deadline = time.monotonic() + TOKEN_OPEN_BUDGET
+            open_profile(profile, stopped)
+            if use_token:
+                token = wait_token(min(deadline, time.monotonic() + TOKEN_RETRY_TIMEOUT))
+                if token is None and not tried_manage and not stopped.is_set():
+                    tried_manage = True
+                    # The consent page can still work if the management page failed to open.
+                    with suppress(OSError):
+                        launch_browser(profile, MANAGE_URL)
+                        token = wait_token(min(deadline, time.monotonic() + TOKEN_POLL_TIMEOUT))
+                if token is not None:
+                    url += "&" + urlencode({"token": token})
+            if not stopped.is_set():
+                launch_browser(profile, url)
 
         def serve():
             while not stopped.is_set():
@@ -432,11 +512,10 @@ def opener(argv, profile):
                             data += chunk
                             if len(data) > 16384:
                                 raise ValueError("oversized opener request")
-                        url = connection_url(json.loads(data)["url"])
-                        open_profile(profile, stopped)
-                        subprocess.Popen([*profile["argv"], url], stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                         start_new_session=True)
+                        requested = json.loads(data)["url"]
+                        url = connection_url(requested, auto_connect=auto_connect)
+                    # Finish the client's socket before waiting for the browser or its token.
+                    connect(url, use_token=url != requested)
                 except (OSError, ValueError, KeyError, TypeError):
                     # URLs contain transient capabilities and must not reach logs.
                     print("agent-box: personal browser could not open its consent page; "
@@ -446,7 +525,7 @@ def opener(argv, profile):
         thread.start()
         # This directory is never mounted into the agent workspace.
         index = argv.index("run") + 1
-        actual = [*argv[:index], "--mount",
+        actual = [*argv[:index], TOKEN_ARGUMENT if auto_connect else CONSENT_ARGUMENT, "--mount",
                   f"type=bind,src={directory},dst=/agent-box-opener,ro=true", *argv[index:]]
         try:
             yield actual

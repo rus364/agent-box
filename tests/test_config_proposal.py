@@ -65,6 +65,18 @@ class ConfigProposalTests(unittest.TestCase):
             self.command("proposal", "apply", answer="y")
         self.apply.assert_not_called()
 
+    def test_browser_confirmation_default_can_be_set_from_the_cli(self):
+        """Applying a global proposal enables the same permission as the checkbox."""
+        switch = "host.personal_browser.auto_connect"
+        output = self.command("set", "--global", "--dry-run", switch + "=true")
+        self.assertIn("Dry run", output)
+        self.assertFalse(self.proposal.exists())
+        self.command("set", "--global", switch + "=true")
+        self.assertEqual(config_proposal.load(self.proposal), {"set": {switch: True}, "reset": []})
+        with patch("agent_box.upgrades.reconcile", return_value=[]):
+            self.command("proposal", "apply", answer="y")
+        self.assertTrue(load_config().host.personal_browser.auto_connect)
+
     def test_unrendered_setting_can_be_proposed_even_at_its_default(self):
         """Only the host can tell whether an explicit value or reset is a no-op."""
         directory = self.root / "rendered"

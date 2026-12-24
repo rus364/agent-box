@@ -1,5 +1,24 @@
 # Release notes
 
+## Unreleased
+
+- **Connect to chosen personal browser profiles without a click.** Enable
+  **Connect without confirmation** globally or for one project. It starts off
+  and requires no extra setup. Use **Profiles** to limit which signed-in profiles
+  sessions can act in without a click. agent-box reads only the Playwright
+  extension's token from local storage on the host and never saves it. The
+  browser receives the token on its command line. If the token cannot be read,
+  the consent page opens with Playwright's 30-second deadline. After rotating a
+  token, allow about a minute for agent-box to see the new one. Turn off the
+  checkbox for new sessions and disconnect current clients.
+  [Setup, limits and revocation](docs/integrations/browser.md#connect-without-confirmation)
+- **Playwright MCP 0.0.88.** The browser image moves from 0.0.83. Tabs can be
+  isolated from each other by name, find results can be limited, and request
+  history survives navigation. Long sessions keep at most 1,000 requests per tab.
+  Through the personal browser extension, agents can no longer change browser-wide
+  data such as cookies. The first launch downloads the new image. Keep the
+  extension up to date: the connection now uses its protocol version 3.
+
 ## 0.6.1
 
 - **Answer every dialog from Telegram.** With session control on, permission

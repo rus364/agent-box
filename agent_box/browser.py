@@ -22,7 +22,7 @@ from .mounts import MountSpec, plan_mounts
 from .paths import PACKAGE_ROOT, STATE_ROOT
 
 
-IMAGE = "mcr.microsoft.com/playwright/mcp@sha256:690763cbb437ee7233f538a953bb5390bf03791eb5c965b471e59d17a6132fcb"
+IMAGE = "mcr.microsoft.com/playwright/mcp@sha256:e2b408bd18452f9fcdbdda0d00c8377c430aaa6525cdc647e06557e4ec240fd3"
 LABEL = "io.agent-box.browser"
 SERVER = "agent_box_browser"
 FREEHAND_SOCKET = "AGENT_BOX_FREEHAND_BROWSER_SOCKET"
@@ -229,11 +229,46 @@ def single(desktop):
     return desktop["profiles"][0] if desktop else None
 
 
+def pump_output(source, send, profile):
+    for line in source:
+        if personal_browser.TOKEN_TIMEOUT.encode() in line:
+            with suppress(ValueError):
+                message = json.loads(line)
+                if personal_browser.explain_timeout(message, profile["id"], profile["label"]):
+                    line = json.dumps(message).encode() + b"\n"
+        send(line)
+
+
+def serve_single(connection, command, owner, profile):
+    process = subprocess.Popen(command, stdin=connection, stdout=subprocess.PIPE if profile else connection)
+    work = None
+
+    def output():
+        with process.stdout, suppress(OSError):
+            pump_output(process.stdout, connection.sendall, profile)
+
+    try:
+        if profile:
+            work = threading.Thread(target=output, daemon=True)
+            work.start()
+        while process.poll() is None and owner_alive(owner):
+            time.sleep(.5)
+        while work is not None and work.is_alive() and owner_alive(owner):
+            work.join(.5)
+    finally:
+        if work is not None:
+            # If the owner left, a blocked socket write must not hold up cleanup.
+            with suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+        browser_profiles.stop_process(process)
+        if work is not None and work.ident is not None:
+            work.join(1)
+
+
 def serve(directory, argv, owner, desktop=None):
     """Fixed launch policy is received at spawn, never from a workspace-writable file."""
     directory = Path(directory)
     os.chdir(directory)
-    process = None
 
     def stop(_signum, _frame):
         raise SystemExit(0)
@@ -253,27 +288,16 @@ def serve(directory, argv, owner, desktop=None):
                 if several(desktop):
                     serve_relay(connection, argv, desktop, owner)
                     continue
-                with connection, personal_browser.opener(argv, single(desktop)) as actual:
+                profile = single(desktop)
+                with connection, personal_browser.opener(argv, profile) as actual:
                     try:
                         command = create_container(actual)
                     except AgentBoxError as exc:
                         print(f"agent-box: {exc}", file=sys.stderr)
                         continue
-                    process = subprocess.Popen(command, stdin=connection, stdout=connection)
-                    while process.poll() is None and owner_alive(owner):
-                        time.sleep(.5)
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+                    serve_single(connection, command, owner, profile if personal_browser.TOKEN_ARGUMENT in actual else None)
                     remove_container(argv)
-                    process = None
     finally:
-        if process is not None and process.poll() is None:
-            process.terminate()
         remove_container(argv)
         (directory / "mcp.sock").unlink(missing_ok=True)
 
@@ -360,12 +384,26 @@ def run(argv, desktop=None):
             session.finishing = finish
             session.run()
             return 0
-        with personal_browser.opener(argv, single(desktop)) as actual:
+        profile = single(desktop)
+        with personal_browser.opener(argv, profile) as actual:
+            process = None
             try:
-                return subprocess.call(create_container(actual))
+                command = create_container(actual)
+                if personal_browser.TOKEN_ARGUMENT not in actual:
+                    return subprocess.call(command)
+
+                def send(line):
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+
+                process = subprocess.Popen(command, stdout=subprocess.PIPE)
+                pump_output(process.stdout, send, profile)
+                return process.wait()
             finally:
                 # EOF can start cleanup just before the observer sends SIGTERM.
-                stopping = True
+                finish()
+                if process is not None:
+                    browser_profiles.end_process(process)
     except AgentBoxError as exc:
         print(f"agent-box: {exc}", file=sys.stderr)
         return 1

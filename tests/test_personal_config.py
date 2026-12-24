@@ -352,6 +352,35 @@ class PersonalConfigTests(unittest.TestCase):
         with self.session(runtime.launch_config(), container=True), patch.object(runtime, "inside_box", return_value=True):
             self.assertFalse(runtime.launch_config().host.personal_browser.enabled)
 
+    def test_project_overrides_control_new_personal_browser_launches(self):
+        """Projects can opt in or out independently and workspace snapshots carry no host browser settings."""
+        saved = Config()
+        saved.host.personal_browser.enabled = True
+        save_config(saved)
+        setting = "host.personal_browser.auto_connect"
+        output = self.run_set("--personal", "--dry-run", setting + "=true")
+        self.assertIn('"auto_connect": true', output)
+        self.assertFalse(personal_config.file_for(self.first).exists())
+        self.run_set("--personal", setting + "=true")
+        self.assertTrue(runtime.launch_config().host.personal_browser.auto_connect)
+        os.chdir(self.second)
+        self.assertFalse(runtime.launch_config().host.personal_browser.auto_connect)
+        self.run_set("--personal", setting + "=false")
+        saved.host.personal_browser.auto_connect = True
+        save_config(saved)
+        for project, expected in ((self.first, True), (self.second, False)):
+            os.chdir(project)
+            launched = runtime.launch_config()
+            self.assertIs(launched.host.personal_browser.auto_connect, expected)
+            for container in (False, True):
+                with self.session(launched, container=container), patch.object(runtime, "inside_box", return_value=container):
+                    snapshot = Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text()
+                    self.assertNotIn('"personal_browser"', snapshot)
+                    browser = runtime.launch_config().host.personal_browser
+                    self.assertIs(browser.auto_connect, False if container else expected)
+        self.run_set("--personal", "--reset", setting)
+        self.assertTrue(runtime.launch_config().host.personal_browser.auto_connect)
+
     def test_a_tracker_on_another_server_is_refused_before_saving(self):
         """Launches would refuse the mismatch later, after the owner has left the settings."""
         saved = Config()
@@ -914,6 +943,17 @@ class PersonalConfigTests(unittest.TestCase):
         drawn = "\n".join(screen.drawn)
         self.assertIn("agent-box config --personal", drawn)
         self.assertIn("[Not a personal setting]", drawn)
+
+    def test_the_personal_menu_edits_the_projects_confirmation_setting(self):
+        """The personal checkbox applies only to this project."""
+        import curses
+        path = ("host", "personal_browser")
+        saved = Config()
+        keys = [*select("host"), "\n", *select("personal_browser", ("host",)), "\n", *select("auto_connect", path), " ",
+                "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, screen = self.edit(keys, {}, {}, config=saved)
+        self.assertEqual(result.personal, {"host": {"personal_browser": {"auto_connect": True}}})
+        self.assertIn("Connect without confirmation", "\n".join(screen.drawn))
 
     def test_copying_a_section_keeps_free_keyed_values(self):
         """Mirror and variable names are the user's own; dropping them would pin an empty set."""

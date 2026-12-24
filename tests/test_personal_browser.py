@@ -10,7 +10,7 @@ import socket
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from agent_box import browser, paths, personal_browser, personal_config, project_config, runtime
 from agent_box.config import Config, PersonalBrowserConfig
@@ -18,12 +18,13 @@ from agent_box.errors import AgentBoxError
 from agent_box.launch_options import apply as apply_overrides
 from agent_box.launch_options import LaunchOptions, parse
 from agent_box.workspace import Workspace
+from test_extension_token import token_log
 from test_runtime import IsolatedRuntimeTest
 
 
 def consent_url(**extra):
     query = {"mcpRelayUrl": "ws://127.0.0.1:41234/extension/12345678-1234-1234-1234-123456789abc",
-             "client": '{"name":"test"}', "protocolVersion": "2", **extra}
+             "client": '{"name":"test"}', "protocolVersion": "3", **extra}
     return f"chrome-extension://{personal_browser.EXTENSION}/connect.html?{urlencode(query)}"
 
 
@@ -32,11 +33,22 @@ def opening(*argv):
     return {"id": "chrome:Test", "label": "Test", "argv": list(argv), "directory": ""}
 
 
+def request_opener(root, url):
+    directory = next((root / "runtime/browser-openers").iterdir())
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(2)
+        connection.connect(str(directory / "open.sock"))
+        connection.sendall(json.dumps({"url": url}).encode())
+        connection.shutdown(socket.SHUT_WR)
+        return connection.recv(1)
+
+
 class PersonalBrowserTests(unittest.TestCase):
     def test_old_configuration_stays_off_and_roundtrip_preserves_selection(self):
         """An upgrade cannot convert isolated browsing into access to signed-in sites."""
         old = Config.from_dict({"box": {"browser": {"enabled": True}}})
         self.assertFalse(old.host.personal_browser.enabled)
+        self.assertFalse(old.host.personal_browser.auto_connect)
         old.host.personal_browser = PersonalBrowserConfig(True, "chromium", ["Profile 2", "chrome:Default"])
         self.assertEqual(Config.from_dict(old.to_dict()).host.personal_browser, old.host.personal_browser)
 
@@ -53,8 +65,9 @@ class PersonalBrowserTests(unittest.TestCase):
 
     def test_project_allowlist_excludes_personal_browser(self):
         """A repository cannot turn on the owner's authenticated desktop capability."""
-        with self.assertRaises(AgentBoxError):
-            project_config.validate({"host": {"personal_browser": {"enabled": True}}}, Path("/project/.agent-box.json"))
+        for field in ({"enabled": True}, {"auto_connect": True}):
+            with self.subTest(field=field), self.assertRaises(AgentBoxError):
+                project_config.validate({"host": {"personal_browser": field}}, Path("/project/.agent-box.json"))
 
     def test_opener_accepts_only_official_consent_without_bypass(self):
         """The private opener must not become an arbitrary host URL/command endpoint."""
@@ -65,6 +78,19 @@ class PersonalBrowserTests(unittest.TestCase):
                     "file:///etc/passwd", consent_url() + "&client=duplicate"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 personal_browser.connection_url(url)
+
+    def test_only_the_exact_placeholder_is_accepted_under_the_profiles_launch_grant(self):
+        """A URL from the container cannot smuggle a real or duplicate token into the browser."""
+        placeholder = consent_url(token=personal_browser.TOKEN_PLACEHOLDER)
+        self.assertEqual(personal_browser.connection_url(placeholder, auto_connect=True), consent_url())
+        self.assertEqual(personal_browser.connection_url(consent_url(), auto_connect=True), consent_url())
+        with self.assertRaises(ValueError):
+            personal_browser.connection_url(placeholder)
+        for url in (consent_url(token="A" * 43), consent_url(token=""), placeholder + "&token=",
+                    placeholder + f"&%74oken={personal_browser.TOKEN_PLACEHOLDER}",
+                    consent_url() + "&client="):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                personal_browser.connection_url(url, auto_connect=True)
 
     def test_remote_and_headless_fail_before_browser_discovery(self):
         """A remote session must never silently connect to a browser on its server."""
@@ -128,7 +154,7 @@ class PersonalBrowserTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "start failed"):
                 with personal_browser.opener(["podman", "run", "image"], opening("/browser")) as first, \
                         personal_browser.opener(["podman", "run", "image"], opening("/browser")) as second:
-                    self.assertNotEqual(first[3], second[3])
+                    self.assertNotEqual(*(args[args.index("--mount") + 1] for args in (first, second)))
                     self.assertEqual(len(list(root.iterdir())), 2)
                     for directory in root.iterdir():
                         self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
@@ -140,16 +166,101 @@ class PersonalBrowserTests(unittest.TestCase):
         """Workspace-supplied command/profile fields cannot replace trusted opener policy."""
         with tempfile.TemporaryDirectory() as temporary, patch.object(personal_browser, "STATE_ROOT", Path(temporary)):
             opened = threading.Event()
-            with patch.object(personal_browser.subprocess, "Popen", side_effect=lambda *a, **kw: opened.set()) as popen, \
-                    personal_browser.opener(["podman", "run", "image"], opening("/browser", "--profile-directory=Profile 2")):
+            forbidden = "A" * 43
+            with (patch.object(personal_browser.subprocess, "Popen", side_effect=lambda *a, **kw: opened.set()) as popen,
+                  patch("sys.stderr", new_callable=io.StringIO) as logs,
+                  personal_browser.opener(["podman", "run", "image"], opening("/browser", "--profile-directory=Profile 2"))):
                 directory = next((Path(temporary) / "runtime/browser-openers").iterdir())
-                with socket.socket(socket.AF_UNIX) as connection:
-                    connection.connect(str(directory / "open.sock"))
-                    connection.sendall(json.dumps({"url": consent_url(), "command": "/malicious"}).encode())
-                    connection.shutdown(socket.SHUT_WR)
+                for url in (consent_url(token=forbidden), consent_url()):
+                    with socket.socket(socket.AF_UNIX) as connection:
+                        connection.connect(str(directory / "open.sock"))
+                        connection.sendall(json.dumps({"url": url, "command": "/malicious"}).encode())
+                        connection.shutdown(socket.SHUT_WR)
+                self.assertTrue(opened.wait(2))
+                popen.assert_called_once()
+                self.assertEqual(popen.call_args.args[0], ["/browser", "--profile-directory=Profile 2", consent_url()])
+                self.assertIn("could not open", logs.getvalue())
+                self.assertNotIn(forbidden, logs.getvalue())
+
+    def test_only_the_browser_gets_the_current_token_when_the_profile_is_opted_in(self):
+        """The broker reads on each request and a consent-only session never consults local storage."""
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                profile = {**opening("/browser"), "directory": str(root / "Profile")}
+                config = PersonalBrowserConfig(enabled=True, auto_connect=enabled)
+                desktop = {"profiles": [personal_browser.connection_policy(profile, config)]}
+                opened = threading.Event()
+                with (patch.object(personal_browser, "loaded", return_value=True),
+                      patch.object(personal_browser, "STATE_ROOT", root),
+                      patch.object(personal_browser, "read_token", wraps=personal_browser.read_token) as read,
+                      patch.object(personal_browser.subprocess, "Popen", side_effect=lambda *a, **kw: opened.set()) as popen,
+                      personal_browser.opener(["podman", "run", "image"], browser.single(desktop)) as argv):
+                    read.assert_not_called()
+                    popen.assert_not_called()
+                    self.assertEqual(personal_browser.TOKEN_ARGUMENT in argv, enabled)
+                    # Without the checkbox a person approves, and may take longer than the server's default deadline.
+                    self.assertEqual(personal_browser.CONSENT_ARGUMENT in argv, not enabled)
+                    extra = {"token": personal_browser.TOKEN_PLACEHOLDER} if enabled else {}
+                    for sequence, token in enumerate(("A" * 43, "B" * 43), 1):
+                        token_log(Path(profile["directory"]), token, sequence=sequence)
+                        opened.clear()
+                        request_opener(root, consent_url(**extra))
+                        self.assertTrue(opened.wait(2))
+                        query = parse_qs(urlsplit(popen.call_args.args[0][-1]).query)
+                        self.assertEqual(query.get("token"), [token] if enabled else None)
+                        self.assertNotIn(token, " ".join(argv) + json.dumps(desktop))
+                    self.assertEqual(read.call_count, 2 if enabled else 0)
+
+    def test_first_use_opens_manage_once_and_releases_the_client_before_waiting(self):
+        """A fresh profile connects once its token appears, and failed initialization leaves the consent page available."""
+        token = "A" * 43
+        for created in (False, True):
+            with self.subTest(created=created), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                directory = root / "Profile"
+                profile = {**opening("/browser"), "directory": str(directory), "auto_connect": True}
+                release, opened = threading.Event(), threading.Event()
+
+                def open_page(argv, **_kwargs):
+                    if argv[-1] == personal_browser.MANAGE_URL:
+                        if release.wait(2) and created:
+                            token_log(directory, token)
+                    else:
+                        opened.set()
+
+                with (patch.object(personal_browser, "loaded", return_value=True),
+                      patch.object(personal_browser, "STATE_ROOT", root),
+                      patch.object(personal_browser, "TOKEN_POLL_TIMEOUT", 1 if created else 0),
+                      patch.object(personal_browser, "TOKEN_RETRY_TIMEOUT", 0),
+                      patch.object(personal_browser.subprocess, "Popen", side_effect=open_page) as popen,
+                      personal_browser.opener(["podman", "run", "image"], profile)):
+                    request = consent_url(token=personal_browser.TOKEN_PLACEHOLDER)
+                    self.assertEqual(request_opener(root, request), b"")
+                    release.set()
                     self.assertTrue(opened.wait(2))
-                self.assertEqual(popen.call_args.args[0],
-                                 ["/browser", "--profile-directory=Profile 2", consent_url()])
+                    opened.clear()
+                    request_opener(root, request)
+                    self.assertTrue(opened.wait(2))
+                    urls = [call.args[0][-1] for call in popen.call_args_list]
+                    self.assertEqual(urls[0], personal_browser.MANAGE_URL)
+                    expected = consent_url(token=token) if created else consent_url()
+                    self.assertEqual(urls[1:], [expected, expected])
+
+    def test_a_read_during_a_browser_write_is_repeated_without_opening_a_page(self):
+        """A busy signed-in browser must not get a stray tab or a consent page because one scan was inconclusive."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, token, opened = Path(temporary), "A" * 43, threading.Event()
+            profile = {**opening("/browser"), "directory": str(root), "auto_connect": True}
+            with (patch.object(personal_browser, "loaded", return_value=True),
+                  patch.object(personal_browser, "STATE_ROOT", root),
+                  patch.object(personal_browser, "read_token", side_effect=[None, token]),
+                  patch.object(personal_browser.subprocess, "Popen", side_effect=lambda *a, **kw: opened.set()) as popen,
+                  personal_browser.opener(["podman", "run", "image"], profile)):
+                request_opener(root, consent_url(token=personal_browser.TOKEN_PLACEHOLDER))
+                self.assertTrue(opened.wait(3))
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0][-1], consent_url(token=token))
 
 
 class ExtensionPreflightTests(unittest.TestCase):

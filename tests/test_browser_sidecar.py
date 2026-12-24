@@ -1,5 +1,6 @@
 """Sibling browser boundaries, independent of installed Podman."""
 from pathlib import Path
+import io
 import json
 import signal
 import tempfile
@@ -12,12 +13,129 @@ from agent_box import browser, config, config_menu, herdr, paths, runtime
 from agent_box.errors import AgentBoxError
 from agent_box.mounts import MountSpec
 from agent_box.workspace import Workspace
+from test_extension_token import token_log
 from test_runtime import IsolatedRuntimeTest
 
 DESKTOP = {"profiles": [{"id": "chrome:Default", "label": "Work", "argv": ["fixture"], "directory": ""}], "note": ""}
 
 
 class BrowserPolicyTests(unittest.TestCase):
+    def test_both_single_profile_paths_rewrite_only_the_extension_timeout(self):
+        """Host stdio and the workspace socket need the same actionable message without losing MCP output."""
+        personal = browser.personal_browser
+        argv = ["podman", "run", "--name", "browser", "image"]
+        other = b'{"jsonrpc":"2.0", "id":1, "error":{"message":"an unrelated failure"}}\n'
+        timeout = {"id": 2, "result": {"isError": True, "content": [{"type": "text", "text": personal.TOKEN_TIMEOUT}]}}
+        lines = other + json.dumps(timeout).encode() + b"\n"
+
+        @contextmanager
+        def opener(command, profile):
+            self.assertEqual(profile["id"], "chrome:Default")
+            yield [*command, personal.TOKEN_ARGUMENT]
+
+        for mode in ("run", "serve"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                process = Mock(stdin=None, stdout=io.BytesIO(lines), poll=Mock(return_value=17), wait=Mock(return_value=17))
+                with (patch.object(browser.signal, "signal"), patch.object(personal, "opener", side_effect=opener),
+                      patch.object(browser, "create_container", return_value=["fixture"]),
+                      patch.object(browser, "remove_container") as removed,
+                      patch.object(browser.subprocess, "Popen", return_value=process) as started):
+                    if mode == "run":
+                        sink = io.BytesIO()
+                        with patch.object(browser.sys, "stdout", Mock(buffer=sink)):
+                            self.assertEqual(browser.run(argv, DESKTOP), 17)
+                        output = sink.getvalue()
+                    else:
+                        with (patch.object(browser.os, "chdir"), patch.object(browser.os, "chmod"),
+                              patch.object(browser.socket, "socket") as listener,
+                              patch.object(browser, "owner_alive", return_value=True)):
+                            connection = listener.return_value.__enter__.return_value
+                            peer = Mock()
+                            peer.__enter__ = Mock(return_value=peer)
+                            peer.__exit__ = Mock(return_value=False)
+                            connection.accept.side_effect = [(peer, None), SystemExit(0)]
+                            with self.assertRaises(SystemExit):
+                                browser.serve(directory, argv, {}, DESKTOP)
+                            output = b"".join(call.args[0] for call in peer.sendall.call_args_list)
+                    self.assertTrue(process.stdout.closed)
+                    self.assertEqual(started.call_args.kwargs["stdout"], browser.subprocess.PIPE)
+                    removed.assert_called()
+                self.assertTrue(output.startswith(other))
+                result = json.loads(output.splitlines()[1])
+                self.assertEqual(result["id"], 2)
+                text = result["result"]["content"][0]["text"]
+                for part in ("Work (chrome:Default)", "extension is enabled", "Approve the consent page",
+                             "wait a minute", "repeat the call"):
+                    self.assertIn(part, text)
+                self.assertNotIn(personal.TOKEN_ENV, text)
+
+    def test_prepared_host_and_workspace_commands_contain_only_the_browser_launch_policy(self):
+        """The token must never enter an agent's MCP command, broker argv or files beside the session socket."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            token = "A" * 43
+            profile_dir = root / "profile"
+            token_log(profile_dir, token)
+            profile = {**browser.single(DESKTOP), "directory": str(profile_dir)}
+            saved = config.PersonalBrowserConfig(enabled=True, auto_connect=True)
+
+            def broker(argv, **kwargs):
+                (Path(argv[argv.index("serve") + 1]) / "mcp.sock").touch()
+                return Mock()
+
+            personal = browser.personal_browser
+            with (patch.object(personal, "require_desktop"), patch.object(personal, "read_token") as read,
+                  patch.object(personal, "resolve", return_value=(profile, "registered")),
+                  patch.object(browser, "ensure_image"),
+                  patch.object(browser.runtime_bundle, "prepare", return_value=root / "runtime"),
+                  patch.object(browser.subprocess, "Popen", side_effect=broker) as started):
+                desktop, _ = personal.prepare(saved)
+                host = browser.prepare(root / "host", root / "project", root / "project", desktop=desktop)
+                workspace = browser.prepare(root / "workspace", root / "project", root / "project",
+                                            desktop=desktop, container="workspace")
+            for command in (host, workspace, started.call_args.args[0]):
+                self.assertNotIn(token, " ".join(command))
+            self.assertEqual(json.loads(host[-1]), desktop)
+            self.assertEqual(json.loads(started.call_args.args[0][-1]), desktop)
+            self.assertTrue(browser.single(desktop)["auto_connect"])
+            self.assertNotIn(token, json.dumps(desktop))
+            read.assert_not_called()
+            for path in (root / "workspace").iterdir():
+                if path.is_file():
+                    self.assertNotIn(token.encode(), path.read_bytes())
+
+    def test_term_interrupts_the_token_output_pump_and_reaps_podman(self):
+        """A host client closing during the timed connection must not strand its Podman process or opener."""
+        personal = browser.personal_browser
+        argv = ["podman", "run", "--name", "browser", "image"]
+        process = Mock(stdin=None, stdout=io.BytesIO(), poll=Mock(return_value=None))
+        cleaned = []
+
+        @contextmanager
+        def opener(command, profile):
+            try:
+                yield [*command, personal.TOKEN_ARGUMENT]
+            finally:
+                cleaned.append("opener")
+
+        def interrupted(*_args):
+            handler = install.call_args.args[1]
+            handler(signal.SIGTERM, None)
+
+        with (patch.object(browser.signal, "signal") as install,
+              patch.object(personal, "opener", side_effect=opener),
+              patch.object(browser, "create_container", return_value=["fixture"]),
+              patch.object(browser.subprocess, "Popen", return_value=process),
+              patch.object(browser, "pump_output", side_effect=interrupted),
+              patch.object(browser, "remove_container", side_effect=lambda _argv: cleaned.append("container"))):
+            with self.assertRaises(SystemExit) as stopped:
+                browser.run(argv, DESKTOP)
+        self.assertEqual(stopped.exception.code, 0)
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once_with(timeout=5)
+        self.assertTrue(process.stdout.closed)
+        self.assertEqual(cleaned, ["opener", "container"])
+
     def test_term_during_worker_cleanup_leaves_opener_and_container_cleanup_running(self):
         """The observer can signal a browser during cleanup after EOF or an earlier SIGTERM."""
         argv = ["podman", "run", "--name", "browser", "image"]

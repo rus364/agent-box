@@ -1656,13 +1656,17 @@ class PersonalBrowserConfig:
     #: Entries such as ``chrome:Profile 1`` or a bare directory of the preferred
     #: browser; ``["all"]`` follows what is installed; empty is the last-used profile.
     profiles: list[str] = field(default_factory=list)
+    auto_connect: bool = False
 
     def to_dict(self):
-        return {"enabled": self.enabled, "browser": self.browser, "profiles": list(self.profiles) if isinstance(self.profiles, list) else self.profiles}
+        return {"enabled": self.enabled, "browser": self.browser,
+                "profiles": list(self.profiles) if isinstance(self.profiles, list) else self.profiles,
+                "auto_connect": self.auto_connect}
 
     @classmethod
     def from_dict(cls, data):
-        return cls(_bool(data, "enabled", False), (_str(data, "browser") or "auto"), _copied(data, "profiles", list))
+        return cls(_bool(data, "enabled", False), (_str(data, "browser") or "auto"), _copied(data, "profiles", list),
+                   _bool(data, "auto_connect", False))
 
     def validate(self):
         from .personal_browser import ALL, BROWSERS, split_choice, valid_directory

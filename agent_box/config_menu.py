@@ -107,12 +107,21 @@ HELP = {
     "box.env": "Additional per-launch environment policy. Forward secrets by variable name; literal values are stored in config and exposed in process arguments.",
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
-    "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; agent-box config --personal overrides it for one project; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
-    "host.personal_browser.enabled": "Requires Playwright Extension in each chosen profile. A single profile without it opens the store page at launch; install it and start a new session. With several, the page opens on the agent's first call to that profile, and the session continues after you install it. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
+    "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default. Use agent-box config --personal for one project or --[no-]personal-browser for one session. Requires a local Linux desktop and rootless Podman. Access covers the signed-in profile.",
+    "host.personal_browser.enabled": "Requires Playwright Extension in each chosen profile. A single profile without it opens the store page at launch. Install it and start a new session. With several, the page opens on the first call to that profile. Install it, then repeat the call. Use the extension's Manage clients page to disconnect.",
     "host.personal_browser.browser": "Preferred browser for bare profile directories and the last-used profile. "
     "Auto prefers Google Chrome, then Chromium. The checklist and All profiles cover both installed browsers. "
     "Browser-qualified choices use the named browser. Snap/Flatpak and remote/headless desktops are unsupported.",
-    "host.personal_browser.profiles": "Chrome and Chromium profiles found on this computer. Tick one, several, or all; nothing ticked uses the browser's last-used profile. With several, the agent names a profile for each action and each asks for its own browser consent. A profile that is not listed can be typed by hand. The host reads profile names and extension registration only; no profile data is copied or mounted.",
+    "host.personal_browser.profiles": "Tick one, several, or all Chrome and Chromium profiles. Nothing ticked uses the preferred browser's last-used profile. With several, the agent names the profile for each action. You can type an unlisted profile by hand. The host reads profile names and extension registration to find the choices.",
+    "host.personal_browser.auto_connect": (
+        "Off by default. Turn on globally or in agent-box config --personal for one project. Use Profiles to narrow access. "
+        "Any session with personal browser access can act in the chosen signed-in profiles without a click. No extra setup.\n\n"
+        "agent-box reads only the Playwright extension's token from the profile's local storage on the host and never saves it. "
+        "The browser receives it on its command line. Unknown profile directories still ask for consent. If the token cannot be "
+        "read, approve the consent page before the call's 30-second deadline.\n\n"
+        "Turn this off for new sessions and disconnect current clients on the extension's Manage clients page. Rotate token ends access "
+        "with other copies of the token. agent-box picks up the new token, but may take about a minute to see it."
+    ),
     "host.claude_skill_links": "Link agent-box's managed shared skills into Claude's skill directory when applying configuration.",
     "host.tool_skills": "Install short agent-box skills for the tools you enable: Kubernetes or k3s, Podman or Skopeo, AWS CLI and Yandex Cloud CLI. They appear and disappear with those tools, also when only your personal settings for a project enable one. Off removes them all.",
     "box.tools": ("Optional groups baked into the workspace image. Python, Node.js, uv, Bun and mise are built in. "
@@ -244,6 +253,7 @@ LABELS = {
 }
 #: Labels a bare key cannot carry because the same key means something else elsewhere.
 PATH_LABELS = {
+    "host.personal_browser.auto_connect": "Connect without confirmation",
     "workflow.worktrees": "Git worktrees",
     "workflow.parallel_tasks": "Parallel tasks",
     "agents.agy": "Antigravity CLI",

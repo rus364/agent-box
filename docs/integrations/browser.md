@@ -197,7 +197,8 @@ To give every project all profiles and narrow that for one of them, set the
 global choice and override it in the project's personal settings:
 
 ```bash
-agent-box config set host.personal_browser.enabled=true 'host.personal_browser.profiles=["all"]'
+agent-box config set --global host.personal_browser.enabled=true 'host.personal_browser.profiles=["all"]'
+agent-box config proposal apply
 cd ~/code/shop
 agent-box config set --personal 'host.personal_browser.profiles=["chrome:Profile 1"]'
 agent-box config set --personal --reset host.personal_browser.profiles
@@ -228,8 +229,8 @@ session or reconnecting its extension keeps that session's original profiles.
 Several profiles still make one MCP server. Every browser tool gets a required
 `profile` argument, and `browser_profiles` lists the available ones. The
 session's own helper process passes each call to that profile's Playwright
-container, which starts on the first call for the profile and asks for consent
-there. Calls to different profiles do not wait for each other. A failed or
+container, which starts on the first call for the profile. By default the
+extension asks for consent there. Calls to different profiles do not wait for each other. A failed or
 disconnected profile leaves the others working, and its next call reconnects.
 All containers stop with the session. A browser profile that is closed is opened first.
 
@@ -252,21 +253,59 @@ Install the extension there, then start a new agent-box session. That launch
 continues without the personal-browser MCP server. A disabled registration gets
 an instruction to enable it at `chrome://extensions` instead.
 
-Only profile-selection and extension-registration metadata (`Local State`,
-`Preferences`, `Secure Preferences`) is read on the host; none is copied to the
-workspace. An empty selection is resolved from last-used metadata when available and
-pinned for that launch. Unknown/custom layouts, missing or unreadable metadata
-and conflicting records produce an explicit installation link and retain the
-normal consent flow. A saved registration does not prove the extension is loaded
+Profile selection and extension registration use `Local State`, `Preferences`
+and `Secure Preferences` on the host. Automatic connection additionally reads the
+Playwright extension's token from the selected profile's local storage. The
+workspace receives neither the metadata nor the token. An empty selection is
+resolved from last-used metadata when available and pinned for that launch.
+Unknown/custom layouts, missing or unreadable metadata
+and conflicting records produce an explicit installation link. A saved registration does not prove the extension is loaded
 or allowed by browser policy; recently changed browser state may not yet be
 saved. This is a metadata check, not a timeout-based connection test.
 
-The first browser tool opens the extension's consent page in that browser.
-Approve there and select the tab. This grants access to signed-in browser state;
-tab groups are a convenience, not a per-tab security boundary. Use the extension
-icon/status page to see connections and Disconnect a client. Agent-box never
-configures the extension's approval-bypass token. If you configured a token
-elsewhere, regenerate it in the extension and restart the browser to revoke it.
+By default, the first browser tool opens the extension's consent page in the
+chosen profile. Approve there and select the tab. Consent grants access to the
+whole signed-in profile; tab groups are a convenience, not a per-tab security
+boundary. Use the extension's **Manage clients** page to see and disconnect clients.
+The page waits until you answer. If it asks you to update the extension, do so
+at `chrome://extensions` and repeat the call.
+
+### Connect without confirmation
+
+Turn on **Connect without confirmation** under **Host → Personal browser** in
+`agent-box config` to set the global default, or use `agent-box config --personal`
+to override it for one project. The checkbox starts off. It applies to new
+sessions in both launch modes and requires no additional setup. Use **Profiles**
+in the same menu to narrow the selection. Profiles whose directory cannot be
+resolved still ask for consent.
+
+```bash
+agent-box config set --global host.personal_browser.auto_connect=true
+agent-box config proposal apply
+agent-box config set --personal host.personal_browser.auto_connect=false
+agent-box config set --personal --reset host.personal_browser.auto_connect
+```
+
+Use `agent-box config set --personal host.personal_browser.auto_connect=true` to
+turn it on for one project even when the global setting is off.
+
+While the checkbox is on, any session with personal browser access can act in
+the chosen signed-in profiles without a click. For each connection, agent-box
+reads only this extension's token from the profile's local storage on the host
+and never saves it. On first use, it may open the extension's management page
+so the extension can create its token. The browser receives the token in the
+extension URL on its command line, as in the upstream flow.
+
+The local storage format belongs to the browser. If agent-box cannot read the
+token, the usual consent page opens with Playwright's 30-second connection
+deadline. If the call fails, approve the page if one is asking in that profile,
+check that the extension is enabled and up to date, and repeat the call. If you just rotated
+the token, wait a minute before repeating the call so the browser can save it.
+
+Turn off the checkbox to require consent in new sessions. Disconnect current
+clients from the extension's **Manage clients** page, or stop their sessions to prevent
+reconnection. **Rotate token** in the extension revokes other copies of the old
+token for new connections. agent-box uses the new token once the browser saves it.
 
 The existing pinned Playwright container supplies the MCP runtime. For personal
 access its extension relay uses host loopback in both launch modes, because the
@@ -286,11 +325,12 @@ other's container. Existing launcher sessions keep their immutable runtime;
 restart agent-box to adopt this lifecycle fix, then resume the conversation.
 Exiting the MCP process stops its container/relay, while tmux detach keeps the
 session alive. Disconnect or a browser restart interrupts browser operations. The next tool
-request can open a fresh consent page; it waits for approval before proceeding.
+request opens a fresh connection and reads the token again when automatic
+connection was enabled at launch.
 Exit/stop the agent session to prevent further connection requests.
-Turning the checkbox off applies to future launches; disconnect existing clients
-or stop their sessions to end current access. User tabs, profiles and installed
-extensions are preserved.
+Turning personal browser access off applies to future launches; disconnect
+existing clients or stop their sessions to end current access. User tabs,
+profiles and installed extensions are preserved.
 
 Initial support is a native Chrome/Chromium installation on a local Linux
 graphical desktop with local rootless Podman. SSH/Coder, nested/headless sessions,
@@ -298,4 +338,4 @@ Snap/Flatpak browsers and policies that prevent extension/debugger access are
 unsupported. There is no fallback to another profile or remote debugging mode.
 If the consent page cannot load, check the selected browser/profile and extension
 installation; if policy blocks it, use isolated browsing. No host Node.js or
-Playwright installation, manual MCP JSON, debug port or token is required.
+Playwright installation, manual MCP JSON or debug port is required.

@@ -22,7 +22,7 @@ TOOL = {"name": "browser_navigate", "inputSchema": {"type": "object", "propertie
 #: A Playwright MCP stand-in that says which profile's process answered.
 SERVER = """
 import json, sys
-name, waiting = sys.argv[1], None
+name, wrong_token, waiting = sys.argv[1], sys.argv[2], None
 def say(**message): print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
 for line in sys.stdin:
     message = json.loads(line)
@@ -36,6 +36,7 @@ for line in sys.stdin:
         if url == "crash": sys.exit(1)
         if url in ("hold", "ask"): waiting = message["id"]
         if url == "ask": say(id=0, method="roots/list")
+        elif url == "wrong-token": say(id=message["id"], result={"isError": True, "content": [{"type": "text", "text": wrong_token}]})
         elif url != "hold": say(id=message["id"], result={"content": [{"type": "text", "text": f"{name} {arguments}"}]})
     elif method is None:
         say(id=waiting, result={"content": [{"type": "text", "text": f"{name} got {message}"}]})
@@ -72,7 +73,8 @@ class RelayTests(unittest.TestCase):
         if ident in self.broken:
             raise self.broken[ident]
         self.started.append(ident)
-        process = subprocess.Popen([sys.executable, "-c", SERVER, ident], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        process = subprocess.Popen([sys.executable, "-c", SERVER, ident, personal_browser.TOKEN_TIMEOUT],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         return process, lambda: self.released.append(ident)
 
     def finish(self):
@@ -152,6 +154,19 @@ class RelayTests(unittest.TestCase):
         self.assertIn("https://b", self.text(self.answer(), 3))
         self.post({"method": "notifications/cancelled", "params": {"requestId": 2}})
         self.assertEqual(self.text(self.answer(), 2), "chrome:Default cancelled")
+
+    def test_a_refused_token_names_only_that_profile_and_says_how_to_retry(self):
+        """The timeout needs an actionable profile name, and the other account must stay reachable."""
+        self.call(2, "wrong-token", "chrome:Default")
+        reply = self.answer()
+        self.assertTrue(reply["result"]["isError"])
+        text = self.text(reply, 2)
+        for part in ("Work (chrome:Default)", "extension is enabled", "Approve the consent page",
+                     "wait a minute", "repeat the call"):
+            self.assertIn(part, text)
+        self.assertNotIn(personal_browser.TOKEN_ENV, text)
+        self.call(3, "https://b", "chromium:Default")
+        self.assertIn("https://b", self.text(self.answer(), 3))
 
     def test_a_failed_or_ended_profile_leaves_the_others_and_can_reconnect(self):
         """Closing one browser must not take away the session's other accounts."""
@@ -396,6 +411,20 @@ class DiscoveryTests(Desktop):
 
 
 class SelectionTests(Desktop):
+    def test_launch_notices_only_ask_for_consent_where_it_is_still_needed(self):
+        """The checkbox covers all known profiles while an unknown directory still requires consent."""
+        for enabled in (False, True):
+            config = PersonalBrowserConfig(True, profiles=["chrome:Default", "chrome:Profile 2", "chromium:Default"],
+                                           auto_connect=enabled)
+            path = personal_browser.browser_user_data_dir.side_effect
+            with patch.object(personal_browser, "browser_user_data_dir",
+                              side_effect=lambda name: path(name) if not name.endswith("/chromium") else None):
+                selection, notice = personal_browser.prepare(config)
+            self.assertEqual([profile["auto_connect"] for profile in selection["profiles"]], [enabled, enabled, False])
+            self.assertEqual("without confirmation: chrome:Default, chrome:Profile 2" in notice, enabled)
+            consent = "chromium:Default" if enabled else "chrome:Default, chrome:Profile 2, chromium:Default"
+            self.assertIn(f"opens for: {consent}", notice)
+
     def test_profiles_without_the_extension_stay_available_and_are_named(self):
         """Skipping them would need a new session after installing the extension; nothing opens before use."""
         with patch.object(personal_browser.subprocess, "Popen") as opened:
@@ -524,6 +553,29 @@ class SelectionTests(Desktop):
 
 class ContainerTests(unittest.TestCase):
     ARGV = ["podman", "run", "--name", "prepared", "image"]
+
+    def test_only_known_profiles_get_a_deadline_in_a_mixed_session(self):
+        """An unknown profile directory still allows unhurried approval in its consent page."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            saved = PersonalBrowserConfig(auto_connect=True)
+            profiles = [{"id": ident, "label": ident, "directory": directory, "argv": []}
+                        for ident, directory in (("chrome:Default", str(root / "Default")),
+                                                 ("chrome:Profile 2", str(root / "Profile 2")), ("chromium", ""))]
+            for profile in profiles[:2]:
+                Path(profile["directory"]).mkdir()
+            with (patch.object(personal_browser, "STATE_ROOT", root),
+                  patch.object(browser, "create_container") as created, patch.object(browser, "remove_container"),
+                  patch.object(browser.subprocess, "Popen")):
+                desktop = {"note": "", "profiles": [personal_browser.connection_policy(profile, saved)
+                                                    for profile in profiles]}
+                session = browser.relay(self.ARGV, desktop, [], None)
+                for ident, profile in session.profiles.items():
+                    _, release = profile.start(ident)
+                    args = created.call_args.args[0]
+                    release()
+                    self.assertEqual(personal_browser.TOKEN_ARGUMENT in args, ident.startswith("chrome:"))
+                session.run()
 
     def test_profiles_have_their_own_container_and_opener(self):
         """A shared name lets one profile's cleanup remove another's connection."""

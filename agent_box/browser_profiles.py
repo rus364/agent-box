@@ -15,6 +15,7 @@ import subprocess
 import threading
 
 from .errors import AgentBoxError
+from .personal_browser import explain_timeout
 
 ARGUMENT = "profile"
 LISTING = "browser_profiles"
@@ -114,6 +115,7 @@ class Profile:
                     sent.discard(key)
                     known = self.pending.pop(key, None)
                 if known is not None:
+                    explain_timeout(message, self.ident, self.label)
                     self.relay.reply(message)
         # The process may take a moment to exit after closing its output.
         self.ended = process
@@ -137,7 +139,7 @@ class Profile:
         release()
 
 
-def end_process(process):
+def stop_process(process):
     if process.poll() is None:
         process.terminate()
         try:
@@ -145,7 +147,13 @@ def end_process(process):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def end_process(process):
+    stop_process(process)
     for stream in (process.stdin, process.stdout):
+        if stream is None:
+            continue
         try:
             stream.close()
         except OSError:
