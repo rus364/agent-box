@@ -938,17 +938,21 @@ records the verdict without provider usage or reviewer wall time.
   unknown and blocks application. A receipt is
   operational evidence, not an unforgeable credential.
 - Receipts live in `WORKFLOW_STATE/families/<family>/review-results`
-  (directories 0700, files 0400), at most 20 per family, 32 MiB total,
-  8 MiB each and seven days.
-  Pruning removes only verified owned files.
+  (directories 0700, files 0400), with up to 20 per bound task, 8 MiB each,
+  32 MiB per family and a seven-day lifetime. Pruning removes only verified
+  owned files. The newest receipt of each task and the whole-diff receipt it
+  references have priority over older history. The per-task budget index also
+  retains that whole-diff entry. Age applies to every receipt, and the family
+  byte limit removes the oldest protected receipts if necessary.
 - All managed runs sample stdout, stderr and the result file every 100 ms
   and check again after group shutdown. A file over 128 MiB stops the run
   without accepting its output. Bursts can exceed that threshold between
   samples. The final response limit remains 4 MiB.
 - Raw managed reviewer streams go to
   `families/<family>/review-results/streams/<task>/<round>/<run>`, read-only and cut to
-  8 MiB once finished. Retention applies the receipt limits to completed
-  captures. Done removes the task's captures once its review lock is free.
+  8 MiB once finished. Completed captures have a separate family limit of
+  20 runs, 32 MiB and seven days. Done removes the task's captures once its
+  review lock is free.
   A failed removal is reported as `review_streams_error` and leaves
   the task Done. If the host denies durable capture for an authorized round, the
   scoped runner uses anonymous captures and reports `raw_streams: temporary`.

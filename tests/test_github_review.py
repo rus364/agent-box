@@ -546,6 +546,29 @@ class CloudReviewTests(LandingCase):
         self.assertEqual(again["review_budget"]["used"], 1)
         self.assertIsNone(self.published())
 
+    def test_lost_bot_receipt_recovery_opens_a_local_round_on_the_same_head(self):
+        """The recovery command can replace a lost verdict on the unchanged pull request."""
+        self.review()
+        self.comments.append(self.request_comment())
+        self.answer(CLAUDE_PASS)
+        first = self.review()
+        Path(first["result_path"]).unlink()
+        with self.assertRaisesRegex(AgentBoxError, "Review result is missing") as lost:
+            self.dispatch(["review-result", "7"])
+        command = shlex.split(str(lost.exception).split("Rerun ", 1)[1].split(". ", 1)[0])
+        self.assertEqual(command[:3], ["workflow", "review", "7"])
+
+        self.config.workflow.review.models = [candidate("codex", "local-model", "high")]
+        with patch.object(workflow.shutil, "which", return_value="/fixture/codex"), \
+                patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run:
+            recovered = self.review(*command[3:])
+        run.assert_called_once()
+        self.assertIsNone(self.published())
+        self.assertNotEqual(recovered["round"], first["round"])
+        self.assertEqual(recovered["scope"], first["scope"])
+        self.assertEqual(recovered["reconciliation"]["status"], "applied")
+        self.assertNotIn("focused", recovered)
+
     def test_an_ended_round_is_closed_but_preserves_its_published_question(self):
         """The budget closes the old round while its request still identifies the paid review."""
         self.config.workflow.review.wait_seconds = 1
