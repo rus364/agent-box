@@ -216,6 +216,21 @@ class DeltaReviewTests(WorkflowCase):
                 BINDING.provider, BINDING.server, BINDING.project, recursive=True)):
             self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
 
+    def test_expired_voluntary_pass_does_not_block_finish_after_a_small_edit(self):
+        """Receipt expiry cannot add a review requirement to a below-threshold edit on the same base."""
+        self.config.workflow.merge_mode, self.config.workflow.auto_push = "local", False
+        self.config.workflow.review.max_lines = 1000
+        self.task.description = "## Acceptance\n- [x] requirement"
+        self.native_round("--whole-diff")
+        passed = self.native_result()
+        self.assertEqual(passed["reconciliation"]["status"], "applied")
+        self.commit("change.py", 1)
+
+        with patch.object(workflow.review_results, "MAX_AGE", -1):
+            validation = self.run_workflow("validate", "1", "--", "true")
+            self.assertEqual(validation["validation"]["exit"], 0)
+            self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
+
     def test_fix_after_base_move_uses_the_mechanical_baseline_and_carries_findings_in_required_reading(self):
         """A sibling's work must not hide or inflate a fix, and a focused PASS accepts the whole head."""
         source = self.reviewed("Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Missing bounds check")
@@ -399,8 +414,27 @@ class DeltaReviewTests(WorkflowCase):
         self.commit("change.py", 1)
         opened = self.native_round()
         self.assertNotIn("focused", opened)
-        self.assertRegex(opened["carry_reason"], error)
-        self.assertIn(whole, opened["carry_reason"])
+        self.assertRegex(opened["receipt_loss"], error)
+        self.assertIn(whole, opened["receipt_loss"])
+
+    def test_missing_anchor_index_entry_does_not_trigger_review_on_the_same_base(self):
+        """A lost whole-diff index entry explains why focus is unavailable even when review is optional."""
+        findings = "Verdict: NEEDS_WORK\n- [HIGH] change.py:1 — Check limits"
+        whole = self.reviewed(findings)
+        self.commit("change.py", 1)
+        self.assertEqual(self.native_round()["focused"]["whole_round"], whole)
+        self.native_result(findings)
+        state = workflow.read_review_state(self.root, BINDING, self.task)
+        state["results"] = [record for record in state["results"] if record["round"] != whole]
+        workflow.save_review_state(self.root, BINDING, self.task, state)
+        self.config.workflow.review.max_lines = 1000
+        self.commit("change.py", 1)
+
+        result = self.native_round()
+        self.assertNotIn("launch", result)
+        self.assertEqual(result["review"]["verdict"], "SKIPPED")
+        self.assertIn("missing from the index", result["receipt_loss"])
+        self.assertIn(whole, result["receipt_loss"])
 
     def test_new_production_path_or_inconclusive_result_restores_whole_review(self):
         """A patch outside the original task or without actionable findings needs a fresh assessment."""

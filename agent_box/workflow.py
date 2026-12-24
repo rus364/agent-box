@@ -816,7 +816,8 @@ def reconcile_command(task, round_id):
 
 
 def review_receipt_recovery(task, round_id, reason):
-    return f"{reason} (round {round_id}). Rerun workflow review {shlex.quote(task.id)} --whole-diff"
+    return (f"{reason} (round {round_id}). Rerun workflow review {shlex.quote(task.id)} --whole-diff --managed. "
+            "Use --native in place of --managed for a native review")
 
 
 def read_review_receipt(root, task, record):
@@ -1402,8 +1403,10 @@ def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, pr
     if not moved and not prepare and (review.incremental == "off" or review.final_review):
         return {}
 
-    def unavailable(reason):
-        return {"carry_reason": reason} if moved else {}
+    def unavailable(reason, *, receipt_loss=False):
+        if moved:
+            return {"carry_reason": reason}
+        return {"receipt_loss": reason} if receipt_loss else {}
 
     try:
         binding = Binding.session(root) or Binding.load(root)
@@ -1468,8 +1471,8 @@ def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, pr
             anchor = next((item for item in records if item["round"] == whole_round), None)
             if not anchor:
                 if whole_round:
-                    return {"carry_reason": review_receipt_recovery(
-                        task, whole_round, "Review result is missing from the index")}
+                    return unavailable(review_receipt_recovery(
+                        task, whole_round, "Review result is missing from the index"), receipt_loss=True)
                 return required
             whole, _ = applied_round(root, binding, task, anchor)
         if whole.get("focused") or not within_review_scope(root, whole, head, fork):
@@ -1484,7 +1487,7 @@ def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, pr
             return unavailable(str(exc))
         raise
     except review_results.InvalidReceipt as exc:
-        return {"carry_reason": str(exc)}
+        return unavailable(str(exc), receipt_loss=True)
     except (AgentBoxError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         return unavailable(str(exc) if isinstance(exc, AgentBoxError) else "Cannot compare previous review")
 
@@ -4605,9 +4608,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                     "outcome": f"accepted by the delta threshold of round {delta['round']}; not a PASS, no round started",
                     "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
         dismissal_note = review_dismissal_note(read_review_state(root, binding, task))
-    full_review_reason = {}
-    if changes.get("carry_reason") and not changes.get("focus"):
-        full_review_reason["carry_reason"] = changes["carry_reason"]
+    full_review_reason = ({key: changes[key] for key in ("carry_reason", "receipt_loss") if key in changes}
+                          if not changes.get("focus") else {})
     final = final_review_status(settings, saved)
     if final and final["stage"] == "complete" and not args.whole_diff:
         return {"task": task.id, "scope": fingerprint, **saved["review"], "final_review": final,
@@ -4648,7 +4650,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             saved = evidence(root, task, fingerprint, base)
             saved["review"] = {"verdict": "SKIPPED", "reason": "Configured review policy"}
             save_evidence(root, task, saved)
-        return {**saved, "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}
+        return {**saved, **full_review_reason,
+                "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}
     binding.require_task_projects(adapter, [parent, task] if task.id != parent.id else tasks)
     brief = read_brief(args.brief) if args.brief else None
     supported_spawns = {tuple(pair) for pair in args.project_native}
