@@ -12,8 +12,7 @@ from .paths import CONTAINER_MCODE_ROOT, expand_user
 
 MIN_VERSION = (0, 8, 8)
 IMAGE_VERSION = "0.8.9"
-VERSION_REQUIREMENT = (f"{'.'.join(map(str, MIN_VERSION))} or newer in the "
-                       f"{MIN_VERSION[0]}.{MIN_VERSION[1]}.x line")
+VERSION_REQUIREMENT = f"{'.'.join(map(str, MIN_VERSION))} or newer"
 # Pinned local catalog. provider list --json reports no models for built-in accounts.
 BUILTIN_MODELS = ("minimax/MiniMax-M4", "minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M3")
 EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
@@ -309,19 +308,17 @@ def managed_binary(provider):
 
 
 def version_status(text: str) -> str:
-    """Patch releases can share a CLI contract. A new line needs fresh evidence."""
+    """There is no upper bound: an update must not disable a working CLI, and each run checks its protocol itself."""
     parts = text.split(".")
     if len(parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]{0,8}", part) for part in parts):
         return "malformed"
     version = tuple(map(int, parts))
-    if version < MIN_VERSION:
-        return "too_old"
-    return "compatible" if version[:2] == MIN_VERSION[:2] else "incompatible"
+    return "too_old" if version < MIN_VERSION else "compatible"
 
 
 def version_error(problem, *, workspace):
     remedy = ("Run agent-box build on the host, save active sessions, run agent-box stop and relaunch."
-              if workspace else "Install a compatible @minimax-ai/code on the host PATH.")
+              if workspace else "Install or update @minimax-ai/code on the host PATH.")
     name = "Workspace MiniMax Code" if workspace else "MiniMax Code"
     return f"{name} {problem}. Requires {VERSION_REQUIREMENT}. {remedy}"
 
@@ -339,8 +336,6 @@ def _checked_version(raw, returncode, *, workspace):
         problem = "returned malformed --version output"
     elif status == "too_old":
         problem = f"{version} is too old"
-    elif status == "incompatible":
-        problem = f"{version} is incompatible"
     else:
         return version
     raise AgentBoxError(version_error(problem, workspace=workspace))
