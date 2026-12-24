@@ -338,6 +338,8 @@ def leave_session():
         if names & mcode.ACCOUNT_ENV:
             # The CLI keeps the chosen account under other names, which restore it in every nested command.
             names |= mcode.ACCOUNT_ENV
+        if "AGENT_BOX_STATE_DIR" in names:
+            names.add("AGENT_BOX_WORKFLOW_STATE")  # A Codex launch derives it from the directory above.
         for name in names:
             environment.pop(name, None)
         environment.update(opened["restore"])

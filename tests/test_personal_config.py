@@ -383,14 +383,17 @@ class PersonalConfigTests(unittest.TestCase):
         personal_config.save(self.first, {
             "tracker": {"enabled": False}, "host": {"notifications": {"enabled": False}},
             "box": {"network": {"ports": ["0.0.0.0:8080:80"]},
-                    "env": {"set": {"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first"}}}}, baseline=saved)
+                    "env": {"set": {"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first",
+                                "AGENT_BOX_STATE_DIR": "/first"}}}}, baseline=saved)
         os.environ["TMPDIR"] = "/before"
-        before = {name: os.environ[name] for name in ("PATH", "XDG_CONFIG_HOME", "TMPDIR")}
+        os.environ.setdefault("AGENT_BOX_STATE_DIR", str(self.first / "state"))
+        before = {name: os.environ[name] for name in ("PATH", "XDG_CONFIG_HOME", "TMPDIR", "AGENT_BOX_STATE_DIR")}
         launched = runtime.launch_config(LaunchOptions(overrides={"api-keys": True}))
         self.assertEqual(launched.box.network.ports, ["0.0.0.0:8080:80"])
         with self.session(launched):
             os.environ.update({"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first",
-                               "AGENT_BOX_NOTIFY_OFF": "1"})
+                               "AGENT_BOX_NOTIFY_OFF": "1", "AGENT_BOX_STATE_DIR": "/first",
+                               "AGENT_BOX_WORKFLOW_STATE": "/first/workflow"})
             self.assertFalse(self.move(self.first))
             again = runtime.launch_config()
             self.assertEqual((again.tracker.enabled, again._launch["notify"]), (False, False))
@@ -404,8 +407,8 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertTrue(there.tracker.enabled)
             self.assertEqual(there.box.network.ports, [])
             self.assertEqual(there._launch, {"api-keys": True})
-            self.assertNotIn("STAGE", os.environ)
-            self.assertNotIn("AGENT_BOX_NOTIFY_OFF", os.environ)
+            for name in ("STAGE", "AGENT_BOX_NOTIFY_OFF", "AGENT_BOX_WORKFLOW_STATE"):
+                self.assertNotIn(name, os.environ)
             self.assertEqual({name: os.environ[name] for name in before}, before)
 
     def test_a_session_of_a_project_without_personal_settings_also_starts_the_next_one_afresh(self):

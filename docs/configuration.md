@@ -459,6 +459,8 @@ gets the project's variables from that session's own environment, but not the
 global ones: pass `--env` or use a new terminal. A launch from a host session
 uses your saved personal browser choice for its project. The session keeps its
 project's proxy choice. `config describe` shows both there as `host-only`.
+A session keeps the names of the variables you set, without their values, so
+`config describe` lists them there under `box.env.forward`.
 
 Variables also reach the agent-box commands that an agent runs. A project that
 sets `XDG_CONFIG_HOME` or a `PATH` without Git changes where those commands look
