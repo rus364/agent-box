@@ -456,6 +456,18 @@ class ConfigMenuTests(unittest.TestCase):
             self.assertTrue(load_config(config_path).workflow.worktrees)
             self.assertTrue(json.loads(config_path.read_text())["workflow"]["worktrees"])
 
+    def test_a_non_string_personal_browser_profile_can_be_corrected_in_the_editor(self):
+        """A hand-edited entry must get a validation message and leave the field repairable."""
+        import curses
+
+        config = Config.from_dict({"host": {"personal_browser": {"profiles": ["chrome:Default", 2]}}})
+        enter = [*select("host"), "\n", *select("personal_browser", ("host",)), "\n",
+                 *select("profiles", ("host", "personal_browser")), "\n"]
+        save = ["\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, screen = self.edit(config, [*enter, "\n", "\n", "\x15", *'["chrome:Default"]', "\n", *save])
+        self.assertIn("host.personal_browser.profiles must be a list of names", "\n".join(screen.drawn))
+        self.assertEqual(result.config.host.personal_browser.profiles, ["chrome:Default"])
+
     def test_project_git_worktrees_menu_can_override_enabled_global_default(self):
         """An explicit project opt-out survives reload instead of inheriting the global opt-in."""
         import curses

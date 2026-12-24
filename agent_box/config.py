@@ -1655,18 +1655,30 @@ class PersonalBrowserConfig:
 
     enabled: bool = False
     browser: str = "auto"
-    profile: str = ""
+    #: Entries such as ``chrome:Profile 1`` or a bare directory of the preferred
+    #: browser; ``["all"]`` follows what is installed; empty is the last-used profile.
+    profiles: list[str] = field(default_factory=list)
 
     def to_dict(self):
-        return {"enabled": self.enabled, "browser": self.browser, "profile": self.profile}
+        return {"enabled": self.enabled, "browser": self.browser, "profiles": list(self.profiles) if isinstance(self.profiles, list) else self.profiles}
 
     @classmethod
     def from_dict(cls, data):
-        return cls(_bool(data, "enabled", False), (_str(data, "browser") or "auto"), _str(data, "profile"))
+        return cls(_bool(data, "enabled", False), (_str(data, "browser") or "auto"), _copied(data, "profiles", list))
 
     def validate(self):
-        if self.profile in (".", "..") or any(char in self.profile for char in "/\\\0\n\r"):
-            return ["host.personal_browser.profile must be a directory name such as Default or Profile 2"]
+        from .personal_browser import ALL, BROWSERS, split_choice, valid_directory
+
+        if not isinstance(self.profiles, list) or not all(isinstance(item, str) for item in self.profiles):
+            return ["host.personal_browser.profiles must be a list of names"]
+        if ALL in self.profiles:
+            return [] if self.profiles == [ALL] else ["host.personal_browser.profiles: use all by itself"]
+        for item in self.profiles:
+            browser, directory = split_choice(item)
+            if not valid_directory(directory) or ":" in item and browser not in BROWSERS:
+                return ["host.personal_browser.profiles entries must look like chrome:Default, chromium:Profile 2 or Profile 2"]
+        if len(set(self.profiles)) != len(self.profiles):
+            return ["host.personal_browser.profiles contains a duplicate"]
         return []
 
 

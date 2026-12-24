@@ -404,7 +404,7 @@ itself access. Make those choices for one project in your personal layer:
 
 ```bash
 agent-box config --personal
-agent-box config set --personal host.personal_browser.enabled=true 'host.personal_browser.profile="Profile 1"'
+agent-box config set --personal host.personal_browser.enabled=true 'host.personal_browser.profiles=["chrome:Profile 1"]'
 agent-box config set --personal --reset host.personal_browser
 ```
 

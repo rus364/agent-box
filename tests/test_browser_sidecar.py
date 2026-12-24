@@ -14,6 +14,8 @@ from agent_box.mounts import MountSpec
 from agent_box.workspace import Workspace
 from test_runtime import IsolatedRuntimeTest
 
+DESKTOP = {"profiles": [{"id": "chrome:Default", "label": "Work", "argv": ["fixture"], "directory": ""}], "note": ""}
+
 
 class BrowserPolicyTests(unittest.TestCase):
     def test_term_during_worker_cleanup_leaves_opener_and_container_cleanup_running(self):
@@ -50,10 +52,10 @@ class BrowserPolicyTests(unittest.TestCase):
                       patch.object(browser, "remove_container", side_effect=remove),
                       patch.object(browser.subprocess, "call", side_effect=wait)):
                     if ended:
-                        self.assertEqual(browser.run(argv, ["desktop"]), 0)
+                        self.assertEqual(browser.run(argv, DESKTOP), 0)
                     else:
                         with self.assertRaises(SystemExit) as stopped:
-                            browser.run(argv, ["desktop"])
+                            browser.run(argv, DESKTOP)
                         self.assertEqual(stopped.exception.code, 0)
                 self.assertEqual(finished, ["opener", "container"])
 
@@ -280,7 +282,7 @@ class HostBrowserTests(IsolatedRuntimeTest):
                      patch.object(runtime.shutil, 'which', return_value='/bin/'+agent), \
                      patch.object(runtime, 'HOST_SESSIONS_ROOT', host_sessions), \
                      patch.object(browser, 'ensure_image'), \
-                     patch.object(runtime.personal_browser, 'prepare', return_value=(['fixture'], 'test profile')), \
+                     patch.object(runtime.personal_browser, 'prepare', return_value=(DESKTOP, 'test profile')), \
                      patch.object(runtime, 'tmux_enabled', return_value=False), \
                      patch.object(runtime.subprocess, 'call', return_value=0) as call:
                     runtime.host_main(agent, ['sample prompt'])
