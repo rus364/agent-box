@@ -1,5 +1,73 @@
 # Release notes
 
+## 0.6.0
+
+Changes that need your attention:
+
+- The personal browser setting `host.personal_browser.profile` is now the list
+  `host.personal_browser.profiles`. The old value is ignored, so choose your
+  profile again in `agent-box config`; until then, the last-used profile is used.
+- `agent-box config ai` is gone. Open a session in the project and ask the agent
+  to "set up agent-box here".
+- Skills for Kubernetes, containers, AWS and Yandex Cloud are installed with
+  their tools, and `ab-setup` with any saved settings. Turn off **Host → Tool
+  skills** (`host.tool_skills`) if you do not want the tool skills.
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
+  reopen host sessions. The first new box rebuilds the image; with the `aws`
+  tool group this also makes `aws help` work.
+
+New:
+
+- **Several browser profiles.** An agent can use several of your Chrome and
+  Chromium profiles in one session: tick them in the menu, or choose all.
+  agent-box finds the profiles and shows their names. The agent names a profile
+  for each action, each profile asks for its own consent, and a missing
+  Playwright extension can be installed during the session. With one profile the
+  tools stay as they were.
+  [Several profiles](docs/integrations/browser.md#several-profiles)
+- **Personal settings for one project.** `agent-box config --personal` keeps
+  your own choices for a project on this host, outside the repository. They can
+  narrow or widen what you set globally, such as browser profiles, credentials,
+  tools or the workflow.
+  [Personal project settings](docs/configuration.md#personal-project-settings)
+- **Setup by asking.** The `ab-setup` skill goes through every group of settings,
+  proposes values for your goals, previews the changes and asks before it writes.
+  `agent-box config describe` now lists each external API once, with commands for
+  its settings and models.
+  [Project setup](docs/configuration.md#set-up-a-project-with-an-agent)
+- **Tool skills.** Short skills tell agents what they get wrong with these tools
+  inside agent-box: which cluster or account a command reaches, how a local image
+  gets into the project's cluster, what nested Podman cannot do.
+  [Tool skills](docs/integrations/skills.md#tool-skills)
+- **Parallel tasks without delegation.** With worktrees on and worker delegation
+  off, the coordinator implements one task itself and can give the others to the
+  configured workers. [Workflow](docs/integrations/workflow.md#git-worktrees)
+- **Fixes go to the worker.** With delegation on, a review result with findings
+  names the command that hands them to the worker, and the agent edits directly
+  only within one stated limit: one production file and about ten lines. Merge
+  conflicts follow the same rule.
+  [Workflow](docs/integrations/workflow.md)
+- **Dismissing findings.** `workflow.review.dismiss` (off by default) lets the
+  coordinator dismiss a LOW or MEDIUM review finding with a recorded reason. HIGH
+  and CRITICAL stay with the reviewer and you.
+  [Reviews](docs/integrations/workflow.md#review)
+
+Fixed:
+
+- After an accepted review, a small fix no longer needs a new round only because
+  it touches several files, such as the code and its test. Line limits and
+  sensitive paths still apply.
+- MiniMax Code works from version 0.8.8 on, without an upper limit. Before,
+  updating to 0.9 made agent-box skip it.
+- The latest review result of every task is kept. Before, the rounds of one task
+  could remove the results of others.
+- A finished Codex answer is no longer lost when one of its reads has no recorded
+  end.
+- A box opened from a linked worktree gets the repository's Git directory, so Git
+  works there. A task worktree also sees the main checkout's project settings and
+  tracker binding, read-only.
+- Repository paths that contain a comma no longer stop a box from starting.
+
 ## 0.5.6
 
 - A managed reviewer that opens an image or another file it cannot read as text
