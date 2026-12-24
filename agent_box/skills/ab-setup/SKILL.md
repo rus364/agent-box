@@ -17,7 +17,7 @@ Walk every section and its descendants in the overview. Use this map to interpre
 | `box` | Languages and tools, local services and networking, isolation, browsing, desktop access and persistent data |
 | `credentials` | Which existing accounts or identities the workspace needs access to |
 | `tracker` | Whether and where to track tasks and how to scope the project |
-| `workflow` | Task coordination, review strictness, model quality, cost and speed, plan sync, worktrees and delivery |
+| `workflow` | Task coordination, working and tracker languages, review strictness, model quality, cost and speed, plan sync, worktrees and delivery |
 | `host` | Notifications, desktop browser access, terminal integration and skill discovery |
 | `usage` | Which usage and quota displays the user wants |
 
