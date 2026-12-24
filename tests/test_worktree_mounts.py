@@ -1,4 +1,6 @@
 """The repository a box needs when it opens from a linked worktree."""
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
@@ -6,10 +8,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_box import paths, runtime
-from agent_box.config import Config
+from agent_box import cli, paths, project_config, runtime
+from agent_box.config import Config, effective_config
 from agent_box.errors import AgentBoxError
 from agent_box.mounts import MountSpec, podman_bind_mounts
+from agent_box.repo_binding import BINDING_FILE, Binding, binding_document
 from agent_box.workspace import resolve_workspace
 from test_runtime import IsolatedRuntimeTest
 
@@ -42,6 +45,9 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         self.git("worktree", "add", "-q", "-b", branch, str(path), cwd=main)
         return path
 
+    def managed_worktree(self, main):
+        return self.worktree(main, main / ".agent-box/worktrees/1-task", "ab/1-task")
+
     def binds(self, cwd, *extra, override=""):
         """The box's mounts inside this test's directory, as ``{destination: read_only}``."""
         binds = runtime.workspace_binds(resolve_workspace(cwd, override), list(extra), runtime.PACKAGE_ROOT, Config())
@@ -54,12 +60,78 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
                                      ("sibling", False, "sibling-task"), ("bare", True, "bare-task")):
             with self.subTest(name=name):
                 main, common = self.repository(name, bare=bare)
-                worktree = self.worktree(main, self.root / location)
+                worktree = self.worktree(main, self.root / location, "ab/1-task")
                 for part in ("objects", "refs"):  # An interrupted init, which Git passes over.
                     (worktree / "sub/.git" / part).mkdir(parents=True)
                 (worktree / "sub/.git/HEAD").touch()
                 for cwd in (worktree, worktree / "sub"):
                     self.assertEqual(self.binds(cwd), {worktree: False, common: False})
+
+    def test_mounted_file_supplies_settings_and_binding_until_a_local_edit(self):
+        """Readers need the inherited document, and a session edit must preserve its other settings."""
+        main, common = self.repository()
+        worktree = self.managed_worktree(main)
+        directory = worktree / "sub"
+        directory.mkdir()
+        main_file = main / BINDING_FILE
+        binding = Binding("vikunja", "https://tracker.example", "12")
+        document = binding_document(main, binding)
+        document["workflow"] = {"merge_mode": "local", "worktrees": True}
+        project_config.save(main_file, document, baseline=Config())
+        original = main_file.read_bytes()
+        (main / "host-only.txt").touch()
+        self.enterContext(mock.patch("agent_box.config.CONFIG_FILE", self.root / "global.json"))
+        host = effective_config(Config(), project_root=worktree)
+        snapshot = self.root / "session"
+        runtime.sync_tracker_runtime(host, snapshot, policy=True)
+
+        mounts = self.binds(directory)
+        self.assertEqual(mounts, {worktree: False, common: False, main_file: True})
+        hidden = main.rename(self.root / "unmounted")
+        for destination in mounts:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            (hidden / destination.relative_to(main)).rename(destination)
+        self.assertFalse((main / "host-only.txt").exists())
+
+        with (contextlib.chdir(directory), mock.patch.object(runtime, "inside_box", return_value=True),
+              mock.patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot / "config.json")})):
+            description = cli.config_description("workflow.merge_mode")
+            self.assertEqual(description["project_file"], str(main_file))
+            self.assertEqual(description["fields"][0]["effective"], host.workflow.merge_mode)
+            self.assertEqual(Binding.session(worktree), binding)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.config_set(["--project", 'workflow.merge_mode="github"'])
+            local_file = worktree / BINDING_FILE
+            self.assertEqual(cli.config_description("workflow.merge_mode")["project_file"], str(local_file))
+            edited = effective_config().workflow
+            self.assertEqual(edited.merge_mode, "github")
+            self.assertTrue(edited.worktrees)
+            self.assertEqual(Binding.session(worktree), binding)
+            self.assertEqual(main_file.read_bytes(), original)
+
+    def test_only_an_uncovered_inherited_regular_file_adds_a_mount(self):
+        """Local settings win, and existing mount choices and symlink refusals still apply."""
+        main, common = self.repository()
+        worktree = self.managed_worktree(main)
+        ordinary = self.worktree(main, self.root / "ordinary", "ab/2-ordinary")
+        main_file = main / BINDING_FILE
+        local_file = worktree / BINDING_FILE
+        project_config.save(main_file, {"workflow": {"merge_mode": "local"}}, baseline=Config())
+        self.assertEqual(self.binds(worktree, MountSpec(main, False)), {main: False})
+        self.assertEqual(self.binds(ordinary), {ordinary: False, common: False})
+
+        project_config.save(local_file, {"workflow": {"merge_mode": "github"}}, baseline=Config())
+        self.assertEqual(self.binds(worktree), {worktree: False, common: False})
+        self.assertEqual(effective_config(Config(), project_root=worktree).workflow.merge_mode, "github")
+        local_file.unlink()
+        local_file.symlink_to("missing.json")
+        self.assertEqual(self.binds(worktree), {worktree: False, common: False})
+        local_file.unlink()
+
+        target = main_file.rename(main / "settings.json")
+        main_file.symlink_to(target)
+        self.assertEqual(self.binds(worktree), {worktree: False, common: False})
 
     def test_a_repository_path_with_a_comma_still_opens(self):
         """Podman splits an unquoted --mount at commas, so the added mount would stop the launch."""
@@ -80,27 +152,59 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         (worktree / "sub").mkdir()  # Without the checkout's .git file the metadata is of no use.
         self.assertEqual(self.binds(worktree / "sub", override=str(worktree / "sub")), {worktree / "sub": False})
 
+    def join_warnings(self, workspace, binds):
+        box = mock.Mock(binds=binds, image="sha256:test")
+        with (mock.patch.object(runtime.host_podman, "require"),
+              mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
+              mock.patch.object(runtime, "launch_config", return_value=Config()),
+              mock.patch.object(runtime, "existing_workspace_spec", return_value=box),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Pid": os.getpid()}}),
+              mock.patch.object(runtime.host_k3s, "inherit"),
+              mock.patch.object(runtime, "protect_mounts"),
+              mock.patch.object(runtime, "session_runtime", side_effect=SystemExit),
+              mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit)):
+            runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT, apply_integrations=False)
+        return [call.args[0] for call in warn.call_args_list]
+
     def test_joining_a_box_without_the_repository_says_why_git_fails(self):
         """A running box keeps its mounts, and Git's own error would not name the remedy."""
         main, common = self.repository()
         worktree = self.worktree(main, self.root / "linked")
         for present, source, warned in ((worktree, worktree, True), (common, common, False), (main, main, False),
                                         (main, self.root / "state", True)):
-            box = mock.Mock(binds={worktree: (worktree, False), present: (source, False)}, image="sha256:test")
-            with self.subTest(present=present.name, source=source.name), \
-                    mock.patch.object(runtime.host_podman, "require"), \
-                    mock.patch.object(runtime, "resolve_workspace", return_value=resolve_workspace(worktree, str(self.root))), \
-                    mock.patch.object(runtime, "launch_config", return_value=Config()), \
-                    mock.patch.object(runtime, "existing_workspace_spec", return_value=box), \
-                    mock.patch.object(runtime.host_k3s, "inherit"), \
-                    mock.patch.object(runtime, "protect_mounts"), \
-                    mock.patch.object(runtime, "session_runtime", side_effect=SystemExit), \
-                    mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit):
-                runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT)
-            messages = [call.args[0] for call in warn.call_args_list if str(common) in call.args[0]]
-            self.assertEqual(len(messages), warned)
-            if warned:  # A plain stop would look for a box of this worktree alone.
-                self.assertIn(f"agent-box --workspace {self.root} stop", messages[0])
+            with self.subTest(present=present.name, source=source.name):
+                binds = {worktree: (worktree, False), present: (source, False)}
+                messages = self.join_warnings(resolve_workspace(worktree, str(self.root)), binds)
+                messages = [message for message in messages if str(common) in message]
+                self.assertEqual(len(messages), warned)
+                if warned:  # A plain stop would look for a box of this worktree alone.
+                    self.assertIn(f"agent-box --workspace {self.root} stop", messages[0])
+
+    def test_joining_after_project_settings_appear_recommends_a_restart(self):
+        """A live box can still be joined after setup, but its inherited settings require a new mount."""
+        main, common = self.repository()
+        worktree = self.managed_worktree(main)
+        workspace = resolve_workspace(worktree)
+        binds = {path: (path, read_only) for path, read_only in self.binds(worktree).items()}
+        main_file = main / BINDING_FILE
+        document = binding_document(main, Binding("vikunja", "https://tracker.example", "12"))
+        project_config.save(main_file, document, baseline=Config())
+
+        self.assertIn(common, binds)
+        messages = [message for message in self.join_warnings(workspace, binds) if str(main_file) in message]
+        message, = messages
+        self.assertIn("project settings and tracker binding", message)
+        self.assertIn(f"agent-box --workspace {worktree} stop", message)
+        for path, read_only in ((main_file, True), (main, False)):
+            with self.subTest(covering=path):
+                self.assertFalse(any(str(main_file) in message for message in
+                                     self.join_warnings(workspace, {**binds, path: (path, read_only)})))
+        with mock.patch("agent_box.mounts.os.path.samefile", return_value=False):  # The file was saved again since.
+            message, = [message for message in self.join_warnings(workspace, {**binds, main_file: (main_file, True)})
+                        if str(main_file) in message]
+        self.assertIn(f"agent-box --workspace {worktree} stop", message)
+        project_config.save(worktree / BINDING_FILE, document, baseline=Config())
+        self.assertFalse(any(str(main_file) in message for message in self.join_warnings(workspace, binds)))
 
     def test_maintenance_in_a_box_keeps_the_worktrees_it_cannot_see(self):
         """Git would drop an old sibling's registration and with it the changes staged there."""
