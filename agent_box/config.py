@@ -195,8 +195,6 @@ class CodexConfig:
 AGENT_LABELS = {"claude": "Claude Code", "codex": "Codex", "mcode": "MiniMax Code", "agy": "Antigravity CLI",
                 "freehand": "Freehand"}
 LAUNCH_AGENTS = tuple(AGENT_LABELS)
-# Guided setup needs an interactive CLI that accepts an initial prompt.
-CONFIG_AI_AGENTS = tuple(name for name in LAUNCH_AGENTS if name != "freehand")
 EXTERNAL_ENDPOINTS = tuple(name for name in LAUNCH_AGENTS if name in CLI_MODEL_DEFAULTS)
 # Freehand shares another CLI's endpoint, catalog and default.
 EXTERNAL_AGENTS = (*EXTERNAL_ENDPOINTS, "freehand")
@@ -808,7 +806,7 @@ AGENT_EFFORTS = {
     "agy": agy.EFFORTS,
     "freehand": API_EFFORTS["freehand"],
 }
-WORKFLOW_SKILLS = ("ab-setup", "ab-adopt", "ab-normalize", "ab-interview", "ab-plan", "ab-work", "ab-sync", "ab-review", "ab-pr", "ab-land")
+WORKFLOW_SKILLS = ("ab-adopt", "ab-normalize", "ab-interview", "ab-plan", "ab-work", "ab-sync", "ab-review", "ab-pr", "ab-land")
 REVIEW_PRESETS = {"thorough": (2, 80), "balanced": (5, 200), "light": (10, 500)}
 # Off, or the highest finding severity a NEEDS_WORK round may carry for its delta to count.
 REVIEW_INCREMENTAL = ("off", "LOW", "MEDIUM", "HIGH", "CRITICAL")

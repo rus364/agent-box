@@ -13,7 +13,6 @@ from . import statusline as statusline_module
 from . import usage as usage_module
 from .atomicio import read_json
 from .config import (
-    CONFIG_AI_AGENTS,
     EXTERNAL_AGENTS,
     LAUNCH_AGENTS,
     effective_config,
@@ -43,7 +42,6 @@ def usage_text() -> None:
   agent-box config [--project | --personal | show | describe [PATH] | check [mcode|agy] | apply]
   agent-box config set --project|--personal|--global [--dry-run] PATH=JSON... [--reset PATH]...
   agent-box config proposal [apply | discard]
-  agent-box config ai [{"|".join(CONFIG_AI_AGENTS)}]
   agent-box usage [{"|".join(usage_module.PROVIDERS)}|all] [--no-cache] [--json]
   agent-box usage --panel
   agent-box notify test | menu
@@ -93,12 +91,11 @@ Configuration:
   config --project        Edit this repository's .agent-box.json
   config --personal       Edit your own settings for this project, kept on this host outside the repository
   config show             Effective settings, tokens redacted
-  config describe [PATH]  JSON per setting for agents: help, layered values, project eligibility; secrets redacted
+  config describe [PATH]  Redacted JSON overview or setting details, with help, layered values and API catalog drill-down
   config set --project    Validate, diff and save .agent-box.json changes; values are JSON, --reset inherits again
   config set --personal   The same for your own project settings; runs in a host terminal outside agent sessions
   config set --global     Record checked global changes as this checkout's proposal; credentials stay in the menu
   config proposal         Show the proposal; apply saves and applies it on the host after a y/N confirmation
-  config ai [AGENT]       Configure agent-box with an agent session in the box; offers global proposals after it
   config check            Check notification settings and show setup guidance
   config check mcode      Check MiniMax hooks, browsers and shared skills without starting tools
   config check agy        Check Antigravity settings, hooks, MCP and skills without starting tools
@@ -458,11 +455,11 @@ def _masked(value, at):
 def config_description(prefix: str = "") -> dict:
     """Every setting as data for an agent: help, values by layer, project eligibility.
 
-    Help, masking, order and eligibility are the menu's and the project
-    loader's own, so ``config ai`` cannot explain or scope a setting
-    differently from ``agent-box config``. A snapshot inside a box renders
-    only some sections; the rest keep help and defaults but claim no global
-    value, instead of passing defaults off as the host's choices.
+    Help, masking, order and eligibility follow ``agent-box config`` and
+    the project loader. External API settings, model IDs and individual model
+    settings have separate paths so an API's catalog does not flood its
+    settings view. Sections omitted from a snapshot keep help and defaults
+    but claim no global value.
     """
     from . import config_menu, personal_config, project_config
     from .config import TRACKER_PROVIDERS, Config, TrackerConnection
@@ -511,6 +508,20 @@ def config_description(prefix: str = "") -> dict:
     tree["tracker"].setdefault("recursive", False)
     fields = []
 
+    def external_summary(rel, dotted, value):
+        if not rel or dotted == prefix:
+            return None
+        command = f"Run `agent-box config describe {dotted}`"
+        if len(rel) == 1 and not prefix:
+            return f"{command} for this API's settings."
+        if rel[1:2] == ("models",):
+            if len(rel) == 2:
+                count = len(value)
+                return f"{count} {'model' if count == 1 else 'models'}. {command} to list model IDs."
+            if len(rel) == 3:
+                return f"{command} for this model's settings."
+        return None
+
     def walk(data, at=()):
         model_values = config_menu.menu_model_values(data, at, tree)
         for key in config_menu.menu_keys(data, at, include_storage=True):
@@ -519,12 +530,17 @@ def config_description(prefix: str = "") -> dict:
             leaf = not isinstance(value, dict) or config_menu.json_field(full)
             selected = not prefix or dotted == prefix or dotted.startswith(prefix + ".")
             if selected:
+                rel = config_menu.external(full) if not leaf else None
+                summary = external_summary(rel, dotted, value)
+                if summary and len(rel) == 3:
+                    fields.append({"path": dotted, "type": "section", "help": summary})
+                    continue
                 shown = model_values[key] if model_values is not None else value
                 entry = {"path": dotted, "type": _DESCRIBED_TYPES[type(shown)] if leaf else "section",
                          "project_allowed": project_config.project_field(full) is not None,
                          "personal_allowed": personal_config.personal_field(full) is not None}
                 if leaf:
-                    choices = config_menu.value_choices(full, data, tree)
+                    choices = config_menu.value_choices(full, data, tree, include_model_ids=dotted == prefix)
                     if choices:
                         entry["choices"] = list(choices)
                     if config_menu.candidate_list(full):
@@ -566,14 +582,16 @@ def config_description(prefix: str = "") -> dict:
                             entry["source"] = "project"
                         else:
                             entry["source"] = "default" if layered == layers["default"] else "global"
-                entry["help"] = config_menu.help_for(full)
+                entry["help"] = summary or config_menu.help_for(full)
                 fields.append(entry)
+                if summary:
+                    continue
             if not leaf and (selected or prefix.startswith(dotted + ".")):
                 walk(value, full)
 
     walk(tree)
     if not fields:
-        raise AgentBoxError(f"no setting {prefix}; 'agent-box config describe' lists every path")
+        raise AgentBoxError(f"no setting {prefix}; start with 'agent-box config describe'")
     result = {"source": source, "project_file": str(project_file)}
     if personal:
         result["personal_file"] = str(personal_config.file_for(personal_config.project_root()))
@@ -599,7 +617,7 @@ def _setting_path(text: str, baseline: dict | None) -> tuple[str, ...]:
     from . import config_proposal
     path = config_proposal.setting_path(baseline, text) if baseline is not None else tuple(text.split("."))
     if not all(path):
-        die(f"config set: invalid setting path {text!r}; 'agent-box config describe' lists every path")
+        die(f"config set: invalid setting path {text!r}; start with 'agent-box config describe'")
     return path
 
 
@@ -631,11 +649,10 @@ def _show_setting_changes(before: dict, after: dict, source: Path, file: Path) -
 
 
 def config_set(args: list[str]) -> None:
-    """``config set``: the checked, diffed write ``config ai`` agents use.
+    """``config set`` validates and previews edits from the setup skill.
 
-    Values are JSON, so a type is never guessed (``"off"`` against ``false``).
-    The whole resulting file passes the project loader's validation before
-    anything is written; no apply, PATH or user directory is touched.
+    JSON preserves types and each scope validates the whole proposed change.
+    A global proposal requires a separate host confirmation to take effect.
     """
     from . import personal_config, project_config
     project = personal = global_scope = dry_run = False
@@ -750,7 +767,7 @@ def _checked_global(baseline: dict, proposal: dict):
                                 "setting; change it in 'agent-box config'")
         if (current is _MISSING or isinstance(current, dict) and not config_menu.json_field(path)
                 or rel and rel[1:2] == ('models',) and rel[3:4] == ('discovered',)):
-            raise AgentBoxError(f"config set --global: {dotted} is not a setting; 'agent-box config describe' lists every path")
+            raise AgentBoxError(f"config set --global: {dotted} is not a setting; start with 'agent-box config describe'")
         override = config_proposal.model_override(path)
         if dotted in proposal["reset"] and not override and _lookup(defaults, path) is _MISSING:
             raise AgentBoxError(f"config set --global: {dotted} has no built-in value to reset to")
@@ -877,64 +894,9 @@ def config_proposal_command(args: list[str]) -> None:
     print("Saved and applied the global proposal")
 
 
-CONFIG_AI_SKILL = "ab-config/SKILL.md"
-
-
 def _inside_session() -> bool:
-    """A box, or any agent session reading a snapshot: config ai would nest a session there."""
+    """A workspace box or an agent session reading a rendered snapshot."""
     return Path("/run/.containerenv").is_file() or effective_config_source()["kind"] == "runtime"
-
-
-def _offer_global_proposal() -> None:
-    """Hand a pending proposal to ``config proposal apply``; a refusal is reported, not fatal here."""
-    from . import config_proposal
-    try:
-        if not config_proposal.proposal_path().is_file():
-            return
-    except AgentBoxError:
-        return  # Outside Git there is nowhere a proposal could be.
-    if not sys.stdin.isatty():
-        print("agent-box: a global proposal is pending; run 'agent-box config proposal apply' in a terminal")
-        return
-    try:
-        config_proposal_command(["apply"])
-    except AgentBoxError as exc:
-        print(f"agent-box: {exc}", file=sys.stderr)
-    except SystemExit:
-        pass  # die() already said why; the proposal stays for later.
-
-
-def config_ai(args: list[str]) -> None:
-    """``config ai [AGENT]``: configure agent-box together with an agent.
-
-    The session is an ordinary interactive box launch whose first prompt points
-    at the shipped ab-config skill on the read-only launcher mount, so launching
-    installs and applies nothing. The agent saves project changes through
-    ``config set --project`` and can only propose global ones; this host command
-    offers a pending proposal before the session and again when it ends or
-    detaches, because the box itself can never apply it.
-    """
-    from . import runtime
-    from .launch_options import LaunchOptions
-    from .paths import CONTAINER_LAUNCHER_ROOT, MANAGED_SKILLS_SOURCE, PACKAGE_ROOT
-    if len(args) > 1 or args and args[0] not in CONFIG_AI_AGENTS:
-        die(f"expected: agent-box config ai [{'|'.join(CONFIG_AI_AGENTS)}]")
-    if _inside_session():
-        die("config ai starts its own agent session; run it in your own host terminal. Inside this session, ask "
-            f"the agent to read {MANAGED_SKILLS_SOURCE / CONFIG_AI_SKILL} and follow it")
-    _offer_global_proposal()
-    if not args and effective_config().agents.default not in CONFIG_AI_AGENTS:
-        die(f"Choose an interactive setup agent with agent-box config ai [{'|'.join(CONFIG_AI_AGENTS)}]")
-    skill = CONTAINER_LAUNCHER_ROOT / "agent_box/skills" / CONFIG_AI_SKILL
-    prompt = f"Read {skill} completely and follow it to configure agent-box for this project with me."
-    try:
-        runtime.runtime_main([*args, prompt], PACKAGE_ROOT, LaunchOptions(), apply_integrations=False)
-        code = 0
-    except SystemExit as exc:
-        code = exc.code
-    _offer_global_proposal()
-    if code:
-        raise SystemExit(code)
 
 
 def config_show() -> None:
@@ -994,10 +956,11 @@ def config_check() -> None:
 
 def _save_personal(root, before: dict, after: dict, **layers) -> None:
     from . import personal_config, upgrades
+    first = not personal_config.used()
     personal_config.save(root, after, **layers)
     print(f"Saved your settings for {root}: {personal_config.file_for(root)}. New launches use them.")
-    if personal_config.shared_switches(before) != personal_config.shared_switches(after):
-        # Their skills and agent profiles are installed on the host, not at launch.
+    if first or personal_config.shared_switches(before) != personal_config.shared_switches(after):
+        # Skills and agent profiles are installed on the host, not at launch; the first settings bring ab-setup.
         for line in upgrades.reconcile(force=True):
             print(line)
 
@@ -1100,8 +1063,6 @@ def config_command(args: list[str]) -> None:
         config_set(args[1:])
     elif args[:1] == ["proposal"]:
         config_proposal_command(args[1:])
-    elif args[:1] == ["ai"]:
-        config_ai(args[1:])
     elif args == ["check"]:
         config_check()
     elif args == ["check", "mcode"]:
@@ -1124,7 +1085,7 @@ def config_command(args: list[str]) -> None:
     elif args == ["apply"]:
         config_apply()
     else:
-        die("expected: agent-box config [--project|--personal|show|describe [PATH]|set --project|--personal|--global ...|proposal|ai|check|apply]")
+        die("expected: agent-box config [--project|--personal|show|describe [PATH]|set --project|--personal|--global ...|proposal|check|apply]")
 
 
 # -- completion --------------------------------------------------------

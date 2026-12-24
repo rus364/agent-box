@@ -142,8 +142,8 @@ class LinkCheckerTests(unittest.TestCase):
     def test_same_page_anchor_follows_github_slugs(self):
         """Code, punctuation and duplicate headings change the id GitHub generates."""
         problems = self.check({"README.md": (
-            "# Title\n\n## Use `config ai` (guided)\n\n## Notes\n\n## Notes\n\n"
-            "[a](#use-config-ai-guided) [b](#notes-1) [c](#notes-2)\n"
+            "# Title\n\n## Use `config show` (guided)\n\n## Notes\n\n## Notes\n\n"
+            "[a](#use-config-show-guided) [b](#notes-1) [c](#notes-2)\n"
         )})
         self.assertEqual(problems, ["README.md:9: #notes-2 (no such anchor)"])
 
@@ -171,10 +171,10 @@ class LinkCheckerTests(unittest.TestCase):
 
     def test_linked_code_in_a_heading_keeps_only_the_code_text(self):
         problems = self.check({"README.md": (
-            "# T\n\n## [`config ai`](README.md)\n\n## Show `[x](y)`\n\n"
-            "[a](#config-ai) [b](#config-aiconfigurationmd) [c](#show-xy)\n"
+            "# T\n\n## [`config show`](README.md)\n\n## Show `[x](y)`\n\n"
+            "[a](#config-show) [b](#config-showconfigurationmd) [c](#show-xy)\n"
         )})
-        self.assertEqual(problems, ["README.md:7: #config-aiconfigurationmd (no such anchor)"])
+        self.assertEqual(problems, ["README.md:7: #config-showconfigurationmd (no such anchor)"])
 
     def test_heading_link_with_parentheses_in_its_destination(self):
         problems = self.check({

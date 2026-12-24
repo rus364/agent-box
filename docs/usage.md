@@ -179,7 +179,9 @@ the image group or creating a host profile. Both modes use the same
 `~/.freehand/config.json`. Freehand 0.1.6 reads hooks and MCP servers only
 from this file. Agent-box preserves your settings, servers and trust choices.
 
-- Enable tracker or workflow to install [skills](integrations/skills.md).
+- Freehand has its own [skills directory](integrations/skills.md) at
+  `~/.freehand/skills`. Host `agent-box config apply` installs `ab-setup` there
+  from saved settings when `~/.freehand` exists or the Freehand image group is enabled.
   Trust the repository in Freehand to load project `AGENTS.md` and project
   skills. Check discovery with `agent-box freehand skills`.
 - With the [isolated browser](integrations/browser.md) enabled globally,

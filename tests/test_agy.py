@@ -419,13 +419,11 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
             runtime.prepare_container_lifetime_state(self.config, runtime_state=runtime_state)
         self.assertEqual(token.read_text(), "fixture")
 
-    def test_guided_setup_box_finalizes_once_using_mounted_skills_and_saved_settings(self):
-        """A reused box can finish setup through an ordinary launch after read-only guided setup."""
-        with self.assertRaises(SystemExit):
-            runtime.runtime_main(["agy"], runtime.PACKAGE_ROOT, LaunchOptions(tmux=False), apply_integrations=False)
-        initial = self.launch.call_args.args[0]
+    def test_box_finalizes_once_using_mounted_skills_and_saved_settings(self):
+        """A box created by an information command initializes its profile on the first ordinary launch."""
+        initial = self.plan_launch(["agy", "--help"], LaunchOptions(tmux=False, agy_state=True)).args[0]
         self.assertFalse(initial.setup_agy)
-        self.assertTrue(initial.agy_conversation)
+        self.assertFalse(initial.agy_conversation)
         self.assertTrue(self.plan_launch(["agy"]).args[0].setup_agy)
         container, skills = self.agy_container_fixture(target=self.root / "external-skills")
         running = replace(initial, admitted_id=container["Id"], creation_config=self.join_policy())
@@ -465,36 +463,6 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 self.assertIn("Cannot verify the workspace box", runtime.prepare_agy_box_profile(spec)[0])
         self.assertEqual(agy_settings.cleanup_workspace_states(runtime.STATE_ROOT), [])
         self.assertFalse((self.state / agy_settings.WORKSPACE_SETUP).exists())
-
-    def test_desktop_launch_propagates_guided_setup_recovery_restriction(self):
-        """Guided Antigravity and MiniMax still start Desktop panes without recovery or browser grants."""
-        self.config.box.browser.enabled = True
-
-        def launch(*_args, prepare_invocation, **_kwargs):
-            command, *_ = prepare_invocation()
-            self.assertIn("_herdr-pane", command)
-            return 0
-
-        self.launch.side_effect = launch
-        with (mock.patch.object(runtime, "desktop_launch", return_value=123),
-              mock.patch.object(runtime, "tmux_enabled", return_value=True),
-              mock.patch.object(runtime, "announce_existing_sessions"),
-              mock.patch.object(runtime, "browser_session", return_value=None) as browser,
-              mock.patch.object(herdr, "start_record") as record,
-              mock.patch.object(herdr, "recorded_exit", return_value=0),
-              mock.patch.object(herdr, "clear_status"),
-              mock.patch.object(runtime.TmuxSession, "finish", return_value=0)):
-            for agent in ("agy", "mcode"):
-                for guided in (True, False):
-                    browser.reset_mock()
-                    record.reset_mock()
-                    kwargs = {"apply_integrations": False} if guided else {}
-                    with self.subTest(agent=agent, guided=guided), self.assertRaises(SystemExit) as result:
-                        runtime.runtime_main([agent, "prompt"], runtime.PACKAGE_ROOT, **kwargs)
-                    self.assertEqual(result.exception.code, 0)
-                    self.assertEqual(record.call_args.args[1], agent)
-                    self.assertIs(record.call_args.kwargs["allow_cold"], not guided)
-                    self.assertEqual(browser.call_count, int(not guided))
 
     def test_herdr_box_recovery_leaves_removed_native_permission_for_policy_check(self):
         """Recovery leaves policy intact, and ordinary admission retires ownership of missing grants."""

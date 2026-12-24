@@ -163,7 +163,7 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "protect_mounts"),
               mock.patch.object(runtime, "session_runtime", side_effect=SystemExit),
               mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit)):
-            runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT, apply_integrations=False)
+            runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT)
         return [call.args[0] for call in warn.call_args_list]
 
     def test_joining_a_box_without_the_repository_says_why_git_fails(self):

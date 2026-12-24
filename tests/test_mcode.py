@@ -489,23 +489,6 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 self.assertIn("--interactive", argv)
                 self.assertEqual("--tty" in argv, command is None or (terminal and command == "login"))
 
-    def test_guided_setup_avoids_observer_grants_even_in_a_desktop_pane(self):
-        """A guided launch may attach to Desktop without installing hooks, servers or skills."""
-        bot = self.config.host.notifications
-        bot.enabled, bot.telegram_token, bot.telegram_chat_id = True, "fixture", "chat"
-        self.config.box.browser.enabled = True
-        with (mock.patch.object(runtime, "desktop_launch", return_value=123),
-              mock.patch.object(runtime, "tmux_enabled", return_value=True),
-              mock.patch.object(runtime, "browser_session") as browser,
-              mock.patch.object(runtime.mcode_bridge, "command", side_effect=SystemExit) as plan,
-              self.assertRaises(SystemExit)):
-            runtime.runtime_main(["mcode", "guided prompt"], runtime.PACKAGE_ROOT, apply_integrations=False)
-        browser.assert_not_called()
-        self.assertEqual(plan.call_args.args[1], {})
-        self.assertTrue(plan.call_args.kwargs["setup"])
-        self.assertFalse(plan.call_args.kwargs["notifications"])
-        self.assertFalse(plan.call_args.kwargs["desktop"])
-
     def test_direct_herdr_notices_reopen_the_original_profile_in_both_modes(self):
         """The default picker cannot find a named profile's conversation after process loss."""
         options = runtime.LaunchOptions(tmux=False)

@@ -69,7 +69,7 @@ class MiniMaxBridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.registry.read_bytes()), self.original)
 
     def test_saved_scout_profile_exists_only_during_a_matching_cli_launch(self):
-        """A stale CLI, setup or external session must never inherit another launch's native route."""
+        """A stale CLI or external session must never inherit another launch's native route."""
         from agent_box.config import Config
         from agent_box.external_launch import BASELINE_ENV
         config = Config()
@@ -79,17 +79,16 @@ class MiniMaxBridgeTests(unittest.TestCase):
         snapshot = self.root / "snapshot"
         runtime.sync_tracker_runtime(config, directory=snapshot, container=False)
         profile = self.root / "agents/ab-scout/agent.md"
-        for version, code, setup, external, expected in (
-            ("0.8.8", 0, False, False, True),
-            ("0.8.9", 0, False, False, True),
-            ("0.8.10", 0, False, False, True),
-            ("0.8.5", 0, False, False, False),
-            ("0.9.0", 0, False, False, True),
-            ("1.0.0", 0, False, False, True),
-            ("unknown", 0, False, False, False),
-            ("0.8.9", 1, False, False, False),
-            ("0.8.9", 0, True, False, False),
-            ("0.8.9", 0, False, True, False),
+        for version, code, external, expected in (
+            ("0.8.8", 0, False, True),
+            ("0.8.9", 0, False, True),
+            ("0.8.10", 0, False, True),
+            ("0.8.5", 0, False, False),
+            ("0.9.0", 0, False, True),
+            ("1.0.0", 0, False, True),
+            ("unknown", 0, False, False),
+            ("0.8.9", 1, False, False),
+            ("0.8.9", 0, True, False),
         ):
 
             def launched(*args):
@@ -101,15 +100,15 @@ class MiniMaxBridgeTests(unittest.TestCase):
                    "AGENT_BOX_RUNTIME_CONFIG": str(snapshot / "config.json")}
             if external:
                 env[BASELINE_ENV] = "external"
-            with (self.subTest(version=version, code=code, setup=setup, external=external),
+            with (self.subTest(version=version, code=code, external=external),
                   mock.patch.dict(os.environ, env), mock.patch.object(runtime, "warn") as warn,
                   mock.patch.object(bridge, "start_observer") as observer,
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], code, version.encode())),
                   mock.patch.object(os, "execvp", side_effect=launched), self.assertRaises(SystemExit)):
-                options = json.dumps({"browsers": {}, "notifications": False, "setup": setup})
+                options = json.dumps({"browsers": {}, "notifications": False})
                 bridge.start(options, ["/local/mcode", "exec", "prompt"])
             self.assertEqual(observer.call_count, int(expected))
-            if not (expected or setup or external):
+            if not (expected or external):
                 self.assertIn("Native scout unavailable", str(warn.call_args_list))
                 self.assertIn("@minimax-ai/code", str(warn.call_args_list))
             else:
@@ -1162,24 +1161,6 @@ input()
             self.assertEqual("hooks.json" in result.stderr, invalid)
             for key in notify.PRIVATE_KEYS:
                 self.assertNotIn(key, result.stdout)
-
-    def test_setup_preserves_even_abandoned_registrations_and_checks_both_claims(self):
-        """Setup must not apply or clean anything, even when it is the only session."""
-        marker = bridge.pending_registration(self.root / "hooks.json")
-        marker.symlink_to("hooks.json")
-        command = bridge.command(["mcode", "guided prompt"], {}, setup=True)
-        with (mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(self.root)),
-              mock.patch.object(bridge, "claim_byte", wraps=bridge.claim_byte) as claims,
-              mock.patch.object(bridge, "start_observer") as observer,
-              mock.patch.object(bridge, "apply_profile") as apply,
-              mock.patch.object(os, "execvp", side_effect=SystemExit) as launch,
-              self.assertRaises(SystemExit)):
-            bridge.start(command[-3], command[-2:])
-        launch.assert_called_once()
-        self.assertEqual(claims.call_count, 2)
-        apply.assert_not_called()
-        observer.assert_not_called()
-        self.assertTrue(marker.is_symlink())
 
     def test_event_forwards_the_effective_project_and_only_assistant_text(self):
         """An exec event can have its own working directory and tool inputs stay local."""

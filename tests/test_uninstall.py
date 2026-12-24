@@ -59,6 +59,8 @@ class UninstallTestCase(unittest.TestCase):
         self.shipped.mkdir()
         (self.shipped / "ab-tracker/scripts").mkdir(parents=True)
         (self.shipped / "ab-tracker/SKILL.md").write_text("# vikunja\n")
+        (self.shipped / "ab-setup").mkdir()
+        (self.shipped / "ab-setup/SKILL.md").write_text("# setup\n")
         self.patches = mock.patch.multiple(
             runtime,
             CLAUDE_HOME=self.claude,
@@ -136,6 +138,7 @@ class UninstallTests(UninstallTestCase):
 
         home = paths.FREEHAND_HOME
         skill = home / "skills/ab-tracker"
+        setup = home / "skills/ab-setup"
         personal = home / "skills/my-skill/SKILL.md"
         personal.parent.mkdir(parents=True)
         personal.write_text("my skill")
@@ -166,6 +169,7 @@ class UninstallTests(UninstallTestCase):
             self.assertEqual(current["notify"], "system")
             self.assertIn("BEGIN AGENT-BOX delegation", instructions.read_text())
             self.assertTrue((skill / runtime.MANAGED_SKILL_MARKER).is_file())
+            self.assertTrue((setup / runtime.MANAGED_SKILL_MARKER).is_file())
             (self.shipped / "ab-tracker/SKILL.md").write_text("new package")
             current["projects"]["/new"] = user["projects"]["/new"] = "trusted"
             path.write_text(json.dumps(current))
@@ -176,6 +180,7 @@ class UninstallTests(UninstallTestCase):
         self.assertEqual(json.loads(path.read_bytes()), user)
         self.assertEqual(instructions.read_bytes(), b"my notes\r\n")
         self.assertFalse(skill.exists())
+        self.assertFalse(setup.exists())
         self.assertEqual(personal.read_text(), "my skill")
 
     def test_uninstall_revokes_only_managed_delegation_in_both_personal_files(self):
@@ -2010,14 +2015,19 @@ Path(sys.argv[4]).write_text(str(root))
     def test_the_skill_links_are_removed(self):
         self._installed_state()
         self.assertTrue((self.claude / "skills/ab-tracker").is_symlink())
+        self.assertTrue((self.claude / "skills/ab-setup").is_symlink())
         self._uninstall()
         self.assertFalse((self.claude / "skills/ab-tracker").exists())
+        self.assertFalse((self.claude / "skills/ab-setup").is_symlink())
 
     def test_the_installed_skills_are_removed(self):
+        """Uninstall retires the setup skill even though ordinary apply always installs it."""
         self._installed_state()
         self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
+        self.assertTrue((self.shared / "ab-setup/SKILL.md").is_file())
         self._uninstall()
         self.assertFalse((self.shared / "ab-tracker").exists())
+        self.assertFalse((self.shared / "ab-setup").exists())
 
     def test_a_skill_the_user_owns_is_left_behind(self):
         """Ownership runs the same direction on the way out as on the way in."""

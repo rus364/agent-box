@@ -20,10 +20,9 @@ repository select its own provider in `.agent-box.json`.
    connection under **connections**: the server URL and a token. Credentials
    stay in the global configuration and reach a session only through its
    private snapshot; see the provider sections below for what each needs.
-2. Enable the **workflow** if you want the `ab-*` skills; with the tracker
-   alone only `ab-tracker` is installed.
-3. Bind each repository to its project with `ab-setup` when Workflow is enabled,
-   or use the tracker commands directly.
+2. Enable **Workflow** if you want workflow skills and repository instructions.
+3. In each repository, ask the agent “set up agent-box here” to bind it to its
+   tracker project. You can also use the tracker commands directly.
 
 ```bash
 agent-box tracker status                           # account, binding, lifecycle columns

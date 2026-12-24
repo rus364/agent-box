@@ -223,6 +223,7 @@ class ManagedSkillSyncTests(unittest.TestCase):
         self.shipped = self.root / "shipped"
         self.shipped.mkdir()
         _skill(self.shipped, "ab-tracker")
+        _skill(self.shipped, "ab-setup")
         self.installed = self.root / "home/.agents/skills"
         self.patches = mock.patch.multiple(
             runtime,
@@ -241,14 +242,11 @@ class ManagedSkillSyncTests(unittest.TestCase):
         runtime.sync_managed_skills(self._enabled())
         self.assertTrue((self.installed / "ab-tracker/SKILL.md").is_file())
 
-    def test_a_disabled_integration_installs_nothing(self):
-        runtime.sync_managed_skills(Config())
-        self.assertFalse((self.installed / "ab-tracker").exists())
-
-    def test_turning_an_integration_off_removes_its_skill(self):
+    def test_turning_tracker_off_removes_its_skill_and_keeps_setup(self):
+        """Setup must remain discoverable so the user can enable the tracker later."""
         runtime.sync_managed_skills(self._enabled())
         runtime.sync_managed_skills(Config())
-        self.assertFalse((self.installed / "ab-tracker").exists())
+        self.assertEqual([entry.name for entry in self.installed.iterdir()], ["ab-setup"])
 
     def test_tool_skills_follow_the_tools_that_bring_them(self):
         """Advice about a tool nobody enabled costs context in every session and explains nothing."""
@@ -256,18 +254,18 @@ class ManagedSkillSyncTests(unittest.TestCase):
         groups = config.box.tools.groups
         for group in groups:
             groups[group] = False
-        self.assertEqual(runtime.managed_skills(config), set())
+        self.assertEqual(runtime.managed_skills(config), {"ab-setup"})
         for group, skill in (("kubernetes", "ab-kubernetes"), ("podman", "ab-containers"), ("skopeo", "ab-containers"),
                              ("aws", "ab-aws"), ("yc", "ab-yandex-cloud")):
             with self.subTest(group=group):
                 groups[group] = True
-                self.assertEqual(runtime.managed_skills(config), {skill})
+                self.assertEqual(runtime.managed_skills(config), {"ab-setup", skill})
                 groups[group] = False
         # The project cluster also serves host sessions, which use the host's own kubectl.
         config.box.k3s.enabled = True
-        self.assertEqual(runtime.managed_skills(config), {"ab-kubernetes"})
+        self.assertEqual(runtime.managed_skills(config), {"ab-setup", "ab-kubernetes"})
         config.host.tool_skills = False
-        self.assertEqual(runtime.managed_skills(config), set())
+        self.assertEqual(runtime.managed_skills(config), {"ab-setup"})
         self.assertFalse(Config.from_dict(config.to_dict()).host.tool_skills)
 
     def test_every_tool_skill_ships_under_its_own_name(self):

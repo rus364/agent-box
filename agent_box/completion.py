@@ -18,7 +18,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from .config import CONFIG_AI_AGENTS, EXTERNAL_AGENTS, LAUNCH_AGENTS
+from .config import EXTERNAL_AGENTS, LAUNCH_AGENTS
 from .launch_options import FLAGS
 from .paths import public_launcher
 from .usage import PROVIDERS as USAGE_PROVIDERS
@@ -98,9 +98,9 @@ def config_words(args):
     if len(args) > 1 and args[0] == "set":
         once = ("--project", "--personal", "--global", "--dry-run")
         return "words", [(word, "") for word in (*once, "--reset") if word == "--reset" or word not in args[1:-1]]
-    if len(args) > 1 and args[0] in ("proposal", "ai"):
-        return fixed(*(("apply", "discard") if args[0] == "proposal" else CONFIG_AI_AGENTS))(args[1:])
-    return fixed("--project", "--personal", "show", "describe", "set", "proposal", "ai", "check", "apply")(args)
+    if len(args) > 1 and args[0] == "proposal":
+        return fixed("apply", "discard")(args[1:])
+    return fixed("--project", "--personal", "show", "describe", "set", "proposal", "check", "apply")(args)
 
 
 def notify_words(args):

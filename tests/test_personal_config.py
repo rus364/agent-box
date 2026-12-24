@@ -42,6 +42,8 @@ class PersonalConfigTests(unittest.TestCase):
         for patcher in (patch.dict(os.environ, environment, clear=True),
                         patch.object(config_module, "CONFIG_FILE", self.root / "config" / "config.json"),
                         patch.object(runtime, "inside_box", return_value=False),
+                        # A saved setting can apply integrations, and tests must not reach the real home.
+                        patch.object(upgrades, "reconcile", return_value=[]),
                         patch.object(cli, "_inside_session", side_effect=lambda: "AGENT_BOX_RUNTIME_CONFIG" in os.environ),
                         patch.object(cli, "die", side_effect=die)):
             patcher.start()
@@ -625,7 +627,7 @@ class PersonalConfigTests(unittest.TestCase):
              patch.object(runtime, "TRACKER_RUNTIME_DIR", self.root / "tracker"):
             def applied(config=saved, **kwargs):
                 runtime.apply_config(config, **kwargs)
-                return {path.name for path in skills.iterdir()} if skills.is_dir() else set()
+                return {path.name for path in skills.iterdir()} - {"ab-setup"}  # It comes with any saved settings.
 
             save_config(saved)
             os.chdir(self.first)
@@ -656,20 +658,14 @@ class PersonalConfigTests(unittest.TestCase):
     def test_saving_a_tool_installs_its_skill_at_once(self):
         """Launches do not install skills, so a saved choice would otherwise wait for an unrelated `config apply`."""
         with patch.object(upgrades, "reconcile", return_value=[]) as reconcile:
-            for change, installs in (("box.tools.aws=true", True), ("box.audio=true", False), ("box.k3s.enabled=true", True),
+            # The first settings bring ab-setup, whatever they turn on.
+            for change, installs in (("box.audio=true", True), ("box.audio=false", False), ("box.tools.aws=true", True),
+                                     ("box.audio=true", False), ("box.k3s.enabled=true", True),
                                      ("box.k3s.enabled=true", False), ("box.tools.aws=false", True)):
                 with self.subTest(change=change):
                     reconcile.reset_mock()
                     self.run_set("--personal", change)
                     self.assertEqual(reconcile.called, installs)
-
-    def test_config_ai_checks_the_agent_it_will_start(self):
-        """Freehand cannot run the setup skill, whichever layer selected it."""
-        self.save({"agents": {"default": "freehand"}})
-        with patch.object(cli, "_offer_global_proposal"), patch.object(runtime, "runtime_main") as launch, \
-             self.assertRaisesRegex(AgentBoxError, "Choose an interactive setup agent"):
-            cli.config_command(["ai"])
-        launch.assert_not_called()
 
     def test_every_worktree_of_a_repository_shares_its_settings_but_a_pointer_does_not(self):
         """The owner sees one project; a directory whose .git file merely names it must not get its grants."""

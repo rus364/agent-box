@@ -1,4 +1,4 @@
-"""`config set --project` is how `config ai` agents write; a bad change must never reach the file."""
+"""Setup agents write through `config set`; invalid edits must never reach the file."""
 import contextlib
 import copy
 import io
@@ -229,6 +229,16 @@ class ConfigSetTests(unittest.TestCase):
             cli.usage_text()
         self.assertIn("config set --project", output.getvalue())
         self.assertIn(("set", ""), completion.COMMANDS["config"]([""])[1])
+
+    def test_retired_setup_subcommand_is_unknown(self):
+        """Setup belongs to the installed skill, so the old entry point can't start a session."""
+        with patch.object(runtime, "runtime_main") as launch, self.assertRaisesRegex(AgentBoxError, "expected: agent-box config"):
+            cli.config_command(["ai"])
+        launch.assert_not_called()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.usage_text()
+        self.assertNotIn(" ai ", output.getvalue())
+        self.assertNotIn(("ai", ""), completion.COMMANDS["config"]([""])[1])
 
 
 if __name__ == "__main__":
