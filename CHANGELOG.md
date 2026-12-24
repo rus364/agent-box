@@ -1,5 +1,31 @@
 # Release notes
 
+## 0.6.1
+
+- **Answer every dialog from Telegram.** With session control on, permission
+  requests, questions and forms of Claude, Codex, Antigravity and MiniMax arrive
+  as a picture of the terminal with keys under it: arrows, Enter, Tab, Space, Esc,
+  PgUp and PgDn. A tap goes to the terminal and updates the same message. If the
+  screen has changed since the picture, an answer is held back and the picture is
+  refreshed. The keys replace the **Allow** and **Deny** buttons and the
+  `/allow` and `/deny` commands.
+  [Telegram session control](docs/integrations/telegram.md#session-control)
+- Reply with text to a dialog picture to fill its text field, then tap **Enter**.
+- Local Codex sessions now report their dialogs too, including those that fall
+  back from Remote Control. Open `/hooks` in Codex and trust the new agent-box
+  hooks once.
+- `/menu` lists your sessions as buttons and opens the picture of the one you tap.
+  **Refresh** updates a picture and tells whether the agent is working or idle.
+  `/sessions`, `/select`, `/status` and `/screen` are gone. Run
+  `agent-box notify menu` to refresh the command list of your private chat.
+- Notices name the kind of event, the CLI, the project and the session at a glance.
+- Text sent after you declined a request or interrupted a turn no longer waits in
+  the queue forever.
+- Antigravity no longer reports "Sign-in required" at every start.
+
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
+  reopen host sessions.
+
 ## 0.6.0
 
 Changes that need your attention:
@@ -9,11 +35,6 @@ Changes that need your attention:
   profile again in `agent-box config`; until then, the last-used profile is used.
 - `agent-box config ai` is gone. Open a session in the project and ask the agent
   to "set up agent-box here".
-- Use `/menu` or `/start` in Telegram to select a session and open its terminal
-  picture. The picture's keys answer dialogs in place. `/sessions`, `/select`,
-  `/status` and `/screen` are gone. Run `agent-box notify menu`
-  again to refresh your private chat's command list.
-  [Telegram session control](docs/integrations/telegram.md#session-control)
 - Skills for Kubernetes, containers, AWS and Yandex Cloud are installed with
   their tools, and `ab-setup` with any saved settings. Turn off **Host → Tool
   skills** (`host.tool_skills`) if you do not want the tool skills.
