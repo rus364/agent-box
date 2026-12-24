@@ -214,7 +214,9 @@ the available question text and option labels. The bot pastes and refreshes
 the picture. Tap **Enter** when ready. If a menu offers Tab to amend, as in
 Antigravity, tap **Tab** first: the menu itself ignores pasted text. In a
 Claude MCP form, use **Enter** to move to **Accept**, then again to submit. If
-the pane changed, review the refreshed picture and resend your reply. A reply
+the pane changed, review the refreshed picture and resend your reply. If the
+dialog closed meanwhile, the bot says that nothing was sent: replying again
+sends the text as a new message. A reply
 to a picture of an open editor submits or queues text as usual.
 
 **Screen** shows the origin of the message without changing the selection. Send plain text to the selected session, or

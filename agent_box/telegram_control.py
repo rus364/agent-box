@@ -50,6 +50,7 @@ SCREEN_CHANGED = "The screen changed. Review it before tapping again."
 PANE_LOCKED = "The terminal is in copy mode or locked. Leave copy mode or unlock it to send input."
 PICTURE_GONE = "This picture is unavailable. Open /menu for a new one."
 PASTE_CHANGED = "The screen changed. Review it and resend your reply."
+PASTE_DIALOG_CLOSED = "The dialog closed. Nothing was sent. "
 CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
 UNSURE = "Cannot verify an empty input field. Tap Screen to check."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
@@ -402,7 +403,7 @@ class Picture:
         cursor = int(screen.fields["cursor_y"])
         refusal = input_refusal(entry.origin.agent, screen, raw, "text", for_keys=True)
         rows = tuple(raw.split(b"\n"))
-        if refusal in (DIALOG, UNSURE):
+        if refusal == DIALOG:
             rows = tuple((row if i == cursor else _ELAPSED.sub(b"", _BLINKING_BULLET.sub(rb"\1 ", row))).rstrip(b" ")
                          for i, row in enumerate(rows))
         nonempty = [(i, row) for i, row in enumerate(visible_text(raw).split("\n")) if row.strip()]
@@ -435,7 +436,15 @@ class Picture:
         return changes is not None and len(self.volatile) <= 3 and changes <= self.volatile
 
     def same_dialog(self, other):
-        return self.dialog and other.dialog and self.matches(other, dialog_text=True)
+        if not (self.dialog and other.dialog and self.screen.identity == other.screen.identity):
+            return False
+        if self.screen.size == other.screen.size:
+            return self.matches(other, dialog_text=True)
+        # A resize can add padding, but reflow makes the request ambiguous.
+        def content(picture):
+            return [row for i, row in enumerate(picture._dialog_rows()) if row and i not in picture.footer]
+
+        return content(self) == content(other)
 
 
 SAMPLE_PAUSE = 0.5
@@ -1056,7 +1065,10 @@ class Bot:
         if picture is None:
             self.say_about(entry, "The pane is unavailable or changed during capture. Tap Screen to try again.")
             return
-        note = note or self.screen_note(entry, picture, generation)
+        if note == PASTE_CHANGED and not picture.dialog:
+            note = PASTE_DIALOG_CLOSED + self.screen_note(entry, picture, generation)
+        else:
+            note = note or self.screen_note(entry, picture, generation)
         receipt = Receipt(entry, generation, text=not picture.dialog, picture=picture, picture_generation=capture_generation)
         edit_id, closed_dialog = None, False
         if refreshed:
@@ -1278,7 +1290,9 @@ class Bot:
             note = "The dialog took no text."
         closed_dialog = receipt.picture.dialog and not picture.dialog
         receipt = replace(receipt, picture=picture, text=not picture.dialog)
-        if not note:
+        if note == PASTE_CHANGED and closed_dialog:
+            note = PASTE_DIALOG_CLOSED + self.screen_note(entry, picture, receipt.generation)
+        elif not note:
             # The caption still names the request, so say that it is over.
             note = ("The dialog closed. " if closed else "") + self.screen_note(entry, picture, receipt.generation)
         if not self.send_picture(receipt, picture, note, edit_id=message_id, closed_dialog=closed_dialog):
@@ -1304,8 +1318,8 @@ class Bot:
     def reply(self, message_id, value, *, source_id, date):
         receipt, generation = self.receipt_target(message_id)
         if receipt and receipt.dialog_closed_at is not None and date <= receipt.dialog_closed_at:
-            self.refuse(source_id, "The dialog closed while you were replying. Review the picture and resend your text.",
-                        receipt.entry)
+            self.refuse(source_id, "The dialog closed before your reply arrived. Nothing was sent. "
+                        "Reply again to send it as a new message.", receipt.entry)
             return
         if not receipt or not receipt.accepts:
             self.refuse(source_id, "This reply target expired, changed or has no controllable session. "

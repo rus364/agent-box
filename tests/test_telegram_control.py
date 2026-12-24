@@ -2311,6 +2311,19 @@ class TelegramControlTests(unittest.TestCase):
             edit, = self.requests("editMessageMedia")
             self.assertIn(control.SCREEN_CHANGED, edit["media"]["caption"])
 
+    def test_long_claude_draft_keeps_elapsed_looking_text_comparable(self):
+        """A draft whose prompt is above the search window can contain durations the owner needs to see."""
+        screen = self.screen(pane_height="12", pane_width="80", cursor_y="8")
+        draft = ("────\n❯ Prepare a retry policy\n  Retry delay (5s)\n" + "  Keep going\n" * 5
+                 + "  Final line\n────").encode()
+        with mock.patch.object(control, "capture", return_value=(screen, draft)) as capture:
+            before = control.Picture.capture(self.one)
+            capture.return_value = screen, draft.replace(b"5s", b"9s")
+            after = control.Picture.capture(self.one)
+        self.assertEqual(before.refusal, control.UNSURE)
+        self.assertEqual(after.refusal, control.UNSURE)
+        self.assertFalse(before.matches(after))
+
     def test_edit_failure_posts_the_new_picture_and_retires_the_old_keys(self):
         """A Telegram edit failure cannot leave two actionable receipts for one tap."""
         self.one.origin = replace(self.one.origin, agent="codex")
@@ -2496,20 +2509,42 @@ class TelegramControlTests(unittest.TestCase):
             self.assertFalse(notify_service.submit(event_route, "codex", notify_service.LOCAL_PERMISSION, ""))
         self.assertTrue(self.service.deliveries.empty())
 
-    def test_uncapturable_dialog_falls_back_to_the_text_notice(self):
-        """A tentative hook can be ruled out by a captured editor, but an unavailable pane provides no evidence."""
+    def test_uncapturable_dialog_falls_back_without_discarding_queued_text(self):
+        """A missing picture leaves the dialog unconfirmed so queued text is still delivered at Stop."""
         self.one.origin = replace(self.one.origin, agent="codex")
+        self.bot.selected = self.one
         route = self.event_route()
         self.advance("started")
-        self.assertTrue(notify_service.submit(route, "codex", notify_service.LOCAL_PERMISSION, "make check"))
-        with (mock.patch.object(control, "capture", return_value=(None, b"")),
-              mock.patch.object(notify_service, "time", mock.Mock(monotonic=mock.Mock(side_effect=[0, 1, 6]))),
-              mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as fallback):
-            self.send_notices()
-        self.api.assert_not_called()
-        fallback.assert_called_once()
-        self.assertIn("make check", fallback.call_args.args[2]["text"])
-        self.assertEqual(fallback.call_args.args[2]["reply_markup"], notify.inline_keyboard(notify.SCREEN_BUTTON))
+        generation = self.one.generation
+        screen = self.screen(pane_id="%7")
+        with (mock.patch.object(control, "capture", return_value=(screen, CODEX_BUSY)) as capture,
+              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+            self.handle("follow-up")
+            queued = self.one.queued
+            self.assertEqual(queued.value, "follow-up")
+            self.assertTrue(notify_service.submit(route, "codex", notify_service.LOCAL_PERMISSION, "make check"))
+            capture.return_value = None, b""
+            with (mock.patch.object(notify_service, "time", mock.Mock(monotonic=mock.Mock(side_effect=[0, 1, 6]))),
+                  mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as fallback):
+                self.send_notices()
+            fallback.assert_called_once()
+            self.assertIn("make check", fallback.call_args.args[2]["text"])
+            self.assertEqual(fallback.call_args.args[2]["reply_markup"], SCREEN_KEYBOARD)
+            self.assertFalse(self.requests("sendPhoto"))
+            self.assertIs(self.one.turn, notify_service.Turn.BUSY)
+            self.assertEqual(self.one.generation, generation)
+            self.assertIs(self.one.queued, queued)
+            tmux.assert_not_called()
+
+            capture.return_value = screen, "›".encode()
+            self.assertTrue(notify_service.submit(route, "codex", "finished", ""))
+            self.drain()
+        self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
+                         ["load-buffer", "if-shell", "delete-buffer"])
+        self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"follow-up")
+        self.assertIn("send-keys -t %7 Enter", tmux.call_args_list[1].args[1][-2])
+        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
 
     def test_copy_mode_and_locked_panes_still_send_the_dialog_picture(self):
         """A visible dialog remains reportable even when its pane rejects keys."""
@@ -2896,11 +2931,11 @@ class TelegramControlTests(unittest.TestCase):
             self.assertIn("The dialog took no text.", second["media"]["caption"])
 
     def test_replies_sent_during_a_dialog_edit_do_not_start_an_editor_turn(self):
-        """A reply sent before or in the second an edit finishes can still be meant for the old dialog."""
+        """Only later replies to the editor may start a turn, so a closed dialog must explain what was withheld."""
         self.bot.selected = self.one
         screen = self.screen(pane_id="%7", pane_height="12", pane_width="80", cursor_y="1")
 
-        for action in ("key", "reply", "refresh"):
+        for action in ("key", "reply", "scrolled reply", "refresh"):
             with (self.subTest(action=action),
                   mock.patch.object(control.time, "time", return_value=100.5) as clock,
                   mock.patch.object(control, "capture", return_value=(screen, CODEX_DIALOG)) as capture,
@@ -2924,7 +2959,9 @@ class TelegramControlTests(unittest.TestCase):
                     self.press_key("Enter", 71)
                 else:
                     capture.return_value = screen, CLAUDE_EDITOR
-                    if action == "reply":
+                    if action in ("reply", "scrolled reply"):
+                        if action == "scrolled reply":
+                            self.bot.receipts[71] = replace(self.bot.receipts[71], scroll=3)
                         self.handle("answer", reply=71)
                     else:
                         self.press("refresh", 71)
@@ -2932,6 +2969,11 @@ class TelegramControlTests(unittest.TestCase):
                 edit, = self.requests("editMessageMedia")
                 self.assertEqual(edit["message_id"], 71)
                 self.assertFalse(self.bot.receipts[71].picture.dialog)
+                if action in ("reply", "scrolled reply"):
+                    tmux.assert_not_called()
+                    self.assertIn("The dialog closed. Nothing was sent. 💤 Idle. Reply with text for this session.",
+                                  edit["media"]["caption"])
+                    self.assertNotIn("resend your reply", edit["media"]["caption"])
                 clock.return_value = 105.5
                 self.press("refresh", 71)
                 for date in (102, 103):
@@ -2940,8 +2982,8 @@ class TelegramControlTests(unittest.TestCase):
                 refusals = self.requests("sendMessage")
                 self.assertEqual(len(refusals), 2)
                 for refusal in refusals:
-                    self.assertEqual(refusal["text"], "The dialog closed while you were replying. "
-                                     "Review the picture and resend your text.")
+                    self.assertEqual(refusal["text"], "The dialog closed before your reply arrived. Nothing was sent. "
+                                     "Reply again to send it as a new message.")
                     self.assertEqual(refusal["reply_markup"], SCREEN_KEYBOARD)
                 self.handle("new request", reply=71, date=104)
                 accept.assert_called_once_with(self.one, "new request", self.message_id,

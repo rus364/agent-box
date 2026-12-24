@@ -612,6 +612,53 @@ notify_service.run(paths.HOST_LOCK_ROOT)
             self.assertEqual([call.args[0].detail for call in send.call_args_list], ["make check", "make test"])
             self.assertTrue(service.deliveries.empty())
 
+    def test_dialog_signal_after_resize_waits_only_if_the_same_dialog_is_visible(self):
+        """Height and footer changes must not steal a request's caption or delay a visible replacement."""
+        service = notify_service.Service(deliver=mock.Mock())
+        entry = notify_service.Registration(
+            notify_service.Origin("codex", "project", "id", "target"), ("fake", "101"), None,
+            control_user=101, control_marker="marker",
+        )
+        bot = telegram_control.Bot(service, "fake", 101, 101, "", request=mock.Mock())
+        service.registrations["id"] = entry
+        service.bots["fake"] = bot
+        fields = dict.fromkeys(telegram_control._FORMATS, "0")
+        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12"}, b"")
+        resized = replace(screen, fields=screen.fields | {"pane_height": "14"})
+        first = b"Would you like to run the following command?\n  $ make check\n  1. Yes\nEnter to confirm\n12:01"
+
+        def signal(detail):
+            with service.lock:
+                service.queue_dialog_locked(entry, "codex", "terminal-permission", detail)
+            service.send_dialog(entry, "codex", service.deliveries.get_nowait()[-1])
+
+        with (mock.patch.object(telegram_control, "capture", return_value=(screen, first)) as capture,
+              mock.patch.object(telegram_control, "SAMPLE_PAUSE", 0),
+              mock.patch.object(service, "start_dialog_watch_locked"),
+              mock.patch.object(bot, "send_picture", return_value=71) as send):
+            signal("make check")
+            resized_first = first.replace(b"12:01", b"12:02") + b"\n\n"
+            capture.return_value = resized, resized_first
+            self.assertFalse(entry.dialog_picture.matches(telegram_control.Picture.capture(entry)))
+            signal("make test")
+            send.assert_called_once()
+            self.assertEqual([notice.detail for notice in entry.dialog_queue], ["make test"])
+
+            capture.return_value = resized, "›".encode()
+            with mock.patch.object(service.stopped, "wait", side_effect=[False, True]):
+                service.watch_dialog(entry)
+            second = resized_first.replace(b"make check", b"make test")
+            capture.return_value = resized, second
+            service.send_dialog(entry, "codex", service.deliveries.get_nowait()[-1])
+
+            third = first.replace(b"make check", b"make install")
+            capture.return_value = screen, third
+            signal("make install")
+            self.assertEqual([(call.args[0].detail, call.args[1].raw) for call in send.call_args_list],
+                             [("make check", first), ("make test", second), ("make install", third)])
+            self.assertFalse(entry.dialog_queue)
+            self.assertTrue(service.deliveries.empty())
+
     def test_target_state_distinguishes_paused_stopped_removed_and_unknown(self):
         """A failed tmux listing gives no proof of a live pane or a closed container."""
         origin = notify_service.Origin("claude", "project", "id", "target", container="box", executable="/podman")

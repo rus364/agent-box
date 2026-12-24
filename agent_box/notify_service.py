@@ -736,7 +736,7 @@ class Service:
                         return
                     # Answered in the terminal: what waited behind that dialog is no longer known.
                     del entry.dialog_queue[:notice.behind]
-                if entry.turn is not Turn.DIALOG:
+                if entry.turn is not Turn.DIALOG and (picture or not notice.possible):
                     self.advance_locked(entry, notice.kind)
                 generation = entry.generation
                 entry.dialog_picture = picture
