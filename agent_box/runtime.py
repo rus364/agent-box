@@ -45,7 +45,7 @@ from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import K3sConfig, environment_overrides
-from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
+from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, TOOL_SKILLS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, HerdrStateUnavailable,
                      ProfileRefreshError, SharedFileConflict, WorkspaceAppeared)
@@ -754,6 +754,11 @@ def managed_skills(config: Config) -> set[str]:
         wanted.add("ab-tracker")
     if config.workflow.enabled:
         wanted.update(WORKFLOW_SKILLS)
+    if config.host.tool_skills:
+        wanted.update(name for name, groups in TOOL_SKILLS.items()
+                      if any(config.box.tools.groups[group] for group in groups))
+        if config.box.k3s.enabled:
+            wanted.add("ab-kubernetes")
     return wanted
 
 
@@ -6156,6 +6161,7 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
     done.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
 
     disabled = Config()
+    disabled.host.tool_skills = False
     if include_freehand:
         _freehand_integrations(disabled, done, cleanup_errors=profile_errors)
     disabled.host.claude_skill_links = False

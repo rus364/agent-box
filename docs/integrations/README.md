@@ -1,8 +1,8 @@
 # Integrations
 
 Each optional integration is independent of the others, and everything that exposes a
-credential or widens what an agent can reach starts off; only Git identity and
-Claude skill links are on by default. agent-box works as a plain workspace
+credential or widens what an agent can reach starts off; only Git identity,
+Claude skill links and tool skills are on by default. agent-box works as a plain workspace
 runtime with none of them enabled. Each page describes what you can turn on,
 what it exposes and what it costs. Clipboard image paste is built in and reads
 only after an explicit Ctrl+V.

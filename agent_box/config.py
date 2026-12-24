@@ -603,6 +603,11 @@ TOOL_GROUPS: dict[str, bool] = {
 }
 
 
+#: Shipped skills and the tool groups that call for each; the project's k3s cluster needs the first as well.
+TOOL_SKILLS = {"ab-kubernetes": ("kubernetes",), "ab-containers": ("podman", "skopeo"),
+               "ab-aws": ("aws",), "ab-yandex-cloud": ("yc",)}
+
+
 #: What each group is, in the words `agent-box config` asks the question in.
 TOOL_GROUP_HELP: dict[str, str] = {
     "analysis": "Code analysis (shellcheck, sqlite3, jscpd)",
@@ -1666,6 +1671,8 @@ class HostConfig:
     #: Link the shared skills into Claude's skill directory, so host Claude
     #: sessions see them as well.
     claude_skill_links: bool = True
+    #: Install the skills of enabled tools. They add a few lines to every session, also outside agent-box.
+    tool_skills: bool = True
     #: Allow first-use setup only from a verified, interactive Herdr Desktop terminal.
     herdr_desktop: bool = True
     personal_browser: PersonalBrowserConfig = field(default_factory=PersonalBrowserConfig)
@@ -1674,7 +1681,8 @@ class HostConfig:
         return {"notifications": self.notifications.to_dict(),
                 "personal_browser": self.personal_browser.to_dict(),
                 "herdr_desktop": self.herdr_desktop,
-                "claude_skill_links": self.claude_skill_links}
+                "claude_skill_links": self.claude_skill_links,
+                "tool_skills": self.tool_skills}
 
     @classmethod
     def from_dict(cls, data: Any) -> "HostConfig":
@@ -1682,7 +1690,8 @@ class HostConfig:
         return cls(notifications=NotificationsConfig.from_dict(data.get("notifications")),
                    herdr_desktop=_bool(data, "herdr_desktop", True),
                    personal_browser=PersonalBrowserConfig.from_dict(data.get("personal_browser")),
-                   claude_skill_links=_bool(data, "claude_skill_links", True))
+                   claude_skill_links=_bool(data, "claude_skill_links", True),
+                   tool_skills=_bool(data, "tool_skills", True))
 
 
 #: Long enough for any language name, short enough that a value cannot carry instructions into a prompt.
