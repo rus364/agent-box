@@ -26,12 +26,13 @@ def _image_versions(directory):
         (None, 0, "missing"),
         ("0.8.5", 0, "0.8.5 is too old"),
         ("0.7.99", 0, "0.7.99 is too old"),
-        ("0.9.0", 0, "0.9.0 is incompatible"),
         ("0.8.10-rc.1", 0, "malformed"),
         ("0.8.9", 7, "probe failed (exit 7, reported 0.8.9)"),
         ("0.8.8", 0, None),
         ("0.8.9", 0, None),
         ("0.8.10", 0, None),
+        ("0.9.0", 0, None),
+        ("1.0.0", 0, None),
     ):
         if version:
             cli.write_text('#!/bin/sh\n[ -z "$NODE_OPTIONS" ] || exit 1\n'

@@ -630,6 +630,13 @@ def review_report(text):
     return {"verdict": verdict[1], "findings": findings}
 
 
+def review_finding_texts(text):
+    """Locate the numbered finding descriptions in a previously parsed report."""
+    fences = report_fences(text, VERDICT_LINE, FINDING) or {}
+    return [line[match.end():].split("\n", 1)[0].strip()
+            for line in marker_lines(text, fences) if (match := FINDING.match(line))]
+
+
 def coverage_lines(text):
     """Extract standalone top-level Coverage: disclosures using the shared Markdown boundary parser."""
     lines = text.splitlines()

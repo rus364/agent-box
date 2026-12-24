@@ -560,6 +560,12 @@ verify the affected tracker text and record recovery with `--reconcile`.
   is always of its whole diff; subtask rounds never shorten it. Stale,
   superseded or INCONCLUSIVE rounds, expired results, non-descending history
   and already-integrated parents use the whole diff.
+- **Dismissals.** With incremental review enabled and Final review off, the coordinator can use
+  `review-dismiss` for findings rejected with evidence up to `review.dismiss` (`off`, `LOW` or `MEDIUM`).
+  The applied result index keeps numbered reasons apart from the sealed verdict and report. Current policy
+  filters the findings before the delta check and allows an empty delta when a dismissal counts.
+  The same acceptance travels across clean base moves. The next round receives the reasons as context
+  and evaluates its own findings independently.
 - **Budget and failures.** `max_rounds` counts received verdicts. Opening a
   round retires prior acceptance without charging either counter. Only a
   round that fails with an invalid review answer increments the streak.

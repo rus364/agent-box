@@ -1548,12 +1548,13 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 (None, 0, "missing"),
                 ("0.8.5", 0, "0.8.5 is too old"),
                 ("0.7.10", 0, "0.7.10 is too old"),
-                ("0.9.0", 0, "0.9.0 is incompatible"),
                 ("private-output", 0, "malformed"),
                 ("0.8.9", 1, "probe failed (exit 1, reported 0.8.9)"),
                 ("0.8.8", 0, None),
                 ("0.8.9", 0, None),
                 ("0.8.10", 0, None),
+                ("0.9.0", 0, None),
+                ("1.0.0", 0, None),
             ):
                 with self.subTest(version=version, code=code):
                     private = root / f"{version}-{code}"
@@ -1573,7 +1574,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                         self.assertEqual(caught.exception.category, "unavailable")
                         message = str(caught.exception)
                         self.assertEqual(failures[0]["reason"], message)
-                        for detail in (problem, "0.8.8", "0.8.x", "@minimax-ai/code", "host PATH"):
+                        for detail in (problem, "0.8.8 or newer", "@minimax-ai/code", "host PATH"):
                             self.assertIn(detail, message)
                         self.assertNotIn("private-output", message)
                         self.assertNotIn("agent-box build", message)
