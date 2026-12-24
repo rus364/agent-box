@@ -610,7 +610,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         def launch(cmd, *, env, input, **kwargs):
             stdout, stderr = io.StringIO(), io.StringIO()
             with patch.dict(os.environ, env, clear=True), \
-                    patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")), \
+                    patch.object(cli, "context", return_value=(adapter, Mock(project="p"), Path("."))), \
                     patch.object(cli, "_in_git_checkout", return_value=False), \
                     patch.multiple(cli.sys, stdin=io.StringIO(input), stdout=stdout, stderr=stderr):
                 code = cli.main(cmd[2:])
@@ -929,7 +929,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         adapter = Mock()
         adapter.subtree.return_value = ["p"]
         adapter.get.side_effect = lambda ref: task if ref in ("1", "#1") else Task(ref, "p", "parent")
-        with patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")):
+        with patch.object(cli, "context", return_value=(adapter, Mock(project="p"), Path("."))):
             adapter.comment.return_value = {"id": 7}
             with patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="42"), patch.object(cli.sys, "stdin", io.StringIO("note")):
                 result = cli.dispatch(cli.parser().parse_args(["comment", "#1", "--file", "-"]))
@@ -957,7 +957,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         adapter.get.return_value = task
         adapter.subtree.return_value = ["p"]
         args = cli.parser().parse_args(["update", "1", "--revision", "r", "--description-file", "-"])
-        with (patch.object(cli, "context", return_value=(adapter, Mock(project="p"), ".")),
+        with (patch.object(cli, "context", return_value=(adapter, Mock(project="p"), Path("."))),
               patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="1")):
             for text in ("- [x] shipped\n1. [X] pending", "- [ ] shipped\n1. [ ] pending",
                          "- [ ] shipped\n1. [x] pending", "- [x] pending\n1. [ ] shipped",
@@ -1150,7 +1150,7 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         task = tracker.get("1")
         self.assertEqual(task.state, "Unknown")
         self.assertTrue(task.to_dict()["open_confirmed"])
-        with patch.object(cli, "context", return_value=(tracker, tracker.binding, ".")), \
+        with patch.object(cli, "context", return_value=(tracker, tracker.binding, Path("."))), \
                 patch.dict(os.environ, AGENT_BOX_SYNC_PARENT="1"), patch.object(cli.sys, "stdin", io.StringIO("new")), \
                 patch.object(tracker, "update") as update:
             cli.dispatch(cli.parser().parse_args(["update", "1", "--revision", task.revision, "--description-file", "-"]))

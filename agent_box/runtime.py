@@ -379,8 +379,8 @@ def runtime_config_base() -> Config:
     return load_config()
 
 
-def project_proxy(config: Config) -> dict:
-    """The proxy choice of the project a command serves.
+def project_proxy(config: Config, root: Path | None = None) -> dict:
+    """The proxy choice of the project a command serves, or of the checkout ``root`` it was routed to.
 
     Quota, model, login and built-in provider requests load no project, but
     they must not use a proxy that its owner turned off either.
@@ -388,26 +388,30 @@ def project_proxy(config: Config) -> dict:
     from . import personal_config
     base = getattr(config, "_project_base", config)
     record = getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None)
-    if record:
+    if record and root is None:
         return record["proxy"]
-    if base is not config or inside_box() or not personal_config.used():
+    if base is not config or inside_box() or not (record or personal_config.used()):
         return {}
-    return personal_config.current(config)[0].get("agents", {}).get("proxy", {})
+    settings, names = personal_config.current(config, root)
+    if record and set(names) & set(record["projects"]):
+        return record["proxy"]
+    return settings.get("agents", {}).get("proxy", {})
 
 
-def saved_host_settings(config: Config) -> Config:
+def saved_host_settings(config: Config, root: Path | None = None) -> Config:
     """What a host session's snapshot omits, read live except for the proxy choice its project made."""
     from .project_config import merge
-    return Config.from_dict(merge(load_config().to_dict(), {"agents": {"proxy": project_proxy(config)}}))
+    return Config.from_dict(merge(load_config().to_dict(), {"agents": {"proxy": project_proxy(config, root)}}))
 
 
-def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dict[str, str]:
+def agent_proxy_environment(config: Config, inherited: Mapping[str, str], root: Path | None = None) -> dict[str, str]:
     # A host session's snapshot omits proxy settings. Its next launch can
     # read the live global choice; a workspace only has the launch handoff.
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
-        return saved_host_settings(config).agents.proxy.environment()
+        return saved_host_settings(config, root).agents.proxy.environment()
     settings = config.agents.proxy
-    if not hasattr(config, "_project_base") and (chosen := project_proxy(config)):
+    # The handoff already carries the project's choice, while the snapshot has no address to apply it to.
+    if not inside_box() and not hasattr(config, "_project_base") and (chosen := project_proxy(config, root)):
         settings = AgentProxyConfig.from_dict({**settings.to_dict(), **chosen})
     return settings.environment(inherited)
 
@@ -2124,9 +2128,9 @@ PROVIDER_TRANSPORT_ENV = (
 )
 
 
-def provider_transport_environment(config, inherited):
+def provider_transport_environment(config, inherited, root=None):
     """Apply launch transport policy without replaying unrelated session settings."""
-    proxy = agent_proxy_environment(config, inherited)
+    proxy = agent_proxy_environment(config, inherited, root)
     environment = dict(inherited)
     if environment.pop(AGENT_PROXY_ACTIVE, None) == "1":
         for name in AGENT_PROXY_VARIABLES:
@@ -6312,8 +6316,9 @@ def prepare_repository_guidance(config, workspace, agent, rest):
             or not host_interactive_invocation(agent, rest, batch=True)):
         return
     from . import upgrades
-    from .repo_binding import repository_root
-    report = upgrades.repository_guidance(config, repository_root(workspace.cwd, fallback=True))
+    from .repo_binding import launch_root
+    # It can commit, so it must stay in the project whose settings allow that.
+    report = upgrades.repository_guidance(config, launch_root(workspace.cwd))
     if report:
         config._workflow_guidance = report
         if report.get("message"):

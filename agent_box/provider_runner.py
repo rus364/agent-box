@@ -1592,9 +1592,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
     try:
         setup = "provider configuration"
         env = builtin_environment(os.environ)
-        api_config = effective_config(include_project=bool(route.get("api_provider")))
+        api_config = effective_config(include_project=bool(route.get("api_provider")), project_root=Path(root))
         setup = "agent proxy settings or workspace proxy handoff"
-        env = provider_transport_environment(api_config, env)
+        env = provider_transport_environment(api_config, env, Path(root))
         setup = "workflow scratch directory"
         managed_key = managed_storage_key(Path(root))
         key = managed_key or checkout_key()

@@ -268,6 +268,20 @@ class PersonalConfigTests(unittest.TestCase):
         os.chdir(self.second)
         self.assertFalse(proxied())
 
+    def test_requests_in_a_box_use_the_proxy_only_its_project_turned_on(self):
+        """The box knows that the proxy is on but gets its address from the launch, not from the settings."""
+        saved = Config()
+        saved.agents.proxy.url = "http://proxy.example:8080"
+        save_config(saved)
+        personal_config.save(self.first, {"agents": {"proxy": {"enabled": True}}}, baseline=saved)
+        launched = runtime.launch_config()
+        handoff = runtime.agent_proxy_environment(launched, {})
+        with self.session(launched, container=True), patch.object(runtime, "inside_box", return_value=True):
+            for directory in (self.first, self.second):
+                os.chdir(directory)
+                environment = runtime.provider_transport_environment(runtime.runtime_config_base(), handoff)
+                self.assertIn("proxy.example", environment["HTTPS_PROXY"])
+
     def test_a_nested_host_launch_keeps_the_projects_browser_choice(self):
         """It starts on the same desktop, so the owner should not have to repeat the choice as a flag."""
         saved = Config()
@@ -306,24 +320,27 @@ class PersonalConfigTests(unittest.TestCase):
         personal_config.save(self.first, {"agents": {"proxy": {"enabled": False}}}, baseline=saved)
         seen = []
 
-        def transport(config, inherited):
-            seen.append(runtime.agent_proxy_environment(config, {}))
+        def transport(config, inherited, root):
+            seen.append(runtime.agent_proxy_environment(config, {}, root))
             raise AgentBoxError("stop before the provider")
 
-        def run():
+        def run(root):
             with patch.object(runtime, "provider_transport_environment", side_effect=transport), \
                     self.assertRaises(provider_runner.ProviderFailure):
-                provider_runner._run_once({"provider": "codex", "model": "fixture"}, "scout", self.first, "brief", timeout=1,
+                provider_runner._run_once({"provider": "codex", "model": "fixture"}, "scout", root, "brief", timeout=1,
                                           read_paths=(), diagnostics=None, on_completed=None, streams=None,
                                           on_sync_checkpoint=None, work_fds=(), repair=False)
 
-        run()
-        with self.session(runtime.launch_config()):
-            run()
-        os.chdir(self.second)
-        run()
-        self.assertEqual(seen[:2], [{}, {}])
-        self.assertIn("proxy.example", seen[2]["HTTPS_PROXY"])
+        # The task's checkout decides, also when the command starts in another one.
+        for directory in (self.first, self.second):
+            os.chdir(directory)
+            for session in (contextlib.nullcontext(), self.session(runtime.launch_config())):
+                with self.subTest(directory=directory, session=session), session:
+                    seen.clear()
+                    run(self.first)
+                    run(self.second)
+                    self.assertEqual(seen[0], {})
+                    self.assertIn("proxy.example", seen[1]["HTTPS_PROXY"])
 
     def test_a_nested_launch_sends_notifications_past_the_proxy_its_project_bypasses(self):
         """The session's own launch honored that choice, so the next one must not route them elsewhere."""
