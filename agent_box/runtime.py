@@ -390,9 +390,9 @@ def project_proxy(config: Config, root: Path | None = None) -> dict:
     record = getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None)
     if record and root is None:
         return record["proxy"]
-    if base is not config or inside_box() or not (record or personal_config.used()):
+    if root is None and base is not config or inside_box() or not (record or personal_config.used()):
         return {}
-    settings, names = personal_config.current(config, root)
+    settings, names = personal_config.current(base, root)
     if record and set(names) & set(record["projects"]):
         return record["proxy"]
     return settings.get("agents", {}).get("proxy", {})

@@ -1,6 +1,7 @@
 """The owner can grant access to one project; its repository, other projects and agents cannot."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -327,15 +328,15 @@ class PersonalConfigTests(unittest.TestCase):
         def run(root):
             with patch.object(runtime, "provider_transport_environment", side_effect=transport), \
                     self.assertRaises(provider_runner.ProviderFailure):
-                provider_runner._run_once({"provider": "codex", "model": "fixture"}, "scout", root, "brief", timeout=1,
+                provider_runner._run_once({"provider": "codex", "model": "fixture", **api}, "scout", root, "brief", timeout=1,
                                           read_paths=(), diagnostics=None, on_completed=None, streams=None,
                                           on_sync_checkpoint=None, work_fds=(), repair=False)
 
         # The task's checkout decides, also when the command starts in another one.
-        for directory in (self.first, self.second):
+        for directory, api, nested in itertools.product((self.first, self.second), ({}, {"api_provider": "named"}), (False, True)):
             os.chdir(directory)
-            for session in (contextlib.nullcontext(), self.session(runtime.launch_config())):
-                with self.subTest(directory=directory, session=session), session:
+            with self.subTest(directory=directory, api=api, nested=nested):
+                with self.session(runtime.launch_config()) if nested else contextlib.nullcontext():
                     seen.clear()
                     run(self.first)
                     run(self.second)
@@ -569,16 +570,28 @@ class PersonalConfigTests(unittest.TestCase):
             cli.config_command(["ai"])
         launch.assert_not_called()
 
-    def test_only_a_registered_task_worktree_shares_its_main_checkouts_settings(self):
-        """A checkout can write any .git pointer, so the pointer alone must not claim another project's grants."""
+    def test_every_worktree_of_a_repository_shares_its_settings_but_a_pointer_does_not(self):
+        """The owner sees one project; a directory whose .git file merely names it must not get its grants."""
         self.save(GRANTS)
-        with patch("agent_box.workflow_state.managed_main_checkout", return_value=self.first):
-            self.assertEqual(personal_config.project_root(self.second), self.first)
-        claimed = self.root / "claimed"
-        claimed.mkdir()
-        (claimed / ".git").write_text(f"gitdir: {self.first / '.git'}\n")
-        os.chdir(claimed)
-        self.assertFalse(effective_config().credentials.github.token)
+        git = ["git", "-c", "user.email=a@example.com", "-c", "user.name=a", "-C"]
+        subprocess.run([*git, str(self.first), "commit", "-q", "--allow-empty", "-m", "first"], check=True)
+        linked = self.root / "linked"
+        subprocess.run([*git, str(self.first), "worktree", "add", "-q", str(linked)], check=True)
+        (linked / "src").mkdir()
+        bare, checkouts = self.root / "bare.git", [self.root / "one", self.root / "two"]
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.first), str(bare)], check=True)
+        for checkout in checkouts:
+            subprocess.run([*git, str(bare), "worktree", "add", "-q", str(checkout)], check=True)
+        self.assertEqual({personal_config.project_root(checkout) for checkout in checkouts}, {bare})
+        for pointer, granted in ((None, True), (self.first / ".git", False), (self.first / ".git/worktrees/linked", False)):
+            with self.subTest(pointer=pointer):
+                directory = linked / "src"
+                if pointer:
+                    directory = self.root / f"claimed-{pointer.name}"
+                    directory.mkdir()
+                    (directory / ".git").write_text(f"gitdir: {pointer}\n")
+                os.chdir(directory)
+                self.assertEqual(effective_config().credentials.github.token, granted)
 
     def test_a_task_worktree_finds_its_settings_despite_an_inherited_git_directory(self):
         """Falling back to its own path would silently drop what the owner turned off."""
