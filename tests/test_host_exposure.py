@@ -202,16 +202,18 @@ class GitSeedingTests(unittest.TestCase):
         self.assertIn("sekrit", text)
         self.assertIn("helper = store", text)
 
-    def test_both_off_leaves_an_empty_directory(self):
+    def assert_no_host_git_settings(self, state):
+        self.assertEqual([path.name for path in (state / "git").iterdir()], ["config"])
+        self.assertEqual((state / "git/config").read_text(), "")  # Git is a stub here and writes no rule of ours.
+
+    def test_both_off_copies_nothing_from_the_host(self):
         config = Config()
         config.credentials.git.identity = False
         state = self._seed(config)
-        self.assertTrue((state / "git").is_dir())
-        self.assertEqual(list((state / "git").iterdir()), [])
+        self.assert_no_host_git_settings(state)
 
     def test_identity_seeding_survives_an_unset_host_key(self):
-        state = self._seed(Config(), git_output="")
-        self.assertEqual(list((state / "git").iterdir()), [])
+        self.assert_no_host_git_settings(self._seed(Config(), git_output=""))
 
     def test_gh_config_not_copied_by_default(self):
         state = self._seed(Config())

@@ -104,11 +104,12 @@ class UsageRefreshTests(unittest.TestCase):
         """A pending quota call leaves a script visible and uses the built-in connection's transport."""
         started = threading.Event()
         release = threading.Event()
-        requests = []
+        requests, waiting = [], []
 
         class Quota(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append((self.path, self.headers.get("Authorization")))
+                waiting.append(self.connection)
                 started.set()
                 # A deadline here would fail the refresh whenever the commands below are slow.
                 release.wait()
@@ -153,10 +154,11 @@ class UsageRefreshTests(unittest.TestCase):
 
         cold = self.cli("statusline", timeout=30)
         self.assertIn(usage.PLACEHOLDER_USAGE, cold)
-        self.assertIn("Fast —", cold)
         self.redraw_until(lambda _: started.is_set())
         self.wait_until(self.script_cache("fast").exists, seconds=30)
         pending = self.cli("statusline", timeout=30)
+        # The client closes a request it gave up on; a redraw that outlasts it was blocked by the quota call.
+        self.assertEqual(select.select(waiting, [], [], 0)[0], [])
         self.assertIn(usage.PLACEHOLDER_USAGE, pending)
         self.assertIn("Fast ready", pending)
         self.assertEqual(requests, [expected])

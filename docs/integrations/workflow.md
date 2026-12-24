@@ -107,8 +107,12 @@ files are not mounted:
 - Creating task worktrees and updating a branch checked out in the main checkout
   need that checkout's files.
 
-Use a host session for these, or mount the whole checkout with
-`--mount /path/to/main`.
+Git in a box never prunes worktrees during automatic maintenance, because it
+cannot see the other checkouts. An explicit `git worktree prune` there would
+still unregister them; run it on the host.
+
+For settings and branches of the main checkout, use a host session or mount the
+whole checkout with `--mount /path/to/main`.
 
 Turning off **Git worktrees** stops creating or recreating task worktrees. Existing managed
 checkouts still support pause, resume, finish and landing. The `worktrees`

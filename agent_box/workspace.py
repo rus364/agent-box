@@ -69,14 +69,17 @@ def resolve_workspace(cwd: Path | None = None, override: str = "") -> Workspace:
     return Workspace(root, pwd)
 
 
-def linked_common_directory(root: Path) -> Path | None:
-    """The shared Git directory outside a linked worktree at ``root``, or None.
+def linked_common_directory(workspace: Workspace) -> Path | None:
+    """The shared Git directory outside the linked worktree a launch starts in, or None.
 
     A ``.git`` file is project content and can name any directory, so only an
     administrative entry that points back to this checkout counts. The files are
     read directly: inherited ``GIT_*`` variables must not choose what a box
     mounts. Anything else is left for Git inside the box to report.
     """
+    # --workspace can name a wider tree than the checkout.
+    inside = [path for path in (workspace.cwd, *workspace.cwd.parents) if path.is_relative_to(workspace.host_root)]
+    root = next((path for path in inside if os.path.lexists(path / ".git")), workspace.host_root)
     marker = root / ".git"
     try:
         if marker.is_symlink() or not marker.is_file():

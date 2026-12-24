@@ -21,9 +21,9 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         for name in ("agent_tree_mounts", "tracker_mounts"):
             self.enterContext(mock.patch.object(runtime, name, return_value=[]))
 
-    def git(self, *args, cwd):
+    def git(self, *args, cwd, **variables):
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **variables}
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
                        cwd=cwd, env=env, check=True, capture_output=True)
 
@@ -42,9 +42,9 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         self.git("worktree", "add", "-q", "-b", branch, str(path), cwd=main)
         return path
 
-    def binds(self, cwd, *extra):
+    def binds(self, cwd, *extra, override=""):
         """The box's mounts inside this test's directory, as ``{destination: read_only}``."""
-        binds = runtime.workspace_binds(resolve_workspace(cwd), list(extra), runtime.PACKAGE_ROOT, Config())
+        binds = runtime.workspace_binds(resolve_workspace(cwd, override), list(extra), runtime.PACKAGE_ROOT, Config())
         self.assertTrue(all(src == dst for dst, (src, _) in binds.items() if dst.is_relative_to(self.root)), binds)
         return {dst: read_only for dst, (_, read_only) in binds.items() if dst.is_relative_to(self.root)}
 
@@ -58,6 +58,28 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
                 (worktree / "sub").mkdir()
                 for cwd in (worktree, worktree / "sub"):
                     self.assertEqual(self.binds(cwd), {worktree: False, common: False})
+
+    def test_a_wider_workspace_still_gets_the_checkouts_repository(self):
+        """--workspace can cover the checkout but not its repository, and Git would fail there."""
+        main, common = self.repository()
+        area = self.root / "area"
+        area.mkdir()
+        worktree = self.worktree(main, area / "linked")
+        self.assertEqual(self.binds(worktree, override=str(area)), {area: False, common: False})
+
+    def test_maintenance_in_a_box_keeps_the_worktrees_it_cannot_see(self):
+        """Git would drop an old sibling's registration and with it the changes staged there."""
+        main, common = self.repository()
+        self.worktree(main, self.root / "sibling")
+        os.rename(self.root / "sibling", self.root / "elsewhere")  # As if it were not mounted.
+        for path in (common / "worktrees/sibling").iterdir():
+            os.utime(path, (10**9, 10**9))
+        runtime.seed_git_config(self.root / "git", Config())
+        env = {"GIT_CONFIG_GLOBAL": str(self.root / "git/config")}
+        self.git("gc", "-q", cwd=main, **env)
+        self.assertTrue((common / "worktrees/sibling/index").exists())
+        self.git("gc", "-q", cwd=main)
+        self.assertFalse((common / "worktrees/sibling").exists())
 
     def test_relative_worktree_links_are_followed(self):
         """Git can record both directions as relative paths, which still name the same repository."""
@@ -95,15 +117,13 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
 
     def test_metadata_inside_a_shared_agent_home_adds_no_mount(self):
         """The agent home already carries it, so a second bind would only change the box."""
-        runtime.CODEX_HOME.mkdir(parents=True)
-        main = runtime.CODEX_HOME.resolve() / "repository"
-        main.mkdir()
-        self.git("init", "-q", cwd=main)
-        self.git("commit", "-q", "--allow-empty", "-m", "base", cwd=main)
-        linked = self.worktree(main, self.root / "linked")
-        with mock.patch.object(runtime, "CODEX_HOME", runtime.CODEX_HOME.resolve()):
-            binds = runtime.workspace_binds(resolve_workspace(linked), [], runtime.PACKAGE_ROOT, Config())
-        self.assertNotIn(main / ".git", binds)
+        for name in ("CODEX_HOME", "AGENTS_DIR"):
+            with self.subTest(name), mock.patch.object(runtime, name, self.root / name):
+                (self.root / name).mkdir()
+                main, common = self.repository(f"{name}/repository")
+                linked = self.worktree(main, self.root / f"linked-{name}")
+                binds = runtime.workspace_binds(resolve_workspace(linked), [], runtime.PACKAGE_ROOT, Config())
+                self.assertNotIn(common, binds)
 
     def test_unverified_git_file_adds_no_mount_and_does_not_stop_the_launch(self):
         """A .git file is project content: without the back-pointer it could mount any directory."""

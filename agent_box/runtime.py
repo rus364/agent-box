@@ -901,7 +901,11 @@ def seed_git_config(target: Path, config: Config) -> None:
       nothing else can ride along. That is what commit attribution needs and
       it reveals nothing beyond a name and address the commits would carry
       anyway.
-    * both off -- an empty directory; git falls back to its own defaults.
+    * both off -- only the pruning rule below; git falls back to its own defaults.
+
+    A box sees one checkout of a repository. Git's automatic maintenance would
+    take the others for deleted ones and drop their index with staged changes,
+    so it never prunes worktrees there; the host's Git still does.
 
     Independently of those three, when GitHub token passthrough is enabled
     (``github_enabled``), a
@@ -925,6 +929,7 @@ def seed_git_config(target: Path, config: Config) -> None:
                     lines.append(f"\t{key.split('.', 1)[1]} = {value}")
             if lines:
                 atomic_write_text(target / "config", "[user]\n" + "\n".join(lines) + "\n")
+    _set_git_config(target / "config", "gc.worktreePruneExpire", "never")
     if github_enabled(config):
         _set_git_config(target / "config", f"credential.{GH_CREDENTIAL_URL}.helper", GH_CREDENTIAL_HELPER)
         # SSH credentials never enter the box. Route the standard GitHub SSH
@@ -1717,9 +1722,9 @@ def workspace_binds(
     # A linked worktree keeps its repository elsewhere; neither Git nor settings
     # discovery works without it. It is writable like the project, as in a box of
     # the main checkout. A mount that already covers it keeps its access mode.
-    common = linked_common_directory(workspace.host_root)
+    common = linked_common_directory(workspace)
     if common and not any(common.is_relative_to(path)
-                          for path in (*(mount.path for mount in requested), CODEX_HOME, CLAUDE_HOME)):
+                          for path in (*(mount.path for mount in requested), CODEX_HOME, CLAUDE_HOME, AGENTS_DIR)):
         requested.append(MountSpec(common, False, "Git metadata"))
     project_mounts = plan_mounts(requested)
     for mount in project_mounts:
