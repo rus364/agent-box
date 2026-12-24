@@ -1475,11 +1475,13 @@ class CodexLifecycleTests(unittest.TestCase):
               mock.patch.multiple(rc, CODEX_REMOTE_LOCK=self.home / 'remote-control.lock',
                                   SESSION_TEMP_ROOT=self.home),
               mock.patch.object(rc.Thread, 'start', side_effect=RuntimeError('private diagnostic')) as start,
+              mock.patch.object(rc, 'report_endpoint') as report,
               contextlib.redirect_stderr(io.StringIO()) as stderr):
             status = rc.run_codex([str(self.fake), 'fixture input'], roots, no_daemon_fallback=True)
 
         self.assertEqual(status, 23)
         start.assert_called_once()
+        report.assert_called_once_with(notify_service.CODEX_LOCAL)
         client, = [event for event in self.events() if event['kind'] == 'client']
         self.assertFalse(client['remote'])
         self.assertEqual(client['args'], ['--add-dir', roots[0], '--add-dir', roots[1], '--no-daemon',

@@ -350,6 +350,12 @@ _KEY_ROWS = (
     (("←", "Left"), ("↑", "Up"), ("↓", "Down"), ("→", "Right")),
     (("Enter", "Enter"), ("Tab", "Tab"), ("Space", "Space"), ("Esc", "Escape")),
 )
+# A running tool blinks its bullet in the first column of the transcript and
+# counts its seconds after a while ("· 43s", "(43s"), both too slowly for
+# sampling to catch.
+# Dialogs indent their rows or use other markers.
+_BLINKING_BULLET = re.compile(r"^((?:\x1b\[[0-9;:]*m)*)(?:●|⏺|•|◦)".encode())
+_ELAPSED = re.compile(r"(?:\x1b\[[0-9;:]*m)* (?:·|\() ?(?:\d+[hm] ?)*\d+s\b(?:\x1b\[[0-9;:]*m)*".encode())
 DIALOG_KEYS = {f"key:{key}": key for row in _KEY_ROWS for _, key in row}
 
 
@@ -374,7 +380,7 @@ class Picture:
         screen, raw = capture(entry)
         if screen is None:
             return None
-        rows = tuple(raw.split(b"\n"))
+        rows = tuple(_ELAPSED.sub(b"", _BLINKING_BULLET.sub(rb"\1 ", row)).rstrip(b" ") for row in raw.split(b"\n"))
         nonempty = [i for i, row in enumerate(visible_text(raw).split("\n")) if row.strip()]
         # A short capture may show only the dialog. Keep its rows comparable.
         footer = frozenset(nonempty[-2:]) if len(nonempty) > 2 else frozenset()
@@ -1110,7 +1116,11 @@ class Bot:
                 and all(current.screen.fields[name] == picture.screen.fields[name] for name in ("cursor_x", "cursor_y"))):
             note = "The dialog took no text."
         receipt = replace(receipt, picture=keys, text=receipt.text or editor)
-        note = note or self.screen_note(entry, picture, receipt.generation, keys=keys is not None)
+        if not note:
+            note = self.screen_note(entry, picture, receipt.generation, keys=keys is not None)
+            if editor and keys is None:
+                # The caption still names the request, so say that it is over.
+                note = "The dialog closed. " + (note if note.startswith("Reply") else "Tap Screen for a fresh picture.")
         if not self.send_picture(receipt, picture, note, edit_id=message_id):
             with self.service.lock:
                 if not self.has_entry_locked(entry) or self.service.stopped.is_set():

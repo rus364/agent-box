@@ -237,6 +237,17 @@ class AgyNotifyTests(unittest.TestCase):
             self.assertIsNone(credentials)
             self.assertEqual(proxy, "")
 
+    def test_sign_in_must_last_before_it_is_reported(self):
+        """Antigravity reports a sign-in at every start, before it has read the saved account."""
+        for state, expected in ((b"state=idle\x07", []), (b"", ["auth"])):
+            with (self.subTest(state=state), mock.patch.object(notify, "emit") as emit,
+                  mock.patch.object(notify, "AGY_AUTH_SETTLE", 0.1)):
+                watcher = notify.AgyStatusWatcher(environment={})
+                watcher.feed(OPEN + b"state=blocked:kind=auth\x07" + (OPEN + state if state else b""), bytearray())
+                watcher.queue.put(None)
+                watcher.worker.join(5)
+                self.assertEqual([call.args[2] for call in emit.call_args_list], expected)
+
 
 class AgyHostNotifyTests(IsolatedRuntimeTest):
     def setUp(self):

@@ -849,6 +849,17 @@ def wait_for_connecting_client(client: list[str], server: subprocess.Popen, endp
     return result
 
 
+def report_endpoint(endpoint):
+    """Tell the notification service where this session's own client takes input."""
+    from . import notify_service
+
+    route = notify_service.route_environment(os.environ)
+    if (route and not route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX)
+            and notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, endpoint)):
+        return route
+    return None
+
+
 def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False, wait_for_connection: bool = False) -> int:
     client_started = False
     stopped = Event()
@@ -858,11 +869,7 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
         nonlocal client_started, subscriber
         client_started = True
         # Only a live private client identifies the endpoint. Startup may still fall back before this.
-        from . import notify_service
-
-        route = notify_service.route_environment(os.environ)
-        if (route and not route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX)
-                and notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, str(endpoint))):
+        if route := report_endpoint(str(endpoint)):
             with contextlib.suppress(RuntimeError):
                 subscriber = Thread(target=_subscribe_approvals, args=(route, endpoint, process, stopped), daemon=True)
                 subscriber.start()
@@ -915,7 +922,13 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
         notice(str(exc) if isinstance(exc, Unavailable) else "Codex Remote Control startup failed")
     if no_daemon_fallback:
         from .herdr import codex_args
+        from .notify_service import CODEX_LOCAL
+        from .runtime import codex_launch_tokens
         command = codex_args(command)
+        # A second session, a resumed one or an unsupported option lands here.
+        # Without the shared daemon the pane is as controllable as any local one.
+        if "--no-daemon" in codex_launch_tokens(command[1:]):
+            report_endpoint(CODEX_LOCAL)
     if fallback_roots:
         from .workflow_state import HANDOFF_DIR_ENV
         args = [arg for path in fallback_roots for arg in ("--add-dir", str(path))]

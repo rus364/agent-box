@@ -1740,6 +1740,18 @@ class TelegramControlTests(unittest.TestCase):
         self.assertFalse(entry.codex_endpoint)
         self.assertNotIn(entry, self.bot.entries())
 
+    def test_codex_fallback_to_an_isolated_local_client_gains_terminal_control(self):
+        """Only one session can hold Remote Control; the others still need their dialogs and replies."""
+        route = self.event_route()
+        self.one.origin = replace(self.one.origin, agent="codex", provider_remote=True)
+        self.one.control_marker = ""
+        inherited = notify_service.route_environment(route, inherited=True)
+        notify_service.submit(inherited, "codex", notify_service.CODEX_ENDPOINT, notify_service.CODEX_LOCAL)
+        self.assertNotIn(self.one, self.bot.entries())
+        notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, notify_service.CODEX_LOCAL)
+        self.assertIn(self.one, self.bot.entries())
+        self.assertEqual((self.one.codex_endpoint, self.one.origin.provider_remote), ("", False))
+
     def test_codex_endpoint_cannot_redirect_local_input_or_enable_outbound_only_control(self):
         """Only a remote launch with the host's control opt-in can expose a private turn target."""
         route = self.event_route()
@@ -2170,6 +2182,22 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertEqual(tmux.call_count, int(count == 1))
                 edit, = self.requests("editMessageMedia")
                 self.assertEqual(control.SCREEN_CHANGED in edit["media"]["caption"], count > 3)
+
+    def test_a_running_tool_row_keeps_the_same_dialog(self):
+        """Its bullet and clock move slower than sampling; a tap would be refused and the dialog announced twice."""
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        frame = "\x1b[38;5;248m● Calling probe\x1b[38;5;248m · 9s\x1b[39m…  \n\n Do you want to proceed?\n ● 1. Yes\n ○ 2. No\n\nEsc to cancel\n12:02\n"
+
+        def picture(text):
+            with mock.patch.object(control, "capture", return_value=(screen, text.encode())):
+                return control.Picture.capture(self.one)
+
+        clock = "\x1b[38;5;248m · 9s\x1b[39m"
+        for running in (frame.replace("248m●", "248m "), frame.replace("9s\x1b[39m…  ", "1m 10s\x1b[39m… "),
+                        frame.replace(clock, "")):
+            self.assertTrue(picture(frame).matches(picture(running)))
+        moved = frame.replace(" ● 1", "   1")
+        self.assertFalse(picture(frame).matches(picture(moved)))
 
     def test_local_codex_signal_without_a_dialog_is_silent(self):
         """Automatic review, inherited routes and private app-server sessions need no local notice."""

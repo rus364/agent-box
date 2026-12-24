@@ -56,8 +56,10 @@ Codex server can otherwise reuse the first client's environment for later
 turn hooks. This also applies when a Remote Control launch falls back to the
 local terminal. Telegram control supports local Codex launches using
 `--no-daemon` and [Codex Remote Control](remote-control.md#codex) sessions
-with a private app-server. Local launches without confirmed isolation,
-Remote Control fallbacks and external API launches can send outbound notices only.
+with a private app-server. A Remote Control launch that falls back to an
+isolated local client, such as a second session, gets the same control.
+Local launches without confirmed isolation and external API launches can send
+outbound notices only.
 
 When you pass Codex's `--remote` to connect to an existing server, that server
 runs the turn hooks with its own environment. Agent-box rejects the connection

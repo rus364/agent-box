@@ -46,6 +46,7 @@ POSSIBLE_DIALOGS = {
 PICTURE_NOTICES = {"permission", "terminal-permission", "terminal-question", "terminal-input", "input"}
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
+CODEX_LOCAL = "local"  # Sent as the endpoint when Remote Control fell back to an isolated local client.
 SILENT_EVENTS = {"started", "paused", "stopped", "resumed", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
@@ -496,7 +497,7 @@ class Service:
                             if (inherited or entry.control_user is None
                                     or agent != "codex" or entry.origin.agent != agent
                                     or not entry.origin.provider_remote or entry.codex_endpoint
-                                    or not os.path.isabs(detail) or not detail.isprintable()
+                                    or detail != CODEX_LOCAL and not os.path.isabs(detail) or not detail.isprintable()
                                     or len(os.fsencode(detail)) >= 108):
                                 continue
                             # Only the private Codex client learns this path at
@@ -504,7 +505,10 @@ class Service:
                             if entry.watcher is not None:
                                 with suppress(OSError):
                                     entry.watcher.sendall(os.fsencode(detail))
-                            entry.codex_endpoint = detail
+                            if detail == CODEX_LOCAL:
+                                entry.origin = replace(entry.origin, provider_remote=False)
+                            else:
+                                entry.codex_endpoint = detail
                             self.activate_control_locked(token, entry)
                             peer.sendall(b"1")
                             continue

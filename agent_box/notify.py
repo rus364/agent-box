@@ -901,6 +901,7 @@ def _agy_reply(path):
     return ""
 
 
+AGY_AUTH_SETTLE = 3  # Seconds a sign-in request must stand before it is reported.
 AGY_BLOCKED_NOTICES = {"permission": "terminal-permission", "question": "terminal-input", "auth": "auth"}
 
 
@@ -951,10 +952,12 @@ class AgyStatusWatcher:
 
     def __init__(self, dispatch=None, *, environment=None):
         from queue import Queue
+        from threading import Event
 
         self.environment = dict(os.environ if environment is None else environment)
         self.pending = b""
         self.blocked = False
+        self.unblocked = Event()
         self.dispatch = dispatch or self._dispatch
         self.queue = Queue(maxsize=4)
         self.worker = None
@@ -973,6 +976,10 @@ class AgyStatusWatcher:
 
     def _send(self):
         while (kind := self.queue.get()) is not None:
+            # Antigravity asks for a sign-in for a moment at every start,
+            # until it has read the saved account.
+            if kind == "auth" and self.unblocked.wait(AGY_AUTH_SETTLE):
+                continue
             if kind == "resumed":
                 _turn_boundary("agy", kind, environment=self.environment)
             else:
@@ -1022,10 +1029,12 @@ class AgyStatusWatcher:
             if self.blocked and fields[b"state"] == b"working":
                 self.dispatch("resumed")
             self.blocked = False
+            self.unblocked.set()
             return
         kind = fields.get(b"kind", b"").decode("ascii", errors="replace")
         if not self.blocked and kind in AGY_BLOCKED_NOTICES:
             self.blocked = True
+            self.unblocked.clear()
             self.dispatch(kind)
 
 
