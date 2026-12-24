@@ -6513,9 +6513,12 @@ def _host_main(
         for name in SESSION_ENV:
             env.pop(name, None)
         env.update(proxy)
+        from .personal_config import record_environment
         if reservation:
-            from .personal_config import record_environment
             record_environment(config, (host_k3s.ENV, host_k3s.CHILD_ENV, *(["KUBECONFIG"] if config.box.k3s.enabled else [])))
+        if agent in {"codex", "agy"}:
+            # Exported below from paths that the project's own variables can move.
+            record_environment(config, ("AGENT_BOX_WORKFLOW_STATE",))
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(
             config, container=False, freehand_connection=freehand_connection,

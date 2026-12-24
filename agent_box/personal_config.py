@@ -50,7 +50,7 @@ _HOST_ONLY = (("host",), ("agents", "proxy"), ("box", "env", "set"))
 
 
 #: Variables that name places, such as PATH, HOME or XDG_CONFIG_HOME.
-_LOCATION = re.compile(r".*(?:PATH|HOME|DIR)|KUBECONFIG")
+_LOCATION = re.compile(r".*(?:PATH|HOME|DIR)|KUBECONFIG|AGENT_BOX_WORKFLOW_STATE")
 
 
 def personal_field(path):
@@ -338,8 +338,6 @@ def leave_session():
         if names & mcode.ACCOUNT_ENV:
             # The CLI keeps the chosen account under other names, which restore it in every nested command.
             names |= mcode.ACCOUNT_ENV
-        if "AGENT_BOX_STATE_DIR" in names:
-            names.add("AGENT_BOX_WORKFLOW_STATE")  # A Codex launch derives it from the directory above.
         for name in names:
             environment.pop(name, None)
         environment.update(opened["restore"])

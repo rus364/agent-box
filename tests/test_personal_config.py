@@ -17,6 +17,7 @@ from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import resolve_workspace
 from test_config_menu import Screen, select
+from test_workflow_session_storage import bind_checkout
 
 GRANTS = {"credentials": {"github": {"token": True}, "kubernetes": {"enabled": True, "files": ["dev"]}},
           "host": {"personal_browser": {"enabled": True, "profile": "Profile 1"}},
@@ -210,6 +211,31 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertTrue(self.move(self.second))
             self.assertFalse(builtin_environment(os.environ).keys() & {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"})
 
+    def test_workflow_storage_of_one_project_never_reaches_the_next_project(self):
+        """Codex exports a path that the project's variables can move, so no setting names it."""
+        saved = Config()
+        saved.workflow.enabled = saved.tracker.enabled = True
+        save_config(saved)
+        bind_checkout(self.first)
+        for assigned, own in ("XDG_DATA_HOME", None), ("AGENT_BOX_STATE_DIR", str(self.root / "own/workflow")):
+            with self.subTest(assigned), patch.dict(os.environ):
+                os.chdir(self.first)
+                os.environ.pop("AGENT_BOX_STATE_DIR", None)
+                os.environ.pop("AGENT_BOX_WORKFLOW_STATE", None)
+                if own:
+                    os.environ["AGENT_BOX_WORKFLOW_STATE"] = own
+                self.save({"box": {"env": {"set": {assigned: str(self.root / "chosen")}}}})
+                with patch.object(runtime.shutil, "which", return_value="/usr/bin/codex"), \
+                        patch.object(runtime, "tmux_enabled", return_value=False), \
+                        patch.object(runtime, "prepare_repository_guidance"), \
+                        patch.object(runtime.subprocess, "call", return_value=0) as call:
+                    self.assertEqual(runtime.host_main("codex", []), 0)
+                exported = call.call_args.kwargs["env"]
+                self.assertEqual(exported["AGENT_BOX_WORKFLOW_STATE"].startswith(str(self.root / "chosen")), not own)
+                os.environ.update(exported)
+                self.assertTrue(self.move(self.second))
+                self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), own)
+
     def test_the_login_of_one_projects_cluster_never_reaches_the_next_project(self):
         """The launch adds it by itself, so no setting names it; the shell's own choice must come back."""
         os.environ["KUBECONFIG"] = "/home/user/.kube/own"
@@ -392,8 +418,7 @@ class PersonalConfigTests(unittest.TestCase):
         self.assertEqual(launched.box.network.ports, ["0.0.0.0:8080:80"])
         with self.session(launched):
             os.environ.update({"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first",
-                               "AGENT_BOX_NOTIFY_OFF": "1", "AGENT_BOX_STATE_DIR": "/first",
-                               "AGENT_BOX_WORKFLOW_STATE": "/first/workflow"})
+                               "AGENT_BOX_NOTIFY_OFF": "1", "AGENT_BOX_STATE_DIR": "/first"})
             self.assertFalse(self.move(self.first))
             again = runtime.launch_config()
             self.assertEqual((again.tracker.enabled, again._launch["notify"]), (False, False))
@@ -407,7 +432,7 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertTrue(there.tracker.enabled)
             self.assertEqual(there.box.network.ports, [])
             self.assertEqual(there._launch, {"api-keys": True})
-            for name in ("STAGE", "AGENT_BOX_NOTIFY_OFF", "AGENT_BOX_WORKFLOW_STATE"):
+            for name in ("STAGE", "AGENT_BOX_NOTIFY_OFF"):
                 self.assertNotIn(name, os.environ)
             self.assertEqual({name: os.environ[name] for name in before}, before)
 
