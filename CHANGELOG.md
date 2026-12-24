@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- **Send Telegram replies during a turn.** Claude, Codex and MiniMax receive
-  follow-ups during the running turn. Antigravity receives them in its own queue.
+- **Send Telegram replies during a turn.** Claude, Codex, MiniMax and
+  Freehand receive follow-ups during the running turn. Antigravity receives them
+  in its own queue.
   The bot reports delivery, refusal or an unconfirmed send. If it cannot verify
   a pasted draft before pressing Enter, tap **Screen** to check the editor.
   [Telegram session control](docs/integrations/telegram.md#session-control)

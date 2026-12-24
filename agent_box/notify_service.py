@@ -89,6 +89,7 @@ class Registration:
     control_user: int | None = None
     control_marker: str = ""
     generation: int = 0
+    prompts: int = 0
     turn: Turn = Turn.UNKNOWN
     last_completion: int | None = None
     dialog_notice: DialogNotice | None = field(default=None, repr=False)
@@ -438,6 +439,8 @@ class Service:
                 entry.turn = Turn.BUSY
             return
         # Prompt hooks also fire for text and background results entering a running turn.
+        # An interrupted Claude turn has no Stop, so its successor looks the same.
+        entry.prompts += kind == "started"
         if kind == "started" and entry.turn in (Turn.BUSY, Turn.PAUSED):
             entry.turn = Turn.BUSY
             return
@@ -723,7 +726,7 @@ class Service:
                 self.start_dialog_watch_locked(entry)
             if picture:
                 receipt = Receipt(entry, generation, text=False, picture=picture, kind=notice.kind,
-                                  detail=notice.detail, project=notice.project, picture_generation=generation)
+                                  detail=notice.detail, project=notice.project)
                 if bot.send_picture(receipt, picture, bot.screen_note(entry, picture, generation),
                                     proxy=entry.proxy):
                     return

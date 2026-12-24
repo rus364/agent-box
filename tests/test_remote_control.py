@@ -637,7 +637,10 @@ def response(message, connection_id=None):
         result = {'thread': {'id': message['params']['threadId']}}
     elif method == 'thread/turns/list':
         assert message['params'] == {'threadId': 'tui', 'limit': 1, 'itemsView': 'notLoaded'}
-        result = {'data': thread_fixture().get('turns', [])}
+        fixture = thread_fixture()
+        result = {'data': fixture.get('turns', [])}
+        if 'after_turns' in fixture:
+            (home / 'thread.json').write_text(json.dumps(fixture['after_turns']))
     elif method in ('turn/start', 'turn/steer'):
         params = message['params']
         event('turn_request', params=params, method=method)
@@ -1102,6 +1105,23 @@ class CodexLifecycleTests(unittest.TestCase):
                 self.assertEqual(telegram_control._codex_turn(origin, endpoint, 'reply'), expected)
                 self.assertEqual([e['method'] for e in self.events()[start:] if e['kind'] == 'turn_request'],
                                  ['turn/steer', *extra])
+
+    def test_codex_turn_that_ends_during_discovery_still_takes_the_text(self):
+        """The turn can end between reading the conversation and listing its turns. That must not cost a resend."""
+        self.launch(RC_TEST_WAIT='1')
+        self.wait_event('client')
+        endpoint = self.wait_event('server')['path']
+        origin = notify_service.Origin('codex', 'test', 'work', provider_remote=True)
+        for after, expected, methods in (
+            ({'status': {'type': 'idle'}}, 'sent', ['turn/start']),
+            ({'loaded': {'data': ['next']}}, 'unavailable', []),
+        ):
+            with self.subTest(after=after):
+                self.set_threads(status={'type': 'active'}, turns=[{'id': 'done', 'status': 'completed'}],
+                                 after_turns=after)
+                start = len(self.events())
+                self.assertEqual(telegram_control._codex_turn(origin, endpoint, 'reply'), expected)
+                self.assertEqual([e['method'] for e in self.events()[start:] if e['kind'] == 'turn_request'], methods)
 
     def test_codex_turn_reports_rejection_separately_from_lost_reply(self):
         """A dropped WebSocket after acceptance cannot justify retrying or claiming non-delivery."""

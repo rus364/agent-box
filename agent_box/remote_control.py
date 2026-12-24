@@ -461,7 +461,7 @@ def codex_turn(endpoint: Path, text: str) -> str | None:
     try:
         with socket.socket(socket.AF_UNIX) as connection:
             rpc = connect_unix_rpc(connection, endpoint, deadline)
-            for after_rejection in (False, True):
+            for turn_ended in (False, True):
                 conversation = _conversation(rpc, deadline)
                 if conversation is None:
                     return "unavailable"
@@ -484,7 +484,7 @@ def codex_turn(endpoint: Path, text: str) -> str | None:
                     writing = True
                     result = rpc.call("turn/start", params, timeout=timeout).get("turn")
                     return "sent" if isinstance(result, dict) and result.get("id") else None
-                if after_rejection or status.get("type") != "active":
+                if turn_ended or status.get("type") != "active":
                     return "unavailable"
 
                 turns = rpc.call("thread/turns/list", {**target, "limit": 1, "itemsView": "notLoaded"},
@@ -493,7 +493,9 @@ def codex_turn(endpoint: Path, text: str) -> str | None:
                     return "unavailable"
                 active = turns[0]
                 turn_id = active.get("id")
-                if active.get("status") != "inProgress" or not isinstance(turn_id, str) or not turn_id:
+                if active.get("status") != "inProgress":
+                    continue  # It ended after the read above.
+                if not isinstance(turn_id, str) or not turn_id:
                     return "unavailable"
                 timeout = reply_time_left(deadline)
                 writing = True

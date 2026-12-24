@@ -34,7 +34,7 @@ HELP = (
     "Reply to a dialog picture to fill its text field, then tap Enter. "
     "Tap Tab first if the dialog offers it for editing. Esc can interrupt a turn.\n\n"
     "Send text to the selected session or reply to its latest notice. Text goes straight to the session, "
-    "even during a turn. Freehand needs an idle pane. Provider Remote Control sessions use their app for text."
+    "even during a turn. Provider Remote Control sessions use their app for text."
 )
 NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
 UNAVAILABLE = "That session is unavailable. Use /menu."
@@ -197,11 +197,14 @@ def _placeholder(style):
 
 _FREEHAND_RULE = re.compile(r"\s*[-─━╌╍┄┅┈┉]{3,}\s*")
 # A new session shows no context meter until its first turn.
-_FREEHAND_FOOTER = re.compile(r"\s*\S.*? · \S+\s+\? for shortcuts(?:\s+context\s+[\u2500-\u259f]+\s*\d+%)?\s*")
+_FREEHAND_FOOTER = re.compile(r"\s*\S.*? · \S+\s+(?:\? for shortcuts|enter queues a message)"
+                              r"(?:\s+context\s+[\u2500-\u259f]+\s*\d+%)?\s*")
+_FREEHAND_IDLE = "› Ask anything · / commands · @ files"
+_FREEHAND_BUSY = "› Write to the model; it reads this before its next step"
 
 
-def _freehand_refusal(screen, lines):
-    # Check the complete idle frame against visible text. A dim draft must
+def _freehand_refusal(screen, lines, require_idle):
+    # Check the complete frame against visible text. A dim draft must
     # never pass as a placeholder, even while the transcript is streaming.
     row = len(lines) - 3
     if (row < 1 or int(screen.fields["cursor_y"]) != row
@@ -211,15 +214,15 @@ def _freehand_refusal(screen, lines):
     prompt = lines[row].strip()
     if not prompt.startswith("›"):
         return UNSURE
-    if prompt != "› Ask anything · / commands · @ files" or int(screen.fields["cursor_x"]) > lines[row].index("Ask"):
+    if prompt not in (_FREEHAND_IDLE, _FREEHAND_BUSY) or int(screen.fields["cursor_x"]) > lines[row].index("›") + 2:
         return DRAFT
     status = "\n".join(lines[max(0, row - 4):row - 1]).rstrip()
     if not re.search(r"╰─\s*✓ Worked for [^\n]+$", status):
         if _MENU.search(status):
             return DIALOG
-        if re.search(r"esc (?:to )?(?:interrupt|stop)|\b(?:working|thinking)\b", status, re.I):
+        if prompt == _FREEHAND_IDLE and re.search(r"esc (?:to )?(?:interrupt|stop)|\b(?:working|thinking)\b", status, re.I):
             return UNSURE
-    return ""
+    return ACTIVE_TURN if require_idle and prompt == _FREEHAND_BUSY else ""
 
 
 def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=False, editor_row=None):
@@ -232,7 +235,7 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=Fal
     if agent == "freehand":
         if editor_row is not None and editor_row != len(visible) - 3:
             return UNSURE
-        return _freehand_refusal(screen, visible)
+        return _freehand_refusal(screen, visible, require_idle)
     # Faint or grey text in a composer is a placeholder, not a draft: Codex dims
     # "Ask Codex to do anything", Antigravity and MiniMax draw theirs in grey.
     # Busy Claude greys its own prompt and rules; those still frame the editor.
@@ -392,7 +395,7 @@ def pasted_draft(agent, screen, raw, value):
             continue
         prefix = match[0] + " "
         if agent == "freehand":
-            prefix += "Ask anything · / commands · @ files"
+            prefix = match[0][:-1] + _FREEHAND_BUSY
         blank = b"\n".join([*rows[:row], prefix.encode(), *rows[end:]])
         editor = replace(screen, fields=screen.fields | {"cursor_x": str(match.end() + 1), "cursor_y": str(row)})
         if not input_refusal(agent, editor, blank, value, editor_row=row):
@@ -597,7 +600,7 @@ class Receipt:
     detail: str = ""
     project: str = ""
     revision: str = ""
-    picture_generation: int | None = None
+    pictured_turn: tuple[int, int] | None = None  # Generation and prompts at the capture.
     dialog_closed_at: int | None = None
 
     def current_text(self):
@@ -1070,7 +1073,7 @@ class Bot:
     def show(self, entry, *, generation=None, refreshed=None, same=False, note=""):
         with self.service.lock:
             registered = self.has_entry_locked(entry)
-            capture_generation = entry.generation
+            capture_generation, prompts = entry.generation, entry.prompts
             generation = capture_generation if generation is None else generation
         if not registered:
             self.say(UNAVAILABLE)
@@ -1091,7 +1094,8 @@ class Bot:
             note = PASTE_DIALOG_CLOSED + self.screen_note(entry, picture, generation)
         else:
             note = note or self.screen_note(entry, picture, generation)
-        receipt = Receipt(entry, generation, text=not picture.dialog, picture=picture, picture_generation=capture_generation)
+        receipt = Receipt(entry, generation, text=not picture.dialog, picture=picture,
+                          pictured_turn=(capture_generation, prompts))
         edit_id, closed_dialog = None, False
         if refreshed:
             edit_id, previous = refreshed
@@ -1185,14 +1189,14 @@ class Bot:
             return
         with self.service.lock:
             entry.dialog_input = True
-            generation = entry.generation
+            generation, prompts = entry.generation, entry.prompts
         try:
-            self._interact_picture(message_id, receipt, generation, key=key, value=value, source_id=source_id)
+            self._interact_picture(message_id, receipt, generation, prompts, key=key, value=value, source_id=source_id)
         finally:
             with self.service.lock:
                 entry.dialog_input = False
 
-    def _interact_picture(self, message_id, receipt, generation, *, key, value, source_id):
+    def _interact_picture(self, message_id, receipt, generation, prompts, *, key, value, source_id):
         entry = receipt.entry
         current = Picture.capture(entry)
 
@@ -1200,7 +1204,7 @@ class Bot:
             if not frame or not frame.screen.accepts_keys:
                 return False
             # Output can move while Esc is in flight, but only the pictured turn can take that shortcut.
-            interrupts = (key == "Escape" and receipt.picture_generation == generation
+            interrupts = (key == "Escape" and receipt.pictured_turn == (generation, prompts)
                           and not receipt.picture.dialog and not frame.dialog
                           and frame.screen.identity == receipt.picture.screen.identity)
             return (interrupts or receipt.picture.matches(frame)) and (value is None or frame.dialog)
@@ -1210,7 +1214,8 @@ class Bot:
         def commit(args):
             nonlocal result
             with self.service.lock:
-                if self.current_locked(entry, generation) and not self.service.stopped.is_set():
+                if (self.current_locked(entry, generation) and entry.prompts == prompts
+                        and not self.service.stopped.is_set()):
                     result = _tmux(entry.origin, args)
                 else:
                     result = b"changed\n"
@@ -1274,7 +1279,7 @@ class Bot:
             forget_request |= replaced
             if entry.generation == generation or entry.generation == entry.last_completion == generation + 1:
                 # The redrawn picture belongs to the live turn, even if that turn ended during the redraw.
-                receipt = replace(receipt, generation=entry.generation, picture_generation=entry.generation)
+                receipt = replace(receipt, generation=entry.generation, pictured_turn=(entry.generation, prompts))
             if picture and entry.generation == generation:
                 if closed and entry.turn in (Turn.DIALOG, Turn.BUSY, Turn.UNKNOWN):
                     self.service.answer_dialog_locked(entry, None, interrupted=key == "Escape")
@@ -1478,10 +1483,11 @@ class Bot:
             if sent != b"sent\n":
                 return UNCONFIRMED
             # A CLI that is still starting can ignore Enter. Never press it twice.
+            # Only an empty editor proves the send: a dialog can hide the draft.
             deadline = time.monotonic() + SUBMIT_TIMEOUT
-            while pasted_draft(agent, screen, raw, value):
+            while input_refusal(agent, screen, raw, value):
                 if time.monotonic() >= deadline or self.service.stopped.wait(EDITOR_PAUSE):
-                    return UNSENT_DRAFT
+                    return UNSENT_DRAFT if pasted_draft(agent, screen, raw, value) else UNCONFIRMED
                 screen, raw = next(editor_frames(entry), (screen, raw))
             with self.service.lock:
                 if self.current_locked(entry, generation):

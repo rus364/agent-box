@@ -30,12 +30,11 @@ and to a current screen follow the same rules as text to the selected session.
 | Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Send / send | Local and private Remote Control dialogs have terminal pictures with session control. Private Remote Control checks the thread for new text and preserves terminal drafts. |
 | MiniMax | `UserPromptSubmit` → top-level `Stop` | Send / send | Interactive permission notices. The first row allows matching actions for the whole conversation. Clear drafts before sending text. |
 | Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Send to CLI queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. A list of running background commands may follow the input. |
-| Freehand | No start hook. `post_turn` reports success or failure, including interruption or full context. | Refuse / send | Freehand 0.1.6 asks for no tool permissions. The idle prompt, empty placeholder and shortcuts footer must all be visible for text. |
+| Freehand | No start hook. `post_turn` reports success or failure, including interruption or full context. | Send / send | Freehand 0.1.6 asks for no tool permissions. The empty placeholder and its idle or busy footer must be visible for text. |
 
 Only the Claude and Antigravity hooks tell agent-box when background work
 remains. For the other three, waiting for every background task to finish
-would require tracking tasks separately. Freehand accepts text when its idle
-prompt is visible.
+would require tracking tasks separately.
 
 Notices and pictures show the kind, CLI color, project and the same short ID as
 `/menu` for controllable sessions. Completion notices include sanitized,
@@ -225,10 +224,10 @@ session. An unknown or stale reply never falls through to the selection.
 Older reports can still show the original pane while the bot remembers them.
 
 You can start a turn or send a follow-up during a turn from Telegram, whether
-the session is attached or detached. Claude, Codex and MiniMax can take a
-follow-up into the running turn. Antigravity holds it in its own queue and
-runs it next. Freehand needs an idle pane. Text starting with `/` or `!` is
-reserved for commands. Send `/help` for the list.
+the session is attached or detached. Claude, Codex, MiniMax and Freehand can
+take a follow-up into the running turn. Antigravity holds it in its own queue
+and runs it next. Text starting with `/` or `!` is reserved for commands. Send
+`/help` for the list.
 
 A Claude `Stop` with a nonempty `background_tasks` list or an Antigravity
 `Stop` with `fullyIdle: false` pauses the request. The final stop sends the
