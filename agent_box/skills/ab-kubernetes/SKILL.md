@@ -9,17 +9,18 @@ description: Work with Kubernetes and Helm from agent-box, including the project
 
 Before the first command that changes anything, and again after switching kubeconfig or context, run `kubectl config current-context` and `kubectl cluster-info`.
 
-- Context `agent-box` with `KUBECONFIG=~/.kube/k3s.yaml` is this project's own disposable k3s cluster. You are its admin; create, break and delete freely inside it.
+- agent-box sets `KUBECONFIG` to one file with the context `agent-box` when the project has its own k3s cluster. You are its admin: deploy, experiment and break things freely. Its data survives restarts by default, so ask before you delete namespaces or volumes that you did not create.
 - Any other context is a real cluster, forwarded from the owner's `~/.kube`. Read freely. Change it only when the user asked for that change on that cluster, and name the cluster in your report.
 - Forwarded files are never merged. Pass `--kubeconfig ~/.kube/NAME`, plus `--context NAME` when the file has several. In a box every managed kubeconfig is read-only, so `kubectl config use-context` and `set-context` fail; pass `--context` and `-n` instead.
 - No cluster and the task needs one: ask the user to turn on `box.k3s.enabled` for the project or launch with `--k3s`. Do not start k3s, kind or minikube yourself.
 
 ## Get a locally built image into the project cluster
 
-The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod; use this only in the `agent-box` context:
+The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one. This needs Podman (tool group `podman`):
 
 ```bash
-kubectl apply -f - <<'Y'
+command -v podman && : "${KUBECONFIG:?no project cluster}"
+kubectl --context agent-box apply -f - <<'Y'
 apiVersion: v1
 kind: Pod
 metadata: {name: image-loader, namespace: kube-system}
@@ -32,8 +33,8 @@ spec:
     volumeMounts: [{name: node, mountPath: /node}]
   volumes: [{name: node, hostPath: {path: /}}]
 Y
-kubectl -n kube-system wait --for=condition=Ready pod/image-loader --timeout=90s
-podman save localhost/app:dev | kubectl -n kube-system exec -i image-loader -- chroot /node /bin/ctr -n k8s.io images import -
+kubectl --context agent-box -n kube-system wait --for=condition=Ready pod/image-loader --timeout=90s
+podman save localhost/app:dev | kubectl --context agent-box -n kube-system exec -i image-loader -- chroot /node /bin/ctr -n k8s.io images import -
 ```
 
 - Use the full name `localhost/app:dev` in manifests, with a tag other than `latest`: `latest` or no tag makes Kubernetes pull and fail with `ErrImagePull`. Otherwise set `imagePullPolicy: IfNotPresent`.
@@ -41,7 +42,7 @@ podman save localhost/app:dev | kubectl -n kube-system exec -i image-loader -- c
 
 ## Reach a service
 
-Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background and stop it afterwards. Pods cannot reach ports of the box, and the box cannot reach pod or service addresses directly. Traefik, metrics-server and the service load balancer are off by default, so an Ingress or `kubectl top` needs the matching `box.k3s` setting.
+Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background and stop it afterwards. Pods cannot reach ports of the box, and the box cannot reach pod or service addresses directly. Traefik and metrics-server are off by default, so an Ingress or `kubectl top` needs `box.k3s.traefik` or `box.k3s.metrics_server`.
 
 ## Change and check
 

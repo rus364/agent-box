@@ -762,15 +762,20 @@ def managed_skills(config: Config) -> set[str]:
     return wanted
 
 
-def sync_managed_skills(config: Config, directory: Path | None = None) -> None:
-    """Bring one skill tree in line with what the configuration enables."""
+def sync_managed_skills(config: Config, directory: Path | None = None, *, tools: bool = True) -> None:
+    """Bring one skill tree in line with what the configuration enables.
+
+    ``tools=False`` leaves tool skills as they are: a session sees one
+    project's tools, while every project shares the tree.
+    """
     directory = directory or AGENT_SKILLS_DIR
-    wanted = managed_skills(config)
+    left = set() if tools else set(TOOL_SKILLS)
+    wanted = managed_skills(config) - left
     for name in sorted(wanted):
         install_managed_skill(name, directory)
     if directory.is_dir():
         for target in sorted(directory.iterdir()):
-            if target.name not in wanted and not target.is_symlink():
+            if target.name not in wanted | left and not target.is_symlink():
                 remove_managed_skill(target.name, directory)
 
 
@@ -5770,8 +5775,8 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
             report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
         sync_tracker_runtime(config)
 
-    wanted = managed_skills(config)
-    sync_managed_skills(config)
+    wanted = managed_skills(config) - (set(TOOL_SKILLS) if session else set())
+    sync_managed_skills(config, tools=not session)
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 

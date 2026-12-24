@@ -100,7 +100,16 @@ tools and kept only points that we could check against the tools:
 | [itsmostafa/aws-agent-skills](https://github.com/itsmostafa/aws-agent-skills) | MIT | Topics for the AWS CLI |
 | [rodion-m/yandex-cloud-skill](https://github.com/rodion-m/yandex-cloud-skill) | MIT | Topics for `yc` |
 
-Skills without a license were not used. `analysis`, `virtualization` and
+We also read these and used nothing from them:
+[addyosmani/agent-skills](https://github.com/addyosmani/agent-skills) (MIT),
+[github/awesome-copilot](https://github.com/github/awesome-copilot) (MIT),
+[google/skills](https://github.com/google/skills) (Apache-2.0), and, without a
+license file at the repository root,
+[anthropics/skills](https://github.com/anthropics/skills),
+[vercel-labs/agent-skills](https://github.com/vercel-labs/agent-skills),
+[kcns008/cluster-skills](https://github.com/kcns008/cluster-skills),
+[eximoelle/yandex-cloud-skill](https://github.com/eximoelle/yandex-cloud-skill) and
+[rickliujh/podman-skill](https://github.com/rickliujh/podman-skill). `analysis`, `virtualization` and
 `freehand` have no skill: nothing we found adds enough to what agents know.
 
 Planning, debugging, proportionate testing and fresh review are built into the

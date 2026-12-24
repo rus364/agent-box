@@ -8,7 +8,7 @@ description: Use the Yandex Cloud CLI (yc) from agent-box with the forwarded pro
 ## Know whose cloud it is
 
 - `yc config profile list` shows the forwarded profiles. Pass `--profile NAME` in every command instead of `yc config profile activate`: other sessions of the project share the active profile.
-- Before the first change, run `yc iam whoami --profile NAME` and check `cloud-id` and `folder-id` with `yc config get folder-id --profile NAME`. Do not run `yc config list`: it can print the token. State the folder in your report.
+- Before the first change, run `yc iam whoami --profile NAME` and read the cloud and folder with `yc config get cloud-id --profile NAME` and `yc config get folder-id --profile NAME`. Do not run `yc config list`: it can print the token. State the folder in your report.
 - A forwarded profile carries the whole account's rights. Read freely; create, change or delete only what the user asked for. Say what costs money before creating it.
 - On an authentication error, ask the user to sign in on the host and launch agent-box again. `yc config set` and logins made in a box are lost at the next launch. Never print IAM tokens or keys.
 
@@ -24,8 +24,8 @@ description: Use the Yandex Cloud CLI (yc) from agent-box with the forwarded pro
 
 ## Registry and Object Storage
 
-- Podman needs no Docker helper: `yc iam create-token --profile NAME | podman login --username iam --password-stdin cr.yandex`. The token lasts up to 12 hours. In a box with forwarded registry logins the login file is read-only; add `--authfile /tmp/auth.json` to `login` and later commands.
-- Object Storage also speaks S3: `aws s3 --endpoint-url https://storage.yandexcloud.net`, with a static access key of a service account rather than an IAM token.
+- Podman, if installed, needs no Docker helper: `yc iam create-token --profile NAME | podman login --username iam --password-stdin cr.yandex`. The token lasts up to 12 hours. In a box with forwarded registry logins the login file is read-only; add `--authfile /tmp/auth.json` to `login` and later commands.
+- Object Storage also speaks S3 through the AWS CLI, a separate tool group: `aws s3 --endpoint-url https://storage.yandexcloud.net`, with a static access key of a service account rather than an IAM token.
 
 ## Managed Kubernetes
 

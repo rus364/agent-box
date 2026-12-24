@@ -5,6 +5,8 @@ description: Build, run, inspect and copy container images with Podman and Skope
 
 # ab-containers
 
+Podman and Skopeo are separate tool groups. Check `command -v podman skopeo` first; if the one you need is missing, ask the user to enable it in `agent-box config` and rebuild the image.
+
 ## Know which Podman you are using
 
 - In a workspace box Podman is nested and rootless, with its own storage and no daemon. There is no Docker, no Docker socket and no systemd. Use `podman` where instructions say `docker`; do not install Docker.
@@ -14,7 +16,7 @@ description: Build, run, inspect and copy container images with Podman and Skope
 ## Limits inside a box
 
 - `--memory` and `--cpus` are accepted but not enforced, so a test that depends on a limit proves nothing. Quadlet, systemd units and privileged workloads are unsupported.
-- `-p 127.0.0.1:8080:8080` publishes to the box, not to the user's machine. For the user's browser the box itself must publish the port, which needs a relaunch with `--publish`.
+- `-p 8080:8080` publishes to the box, not to the user's machine. For the user's browser the box must publish that port too, which needs a relaunch with `agent-box --publish 8080:8080`. An inner `127.0.0.1:` binding cannot be published further. A box with host networking needs only the inner publication.
 - Containers reach each other by name only on a network you created: `podman network create NET`, then `--network NET`. To reach a port published in the box from another container, use `--network host`.
 - Kubernetes in Podman does not work here. Use the project cluster and `ab-kubernetes`, if installed.
 

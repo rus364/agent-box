@@ -281,6 +281,18 @@ class ManagedSkillSyncTests(unittest.TestCase):
         finally:
             self.patches.start()
 
+    def test_a_session_leaves_the_shared_tool_skills_alone(self):
+        """It knows one project's tools; its repository must neither remove nor add a skill for all of them."""
+        for name in ("ab-aws", "ab-yandex-cloud"):
+            _skill(self.shipped, name)
+        config = Config()
+        for group in config.box.tools.groups:
+            config.box.tools.groups[group] = group == "yc"
+        runtime.sync_managed_skills(config)
+        config.box.tools.groups.update(yc=False, aws=True)
+        runtime.sync_managed_skills(config, tools=False)
+        self.assertEqual([path.name for path in self.installed.iterdir()], ["ab-yandex-cloud"])
+
     def test_a_tool_skill_never_replaces_the_users_own(self):
         """The names are plausible for a skill the user wrote or downloaded."""
         _skill(self.shipped, "ab-kubernetes")
