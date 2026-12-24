@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 
 from .errors import AgentBoxError
-from .git_workflow import _linked_worktree_gitdirs
 from .paths import expand_user
 from .repo_binding import repository_root
 
@@ -91,7 +90,9 @@ def linked_common_directory(workspace: Workspace) -> Path | None:
         common = entry.parent.parent
         # Git follows commondir, so mounting any other directory would not help it.
         shared = os.fsdecode((entry / "commondir").read_bytes()).rstrip("\r\n")
-        if (entry / shared).resolve() == common and (root, entry) in _linked_worktree_gitdirs(common):
+        backlink = os.fsdecode((entry / "gitdir").read_bytes()).rstrip("\r\n")
+        if (entry.parent.name == "worktrees" and (entry / shared).resolve() == common
+                and (entry / backlink).resolve() == marker.resolve()):
             return common
     except (OSError, RuntimeError, ValueError):
         pass

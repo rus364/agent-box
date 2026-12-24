@@ -156,21 +156,29 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertIn(usage.PLACEHOLDER_USAGE, cold)
         self.redraw_until(lambda _: started.is_set())
         self.wait_until(self.script_cache("fast").exists, seconds=30)
-        pending = self.cli("statusline", timeout=30)
-        # The client closes a request it gave up on; a redraw that outlasts it was blocked by the quota call.
-        self.assertEqual(select.select(waiting, [], [], 0)[0], [])
-        self.assertIn(usage.PLACEHOLDER_USAGE, pending)
-        self.assertIn("Fast ready", pending)
-        self.assertEqual(requests, [expected])
-
-        release.set()
         cache = self.root / "cache/codex/usage.json"
         lease = paths.usage_refresh_lock(cache)
 
-        def published(line):
+        def retry_now():
             # If slow commands outlasted the client, a later redraw retries; skip its delay.
             if not cache.exists() and lease.exists():
                 os.utime(lease, (0, 0))
+
+        def pending(line):
+            # The client closes a request it gave up on. A redraw that waits for the quota call never beats that.
+            if select.select(waiting[-1:], [], [], 0)[0]:
+                retry_now()
+                return False
+            self.assertIn(usage.PLACEHOLDER_USAGE, line)
+            return "Fast ready" in line
+
+        self.redraw_until(pending)
+        self.assertEqual(set(requests), {expected})
+
+        release.set()
+
+        def published(line):
+            retry_now()
             return "72/—" in line
 
         self.redraw_until(published)

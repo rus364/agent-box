@@ -1721,10 +1721,11 @@ def workspace_binds(
     requested = [MountSpec(workspace.host_root, False, "project root"), *extra_mounts]
     # A linked worktree keeps its repository elsewhere; neither Git nor settings
     # discovery works without it. It is writable like the project, as in a box of
-    # the main checkout. A mount that already covers it keeps its access mode.
+    # the main checkout. A mount that already covers it keeps its access mode; the
+    # read-only agent tree does not count, or work on its own repository would fail.
     common = linked_common_directory(workspace)
     if common and not any(common.is_relative_to(path)
-                          for path in (*(mount.path for mount in requested), CODEX_HOME, CLAUDE_HOME, AGENTS_DIR)):
+                          for path in (*(mount.path for mount in requested), CODEX_HOME, CLAUDE_HOME)):
         requested.append(MountSpec(common, False, "Git metadata"))
     project_mounts = plan_mounts(requested)
     for mount in project_mounts:

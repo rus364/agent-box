@@ -115,15 +115,15 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
                     self.assertEqual(self.binds(linked, MountSpec(target, read_only)),
                                      {linked: False, target: read_only})
 
-    def test_metadata_inside_a_shared_agent_home_adds_no_mount(self):
-        """The agent home already carries it, so a second bind would only change the box."""
+    def test_a_repository_in_an_agents_directory_stays_writable(self):
+        """An agent home already carries it writable; the shared tree is read-only and would block commits."""
         for name in ("CODEX_HOME", "AGENTS_DIR"):
             with self.subTest(name), mock.patch.object(runtime, name, self.root / name):
                 (self.root / name).mkdir()
                 main, common = self.repository(f"{name}/repository")
                 linked = self.worktree(main, self.root / f"linked-{name}")
                 binds = runtime.workspace_binds(resolve_workspace(linked), [], runtime.PACKAGE_ROOT, Config())
-                self.assertNotIn(common, binds)
+                self.assertEqual(common in binds, name == "AGENTS_DIR")
 
     def test_unverified_git_file_adds_no_mount_and_does_not_stop_the_launch(self):
         """A .git file is project content: without the back-pointer it could mount any directory."""
