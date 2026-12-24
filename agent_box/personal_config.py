@@ -246,7 +246,8 @@ def layered(base, project, settings, names=()):
             # Kept apart from the settings: a session has no address or login to use it with.
             "proxy": copy.deepcopy(opened["proxy"]),
             # Another project must find its programs and settings again. Other variables may hold secrets.
-            "restore": {**{name: os.environ[name] for name in changed & os.environ.keys() if _LOCATION.fullmatch(name)},
+            "restore": {**{name: value for name in changed if _LOCATION.fullmatch(name) and
+                           (value := base.box.env.set.get(name, os.environ.get(name))) is not None},
                         **opened["restore"]},
             "global": _nested((path, _lookup(before, path)) for path, _ in _leaves(grants, GRANT_FIELDS))}
         if "credentials" in grants:

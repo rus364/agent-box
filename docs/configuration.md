@@ -448,7 +448,7 @@ A session keeps the settings it started with. If you open another project from
 a host session, and either project has personal settings, that launch reads your saved
 settings as a new terminal would and keeps only the flags you gave the session.
 Variables the first project set are removed, together with its proxy. So is the login of its
-k3s cluster. They do not return to the values your shell had before, except
+k3s cluster. They do not return to their global or shell values, except
 `KUBECONFIG`, `AGENT_BOX_WORKFLOW_STATE` and those that name places and end in
 `PATH`, `HOME` or `DIR`. Inside a box, personal
 settings apply only to the project the box was started for: the box cannot read

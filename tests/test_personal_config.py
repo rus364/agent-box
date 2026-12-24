@@ -220,7 +220,8 @@ class PersonalConfigTests(unittest.TestCase):
         for assigned, shell, shared, kept in (
                 ({"XDG_DATA_HOME": chosen}, None, None, None), ({"AGENT_BOX_STATE_DIR": chosen}, own, None, own),
                 ({"AGENT_BOX_WORKFLOW_STATE": chosen}, own, None, own), ({"AGENT_BOX_STATE_DIR": chosen}, None, own, own),
-                ({}, None, own, own)):
+                ({"AGENT_BOX_WORKFLOW_STATE": chosen}, None, own, own), ({}, None, own, own), ({}, own, None, own),
+                ({}, None, None, None)):
             with self.subTest(assigned=assigned, shell=shell, shared=shared), patch.dict(os.environ):
                 os.chdir(self.first)
                 os.environ.pop("AGENT_BOX_STATE_DIR", None)
@@ -237,7 +238,7 @@ class PersonalConfigTests(unittest.TestCase):
                     self.assertEqual(runtime.host_main("codex", []), 0)
                 os.environ.update(call.call_args.kwargs["env"])
                 self.assertEqual(os.environ["AGENT_BOX_WORKFLOW_STATE"].startswith(chosen),
-                                 kept is None or "AGENT_BOX_WORKFLOW_STATE" in assigned)
+                                 bool(assigned) and (kept is None or "AGENT_BOX_WORKFLOW_STATE" in assigned))
                 self.move(self.second)
                 self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), kept)
 
