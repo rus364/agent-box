@@ -8,7 +8,7 @@ from pathlib import Path
 from . import migrations
 from .config import Config, MODEL_ENTRY, TRACKER_PROVIDERS, TrackerConfig, TrackerConnection, candidate_list
 from .errors import AgentBoxError
-from .repo_binding import BINDING_FILE, repository_root, server_identity
+from .repo_binding import BINDING_FILE, direct_git_environment, launch_root, server_identity
 
 
 def _fields(value, parts=()):
@@ -182,7 +182,8 @@ def validate(data, path, *, baseline=None):
 
 
 def project_path(cwd=None):
-    return repository_root(cwd, fallback=True) / BINDING_FILE
+    """The same checkout as the owner's personal settings, whatever Git variables were inherited."""
+    return launch_root(Path.cwd() if cwd is None else cwd) / BINDING_FILE
 
 
 def effective_path(root=None):
@@ -192,7 +193,7 @@ def effective_path(root=None):
         return path
     from .workflow_state import managed_main_checkout
 
-    main = managed_main_checkout(path.parent)
+    main = managed_main_checkout(path.parent, environ=direct_git_environment())
     return main / BINDING_FILE if main is not None else path
 
 

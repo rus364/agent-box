@@ -571,8 +571,24 @@ class PersonalConfigTests(unittest.TestCase):
         subprocess.run([*git, "worktree", "add", "-q", "-b", "ab/5-task", str(worktree)], check=True)
         os.chdir(worktree)
         self.assertEqual(personal_config.project_root(), self.first)
-        with patch.dict(os.environ, {"GIT_DIR": str(self.second / ".git")}):
+        (self.second / ".agent-box.json").write_text(json.dumps({"version": 2, "workflow": {"merge_mode": "local"}}))
+        with patch.dict(os.environ, {"GIT_DIR": str(self.second / ".git"), "GIT_WORK_TREE": str(self.second)}):
             self.assertEqual(personal_config.project_root(), self.first)
+            # Both layers must describe one project, or their combination can be one that nobody chose.
+            self.assertEqual(project_config.effective_path(), self.first / ".agent-box.json")
+
+    def test_a_nested_checkout_naming_its_parent_as_worktree_keeps_its_own_settings(self):
+        """Its own box would otherwise receive what the owner granted the parent."""
+        nested = self.first / "vendor/nested"
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        subprocess.run(["git", "-C", nested, "config", "core.worktree", self.first], check=True)
+        (nested / "src").mkdir()
+        (self.first / "src/.git").mkdir(parents=True)  # Git skips an empty one, so it starts no project.
+        for directory, root in ((nested, nested), (nested / "src", nested), (self.first / "src", self.first)):
+            with self.subTest(directory=directory):
+                os.chdir(directory)
+                self.assertEqual(personal_config.project_root(), root)
+                self.assertEqual(project_config.project_path().parent, root)
 
     def test_the_repository_file_still_cannot_name_any_granting_field(self):
         """Widening the owner's layer must not widen what a cloned project can ask for."""
@@ -753,7 +769,8 @@ class PersonalConfigTests(unittest.TestCase):
         saved = Config()
         saved.host.notifications.enabled = True
         keys = [*select("host"), "\n", *select("notifications", ("host",)), "g", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
-        result, _ = self.edit(keys, {}, {}, config=saved)
+        result, screen = self.edit(keys, {}, {}, config=saved)
+        self.assertIn("turning notifications on stays inherited", "\n".join(screen.drawn))
         self.assertFalse(result.personal.get("host", {}).get("notifications", {}).get("enabled"))
 
 

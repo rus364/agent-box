@@ -1607,9 +1607,11 @@ def edit(config, *, project=None, personal=None):
                                               for name in ("project", "recursive")
                                               if name in overrides.get("tracker", {})})
                             record(full, value)
+                            inherits = ""
                             if overrides.get("host", {}).get("notifications", {}).get("enabled"):
                                 # The personal layer can only silence them, so the global choice stays inherited.
                                 remove_override(("host", "notifications", "enabled"))
+                                inherits = "; turning notifications on stays inherited"
                             current = merge(inherited, overrides)
                             for part in full:
                                 current = current[part]
@@ -1620,7 +1622,7 @@ def edit(config, *, project=None, personal=None):
                             if rel and len(rel) == 2 and rel[1] == 'models':
                                 value['discovered'] = section[name]['discovered']
                             section[name] = value
-                        notice = (f"{pin}: current values copied as explicit overrides" if project_mode
+                        notice = (f"{pin}: current values copied as explicit overrides{inherits}" if project_mode
                                   else "Reset to default: built-in program values restored in draft")
             elif key in (" ", "\n", "\r", curses.KEY_RIGHT):
                 if selected >= len(keys):
