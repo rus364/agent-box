@@ -204,7 +204,8 @@ class GitSeedingTests(unittest.TestCase):
 
     def assert_no_host_git_settings(self, state):
         self.assertEqual([path.name for path in (state / "git").iterdir()], ["config"])
-        self.assertEqual((state / "git/config").read_text(), "")  # Git is a stub here and writes no rule of ours.
+        # The box's own rule. Git is a stub here and writes nothing else of ours.
+        self.assertEqual((state / "git/config").read_text().split(), ["[gc]", "worktreePruneExpire", "=", "never"])
 
     def test_both_off_copies_nothing_from_the_host(self):
         config = Config()

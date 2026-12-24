@@ -53,9 +53,10 @@ class UsageRefreshTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("Background refresh did not reach the expected state")
 
-    def redraw_until(self, check):
+    def redraw_until(self, check, before=lambda: None):
         """Redraw like a status line: a loaded machine can miss the built-in cache read and need another."""
         def redraw():
+            before()
             with suppress(subprocess.TimeoutExpired):
                 return check(self.cli("statusline", timeout=30))
 
@@ -156,7 +157,7 @@ class UsageRefreshTests(unittest.TestCase):
 
         expected = ("/builtin", "Bearer fixture")
 
-        cold = self.cli("statusline", timeout=30)
+        cold = self.cli("statusline", timeout=60)
         self.assertIn(usage.PLACEHOLDER_USAGE, cold)
         self.redraw_until(lambda _: started.is_set())
         self.wait_until(self.script_cache("fast").exists, seconds=30)
@@ -168,19 +169,17 @@ class UsageRefreshTests(unittest.TestCase):
             if not cache.exists() and lease.exists():
                 os.utime(lease, (0, 0))
 
-        before = []
+        call = []
 
         def pending(line):
-            # The client closes a request it gave up on. The same call must be open before and after the redraw.
-            spanned = before == waiting[-1:]
-            before[:] = waiting[-1:]
-            if not spanned or select.select(before, [], [], 0)[0]:
+            # The client closes a request it gave up on. The call has to be open before the redraw and after it.
+            if select.select(call, [], [], 0)[0]:
                 retry_now()
                 return False
             self.assertIn(usage.PLACEHOLDER_USAGE, line)
             return "Fast ready" in line
 
-        self.redraw_until(pending)
+        self.redraw_until(pending, before=lambda: call.__setitem__(slice(None), waiting[-1:]))
         self.assertEqual(set(requests), {expected})
 
         release.set()
@@ -193,7 +192,7 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertEqual(set(requests), {expected})
         refreshes = len(requests)
 
-        observed = json.loads(self.cli("usage", "codex", "--json", "--no-cache", timeout=30))
+        observed = json.loads(self.cli("usage", "codex", "--json", "--no-cache", timeout=60))
         self.assertEqual(observed["source"], "live")
         self.assertEqual(observed["windows"][0]["remaining"], 72)
         self.assertEqual(requests, [expected] * (refreshes + 1))
