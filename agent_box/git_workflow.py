@@ -411,10 +411,10 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
     elif fetched_base:
         message += "Check live origin and reconcile the local base before reviewing the parent. Run " + recheck
     elif worktree is not None:
-        message += (f"Merge or rebase {base} in the task worktree at {worktree} and resolve any conflicts there. Run "
+        message += (f"Merge {base} in the task worktree at {worktree} and handle conflicts via ab-work step 2. Run "
                     + recheck + f" Then retry agent-box workflow finish {task_id}.")
     else:
-        message += f"From a clean {branch}, integrate {base} and resolve any conflicts there. Run " + recheck
+        message += f"From a clean {branch}, merge {base} and handle conflicts via ab-work step 2. Run " + recheck
     return {**change, "status": "diverged", "preview": preview, "message": message}
 
 

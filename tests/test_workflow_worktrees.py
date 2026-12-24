@@ -879,7 +879,9 @@ class ManagedWorktreeTests(unittest.TestCase):
 
         self.assertEqual(self.dispatch("finish", first.id, cwd=first_root)["integrated_head"], first_head)
         self.assertEqual(gw.head_sha(parent_root), first_head)
-        with self.assertRaisesRegex(AgentBoxError, "have diverged.*Merge or rebase.*task worktree") as moved:
+        with self.assertRaisesRegex(
+            AgentBoxError, r"have diverged.*Merge ab/7-parent in the task worktree.*ab-work step 2",
+        ) as moved:
             self.dispatch("finish", sibling.id, cwd=sibling_root)
         self.assertIn(str(sibling_root), str(moved.exception))
         self.assertIn(str(parent_root), str(moved.exception))
@@ -996,13 +998,17 @@ class ManagedWorktreeTests(unittest.TestCase):
         first_root = Path(self.begin(first.id)["worktree"]["path"])
         sibling_root = Path(self.begin(sibling.id)["worktree"]["path"])
         first_head = self.commit(first_root, "shared.txt", "first\n")
-        self.commit(sibling_root, "shared.txt", "sibling\n")
+        sibling_head = self.commit(sibling_root, "shared.txt", "sibling\n")
         self.validate(first, first_root)
         self.validate(sibling, sibling_root)
         self.dispatch("finish", first.id, cwd=first_root)
         parent_branch = gw.branch_name(self.parent)
-        with self.assertRaisesRegex(AgentBoxError, "have diverged"):
+        with self.assertRaisesRegex(AgentBoxError, r"have diverged.*Conflicting paths:.*ab-work step 2"):
             self.dispatch("finish", sibling.id, cwd=sibling_root)
+        sibling_branch = gw.branch_name(sibling)
+        ordinary = gw.base_change(sibling_root, sibling_branch, parent_branch, sibling_head, first_head, sibling.id)
+        self.assertIn(f"From a clean {sibling_branch}, merge {parent_branch} and handle conflicts via ab-work step 2",
+                      ordinary["message"])
         with self.assertRaises(AgentBoxError):
             gw.git(sibling_root, "merge", "--no-edit", parent_branch)
         conflict = (sibling_root / "shared.txt").read_text()

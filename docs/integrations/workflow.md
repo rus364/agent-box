@@ -869,8 +869,9 @@ SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 
 ### Base moves and fixes
 
-If a sibling lands first, merge or rebase the parent in your subtask
-checkout. For a parent task, integrate the current default branch there.
+Merge the base in the task worktree. Use the parent branch for a subtask and
+the current default branch for a parent task. Handle conflicts via
+[ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work).
 Run `agent-box workflow inspect TASK` and validate the resulting head.
 When the tree matches Git's clean merge and neither side changed the same
 file, `review.carried` identifies the original round or user approval.
@@ -1342,12 +1343,12 @@ Local landing inspection lists divergence as a blocker for the local
 fast-forward even when publication alone might still succeed.
 A diverged base can have a clean integration preview or conflicts reported by
 path. The preview can be unavailable when Git reports external attributes,
-custom merge settings, or missing objects. Integrate the current base in the
+custom merge settings, or missing objects. Merge the current base in the
 task worktree and follow [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work)
-for conflicts. If a sibling's finish moves the parent and blocks your subtask,
-integrate the parent in your subtask worktree. Inspect again, validate the new
-scope and follow the [review decision](#base-moves-and-fixes) before retrying
-finish or land. Check the parent against its own base when you return to it.
+for conflicts. Use the parent branch as the base if a sibling's finish blocks
+your subtask. Inspect again, validate the new scope and follow the
+[review decision](#base-moves-and-fixes) before retrying finish or land. Check
+the parent against its own base when you return to it.
 
 Parent resume, return from a child, and both parent inspect commands warn
 when the last known `refs/remotes/origin/<base>` contains commits outside the

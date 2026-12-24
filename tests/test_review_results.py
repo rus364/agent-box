@@ -1,4 +1,5 @@
 """Completed review responses survive applicability failures without paid retries."""
+from copy import deepcopy
 import json
 import os
 import shlex
@@ -61,6 +62,104 @@ class ReviewResultTests(unittest.TestCase):
         worker.delegate = False
         self.assertEqual(self.run_workflow("inspect", "1")["execution"]["worker"]["mode"], "self")
         self.assertNotIn("next_step", self.run_workflow(*receipt))
+
+    def test_receipt_from_main_uses_the_user_owned_checkout_worker_settings(self):
+        """A read from main sends the worker command to the checkout where it can run."""
+        gw.git(self.root, "switch", "main")
+        checkout = Path(self.directory.name) / "user worktree"
+        gw.git(self.root, "worktree", "add", str(checkout), "ab/1-task")
+        (checkout / "work.py").write_text("value = 1\n")
+        gw.git(checkout, "add", "work.py")
+        gw.git(checkout, "commit", "-m", "implementation")
+        task_config = deepcopy(self.config)
+        task_config.workflow.worker.models = [fixtures.candidate("codex", "worker", "high")]
+        review = task_config.workflow.review
+        review.policy = "always"
+        review.dismiss = review.incremental = "LOW"
+
+        def effective_config(*, project_root):
+            return task_config if project_root == checkout else self.config
+
+        answer = fixtures.answer("Verdict: NEEDS_WORK\n- [LOW] work.py:1 — reconsider this value\n")
+        with patch.object(workflow, "effective_config", side_effect=effective_config):
+            with patch.object(workflow, "run", return_value=answer):
+                result = self.review()
+            self.assertEqual(result["reconciliation"]["status"], "applied")
+            receipt = ("review-result", "1", f"--round={result['round']}")
+            reread = self.run_workflow(*receipt)
+            self.assertEqual(result["next_step"], reread["next_step"])
+            self.assertIn(f"from `{checkout}`", reread["next_step"])
+            with patch.object(workflow, "repository_root", return_value=checkout):
+                in_checkout = self.run_workflow(*receipt)
+            self.assertEqual(reread["next_step"].split("`")[1], in_checkout["next_step"].split("`")[1])
+            self.assertNotIn(f"from `{checkout}`", in_checkout["next_step"])
+            self.assertEqual(self.run_workflow("inspect", "1")["execution"]["worker"]["mode"], "self")
+
+            self.config.workflow.worker.models = task_config.workflow.worker.models
+            task_config.workflow.worker.delegate = False
+            self.assertNotIn("next_step", self.run_workflow(*receipt))
+            task_config.workflow.worker.delegate = True
+            with patch.object(gw, "require_worktree_access", side_effect=AgentBoxError("checkout unavailable")):
+                unavailable = self.run_workflow(*receipt)
+            self.assertEqual(unavailable["result_path"], result["result_path"])
+            self.assertNotIn("next_step", unavailable)
+            self.run_workflow("review-dismiss", "1", "--finding", "1", "--reason", "The requirement fixes the value")
+            dismissed = self.run_workflow(*receipt)
+            self.assertEqual(len(dismissed["dismissals"]), 1)
+            self.assertNotIn("next_step", dismissed)
+
+    def test_newer_applied_round_retires_the_worker_hint_across_review_stages(self):
+        """A pending, failed or stale round leaves the last findings due until a newer verdict applies."""
+        self.config.workflow.worker.models = [fixtures.candidate("codex", "worker", "high")]
+        review = self.config.workflow.review
+        review.policy = "always"
+        review.final_review = True
+        review.final_reviewer = fixtures.candidate("codex", "final", "high")
+        review.models.append(review.final_reviewer)
+        review.max_rounds = 6
+        fixtures.install_profiles(self.config)
+
+        def stale_pass(*args, **kwargs):
+            gw.git(self.root, "commit", "--allow-empty", "-m", "head moves during review")
+            return self.response()
+
+        with fixtures.routing_session("claude"), patch.object(workflow, "secrets") as ids:
+            ids.token_urlsafe.side_effect = ["z-initial", "y-pending", "x-stale", "w-initial", "v-final", "u-final"]
+            with patch.object(workflow, "run", return_value=self.response("NEEDS_WORK")):
+                first = self.review()
+            command = first["next_step"]
+            self.assertEqual(first["final_review"]["round_stage"], "initial")
+            receipt = ("review-result", "1", f"--round={first['round']}")
+            self.native_round()
+            self.assertEqual(self.run_workflow(*receipt)["next_step"], command)
+            self.assertIn("repair", self.native_result("No verdict"))
+            with self.assertRaisesRegex(AgentBoxError, "round ended as failure"):
+                self.native_result("Still no verdict")
+            self.assertEqual(self.run_workflow(*receipt)["next_step"], command)
+            with patch.object(workflow, "run", side_effect=stale_pass):
+                stale = self.review()
+            self.assertEqual(stale["reconciliation"]["status"], "stale")
+            self.assertEqual(self.retry(first)["next_step"], command)
+            with patch.object(workflow, "run", return_value=self.response()):
+                initial = self.review()
+            self.assertEqual(initial["final_review"]["stage"], "final")
+            self.assertNotIn("next_step", initial)
+            self.assertNotIn("next_step", self.run_workflow(*receipt))
+            with patch.object(workflow, "run", return_value=self.response("NEEDS_WORK")):
+                final = self.review()
+            self.assertEqual(final["final_review"]["round_stage"], "final")
+            self.assertEqual(final["next_step"], command)
+            with patch.object(workflow, "run", return_value=self.response()):
+                passed = self.review()
+            self.assertEqual(passed["final_review"]["stage"], "complete")
+        self.assertNotIn("next_step", passed)
+        historical = self.run_workflow(*receipt)
+        self.assertEqual(historical["result_path"], first["result_path"])
+        self.assertEqual(historical["numbered_findings"], first["numbered_findings"])
+        self.assertEqual(historical["reconciliation"]["status"], "applied")
+        self.assertNotIn("next_step", historical)
+        self.assertNotIn("next_step", self.retry(first))
+        self.assertNotIn("next_step", self.retry(final))
 
     def test_related_edit_during_provider_preserves_response_and_one_attempt(self):
         """Informational links cannot discard a completed response or charge a second round."""
