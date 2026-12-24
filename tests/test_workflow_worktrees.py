@@ -2015,6 +2015,74 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertNotIn("parallel", result)
         self.assertEqual(result["configuration"]["parallel_tasks"], 1)
 
+    def test_independent_tasks_say_how_to_start_others_and_who_implements_them(self):
+        """Only a parent's report offered more work, so independent tasks queued behind one session."""
+        settings = self.config.workflow
+        settings.worktrees, settings.parallel_tasks = True, 2
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual(report["limit"], 2)
+        self.assertIn("workflow begin ID --worktree", report["next_step"])
+
+        settings.parallel_tasks = 1
+        self.assertNotIn("parallel", self.dispatch("inspect", self.parent.id))
+        settings.parallel_tasks, settings.worktrees = 2, False
+        self.assertNotIn("parallel", self.dispatch("inspect", self.parent.id))
+
+        settings.parallel_tasks, settings.worktrees = 2, True
+        report = self.begin()["parallel"]
+        # Another task may have its own tier or project file, so this one's settings cannot answer for it.
+        self.assertIn("each task's own execution.worker", report["next_step"])
+        # Delegate refuses a task without a route, and a task that already delegates stays with its worker.
+        self.assertIn("with mode delegate, delegate it; with mode self, implement it yourself, or delegate it by its "
+                      "parallel route, if it has one, while you implement another task", report["next_step"])
+
+        # Its last subtask is done, so the parent only waits for its own validation and review.
+        child = self.child()
+        report = self.dispatch("inspect", self.parent.id)["parallel"]["next_step"]
+        self.assertIn("can_start tasks", report)
+        self.assertIn("other unblocked tasks the user requested", report)
+        child.state = "Done"
+        report = self.dispatch("inspect", self.parent.id)["parallel"]
+        self.assertEqual(report["can_start"], [])
+        self.assertIn("other unblocked tasks the user requested", report["next_step"])
+
+    def test_inspect_from_main_shows_the_route_delegate_will_use(self):
+        """A task branch may carry another project file, so main's settings would advertise a refused command."""
+        settings = self.config.workflow
+        settings.parallel_tasks, settings.worker.delegate = 3, False
+        settings.worker.models = [{"provider": "codex", "model": "worker", "effort": "high"}]
+        target = Path(self.begin()["worktree"]["path"])
+        brief = self.root.parent / "brief.md"
+        brief.write_text("Change one file\n")
+        document = binding_document(target, BINDING)
+        with patch.object(workflow, "effective_config",
+                          side_effect=lambda **kwargs: effective_config(self.config, **kwargs)):
+            self.assertIn("parallel", self.dispatch("inspect", self.parent.id)["execution"]["worker"])
+            document["workflow"] = {"parallel_tasks": 1}
+            project_config.save(target / BINDING_FILE, document)
+            self.assertNotIn("parallel", self.dispatch("inspect", self.parent.id)["execution"]["worker"])
+            with self.assertRaisesRegex(AgentBoxError, "workflow.parallel_tasks is 1"):
+                self.dispatch("delegate", self.parent.id, "--role", "worker", "--brief", str(brief))
+            path = target / BINDING_FILE
+            path.write_text(path.read_text().replace('"parallel_tasks": 1', '"parallel_tasks": 99'))
+            for route in ("worker", "scout"):
+                shown = self.dispatch("inspect", self.parent.id)["execution"][route]
+                self.assertEqual(shown["mode"], "unavailable")
+                self.assertIn("parallel_tasks", shown["reason"])
+            with patch.object(gw, "verify_task_worktree", side_effect=PermissionError("no access")):
+                shown = self.dispatch("inspect", self.parent.id)
+            self.assertEqual(shown["execution"]["worker"], {"mode": "unavailable", "reason": "no access"})
+            self.assertEqual(shown["worktrees"][0]["error"], "no access")
+            shutil.rmtree(target)
+            # Delegate refuses until recovery, so a worker or scout command would only fail.
+            for state, recovery in (("In progress", "workflow resume 7"), ("Done", "workflow land 7 cleanup")):
+                self.parent.state = state
+                shown = self.dispatch("inspect", self.parent.id)
+                self.assertIn(recovery, shown["next_step"])
+                for route in ("worker", "scout"):
+                    self.assertEqual(shown["execution"][route]["mode"], "unavailable")
+                    self.assertIn("is missing. Follow next_step", shown["execution"][route]["reason"])
+
     def test_subtasks_of_a_backlog_root_are_not_offered(self):
         """Begin also claims the root, so offering its subtasks before the root is Ready leads to a refusal."""
         child = self.child()

@@ -1385,6 +1385,48 @@ class DelegateCommandTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "git switch --no-overwrite-ignore ab/1-task"):
             self.delegate("worker")
 
+    def test_workers_take_parallel_tasks_while_the_coordinator_implements_its_own(self):
+        """Delegate off left one session to implement every parallel task, so the limit was never used.
+
+        Whatever keeps the work in one session, inspect offers no route and the refusal names it.
+        """
+        settings = self.config.workflow
+        settings.worker.delegate = settings.scout.delegate = False
+        settings.scout.models = [candidate("claude", "scout", "high")]
+        models = settings.worker.models
+        refused = [(False, 3, models, "workflow.worktrees is off"), (True, 1, models, "workflow.parallel_tasks is 1"),
+                   (True, 3, [], "workflow.worker.models is empty")]
+        for worktrees, limit, workers, reason in refused:
+            settings.worktrees, settings.parallel_tasks, settings.worker.models = worktrees, limit, workers
+            with self.subTest(reason=reason):
+                self.assertEqual(self.run_workflow("inspect", "1")["execution"]["worker"],
+                                 {"mode": "self", "models": "workflow.worker.models",
+                                  "reason": "workflow.worker.delegate is off"})
+                with patch.object(workflow, "run") as run, self.assertRaisesRegex(AgentBoxError, reason):
+                    self.delegate("worker")
+                run.assert_not_called()
+
+        settings.worktrees, settings.parallel_tasks, settings.worker.models = True, 2, models
+        settings.worker.delegate = True
+        delegated = self.run_workflow("inspect", "1")["execution"]["worker"]
+        settings.worker.delegate = False
+        execution = self.run_workflow("inspect", "1")["execution"]
+        self.assertEqual(execution["worker"].pop("parallel"),
+                         {"when": "Another task is the one you implement yourself", **delegated})
+        self.assertEqual(execution["worker"]["mode"], "self")
+        with patch.object(workflow, "run", return_value=ANSWER) as run:
+            self.delegate("worker", "--managed")
+        self.assertEqual(run.call_args.args[0]["model"], "worker-model")
+        # The native handoff must be the ordinary delegate route, not the coordinator's own.
+        install_profiles(self.config)
+        with routing_session("claude"):
+            for flags in ((), ("--native",)):
+                self.assertEqual(self.delegate("worker", *flags)["profile"], "ab-worker")
+        # Scouts serve questions, not tasks, so nothing about them runs in parallel to the coordinator.
+        self.assertNotIn("parallel", execution["scout"])
+        with self.assertRaisesRegex(AgentBoxError, "launch$"):
+            self.delegate("scout")
+
     def test_a_project_list_cannot_borrow_the_profile_rendered_from_the_saved_list(self):
         """Claude profiles pin saved models, so a project override needs a managed launch when the pin differs."""
         saved = copy.deepcopy(self.config)

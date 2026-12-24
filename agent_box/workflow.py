@@ -318,6 +318,24 @@ def tree(adapter, task):
     return sorted(tasks, key=lambda task: task.id)
 
 
+#: Only a task's own route knows who may implement it: its tier, checkout and project file can all differ.
+PARALLEL_IMPLEMENTERS = ("Follow each task's own execution.worker: with mode delegate, delegate it; with mode self, "
+                         "implement it yourself, or delegate it by its parallel route, if it has one, while you "
+                         "implement another task")
+
+
+def parallel_advice(config):
+    """Independent tasks have no common parent whose report could suggest starting them."""
+    limit = config.workflow.parallel_tasks
+    if not config.workflow.worktrees or limit < 2:
+        return None
+    return {"limit": limit, "next_step": (
+        f"While fewer than {limit} tasks are in progress across all your work, not counting tasks that wait for "
+        "their own subtasks, start other unblocked tasks the user "
+        f"requested with agent-box workflow begin ID --worktree. {PARALLEL_IMPLEMENTERS}. "
+        "Continue another task while one waits for validation, review or a worker")}
+
+
 def parallel_work(root, binding, config, adapter, root_id, tasks=None):
     """Subtasks below ``root_id`` in progress and ready to start, as advice for the coordinator.
 
@@ -369,6 +387,9 @@ def parallel_work(root, binding, config, adapter, root_id, tasks=None):
         result["next_step"] = (f"While fewer than {limit} tasks are in progress across all your work, "
                                "not counting tasks that wait for their own subtasks, "
                                + " and ".join(commands))
+        if limit > 1:
+            result["next_step"] += ("; other unblocked tasks the user requested may start too. "
+                                    + PARALLEL_IMPLEMENTERS)
     return result
 
 
@@ -2100,6 +2121,25 @@ def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
     return path
 
 
+def delegate_routes(root, task, config):
+    """Routes from the settings ``delegate`` will read: a task branch may carry another project file."""
+    try:
+        checkout = task_checkout(root, task)
+        if checkout != root:
+            config = effective_config(project_root=checkout)
+            if errors := config.workflow.validate(config.agents.external_apis):
+                raise AgentBoxError("; ".join(errors))
+    except MissingManagedWorktree:
+        # Recovery depends on the task's state, which next_step already takes into account.
+        reason = f"The managed worktree of task {task.id} is missing. Follow next_step"
+        return dict.fromkeys(("worker", "scout"), {"mode": "unavailable", "reason": reason})
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
+        # Another checkout's settings would advertise a command that delegate refuses.
+        return dict.fromkeys(("worker", "scout"), {"mode": "unavailable", "reason": str(exc)})
+    return {"worker": execution(config, "worker", config.workflow.effective_tier(task.tier), task.id),
+            "scout": execution(config, "scout", None, task.id)}
+
+
 def report_checkout(result, checkout, invocation):
     if "checkout" not in result and (checkout != invocation or
                                      result.get("launch") == "native" and managed_storage_key(checkout) is not None):
@@ -2174,8 +2214,7 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
               "resume_blocker": mismatch, "base_change": change,
               "acceptance": {"available": not unavailable, "reasons": unavailable},
               "review": review, "validation": None,
-              "execution": {"worker": execution(config, "worker", config.workflow.effective_tier(task.tier), task.id),
-                            "scout": execution(config, "scout", None, task.id),
+              "execution": {**delegate_routes(root, task, config),
                             "reviewer": ({"mode": "cloud", "command": f"agent-box workflow review {task.id}"}
                                          if cloud_review(config, task, parent) else
                                          execution(config, "reviewer", config.workflow.effective_tier(task.tier),
@@ -2191,6 +2230,9 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
     result["warnings"] = model_warnings(config)
     if config.workflow.worktrees and task.children:
         result["parallel"] = parallel_work(root, binding, config, adapter, task.id, tasks)
+    if task.id == parent.id and task.state != "Done" and (advice := parallel_advice(config)):
+        # A parent with nothing left to start below it still waits for its own validation and review.
+        result["parallel"] = {**advice, **result.get("parallel", {})}
     if advisory:
         result["warnings"].append(advisory)
     if change and not task_base_blocks(config, task, parent):
@@ -3961,6 +4003,20 @@ def delegation_off(settings, role, path):
     return role in ("worker", "scout") and not path.startswith("--") and not settings.role(role).delegate
 
 
+def parallel_worker_blocker(settings, path, models):
+    """The setting that keeps even parallel tasks in the coordinator's session, or None.
+
+    One session implements one task at a time, so a switched-off worker still
+    serves the other tasks running beside it. Which task the coordinator keeps
+    is its own choice: tracking that would need state nothing else uses.
+    """
+    if not settings.worktrees:
+        return "workflow.worktrees is off"
+    if settings.parallel_tasks < 2:
+        return "workflow.parallel_tasks is 1"
+    return None if models else f"{path} is empty"
+
+
 def balance_changes_opener(settings, path, models):
     """A rotation or a sole weighted vendor behind the opener defers the choice to launch."""
     if path.startswith("--") or settings.balance.mode != "weighted":
@@ -3998,11 +4054,22 @@ def native_list_limitation(role, models):
 
 
 def execution(config, role, tier, task_id, authors=None, *, provider=None, brief=None, event="manual"):
+    """The configured route, or ``self`` with the worker route left for parallel tasks."""
+    path, models = config.workflow.models_for(role, tier, authors or ())
+    if not delegation_off(config.workflow, role, path):
+        return launch_route(config, role, tier, task_id, authors, provider=provider, brief=brief, event=event)
+    route = {"mode": "self", "models": path, "reason": f"workflow.{role}.delegate is off"}
+    if role == "worker" and not parallel_worker_blocker(config.workflow, path, models):
+        route["parallel"] = {"when": "Another task is the one you implement yourself",
+                             **launch_route(config, role, tier, task_id, provider=provider, brief=brief)}
+    return route
+
+
+def launch_route(config, role, tier, task_id, authors=None, *, provider=None, brief=None, event="manual"):
     """How the coordinator launches a configured role.
 
-    An empty reviewer list requires an independent native reviewer; other
-    empty worker/scout lists, or their delegate switch off, mean the coordinator's
-    own session does the work. Only the opener's provider can offer a native
+    An empty reviewer list requires an independent native reviewer; an empty
+    worker or scout list means the coordinator's own session does the work. Only the opener's provider can offer a native
     route at inspection. A different provider's profile would skip the preferred
     candidate. Session pins always run managed. Sync requires its own list.
     A reviewer order that needs the code's authors is not guessed: without
@@ -4013,8 +4080,6 @@ def execution(config, role, tier, task_id, authors=None, *, provider=None, brief
     launch (launch_native_route).
     """
     path, models = config.workflow.models_for(role, tier, authors or ())
-    if delegation_off(config.workflow, role, path):
-        return {"mode": "self", "models": path, "reason": f"workflow.{role}.delegate is off"}
     if not models:
         if role != "reviewer":
             return {"mode": "unconfigured" if role == "sync" else "self", "models": path}
@@ -4146,7 +4211,7 @@ def launch_native_route(config, role, tier, task_id, selected, authors=None, *, 
     profile = native_profile(config, role, tier, selected)
     if not profile:
         return None
-    route = execution(config, role, tier, task_id, authors, brief=brief, event=event)
+    route = launch_route(config, role, tier, task_id, authors, brief=brief, event=event)
     route.pop("native_limitation", None)
     return {**route, **selected, "native": {selected["provider"]: profile}, "for_this_session": "native"}
 
@@ -4219,8 +4284,11 @@ def _delegate(args, root, slots, adapter, config, task):
     tier = config.workflow.effective_tier(task.tier) if args.role == "worker" else None
     path, models = config.workflow.models_for(args.role, tier)
     if args.model is None and delegation_off(config.workflow, args.role, path):
-        raise AgentBoxError(f"workflow.{args.role}.delegate is off, so the coordinator does this {args.role} work "
-                            f"itself in its own session; switch it on, or pass --model for one launch")
+        blocker = parallel_worker_blocker(config.workflow, path, models) if args.role == "worker" else ""
+        if blocker is not None:
+            raise AgentBoxError(f"workflow.{args.role}.delegate is off, so the coordinator does this {args.role} work "
+                                f"itself in its own session; switch it on, or pass --model for one launch"
+                                + (f". Workers cannot take parallel tasks either because {blocker}" if blocker else ""))
     brief = read_brief(args.brief)
     writes = list(getattr(args, "write_path", None) or [])
     if writes and (args.role != "worker" or any(not p or Path(p).is_absolute() or
@@ -4302,7 +4370,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
                           budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
     text_delivery.prepare(config)
     if native and args.model is None:
-        route = execution(config, args.role, tier, task.id, provider=args.provider, brief=args.brief)
+        route = launch_route(config, args.role, tier, task.id, provider=args.provider, brief=args.brief)
         native_provider(route, args.provider)
         selected = models[0]
         require_native_reserve(config.workflow, route, selected)
@@ -4878,6 +4946,8 @@ def _start(args, root, binding, config, adapter, task):
                 result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id,
                                worktree=worktree)
             result["configuration"] = configuration_summary(config, root)
+            if advice := parallel_advice(config):
+                result["parallel"] = advice
         if sync_enabled:
             from .plan_sync import schedule
             checkout = Path(result["worktree"]["path"]) if "worktree" in result else root

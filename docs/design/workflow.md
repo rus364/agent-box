@@ -172,7 +172,10 @@ while existing managed worktrees remain usable.
   edited files, the [model routing rules](#model-routing) require a clean tree before retrying.
 - `workflow.worker.delegate` and `workflow.scout.delegate` (on by default)
   switch a role to `self` without emptying its list, which was the only switch
-  and discarded the saved candidates. Launch pins and `--model` still delegate;
+  and discarded the saved candidates. Off does not stop workers from taking
+  the tasks parallel to the coordinator's own when worktrees are on and
+  `workflow.parallel_tasks` is above 1: one session cannot implement several
+  tasks at once, so refusing them left the limit unused. Launch pins and `--model` still delegate;
   the oversized-text summary reads the scout models directly and is unaffected.
 - Managed scouts and automatic summaries share `workflow.scout.limit`.
   Each holds a per-checkout slot through the CLI and any scoped reader,

@@ -155,9 +155,28 @@ With `workflow.worktrees` enabled, the coordinator works on unblocked siblings
 and independent parents in parallel by default, within the work you requested.
 It starts each with `workflow begin TASK --worktree`, keeps up to
 `workflow.parallel_tasks` in progress and runs one implementation worker at a
-time in each checkout. The limit is advice: no command refuses because of it,
-and you can ask for more. A task waiting for its own subtasks does not count.
+time in each checkout. The limit is advice: starting more tasks is never
+refused, and you can ask for more. A task waiting for its own subtasks does not count.
 Set it to 1 to work on one task at a time.
+While a task waits for validation, review or a worker, the coordinator
+continues or starts another.
+
+Who implements parallel tasks depends on the worker settings:
+
+| `workflow.worker.delegate` | Worker models | Parallel tasks |
+|---|---|---|
+| on | configured | Workers implement each task |
+| off | configured | The coordinator implements one task and workers take the others |
+| any | none | The coordinator implements them all |
+
+With delegation off, inspect keeps `mode: self` and shows the worker route
+under `execution.worker.parallel`. That route needs worktrees on, a limit above 1 and
+models for the task, from its enabled tier or the worker list. Otherwise it is
+absent and `workflow delegate` refuses. Worker and scout routes come
+from the task checkout's own settings; `mode: unavailable` names a problem that
+keeps them from being read, such as a missing checkout. The coordinator chooses which task to keep;
+`self` tasks without the route wait for it.
+`begin` and inspecting a task without a parent repeat this advice under `parallel`.
 Inspecting a parent and finishing a subtask report `parallel`: the limit and,
 within that task tree, subtasks in progress and subtasks that can start now.
 Ready subtasks that already have a branch are listed as `can_resume`;
@@ -491,7 +510,9 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
 - **An empty list means "do it yourself"** for workers and scouts: the
   coordinator does the work in its own session. `workflow.worker.delegate` or
   `workflow.scout.delegate` off does the same while keeping the saved models;
-  inspect reports `self` with that reason and `workflow delegate` refuses. A
+  inspect reports `self` with that reason and `workflow delegate` refuses.
+  With `workflow.worktrees` on and `workflow.parallel_tasks` above 1, workers
+  still take [the other parallel tasks](#how-work-flows). A
   launch pin or one-launch `--model` still delegates, and oversized-text
   summaries still use the scout models. With an empty reviewer list, Codex
   and Claude Code use a fresh native reviewer in a separate agent. MiniMax,
@@ -1369,7 +1390,7 @@ for a subtask that just finished.
 | `workflow.enabled` | off | Install and allow the workflow (global only) |
 | `workflow.delegation_grant` | off | Maintain the [standing delegation grant](#delegation-approvals) in personal Codex, Claude Code and Freehand instructions for all projects (global only) |
 | `workflow.worktrees` | off | Allow `begin --worktree` and `resume --worktree` to create managed checkouts and plain `resume` to restore missing registered ones |
-| `workflow.parallel_tasks` | 3 | Tasks a coordinator works on at once with worktrees on, 1 through 16; advice, never a refusal |
+| `workflow.parallel_tasks` | 3 | Tasks a coordinator works on at once with worktrees on, 1 through 16; advice, never a refusal to start more. A limit above 1 also allows workers beside a coordinator with delegation off |
 | `workflow.merge_mode` | `github` | `github` pull request or `local` fast-forward |
 | `workflow.auto_push` | on | Back up task branches during validation, subtask finish and pause. Publish the accepted base on local landing |
 | `workflow.cleanup_local_branches`, `cleanup_remote_branches` | off | Delete integrated task branches |
@@ -1383,7 +1404,7 @@ for a subtask that just finished.
 | `workflow.timeout_seconds` | 3600 | Limit for each managed run |
 | `workflow.text_max_bytes` | 65536 | Total UTF-8 bytes per complete delivery (global only) |
 | `workflow.text_retention_days` | 7 | Creation-time expiry of temporary texts (global only) |
-| `workflow.worker.delegate`, `workflow.scout.delegate` | on | Off: the coordinator does that role's work itself; the models stay saved |
+| `workflow.worker.delegate`, `workflow.scout.delegate` | on | Off: the coordinator does that role's work itself; the models stay saved. Workers still take tasks parallel to its own when worktrees are on and the limit is above 1 |
 | `workflow.scout.limit` | 3 | Parallel scouts |
 | `workflow.review.policy` | `auto` | `off`, `auto`, `always` |
 | `workflow.review.max_files`, `max_lines` | 5, 200 | Auto-review thresholds (inclusive) |
