@@ -203,7 +203,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         self.real_launch_config = runtime.launch_config
         self.real_launch = runtime.launch_in_workspace_container
         for name, value in (("resolve_workspace", self.workspace), ("launch_config", self.config),
-                            ("ensure_workspace_image", "sha256:fixture")):
+                            ("ensure_workspace_image", "sha256:fixture"), ("linked_common_directory", None)):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
         self.launch = self.enterContext(mock.patch.object(runtime, "launch_in_workspace_container", return_value=3))

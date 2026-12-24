@@ -14,10 +14,10 @@ The workspace root is chosen simply:
    tree.
 
 The box sees that root at the same absolute path as the host, plus explicit
-`--mount` paths, a linked worktree's common Git directory (writable), the
-host-backed agent state (`~/.claude`, `~/.codex`, the
-shared `~/.agents` tree) and what the integrations you enabled expose. Every
-credential and every optional capability is a switch that starts off; see the
+`--mount` paths, a linked worktree's common Git directory (writable unless one
+of those mounts covers it), the host-backed agent state (`~/.claude`,
+`~/.codex`, the shared `~/.agents` tree) and what the integrations you enabled
+expose. Every credential and every optional capability is a switch that starts off; see the
 [integrations](integrations/README.md) for what each one exposes.
 
 A [Freehand launch](usage.md#freehand) or `--freehand-state shell` can give

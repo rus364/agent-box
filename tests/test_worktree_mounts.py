@@ -71,6 +71,24 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
         (worktree / "sub").mkdir()  # Without the checkout's .git file the metadata is of no use.
         self.assertEqual(self.binds(worktree / "sub", override=str(worktree / "sub")), {worktree / "sub": False})
 
+    def test_joining_a_box_without_the_repository_says_why_git_fails(self):
+        """A running box keeps its mounts, and Git's own error would not name the remedy."""
+        main, common = self.repository()
+        worktree = self.worktree(main, self.root / "linked")
+        for present, warned in (worktree, True), (common, False), (main, False):
+            box = mock.Mock(binds={worktree: (worktree, False), present: (present, False)}, image="sha256:test")
+            with self.subTest(present=present.name), \
+                    mock.patch.object(runtime.host_podman, "require"), \
+                    mock.patch.object(runtime, "resolve_workspace", return_value=resolve_workspace(worktree)), \
+                    mock.patch.object(runtime, "launch_config", return_value=Config()), \
+                    mock.patch.object(runtime, "existing_workspace_spec", return_value=box), \
+                    mock.patch.object(runtime.host_k3s, "inherit"), \
+                    mock.patch.object(runtime, "protect_mounts"), \
+                    mock.patch.object(runtime, "session_runtime", side_effect=SystemExit), \
+                    mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit):
+                runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT)
+            self.assertEqual(any(str(common) in call.args[0] for call in warn.call_args_list), warned)
+
     def test_maintenance_in_a_box_keeps_the_worktrees_it_cannot_see(self):
         """Git would drop an old sibling's registration and with it the changes staged there."""
         main, common = self.repository()
