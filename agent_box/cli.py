@@ -689,8 +689,7 @@ def config_set(args: list[str]) -> None:
         layers = {"baseline": effective_config(include_project=False), "project": project_config.load()}
         personal_config.validate(after, f"{file} (proposed change; file unchanged)", **layers)
         if _show_setting_changes(before, after, source, file) and not dry_run:
-            personal_config.save(root, after, **layers)
-            print(f"Saved your settings for {root}: {file}. New launches use them.")
+            _save_personal(root, before, after, **layers)
         elif dry_run and before != after:
             print("Dry run: nothing written")
         return
@@ -922,7 +921,7 @@ def config_ai(args: list[str]) -> None:
         die("config ai starts its own agent session; run it in your own host terminal. Inside this session, ask "
             f"the agent to read {MANAGED_SKILLS_SOURCE / CONFIG_AI_SKILL} and follow it")
     _offer_global_proposal()
-    if not args and load_config().agents.default not in CONFIG_AI_AGENTS:
+    if not args and effective_config().agents.default not in CONFIG_AI_AGENTS:
         die(f"Choose an interactive setup agent with agent-box config ai [{'|'.join(CONFIG_AI_AGENTS)}]")
     skill = CONTAINER_LAUNCHER_ROOT / "agent_box/skills" / CONFIG_AI_SKILL
     prompt = f"Read {skill} completely and follow it to configure agent-box for this project with me."
@@ -991,19 +990,28 @@ def config_check() -> None:
           "UserPromptSubmit and Stop hooks if prompted.")
 
 
+def _save_personal(root, before: dict, after: dict, **layers) -> None:
+    from . import personal_config, upgrades
+    personal_config.save(root, after, **layers)
+    print(f"Saved your settings for {root}: {personal_config.file_for(root)}. New launches use them.")
+    if any(before.get(name, {}).get("enabled") != after.get(name, {}).get("enabled") for name in ("tracker", "workflow")):
+        # Their skills and agent profiles are installed on the host, not at launch.
+        for line in upgrades.reconcile(force=True):
+            print(line)
+
+
 def config_personal(*, baseline=None) -> None:
     from . import config_menu, personal_config, project_config
     _refuse_personal_edit_in_session()
     baseline = baseline or load_config()
     project = project_config.load()
     root = personal_config.project_root()
-    file = personal_config.file_for(root)
-    result = config_menu.edit(baseline, project=project, personal=personal_config.load(root))
+    before = personal_config.load(root)
+    result = config_menu.edit(baseline, project=project, personal=before)
     if result is None:
         print("Configuration unchanged.")
         return
-    personal_config.save(root, result.personal, baseline=baseline, project=project)
-    print(f"Saved your settings for {root}: {file}. New launches use them.")
+    _save_personal(root, before, result.personal, baseline=baseline, project=project)
 
 
 def config_interactive(project=False, *, baseline=None) -> None:

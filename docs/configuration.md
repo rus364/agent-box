@@ -421,8 +421,9 @@ Besides everything a project file may set except `tracker`, the personal layer a
   `box.audio`, `box.links` and `box.env`;
 - every selection under `credentials`;
 - `tracker.enabled` and `workflow.enabled`. The binding stays in
-  `.agent-box.json` and the account in the global configuration. If workflow is
-  off globally, native agent profiles are not installed and roles run managed;
+  `.agent-box.json` and the account in the global configuration. Turning either
+  on for one project installs its skills and agent profiles in the homes your
+  projects share, and turning it off for one keeps them for the others;
 - `host.personal_browser`, and `host.notifications.enabled=false` to silence a
   project. Notifications must be set up and enabled globally.
 
@@ -440,8 +441,14 @@ fields and secrets stay redacted. Changes apply to new launches. A setting that
 belongs to the box, such as its network or credentials, needs `agent-box stop`
 and a relaunch.
 
-A session keeps the settings it started with. Opening another project from it
-uses that project's own personal settings, never the first one's.
+A session keeps the settings it started with. If you open another project from
+a host session whose project has personal settings, that launch reads your saved
+settings as a new terminal would and keeps only the flags you gave the session.
+Variables the first project set are removed, not returned to the values your
+shell had before. Inside a box, personal settings apply only to the project the
+box was started for: the box cannot read the host's files. As with the global
+values, a launch from inside an existing session does not carry `host` settings
+such as the personal browser; pass `--personal-browser` or use a new terminal.
 
 ## Session tracker override
 

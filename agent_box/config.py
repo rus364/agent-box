@@ -1976,6 +1976,7 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
                 base._env_forward = env_forward
             if box_policy is not None:
                 apply_box_policy(base, box_policy)
+            base, launch = personal_config.reopened(base, launch, project_root)
     import copy
     base = copy.deepcopy(base)
     # The editor needs the original URLs, but a session must not retain an
@@ -1994,10 +1995,7 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
                if project_root is not None else project_config.load())
     settings, names = personal_config.current(base, project_root)
     result = personal_config.layered(base, project, settings, names)
-    opened = getattr(base, "_personal_snapshot", None)
-    # A host session has no namespace of its own, so another project must not take over the first one's network grant.
-    elsewhere = opened is not None and settings is not opened["settings"] and not getattr(base, "_session_container", False)
-    if hasattr(base, "_network_policy") and not elsewhere:
+    if hasattr(base, "_network_policy"):
         result.box.network = copy.deepcopy(base._network_policy)
     if box_policy is not None:
         apply_box_policy(result, box_policy)

@@ -759,13 +759,13 @@ def managed_skills(config: Config) -> set[str]:
     return wanted
 
 
-def sync_managed_skills(config: Config, directory: Path | None = None) -> None:
+def sync_managed_skills(config: Config, directory: Path | None = None, *, remove=True) -> None:
     """Bring one skill tree in line with what the configuration enables."""
     directory = directory or AGENT_SKILLS_DIR
     wanted = managed_skills(config)
     for name in sorted(wanted):
         install_managed_skill(name, directory)
-    if directory.is_dir():
+    if remove and directory.is_dir():
         for target in sorted(directory.iterdir()):
             if target.name not in wanted and not target.is_symlink():
                 remove_managed_skill(target.name, directory)
@@ -1352,11 +1352,11 @@ def launch_config(options=None, *, box_policy=None):
     base = runtime_config_base()
     overrides = {**getattr(base, "_launch", {}), **options.overrides}
     config = effective_config(base)
-    if personal_config.turned_off_notifications(config):
-        if overrides.get("notify"):
-            config.host.notifications.enabled = base.host.notifications.enabled
-        else:
-            overrides["notify"] = False
+    personal_config.leave_environment(config, os.environ)
+    if overrides.get("notify"):
+        config.host.notifications.enabled = base.host.notifications.enabled
+    elif "notify" not in overrides and personal_config.silence(config):
+        overrides["notify"] = False
     policy = config._project_base.box.env.overlay(options.env)
     if box_policy is not None:
         browser_enabled = config.box.browser.active()
@@ -5776,8 +5776,14 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
             report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
         sync_tracker_runtime(config)
 
-    wanted = managed_skills(config)
-    sync_managed_skills(config)
+    shared = saved
+    if not session:
+        from .personal_config import enabled_anywhere
+        shared, problems = enabled_anywhere(saved)
+        report.extend(problems)
+    wanted = managed_skills(shared)
+    # A session knows one project's settings, which cannot say that no other project needs a skill.
+    sync_managed_skills(shared, remove=not session)
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 
@@ -5805,12 +5811,13 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     # the other usable, but neither failure can advance the package marker.
     if include_freehand and freehand_error is None:
         try:
-            _freehand_integrations(saved, report)
+            _freehand_integrations(shared, report)
         except FreehandRefreshError as exc:
             freehand_error = exc
     from . import agent_profiles
     try:
-        report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
+        if not session or shared.workflow.enabled:
+            report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME))
     except ProfileRefreshError as exc:
         if freehand_error is None:
             raise
@@ -6333,6 +6340,8 @@ def _host_main(
     options = options or LaunchOptions()
     workspace = resolved_workspace(options.workspace)
     config = launch_config(options)
+    from .personal_config import leave_environment
+    leave_environment(config, env)
     from .external_config import model_warnings
     for problem in model_warnings(config):
         warn(problem)

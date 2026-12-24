@@ -157,6 +157,71 @@ class PersonalConfigTests(unittest.TestCase):
             os.chdir(self.second)
             self.assertTrue(runtime.agent_proxy_environment(effective_config(), {}))
 
+    def test_a_project_opened_from_another_ones_session_starts_from_saved_host_settings(self):
+        """Dropped accounts, published ports, variables and silence all belong to the project that chose them."""
+        saved = Config()
+        saved.tracker.enabled, saved.tracker.provider = True, "vikunja"
+        saved.tracker.connections["vikunja"] = TrackerConnection("https://tracker.example", "token")
+        saved.host.notifications.enabled = True
+        saved.host.notifications.telegram_token, saved.host.notifications.telegram_chat_id = "token", "1"
+        save_config(saved)
+        personal_config.save(self.first, {
+            "tracker": {"enabled": False}, "host": {"notifications": {"enabled": False}},
+            "box": {"network": {"ports": ["0.0.0.0:8080:80"]}, "env": {"set": {"STAGE": "first", "PATH": "/first"}}}}, baseline=saved)
+        launched = runtime.launch_config(LaunchOptions(overrides={"api-keys": True}))
+        self.assertEqual(launched.box.network.ports, ["0.0.0.0:8080:80"])
+        with self.session(launched):
+            os.environ.update({"STAGE": "first", "PATH": "/usr/bin:/bin", "AGENT_BOX_NOTIFY_OFF": "1"})
+            again = runtime.launch_config()
+            self.assertEqual((again.tracker.enabled, again._launch["notify"]), (False, False))
+            self.assertEqual(os.environ["STAGE"], "first")
+            self.assertEqual(again._project_base._personal["environment"], launched._project_base._personal["environment"])
+            self.assertTrue(again._project_base._personal["silenced"])
+            os.chdir(self.second)
+            there = runtime.launch_config()
+            self.assertEqual(config_module.session_account(there).connection("vikunja").token, "token")
+            self.assertTrue(there.tracker.enabled)
+            self.assertEqual(there.box.network.ports, [])
+            self.assertEqual(there._launch, {"api-keys": True})
+            self.assertNotIn("STAGE", os.environ)
+            self.assertNotIn("AGENT_BOX_NOTIFY_OFF", os.environ)
+            self.assertEqual(os.environ["PATH"], "/usr/bin:/bin")
+
+    def test_an_explicit_no_notify_still_covers_every_project_of_the_session(self):
+        """The flag is about the session, unlike the project's own choice."""
+        self.save({"host": {"notifications": {"enabled": False}}})
+        with self.session(runtime.launch_config(LaunchOptions(overrides={"notify": False}))):
+            os.environ["AGENT_BOX_NOTIFY_OFF"] = "1"
+            os.chdir(self.second)
+            self.assertFalse(runtime.launch_config()._launch["notify"])
+            self.assertIn("AGENT_BOX_NOTIFY_OFF", os.environ)
+
+    def test_one_projects_workflow_choice_never_removes_integrations_others_use(self):
+        """Skills and profiles live in shared homes, so they follow every project, not the current one."""
+        skills = self.root / "skills"
+        with patch.object(runtime, "AGENT_SKILLS_DIR", skills), patch.object(runtime, "CODEX_HOME", self.root / "codex"), \
+             patch.object(runtime, "CLAUDE_HOME", self.root / "claude"), \
+             patch.object(runtime, "NOTIFY_CREDENTIALS", self.root / "notify"), \
+             patch.object(runtime, "TRACKER_RUNTIME_DIR", self.root / "tracker"):
+            self.save({"tracker": {"enabled": True}, "workflow": {"enabled": True}}, self.second)
+            runtime.apply_config(Config())
+            self.assertTrue((skills / "ab-work").is_dir())
+            self.save({"workflow": {"enabled": False}})
+            with self.session(runtime.launch_config(), container=True):
+                runtime.apply_config(effective_config(), session=True)
+            self.assertTrue((skills / "ab-work").is_dir())
+            self.save({}, self.second)
+            runtime.apply_config(Config())
+            self.assertFalse((skills / "ab-work").exists())
+
+    def test_config_ai_checks_the_agent_it_will_start(self):
+        """Freehand cannot run the setup skill, whichever layer selected it."""
+        self.save({"agents": {"default": "freehand"}})
+        with patch.object(cli, "_offer_global_proposal"), patch.object(runtime, "runtime_main") as launch, \
+             self.assertRaisesRegex(AgentBoxError, "Choose an interactive setup agent"):
+            cli.config_command(["ai"])
+        launch.assert_not_called()
+
     def test_only_a_registered_task_worktree_shares_its_main_checkouts_settings(self):
         """A checkout can write any .git pointer, so the pointer alone must not claim another project's grants."""
         self.save(GRANTS)

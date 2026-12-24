@@ -181,8 +181,12 @@ def layered(base, project, settings, names=()):
         granted = Config.from_dict(merge(before, grants))
         # Session policy travels as private attributes, which the schema does not carry.
         granted.__dict__.update({key: value for key, value in base.__dict__.items() if key.startswith("_")})
+        # A snapshot renders neither, but a launch inside its session still runs under both.
+        opened = getattr(base, "_personal_snapshot", None) or {"environment": (), "silenced": False}
         granted._personal = {
-            "projects": list(names), "settings": copy.deepcopy(settings),
+            "projects": list(names), "settings": copy.deepcopy(settings), "silenced": opened["silenced"],
+            "environment": sorted({*opened["environment"], *(name for name, value in granted.box.env.set.items()
+                                                 if base.box.env.set.get(name) != value)}),
             "global": _nested((path, _lookup(before, path)) for path, _ in _leaves(grants, GRANT_FIELDS))}
         if "credentials" in grants:
             # Selecting other files for this project must not declassify the global ones.
@@ -198,20 +202,77 @@ def snapshot(personal):
         return _nested((path, value) for path, value in _leaves(data, PERSONAL_FIELDS)
                        if not any(path[:len(prefix)] == prefix for prefix in _HOST_ONLY))
 
-    return {"projects": personal["projects"], "settings": rendered(personal["settings"]),
-            "global": rendered(personal["global"])}
+    return {**personal, "settings": rendered(personal["settings"]), "global": rendered(personal["global"])}
 
 
 def from_snapshot(data):
     """A checked session copy; ValueError marks a snapshot of another shape."""
-    if (not isinstance(data, dict) or data.keys() != {"projects", "settings", "global"}
-            or not isinstance(data["projects"], list) or not all(isinstance(name, str) for name in data["projects"])):
+    if (not isinstance(data, dict) or data.keys() != {"projects", "settings", "global", "environment", "silenced"}
+            or any(not isinstance(data[key], list) or not all(isinstance(name, str) for name in data[key])
+                   for key in ("projects", "environment"))):
         raise ValueError
     for name in ("settings", "global"):
         validate(data[name], "session snapshot")
     return data
 
 
-def turned_off_notifications(config):
-    personal = getattr(getattr(config, "_project_base", config), "_personal", None) or {}
-    return personal.get("settings", {}).get("host", {}).get("notifications", {}).get("enabled") is False
+def reopened(base, launch, root=None):
+    """The layers for a project opened from a host session that belongs to another one.
+
+    Undoing that project's choices in its snapshot cannot work: it may have
+    dropped the tracker account or replaced the published ports. The host's
+    saved settings are readable here, so start from them as a new terminal
+    would, keeping only what the owner asked of this session by flag.
+    """
+    from .runtime import inside_box
+
+    opened = getattr(base, "_personal_snapshot", None)
+    if opened is None or inside_box() or set(_names(project_root(root))) & set(opened["projects"]):
+        return base, launch
+    fresh = config_module.load_config()
+    for name in ("_private_paths", "_workflow_guidance"):
+        if hasattr(base, name):
+            setattr(fresh, name, getattr(base, name))
+    if "tracker" in launch:
+        fresh.tracker.connections = copy.deepcopy(base.tracker.connections)
+    if opened["silenced"]:
+        launch = {key: value for key, value in launch.items() if key != "notify"}
+    fresh._left_environment = tuple(opened["environment"])
+    return fresh, launch
+
+
+def leave_environment(config, environment):
+    """Drop variables the previous project's settings put into this process."""
+    for name in getattr(getattr(config, "_project_base", config), "_left_environment", ()):
+        if name not in ("PATH", "HOME"):  # Without these the next launch cannot even start.
+            environment.pop(name, None)
+
+
+def silence(config):
+    """Whether the project turned notifications off; hooks learn it from the environment."""
+    personal = getattr(config._project_base, "_personal", None)
+    if not personal or personal["settings"].get("host", {}).get("notifications", {}).get("enabled") is not False:
+        return False
+    from .notify import NOTIFY_OFF_ENV
+    personal.update(silenced=True, environment=sorted({*personal["environment"], NOTIFY_OFF_ENV}))
+    return True
+
+
+def enabled_anywhere(config):
+    """``config`` with the tracker or workflow on if any project turned it on.
+
+    Their skills and native profiles live in homes all projects share, so one
+    project's choice must install them and another's must not remove them.
+    """
+    result = copy.deepcopy(config)
+    problems = []
+    for path in sorted(directory().glob("*.json")) if directory().is_dir() else ():
+        try:
+            settings = load(Path(json.loads(path.read_text())["path"]))
+        except (AgentBoxError, OSError, ValueError, KeyError, TypeError):
+            problems.append(f"skipped unreadable personal project settings: {path}")
+            continue
+        for section in ("tracker", "workflow"):
+            if settings.get(section, {}).get("enabled"):
+                getattr(result, section).enabled = True
+    return result, problems
