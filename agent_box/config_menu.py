@@ -841,10 +841,12 @@ def edit(config, *, project=None, personal=None):
         config = project_config.apply(config, project)
         layer_field, overrides = personal_config.personal_field, copy.deepcopy(personal)
         scope, below, locked = "--personal", "inherited", "Not a personal setting"
+        follow, pin = "Inherit", "Copy inherited value"
         locked_hint = f"{locked}. Edit in agent-box config, or in agent-box config --project if the project may set it. "
     else:
         layer_field, overrides = project_config.project_field, copy.deepcopy(project) if project_mode else None
         scope, below, locked = "--project", "global", "Global only"
+        follow, pin = "Inherit global", "Copy current global"
         locked_hint = "Global only. Edit in agent-box config, or for this project in agent-box config --personal. "
     model_suggestions = None
     inherited = copy.deepcopy(config.to_dict())
@@ -1540,10 +1542,10 @@ def edit(config, *, project=None, personal=None):
                 hint, help_title = help_for(selected_path), ".".join(selected_path)
                 if project_mode:
                     hint = (locked_hint if layer_field(full) is None
-                            else f"R: Inherit global (remove override; follow future {below} changes). "
-                            + ("Copy current global unavailable: no global value for this project identity field. "
+                            else f"R: {follow} (remove override; follow future {below} changes). "
+                            + (f"{pin} unavailable: no {below} value for this project identity field. "
                                if default_value(full, global_values) is None
-                               else f"G: Copy current global (copy and pin current effective {below} values). ")) + hint
+                               else f"G: {pin} (copy and pin current effective {below} values). ")) + hint
                 elif model_values and keys[selected] not in EXTERNAL_ENDPOINTS:
                     hint = 'Edit to override. R follows the API or connection default. ' + hint
                 else:
@@ -1590,14 +1592,14 @@ def edit(config, *, project=None, personal=None):
                     notice = locked
                 elif project_mode and key in ("r", "R"):
                     section[name] = remove_override(full)
-                    notice = "Inherit global: override removed; following global values"
+                    notice = f"{follow}: override removed; following {below} values"
                 elif key in ("r", "R") or project_mode:
                     value = default_value(full, global_values if project_mode else defaults)
                     if model_values and name not in EXTERNAL_ENDPOINTS:
                         section[name] = None
                         notice = 'Model override removed'
                     elif value is None:
-                        notice = "Copy current global unavailable: no global value for this project identity field"
+                        notice = f"{pin} unavailable: no {below} value for this project identity field"
                     else:
                         if project_mode:
                             if full == ("tracker",):
@@ -1615,14 +1617,14 @@ def edit(config, *, project=None, personal=None):
                             if rel and len(rel) == 2 and rel[1] == 'models':
                                 value['discovered'] = section[name]['discovered']
                             section[name] = value
-                        notice = ("Copy current global: current values copied as explicit project overrides" if project_mode
+                        notice = (f"{pin}: current values copied as explicit overrides" if project_mode
                                   else "Reset to default: built-in program values restored in draft")
             elif key in (" ", "\n", "\r", curses.KEY_RIGHT):
                 if selected >= len(keys):
                     _, action, _ = extras[selected - len(keys)]
                     if action == "k3s_ports":
                         full = ("box", "k3s", "ports")
-                        choices = ["Edit ports", "Inherit global" if project_mode else "Reset to default"]
+                        choices = ["Edit ports", follow if project_mode else "Reset to default"]
                         picked = choose(screen, choices, "k3s published ports", 0, explanation=help_for(full))
                         if picked == 1:
                             draft["box"]["k3s"]["ports"] = remove_override(full) if project_mode else []

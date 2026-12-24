@@ -188,6 +188,29 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertNotIn("AGENT_BOX_NOTIFY_OFF", os.environ)
             self.assertEqual(os.environ["PATH"], before)
 
+    def test_a_session_of_a_project_without_personal_settings_also_starts_the_next_one_afresh(self):
+        """Its snapshot omits the account of a tracker that is off globally, which the next project turns on."""
+        saved = Config()
+        saved.tracker.provider = "vikunja"
+        saved.tracker.connections["vikunja"] = TrackerConnection("https://tracker.example", "token")
+        save_config(saved)
+        personal_config.save(self.second, {"tracker": {"enabled": True}}, baseline=saved)
+        with self.session(runtime.launch_config()):
+            os.chdir(self.second)
+            self.assertEqual(config_module.session_account(runtime.launch_config()).connection("vikunja").token, "token")
+
+    def test_a_redirected_git_command_cannot_lend_another_projects_grants(self):
+        """Git answers for the project its environment names, wherever the launch happens."""
+        self.save(GRANTS)
+        outside = self.root / "outside"
+        outside.mkdir()
+        redirected = {"GIT_DIR": str(self.first / ".git"), "GIT_WORK_TREE": str(self.first)}
+        with patch.dict(os.environ, redirected):
+            for directory, granted in ((self.second, False), (outside, False), (self.first / "src", True)):
+                os.chdir(directory)
+                with self.subTest(directory=directory):
+                    self.assertEqual(effective_config().credentials.github.token, granted)
+
     def test_repeated_launches_in_one_project_still_let_the_next_project_go(self):
         """The session copy of these settings is empty, which once dropped the record of what to undo."""
         self.save({"host": {"notifications": {"enabled": False}}, "box": {"env": {"set": {"STAGE": "first"}}}})
@@ -249,6 +272,16 @@ class PersonalConfigTests(unittest.TestCase):
                 self.assertTrue((skills / "ab-work").is_dir() and profile.is_file())
                 path.unlink()
             path.write_text(saved)
+            listed = os.listdir
+
+            def unreadable(where="."):
+                if where == personal_config.directory():
+                    raise PermissionError("denied")
+                return listed(where)
+
+            with patch.object(os, "listdir", side_effect=unreadable):
+                runtime.apply_config(Config())
+            self.assertTrue((skills / "ab-work").is_dir() and profile.is_file())
             self.save({}, self.second)
             runtime.apply_config(Config())
             self.assertFalse((skills / "ab-work").exists() or profile.exists())
@@ -365,6 +398,13 @@ class PersonalConfigTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual((fields[path]["project_allowed"], fields[path]["personal_allowed"]), (project, personal))
         self.assertEqual(fields["host.personal_browser.profile"]["personal"], "Profile 1")
+        # A session reports host settings alike for its own project and one it moved to.
+        for start in (self.first, self.second):
+            os.chdir(start)
+            with self.subTest(start=start), self.session(runtime.launch_config()):
+                os.chdir(self.first)
+                field = next(field for field in cli.config_description("host.personal_browser.profile")["fields"])
+                self.assertEqual((field["source"], "personal" in field), ("host-only", False))
 
     def edit(self, keys, project, personal):
         import curses

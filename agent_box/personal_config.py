@@ -16,6 +16,7 @@ from pathlib import Path
 from . import config as config_module, migrations
 from .config import Config
 from .errors import AgentBoxError
+from .repo_binding import repository_root
 from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, field_rule, merge, project_path)
 from .project_config import apply as apply_project
 
@@ -84,7 +85,13 @@ def project_root(root=None):
     """The checkout whose choices apply; only a registered task worktree borrows its main checkout's."""
     from .workflow_state import managed_main_checkout
 
-    root = project_path().parent if root is None else Path(root)
+    if root is None:
+        root, here = project_path().parent, Path.cwd()
+        if not here.resolve().is_relative_to(root.resolve()):
+            # GIT_DIR or GIT_WORK_TREE can name any project, which must not lend this directory its grants.
+            environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            root = repository_root(here, fallback=True, environ=environment)
+    root = Path(root)
     return managed_main_checkout(root) or root
 
 
@@ -194,7 +201,8 @@ def layered(base, project, settings, names=()):
     opened = getattr(base, "_personal_snapshot", None)
     if opened is not None and not set(names) & set(opened["projects"]):
         opened = None
-    if settings or opened:
+    # Names alone still tell a project opened from this session that it belongs to another one.
+    if settings or opened or names:
         before = base.to_dict()
         granted = Config.from_dict(merge(before, grants))
         # Session policy travels as private attributes, which the schema does not carry.
@@ -294,7 +302,15 @@ def enabled_anywhere(config):
     """
     result = copy.deepcopy(config)
     problems = []
-    for path in sorted(directory().glob("*.json")) if directory().is_dir() else ():
+    try:
+        entries = sorted(directory() / name for name in os.listdir(directory()) if name.endswith(".json"))
+    except FileNotFoundError:
+        entries = []
+    except OSError as exc:
+        # glob() would report an unreadable directory as an empty one.
+        entries = []
+        problems.append(f"cannot list personal project settings, keeping installed skills and profiles: {exc}")
+    for path in entries:
         try:
             settings = _read(path)["settings"]
         except (AgentBoxError, OSError, TypeError) as exc:
