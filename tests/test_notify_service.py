@@ -384,7 +384,6 @@ notify_service.run(paths.HOST_LOCK_ROOT)
             self.assertEqual(entry.control_marker, notify_service.pane_marker(token))
             self.assertEqual(entry.proxy, proxy)
             self.assertIs(entry.turn, notify_service.Turn.UNKNOWN)
-            self.assertIsNone(entry.queued)
             self.assertIsNone(entry.dialog_notice)
         remote = service.registrations[tokens[1]]
         self.assertEqual(remote.codex_endpoint, endpoint)
@@ -416,16 +415,11 @@ notify_service.run(paths.HOST_LOCK_ROOT)
         for token in tokens:
             self.assertIn(notify_service.pane_marker(token)[:12], listing)
 
-        # The restored private endpoint is probed at once; a busy thread refuses
-        # because no Stop of a turn this service never saw is promised.
-        with mock.patch.object(telegram_control, "_codex_turn", side_effect=["busy", "sent"]) as send:
-            bot.accept_text(remote, "too soon", 3)
-            self.assertEqual(send.call_args.args[:2], (codex, endpoint))
-            self.assertIn("Codex is not idle yet", json.dumps([c.args for c in bot.request.call_args_list]))
-            self.assertIsNone(remote.queued)
-            bot.accept_text(remote, "continue", 4)
-            self.assertEqual(send.call_count, 2)
-            self.assertEqual(send.call_args.args[2].value, "continue")
+        # Restored grants can deliver text before receiving a fresh turn hook.
+        with mock.patch.object(telegram_control, "_codex_turn", return_value="sent") as send:
+            bot.accept_text(remote, "continue", 3)
+        send.assert_called_once_with(codex, endpoint, "continue")
+        self.assertEqual(bot.request.call_args.args[2]["text"], "Delivered.")
 
     def test_release_waits_for_registration_already_in_flight(self):
         """An acknowledgement crossing session exit must never restore the token after release."""
@@ -511,7 +505,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
         service.registrations["id"] = entry
         service.bots["fake"] = bot
         fields = dict.fromkeys(telegram_control._FORMATS, "0")
-        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12", "cursor_y": "9"}, b"")
+        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12", "cursor_y": "9"})
         first = ("spinner a\n● Running… · 5s\nWould you like to run the following command?\n  $ make check\n"
                  "› 1. Yes\n  2. No\nPress enter to confirm or esc to cancel\n12:01\n").encode()
         frame = first
@@ -582,7 +576,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
         service.registrations["id"] = entry
         service.bots["fake"] = bot
         fields = dict.fromkeys(telegram_control._FORMATS, "0")
-        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12"}, b"")
+        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12"})
         resized = replace(screen, fields=screen.fields | {"pane_width": "40", "pane_height": "14"})
         first = b"Would you like to run the following command?\n  $ make check\n  1. Yes\nEnter to confirm"
 
@@ -623,7 +617,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
         service.registrations["id"] = entry
         service.bots["fake"] = bot
         fields = dict.fromkeys(telegram_control._FORMATS, "0")
-        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12"}, b"")
+        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12"})
         resized = replace(screen, fields=screen.fields | {"pane_height": "14"})
         first = b"Would you like to run the following command?\n  $ make check\n  1. Yes\nEnter to confirm\n12:01"
 

@@ -26,16 +26,16 @@ and to a current screen follow the same rules as text to the selected session.
 
 | Agent | Start and final notice | Reply while busy / idle | Dialog notices and input checks |
 | --- | --- | --- | --- |
-| Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Queue / send | Permission, question and MCP form pictures. Reply to a question or form picture to fill its text field. |
-| Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Queue / send | Local and private Remote Control dialogs have terminal pictures with session control. Private Remote Control checks the thread for new text and preserves terminal drafts. |
-| MiniMax | `UserPromptSubmit` → top-level `Stop` | Queue / send | Interactive permission notices. The first row allows matching actions for the whole conversation. Clear drafts before sending text. |
-| Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. A list of running background commands may follow the input. |
+| Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Send / send | Permission, question and MCP form pictures. Reply to a question or form picture to fill its text field. |
+| Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Send / send | Local and private Remote Control dialogs have terminal pictures with session control. Private Remote Control checks the thread for new text and preserves terminal drafts. |
+| MiniMax | `UserPromptSubmit` → top-level `Stop` | Send / send | Interactive permission notices. The first row allows matching actions for the whole conversation. Clear drafts before sending text. |
+| Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Send to CLI queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. A list of running background commands may follow the input. |
 | Freehand | No start hook. `post_turn` reports success or failure, including interruption or full context. | Refuse / send | Freehand 0.1.6 asks for no tool permissions. The idle prompt, empty placeholder and shortcuts footer must all be visible for text. |
 
 Only the Claude and Antigravity hooks tell agent-box when background work
 remains. For the other three, waiting for every background task to finish
-would require tracking tasks separately. Freehand also lacks a start event
-to tie queued text to a running turn. Retry when its prompt is ready.
+would require tracking tasks separately. Freehand accepts text when its idle
+prompt is visible.
 
 Notices and pictures show the kind, CLI color, project and the same short ID as
 `/menu` for controllable sessions. Completion notices include sanitized,
@@ -107,12 +107,12 @@ session closes. If tmux temporarily fails to answer, the service keeps the route
 for up to a minute while it retries. A confirmed paused box keeps its routes
 until it resumes or closes. A direct launch can deliver notices while its
 launcher is running. If the service stops, running launchers restore their
-grants within a few seconds. Until the next turn event the bot accepts text
-only when the terminal shows an idle, empty input field, or, under private
-Codex control, when the thread reports idle. A detached session has no launcher left, so it loses its route
-when the service stops; relaunch it to restore control. The service exits after its last registered session ends and
-its queued notices finish. Standalone host hooks and `agent-box notify test` can
-send from the host configuration.
+grants within a few seconds. The restored session can receive text as soon as
+the bot verifies its editor or private Codex conversation. A detached session
+loses its route when the service stops. Relaunch it to restore control. The
+service exits after its last registered session ends and its notices finish.
+Standalone host hooks and `agent-box notify test` can send from the host
+configuration.
 
 Launches and the host commands `agent-box notify test` and `agent-box notify menu`
 use the host's **Agents → HTTP proxy** setting, including its bypass list. With
@@ -217,66 +217,42 @@ Claude MCP form, use **Enter** to move to **Accept**, then again to submit. If
 the pane changed, review the refreshed picture and resend your reply. If the
 dialog closed meanwhile, the bot says that nothing was sent: replying again
 sends the text as a new message. A reply
-to a picture of an open editor submits or queues text as usual.
+to a picture of an open editor submits text as usual.
 
 **Screen** shows the origin of the message without changing the selection. Send plain text to the selected session, or
 reply to any part of the latest turn report or its screen to target that
 session. An unknown or stale reply never falls through to the selection.
 Older reports can still show the original pane while the bot remembers them.
 
-You can start the first turn from Telegram. The bot checks for an empty
-terminal editor or, for Codex Remote Control, an idle conversation on the
-private app-server. If it cannot verify the target, it tells you why.
-After a turn finishes or fails, the bot sends text immediately, whether the
-session is attached or detached. There is no preview, confirmation or
-five-minute deadline.
+You can start a turn or send a follow-up during a turn from Telegram, whether
+the session is attached or detached. Claude, Codex and MiniMax can take a
+follow-up into the running turn. Antigravity holds it in its own queue and
+runs it next. Freehand needs an idle pane. Text starting with `/` or `!` is
+reserved for commands. Send `/help` for the list.
 
 A Claude `Stop` with a nonempty `background_tasks` list or an Antigravity
-`Stop` with `fullyIdle: false` pauses the request. The bot sends one completion
-notice at the final stop, even across several background tasks. Each pause
-allows queued and new text through and keeps the latest report and current
-screen valid for replies. Completion expires those reply targets.
-Antigravity calls `PreInvocation` before each model call, including after a
-pause. These calls continue the request. A new Claude prompt starts a new
-turn and expires screens from the paused turn.
+`Stop` with `fullyIdle: false` pauses the request. The final stop sends the
+completion notice and expires replies to the previous turn. Prompts and
+background results received during the running or paused request keep its
+reply targets valid.
 
-Except for Freehand, the bot queues one message during a turn. Tap **Cancel**
-on the acknowledgement to withdraw it, or **Screen** to see the pane. A new accepted message for the same
-session replaces it. At the next idle prompt the bot rechecks the target
-and tries delivery once. Interrupting a turn or declining a request can end it
-without a report. The bot then recognizes an idle pane that stays still: new text
-goes straight in, and opening the pane or tapping **Esc** releases the queued one.
-A newer local turn, a reported dialog or session
-exit discards the queued text. Queues live in the host service's memory.
-If the service missed the start of a running turn, resend when it finishes.
-Text starting with `/` or `!` is reserved for commands. Send `/help` for the list.
+The bot replies directly with the outcome, with 👍 for delivery and 👎 for
+refusal. If delivery is unconfirmed, tap **Screen** to check before retrying.
 
-The bot reacts to your message with 👀 when accepted or queued, 👍 when
-delivered and 👎 when refused, cancelled or replaced. It edits its
-acknowledgement to show the outcome and replace **Cancel** with **Screen**. A reaction can
-be unavailable in your chat without affecting delivery. If input is
-unconfirmed, tap **Screen** to check before retrying.
+**Codex Remote Control.** The bot checks the private app-server for a single
+loaded user conversation and any active dialogs. It starts a turn if the
+conversation is idle or steers its current turn using the active turn ID.
+The terminal's draft stays intact. Multiline text works independently of tmux
+paste support. An unconfirmed send is never retried automatically.
 
-**Codex Remote Control.** The bot checks the private app-server for each new
-message and again when queued text is due. It starts a turn only if a single
-user conversation is loaded and idle with no active flags. An unconfirmed
-message is never retried automatically. The turn appears in the terminal and
-leaves any draft intact. Multiline text works independently of tmux paste
-support. Tap **Screen** to see the pane.
-
-Queued text stays with its original conversation. If Codex still reports it
-as busy after the Stop hook, the bot rechecks for up to 10 seconds. You can
-still tap **Cancel**. If the conversation stays busy, the message waits for
-the next Stop. Switching conversations with `/resume` or `/new` cannot redirect it.
-
-**Terminal input.** For local Codex and other eligible sessions, the bot
-pastes into an empty editor. Reply to the picture while a dialog is open.
-Clear drafts and leave tmux copy mode before sending editor text. The bot
-refuses input if it cannot recognize an empty editor or the pane changes
-during delivery. If tmux reports bracketed
-paste enabled, the bot accepts multiple lines. If tmux leaves the paste
-state unreported, as tmux 3.6 does, use one line. If it reports bracketed
-paste disabled, enter text in the terminal.
+**Terminal input.** The bot checks for an empty editor, pastes the text, then
+verifies the resulting draft before pressing **Enter**. If it withholds
+**Enter**, the text may still be in the editor. Tap **Screen** to check.
+Reply to the picture while a dialog is open. Clear existing drafts and leave
+tmux copy mode before sending editor text. If tmux reports bracketed paste
+enabled, the bot accepts multiple lines. If tmux leaves the paste state
+unreported, as tmux 3.6 does, use one line. If it reports bracketed paste
+disabled, enter text in the terminal.
 
 Claude and Antigravity launches that request [provider Remote Control](remote-control.md),
 including native `--remote-control` and Claude's `--rc`, allow selection, screen

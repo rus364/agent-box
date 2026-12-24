@@ -76,12 +76,9 @@ With [Telegram session control](telegram.md#session-control) enabled, a
 tmux session can receive follow-up text through this private app-server
 while attached or detached. The host service connects over the session's
 Unix socket, running the client inside the box for workspace sessions.
-It starts a turn only when it finds one loaded user conversation, idle with
-no active flags. Starting a turn on a busy thread would interrupt it, so the
-bot holds one message until the turn ends. Tap **Cancel** to withdraw it.
-A fresh or restored session whose running turn started before the service
-saw it has no turn end to wait for, so the bot refuses the text instead;
-resend it when the turn finishes.
+It needs exactly one loaded user conversation without an open approval or
+question. Text joins the running turn, or starts a new one when the
+conversation is idle.
 
 The launcher follows the conversation across `/resume` and `/new`. When Codex
 opens an approval or a question in the terminal, Telegram sends an interactive

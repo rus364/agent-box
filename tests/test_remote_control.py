@@ -635,16 +635,25 @@ def response(message, connection_id=None):
     elif method == 'thread/resume':
         event('subscribed', params=message['params'], connection_id=connection_id)
         result = {'thread': {'id': message['params']['threadId']}}
-    elif method == 'turn/start':
+    elif method == 'thread/turns/list':
+        assert message['params'] == {'threadId': 'tui', 'limit': 1, 'itemsView': 'notLoaded'}
+        result = {'data': thread_fixture().get('turns', [])}
+    elif method in ('turn/start', 'turn/steer'):
         params = message['params']
-        event('turn_request', params=params)
-        mode = thread_fixture().get('start')
+        event('turn_request', params=params, method=method)
+        fixture = thread_fixture()
+        mode = fixture.get(method.split('/')[1])
+        if mode in ('ended', 'failed'):
+            (home / 'thread.json').write_text(json.dumps(fixture['after']))
+            code, detail = (-32600, 'no active turn to steer') if mode == 'ended' else (-32603, 'failed to steer')
+            return {'id': message['id'], 'error': {'code': code, 'message': detail}}
         if mode == 'reject':
             return {'id': message['id'], 'error': {'message': 'refused'}}
         event('turn_accepted', text=params['input'][0]['text'], connection_id=connection_id)
         if mode == 'disconnect':
             raise ConnectionResetError
-        result = {'turn': {'id': 'turn-1', 'status': 'inProgress'}}
+        result = ({'turnId': params['expectedTurnId']} if method == 'turn/steer'
+                  else {'turn': {'id': 'turn-1', 'status': 'inProgress'}})
     else: return {'id':message['id'], 'error':{'message':'secret-not-for-output'}}
     return {'id':message['id'], 'result':result}
 
@@ -868,75 +877,6 @@ class CodexLifecycleTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
-    def queued_telegram_turn(self, value):
-        token = 'a' * 64
-        with notify_service._listener(self.home / 'notify.sock', socket.SOCK_STREAM) as listener:
-            listener.settimeout(8)
-            self.launch(RC_TEST_WAIT='1', AGENT_BOX_NOTIFY_ROUTE=token,
-                        AGENT_BOX_NOTIFY_SOCKET=listener.getsockname())
-            peer, _ = listener.accept()
-            with peer:
-                event = notify_service._read_event(peer)
-                peer.sendall(b'1')
-        self.assertTrue(self.wait_event('client')['remote'])
-        endpoint = self.wait_event('server')['path']
-        self.assertEqual(event, [token, 'codex', notify_service.CODEX_ENDPOINT, endpoint])
-        service = notify_service.Service()
-        origin = notify_service.Origin('codex', 'project', 'work', target='pane', provider_remote=True)
-        entry = notify_service.Registration(origin, ('bot', '101'), None, control_user=202,
-                                            control_marker=notify_service.pane_marker(token), codex_endpoint=endpoint)
-        service.registrations[token] = entry
-        api = mock.Mock(return_value={'result': {'message_id': 7}})
-        bot = telegram_control.Bot(service, 'bot', 101, 202, '', request=api)
-        service.bots['bot'] = bot
-        self.set_threads(status={'type': 'active'})
-        with service.lock:
-            service.advance_locked(entry, 'started')
-        bot.accept_text(entry, value, 6)
-        subscriber = self.wait_event('subscribed')['connection_id']
-        self.assertIsNotNone(entry.queued)
-        self.assertFalse(any(e['kind'] == 'turn_request' for e in self.events()))
-        return service, entry, api, subscriber
-
-    def finish_telegram_turn(self, service, entry):
-        with service.lock:
-            service.advance_locked(entry, 'finished')
-            service.advance_locked(entry, 'finished')
-        while not service.text_jobs.empty():
-            service.text_jobs.put(None)
-            service.send_texts()
-
-    def test_codex_busy_past_stop_delivers_the_queued_telegram_turn_once_when_idle(self):
-        """A lagging active status after Stop must neither strand the message nor interrupt the TUI's turn."""
-        value = '  literal "$(echo hello)" & π\nline two  '
-        service, entry, api, subscriber = self.queued_telegram_turn(value)
-
-        def delivery_reads():
-            return [e['params'] for e in self.events()
-                    if e['kind'] == 'thread_read' and e['connection_id'] != subscriber]
-
-        def settle(_delay):
-            if len(delivery_reads()) == 3:
-                self.set_threads(status={'type': 'idle'})
-            return False
-
-        with mock.patch.object(service.stopped, 'wait', side_effect=settle):
-            self.finish_telegram_turn(service, entry)
-        self.assertEqual(delivery_reads(), [{'threadId': 'tui'}] * 4)
-        self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'turn_request'],
-                         [{'threadId': 'tui', 'input': [{'type': 'text', 'text': value}]}])
-        self.assertIs(entry.turn, notify_service.Turn.BUSY)
-        self.assertEqual(api.call_args.args[2]['text'], 'Delivered.')
-
-    def test_codex_resume_refuses_queued_telegram_text_for_the_old_conversation(self):
-        """After /resume an idle replacement thread must never receive text meant for the previous one."""
-        service, entry, api, _ = self.queued_telegram_turn('only for the original conversation')
-        self.set_threads(loaded={'data': ['next']})
-        self.finish_telegram_turn(service, entry)
-        self.assertFalse(any(e['kind'] == 'turn_request' for e in self.events()))
-        self.assertIsNone(entry.queued)
-        self.assertIn(telegram_control.UNAVAILABLE, api.call_args.args[2]['text'])
-
     def set_threads(self, **fixture):
         # The live subscriber may be reading the fixture while the TUI switches threads.
         path = self.home / 'thread.tmp'
@@ -1095,8 +1035,8 @@ class CodexLifecycleTests(unittest.TestCase):
                 self.assertFalse(any(e['kind'] in ('thread_read', 'subscribed') for e in self.events()))
         self.assertEqual(len([e for e in self.events() if e['kind'] == 'turn_done']), 2)
 
-    def test_codex_turn_refuses_ambiguous_active_or_blocked_threads(self):
-        """An incomplete thread list or active thread must never let Telegram supersede a turn."""
+    def test_codex_turn_refuses_ambiguous_or_blocked_threads(self):
+        """Ambiguous conversations, missing active turns and open dialogs bar writes."""
         self.launch(RC_TEST_WAIT='1')
         self.wait_event('client')
         endpoint = self.wait_event('server')['path']
@@ -1105,10 +1045,10 @@ class CodexLifecycleTests(unittest.TestCase):
             ({'loaded': {'data': []}}, 'unavailable'),
             ({'loaded': {'data': ['tui', 'phone']}}, 'unavailable'),
             # Codex keeps an ephemeral title thread loaded after the first turn; it must not hide the conversation.
-            ({'loaded': {'data': ['title', 'tui']}, 'status': {'type': 'active', 'activeFlags': []}}, 'busy tui'),
+            ({'loaded': {'data': ['title', 'tui']}, 'status': {'type': 'active', 'activeFlags': []}}, 'unavailable'),
             ({'loaded': {'data': ['tui'], 'nextCursor': 'next'}}, 'unavailable'),
-            ({'status': {'type': 'active', 'activeFlags': []}}, 'busy tui'),
-            ({'status': {'type': 'idle', 'activeFlags': ['other']}}, 'busy tui'),
+            ({'status': {'type': 'active', 'activeFlags': []}}, 'unavailable'),
+            ({'status': {'type': 'idle', 'activeFlags': ['other']}}, 'unavailable'),
             ({'status': {'type': 'active', 'activeFlags': ['waitingOnApproval']}}, 'dialog'),
             ({'status': {'type': 'unknown'}}, 'unavailable'),
         ):
@@ -1118,18 +1058,68 @@ class CodexLifecycleTests(unittest.TestCase):
                 self.assertEqual((result.returncode, result.stdout), (0, expected.encode() + b'\n'), result.stderr)
         self.assertFalse(any(e['kind'] == 'turn_request' for e in self.events()))
 
+    def test_codex_telegram_text_steers_the_active_turn_and_starts_when_idle(self):
+        """The private connection pins the active turn ID and passes literal text to either method."""
+        self.launch(RC_TEST_WAIT='1')
+        self.wait_event('client')
+        endpoint = self.wait_event('server')['path']
+        origin = notify_service.Origin('codex', 'project', 'work', target='pane', provider_remote=True)
+        entry = notify_service.Registration(origin, ('bot', '101'), None, control_user=202,
+                                            control_marker='a' * 64, codex_endpoint=endpoint)
+        service = notify_service.Service()
+        service.registrations['token'] = entry
+        api = mock.Mock(return_value={'result': {'message_id': 7}})
+        bot = telegram_control.Bot(service, 'bot', 101, 202, '', request=api)
+        self.set_threads(loaded={'data': ['title', 'tui']}, status={'type': 'active', 'activeFlags': []},
+                         turns=[{'id': 'active', 'status': 'inProgress'}])
+        value = '  literal "$(echo hello)" & π\nline two  '
+        bot.accept_text(entry, value, 6)
+        self.assertEqual(api.call_args.args[2]['text'], 'Delivered.')
+        self.set_threads(status={'type': 'idle'})
+        bot.accept_text(entry, 'new turn', 8)
+        writes = [(event['method'], event['params']) for event in self.events() if event['kind'] == 'turn_request']
+        self.assertEqual(writes, [
+            ('turn/steer', {'threadId': 'tui', 'expectedTurnId': 'active', 'input': [{'type': 'text', 'text': value}]}),
+            ('turn/start', {'threadId': 'tui', 'input': [{'type': 'text', 'text': 'new turn'}]}),
+        ])
+
+    def test_codex_steer_rejection_can_start_once_only_on_the_same_idle_conversation(self):
+        """A definite rejection can race Stop, but a newly loaded conversation cannot take the text."""
+        self.launch(RC_TEST_WAIT='1')
+        self.wait_event('client')
+        endpoint = self.wait_event('server')['path']
+        origin = notify_service.Origin('codex', 'test', 'work', provider_remote=True)
+        for mode, after, expected, extra in (
+            ('ended', {'status': {'type': 'idle'}}, 'sent', ['turn/start']),
+            ('ended', {'loaded': {'data': ['next']}}, 'unavailable', []),
+            ('ended', {'status': {'type': 'active', 'activeFlags': ['waitingOnUserInput']}}, 'dialog', []),
+            ('failed', {'status': {'type': 'idle'}}, 'unavailable', []),
+        ):
+            with self.subTest(mode=mode, after=after):
+                self.set_threads(status={'type': 'active'}, turns=[{'id': 'ended', 'status': 'inProgress'}],
+                                 steer=mode, after=after)
+                start = len(self.events())
+                self.assertEqual(telegram_control._codex_turn(origin, endpoint, 'reply'), expected)
+                self.assertEqual([e['method'] for e in self.events()[start:] if e['kind'] == 'turn_request'],
+                                 ['turn/steer', *extra])
+
     def test_codex_turn_reports_rejection_separately_from_lost_reply(self):
         """A dropped WebSocket after acceptance cannot justify retrying or claiming non-delivery."""
         self.launch(RC_TEST_WAIT='1')
         self.wait_event('client')
         endpoint = self.wait_event('server')['path']
         origin = notify_service.Origin('codex', 'test', 'work', provider_remote=True)
-        for mode, expected in (('reject', 'unavailable'), ('disconnect', None)):
-            with self.subTest(mode=mode):
-                (self.home / 'thread.json').write_text(json.dumps({'start': mode}))
-                pending = telegram_control.PendingText(1, 101, mode, None)
-                self.assertEqual(telegram_control._codex_turn(origin, endpoint, pending), expected)
-        self.assertEqual([e['text'] for e in self.events() if e['kind'] == 'turn_accepted'], ['disconnect'])
+        self.set_threads(start='reject')
+        self.assertEqual(telegram_control._codex_turn(origin, endpoint, 'refused'), 'unavailable')
+        self.set_threads(start='disconnect')
+        self.assertIsNone(telegram_control._codex_turn(origin, endpoint, 'lost start'))
+        self.set_threads(status={'type': 'active'}, turns=[{'id': 'running', 'status': 'inProgress'}],
+                         steer='disconnect')
+        self.assertIsNone(telegram_control._codex_turn(origin, endpoint, 'lost steer'))
+        self.assertEqual([e['text'] for e in self.events() if e['kind'] == 'turn_accepted'],
+                         ['lost start', 'lost steer'])
+        self.assertEqual([e['method'] for e in self.events() if e['kind'] == 'turn_request'],
+                         ['turn/start', 'turn/start', 'turn/steer'])
 
     def test_exit_cleans_private_server_socket_and_releases_slot(self):
         """A normal terminal exit must not keep the workspace box alive."""

@@ -24,7 +24,7 @@ from . import host_k3s, host_podman, paths, sessions
 from .errors import AgentBoxError
 
 if TYPE_CHECKING:
-    from .telegram_control import PendingText, Picture
+    from .telegram_control import Picture
 
 ROUTE_ENV = "AGENT_BOX_NOTIFY_ROUTE"
 SOCKET_ENV = "AGENT_BOX_NOTIFY_SOCKET"
@@ -72,7 +72,6 @@ class Origin:
 
 class Turn(Enum):
     UNKNOWN = auto()
-    PROBING = auto()
     BUSY = auto()
     PAUSED = auto()  # The prompt is idle while background work continues.
     WAITING = auto()
@@ -92,7 +91,6 @@ class Registration:
     generation: int = 0
     turn: Turn = Turn.UNKNOWN
     last_completion: int | None = None
-    queued: PendingText | None = field(default=None, repr=False)
     dialog_notice: DialogNotice | None = field(default=None, repr=False)
     dialog_picture: Picture | None = field(default=None, repr=False)
     dialog_request: DialogNotice | None = field(default=None, repr=False)
@@ -430,29 +428,17 @@ class Service:
         self.stopped = Event()
         self.deliveries = Queue(maxsize=32)
         self.bots = {}
-        # A blocked notice upload must not hold up cancellation or the next paste.
-        self.text_jobs = Queue()
-
-    def send_texts(self):
-        while (job := self.text_jobs.get()) is not None:
-            try:
-                with suppress(OSError, ValueError, RecursionError):
-                    job()
-            finally:
-                self.text_jobs.task_done()
 
     def advance_locked(self, entry, kind):
         """Record boundaries on receipt. Sending a delayed notice must never rewind a turn."""
-        from .telegram_control import DIALOG, TURN_CHANGED
-
         if kind == "resumed":
             # A local answer continues the same turn. A delayed report must not undo Stop.
             entry.clear_dialog()
             if entry.turn is Turn.DIALOG:
                 entry.turn = Turn.BUSY
             return
-        # PreInvocation also runs between model calls and when background results arrive.
-        if kind == "started" and entry.origin.agent == "agy" and entry.turn in (Turn.BUSY, Turn.PAUSED):
+        # Prompt hooks also fire for text and background results entering a running turn.
+        if kind == "started" and entry.turn in (Turn.BUSY, Turn.PAUSED):
             entry.turn = Turn.BUSY
             return
         paused = kind == "paused"
@@ -461,26 +447,17 @@ class Service:
             entry.generation += 1
         if completed:
             entry.last_completion = entry.generation
-        bot = self.bots.get(entry.credentials[0])
         if entry.pane_only:
             entry.turn = Turn.UNKNOWN
-            if bot:
-                bot.drop_locked(entry, TURN_CHANGED)
             return
         if completed or paused:
             entry.clear_dialog()
-            if bot and entry.turn is Turn.BUSY and entry.queued and entry.queued.message_id:
-                bot.schedule_locked(entry)
             entry.turn = Turn.PAUSED if paused else Turn.WAITING
         elif kind == "started":
             entry.turn = Turn.BUSY
             entry.clear_dialog()
-            if bot:
-                bot.drop_locked(entry, "A newer local turn started.")
         else:
             entry.turn = Turn.DIALOG
-            if bot:
-                bot.drop_locked(entry, DIALOG)
 
     def receive_events(self, listener):
         from .notify import NOTICE_KINDS
@@ -799,8 +776,6 @@ class Service:
         entry.close_watch(retired=not self.stopped.is_set())
         entry.codex_endpoint = ""
         entry.clear_dialog()
-        if bot := self.bots.get(entry.credentials[0]):
-            bot.drop_locked(entry, "The session closed.")
         if entry.event_socket and not any(
                 other.event_socket == entry.event_socket for other in self.registrations.values()):
             with suppress(OSError):
@@ -889,17 +864,12 @@ class Service:
             self.bots[token] = bot
             bot.start()
         elif not self.bots[token].entries_locked():
-            bot = self.bots[token]
-            bot.connected = False
-            for item in bot.registrations_locked():
-                bot.drop_locked(item, "Session control permissions changed.")
+            self.bots[token].connected = False
 
     def serve(self, control, events):
         receiver = Thread(target=self.receive_events, args=(events,), daemon=True)
         sender = Thread(target=self.send_events, daemon=True)
         reaper = Thread(target=self.retire_closed, daemon=True)
-        texts = Thread(target=self.send_texts, daemon=True)
-        texts.start()
         receiver.start()
         sender.start()
         reaper.start()
@@ -916,8 +886,7 @@ class Service:
                         self.handle_control(peer, listener_path)
                 with self.lock:
                     # A daemon poller may still be answering and confirming its final batch.
-                    if (self.registrations or self.bots or self.deliveries.unfinished_tasks
-                            or self.text_jobs.unfinished_tasks):
+                    if self.registrations or self.bots or self.deliveries.unfinished_tasks:
                         idle_since = time.monotonic()
                     elif time.monotonic() - idle_since >= 1:
                         return
@@ -930,8 +899,6 @@ class Service:
             self.deliveries.put(None)
             sender.join()
             self.deliveries.join()
-            self.text_jobs.put(None)
-            texts.join()
 
 
 @contextmanager

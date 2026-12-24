@@ -1,5 +1,5 @@
 """Exercise Telegram control without live credentials, network or user tmux."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 import html
 import io
@@ -38,9 +38,7 @@ CODEX_DIALOG = (b"Would you like to run the following command?\n\n"
 class TelegramControlTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.object(control, "SAMPLE_PAUSE", 0))
-        # Queue tests draw a running turn as a bare editor, which a real CLI never does.
-        self.idle_picture = control.Bot.idle_picture
-        self.enterContext(mock.patch.object(control.Bot, "idle_picture", return_value=None))
+        self.enterContext(mock.patch.object(control, "EDITOR_PAUSE", 0))
         self.service = notify_service.Service()
         self.api = mock.Mock(return_value={"ok": True, "result": {"message_id": 71}})
         self.bot = control.Bot(self.service, "fake", -101, 202, "", request=self.api)
@@ -120,7 +118,32 @@ class TelegramControlTests(unittest.TestCase):
     def screen(self, **overrides):
         fields = dict.fromkeys(control._FORMATS, "0")
         fields.update(session_activity="10", bracket_paste_flag="1", pane_width="24", pane_height="3")
-        return control.Screen(fields | overrides, b"editor")
+        return control.Screen(fields | overrides)
+
+    @staticmethod
+    def draft_frame(value, raw):
+        for marker in ("❯ ", "› ", "> "):
+            prompt = marker.encode()
+            if prompt in raw:
+                indent = " " * len(marker)
+                return raw.replace(prompt, prompt + value.replace("\n", "\n" + indent).encode(), 1)
+        raise AssertionError("fixture has no editor")
+
+    @contextmanager
+    def editor_delivery(self, value, screen, raw, *, draft=None):
+        draft = self.draft_frame(value, raw) if draft is None else draft
+        with (mock.patch.object(control, "capture", return_value=(screen, raw)) as capture,
+              mock.patch.object(control, "_tmux") as tmux):
+            def execute(_origin, args, **_kwargs):
+                if args[0] == "if-shell":
+                    if "paste-buffer" in args[-2]:
+                        capture.return_value = screen, draft
+                    else:
+                        capture.return_value = screen, raw
+                    return b"sent\n"
+                return b""
+            tmux.side_effect = execute
+            yield tmux
 
     def assert_photo(self, raw, screen=None):
         _, method, body = self.api.call_args.args
@@ -152,13 +175,6 @@ class TelegramControlTests(unittest.TestCase):
         remember = self.service.notice_receipt(self.one, "finished", self.one.generation)
         for message_id in (11, 12):
             remember(message_id)
-
-    def drain(self):
-        # Run scheduled work deterministically, including any resulting outcome edits.
-        with mock.patch.object(self.service.stopped, "wait", return_value=False):
-            while not self.service.text_jobs.empty():
-                self.service.text_jobs.put(None)
-                self.service.send_texts()
 
     def requests(self, method):
         return [call.args[2] for call in self.api.call_args_list if call.args[1] == method]
@@ -276,7 +292,7 @@ class TelegramControlTests(unittest.TestCase):
 
     def test_commands_explain_the_missing_step_without_injecting_text(self):
         """Reserved commands must never be sent to the selected pane."""
-        with mock.patch.object(control, "capture") as capture, mock.patch.object(control, "send_text") as send:
+        with mock.patch.object(control, "capture") as capture, mock.patch.object(control, "paste_text") as send:
             for selected in (None, self.one):
                 self.bot.selected = selected
                 for value, hint in (
@@ -745,7 +761,7 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIs(self.bot.selected, self.two)
 
     def test_freehand_screens_and_text_need_a_live_idle_frame_even_after_completion(self):
-        """No start event can mark a turn busy, so a draft or a working pane must never queue text."""
+        """Without a start hook, Freehand's idle editor must be verified from the pane."""
         self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
         self.bot.selected = self.one
         screen = self.screen(cursor_y="2", cursor_x="2", pane_width="80", pane_height="5")
@@ -754,32 +770,32 @@ class TelegramControlTests(unittest.TestCase):
         # A new session has no context meter in its footer yet.
         initial = raw.replace("╰─ ✓ Worked for 1s".encode(), b"").replace("   context ━━━ 1%".encode(), b"")
         self.assertNotIn(b"context", initial)
-        with mock.patch.object(control, "capture", return_value=(screen, initial)) as capture:
+        with mock.patch.object(control, "capture", return_value=(screen, initial)):
             self.show()
             self.assertIn("Reply with text", self.assert_photo(initial, screen))
-            for turn in ("fresh", "finished", "failed"):
-                if turn != "fresh":
-                    self.advance(turn)
-                    capture.return_value = (screen, raw)
-                with (self.subTest(turn=turn),
-                      mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+        for turn in ("fresh", "finished", "failed"):
+            if turn != "fresh":
+                self.advance(turn)
+            frame = initial if turn == "fresh" else raw
+            with self.subTest(turn=turn):
+                with self.editor_delivery("try again", screen, frame,
+                                          draft=frame.replace(b"Ask anything", b"try again").replace(
+                                              " · / commands · @ files".encode(), b"")) as tmux:
                     self.handle("try again")
                     self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"try again")
                     self.assertEqual(self.reactions()[-1], (self.message_id, "👍"))
                     self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
-                    self.assertIsNone(self.one.queued)
                 for changed in (
                     raw.replace(b"Ask anything", b"\x1b[2mlocal draft\x1b[0m"),
                     raw.replace("╰─ ✓ Worked for 1s".encode(), b"Working (esc to interrupt)"),
                     raw.replace(b"? for shortcuts", b"esc to interrupt"),
                     raw + b"\nAllow once?",
                 ):
-                    with (self.subTest(pane=changed), mock.patch.object(control, "_tmux") as tmux):
-                        capture.return_value = (screen, changed)
+                    with (self.subTest(pane=changed), mock.patch.object(control, "_tmux") as tmux,
+                          mock.patch.object(control, "capture", return_value=(screen, changed))):
                         self.handle("blocked")
                         tmux.assert_not_called()
                         self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
-                        self.assertIsNone(self.one.queued)
 
     def test_freehand_hook_routes_only_top_level_turn_outcomes_without_private_content(self):
         """Use the launch grant for both success and failure. Bash events and suppressed turns stay local."""
@@ -819,24 +835,19 @@ class TelegramControlTests(unittest.TestCase):
                 self.api.reset_mock()
                 self.bot.selected = self.two if reply else self.one
                 self.completion()
-                screen = self.screen(session_attached=attached, session_activity="999")
-                with (mock.patch.object(control.time, "monotonic", return_value=time.monotonic() + 3600),
-                      mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)),
-                      mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+                screen = self.screen(session_attached=attached)
+                with self.editor_delivery(value, screen, CLAUDE_EDITOR) as tmux:
                     update = self.update(value, reply=reply)
                     self.bot.handle(update, started=0)
                     self.bot.handle(update, started=0)
                     self.bot.handle({"edited_message": update["message"]}, started=0)
-                self.assertEqual([c.args[0] for c in tmux.call_args_list], [self.one.origin] * 3)
+                self.assertEqual([c.args[0] for c in tmux.call_args_list], [self.one.origin] * 4)
                 self.assertEqual(tmux.call_args_list[0].kwargs["data"], value.encode())
-                self.assertEqual(tmux.call_args_list[1].args[1][0], "if-shell")
-                self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
-                ack, = self.requests("sendMessage")
-                self.assertNotIn("reply_markup", ack)
-                self.assertEqual(ack["reply_parameters"], {"message_id": self.message_id})
-                self.assertNotIn(value, ack["text"])
-                edit, = self.requests("editMessageText")
-                self.assertEqual((edit["message_id"], edit["text"]), (71, "Delivered."))
+                self.assertEqual(self.reactions(), [(self.message_id, "👍")])
+                outcome, = self.requests("sendMessage")
+                self.assertEqual(outcome["reply_parameters"], {"message_id": self.message_id})
+                self.assertEqual(outcome["text"], "Delivered.")
+                self.assertEqual(outcome["reply_markup"], SCREEN_KEYBOARD)
 
     def test_untrusted_text_and_foreign_replies_do_not_probe_a_selection(self):
         """A selection must never receive someone else's message or a reply from a different chat."""
@@ -858,233 +869,123 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
             capture.assert_not_called()
 
-    def test_rejected_tmux_guard_leaves_the_waiting_pane_ready_for_another_reply(self):
-        """A skipped paste starts no turn, so the next reply must reach the pane without another Stop."""
+    def test_dialog_opening_before_paste_is_never_given_input(self):
+        """The final capture and tmux guard cover a dialog opening during preparation."""
         self.completion()
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"changed\n", b"", b"", b"sent\n", b""]) as tmux):
-            self.handle("refused", reply=11)
-            self.drain()
-            self.assertEqual(tmux.call_args_list[1].args[1][-1], "display-message -p changed")
-            self.assertIs(self.one.turn, notify_service.Turn.WAITING)
-            self.assertIsNone(self.one.queued)
-            self.assertIn("pane changed", self.requests("editMessageText")[0]["text"])
-            self.handle("try again", reply=11)
-        self.assertEqual(tmux.call_args_list[3].kwargs["data"], b"try again")
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎"), (102, "👀"), (102, "👍")])
+        screen = self.screen(pane_id="%7", cursor_y="1")
+        for redraw in (True, False):
+            with self.subTest(redraw=redraw):
+                frames = [(screen, CLAUDE_EDITOR), (screen, CODEX_DIALOG if redraw else CLAUDE_EDITOR)]
+                replies = [b"", b""] if redraw else [b"", b"changed\n", b""]
+                with (mock.patch.object(control, "capture", side_effect=frames),
+                      mock.patch.object(control, "_tmux", side_effect=replies) as tmux):
+                    self.handle("refused", reply=11)
+                self.assertIs(self.one.turn, notify_service.Turn.WAITING)
+                self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
+                outcome = self.requests("sendMessage")[-1]
+                self.assertEqual(outcome["text"], control.DIALOG if redraw else control.PANE_CHANGED)
+                self.assertEqual(outcome["reply_markup"], SCREEN_KEYBOARD)
+                commands = [call.args[1] for call in tmux.call_args_list]
+                self.assertFalse(any("send-keys" in part for command in commands for part in command))
+                if not redraw:
+                    self.assertIn("#{cursor_flag}", commands[1][4])
+                    self.assertEqual(commands[1][-1], "display-message -p changed")
 
-    def test_lost_tmux_ack_never_retries_or_claims_the_input_was_absent(self):
-        """The guarded paste may already have reached the CLI when the tmux client times out."""
+    def test_lost_tmux_ack_never_retries_either_write(self):
+        """A failed tmux client can leave a pasted draft or an already submitted prompt."""
         self.bot.selected = self.one
-        self.advance("started")
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
-              mock.patch.object(control, "_tmux", side_effect=[b"", None, b""]) as tmux):
-            self.handle("only once")
-            self.advance("finished")
-            self.drain()
-            self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-            self.advance("finished")
-            self.drain()
-        self.assertEqual(tmux.call_count, 3)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
-        edit, = self.requests("editMessageText")
-        self.assertIn("unconfirmed", edit["text"])
-        self.assertNotIn("Not delivered", edit["text"])
+        for write in ("paste", "enter"):
+            with self.subTest(write=write):
+                self.api.reset_mock()
+                screen = self.screen()
+                draft = self.draft_frame("only once", CLAUDE_EDITOR)
+                results = [b"", None, b""] if write == "paste" else [b"", b"sent\n", b"", None]
+                with (mock.patch.object(control, "capture", side_effect=[(screen, CLAUDE_EDITOR)] * 2 + [(screen, draft)]),
+                      mock.patch.object(control, "_tmux", side_effect=results) as tmux):
+                    self.handle("only once")
+                    self.advance("finished")
+                self.assertEqual(tmux.call_count, len(results))
+                expected = control.UNSENT_DRAFT if write == "paste" else control.UNCONFIRMED
+                self.assertEqual(self.requests("sendMessage")[-1]["text"], expected)
 
-    def test_busy_hook_queues_reply_and_failure_flushes_once_before_notices(self):
-        """Hook receipt controls delivery even if sending the completion report is delayed."""
-        self.completion()
-        self.bot.selected = self.two
-        token = "a" * 64
-        self.service.registrations[token] = self.service.registrations.pop("one")
-        with TemporaryDirectory() as tmp, notify_service._listener(
-            Path(tmp) / "events", socket.SOCK_STREAM,
-        ) as listener:
-            route = {notify_service.ROUTE_ENV: token, notify_service.SOCKET_ENV: listener.getsockname()}
-            receiver = Thread(target=self.service.receive_events, args=(listener,), daemon=True)
-            receiver.start()
-
-            def hook(event):
-                with (mock.patch.dict(os.environ, route, clear=True),
-                      mock.patch.object(sys, "stdin", io.StringIO(json.dumps({"hook_event_name": event})))):
-                    notify.notify_claude()
-
-            try:
-                hook("UserPromptSubmit")
-                self.assertTrue(self.service.deliveries.empty())
-                with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_BUSY)) as capture,
-                      mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
-                    self.api.return_value = {"result": {"message_id": 70}}
-                    self.press("screen", 11)
-                    self.assertIn("Reply with text", self.assert_photo(CLAUDE_BUSY))
-                    capture.return_value = self.screen(), CLAUDE_EDITOR
-                    self.assertIs(self.bot.receipts[70].entry, self.one)
-                    self.api.return_value = {"result": {"message_id": 71}}
-                    self.handle("follow-up", reply=12)
-                    tmux.assert_not_called()
-                    self.assertEqual(self.reactions(), [(self.message_id, "👀")])
-                    ack, = self.requests("sendMessage")
-                    self.assertIn("Queued", ack["text"])
-                    self.assertEqual(ack["reply_markup"], control.QUEUED_KEYBOARD)
-                    hook("StopFailure")
-                    self.assertIs(self.one.turn, notify_service.Turn.WAITING)
-                    self.assertFalse(self.service.text_jobs.empty())
-                    hook("Stop")
-                    self.drain()
-                    self.assertEqual(tmux.call_count, 3)
-                    self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"follow-up")
-                    self.assertEqual(tmux.call_args_list[1].args[0], self.one.origin)
-                    self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
-                    edit, = self.requests("editMessageText")
-                    self.assertEqual(edit["message_id"], 71)
-                    self.assertEqual(edit["reply_markup"], SCREEN_KEYBOARD)
-                    self.assertIsNone(self.one.queued)
-            finally:
-                self.service.stopped.set()
-                receiver.join(2)
-
-    def test_cancel_belongs_to_the_current_ack_and_can_win_during_paste_preparation(self):
-        """Even after Stop, the last guard must honor a cancellation before tmux commits."""
+    def test_claude_background_notice_and_local_prompt_keep_the_running_turn(self):
+        """Background results and local follow-ups cannot expire a running picture or replay a Telegram reply."""
+        route = self.event_route()
         self.bot.selected = self.one
-        self.advance("started")
-        screen = self.screen()
 
-        def cancel(entry):
-            self.press("cancel", 71)
-            return screen
+        def hook(prompt):
+            payload = {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "prompt_id": "running"}
+            with (mock.patch.dict(os.environ, route, clear=True),
+                  mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload)))):
+                notify.notify_claude()
 
-        with (mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)),
-              mock.patch.object(control, "read_screen", side_effect=cancel),
-              mock.patch.object(control, "_tmux", return_value=b"") as tmux):
-            self.handle("withdraw this")
-            self.press("cancel", 71, user=203)
-            self.press("cancel", 71, chat=-102)
-            self.press("cancel", 71, date=0)
-            self.press("cancel", 70)
-            self.advance("finished")
-            self.drain()
-            self.press("cancel", 71)
-            self.advance("finished")
-            self.drain()
-        self.assertEqual([c.args[1][0] for c in tmux.call_args_list], ["load-buffer", "delete-buffer"])
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
-        edit, = self.requests("editMessageText")
-        self.assertIn("Cancelled", edit["text"])
-        self.assertEqual(edit["reply_markup"], SCREEN_KEYBOARD)
+        hook("first local prompt")
+        generation = self.one.generation
+        self.receipt(self.one, 11)
+        value = "follow-up"
+        with self.editor_delivery(value, self.screen(cursor_y="2"), CLAUDE_BUSY) as tmux:
+            execute = tmux.side_effect
 
-    def test_new_message_replaces_only_its_sessions_queue(self):
-        """An old button cannot withdraw the replacement or retarget another pane."""
-        self.bot.selected = self.one
-        self.advance("started")
-        with self.service.lock:
-            self.service.advance_locked(self.two, "started")
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
-            self.handle("old")
-            self.api.return_value = {"result": {"message_id": 72}}
-            self.handle("replacement")
-            self.bot.selected = self.two
-            self.api.return_value = {"result": {"message_id": 73}}
-            self.handle("other")
-            self.press("cancel", 71)
+            def load_with_background_notice(origin, args, **kwargs):
+                if args[0] == "load-buffer":
+                    hook("<task-notification>Background task completed</task-notification>")
+                return execute(origin, args, **kwargs)
+
+            tmux.side_effect = load_with_background_notice
+            self.handle(value, reply=11)
+            self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
+            hook("another local prompt")
+            self.assertEqual(self.one.generation, generation)
+            self.assertEqual(self.one.turn, notify_service.Turn.BUSY)
             self.advance("finished")
-            self.drain()
-        old, new = self.requests("editMessageText")
-        self.assertIn("Replaced", old["text"])
-        self.assertEqual((old["message_id"], new["message_id"]), (71, 72))
-        self.assertIn((101, "👎"), self.reactions())
-        self.assertIn((102, "👍"), self.reactions())
-        self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"replacement")
-        self.assertEqual(self.two.queued.value, "other")
+        self.assertEqual(self.reactions(), [(self.message_id, "👍")])
+        self.assertEqual([call.kwargs["data"] for call in tmux.call_args_list if "data" in call.kwargs], [value.encode()])
+        self.assertEqual(tmux.call_count, 4)
 
     def test_antigravity_model_calls_and_pauses_keep_screen_replies_until_the_final_stop(self):
-        """Repeated starts must neither expire a screen nor discard text queued from it."""
+        """Repeated model calls and pauses keep a screen reply valid until the final Stop."""
         self.one.origin = replace(self.one.origin, agent="agy")
         route = self.event_route()
         self.completion()
-        screen = self.screen(cursor_y="3", cursor_x="2", pane_width="80", pane_height="7")
-        busy = AGY_BUSY + "\n➜ [13:04] project │ ctx 89%".encode()
         start = json.dumps({"hookEventName": "PreInvocation"})
+        screen = self.screen(cursor_y="3", cursor_x="2", pane_width="80", pane_height="7")
         with (mock.patch.dict(os.environ, route, clear=True), mock.patch.object(sys, "stdout", io.StringIO()),
-              mock.patch.object(control, "capture", return_value=(screen, busy)) as capture,
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+              self.editor_delivery("follow-up", screen, AGY_BUSY) as tmux):
             notify.notify_agy(start)
             self.press("screen", 11)
-            self.assertIn("Reply with text", self.assert_photo(busy, screen))
+            self.assertTrue(self.bot.receipts[71].current_text())
             self.api.return_value = {"result": {"message_id": 72}}
             for _ in range(3):
                 notify.notify_agy(json.dumps({"hookEventName": "Stop", "fullyIdle": False}))
                 self.assertTrue(self.service.deliveries.empty())
                 self.assertIs(self.one.turn, notify_service.Turn.PAUSED)
-                self.assertTrue(self.bot.receipts[11].current_text())
                 self.assertTrue(self.bot.receipts[71].current_text())
                 notify.notify_agy(start)
             self.handle("follow-up", reply=71)
-            self.assertIn("Queued", self.requests("sendMessage")[-1]["text"])
-            for _ in range(8):
-                notify.notify_agy(start)
-            self.drain()
-            tmux.assert_not_called()
-            capture.return_value = self.screen(), b">"
+            self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
             notify.notify_agy(json.dumps({"hookEventName": "Stop", "fullyIdle": True}))
-            self.drain()
             self.assertEqual(self.service.deliveries.get_nowait()[2], "finished")
-            self.assertTrue(self.service.deliveries.empty())
-            self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"follow-up")
-            self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
-            for reply in (11, 71):
-                self.handle("too late", reply=reply)
-                self.assertIn("reply target expired", self.requests("sendMessage")[-1]["text"])
+            self.handle("too late", reply=71)
+            self.assertIn("reply target expired", self.requests("sendMessage")[-1]["text"])
+        self.assertEqual(tmux.call_count, 4)
 
-    def test_antigravity_resuming_during_paste_waits_for_the_next_idle_prompt(self):
-        """A background result can close the first paste window without superseding the message."""
-        self.one.origin = replace(self.one.origin, agent="agy")
-        self.completion()
-        screen = self.screen()
-        self.advance("started")
-
-        def resume(entry):
-            self.advance("started")
-            return screen
-
-        with (mock.patch.object(control, "capture", return_value=(screen, b">")),
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"", b"", b"sent\n", b""]) as tmux):
-            self.handle("still needed", reply=11)
-            self.advance("paused")
-            with mock.patch.object(control, "read_screen", side_effect=resume):
-                self.drain()
-            self.assertEqual(self.one.queued.value, "still needed")
-            self.advance("paused")
-            self.drain()
-            self.assertIsNone(self.one.queued)
-            self.advance("finished")
-            self.drain()
-        self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
-                         ["load-buffer", "delete-buffer", "load-buffer", "if-shell", "delete-buffer"])
-        self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
-
-    def test_claude_pause_accepts_text_but_a_submitted_prompt_starts_a_new_turn(self):
-        """A paused request keeps the last report and its screen until a new prompt supersedes the screen."""
+    def test_claude_pause_accepts_text_and_preserves_the_current_screen(self):
+        """Claude's own prompt hook can report a follow-up while background work continues."""
         self.completion()
         self.advance("started")
         self.receipt(self.one, 13)
+        generation = self.one.generation
         self.advance("paused")
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
-            self.press("screen", 11)
-            self.assertIn("Reply with text", self.assert_photo(CLAUDE_EDITOR))
+        with self.editor_delivery("send now", self.screen(), CLAUDE_EDITOR) as tmux:
             self.handle("send now", reply=13)
-            self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"send now")
-            self.advance("paused")
-            self.receipt(self.one, 14)
             self.advance("started")
-            self.handle("stale", reply=14)
-            self.assertIn("reply target expired", self.requests("sendMessage")[-1]["text"])
-            self.handle("next", reply=11)
-            self.assertEqual(self.one.queued.value, "next")
+        self.assertEqual(tmux.call_count, 4)
+        self.assertEqual(self.one.generation, generation)
+        self.assertTrue(self.bot.receipts[13].current_text())
+        self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
 
     def test_antigravity_stays_blocked_until_its_own_resume_event(self):
-        """Antigravity reports resumption itself; a pane that hides its dialog from the parser must not reopen the queue."""
+        """Antigravity reports resumption itself, so a redraw alone cannot authorize input."""
         self.bot.selected = self.one
         self.one.origin = replace(self.one.origin, agent="agy")
         self.advance("started")
@@ -1093,45 +994,28 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("while blocked")
         self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
         self.assertEqual(self.requests("sendMessage")[-1]["text"], control.DIALOG)
-        self.assertIsNone(self.one.queued)
 
-    def test_local_claude_and_minimax_answers_reopen_the_queue_until_stop(self):
-        """A local answer has no resume hook. Only the same dialog's disappearance can reopen the queue."""
+    def test_local_claude_and_minimax_answers_restore_the_editor(self):
+        """A verified editor can accept text after a local answer, even without a resume hook."""
         self.bot.selected = self.one
-        for agent, kind, editor in (("claude", "permission", CLAUDE_EDITOR), ("mcode", "terminal-permission", b">")):
-            with (self.subTest(agent=agent),
-                  mock.patch.object(control, "capture", return_value=(self.screen(), b"Allow once")) as capture,
-                  mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+        for agent, kind, editor in (("claude", "permission", CLAUDE_EDITOR), ("mcode", "terminal-permission", b"> ")):
+            with self.subTest(agent=agent):
                 self.one.origin = replace(self.one.origin, agent=agent)
                 self.advance("started")
                 self.advance(kind)
-                self.handle("while open")
+                generation = self.one.generation
+                with mock.patch.object(control, "capture", return_value=(self.screen(), CODEX_DIALOG)):
+                    self.handle("while open")
                 self.assertEqual(self.requests("sendMessage")[-1]["text"], control.DIALOG)
                 self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
-
-                def newer_dialog(_entry, **_kwargs):
-                    self.advance(kind)
-                    return self.screen(), editor
-
-                capture.side_effect = newer_dialog
-                self.handle("stale capture")
-                self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
-                self.assertIsNone(self.one.queued)
-                generation = self.one.generation
-                capture.side_effect = None
-                capture.return_value = self.screen(), editor
-                self.handle("after local answer")
+                with self.editor_delivery("after local answer", self.screen(), editor):
+                    self.handle("after local answer")
                 self.assertEqual(self.one.generation, generation)
                 self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-                self.assertIn("Queued", self.requests("sendMessage")[-1]["text"])
-                tmux.assert_not_called()
-                self.advance("finished")
-                self.drain()
-                self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"after local answer")
-                self.assertEqual(self.reactions()[-1], (self.message_id, "👍"))
+                self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
 
-    def test_local_antigravity_answer_silently_reopens_the_queue_for_the_same_turn(self):
-        """Working after a dialog must accept follow-ups without sending a notice or discarding queued text."""
+    def test_local_antigravity_answer_restores_the_editor_for_the_same_turn(self):
+        """Antigravity's working status makes the editor usable without a completion notice."""
         self.one.origin = replace(self.one.origin, agent="agy")
         self.bot.selected = self.one
         route = self.event_route()
@@ -1145,163 +1029,64 @@ class TelegramControlTests(unittest.TestCase):
         watcher.queue.put(None)
         watcher.worker.join(2)
         self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), "›".encode())),
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+        with self.editor_delivery("follow-up", self.screen(cursor_y="3"), AGY_BUSY):
             self.handle("follow-up")
-            self.assertIn("Queued", self.requests("sendMessage")[0]["text"])
-            notify_service.submit(route, "agy", "resumed", "")
-            tmux.assert_not_called()
-            self.advance("finished")
-            notify_service.submit(route, "agy", "resumed", "")
-            self.drain()
+        self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
         self.assertTrue(self.service.deliveries.empty())
-        self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"follow-up")
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
-
-    def test_local_turn_exit_or_dialog_invalidates_scheduled_delivery(self):
-        """No later Stop can resurrect text after its session or turn has been superseded."""
-        for event, reason in (("started", "newer local turn"), ("exit", "session closed"),
-                              ("permission", "dialog"), ("cancel", "Cancelled")):
-            with (self.subTest(event=event),
-                  mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
-                  mock.patch.object(control, "send_text") as send):
-                self.api.reset_mock()
-                self.one = self.bot.selected = self.registration("one")
-                self.advance("started")
-                self.handle("queued")
-                source = self.message_id
-                self.advance("finished")
-                if event == "exit":
-                    with self.service.lock:
-                        self.service._drop_registration("one")
-                    self.one = self.registration("one")
-                elif event == "cancel":
-                    self.press("cancel", 71)
-                else:
-                    self.advance(event)
-                self.advance("finished")
-                self.drain()
-                send.assert_not_called()
-                self.assertEqual(self.reactions(), [(source, "👀"), (source, "👎")])
-                edit, = self.requests("editMessageText")
-                self.assertIn(reason, edit["text"])
-                self.assertEqual(edit["reply_markup"], {"inline_keyboard": []} if event == "exit" else SCREEN_KEYBOARD)
-
-    def test_ack_races_and_reaction_failures_do_not_strand_input(self):
-        """A pause or final Stop may beat the button ID. A missing button must fail closed."""
-        for event in ("finished", "paused", "started", "ack failed"):
-            with self.subTest(event=event):
-                self.api.reset_mock()
-                self.bot.selected = self.one
-                self.advance("started")
-
-                def request(_token, method, body, **_kwargs):
-                    if method == "setMessageReaction":
-                        raise TimeoutError
-                    if method == "sendMessage" and "reply_markup" in body:
-                        if event == "ack failed":
-                            return None
-                        self.advance(event)
-                    return {"result": {"message_id": 71}}
-
-                self.api.side_effect = request
-                with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
-                      mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
-                    self.handle("queued")
-                    self.drain()
-                self.assertIsNone(self.one.queued)
-                delivered = event in ("finished", "paused")
-                self.assertEqual(tmux.call_count, 3 if delivered else 0)
-                if event == "ack failed":
-                    self.assertIn("not sent", self.requests("sendMessage")[-1]["text"])
-                else:
-                    edit, = self.requests("editMessageText")
-                    self.assertIn("Delivered" if delivered else "newer local turn", edit["text"])
 
     def test_fresh_claude_requires_an_empty_composer_before_the_first_turn(self):
         """The first Telegram message can start Claude without overwriting local input."""
         self.bot.selected = self.one
         with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+              mock.patch.object(control, "_tmux") as tmux):
             for raw, refusal in ((CLAUDE_EDITOR.replace(b" ", b" draft"), control.DRAFT),
                                  ("Which colour?\n❯ 1. Red\n  2. Blue\nEnter to select".encode(), control.DIALOG), (b"starting", control.UNSURE)):
                 capture.return_value = self.screen(), raw
                 self.handle("please start")
                 self.assertEqual(self.requests("sendMessage")[-1]["text"], refusal)
-                self.assertIsNone(self.one.queued)
             tmux.assert_not_called()
             capture.return_value = self.screen(), CLAUDE_EDITOR
             self.show()
             self.assertIn("Reply with text", self.assert_photo(CLAUDE_EDITOR))
+        with self.editor_delivery("please start", self.screen(), CLAUDE_EDITOR) as tmux:
             self.handle("please start", reply=71)
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"please start")
-        self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
+        self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
         self.assertIs(self.one.turn, notify_service.Turn.BUSY)
 
-    def test_fresh_terminal_refuses_an_active_turn_but_known_busy_sessions_queue(self):
-        """A missed start hook leaves a usable composer, but a paste could interrupt the active turn."""
-        for agent, raw, row in (
-            ("claude", CLAUDE_EDITOR + b"\n\x1b[2m  auto mode on \xc2\xb7 esc to interrupt\x1b[0m", "1"),
-            ("claude", "✶ Baking…\n".encode() + CLAUDE_EDITOR, "2"),
-            ("codex", "• Working (5s • Esc to interrupt)\n\n›".encode(), "2"),
-            ("agy", AGY_BUSY, "3"),
-        ):
-            with self.subTest(agent=agent, raw=raw):
-                entry = self.registration("fresh")
-                entry.origin = replace(entry.origin, agent=agent)
-                self.bot.selected = entry
-                screen = self.screen(cursor_y=row, pane_height="5", pane_width="48")
-                with (mock.patch.object(control, "capture", return_value=(screen, raw)),
-                      mock.patch.object(control, "_tmux") as tmux):
-                    self.show()
-                    self.assertIn("Working. Use the keys", self.assert_photo(raw, screen))
-                    self.handle("first message", reply=71)
-                    self.assertIn("active turn", self.requests("sendMessage")[-1]["text"])
-                    self.assertIsNone(entry.queued)
-                    with self.service.lock:
-                        self.service.advance_locked(entry, "started")
-                    self.handle("follow-up")
-                    self.assertIn("Queued", self.requests("sendMessage")[-1]["text"])
-                    self.assertEqual(entry.queued.value, "follow-up")
-                    tmux.assert_not_called()
+    def test_working_editors_take_text_without_waiting_for_a_stop(self):
+        """The live editor governs delivery even if the service missed the start hook."""
+        for agent, raw, row in (("claude", CLAUDE_BUSY, "2"), ("codex", "› \n  esc to interrupt".encode(), "0"),
+                                ("agy", AGY_BUSY, "3"), ("mcode", b"> \n  esc to interrupt", "0")):
+            for turn in (notify_service.Turn.UNKNOWN, notify_service.Turn.BUSY):
+                with self.subTest(agent=agent, turn=turn):
+                    self.one.origin = replace(self.one.origin, agent=agent)
+                    self.one.turn = turn
+                    self.bot.selected = self.one
+                    self.api.reset_mock()
+                    value = "first message"
+                    with self.editor_delivery(value, self.screen(cursor_y=row), raw) as tmux:
+                        self.handle(value)
+                        self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
+                        self.assertEqual(self.reactions(), [(self.message_id, "👍")])
+                        self.advance("finished")
+                    self.assertEqual(tmux.call_count, 4)
 
-    def test_fresh_codex_probes_the_private_server_once_before_starting_a_turn(self):
-        """The first turn needs no local Stop, but a second send cannot race turn/start."""
+    def test_fresh_codex_probes_the_private_server_once(self):
+        """The first reply can start a private conversation before the service has seen a hook."""
         self.codex_session()
-
-        def start(*args, **kwargs):
-            self.handle("second message")
-            return mock.Mock(returncode=0, stdout=b"sent\n")
-
         with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control.subprocess, "run", side_effect=start) as run):
+              mock.patch.object(control.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"sent\n")) as run):
             self.handle("first message")
-        capture.assert_not_called()
         run.assert_called_once()
-        self.assertEqual(run.call_args.args[0][-3:], ["notify", "codex-turn", self.one.codex_endpoint])
-        self.assertEqual(run.call_args.kwargs["input"], b"first message")
-        self.assertIn("previous message", self.requests("sendMessage")[-1]["text"])
-        self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
-        self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-
-    def test_fresh_busy_codex_refuses_instead_of_waiting_for_an_unseen_stop(self):
-        """A thread already active before the service saw it promises no Stop to deliver after."""
-        self.codex_session()
-        with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control.subprocess, "run",
-                                return_value=mock.Mock(returncode=0, stdout=b"busy\n")) as run):
-            self.handle("first message")
-            self.handle("second message")
         capture.assert_not_called()
-        self.assertEqual(run.call_count, 2)
-        self.assertIn("not idle yet", self.requests("editMessageText")[-1]["text"])
-        self.assertIsNone(self.one.queued)
-        self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
+        self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
+        self.assertIs(self.one.turn, notify_service.Turn.BUSY)
 
     def test_dialog_draft_and_reserved_text_refuse_with_reasons(self):
         """An empty-looking history line or a permission menu must never authorize input."""
         self.bot.selected = self.one
-        with mock.patch.object(control, "send_text") as send:
+        with mock.patch.object(control, "paste_text") as send:
             self.completion()
             for value in (" /command", "  !shell", "/send"):
                 self.handle(value, reply=11)
@@ -1317,8 +1102,8 @@ class TelegramControlTests(unittest.TestCase):
                     ("codex", "❯", {}, "verify"),
                     ("mcode", "unrecognized editor", {}, "verify"),
                     ("agy", "❯\noutput", {"cursor_y": "1"}, "verify"),
-                    ("claude", "❯", {"pane_in_mode": "1"}, "unavailable"),
-                    ("claude", "❯", {"pane_input_off": "1"}, "unavailable"),
+                    ("claude", "❯", {"pane_in_mode": "1"}, "copy mode"),
+                    ("claude", "❯", {"pane_input_off": "1"}, "locked"),
                     ("claude", "❯", {"bracket_paste_flag": "0"}, "unavailable"),
                 ):
                     self.one.origin = replace(self.one.origin, agent=agent)
@@ -1327,7 +1112,6 @@ class TelegramControlTests(unittest.TestCase):
                         self.handle("blocked")
                         self.assertIn(reason, self.api.call_args.args[2]["text"])
                         self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
-                        self.assertIsNone(self.one.queued)
             send.assert_not_called()
 
     def test_claude_requires_a_bare_prompt_between_adjacent_rules(self):
@@ -1389,7 +1173,7 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(control.input_refusal("claude", self.screen(cursor_y="2"), busy, "hello"), "")
 
     def test_antigravity_cancel_shortcut_needs_a_complete_empty_editor(self):
-        """A menu can end with the same shortcut. Only the busy editor may take a queued reply."""
+        """A menu can end with the same shortcut. Only the busy editor may take a reply."""
         screen = self.screen(cursor_y="3", cursor_x="2")
         self.assertEqual(control.input_refusal("agy", screen, AGY_BUSY, "hello"), "")
         # A live pane lists running background commands, whose text is arbitrary.
@@ -1433,74 +1217,123 @@ class TelegramControlTests(unittest.TestCase):
         menu = b"  Not now\n  Wait until quota resets\nKeyboard: \xe2\x86\x91/\xe2\x86\x93 Navigate  enter Select  esc Close"
         self.assertEqual(control.input_refusal("agy", self.screen(cursor_y="2"), menu, "hello"), control.DIALOG)
 
-    def test_streaming_output_allows_queueing_but_must_settle_before_paste(self):
-        """Scrolling must not lose a follow-up, but a moving pane cannot authorize the final paste."""
-        self.bot.selected = self.one
-        self.advance("started")
-        screen = self.screen(pane_id="%7")
-        fields = screen.fields
-        moved = fields | {"history_size": "1", "cursor_x": "2", "cursor_y": "1"}
-        with (mock.patch.object(control, "_tmux", return_value=CLAUDE_EDITOR) as tmux,
+    def test_capture_tolerates_scrolling_only_with_stable_editor_fields(self):
+        """Transcript activity can advance between reads, but moving focus or a new pane requires a fresh capture."""
+        fields = self.screen(pane_id="%7", cursor_x="2", cursor_y="1").fields
+        moved = fields | {"history_size": "1", "session_activity": "100"}
+        with (mock.patch.object(control, "_tmux", return_value=CLAUDE_EDITOR),
               mock.patch.object(control, "pane_fields") as probe):
-            for change in ({"pane_id": "%8"}, {"pane_width": "80"}, {"pane_in_mode": "1"}):
+            for change in ({}, {"pane_id": "%8"}, {"pane_width": "80"}, {"pane_in_mode": "1"},
+                           {"cursor_flag": "1"}, {"cursor_x": "10"}, {"cursor_y": "2"}):
                 with self.subTest(change=change):
                     probe.side_effect = [fields, moved | change]
-                    self.handle("unsafe")
-                    self.assertIsNone(self.one.queued)
-                    self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
+                    screen, raw = control.capture(self.one, fields_to_match=control._EDITOR_FIELDS)
+                    self.assertEqual(raw, b"" if change else CLAUDE_EDITOR)
+                    self.assertEqual(screen is None, bool(change))
 
-            probe.side_effect = [fields, moved]
-            self.handle("follow-up")
-            self.assertEqual(self.one.queued.pane, screen.identity)
-            self.assertIn("Queued", self.requests("sendMessage")[-1]["text"])
-            self.advance("finished")
-            probe.side_effect = [moved, moved, moved, moved | {"history_size": "2"}]
-            self.drain()
-        self.assertNotIn("if-shell", [call.args[1][0] for call in tmux.call_args_list])
-        self.assertIn("pane changed", self.requests("editMessageText")[-1]["text"])
-
-    def test_stop_rechecks_queued_composer_and_original_pane(self):
-        """A draft or a replacement pane can appear while the agent is still working."""
+    def test_dialog_after_paste_withholds_enter_and_offers_the_screen(self):
+        """A permission redraw after paste forbids Enter, including when tmux catches it after the draft read."""
         self.bot.selected = self.one
-        for agent, marker, changed, reason in (("codex", "›", {}, "draft"),
-                                               ("mcode", "❯", {"pane_id": "%9"}, "replaced"),
-                                               ("agy", "›", {"pane_pid": "100"}, "replaced")):
-            self.one.origin = replace(self.one.origin, agent=agent)
-            self.advance("started")
-            self.api.reset_mock()
-            raw = marker if changed else marker + " local draft"
-            with (self.subTest(agent=agent), mock.patch.object(control, "send_text") as send,
-                  mock.patch.object(control, "capture", side_effect=[
-                      (self.screen(), marker.encode()), (self.screen(**changed), raw.encode()),
-                  ])):
-                self.handle("queued")
-                self.advance("finished")
-                self.drain()
-                send.assert_not_called()
-                edit, = self.requests("editMessageText")
-                self.assertIn(reason, edit["text"])
-                self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
+        self.advance("started")
+        screen = self.screen(pane_id="%7", cursor_x="2", cursor_y="2", cursor_flag="1")
+        draft_screen = self.screen(pane_id="%7", cursor_x="13", cursor_y="2", cursor_flag="1")
+        for last_moment in (False, True):
+            with self.subTest(last_moment=last_moment):
+                draft = self.draft_frame("follow-up", CLAUDE_BUSY)
+                frames = [(screen, CLAUDE_BUSY)] * 2 + [(draft_screen, draft if last_moment else CODEX_DIALOG)]
+                results = [b"", b"sent\n", b""] + ([b"changed\n"] if last_moment else [])
+                with (mock.patch.object(control, "capture", side_effect=frames),
+                      mock.patch.object(control, "_tmux", side_effect=results) as tmux):
+                    self.handle("follow-up")
+                self.assertEqual(tmux.call_count, len(results))
+                self.assertNotIn("send-keys", tmux.call_args_list[1].args[1][-2])
+                if last_moment:
+                    guard = tmux.call_args_list[-1].args[1]
+                    for key in ("pane_id", "cursor_x", "cursor_y", "cursor_flag"):
+                        self.assertIn("#{" + key + "}", guard[4])
+                    self.assertIn("send-keys -t %7 Enter", guard[-2])
+                    self.assertEqual(guard[-1], "display-message -p changed")
+                outcome = self.requests("sendMessage")[-1]
+                self.assertEqual(outcome["text"], control.UNSENT_DRAFT)
+                self.assertEqual(outcome["reply_markup"], SCREEN_KEYBOARD)
 
-    def test_colored_photo_reply_rechecks_the_entire_frame_before_paste(self):
-        """A color-only redraw must abort input, even with the same visible prompt."""
-        self.completion()
-        self.bot.selected = self.two
-        raw = "────\n\x1b[31m❯\x1b[m\n────".encode()
-        fields = self.screen(pane_id="%7").fields
-        with (mock.patch.object(control, "pane_fields", return_value=fields),
-              mock.patch.object(control, "_tmux", return_value=raw) as tmux):
-            self.press("screen", 11)
-            tmux.assert_called_with(self.one.origin, ("capture-pane", "-p", "-e", "-N", "-t", "%7"))
-            self.assertIn("Reply with text", self.assert_photo(raw))
-            self.assertIs(self.bot.receipts[71].entry, self.one)
-            tmux.reset_mock()
-            tmux.side_effect = [raw, b"", raw.replace(b"31m", b"32m"), b""]
-            self.api.return_value = {"result": {"message_id": 72}}
-            self.handle("follow-up", reply=71)
-            self.drain()
-            self.assertIn("pane changed", self.api.call_args.args[2]["text"])
-            self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
-                             ["capture-pane", "load-buffer", "capture-pane", "delete-buffer"])
+    def test_enter_requires_the_complete_pasted_draft_or_its_collapsed_marker(self):
+        """A partial redraw can settle, but an altered draft or a mismatched paste marker stays unsent."""
+        self.bot.selected = self.one
+        self.advance("started")
+        screen = self.screen(pane_id="%7", cursor_y="2")
+        value = "follow-up text\nsecond line"
+        for display, delivered in (("follow-\n  up text\n  second line", True),
+                                   ("[Pasted text #1 +1 lines]", True),
+                                   ("[Pasted text #1 +3 lines]", False),
+                                   ("follow-up text\n  different line", False)):
+            with self.subTest(display=display):
+                draft = CLAUDE_BUSY.replace("❯ ".encode(), ("❯ " + display).encode())
+                frames = [(screen, CLAUDE_BUSY)] * 2 + [(None, b""), (screen, CLAUDE_BUSY)]
+                frames += [(screen, draft), (screen, CLAUDE_BUSY)] if delivered else [(screen, draft)] * (control.EDITOR_READS - 2)
+                results = [b"", b"sent\n", b""] + ([b"sent\n"] if delivered else [])
+                with (mock.patch.object(control, "capture", side_effect=frames),
+                      mock.patch.object(control, "_tmux", side_effect=results) as tmux):
+                    self.handle(value)
+                self.assertEqual(tmux.call_count, len(results))
+                self.assertEqual(self.requests("sendMessage")[-1]["text"],
+                                 "Delivered." if delivered else control.UNSENT_DRAFT)
+
+    def test_an_ignored_enter_is_reported_instead_of_repeated(self):
+        """A CLI that is still starting can keep the text. A false "Delivered" hides it, a second Enter may approve."""
+        self.bot.selected = self.one
+        screen = self.screen(cursor_y="2")
+        draft = self.draft_frame("follow-up", CLAUDE_EDITOR)
+        frames = iter([(screen, CLAUDE_EDITOR)] * 2)
+        with (mock.patch.object(control, "capture", side_effect=lambda *_a, **_k: next(frames, (screen, draft))),
+              mock.patch.object(control, "SUBMIT_TIMEOUT", 0),
+              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b"", b"sent\n"]) as tmux):
+            self.handle("follow-up")
+        self.assertEqual(sum("send-keys" in str(call) for call in tmux.call_args_list), 1)
+        self.assertEqual(self.requests("sendMessage")[-1]["text"], control.UNSENT_DRAFT)
+        self.assertIsNot(self.one.turn, notify_service.Turn.BUSY)
+
+    def test_a_draft_is_recognized_in_the_layout_each_cli_draws(self):
+        """Layouts recorded from live CLIs. An unrecognized own draft would leave every longer reply unsent."""
+        rule, words, long = "─" * 30, "please check the calendar of that account", "word " * 60 + "end"
+        lines = "\n".join("line" for _ in range(20))
+        cases = (
+            ("claude", words, "❯\xa0please check the calendar\n  of that account"),
+            ("claude", lines, "❯\xa0[Pasted text #1 +19 lines]"),
+            ("claude", long, "❯\xa0[Pasted text #2]"),
+            ("codex", words, "› please check the calendar\n  of that account"),
+            ("codex", long, f"› [Pasted Content {len(long)} chars]"),
+            ("agy", words, "> please check the calendar\n  of that account"),
+            ("agy", lines, "> [Pasted text #1 +20 lines]"),
+            ("agy", long, f"> [Pasted text #1 {len(long)} chars]"),
+            ("mcode", words, "  ›  please check the calendar\n     of that account"),
+            ("mcode", long, f"  ›  [paste #1 {len(long)} chars]"),
+        )
+        for agent, value, draft in cases:
+            shown = draft.split("\n")
+            frame = "\n".join(["output", rule, *shown, rule, "  status"]).encode()
+            screen = self.screen(cursor_y=str(1 + len(shown)))
+            with self.subTest(agent=agent, draft=shown[0]):
+                self.assertTrue(control.pasted_draft(agent, screen, frame, value))
+                self.assertFalse(control.pasted_draft(agent, screen, frame, "other " + words))
+                dialog = frame.replace(b"  status", b"Do you want to proceed?")
+                self.assertFalse(control.pasted_draft(agent, screen, dialog, value))
+
+    def test_a_second_reply_is_not_blocked_by_the_hint_about_the_first(self):
+        """Claude writes its queue hint into the empty editor. The same words typed there are still a draft."""
+        rule = "─" * 40
+        frame = f"output\n{rule}\n❯\xa0Press up to edit queued messages\n{rule}\n  status".encode()
+        for cursor, refusal in (("2", ""), ("33", control.DRAFT)):
+            with self.subTest(cursor=cursor):
+                screen = self.screen(cursor_x=cursor, cursor_y="2")
+                self.assertEqual(control.input_refusal("claude", screen, frame, "next"), refusal)
+
+    def test_a_draft_that_fills_its_last_line_is_recognized(self):
+        """The terminal then puts the cursor on the row below, which must not leave the reply unsent."""
+        rule, value = "─" * 40, "x" * 38
+        frame = f"output\n{rule}\n› {value}\n\n{rule}\n  status".encode()
+        self.assertTrue(control.pasted_draft("codex", self.screen(cursor_x="2", cursor_y="3"), frame, value))
+        self.assertFalse(control.pasted_draft("codex", self.screen(cursor_x="2", cursor_y="4"), frame, value))
 
     def test_screen_document_only_outside_photo_limits(self):
         """The Bot API counts pixels and rejects extreme proportions in either orientation."""
@@ -1646,8 +1479,7 @@ class TelegramControlTests(unittest.TestCase):
         screen = self.screen(bracket_paste_flag="")
         self.completion()
         with (mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)),
-              mock.patch.object(control, "read_screen", return_value=screen),
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
+              mock.patch.object(control, "_tmux") as tmux):
             self.press("screen", 11)
             self.assertIn("(one line only).", self.assert_photo(CLAUDE_EDITOR))
             self.api.return_value = {"result": {"message_id": 72}}
@@ -1655,11 +1487,10 @@ class TelegramControlTests(unittest.TestCase):
                 with self.subTest(value=value):
                     self.handle(value, reply=71)
                     tmux.assert_not_called()
-                    self.assertIsNone(self.one.queued)
-            with mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)):
-                self.handle("$(echo literal); quoted", reply=71)
+        with self.editor_delivery("$(echo literal); quoted", screen, CLAUDE_EDITOR) as tmux:
+            self.handle("$(echo literal); quoted", reply=71)
         self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
-                         ["load-buffer", "if-shell", "delete-buffer"])
+                         ["load-buffer", "if-shell", "delete-buffer", "if-shell"])
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"$(echo literal); quoted")
         self.assertIs(self.one.turn, notify_service.Turn.BUSY)
 
@@ -1702,7 +1533,7 @@ class TelegramControlTests(unittest.TestCase):
                 worker.join(2)
         self.assertEqual(self.one.generation, 1)
         self.assertIs(self.one.turn, notify_service.Turn.WAITING)
-        with mock.patch.object(control, "send_text") as send:
+        with mock.patch.object(control, "paste_text") as send:
             self.handle("never use the selected pane", reply=88)
             send.assert_not_called()
 
@@ -1846,209 +1677,24 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0], [*prefix, *runtime.helper(bool(container)),
                                                          "notify", "codex-turn", self.one.codex_endpoint])
                 self.assertEqual(run.call_args.kwargs["input"], value.encode())
-                self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
+                self.assertEqual(self.reactions(), [(self.message_id, "👍")])
                 self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-                self.assertIsNone(self.one.queued)
-
-    def test_codex_hooks_queue_cancel_and_flush_once_at_stop(self):
-        """Only the surviving message may start a turn, even with duplicate Stop events."""
-        self.codex_session()
-        route = self.event_route()
-
-        def hook(event):
-            notify.notify_codex(json.dumps({"hook_event_name": event,
-                                            "transcript_path": route[notify_service.SOCKET_ENV] + ".jsonl"}))
-
-        replies = [mock.Mock(returncode=0, stdout=word) for word in (b"busy", b"busy tui", b"sent")]
-        with (mock.patch.dict(os.environ, route, clear=True),
-              mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control.subprocess, "run", side_effect=replies) as send):
-            hook("UserPromptSubmit")
-            self.handle("cancel me")
-            self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
-                             control.QUEUED_KEYBOARD)
-            self.press("cancel", 71)
-            hook("Stop")
-            self.drain()
-            send.assert_called_once()
-            self.assertEqual(send.call_args.kwargs["input"], b"cancel me")
-            self.assertIn("Cancelled", self.requests("editMessageText")[-1]["text"])
-            hook("UserPromptSubmit")
-            self.handle("follow-up")
-            self.assertIsNotNone(self.one.queued)
-            hook("Stop")
-            hook("Stop")
-            self.drain()
-            self.assertEqual([call.kwargs["input"] for call in send.call_args_list],
-                             [b"cancel me", b"follow-up", b"follow-up"])
-            self.assertEqual(send.call_args.args[0][-3:], [self.one.codex_endpoint, "--thread", "tui"])
-            capture.assert_not_called()
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎"), (103, "👀"), (103, "👍")])
-        self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
 
     def test_codex_refusals_never_fall_through_to_the_pane(self):
-        """A refused private turn must leave both the terminal editor and the queue untouched."""
+        """A refused private turn must leave the terminal editor untouched."""
         self.codex_session()
         self.completion()
-        for output, reason in ((b"dialog", control.DIALOG), (b"unavailable", control.UNAVAILABLE)):
+        for output, reason in ((b"dialog", control.DIALOG), (b"unavailable", control.CODEX_UNAVAILABLE)):
             with (self.subTest(output=output),
                   mock.patch.object(control.subprocess, "run", return_value=mock.Mock(
                       returncode=0, stdout=output)) as run,
                   mock.patch.object(control, "_tmux") as tmux):
                 self.handle("refuse this")
-                self.drain()
                 run.assert_called_once()
                 tmux.assert_not_called()
-                self.assertIn(reason, self.requests("editMessageText")[-1]["text"])
+                self.assertIn(reason, self.requests("sendMessage")[-1]["text"])
                 self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
                 self.assertIs(self.one.turn, notify_service.Turn.WAITING)
-                self.assertIsNone(self.one.queued)
-
-    def test_codex_busy_race_preserves_cancel_and_fast_stop(self):
-        """Hooks can arrive while the command is running and its reply must not rewind them."""
-        self.codex_session()
-        self.completion()
-
-        outcomes = iter(("busy", "sent"))
-
-        def deliver(*_args):
-            result = next(outcomes)
-            self.advance("started")
-            if result == "sent":
-                self.advance("finished")
-            return result
-
-        with mock.patch.object(control, "_codex_turn", side_effect=deliver) as send:
-            self.handle("next")
-            edit, = self.requests("editMessageText")
-            self.assertEqual(edit["reply_markup"], control.QUEUED_KEYBOARD)
-            self.assertIsNotNone(self.one.queued)
-            self.advance("finished")
-            self.drain()
-        self.assertEqual(send.call_count, 2)
-        self.assertIs(self.one.turn, notify_service.Turn.WAITING)
-        self.assertIsNone(self.one.queued)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
-
-    def test_codex_text_sent_just_after_stop_waits_for_the_thread_to_settle(self):
-        """Codex can report active briefly after Stop; with no later Stop the text must still go out once."""
-        self.codex_session()
-        self.completion()
-        with mock.patch.object(control, "_codex_turn", side_effect=["busy", "busy", "sent"]) as send:
-            self.handle("follow-up")
-            self.assertIsNotNone(self.one.queued)
-            self.drain()
-        self.assertEqual(send.call_count, 3)
-        self.assertIsNone(self.one.queued)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
-
-    def test_codex_recheck_delayed_past_its_deadline_still_probes_once(self):
-        """No later Stop may follow; a busy worker must not strand text that Codex would now accept."""
-        self.codex_session()
-        self.completion()
-        with (mock.patch.object(control, "CODEX_RECHECK", 0),
-              mock.patch.object(control, "_codex_turn", side_effect=["busy", "sent"]) as send):
-            self.handle("follow-up")
-            self.drain()
-        self.assertEqual(send.call_count, 2)
-        self.assertIsNone(self.one.queued)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
-
-    def test_codex_cancel_during_a_probe_is_not_lost_to_a_busy_answer(self):
-        """A tap on Cancel while the server is being asked must win unless the turn already started."""
-        self.codex_session()
-        self.advance("started")
-        with mock.patch.object(control, "_codex_turn", return_value="busy") as send:
-            self.handle("old")
-            message_id = self.one.queued.message_id
-            self.assertTrue(message_id)
-
-            def cancel_while_probing(*_args):
-                self.press("cancel", message_id)
-                return "busy"
-
-            send.side_effect = cancel_while_probing
-            self.advance("finished")
-            self.drain()
-        self.assertIsNone(self.one.queued)
-        self.assertNotIn("This queued message is no longer available.",
-                         [body["text"] for body in self.requests("sendMessage")])
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
-
-    def test_codex_stop_during_a_busy_probe_keeps_the_text_for_a_recheck(self):
-        """A Stop that lands while Codex still answers active must not discard the queued text."""
-        self.codex_session()
-        self.advance("started")
-
-        answers = iter(("busy", "sent"))
-
-        def stop_during_the_first_probe(*_args):
-            if send.call_count == 2:
-                self.advance("finished")
-            return next(answers)
-
-        with mock.patch.object(control, "_codex_turn", return_value="busy") as send:
-            self.handle("follow-up")
-            self.assertIsNotNone(self.one.queued)
-            send.side_effect = stop_during_the_first_probe
-            self.advance("finished")
-            self.drain()
-        self.assertEqual(send.call_count, 3)
-        self.assertIsNone(self.one.queued)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
-
-    def test_codex_stop_during_the_first_probe_still_offers_cancel(self):
-        """Text kept for a post-Stop recheck can wait; it must stay withdrawable while it does."""
-        self.codex_session()
-        self.completion()
-
-        def stop_while_probing(*_args):
-            self.advance("finished")
-            return "busy"
-
-        with mock.patch.object(control, "_codex_turn", side_effect=stop_while_probing):
-            self.handle("follow-up")
-        self.assertIsNotNone(self.one.queued)
-        self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
-                         control.QUEUED_KEYBOARD)
-
-    def test_codex_turn_started_and_finished_during_a_probe_supersedes_the_text(self):
-        """Only a lone Stop during the probe may keep text; a whole newer turn makes it stale."""
-        self.codex_session()
-        self.completion()
-
-        def local_turn_while_probing(*_args):
-            self.advance("started")
-            self.advance("finished")
-            return "busy"
-
-        with mock.patch.object(control, "_codex_turn", side_effect=local_turn_while_probing):
-            self.handle("old")
-            self.drain()
-        self.assertIsNone(self.one.queued)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
-
-    def test_codex_new_local_turn_during_stop_delivery_discards_the_old_text(self):
-        """A busy reply after a new local turn must never resurrect the previous turn's queue."""
-        self.codex_session()
-        self.advance("started")
-
-        def deliver(*_args):
-            self.advance("started")
-            return "busy"
-
-        with mock.patch.object(control, "_codex_turn", return_value="busy") as send:
-            self.handle("old")
-            self.assertIsNotNone(self.one.queued)
-            send.side_effect = deliver
-            self.advance("finished")
-            self.drain()
-            self.assertIsNone(self.one.queued)
-            self.advance("finished")
-            self.drain()
-        self.assertEqual(send.call_count, 2)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
-        self.assertIn("A newer local turn started.", self.requests("editMessageText")[-1]["text"])
 
     def test_codex_workspace_exec_failure_leaves_delivery_unconfirmed_without_retry(self):
         """Podman can return 125 after turn/start, so a failed exec cannot prove non-delivery."""
@@ -2057,29 +1703,22 @@ class TelegramControlTests(unittest.TestCase):
         with mock.patch.object(control.subprocess, "run", return_value=mock.Mock(returncode=125, stdout=b"")) as run:
             self.handle("once")
             self.advance("finished")
-            self.drain()
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0][:5], ["/podman", "--remote=false", "exec", "-i", "box-id"])
-        self.assertEqual(self.requests("editMessageText")[-1]["text"], control.UNCONFIRMED)
-        self.assertIsNone(self.one.queued)
+        self.assertEqual(self.requests("sendMessage")[-1]["text"], control.UNCONFIRMED)
 
     def test_codex_new_text_rechecks_the_server_after_an_unconfirmed_turn_without_stop(self):
         """A lost reply must neither block later text on a missing Stop nor retry the original message."""
         self.codex_session()
         self.completion()
-        with mock.patch.object(control, "_codex_turn", side_effect=[None, "sent", "busy", "sent"]) as send:
+        with mock.patch.object(control, "_codex_turn", side_effect=[None, "sent", "sent"]) as send:
             self.handle("uncertain")
-            self.assertEqual(self.requests("editMessageText")[-1]["text"], control.UNCONFIRMED)
+            self.assertEqual(self.requests("sendMessage")[-1]["text"], control.UNCONFIRMED)
+            self.assertEqual(self.reactions(), [])
             self.handle("fresh")
-            self.assertEqual(self.requests("editMessageText")[-1]["text"], "Delivered.")
+            self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
             self.handle("later")
-            self.assertEqual(self.one.queued.value, "later")
-            self.assertEqual(self.requests("editMessageText")[-1]["reply_markup"],
-                             control.QUEUED_KEYBOARD)
-            self.advance("finished")
-            self.drain()
-        self.assertEqual([call.args[2].value for call in send.call_args_list], ["uncertain", "fresh", "later", "later"])
-        self.assertIsNone(self.one.queued)
+        self.assertEqual([call.args[2] for call in send.call_args_list], ["uncertain", "fresh", "later"])
         self.assertEqual(self.reactions()[-1], (103, "👍"))
 
     def test_codex_command_timeout_does_not_retry_or_claim_non_delivery(self):
@@ -2088,14 +1727,11 @@ class TelegramControlTests(unittest.TestCase):
         self.advance("started")
         with mock.patch.object(control.subprocess, "run", side_effect=subprocess.TimeoutExpired("podman", 5)) as run:
             self.handle("once")
-            self.drain()
             self.assertIs(self.one.turn, notify_service.Turn.BUSY)
             self.advance("finished")
-            self.drain()
             run.assert_called_once()
-        edit, = self.requests("editMessageText")
-        self.assertIn("unconfirmed", edit["text"])
-        self.assertNotIn("Not delivered", edit["text"])
+        outcome, = self.requests("sendMessage")
+        self.assertEqual(outcome["text"], control.UNCONFIRMED)
 
     def test_provider_remote_sessions_keep_screens_without_text(self):
         """A phone turn may have no terminal activity for the completion guard to detect."""
@@ -2104,7 +1740,7 @@ class TelegramControlTests(unittest.TestCase):
         screen = self.screen()
         with (mock.patch.object(control, "pane_fields", return_value=screen.fields) as fields,
               mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)),
-              mock.patch.object(control, "send_text") as send):
+              mock.patch.object(control, "paste_text") as send):
             self.service.notice_receipt(self.one, "finished", 0)(11)
             fields.assert_not_called()
             self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
@@ -2117,17 +1753,6 @@ class TelegramControlTests(unittest.TestCase):
                 self.handle("text", reply=target)
                 self.assertEqual(self.api.call_args.args[2]["text"], control.PROVIDER_REMOTE)
             send.assert_not_called()
-
-    def test_local_screen_change_blocks_the_paste_commit(self):
-        """Local activity after viewing a screen blocks the paste even with identical visible text."""
-        screen = self.screen()
-        changed = self.screen(session_activity="12")
-        commit = mock.Mock()
-        with (mock.patch.object(control, "_tmux", return_value=b"") as tmux,
-              mock.patch.object(control, "read_screen", return_value=changed)):
-            self.assertFalse(control.send_text(self.one, screen, "text", commit=commit))
-        self.assertEqual([call.args[1][0] for call in tmux.call_args_list], ["load-buffer", "delete-buffer"])
-        commit.assert_not_called()
 
     def send_notices(self):
         sender = Thread(target=self.service.send_events, daemon=True)
@@ -2419,10 +2044,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.assertIs(self.one.turn, turn)
                 self.assertEqual(self.one.generation, generation)
                 self.assertIsNone(self.one.dialog_picture)
-                if turn is busy:
-                    self.handle("follow-up")
-                    self.assertEqual(self.one.queued.value, "follow-up")
-                    tmux.assert_called_once()
+                tmux.assert_called_once()
 
     def test_a_turn_that_ends_during_the_redraw_keeps_its_picture_open_for_replies(self):
         """A quick command finishes before the picture is back, and that picture is the one the owner answers."""
@@ -2444,7 +2066,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.press_key("Enter", 71)
             self.assertIn("Reply with text", self.requests("editMessageMedia")[-1]["media"]["caption"])
             clock.return_value = 101
-            with mock.patch.object(control, "send_text", return_value=True) as send:
+            with mock.patch.object(control, "paste_text", return_value=True) as send:
                 self.handle("follow-up", reply=71)
         send.assert_called_once()
 
@@ -2509,42 +2131,23 @@ class TelegramControlTests(unittest.TestCase):
             self.assertFalse(notify_service.submit(event_route, "codex", notify_service.LOCAL_PERMISSION, ""))
         self.assertTrue(self.service.deliveries.empty())
 
-    def test_uncapturable_dialog_falls_back_without_discarding_queued_text(self):
-        """A missing picture leaves the dialog unconfirmed so queued text is still delivered at Stop."""
+    def test_uncapturable_dialog_falls_back_without_inventing_a_dialog_state(self):
+        """An unverified picture still reports the permission request and leaves the generation intact."""
         self.one.origin = replace(self.one.origin, agent="codex")
-        self.bot.selected = self.one
         route = self.event_route()
         self.advance("started")
         generation = self.one.generation
-        screen = self.screen(pane_id="%7")
-        with (mock.patch.object(control, "capture", return_value=(screen, CODEX_BUSY)) as capture,
-              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
-            self.handle("follow-up")
-            queued = self.one.queued
-            self.assertEqual(queued.value, "follow-up")
-            self.assertTrue(notify_service.submit(route, "codex", notify_service.LOCAL_PERMISSION, "make check"))
-            capture.return_value = None, b""
-            with (mock.patch.object(notify_service, "time", mock.Mock(monotonic=mock.Mock(side_effect=[0, 1, 6]))),
-                  mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as fallback):
-                self.send_notices()
-            fallback.assert_called_once()
-            self.assertIn("make check", fallback.call_args.args[2]["text"])
-            self.assertEqual(fallback.call_args.args[2]["reply_markup"], SCREEN_KEYBOARD)
-            self.assertFalse(self.requests("sendPhoto"))
-            self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-            self.assertEqual(self.one.generation, generation)
-            self.assertIs(self.one.queued, queued)
-            tmux.assert_not_called()
-
-            capture.return_value = screen, "›".encode()
-            self.assertTrue(notify_service.submit(route, "codex", "finished", ""))
-            self.drain()
-        self.assertEqual([call.args[1][0] for call in tmux.call_args_list],
-                         ["load-buffer", "if-shell", "delete-buffer"])
-        self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"follow-up")
-        self.assertIn("send-keys -t %7 Enter", tmux.call_args_list[1].args[1][-2])
-        self.assertIsNone(self.one.queued)
-        self.assertEqual(self.reactions(), [(self.message_id, "👀"), (self.message_id, "👍")])
+        self.assertTrue(notify_service.submit(route, "codex", notify_service.LOCAL_PERMISSION, "make check"))
+        with (mock.patch.object(control, "capture", return_value=(None, b"")),
+              mock.patch.object(notify_service, "time", mock.Mock(monotonic=mock.Mock(side_effect=[0, 1, 6]))),
+              mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as fallback):
+            self.send_notices()
+        fallback.assert_called_once()
+        self.assertIn("make check", fallback.call_args.args[2]["text"])
+        self.assertEqual(fallback.call_args.args[2]["reply_markup"], SCREEN_KEYBOARD)
+        self.assertFalse(self.requests("sendPhoto"))
+        self.assertIs(self.one.turn, notify_service.Turn.BUSY)
+        self.assertEqual(self.one.generation, generation)
 
     def test_copy_mode_and_locked_panes_still_send_the_dialog_picture(self):
         """A visible dialog remains reportable even when its pane rejects keys."""
@@ -2669,49 +2272,22 @@ class TelegramControlTests(unittest.TestCase):
                 if watcher:
                     watcher.join(2)
 
-    def test_text_after_an_interrupted_turn_does_not_wait_for_a_stop_that_never_comes(self):
-        """Claude reports neither a refusal nor Esc, so only the still, idle pane shows that nothing will flush a queue."""
-        self.bot.selected = self.one
-        for event in ("started", "permission"):
-            for frames, queued in (([CLAUDE_EDITOR] * 3, False), ([CLAUDE_BUSY] * 3, True),
-                                   ([b"* 1\n" * 4 + CLAUDE_EDITOR, b"* 2\n" * 4 + CLAUDE_EDITOR] * 3, True)):
-                screen = self.screen(pane_height="7")
-                with (self.subTest(event=event, queued=queued),
-                      mock.patch.object(control.Bot, "idle_picture", staticmethod(self.idle_picture)),
-                      mock.patch.object(control, "capture", side_effect=[(screen, frame) for frame in frames]),
-                      mock.patch.object(control, "send_text", return_value=True) as send):
-                    self.api.reset_mock()
-                    self.one.queued = None
-                    self.advance("started")
-                    if event == "permission":
-                        self.advance(event)
-                    self.handle("follow-up")
-                    self.assertEqual(bool(self.one.queued), queued)
-                    self.assertEqual(send.called, not queued)
-
-    def test_escape_releases_the_text_queued_behind_the_interrupted_turn(self):
-        """Interrupting a turn from the phone is how the owner lets the queued text go first."""
+    def test_two_quick_replies_reach_the_interrupted_pane_in_order(self):
+        """An Esc without a Stop cannot delay or reorder two messages to a usable editor."""
         self.bot.selected = self.one
         self.advance("started")
-        screen = self.screen(pane_id="%7", pane_height="4", pane_width="80")
-        with (mock.patch.object(control, "capture", return_value=(screen, CLAUDE_BUSY)) as capture,
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux,
-              mock.patch.object(control, "send_text", return_value=True) as send):
-            self.handle("follow-up")
-            ack, = self.requests("sendMessage")
-            self.assertEqual(ack["reply_markup"], control.QUEUED_KEYBOARD)
-            self.api.return_value = {"result": {"message_id": 72}}
-            self.press("screen", 71)
-
-            def interrupt(*_args):
-                capture.return_value = screen, CLAUDE_EDITOR
-                return b"sent\n"
-
-            tmux.side_effect = interrupt
-            self.press_key("Escape", 72)
-            self.drain()
-        send.assert_called_once()
-        self.assertEqual(send.call_args.args[2], "follow-up")
+        screen = self.screen()
+        frames = [(screen, raw) for value in ("first", "second")
+                  for raw in (CLAUDE_EDITOR, CLAUDE_EDITOR, self.draft_frame(value, CLAUDE_EDITOR), CLAUDE_EDITOR)]
+        with (mock.patch.object(control, "capture", side_effect=frames),
+              mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b"", b"sent\n"] * 2) as tmux):
+            for update in (self.update("first"), self.update("second")):
+                self.bot.handle(update, started=0)
+        writes = [call.kwargs["data"] for call in tmux.call_args_list if "data" in call.kwargs]
+        self.assertEqual(writes, [b"first", b"second"])
+        actions = [call.args[1][0] for call in tmux.call_args_list]
+        self.assertEqual(actions, ["load-buffer", "if-shell", "delete-buffer", "if-shell"] * 2)
+        self.assertEqual(self.reactions(), [(101, "👍"), (102, "👍")])
 
     def test_escape_interrupts_a_working_pane_that_never_holds_still(self):
         """New output between the picture and the tap must not block it, but a new dialog still needs a look."""
@@ -2737,6 +2313,7 @@ class TelegramControlTests(unittest.TestCase):
               mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
             self.advance("started")
             self.show()
+            self.advance("finished")
             self.advance("started")
             capture.return_value = screen, b"new turn\n" + CLAUDE_BUSY
             self.press_key("Escape", 71)
@@ -3012,7 +2589,7 @@ class TelegramControlTests(unittest.TestCase):
         self.advance("terminal-input")
         self.one.origin = replace(self.one.origin, agent="claude")
         with (mock.patch.object(control, "capture", return_value=(self.screen(), b"Form field")),
-              mock.patch.object(control, "send_text") as send):
+              mock.patch.object(control, "paste_text") as send):
             self.handle("answer without a reply")
         self.assertIn("reply to the picture", self.requests("sendMessage")[-1]["text"])
         self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
@@ -3028,9 +2605,12 @@ class TelegramControlTests(unittest.TestCase):
             "while not os.path.exists(sys.argv[1]+'.redraw'): time.sleep(.02)\n"
             "os.write(1,'\\r\\x1b[2KUPDATED\\r\\n────\\r\\n❯ \\r\\n────'.encode())\n"
             "data=b''\n"
-            "while not data.endswith(b'\\r'): data += os.read(0,64)\n"
+            "while not data.endswith(b'\\x1b[201~'): data += os.read(0,64)\n"
+            "draft = data[6:-6].replace(b'\\n', b'\\r\\n  ')\n"
+            "os.write(1,b'\\x1b[1A\\r'+ '❯ '.encode()+draft+b'\\r\\n'+ '────'.encode())\n"
+            "data += os.read(0,1)\n"
             "open(sys.argv[1],'wb').write(data)\n"
-            "os.write(1,b'\\r\\nRECEIVED'); time.sleep(30)\n"
+            "os.write(1,b'\\x1b[2J\\x1b[HRECEIVED'); time.sleep(30)\n"
         )
         for desktop in (False, True):
             with self.subTest(desktop=desktop), TemporaryDirectory() as tmp:
@@ -3066,7 +2646,7 @@ class TelegramControlTests(unittest.TestCase):
                         while int(control._tmux(self.one.origin, activity)) == previous:
                             self.assertLess(time.monotonic(), deadline, "tmux did not record the repaint")
                             time.sleep(0.04)
-                        self.assertEqual(control.read_screen(self.one), screen)
+                        self.assertEqual(control.capture(self.one)[0], screen)
 
                         (root / "input.redraw").touch()
                         refreshed = self.wait_screen(b"UPDATED")
@@ -3080,7 +2660,8 @@ class TelegramControlTests(unittest.TestCase):
                         else:
                             value += "\nsecond line"
                         self.api.return_value = {"result": {"message_id": 73}}
-                        self.handle(value, reply=72)
+                        with mock.patch.object(control, "EDITOR_PAUSE", 0.05):
+                            self.handle(value, reply=72)
                         self.assertEqual(self.api.call_args.args[2]["text"], "Delivered.")
                         self.wait_screen(b"RECEIVED")
                         self.assertEqual(output.read_bytes(), b"\x1b[200~" + value.encode() + b"\x1b[201~\r")

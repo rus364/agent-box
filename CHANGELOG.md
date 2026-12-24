@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Send Telegram replies during a turn.** Claude, Codex and MiniMax receive
+  follow-ups during the running turn. Antigravity receives them in its own queue.
+  The bot reports delivery, refusal or an unconfirmed send. If it cannot verify
+  a pasted draft before pressing Enter, tap **Screen** to check the editor.
+  [Telegram session control](docs/integrations/telegram.md#session-control)
 - **Connect to chosen personal browser profiles without a click.** Enable
   **Connect without confirmation** globally or for one project. It starts off
   and requires no extra setup. Use **Profiles** to limit which signed-in profiles

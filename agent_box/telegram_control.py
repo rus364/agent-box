@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from functools import partial
-import hashlib
 from html import escape, unescape
 from pathlib import Path
 import re
@@ -35,14 +33,15 @@ HELP = (
     "Refresh for the live pane, and Menu to switch sessions. If the pane changed, review it before retrying. "
     "Reply to a dialog picture to fill its text field, then tap Enter. "
     "Tap Tab first if the dialog offers it for editing. Esc can interrupt a turn.\n\n"
-    "Send text to the selected session or reply to its latest notice. A busy session queues one message "
-    "with a Cancel button. Freehand needs an idle pane and has no permission requests."
+    "Send text to the selected session or reply to its latest notice. Text goes straight to the session, "
+    "even during a turn. Freehand needs an idle pane. Provider Remote Control sessions use their app for text."
 )
 NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
 UNAVAILABLE = "That session is unavailable. Use /menu."
 OFFLINE = "The bot was offline. Please resend your commands and replies or tap the buttons again."
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
 DIALOG = "A dialog is open. Use its picture buttons or reply to the picture with text. Tap Screen to see it."
+DIALOG_PENDING = "The session is checking for an open dialog. Tap Screen to check."
 ACTIVE_TURN = "The terminal shows an active turn. Wait for it to finish, then tap Screen to check."
 DRAFT = "The input contains a local draft. Clear it first."
 PANE_CHANGED = "The pane changed. Tap Screen to check."
@@ -51,12 +50,13 @@ PANE_LOCKED = "The terminal is in copy mode or locked. Leave copy mode or unlock
 PICTURE_GONE = "This picture is unavailable. Open /menu for a new one."
 PASTE_CHANGED = "The screen changed. Review it and resend your reply."
 PASTE_DIALOG_CLOSED = "The dialog closed. Nothing was sent. "
-CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
 UNSURE = "Cannot verify an empty input field. Tap Screen to check."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
+CODEX_UNAVAILABLE = "Cannot verify one available Codex conversation. Tap Screen to check."
 TURN_CHANGED = "The turn changed. Please resend."
 USAGE_FAILED = "Could not read the limits. Run agent-box usage all on the host."
 UNCONFIRMED = "Input unconfirmed. Tap Screen to check before retrying."
+UNSENT_DRAFT = "Your text may be left unsent in the editor. Tap Screen to check it, then Enter to send."
 
 
 # Numeric formats can be reused in tmux's final guard without parsing TUI content.
@@ -65,12 +65,13 @@ _PANE_FIELDS = (PANE_MARKER, "pid", "session_id", "window_id", "pane_id", "pane_
 _FORMATS = (
     *_PANE_FIELDS, "session_activity", "session_attached", "session_windows", "window_panes",
     "pane_dead", "pane_in_mode", "pane_input_off", "bracket_paste_flag",
-    "cursor_x", "cursor_y", "pane_width", "pane_height", "history_size", "alternate_on",
+    "cursor_x", "cursor_y", "cursor_flag", "pane_width", "pane_height", "history_size", "alternate_on",
 )
 _FORMAT = "|".join("#{" + name + "}" for name in _FORMATS)
-# Output may move while queueing. Delivery still needs every tmux field to match.
-_QUEUE_FIELDS = (*_PANE_FIELDS, "pane_width", "pane_height", "alternate_on",
-                 "pane_in_mode", "pane_input_off", "bracket_paste_flag")
+# Transcript output can scroll without moving focus. Both writes pin the cursor
+# and paste mode as well as the pane so a redraw into a dialog inhibits input.
+_EDITOR_FIELDS = tuple(name for name in _FORMATS
+                       if name not in {"session_activity", "session_attached", "history_size"})
 _FIELDS = re.compile(
     r"[0-9a-f]{64}:[0-9]+:[0-9]+\|[0-9]+\|\$[0-9]+\|@[0-9]+\|%[0-9]+"
     # tmux 3.6 leaves this format empty. Every other field must still verify.
@@ -82,13 +83,11 @@ def _box_exec(origin, command, *, stdin):
     return [origin.executable, "--remote=false", "exec", *(["-i"] if stdin else []), origin.container, *command]
 
 
-def _codex_turn(origin, endpoint, pending):
+def _codex_turn(origin, endpoint, value):
     from .remote_control import TURN_TIMEOUT
     from .runtime import helper
 
     command = [*helper(bool(origin.container)), "notify", "codex-turn", endpoint]
-    if pending.thread_id is not None:
-        command.extend(["--thread", pending.thread_id])
     env = None
     if origin.container:
         if not origin.executable:
@@ -96,24 +95,18 @@ def _codex_turn(origin, endpoint, pending):
         command = _box_exec(origin, command, stdin=True)
         env = host_podman.local_environment()
     try:
-        result = subprocess.run(command, input=pending.value.encode("utf-8"), capture_output=True,
+        result = subprocess.run(command, input=value.encode("utf-8"), capture_output=True,
                                 timeout=TURN_TIMEOUT + 2, env=env)
     except (FileNotFoundError, PermissionError, ValueError):
         return "unavailable"
     except (OSError, subprocess.SubprocessError):
         return None
     # Even Podman status 125 can follow a successful exec. Only a complete
-    # helper reply can confirm that the turn did or did not start.
+    # helper reply can confirm whether the server took the text.
     if result.returncode:
         return None
     word = result.stdout.strip()
-    if match := re.fullmatch(rb"busy ([!-~]+)", word):
-        thread_id = match[1].decode("ascii")
-        if pending.thread_id is not None and pending.thread_id != thread_id:
-            return "unavailable"
-        pending.thread_id = thread_id
-        return "busy"
-    return word.decode("ascii") if word in (b"sent", b"busy", b"dialog", b"unavailable") else None
+    return word.decode("ascii") if word in (b"sent", b"dialog", b"unavailable") else None
 
 
 def _tmux(origin, args, *, data=None):
@@ -157,7 +150,6 @@ def pane_identity(fields):
 @dataclass(frozen=True)
 class Screen:
     fields: dict = field(repr=False)
-    digest: bytes = field(repr=False)
 
     @property
     def accepts_keys(self):
@@ -180,25 +172,13 @@ class Screen:
         return self.fields["pane_width"], self.fields["pane_height"]
 
 
-@dataclass
-class PendingText:
-    source_id: int
-    chat: int
-    value: str = field(repr=False)
-    pane: tuple | None = field(repr=False)
-    message_id: int | None = None
-    reason: str = ""
-    thread_id: str | None = None
-    # Set by Cancel while a Codex probe holds the text outside the queue.
-    cancelled: bool = False
-
-
 _PROMPTS = {"claude": "❯", "codex": "›", "mcode": "❯›>", "agy": "❯›>"}
 _RULE = re.compile(r"\s*[─━]{3,}\s*")
 _AGY_LOWER_RULE = re.compile(r"\s*[─━]{3,}(?:\s+ctx \d+%\s+[─━]{2,})?\s*")
 _AGY_TASK = re.compile(r"\s*\S \[\d\d:\d\d:\d\d\] .*")
 _AGY_BUSY_FOOTER = re.compile(r"^\s*esc to cancel\b", re.I)
 _MENU_FOOTER = re.compile(r"enter (?:to )?(?:select|confirm|submit)|esc to (?:cancel|go back)", re.I)
+_CLAUDE_QUEUE_HINT = re.compile(r"❯\sPress up to edit queued messages\s*")
 _ACTIVE_TURN = re.compile(r"\besc(?:ape)?\s+to\s+(?:interrupt|stop)\b|^\s*[✢✳✶✻✽]\s+.+…", re.I | re.M)
 _MENU = re.compile(
     r"^\s*(?:[❯›>]\s*)?\d+[.)]\s+(?:yes|no|allow|deny)\b|^\s*[❯›>]\s*\d+[.)]\s+"
@@ -242,7 +222,7 @@ def _freehand_refusal(screen, lines):
     return ""
 
 
-def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=False):
+def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=False, editor_row=None):
     """A prompt in the transcript is insufficient evidence of an empty composer."""
     if not screen or (not for_keys and not screen.accepts_text):
         return "The pane is unavailable, changing or not accepting input."
@@ -250,6 +230,8 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=Fal
         return "This pane accepts only one line."
     visible = visible_text(raw).rstrip().split("\n")
     if agent == "freehand":
+        if editor_row is not None and editor_row != len(visible) - 3:
+            return UNSURE
         return _freehand_refusal(screen, visible)
     # Faint or grey text in a composer is a placeholder, not a draft: Codex dims
     # "Ask Codex to do anything", Antigravity and MiniMax draw theirs in grey.
@@ -303,13 +285,17 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=Fal
             area = area[1:]
     if _MENU.search("\n".join(area)):
         return DIALOG
-    if row is None:
+    if row is None or (editor_row is not None and row != editor_row):
         return UNSURE
     if busy_footer and visible[row].strip() != ">":
         return DRAFT
     # The status can be dimmed above the editor (Codex) or below it (Claude).
     if require_idle and (busy_footer or _ACTIVE_TURN.search("\n".join(visible[max(0, row - 3):]))):
         return ACTIVE_TURN
+    # Claude hints at its own queue inside the empty editor. After typed text the cursor is at its end.
+    if (agent == "claude" and _CLAUDE_QUEUE_HINT.fullmatch(visible[row])
+            and (int(screen.fields["cursor_x"]), int(screen.fields["cursor_y"])) == (2, row)):
+        lines[row] = lines[row][:1]
     # The last line of a multiline draft can itself be a bare prompt marker.
     if lines[row].lstrip()[1:].strip() or (upper is not None and any(lines[upper + 1:row])):
         return DRAFT
@@ -337,7 +323,7 @@ def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=Fal
     return ""
 
 
-def capture(entry, *, for_queue=False):
+def capture(entry, *, fields_to_match=_FORMATS):
     fields = pane_fields(entry)
     if not fields or int(fields["pane_width"]) * int(fields["pane_height"]) > 100_000:
         return None, b""
@@ -345,9 +331,73 @@ def capture(entry, *, for_queue=False):
     raw = _tmux(entry.origin, ("capture-pane", "-p", "-e", "-N", "-t", fields["pane_id"]))
     if raw is not None:
         after = pane_fields(entry)
-        if after == fields or (for_queue and after and all(after[key] == fields[key] for key in _QUEUE_FIELDS)):
-            return Screen(fields, hashlib.sha256(raw).digest()), raw
+        if after and all(after[key] == fields[key] for key in fields_to_match):
+            return Screen(after), raw
     return None, b""
+
+
+EDITOR_READS = 5
+EDITOR_PAUSE = 0.05
+SUBMIT_TIMEOUT = 1.5
+
+
+def editor_frames(entry):
+    for attempt in range(EDITOR_READS):
+        if attempt:
+            time.sleep(EDITOR_PAUSE)
+        screen, raw = capture(entry, fields_to_match=_EDITOR_FIELDS)
+        if screen:
+            yield screen, raw
+
+
+# Long pastes are folded: "[Pasted text #1 +2 lines]", "[Pasted text #2]" (Claude),
+# "[Pasted Content 1446 chars]" (Codex), "[paste #1 1446 chars]" (MiniMax, Antigravity alike).
+_FOLDED = re.compile(r"\[paste(?:d (?:text|content))?(?: #\d+)?(?: \+?(\d+) (chars|lines?))?\]", re.I)
+
+
+def _folded(shown, value):
+    match = _FOLDED.fullmatch(shown.strip())
+    breaks = value.count("\n")
+    if not match or not match[1]:
+        # Claude gives no size for one long line, and never folds a short one.
+        return bool(match) and not breaks and len(value) > 200
+    sizes = (len(value), len(value.encode("utf-16-le")) // 2) if match[2] == "chars" else (breaks, breaks + 1)
+    return int(match[1]) in sizes
+
+
+def pasted_draft(agent, screen, raw, value):
+    """Verify the whole draft inside the composer, excluding it from the dialog scan."""
+    visible = visible_text(raw).split("\n")
+    rows = raw.split(b"\n")
+    prompt = "›" if agent == "freehand" else _PROMPTS[agent]
+    marker = re.compile(("" if agent == "claude" else r" *") + rf"[{prompt}](?=\s)")
+    # Each CLI wraps at words or characters in its own way, so only whitespace may differ.
+    expected = "".join(unicodedata.normalize("NFC", value).split())
+    cursor = int(screen.fields["cursor_y"])
+    for row, line in enumerate(visible):
+        match = marker.match(line)
+        if not match:
+            continue
+        shown, end = "".join(line[match.end():].split()), row + 1
+        if not _folded(line[match.end():], value):
+            while shown != expected and end < len(visible) and not visible[end][:2].strip() and expected.startswith(shown):
+                shown += "".join(visible[end].split())
+                end += 1
+            if shown != expected:
+                continue
+        # Codex moves the cursor to an extra blank row after a full last line.
+        while end <= cursor and end < len(visible) and not visible[end].strip():
+            end += 1
+        if agent != "claude" and not row <= cursor < end:
+            continue
+        prefix = match[0] + " "
+        if agent == "freehand":
+            prefix += "Ask anything · / commands · @ files"
+        blank = b"\n".join([*rows[:row], prefix.encode(), *rows[end:]])
+        editor = replace(screen, fields=screen.fields | {"cursor_x": str(match.end() + 1), "cursor_y": str(row)})
+        if not input_refusal(agent, editor, blank, value, editor_row=row):
+            return True
+    return False
 
 
 _KEY_ROWS = (
@@ -376,8 +426,6 @@ _STATUS_ROW = re.compile(r"\d{1,2}:\d{2}|[│|·].*[│|·]")
 PAGE_KEYS = (("PgUp", "PPage"), ("PgDn", "NPage"))
 REFRESH_BUTTON = ("🔄 Refresh", "refresh")
 MENU_BUTTON = ("☰ Menu", "menu")
-QUEUED_KEYBOARD = {"inline_keyboard": [[{"text": label, "callback_data": data}
-                                        for label, data in (("Cancel", "cancel"), SCREEN_BUTTON)]]}
 
 
 def screen_keyboard(revision):
@@ -494,13 +542,10 @@ def _screen_media(screen, raw):
     return "sendPhoto", {"photo": png}
 
 
-def read_screen(entry):
-    return capture(entry)[0]
-
-
-def _guarded_input(screen, command):
-    expected = "|".join(screen.fields[name] for name in _FORMATS)
-    test = "#{==:" + _FORMAT + "," + expected + "}"
+def _guarded_input(screen, command, fields=_FORMATS):
+    expected = "|".join(screen.fields[name] for name in fields)
+    formats = "|".join("#{" + name + "}" for name in fields)
+    test = "#{==:" + formats + "," + expected + "}"
     return (
         "if-shell", "-F", "-t", screen.fields["pane_id"], test,
         command + " ; display-message -p sent", "display-message -p changed",
@@ -523,25 +568,20 @@ def dialog_paste_refusal(screen, value):
     return ""
 
 
-def send_text(entry, screen, value, *, commit, enter=True, confirm=None):
+def paste_text(entry, value, *, commit, confirm, fields=_FORMATS):
     # Telegram text travels on stdin. The parsed command contains only pinned
     # tmux identifiers, numeric fields and our generated buffer name.
     buffer = "agent-box-telegram-" + secrets.token_hex(8)
     origin = entry.origin
-    if _tmux(origin, ("load-buffer", "-b", buffer, "-"), data=value.encode("utf-8")) is None:
-        return False
     try:
-        latest = confirm() if confirm else read_screen(entry)
-        if not latest or not latest.accepts_text or (confirm is None and latest != screen):
-            return False
-        if latest.single_line_only and value.splitlines() != [value]:
-            return False
+        if _tmux(origin, ("load-buffer", "-b", buffer, "-"), data=value.encode("utf-8")) is None:
+            return b"changed\n"
+        latest = confirm()
+        if not latest:
+            return b"changed\n"
         pane = latest.fields["pane_id"]
         command = f"paste-buffer -dpr -b {buffer} -t {pane}"
-        if enter:
-            command += f" ; send-keys -t {pane} Enter"
-        sent = commit(_guarded_input(latest, command))
-        return sent == b"sent\n"
+        return commit(_guarded_input(latest, command, fields))
     finally:
         _tmux(origin, ("delete-buffer", "-b", buffer))
 
@@ -587,8 +627,6 @@ class Bot:
         self.proxy = proxy
         self.request = request or bot_request
         self.receipts = {}
-        # Queued Codex texts by acknowledgement ID while a probe holds them outside the queue.
-        self.probing = {}
         self.selected = None
         self.connected = False
         self.last_message_id = 0
@@ -819,7 +857,7 @@ class Bot:
             self.accept_text(self.selected, value, message_id)
 
     def show_usage(self):
-        """Providers can take seconds to answer, so neither polling nor queued texts wait for them."""
+        """A slow usage request must leave polling available for input."""
         if not self.usage_running.acquire(blocking=False):
             return  # The answer already on its way covers a repeated command.
         chat, user = self.chat, self.user
@@ -856,24 +894,8 @@ class Bot:
         message, query_id = query.get("message"), query.get("id")
         if not self.authorized_callback(query) or not isinstance(query_id, str) or not query_id:
             return
-        # Claim a cancellation before a slow Bot API answer can let a Stop overtake it.
         message_id, date = message.get("message_id"), message.get("date")
-        cancel = (query.get("data") == "cancel" and type(date) is int and date > 0
-                  and type(message_id) is int and message_id > 0)
-        if cancel:
-            with self.service.lock:
-                entry = next((e for e in self.entries_locked() if e.queued and e.queued.message_id == message_id), None)
-                if entry:
-                    self.drop_locked(entry, "Cancelled.")
-                elif (probing := self.probing.get(message_id)) is not None:
-                    # The probe reports the outcome: cancelled unless the turn already started.
-                    probing.cancelled = True
-                    entry = True
         self.request(self.token, "answerCallbackQuery", {"callback_query_id": query_id}, proxy=self.proxy, timeout=5)
-        if cancel:
-            if not entry:
-                self.say("This queued message is no longer available.")
-            return
         entries = self.entries()
         if not entries:
             self.say(NO_SESSIONS)
@@ -1094,14 +1116,6 @@ class Bot:
             return
         self.picture_fallback(receipt, picture, note)
 
-    @staticmethod
-    def idle_picture(entry, screen, raw):
-        """An interrupted turn has no Stop, so text queued behind it would wait forever."""
-        if input_refusal(entry.origin.agent, screen, raw, "text", require_idle=True):
-            return None
-        # A spinner can sit above a task list, too far from the editor. Only a still pane is idle.
-        return sample_picture(entry)
-
     def settle_locked(self, entry, picture):
         """Catch up with the pane: neither a local answer nor an interrupted turn always sends an event."""
         if picture.dialog or not picture.screen.accepts_keys:
@@ -1117,8 +1131,6 @@ class Bot:
             return
         if not entry.codex_endpoint:
             entry.turn = Turn.UNKNOWN
-        if entry.queued and entry.queued.message_id:
-            self.schedule_locked(entry)
 
     def screen_note(self, entry, picture, generation):
         if not picture.screen.accepts_keys:
@@ -1138,10 +1150,8 @@ class Bot:
         if entry.origin.provider_remote and not entry.codex_endpoint:
             return PROVIDER_REMOTE
         screen = picture.screen
-        if (generation == entry.generation and (entry.codex_endpoint or screen.accepts_text)
-                and (entry.turn in (Turn.BUSY, Turn.PAUSED, Turn.WAITING) or entry.turn is Turn.UNKNOWN
-                     and (entry.codex_endpoint or not input_refusal(entry.origin.agent, screen, picture.raw, "text",
-                                                                    require_idle=True)))):
+        if (generation == entry.generation and entry.turn is not Turn.DIALOG
+                and (entry.codex_endpoint or not input_refusal(entry.origin.agent, screen, picture.raw, "text"))):
             single_line = not entry.codex_endpoint and screen.single_line_only
             return "Reply with text for this session" + (" (one line only)." if single_line else ".")
         return "Use the keys for this screen." if screen.accepts_keys else "Input is unavailable for this screen. " + TERMINAL
@@ -1228,7 +1238,7 @@ class Bot:
                     return None
 
                 result = None
-                send_text(entry, current.screen, value, commit=commit, enter=False, confirm=confirm)
+                paste_text(entry, value, commit=commit, confirm=confirm)
                 if reason:
                     self.refuse(source_id, reason, entry)
                     return
@@ -1357,235 +1367,124 @@ class Bot:
         if message_id and receipt:
             self.remember(message_id, receipt, notice=True)
 
-    def outcome(self, entry, pending, reason):
-        # The last grant can retire and the poller change chats during delivery.
-        self.react(pending.chat, pending.source_id, "👎" if reason else "👍")
-        receipt = self.screen_receipt(entry)
-        text, markup = reason or "Delivered.", inline_keyboard(SCREEN_BUTTON) if receipt else {"inline_keyboard": []}
-        message_id = self._send("editMessageText", {
-            "message_id": pending.message_id, "text": text, "reply_markup": markup}, chat=pending.chat)
-        if not message_id:
-            message_id = self._send("sendMessage", {
-                "text": text, "reply_markup": markup, "reply_parameters": {"message_id": pending.source_id},
-            }, chat=pending.chat)
-        if message_id and receipt:
-            self.remember(message_id, receipt, notice=True)
-
-    def drop_locked(self, entry, reason):
-        pending = entry.queued
-        if pending:
-            entry.queued = None
-            pending.reason = "Not delivered. " + reason
-            if pending.message_id:
-                self.service.text_jobs.put(partial(self.outcome, entry, pending, pending.reason))
-
-    def schedule_locked(self, entry):
-        self.service.text_jobs.put(partial(self.deliver_text, entry, entry.queued, after_stop=True))
-
-    def blocked_locked(self, entry, *, probe_dialog=False):
-        if not self.has_entry_locked(entry):
-            return UNAVAILABLE
-        if entry.turn is Turn.DIALOG and (not probe_dialog or entry.origin.provider_remote):
-            return DIALOG
-        if entry.origin.provider_remote and not entry.codex_endpoint:
-            return PROVIDER_REMOTE
-        if entry.turn is Turn.PROBING:
-            return "Codex is checking the previous message. Please retry shortly."
-        return ""
-
     def accept_text(self, entry, value, source_id, *, generation=None):
-        if reason := text_refusal(value):
-            self.refuse(source_id, reason, entry)
-            return
+        reason = text_refusal(value)
         with self.service.lock:
-            reason = self.blocked_locked(entry, probe_dialog=True)
-            if generation is None:
-                generation = entry.generation
-            for_queue = entry.turn in (Turn.BUSY, Turn.DIALOG)
-            require_idle = entry.turn is Turn.UNKNOWN
-            endpoint = entry.codex_endpoint
-        if reason:
-            self.refuse(source_id, reason, entry)
-            return
-        screen, refusal, picture = None, "", None
-        if not endpoint:
-            screen, raw = capture(entry, for_queue=for_queue)
-            refusal = input_refusal(entry.origin.agent, screen, raw, value, require_idle=require_idle)
-            if for_queue and not refusal:
-                picture = self.idle_picture(entry, screen, raw)
-        with self.service.lock:
-            reason = self.blocked_locked(entry, probe_dialog=True)
-            if entry.generation != generation:
+            if not self.has_entry_locked(entry) or self.service.stopped.is_set():
+                reason = reason or UNAVAILABLE
+            elif generation is not None and entry.generation != generation:
                 reason = reason or TURN_CHANGED
-            # Claude and MiniMax have no resume hook. Only these results reached the pane's menu check.
-            # Antigravity reports its own resumption, so its blocked state stands.
-            if (not reason and not endpoint and entry.turn is Turn.DIALOG and entry.origin.agent != "agy"
-                    and refusal in ("", DRAFT)):
-                self.service.answer_dialog_locked(entry, None, interrupted=False)
-            if not reason and picture:
-                self.settle_locked(entry, picture)
-                if entry.turn is Turn.UNKNOWN:
-                    screen = picture.screen
-            reason = reason or (DIALOG if entry.turn is Turn.DIALOG and not endpoint else refusal)
-            if not reason:
-                # A lost turn/start reply can leave us without a matching Stop.
-                busy = entry.turn is Turn.BUSY and not endpoint
-                self.drop_locked(entry, "Replaced by newer text.")
-                pending = PendingText(source_id, self.chat, value, screen.identity if screen else None)
-                entry.queued = pending
-        if reason:
-            self.refuse(source_id, reason, entry)
-            return
-        self.react(self.chat, source_id, "👀")
-        self.acknowledge_text(entry, pending, busy, screen)
-
-    def acknowledge_text(self, entry, pending, busy, screen=None, *, edit_id=None):
-        text = ("Queued for " if busy else "Sending to ") + self.label(entry) + "."
-        markup = QUEUED_KEYBOARD if busy else None
-        if edit_id:
-            ack = self._send("editMessageText", {"message_id": edit_id, "text": text, "reply_markup": markup})
-        else:
-            ack = self.say(text, reply_to=pending.source_id, reply_markup=markup)
-        if ack and busy and (receipt := self.screen_receipt(entry)):
-            self.remember(ack, receipt, notice=True)
-        with self.service.lock:
-            # Stop, a new turn or retirement can arrive before Telegram returns the button ID.
-            if not ack:
-                if entry.queued is pending:
-                    entry.queued = None
-            else:
-                pending.message_id = ack
-                reason = pending.reason
-                if not reason and busy:
-                    if entry.turn in (Turn.PAUSED, Turn.WAITING, Turn.UNKNOWN):
-                        self.schedule_locked(entry)
-                    return
-        if not ack:
-            self.refuse(pending.source_id, "Could not acknowledge the message. Text was not sent.", entry)
-        elif reason:
-            self.outcome(entry, pending, reason)
-        else:
-            self.deliver_text(entry, pending, screen)
-
-    def deliver_codex(self, entry, pending, *, deadline=None, generation=None):
-        after_stop = deadline is not None
-        if generation is not None and self.service.stopped.wait(0.5):
-            return
-        with self.service.lock:
-            if entry.queued is not pending:
-                return
-            if generation is not None and entry.generation != generation:
-                return
-            # A delayed worker may reach an expired deadline: probe once more, then wait for the next Stop.
-            final = after_stop and time.monotonic() >= deadline
-            reason = self.blocked_locked(entry, probe_dialog=True)
-            if reason or not entry.codex_endpoint or self.service.stopped.is_set():
-                self.drop_locked(entry, reason or UNAVAILABLE)
-                return
-            # Claim the send without holding the service lock across turn/start.
-            # Its own UserPromptSubmit or Stop hook can arrive before the reply.
-            entry.queued = None
             generation = entry.generation
             endpoint = entry.codex_endpoint
-            previous, entry.turn = entry.turn, Turn.PROBING
-            if pending.message_id:
-                self.probing[pending.message_id] = pending
-
-        result = _codex_turn(entry.origin, endpoint, pending)
-        with self.service.lock:
-            self.probing.pop(pending.message_id, None)
-            changed = entry.generation != generation
-            if not changed:
-                entry.turn = previous
-                if result == "sent":
-                    self.service.advance_locked(entry, "started")
-                elif result == "busy" and previous is not Turn.UNKNOWN:
-                    entry.turn = Turn.BUSY
-            # A Stop during the probe cannot schedule delivery while the queue is
-            # claimed, and an active answer may predate it: recheck after that Stop.
-            # Exactly one boundary, the Stop itself: a turn that also started and
-            # finished during the probe supersedes the text.
-            settling = result == "busy" and entry.generation == generation + 1 and entry.turn is Turn.WAITING
-            if settling and after_stop:
-                deadline, generation, final = time.monotonic() + CODEX_RECHECK, entry.generation, False
-            # Only fresh text can queue behind a turn that started during the probe.
-            if (result == "busy" and (settling or entry.turn is Turn.BUSY and not (after_stop and changed))
-                    and not pending.cancelled and not entry.queued and not self.blocked_locked(entry)
-                    and not self.service.stopped.is_set()):
-                entry.queued = pending
-                if after_stop:
-                    # Codex can stay active past Stop. Yield to other text jobs between checks.
-                    if not final:
-                        self.service.text_jobs.put(partial(self.deliver_codex, entry, pending,
-                                                           deadline=deadline, generation=generation))
-                    return
-                # Offer Cancel on the original acknowledgement.
-                edit_id, pending.message_id = pending.message_id, None
-                recheck = entry.generation
-            else:
-                edit_id = None
-        if edit_id:
-            self.acknowledge_text(entry, pending, True, edit_id=edit_id)
-            # Text sent right after Stop can find Codex still active, and no later Stop may follow.
-            self.service.text_jobs.put(partial(self.deliver_codex, entry, pending,
-                                               deadline=time.monotonic() + CODEX_RECHECK, generation=recheck))
-        elif pending.cancelled and result not in ("sent", None):
-            self.outcome(entry, pending, "Cancelled.")
-        elif result in ("sent", None):
-            self.outcome(entry, pending, "" if result else UNCONFIRMED)
-        else:
-            reason = {"busy": TURN_CHANGED, "dialog": DIALOG}.get(result, UNAVAILABLE)
-            if result == "busy" and after_stop and changed:
-                reason = "A newer local turn started."
-            elif result == "busy" and previous is Turn.UNKNOWN and not changed:
-                # Nothing promises a Stop for a thread this service never saw start.
-                reason = "Codex is not idle yet. Resend when its turn finishes."
-            self.outcome(entry, pending, "Not delivered. " + reason)
-
-    def deliver_text(self, entry, pending, screen=None, *, after_stop=False):
-        if after_stop:
-            # Stop runs inside the CLI. Let it finish before checking the thread or editor.
-            self.service.stopped.wait(0.2)
-        if pending.pane is None:
-            self.deliver_codex(entry, pending, deadline=time.monotonic() + CODEX_RECHECK if after_stop else None)
+            if entry.turn is Turn.DIALOG and entry.origin.agent == "agy":
+                reason = reason or DIALOG
+            elif entry.origin.provider_remote and not endpoint:
+                reason = reason or (DIALOG if entry.turn is Turn.DIALOG else PROVIDER_REMOTE)
+        if reason:
+            self.refuse(source_id, reason, entry)
             return
 
-        def ready_locked():
-            # Antigravity can resume during a pause's paste checks. The next
-            # idle prompt will schedule this same message again.
-            return entry.queued is pending and entry.turn in (Turn.UNKNOWN, Turn.PAUSED, Turn.WAITING)
-
-        reason = ""
-        if screen is None:
-            with self.service.lock:
-                if not ready_locked():
-                    return
-            screen, raw = capture(entry)
-            reason = input_refusal(entry.origin.agent, screen, raw, pending.value)
-            if not reason and screen.identity != pending.pane:
-                reason = "The pane was replaced."
-
-        attempted = False
-
-        def commit(args):
-            nonlocal attempted
-            with self.service.lock:
-                if not ready_locked() or self.blocked_locked(entry) or self.service.stopped.is_set():
-                    return None
-                result = _tmux(entry.origin, args)
-                if result == b"changed\n":
-                    self.drop_locked(entry, PANE_CHANGED)
-                    return result
-                # Only the guard's explicit refusal proves the paste did not run.
-                entry.queued = None
-                self.service.advance_locked(entry, "started")
-                attempted = True
-                return result
-
-        sent = not reason and send_text(entry, screen, pending.value, commit=commit)
-        if attempted:
-            self.outcome(entry, pending, "" if sent else UNCONFIRMED)
+        # The poller processes updates serially, so two replies cannot interleave
+        # their writes or overtake each other while the terminal redraws.
+        if endpoint:
+            result = _codex_turn(entry.origin, endpoint, value)
+            if result == "sent":
+                with self.service.lock:
+                    if self.current_locked(entry, generation):
+                        self.service.advance_locked(entry, "started")
+                reason = ""
+            elif result is None:
+                reason = UNCONFIRMED
+            else:
+                reason = DIALOG if result == "dialog" else CODEX_UNAVAILABLE
         else:
+            reason = self.deliver_text(entry, value, generation)
+        if reason and reason != UNCONFIRMED:
+            self.refuse(source_id, reason, entry)
+        else:
+            if not reason:
+                self.react(self.chat, source_id, "👍")
+            self.say_about(entry, reason or "Delivered.", reply_to=source_id)
+
+    def deliver_text(self, entry, value, generation):
+        agent = entry.origin.agent
+
+        def check_empty(screen, raw):
+            if not screen.accepts_keys:
+                return PANE_LOCKED
+            return input_refusal(agent, screen, raw, value)
+
+        initial, raw = next(editor_frames(entry), (None, b""))
+        if initial is None:
+            return PANE_CHANGED
+        if reason := check_empty(initial, raw):
+            if entry.turn is Turn.DIALOG and reason == UNSURE:
+                return DIALOG
+            return reason
+
+        def same_pane(screen):
+            return (screen.identity == initial.identity and screen.size == initial.size
+                    and screen.fields["alternate_on"] == initial.fields["alternate_on"])
+
+        reason = PANE_CHANGED
+
+        def confirm_empty():
+            nonlocal reason
+            for screen, raw in editor_frames(entry):
+                if same_pane(screen):
+                    reason = check_empty(screen, raw)
+                    return None if reason else screen
+                break
+            return None
+
+        def paste(args):
+            nonlocal reason
             with self.service.lock:
-                if ready_locked():
-                    self.drop_locked(entry, reason or self.blocked_locked(entry) or PANE_CHANGED)
+                if not self.has_entry_locked(entry) or self.service.stopped.is_set():
+                    reason = UNAVAILABLE
+                elif entry.generation != generation:
+                    reason = DIALOG if entry.turn is Turn.DIALOG else TURN_CHANGED
+                elif entry.dialog_notice:
+                    reason = DIALOG_PENDING
+                elif entry.turn is Turn.DIALOG and agent == "agy":
+                    reason = DIALOG
+                else:
+                    if entry.turn is Turn.DIALOG:
+                        self.service.answer_dialog_locked(entry, None, interrupted=False)
+                    return _tmux(entry.origin, args)
+                return b"changed\n"
+
+        pasted = paste_text(entry, value, commit=paste, confirm=confirm_empty, fields=_EDITOR_FIELDS)
+        if pasted == b"changed\n":
+            return reason or PANE_CHANGED
+        if pasted != b"sent\n":
+            return UNSENT_DRAFT
+
+        for screen, raw in editor_frames(entry):
+            if not same_pane(screen) or not screen.accepts_text:
+                break
+            if not pasted_draft(agent, screen, raw, value):
+                if input_refusal(agent, screen, raw, value, for_keys=True) == DIALOG:
+                    break
+                continue
+            args = _guarded_input(screen, f"send-keys -t {screen.fields['pane_id']} Enter", _EDITOR_FIELDS)
+            with self.service.lock:
+                if (not self.has_entry_locked(entry) or self.service.stopped.is_set()
+                        or entry.turn is Turn.DIALOG or entry.dialog_notice):
+                    break
+                sent = _tmux(entry.origin, args)
+            if sent == b"changed\n":
+                break
+            if sent != b"sent\n":
+                return UNCONFIRMED
+            # A CLI that is still starting can ignore Enter. Never press it twice.
+            deadline = time.monotonic() + SUBMIT_TIMEOUT
+            while pasted_draft(agent, screen, raw, value):
+                if time.monotonic() >= deadline or self.service.stopped.wait(EDITOR_PAUSE):
+                    return UNSENT_DRAFT
+                screen, raw = next(editor_frames(entry), (screen, raw))
+            with self.service.lock:
+                if self.current_locked(entry, generation):
+                    self.service.advance_locked(entry, "started")
+            return ""
+        return UNSENT_DRAFT

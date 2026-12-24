@@ -134,7 +134,7 @@ class NotifyLogicTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), original)
 
     def test_turn_starts_forward_no_prompt_or_standalone_notice(self):
-        """Only a foreground launch can invalidate queued input. Prompts never leave the CLI."""
+        """Only foreground launches report turn activity. Prompt contents never leave the CLI."""
         route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events.sock"}
         payload = {"hook_event_name": "UserPromptSubmit", "prompt": "private"}
         with (mock.patch.dict(os.environ, route, clear=True),
@@ -1028,7 +1028,7 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual(notices, ["✅ <b>Turn finished · 🟠 Claude</b>\nproject"])
 
     def test_stop_with_background_work_pauses_the_request_silently(self):
-        """Claude can take queued text before the final Stop retires the request's reply targets."""
+        """A pause keeps Claude's reply targets live until the final Stop."""
         payload = {"cwd": "/work/project", "hook_event_name": "Stop", "background_tasks": [{"task_id": "b"}]}
         with mock.patch.object(notify, "_turn_boundary") as boundary:
             self.assertEqual(self._claude_notices(payload), [])

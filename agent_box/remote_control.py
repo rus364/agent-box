@@ -38,7 +38,7 @@ PAIRING_HELP = ("run agent-box --remote-control codex (or agent-box --host --rem
 HANDOFF_HELP = "For workflow handoff writes with checkout --add-dir grants, launch with --no-remote-control."
 MAX_REPLY = 8 * 1024 * 1024
 TURN_TIMEOUT = 3
-TURN_UNCONFIRMED = 3  # Internal command exit status when turn/start may have run.
+TURN_UNCONFIRMED = 3  # Internal command exit status when a write may have run.
 
 
 class Unavailable(Exception):
@@ -46,7 +46,12 @@ class Unavailable(Exception):
 
 
 class RpcRejected(Unavailable):
-    """A server rejection is distinguishable from a lost turn/start reply."""
+    """A server rejection is distinguishable from a lost reply."""
+
+    def __init__(self, error: dict):
+        super().__init__("installed Codex does not support the required app-server request")
+        self.code = error.get("code")
+        self.message = error["message"]
 
 
 class Interrupted(BaseException):
@@ -312,7 +317,10 @@ class Rpc:
                     reply_time_left(deadline)
                     continue
                 if "error" in reply:
-                    raise RpcRejected("installed Codex does not support the required app-server request")
+                    error = reply["error"]
+                    if not isinstance(error, dict) or not isinstance(error.get("message"), str):
+                        raise Unavailable("Codex app-server returned an invalid error")
+                    raise RpcRejected(error)
                 if not isinstance(reply.get("result"), dict):
                     raise Unavailable("Codex app-server returned an invalid result")
                 return reply["result"]
@@ -446,40 +454,64 @@ def _conversation(rpc: UnixRpc, deadline: float, *, on_message=None) -> tuple[st
     return conversations[0] if len(conversations) == 1 else None
 
 
-def codex_turn(endpoint: Path, text: str, *, thread_id: str | None = None) -> str | None:
-    """The private server can load other threads and turn/start supersedes an active turn."""
+def codex_turn(endpoint: Path, text: str) -> str | None:
+    """Send only to the single loaded user conversation, pinning any active turn."""
     deadline = time.monotonic() + TURN_TIMEOUT
-    starting = False
+    writing, thread_id = False, None
     try:
         with socket.socket(socket.AF_UNIX) as connection:
             rpc = connect_unix_rpc(connection, endpoint, deadline)
-            conversation = _conversation(rpc, deadline)
-            if conversation is None:
-                return "unavailable"
-            identifier, thread = conversation
-            if thread_id is not None and thread_id != identifier:
-                return "unavailable"
-            target = {"threadId": identifier}
-            status = thread.get("status")
-            if not isinstance(status, dict) or not isinstance(flags := status.get("activeFlags", []), list):
-                return "unavailable"
-            if "waitingOnApproval" in flags or "waitingOnUserInput" in flags:
-                return "dialog"
-            if status.get("type") == "active" or flags:
-                # Keep the helper reply on one line with an unambiguous thread ID.
-                if not identifier.isascii() or not identifier.isprintable() or " " in identifier:
+            for after_rejection in (False, True):
+                conversation = _conversation(rpc, deadline)
+                if conversation is None:
                     return "unavailable"
-                return f"busy {identifier}"
-            if status.get("type") != "idle":
-                return "unavailable"
-            timeout = reply_time_left(deadline)
-            starting = True
-            rpc.call("turn/start", {**target, "input": [{"type": "text", "text": text}]}, timeout=timeout)
-            return "sent"
+                identifier, thread = conversation
+                if thread_id is not None and thread_id != identifier:
+                    return "unavailable"
+                thread_id = identifier
+                status = thread.get("status")
+                if not isinstance(status, dict) or not isinstance(flags := status.get("activeFlags", []), list):
+                    return "unavailable"
+                if "waitingOnApproval" in flags or "waitingOnUserInput" in flags:
+                    return "dialog"
+                if flags:
+                    return "unavailable"
+
+                target = {"threadId": identifier}
+                params = {**target, "input": [{"type": "text", "text": text}]}
+                if status.get("type") == "idle":
+                    timeout = reply_time_left(deadline)
+                    writing = True
+                    result = rpc.call("turn/start", params, timeout=timeout).get("turn")
+                    return "sent" if isinstance(result, dict) and result.get("id") else None
+                if after_rejection or status.get("type") != "active":
+                    return "unavailable"
+
+                turns = rpc.call("thread/turns/list", {**target, "limit": 1, "itemsView": "notLoaded"},
+                                 timeout=reply_time_left(deadline)).get("data")
+                if not isinstance(turns, list) or len(turns) != 1 or not isinstance(turns[0], dict):
+                    return "unavailable"
+                active = turns[0]
+                turn_id = active.get("id")
+                if active.get("status") != "inProgress" or not isinstance(turn_id, str) or not turn_id:
+                    return "unavailable"
+                timeout = reply_time_left(deadline)
+                writing = True
+                try:
+                    result = rpc.call("turn/steer", {**params, "expectedTurnId": turn_id}, timeout=timeout)
+                except RpcRejected as error:
+                    if error.code != -32600 or not (error.message == "no active turn to steer"
+                                                   or error.message.startswith("expected active turn id ")):
+                        raise
+                    # A definite rejection can race the end of a turn. Retry
+                    # only if the same conversation now reports idle.
+                    writing = False
+                else:
+                    return "sent" if result.get("turnId") == turn_id else None
     except RpcRejected:
         return "unavailable"
     except (Unavailable, OSError, ValueError, RecursionError):
-        return None if starting else "unavailable"
+        return None if writing else "unavailable"
 
 
 def _file_paths(changes):

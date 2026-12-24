@@ -703,6 +703,8 @@ def notify_claude() -> None:
     kind = obj.get("notification_type")
     project = notify_project(str(obj.get("cwd") or ""))
     if event == "UserPromptSubmit":
+        # Claude also emits this for background completion notices. The host
+        # service keeps the current turn while it is running or paused.
         _turn_boundary("claude", "started")
     elif event in {"PermissionRequest", "Elicitation", "PreToolUse"}:
         _claude_dialog(event, obj)
