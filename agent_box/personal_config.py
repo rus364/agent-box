@@ -237,7 +237,9 @@ def layered(base, project, settings, names=()):
         granted.__dict__.update({key: value for key, value in base.__dict__.items() if key.startswith("_")})
         opened = opened or {"environment": (), "silenced": False, "restore": {},
                             "proxy": settings.get("agents", {}).get("proxy", {})}
-        changed = {name for name, value in granted.box.env.set.items() if base.box.env.set.get(name) != value}
+        # Only a recorded name forwards an empty value, even one the global settings share.
+        changed = {name for name, value in granted.box.env.set.items()
+                   if base.box.env.set.get(name) != value or not value}
         granted._personal = {
             "projects": list(names), "settings": copy.deepcopy(settings), "silenced": opened["silenced"],
             "environment": sorted({*opened["environment"], *changed}),

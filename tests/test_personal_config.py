@@ -634,9 +634,13 @@ class PersonalConfigTests(unittest.TestCase):
     def test_an_empty_variable_reaches_a_box_opened_from_the_projects_session(self):
         """Empty and absent differ to many programs, as GIT_PAGER does to Git."""
         self.save({"box": {"env": {"set": {"GIT_PAGER": ""}, "forward": ["UNSET"]}}})
-        with self.session(runtime.launch_config()):
-            os.environ.update({"GIT_PAGER": "", "UNSET": ""})
-            self.assertEqual(runtime.user_env(runtime.launch_config()), ["--env=GIT_PAGER"])
+        for shared in {}, {"GIT_PAGER": ""}:
+            base = Config()
+            base.box.env.set = shared
+            save_config(base)
+            with self.subTest(shared), self.session(runtime.launch_config()):
+                os.environ.update({"GIT_PAGER": "", "UNSET": ""})
+                self.assertEqual(runtime.user_env(runtime.launch_config()), ["--env=GIT_PAGER"])
 
     def test_a_nested_checkout_naming_its_parent_as_worktree_keeps_its_own_settings(self):
         """Its own box would otherwise receive what the owner granted the parent."""
