@@ -1912,7 +1912,7 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue(skill.is_file())
         self.assertTrue((self.shared / "ab-setup/board-preparation.md").is_file())
         self.assertEqual((self.claude / "skills/ab-setup/SKILL.md").resolve(), skill)
-        self.assertEqual([entry.name for entry in self.shared.iterdir()], ["ab-setup"])
+        self.assertEqual({entry.name for entry in self.shared.iterdir()}, {"ab-setup", "ab-kubernetes"})  # Its tool is on by default.
 
     def test_config_apply_reports_an_incomplete_integration(self):
         """Turning Vikunja on without a URL must not look like it worked."""
