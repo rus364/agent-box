@@ -24,9 +24,9 @@ HELP = {
     "workflow.text_max_bytes": "Maximum delivered UTF-8 bytes (default 65536). Oversized notes/reports use the configured scout once; requirements stay exact and unresolved overflow stops delivery. Diffs are read on demand. Global only; not a session spending budget.",
     "workflow.text_retention_days": "Keep temporary text pages for this many days (default 7). New entries keep their creation-time expiry; setting changes affect new entries. Writes/preparation silently clean expired owned entries. Reads do not delete files. Global only.",
     "box.network": "Publish workspace or k3s services, reach selected host services, or explicitly share the host network. Changes need a stopped workspace.",
-    "box.network.mode": "default keeps isolated networking. host shares host localhost and ports, including nested containers; wildcard listeners may reach the LAN. Global only; --network overrides one container lifetime. Not native --host execution.",
+    "box.network.mode": "default keeps isolated networking. host shares host localhost and ports, including nested containers; wildcard listeners may reach the LAN. A project file cannot set it; --network overrides one container lifetime. Not native --host execution.",
     "box.network.ports": "JSON list of [IP:]HOST:CONTAINER[/tcp|udp] workspace publications. Default 127.0.0.1 and TCP. Use [::1] for IPv6. An explicit non-loopback IP makes the service accessible from other computers (global/CLI only). Applications must listen on the container interface, not only localhost. Example: [\"8080:3000\"].",
-    "box.network.host_ports": "JSON list of HOST:WORKSPACE[/tcp|udp] forwards into workspace localhost, such as [\"5432:15432\"]. Global only, off by default. Requires pasta. No host filesystem access; all processes in the workspace can use the selected host service.",
+    "box.network.host_ports": "JSON list of HOST:WORKSPACE[/tcp|udp] forwards into workspace localhost, such as [\"5432:15432\"]. Off by default; a project file cannot set it. Requires pasta. No host filesystem access; all processes in the workspace can use the selected host service.",
     "usage": (
         "Display layout for the terminal, panel and status lines. Enable built-ins individually, add named scripts "
         "or create a rotation group. New scripts start disabled. Script text appears only in its editor. "
@@ -35,7 +35,7 @@ HELP = {
     "agents": "Which agent starts, how agents run, and which provider APIs and host variables they may use.",
     "box": "What the workspace box is built with, the k3s cluster and nested Podman storage beside it, sound, and its environment.",
     "credentials": "Host identity and credentials the box's own tools may use. Everything that exposes a credential is off by default.",
-    "host": "Host-owned notifications, personal desktop browser access and Claude skill links. Global only.",
+    "host": "Host-owned notifications, personal desktop browser access and Claude skill links. A project file cannot set it.",
     "host.herdr_desktop": "Verified Herdr Desktop terminals use automatic registration. An explicit false in the global configuration opts out.",
     "workflow.language": ("Engineering language, such as English or Deutsch: code comments, docstrings, documentation, commits, "
                  "pull requests and review replies. Also the tracker fallback unless Tracker language overrides it. "
@@ -44,10 +44,10 @@ HELP = {
     "workflow.tracker_language": ("Language of tracker tasks, plans, comments, normalization, adoption and plan sync. "
                  "Empty inherits Engineering language; when both are empty, new tasks use your interaction language "
                  "and existing tasks keep their language. A project may override it; no bulk translation."),
-    "agents.default": "Agent started by `agent-box` without an agent name; an explicit name always wins. Global only; not a project setting.",
-    "agents.claude": "Claude session settings, including --host, and its status line. Global only.",
+    "agents.default": "Agent started by `agent-box` without an agent name; an explicit name always wins. A project file cannot set it.",
+    "agents.claude": "Claude session settings, including --host, and its status line. A project file cannot set it.",
     "agents.claude.remote_control": "Request Remote Control for new interactive Claude sessions, including --host. Off preserves native behavior. Resume and explicit settings use the ordinary launch. Requires eligible Claude login.",
-    "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. Global only; never adds bypass in --host mode or changes managed workflow role policy.",
+    "agents.claude.bypass_permissions": "Add --dangerously-skip-permissions to Claude container sessions. Off by default; leaves the CLI's own permissions and your explicit arguments effective. A project file cannot set it; never adds bypass in --host mode or changes managed workflow role policy.",
     "agents.claude.statusline": "Activate the agent-box renderer in Claude. Existing user-owned status lines stay in place. Configure its usage blocks under Usage. Changes apply after Save and apply.",
     "agents.claude.statusline.enabled": "Keep Claude's status line pointed at agent-box. An existing user-owned status line is never overwritten.",
     "agents.codex": "Codex interactive session settings, including --host.",
@@ -62,7 +62,7 @@ HELP = {
         "Remote Control on the native Codex daemon. To use the native daemon for Remote Control again, "
         "turn this off and run codex app-server daemon enable-remote-control."
     ),
-    "agents.codex.bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to Codex container launches. Off by default; leaves the CLI's own sandbox, approvals and your explicit arguments effective. On can prevent remote /resume. Global only; never adds bypass in --host mode or changes managed workflow role policy.",
+    "agents.codex.bypass_permissions": "Add --dangerously-bypass-approvals-and-sandbox to Codex container launches. Off by default; leaves the CLI's own sandbox, approvals and your explicit arguments effective. On can prevent remote /resume. A project file cannot set it; never adds bypass in --host mode or changes managed workflow role policy.",
     "agents.codex.native_agent_wait": "Cache-aware waiting for native Codex subagents in tracked workflow sessions. Global only.",
     "agents.codex.native_agent_wait.enabled": "Set the root coordinator's default wait interval for native subagents. Off leaves Codex's native wait default unchanged.",
     "agents.codex.native_agent_wait.interval_seconds": "Seconds between coordinator turns while native subagents are still running, from 10 through 3600. Default 1680 keeps each turn inside the 30-minute prompt-cache guarantee.",

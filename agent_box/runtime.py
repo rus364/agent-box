@@ -44,7 +44,7 @@ from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
-from .config import K3sConfig, environment_overrides
+from .config import AgentProxyConfig, K3sConfig, environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, HerdrStateUnavailable,
@@ -379,14 +379,26 @@ def runtime_config_base() -> Config:
     return load_config()
 
 
+def project_proxy(config: Config) -> dict:
+    """The proxy choice of the project a command serves.
+
+    Quota, model, login and built-in provider requests load no project, but
+    they must not use a proxy that its owner turned off either.
+    """
+    from . import personal_config
+    base = getattr(config, "_project_base", config)
+    record = getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None)
+    if record:
+        return record["proxy"]
+    if base is not config or inside_box() or not personal_config.used():
+        return {}
+    return personal_config.current(config)[0].get("agents", {}).get("proxy", {})
+
+
 def saved_host_settings(config: Config) -> Config:
     """What a host session's snapshot omits, read live except for the proxy choice its project made."""
     from .project_config import merge
-    base = getattr(config, "_project_base", config)
-    # Quota, model and login requests load no project; the session still knows whose it is.
-    personal = getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None)
-    chosen = {"agents": {"proxy": personal["proxy"] if personal else {}}}
-    return Config.from_dict(merge(load_config().to_dict(), chosen))
+    return Config.from_dict(merge(load_config().to_dict(), {"agents": {"proxy": project_proxy(config)}}))
 
 
 def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dict[str, str]:
@@ -394,7 +406,10 @@ def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dic
     # read the live global choice; a workspace only has the launch handoff.
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
         return saved_host_settings(config).agents.proxy.environment()
-    return config.agents.proxy.environment(inherited)
+    settings = config.agents.proxy
+    if not hasattr(config, "_project_base") and (chosen := project_proxy(config)):
+        settings = AgentProxyConfig.from_dict({**settings.to_dict(), **chosen})
+    return settings.environment(inherited)
 
 
 def image_build_arguments(config: Config, identity: HostIdentity) -> list[str]:
@@ -1362,6 +1377,9 @@ def launch_config(options=None, *, box_policy=None):
     base = runtime_config_base()
     overrides = {**getattr(base, "_launch", {}), **options.overrides}
     config = effective_config(base)
+    if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
+        # The snapshot omits host settings, but this launch still runs on the owner's desktop.
+        config.host.personal_browser = personal_config.saved_browser()
     if "notify" in options.overrides:
         personal_config.speak_by_flag(config)
     if overrides.get("notify"):

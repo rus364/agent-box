@@ -378,8 +378,9 @@ the project file first and refuses recognized credential fields even when
 empty, with `PROJECT_CREDENTIALS_FORBIDDEN`, the file and the field path.
 URLs with credentials, queries or fragments are refused too. The token for a
 project's tracker comes from your global configuration, whose account must
-match the project URL; a project URL never redirects a global token, and
-enabling the tracker stays a global decision.
+match the project URL; a project URL never redirects a global token. A project
+file cannot enable the tracker: only the global configuration or your
+[personal settings](#personal-project-settings) can.
 
 In the project menu values are labelled **Inherited** or **Overridden**.
 **R: Inherit global** removes the selected override so the value follows the
@@ -454,10 +455,9 @@ the host's files. Everything started in that box, in any directory, shares the
 network, variables and credentials given to it. A session never stores
 `box.env.set` values. A new box started from a host session of the same project
 gets the project's variables from that session's own environment, but not the
-global ones. As with the global values, such a launch does not carry `host`
-settings such as the personal browser. Pass `--env` or `--personal-browser`, or
-use a new terminal. The session keeps its project's proxy choice, but
-`config describe` shows the proxy there as `host-only`.
+global ones: pass `--env` or use a new terminal. A launch from a host session
+uses your saved personal browser choice for its project. The session keeps its
+project's proxy choice. `config describe` shows both there as `host-only`.
 
 Variables also reach the agent-box commands that an agent runs. A project that
 sets `XDG_CONFIG_HOME` or a `PATH` without Git changes where those commands look

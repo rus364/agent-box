@@ -46,15 +46,16 @@ def reconcile(*, force=False, from_host_menu=False):
     """
     if not force and in_session():
         return []
-    from . import runtime
-    has_saved = config.CONFIG_FILE.is_file()
+    from . import personal_config, runtime
+    # One project's settings may have installed shared skills and profiles without a global file.
+    has_saved = config.CONFIG_FILE.is_file() or personal_config.used()
     if not force and not (has_saved or _desktop_profiles()):
         return []
     if runtime.inside_box():
         raise AgentBoxError("Host integration settings must be applied on the host")
     try:
         with runtime.host_k3s.admission_lock(), apply_lock():
-            has_saved = config.CONFIG_FILE.is_file()
+            has_saved = config.CONFIG_FILE.is_file() or personal_config.used()
             identity = runtime_bundle.identity(PACKAGE_ROOT)
             refresh_host = force
             if has_saved and not force:

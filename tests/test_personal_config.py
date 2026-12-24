@@ -226,6 +226,77 @@ class PersonalConfigTests(unittest.TestCase):
                 self.assertEqual(os.environ["KUBECONFIG"], "/home/user/.kube/own")
                 self.assertNotIn("AGENT_BOX_HOST_CLUSTER", os.environ)
 
+    def test_an_account_chosen_for_one_project_never_returns_under_another_name(self):
+        """MiniMax keeps the directory in its own variable and every nested command restores it."""
+        from agent_box import mcode
+        for name in mcode.ACCOUNT_ENV:
+            os.environ.pop(name, None)
+        for name in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"):
+            with self.subTest(name=name):
+                os.chdir(self.first)
+                self.save({"box": {"env": {"set": {name: "/first/account"}}}})
+                with self.session(runtime.launch_config()):
+                    os.environ.update({mcode.BROKER: "socket", mcode.SAVED_DATA: "/first/account", mcode.SAVED_REGION: "cn",
+                                       mcode.DATA_ENV: "/first/account"})
+                    self.assertTrue(self.move(self.second))
+                    mcode.restore_account(os.environ)
+                    self.assertFalse(mcode.ACCOUNT_ENV & os.environ.keys())
+        # An account of the owner's own shell is not the project's to remove.
+        self.save({"workflow": {"parallel_tasks": 2}})
+        os.chdir(self.first)
+        with self.session(runtime.launch_config()):
+            os.environ.update({mcode.BROKER: "socket", mcode.SAVED_DATA: "/own/account"})
+            self.move(self.second)
+            mcode.restore_account(os.environ)
+            self.assertEqual(os.environ[mcode.DATA_ENV], "/own/account")
+
+    def test_requests_without_a_project_use_the_proxy_choice_of_the_one_they_serve(self):
+        """Quota and model requests read no project settings, yet the proxy is off for this project."""
+        saved = Config()
+        saved.agents.proxy.enabled, saved.agents.proxy.url = True, "http://proxy.example:8080"
+        save_config(saved)
+
+        def proxied():
+            return bool(runtime.provider_transport_environment(runtime.runtime_config_base(), {}).get("HTTPS_PROXY"))
+
+        self.assertTrue(proxied())
+        personal_config.save(self.second, {"agents": {"proxy": {"enabled": False}}}, baseline=saved)
+        self.assertTrue(proxied())
+        with self.session(runtime.launch_config()):
+            self.move(self.second)
+            self.assertFalse(proxied())
+        os.chdir(self.second)
+        self.assertFalse(proxied())
+
+    def test_a_nested_host_launch_keeps_the_projects_browser_choice(self):
+        """It starts on the same desktop, so the owner should not have to repeat the choice as a flag."""
+        saved = Config()
+        saved.host.personal_browser.enabled, saved.host.personal_browser.profile = True, "Global"
+        save_config(saved)
+        self.save({"host": {"personal_browser": {"profile": "Work"}}})
+        self.save({"host": {"personal_browser": {"enabled": False}}}, self.second)
+        with self.session(runtime.launch_config()):
+            browser = runtime.launch_config().host.personal_browser
+            self.assertEqual((browser.enabled, browser.profile), (True, "Work"))
+            flagged = runtime.launch_config(LaunchOptions(overrides={"personal-browser": False})).host.personal_browser
+            self.assertFalse(flagged.enabled)
+            os.chdir(self.second)
+            self.assertFalse(runtime.launch_config().host.personal_browser.enabled)
+        os.chdir(self.first)
+        with self.session(runtime.launch_config(), container=True), patch.object(runtime, "inside_box", return_value=True):
+            self.assertFalse(runtime.launch_config().host.personal_browser.enabled)
+
+    def test_a_tracker_on_another_server_is_refused_before_saving(self):
+        """Launches would refuse the mismatch later, after the owner has left the settings."""
+        saved = Config()
+        saved.tracker.connections["vikunja"] = TrackerConnection("https://one.example", "token")
+        project = {"tracker": {"provider": "vikunja", "project": "1", "connections": {"vikunja": {"url": "https://two.example"}}}}
+        with self.assertRaisesRegex(AgentBoxError, "different tracker server"):
+            personal_config.validate({"tracker": {"enabled": True}}, "draft", baseline=saved, project=project)
+        personal_config.validate({"workflow": {"parallel_tasks": 2}}, "draft", baseline=saved, project=project)
+        project["tracker"]["connections"]["vikunja"]["url"] = "https://one.example"
+        personal_config.validate({"tracker": {"enabled": True}}, "draft", baseline=saved, project=project)
+
     def test_a_managed_worker_of_any_provider_bypasses_the_proxy_its_project_turned_off(self):
         """Built-in providers must not send the project's code through a proxy its owner excluded."""
         from agent_box import provider_runner

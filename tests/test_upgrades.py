@@ -66,6 +66,16 @@ class AutomaticUpgradeTests(unittest.TestCase):
         self.assertNotEqual(self.marker.read_bytes(), first_marker)
         self.assertEqual(self.file.read_bytes(), original)
 
+    def test_personal_settings_alone_also_refresh_integrations(self):
+        """Enabling workflow for one project installs shared skills without a global file."""
+        self.file.unlink()
+        self.assertEqual(upgrades.reconcile(), [])
+        (self.root / "projects").mkdir()
+        self.assertTrue(upgrades.reconcile())
+        self.assertEqual(upgrades.reconcile(), [])
+        self.assertEqual(self.apply.call_count, 1)
+        self.assertFalse(self.file.exists())
+
     def test_failed_apply_retries_without_advancing_the_success_marker(self):
         """A partial integration write must not make the next launch skip recovery."""
         upgrades.reconcile()

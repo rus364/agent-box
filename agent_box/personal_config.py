@@ -21,7 +21,7 @@ from .atomicio import read_json
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, Config
 from .errors import AgentBoxError
 from .repo_binding import launch_root
-from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, field_rule, merge)
+from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, check_tracker_server, field_rule, merge)
 from .project_config import apply as apply_project
 
 _DEFAULTS = Config()
@@ -132,6 +132,11 @@ def validate(settings, path, *, baseline=None, project=None):
 
         result = layered(baseline, project or {}, settings)
         errors = config_module.validate(result, reviewers=baseline.workflow.review)
+        if settings.get("tracker", {}).get("enabled"):
+            # Launches refuse this mismatch, so saving it would only postpone the message.
+            provider = result.tracker.provider
+            bound = (project or {}).get("tracker", {}).get("connections", {}).get(provider, {}).get("url")
+            check_tracker_server(baseline.tracker.connection(provider).url, bound)
         check_kubeconfigs(result)
     if errors:
         raise AgentBoxError(f"{where}: {errors[0]}")
@@ -198,6 +203,12 @@ def current(base, root=None):
     if snapshot is not None and set(names) & set(snapshot["projects"]):
         return snapshot["settings"], names
     return ({} if inside_box() else load(root)), names
+
+
+def saved_browser():
+    """The desktop browser this project's owner chose, for a launch from a host session."""
+    saved = config_module.load_config().to_dict()
+    return Config.from_dict(merge(saved, {"host": load(project_root()).get("host", {})})).host.personal_browser
 
 
 def layered(base, project, settings, names=()):
@@ -288,6 +299,7 @@ def leave_session():
     Undoing it later cannot work: paths and proxy logins are read before the
     new project's settings, and its own session would record the old values.
     """
+    from . import mcode
     from .external_launch import builtin_environment
     from .runtime import inside_box
 
@@ -307,7 +319,11 @@ def leave_session():
             environment.pop(name, None)
     environment.pop(AGENT_PROXY_FILE, None)
     if opened is not None:
-        for name in opened["environment"]:
+        names = set(opened["environment"])
+        if names & mcode.ACCOUNT_ENV:
+            # The CLI keeps the chosen account under other names, which restore it in every nested command.
+            names |= mcode.ACCOUNT_ENV
+        for name in names:
             environment.pop(name, None)
         environment.update(opened["restore"])
     if environment != dict(os.environ):
