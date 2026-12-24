@@ -53,7 +53,6 @@ PASTE_DIALOG_CLOSED = "The dialog closed. Nothing was sent. "
 UNSURE = "Cannot verify an empty input field. Tap Screen to check."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 CODEX_UNAVAILABLE = "Cannot verify one available Codex conversation. Tap Screen to check."
-TURN_CHANGED = "The turn changed. Please resend."
 USAGE_FAILED = "Could not read the limits. Run agent-box usage all on the host."
 UNCONFIRMED = "Input unconfirmed. Tap Screen to check before retrying."
 UNSENT_DRAFT = "Your text may be left unsent in the editor. Tap Screen to check it, then Enter to send."
@@ -201,6 +200,10 @@ _FREEHAND_FOOTER = re.compile(r"\s*\S.*? · \S+\s+(?:\? for shortcuts|enter queu
                               r"(?:\s+context\s+[\u2500-\u259f]+\s*\d+%)?\s*")
 _FREEHAND_IDLE = "› Ask anything · / commands · @ files"
 _FREEHAND_BUSY = "› Write to the model; it reads this before its next step"
+
+
+def _freehand_busy(raw):
+    return "enter queues a message" in visible_text(raw).rstrip().split("\n")[-1]
 
 
 def _freehand_refusal(screen, lines, require_idle):
@@ -398,8 +401,7 @@ def pasted_draft(agent, screen, raw, value):
             continue
         prefix = match[0] + " "
         if agent == "freehand":
-            busy = "enter queues a message" in visible_text(raw).rstrip().split("\n")[-1]
-            prefix = match[0][:-1] + (_FREEHAND_BUSY if busy else _FREEHAND_IDLE)
+            prefix = match[0][:-1] + (_FREEHAND_BUSY if _freehand_busy(raw) else _FREEHAND_IDLE)
         blank = b"\n".join([*rows[:row], prefix.encode(), *rows[end:]])
         editor = replace(screen, fields=screen.fields | {"cursor_x": str(match.end() + 1), "cursor_y": str(row)})
         if not input_refusal(agent, editor, blank, value, editor_row=row):
@@ -1210,7 +1212,9 @@ class Bot:
             if key == "Escape" and not receipt.picture.dialog and not frame.dialog:
                 # Output can move while Esc is in flight, and the next turn can look the same.
                 return (receipt.pictured_turn == (generation, prompts)
-                        and frame.screen.identity == receipt.picture.screen.identity)
+                        and frame.screen.identity == receipt.picture.screen.identity
+                        # Freehand reports no start, so its idle picture cannot stand for a turn.
+                        and (not entry.pane_only or _freehand_busy(receipt.picture.raw) or receipt.picture.matches(frame)))
             return receipt.picture.matches(frame) and (value is None or frame.dialog)
 
         result = b"changed\n"
@@ -1335,7 +1339,7 @@ class Bot:
             self.say("This message has no controllable session. Use /menu.")
 
     def reply(self, message_id, value, *, source_id, date):
-        receipt, generation = self.receipt_target(message_id)
+        receipt, _ = self.receipt_target(message_id)
         if receipt and receipt.dialog_closed_at is not None and date <= receipt.dialog_closed_at:
             self.refuse(source_id, "The dialog closed before your reply arrived. Nothing was sent. "
                         "Reply again to send it as a new message.", receipt.entry)
@@ -1351,7 +1355,7 @@ class Bot:
             self.refuse(source_id, DIALOG if entry.turn is Turn.DIALOG
                         else "This notice takes no text. Tap Screen for the live pane.", entry)
         else:
-            self.accept_text(entry, value, source_id, generation=generation)
+            self.accept_text(entry, value, source_id)
 
     def react(self, chat, source_id, emoji):
         # Some chats disallow reactions. Neither their policy nor a timeout vetoes input.
@@ -1376,13 +1380,11 @@ class Bot:
         if message_id and receipt:
             self.remember(message_id, receipt, notice=True)
 
-    def accept_text(self, entry, value, source_id, *, generation=None):
+    def accept_text(self, entry, value, source_id):
         reason = text_refusal(value)
         with self.service.lock:
             if not self.has_entry_locked(entry) or self.service.stopped.is_set():
                 reason = reason or UNAVAILABLE
-            elif generation is not None and entry.generation != generation:
-                reason = reason or TURN_CHANGED
             generation = entry.generation
             endpoint = entry.codex_endpoint
             if entry.turn is Turn.DIALOG and entry.origin.agent == "agy":
@@ -1451,8 +1453,8 @@ class Bot:
             with self.service.lock:
                 if not self.has_entry_locked(entry) or self.service.stopped.is_set():
                     reason = UNAVAILABLE
-                elif entry.generation != generation:
-                    reason = DIALOG if entry.turn is Turn.DIALOG else TURN_CHANGED
+                elif entry.turn is Turn.DIALOG and entry.generation != generation:
+                    reason = DIALOG
                 elif entry.dialog_notice:
                     reason = DIALOG_PENDING
                 elif entry.turn is Turn.DIALOG and agent == "agy":

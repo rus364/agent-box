@@ -452,7 +452,8 @@ class Service:
         if completed:
             # A reply written while its turn ends is still about that turn.
             if entry.last_completion is not None:
-                entry.replies_since = entry.last_completion + 1
+                # Without a start hook, pictures of the turn share the previous report's generation.
+                entry.replies_since = entry.last_completion + (not entry.pane_only)
             entry.last_completion = entry.generation
         if entry.pane_only:
             entry.turn = Turn.UNKNOWN

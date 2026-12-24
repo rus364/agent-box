@@ -811,6 +811,52 @@ class TelegramControlTests(unittest.TestCase):
                 if deliver.called:
                     deliver.assert_called_once_with(self.one, "follow-up", self.one.generation)
 
+    def test_a_freehand_reply_survives_the_end_of_its_own_turn(self):
+        """Freehand reports no start, so a picture of the next turn looks like the previous report."""
+        self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
+        self.advance("finished")
+        self.receipt(self.one, 11)
+        for valid in (True, False):
+            self.advance("finished")
+            self.assertEqual(self.bot.receipts[11].current_text(), valid)
+
+    def test_escape_on_an_idle_freehand_picture_spares_a_turn_started_later(self):
+        """No start event tells the turns apart, so only a picture of a running turn may skip the frame check."""
+        self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", cursor_y="2", cursor_x="2", pane_width="80", pane_height="5")
+        rule = "─" * 76
+        idle = f"\n{rule}\n› Ask anything · / commands · @ files\n{rule}\n  gpt-6-luna · low   ? for shortcuts".encode()
+        busy = (f" ● Running…  4s\n{rule}\n› Write to the model; it reads this before its next step\n{rule}\n"
+                "  gpt-6-luna · low   enter queues a message").encode()
+        with (mock.patch.object(control, "capture", return_value=(screen, idle)) as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.show()
+            capture.return_value = screen, busy
+            self.press_key("Escape", 71)
+            tmux.assert_not_called()
+            capture.return_value = screen, busy.replace(b"4s", b"9s")
+            self.press_key("Escape", 71)
+            tmux.assert_called_once()
+
+    def test_a_turn_that_ends_during_the_paste_does_not_refuse_the_text(self):
+        """The session is the same and its editor is checked again. Only a dialog may stop the text."""
+        for ending, outcome in (("finished", "Delivered."), ("terminal-input", control.DIALOG)):
+            self.bot.selected = self.one
+            self.advance("started")
+            with (self.subTest(ending=ending),
+                  self.editor_delivery("follow-up", self.screen(cursor_y="2"), CLAUDE_EDITOR) as tmux):
+                execute = tmux.side_effect
+
+                def ends(origin, args, **kwargs):
+                    if args[0] == "load-buffer":
+                        self.advance(ending)
+                    return execute(origin, args, **kwargs)
+
+                tmux.side_effect = ends
+                self.handle("follow-up")
+                self.assertEqual(self.requests("sendMessage")[-1]["text"], outcome)
+
     def test_freehand_takes_text_during_a_turn_from_its_busy_editor(self):
         """The layout recorded during a turn invites a message, and Freehand reads it before its next step."""
         self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
@@ -2611,8 +2657,7 @@ class TelegramControlTests(unittest.TestCase):
                                      "Reply again to send it as a new message.")
                     self.assertEqual(refusal["reply_markup"], SCREEN_KEYBOARD)
                 self.handle("new request", reply=71, date=104)
-                accept.assert_called_once_with(self.one, "new request", self.message_id,
-                                               generation=self.one.generation)
+                accept.assert_called_once_with(self.one, "new request", self.message_id)
 
     def test_dialog_replies_refuse_unsafe_paste_and_unanchored_text(self):
         """Menu shortcuts and unverified replies must stay out of the pane."""
