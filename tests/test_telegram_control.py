@@ -25,12 +25,11 @@ CLAUDE_EDITOR = "────\n❯ \n────".encode()
 AGY_BUSY = ("● Upgrade the settings form\n○ Validate, review and land\n"
             "────────────────────\n> \n───────── ctx 89% ──\n"
             "esc to cancel                    auto · Gemini Neon · high · 68%(2h)").encode()
-QUESTION = {"question": "Which colour?", "multiSelect": False,
-            "options": [{"label": "Red"}, {"label": "Blue"}]}
-QUESTION_MENU = "Which colour?\n❯ 1. Red\n  2. Blue\nEnter to select".encode()
-BASH_REQUEST = '"Bash"\n{"command": "make check", "description": "Run tests"}'
-PERMISSION_MENU = ("Bash command\n  make check\n  Run tests\nDo you want to proceed?\n"
-                   "❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No").encode()
+CODEX_DIALOG = (b"Would you like to run the following command?\n\n"
+                b"  $ make check\n\n"
+                b"\xe2\x80\xba 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n"
+                b"  Press enter to confirm or esc to cancel\n"
+                b"  12:02\n")
 
 
 class TelegramControlTests(unittest.TestCase):
@@ -257,8 +256,8 @@ class TelegramControlTests(unittest.TestCase):
                 self.bot.selected = selected
                 for value, hint in (
                     ("/send", "reserved"),
-                    ("/allow", "reply to the permission notice"),
-                    ("/deny", "reply to the permission notice"),
+                    ("/allow", "Unknown command"),
+                    ("/deny", "Unknown command"),
                     ("/select", "/select ID"), ("/select bad", "unavailable"),
                     ("/status extra", "without arguments"), ("/screen extra", "without arguments"),
                     ("/help extra", "without arguments"), ("/usage extra", "without arguments"),
@@ -387,9 +386,10 @@ class TelegramControlTests(unittest.TestCase):
             for command in ("/status", "/screen"):
                 self.handle(command)
                 self.assertIn("unavailable", self.api.call_args.args[2]["text"])
-            for data in ("screen", "allow", "deny", "choice:0"):
-                self.press(data, 40)
-                self.assertIn("expired", self.api.call_args.args[2]["text"])
+            self.press("screen", 40)
+            self.assertIn("expired", self.api.call_args.args[2]["text"])
+            self.press("key:Enter", 40)
+            self.assertIn("unavailable", self.api.call_args.args[2]["text"])
             self.press("obsolete", 40)
             self.assertIn("Unknown button", self.api.call_args.args[2]["text"])
             self.press("screen", 40, date=0)
@@ -401,7 +401,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.handle(command)
                 self.assertEqual(len(self.requests("sendMessage")), 1)
                 self.assertIn("No live sessions", self.api.call_args.args[2]["text"])
-            for data in ("select:abc", "screen", "send", "allow", "deny", "choice:0"):
+            for data in ("select:abc", "screen", "key:Enter"):
                 self.api.reset_mock()
                 self.press(data, 40)
                 self.assertEqual([call.args[1] for call in self.api.call_args_list],
@@ -468,10 +468,10 @@ class TelegramControlTests(unittest.TestCase):
 
             self.api.return_value = {"result": {"message_id": 73}}
             self.handle("/select " + self.one.control_marker[:12])
-            with mock.patch.object(control, "capture", return_value=(self.screen(), b"Codex pane")) as capture:
+            with mock.patch.object(control, "capture", return_value=(self.screen(), "›".encode())) as capture:
                 self.press(screen["callback_data"], 72)
                 capture.assert_called_once_with(self.two)
-                self.assert_photo(b"Codex pane")
+                self.assert_photo("›".encode())
                 self.assertIs(self.bot.selected, self.one)
 
             self.registration("two")
@@ -541,7 +541,8 @@ class TelegramControlTests(unittest.TestCase):
             raise TimeoutError
 
         listener.accept.side_effect = accept
-        with mock.patch.object(notify_service, "Thread"), mock.patch.object(notify_service, "time") as clock:
+        with (mock.patch.object(notify_service, "Thread"), mock.patch.object(notify_service, "time") as clock,
+              mock.patch.object(self.service.deliveries, "join")):
             clock.monotonic.side_effect = [0, 2, 4]
             self.service.serve(listener, events)
         self.assertNotIn("fake", self.service.bots)
@@ -609,7 +610,7 @@ class TelegramControlTests(unittest.TestCase):
 
             with (mock.patch.object(self.bot, "handle", side_effect=record),
                   mock.patch.object(self.bot, "say") as say,
-                  mock.patch.object(control, "capture", return_value=(self.screen(), b"fresh pane")) as capture,
+                  mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)) as capture,
                   mock.patch.object(self.service.stopped, "wait", return_value=False)):
                 self.bot.poll()
         self.assertEqual(pending, [])
@@ -618,7 +619,7 @@ class TelegramControlTests(unittest.TestCase):
                                               mock.call(control.OFFLINE)])
         self.assertIn("offline", control.OFFLINE)
         self.assertIn("resend", control.OFFLINE)
-        self.assert_photo(b"fresh pane")
+        self.assert_photo(CLAUDE_EDITOR)
         capture.assert_called_once_with(self.one)
 
     def test_mixed_backlog_warns_once_even_when_the_latest_update_is_foreign(self):
@@ -1105,29 +1106,6 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(tmux.call_args_list[0].kwargs["data"], b"follow-up")
         self.assertEqual(self.reactions(), [(101, "👀"), (101, "👍")])
 
-    def test_offline_claude_question_discards_queued_text_before_the_next_stop(self):
-        """A polling outage must leave Claude in charge of the dialog and prevent a stale paste on recovery."""
-        route = self.event_route()
-        self.bot.selected = self.one
-        self.bot.connected = True
-        self.advance("started")
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)),
-              mock.patch.object(control, "send_text") as send):
-            self.handle("queued")
-            self.bot.connected = False
-            question = {"question": "Proceed?", "multiSelect": False, "options": [{"label": "Yes"}]}
-            self.assertIsNone(notify_service.submit_prompt(route, "native-question", question))
-            self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
-            self.assertIsNone(self.one.prompt)
-            self.assertEqual(self.service.deliveries.get_nowait()[2], "terminal-question")
-            self.bot.connected = True
-            self.advance("finished")
-            self.drain()
-            send.assert_not_called()
-        self.assertIsNone(self.one.queued)
-        self.assertEqual(self.reactions(), [(101, "👀"), (101, "👎")])
-        self.assertIn("dialog", self.requests("editMessageText")[0]["text"])
-
     def test_local_turn_exit_or_dialog_invalidates_scheduled_delivery(self):
         """No later Stop can resurrect text after its session or turn has been superseded."""
         for event, reason in (("started", "newer local turn"), ("exit", "session closed"),
@@ -1194,7 +1172,7 @@ class TelegramControlTests(unittest.TestCase):
         with (mock.patch.object(control, "capture") as capture,
               mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
             for raw, refusal in ((CLAUDE_EDITOR.replace(b" ", b" draft"), control.DRAFT),
-                                 (QUESTION_MENU, control.DIALOG), (b"starting", control.UNSURE)):
+                                 ("Which colour?\n❯ 1. Red\n  2. Blue\nEnter to select".encode(), control.DIALOG), (b"starting", control.UNSURE)):
                 capture.return_value = self.screen(), raw
                 self.handle("please start")
                 self.assertEqual(self.requests("sendMessage")[-1]["text"], refusal)
@@ -1484,13 +1462,14 @@ class TelegramControlTests(unittest.TestCase):
             screen = self.screen(pane_width=str(cols), pane_height=str(rows))
             with (self.subTest(cols=cols, rows=rows),
                   mock.patch.object(control, "capture", return_value=(screen, b"pane")),
+                  mock.patch.object(control.time, "sleep"),
                   mock.patch.object(control, "render", return_value=b"png")):
                 self.handle("/screen")
                 _, method, body = self.api.call_args.args
                 self.assertEqual(method, "sendDocument" if document else "sendPhoto")
                 self.assertEqual(body["document" if document else "photo"], b"png")
                 self.assertEqual(body["chat_id"], -101)
-                self.assertIn("Input is unavailable", body["caption"])
+                self.assertEqual(body["reply_markup"], control.screen_keyboard(True))
                 self.assertIs(self.bot.receipts[71].entry, self.one)
 
     def test_command_age_counts_to_its_fetch_not_to_a_slow_batch(self):
@@ -1505,14 +1484,14 @@ class TelegramControlTests(unittest.TestCase):
         self.completion()
         for fields, invited in (({}, True), ({"pane_in_mode": "1"}, False), ({"bracket_paste_flag": "0"}, False)):
             with (self.subTest(fields=fields),
-                  mock.patch.object(control, "capture", return_value=(self.screen(**fields), b"pane"))):
+                  mock.patch.object(control, "capture", return_value=(self.screen(**fields), CLAUDE_EDITOR))):
                 self.handle("/screen")
-                caption = self.assert_photo(b"pane")
+                caption = self.assert_photo(CLAUDE_EDITOR)
                 self.assertEqual(caption.startswith("Reply with text"), invited, caption)
 
     def test_screen_failures_keep_a_readable_text_reply_target(self):
         """An unavailable renderer or upload must not leave the user without a usable screen."""
-        raw = b"\x1b]8;;https://hidden\x1b\\\x1b[1m<&>\x1b[0m\x1b]8;;\x07"
+        raw = b"\x1b]8;;https://hidden\x1b\\\x1b[1m<&>\x1b[0m\x1b]8;;\x07\n" + CLAUDE_EDITOR
         self.bot.selected = self.one
         self.completion()
         for stage in ("render", "upload"):
@@ -1528,7 +1507,7 @@ class TelegramControlTests(unittest.TestCase):
                 methods = [call.args[1] for call in self.api.call_args_list]
                 self.assertEqual(methods, ["sendMessage"] if stage == "render" else ["sendPhoto", "sendMessage"])
                 body = self.api.call_args.args[2]
-                self.assertEqual(body["text"], "Reply with text for this session.\n<pre>&lt;&amp;&gt;</pre>")
+                self.assertEqual(body["text"], "Reply with text for this session.\n<pre>&lt;&amp;&gt;\n────\n❯\n────</pre>")
                 self.assertEqual(body["parse_mode"], "HTML")
                 self.assertIs(self.bot.receipts[71].entry, self.one)
 
@@ -1575,9 +1554,9 @@ class TelegramControlTests(unittest.TestCase):
         self.advance("started")
         self.advance("finished")
         self.service.notice_receipt(self.one, "finished", generation, None)(13)
-        with mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")) as capture:
+        with mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)) as capture:
             self.handle("/screen", reply=13)
-            self.assertIn("Input is unavailable", self.assert_photo(b"origin pane"))
+            self.assertIn("Input is unavailable", self.assert_photo(CLAUDE_EDITOR))
             for message_id in (11, 12, 13, 71):
                 self.handle("stale text", reply=message_id)
                 self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
@@ -1617,11 +1596,11 @@ class TelegramControlTests(unittest.TestCase):
         """A multiline or control-character reply cannot paste or consume an older tmux turn."""
         screen = self.screen(bracket_paste_flag="")
         self.completion()
-        with (mock.patch.object(control, "capture", return_value=(screen, b"editor")),
+        with (mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)),
               mock.patch.object(control, "read_screen", return_value=screen),
               mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b""]) as tmux):
             self.handle("/screen", reply=11)
-            self.assertIn("(one line only).", self.assert_photo(b"editor"))
+            self.assertIn("(one line only).", self.assert_photo(CLAUDE_EDITOR))
             self.api.return_value = {"result": {"message_id": 72}}
             for value in ("first\nsecond", "trailing newline\n", "first\u2028second", "escape\x1b", "return\r"):
                 with self.subTest(value=value):
@@ -1716,52 +1695,27 @@ class TelegramControlTests(unittest.TestCase):
               mock.patch.object(notify, "bot_request", side_effect=deliver_part)):
             self.service.send_events()
 
-        with mock.patch.object(control, "capture", return_value=(screen, b"current origin")) as capture:
+        with mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)) as capture:
             for message_id in (11, 12, 13):
                 self.handle("/screen", reply=message_id)
-                self.assertIn("Input is unavailable", self.assert_photo(b"current origin"))
+                self.assertIn("Input is unavailable", self.assert_photo(CLAUDE_EDITOR))
                 self.handle("stale text", reply=message_id)
                 self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
             self.assertEqual(capture.call_args_list, [mock.call(self.one)] * 3)
         self.assertIs(self.one.turn, notify_service.Turn.WAITING)
         self.assertIs(self.bot.selected, self.two)
 
-    def test_prompt_turnover_and_native_decisions(self):
-        """Only the still pending Claude hook receives a decision or question answer."""
-        for kind, response, expected in [("native-permission", "/deny", "deny"), ("native-input", "answer", "answer")]:
-            with self.subTest(kind=kind), ExitStack() as stack:
-                hook, peer = socket.socketpair()
-                stack.enter_context(hook)
-                stack.enter_context(peer)
-                hook.settimeout(1)
-                peer.settimeout(0.5)
-                prompt = notify_service.Prompt(peer, kind, time.monotonic() + 20)
-                self.one.prompt = prompt
-                self.receipt(self.one, 61, prompt=prompt)
-                self.one.generation += 1
-                self.receipt(self.one, 62, prompt=prompt)
-                with (mock.patch.object(control, "pane_fields", return_value={"live": "1"}),
-                      mock.patch.object(control, "capture", return_value=(self.screen(), b"current prompt"))):
-                    self.handle("/screen", reply=61)
-                    self.assert_photo(b"current prompt")
-                    for message_id in (61, 71):
-                        self.handle(response, reply=message_id)
-                        self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
-                    self.handle(response, reply=62)
-                    self.handle(response, reply=62)
-                self.assertEqual(json.loads(hook.recv(1024)), expected)
-                self.assertEqual(hook.recv(1), b"")
-
-    def test_reserved_prefixes_never_answer_a_native_question(self):
+    def test_reserved_prefixes_never_answer_a_native_input(self):
         """`!` and padded `/` replies stay commands; submitting them would consume Claude's request."""
         hook, peer = socket.socketpair()
         with hook, peer:
             peer.settimeout(0.5)
-            prompt = notify_service.Prompt(peer, "native-input", time.monotonic() + 20)
+            self.bot.connected = True
+            prompt = notify_service.Prompt(peer, time.monotonic() + 20)
             self.one.prompt = prompt
             self.receipt(self.one, 61, prompt=prompt)
             with mock.patch.object(control, "pane_fields", return_value={"live": "1"}):
-                for value in ("!help", "  /deny"):
+                for value in ("!help", "  /screen extra"):
                     self.handle(value, reply=61)
                     self.assertIn("text answer", self.api.call_args.args[2]["text"])
             self.assertIs(self.one.prompt, prompt)
@@ -1824,145 +1778,6 @@ class TelegramControlTests(unittest.TestCase):
         self.one.codex_endpoint = "/tmp/ab-rc-test/server.sock"
         self.bot.selected = self.one
 
-    def queue_prompt(self, route, kind, detail):
-        client = self.enterContext(socket.socket(socket.AF_UNIX))
-        client.settimeout(2)
-        client.connect(route[notify_service.SOCKET_ENV])
-        client.sendall(json.dumps([route[notify_service.ROUTE_ENV], self.one.origin.agent, kind, detail]).encode()
-                       + b"\n")
-        self.assertEqual(client.recv(1), b"1")
-        job = self.service.deliveries.get(timeout=2)
-        self.service.deliveries.task_done()
-        self.service.deliveries.put(job)
-        return client
-
-    def native_prompt(self, route, detail="make check", *, kind="native-permission", message_id=88, during_send=None):
-        client = self.queue_prompt(route, kind, detail)
-        self.service.deliveries.put(None)
-        with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields),
-              mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": message_id}},
-                                side_effect=during_send) as api):
-            self.service.send_events()
-        return client, api.call_args.args[2] if api.called else None
-
-    def test_codex_permissions_require_the_sessions_own_private_endpoint(self):
-        """A grant for local input, an inherited route or another agent must never authorize an approval."""
-        route = self.event_route()
-        self.bot.connected = True
-        self.one.origin = replace(self.one.origin, agent="codex", provider_remote=True)
-
-        def refused(grant, agent, kind):
-            with socket.socket(socket.AF_UNIX) as client:
-                client.settimeout(2)
-                client.connect(grant[notify_service.SOCKET_ENV])
-                client.sendall(json.dumps([grant[notify_service.ROUTE_ENV], agent, kind, "check"]).encode() + b"\n")
-                self.assertEqual(client.recv(1), b"")
-                self.assertTrue(self.service.deliveries.empty())
-                self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
-
-        refused(route, "codex", "native-permission")
-        notify_service.submit(route, "codex", notify_service.CODEX_ENDPOINT, "/tmp/ab-rc-test/server.sock")
-        refused(notify_service.route_environment(route, inherited=True), "codex", "native-permission")
-        refused(route, "claude", "native-permission")
-        refused(route, "codex", "native-input")
-        self.bot.selected = self.one
-        self.advance("started")
-        with mock.patch.object(control, "_codex_turn", return_value="busy"):
-            self.handle("queued before approval")
-        self.assertIsNotNone(self.one.queued)
-        client, notice = self.native_prompt(route)
-        self.assertIn("Codex", notice["text"])
-        self.assertNotIn("Claude", notice["text"])
-        self.assertIn("make check", notice["text"])
-        self.assertEqual(notice["reply_markup"], notify.inline_keyboard(("Screen", "screen"), ("Allow", "allow"),
-                                                                        ("Deny", "deny")))
-        self.assertIsNone(self.one.queued)
-        self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
-        with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
-            self.handle("/allow", reply=88)
-        self.assertEqual(json.loads(client.recv(1024)), "allow")
-        self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-        self.assertIn("sent to Codex", self.requests("sendMessage")[-1]["text"])
-        self.drain()
-        self.assertIn(control.DIALOG, self.requests("editMessageText")[-1]["text"])
-
-    def test_offline_codex_permission_still_notifies_without_decision_buttons(self):
-        """While polling reconnects, the user must know to answer in the terminal or app without a live grant."""
-        self.codex_session()
-        route = self.event_route()
-        self.bot.connected = False
-        detail = {"detail": "make check", "action": "allow"}
-        self.assertIsNone(notify_service.submit_prompt(route, "native-permission", detail, agent="codex"))
-        self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
-        self.assertIsNone(self.one.prompt)
-        self.bot.connected = True
-        self.service.deliveries.put(None)
-        with mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api:
-            self.service.send_events()
-        api.assert_called_once()
-        notice = api.call_args.args[2]
-        self.assertIn("Permission required", notice["text"])
-        self.assertIn("terminal or the ChatGPT app", notice["text"])
-        self.assertEqual(notice["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
-
-    def test_codex_offers_only_available_decisions(self):
-        """A forged button or typed reply cannot turn a decline-only prompt into an approval."""
-        self.codex_session()
-        route = self.event_route()
-        self.bot.connected = True
-        for offered, missing, action in (("allow", "deny", "decline"), ("deny", "allow", "approve")):
-            with self.subTest(offered=offered):
-                client, notice = self.native_prompt(route, {"detail": "make check", "action": offered})
-                self.assertEqual(notice["reply_markup"], notify.inline_keyboard(
-                    ("Screen", "screen"), (offered.title(), offered)))
-                self.assertNotIn("/" + missing, notice["text"])
-                with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
-                    self.press(missing, 88)
-                    self.handle("/" + missing, reply=88)
-                    self.assertEqual(self.requests("sendMessage")[-1]["text"],
-                                     f"Codex offers only {offered.title()} here. Use Codex to {action}.")
-                    self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
-                    self.press(offered, 88)
-                self.assertEqual(json.loads(client.recv(1024)), offered)
-
-    def test_codex_local_answer_retires_buttons_and_resumes_queueing(self):
-        """A terminal answer can race the Telegram upload but must leave no actionable permission behind."""
-        self.codex_session()
-        route = self.event_route()
-        self.bot.connected = True
-
-        def resolve(*args, **kwargs):
-            notify_service.submit(route, "codex", "resumed", "")
-            return {"result": {"message_id": 88}}
-
-        for during_send, stopped in ((None, False), (resolve, False), (None, True)):
-            with self.subTest(in_flight=bool(during_send), stopped=stopped):
-                self.api.reset_mock()
-                self.advance("started")
-                client, _ = self.native_prompt(route, during_send=during_send)
-                if stopped:
-                    notify_service.submit(route, "codex", "finished", "")
-                if not during_send:
-                    resolve()
-                self.assertEqual(client.recv(1), b"")
-                self.assertIsNone(self.one.prompt)
-                expected = notify_service.Turn.WAITING if stopped else notify_service.Turn.BUSY
-                self.assertIs(self.one.turn, expected)
-                self.drain()
-                edit, = self.requests("editMessageText")
-                self.assertEqual(edit["message_id"], 88)
-                self.assertIn("Approval closed here", edit["text"])
-                self.assertEqual(edit["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
-                self.press("allow", 88)
-                self.assertIn("expired", self.requests("sendMessage")[-1]["text"])
-                if stopped:
-                    continue
-                with mock.patch.object(control, "_codex_turn", return_value="busy"):
-                    self.handle("follow-up")
-                self.assertIsNotNone(self.one.queued)
-                self.press("cancel", 71)
-                self.drain()
-
     def test_codex_screen_reply_uses_host_or_box_launcher_with_stdin_only(self):
         """A private turn bypasses the composer and paste limits even when the visible pane is attached."""
         value = '  $(literal) & π\nsecond line  '
@@ -1972,9 +1787,10 @@ class TelegramControlTests(unittest.TestCase):
                 self.codex_session(container=container)
                 self.completion()
                 screen = self.screen(session_attached=attached, bracket_paste_flag="")
-                with mock.patch.object(control, "capture", return_value=(screen, b"draft")) as capture:
+                draft = "› draft".encode()
+                with mock.patch.object(control, "capture", return_value=(screen, draft)) as capture:
                     self.handle("/screen")
-                    self.assertEqual(self.assert_photo(b"draft", screen), "Reply with text for this session.")
+                    self.assertEqual(self.assert_photo(draft, screen), "Reply with text for this session.")
                     with mock.patch.object(control.subprocess, "run",
                                            return_value=mock.Mock(returncode=0, stdout=b"sent\n")) as run:
                         self.handle(value, reply=71)
@@ -2235,13 +2051,13 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIn("unconfirmed", edit["text"])
         self.assertNotIn("Not delivered", edit["text"])
 
-    def test_provider_remote_sessions_keep_screens_and_native_decisions_without_text(self):
+    def test_provider_remote_sessions_keep_screens_without_text(self):
         """A phone turn may have no terminal activity for the completion guard to detect."""
         self.one.origin = replace(self.one.origin, provider_remote=True)
         self.bot.connected = True
         screen = self.screen()
         with (mock.patch.object(control, "pane_fields", return_value=screen.fields) as fields,
-              mock.patch.object(control, "capture", return_value=(screen, b"visible")),
+              mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)),
               mock.patch.object(control, "send_text") as send):
             self.service.notice_receipt(self.one, "finished", 0, None)(11)
             fields.assert_not_called()
@@ -2249,554 +2065,11 @@ class TelegramControlTests(unittest.TestCase):
             self.handle("/select " + self.one.control_marker[:12])
             self.assertIs(self.bot.selected, self.one)
             self.handle("/screen", reply=11)
-            self.assertEqual(self.assert_photo(b"visible"), html.escape(control.PROVIDER_REMOTE))
+            self.assertEqual(self.assert_photo(CLAUDE_EDITOR), html.escape(control.PROVIDER_REMOTE))
             for target in (11, 71):
                 self.handle("text", reply=target)
                 self.assertEqual(self.api.call_args.args[2]["text"], control.PROVIDER_REMOTE)
             send.assert_not_called()
-
-            hook, peer = socket.socketpair()
-            with hook, peer:
-                hook.settimeout(1)
-                prompt = notify_service.Prompt(peer, "native-permission", time.monotonic() + 20)
-                self.one.prompt = prompt
-                self.service.notice_receipt(self.one, prompt.kind, 0, prompt)(12)
-                self.handle("/allow", reply=12)
-                self.assertEqual(json.loads(hook.recv(1024)), "allow")
-
-    def test_sender_downgrades_delayed_native_notices_and_releases_unroutable_hooks(self):
-        """Only a saved reply target lets a native hook keep waiting for Telegram."""
-        self.bot.connected = True
-        permission_reply = "Reply /allow or /deny"
-        for case, kind, expected in (
-            ("expired", "native-permission", "Permission required in the terminal"),
-            ("expired", "native-question", "question in the terminal"),
-            ("canceled", "native-input", "Waiting for input in the terminal"),
-            ("turnover", "native-permission", "Permission required in the terminal"),
-            ("unavailable pane", "native-input", "Waiting for input in the terminal"),
-            ("no hook", "native-permission", "Permission required in the terminal"),
-            ("delivery failed", "native-permission", permission_reply),
-            ("missing message ID", "native-permission", permission_reply),
-            ("receipt rejected", "native-permission", permission_reply),
-            ("expires in flight", "native-permission", permission_reply),
-            ("pending", "native-permission", permission_reply),
-        ):
-            with self.subTest(case=case):
-                self.bot.receipts.clear()
-                hook, peer = socket.socketpair()
-                with hook, peer, ExitStack() as stack:
-                    hook.settimeout(1)
-                    now = time.monotonic()
-                    deadline = now - 1 if case == "expired" else now + 20
-                    prompt = None if case == "no hook" else notify_service.Prompt(peer, kind, deadline)
-                    self.one.prompt = prompt
-                    generation = self.one.generation
-                    self.service.deliveries.put((self.one, "claude", kind, "detail", "",
-                                                 generation, prompt))
-                    self.service.deliveries.put(None)
-                    if case == "canceled":
-                        hook.close()
-                    replacement = None
-                    if case == "turnover":
-                        replacement = mock.Mock(spec=notify_service.Prompt)
-                        self.one.prompt = replacement
-                        self.one.generation += 1
-
-                    def send_notice(*_args, **_kwargs):
-                        if case == "delivery failed":
-                            return None
-                        if case == "missing message ID":
-                            return {"result": {}}
-                        if case == "receipt rejected":
-                            stack.enter_context(mock.patch.object(self.two, "control_user", 203))
-                        if case == "expires in flight":
-                            prompt.deadline = now - 1
-                        return {"result": {"message_id": 88}}
-
-                    fields = None if case == "unavailable pane" else self.screen().fields
-                    with (mock.patch.object(control, "pane_fields", return_value=fields),
-                          mock.patch.object(notify, "bot_request", side_effect=send_notice) as api):
-                        self.service.send_events()
-                        api.assert_called_once()
-                        self.assertIn(expected, api.call_args.args[2]["text"])
-                        if case == "expired":
-                            self.assertEqual(api.call_args.args[2]["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
-                        receipt = self.bot.receipts.get(88)
-                        if case == "pending":
-                            self.assertIs(receipt.prompt, prompt)
-                            self.assertIs(self.one.prompt, prompt)
-                            self.handle("/allow", reply=88)
-                            self.assertEqual(json.loads(hook.recv(1024)), "allow")
-                        else:
-                            if case in {"delivery failed", "missing message ID", "receipt rejected"}:
-                                self.assertIsNone(receipt)
-                            else:
-                                self.assertIsNone(receipt.prompt)
-                                with mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")):
-                                    self.handle("/screen", reply=88)
-                                self.assert_photo(b"origin pane")
-                            self.assertIs(self.one.prompt, replacement)
-                            if prompt is not None and case not in {"canceled", "turnover"}:
-                                self.assertEqual(hook.recv(1), b"")
-                    if replacement is not None:
-                        replacement.finish.assert_not_called()
-
-    def test_permission_buttons_decide_only_their_own_request_once(self):
-        """A stale button, another user or a forged action cannot decide a live permission."""
-        self.bot.connected = True
-        self.receipt(self.two, 87)
-        for message_id, decision in enumerate(("allow", "deny"), 88):
-            hook, peer = socket.socketpair()
-            with self.subTest(decision=decision), hook, peer:
-                hook.settimeout(1)
-                now = time.monotonic()
-                prompt = notify_service.Prompt(peer, "native-permission", now + 20)
-                self.one.prompt = prompt
-                generation = self.one.generation
-                self.service.deliveries.put((self.one, "claude", prompt.kind, "detail", "",
-                                             generation, prompt))
-                self.service.deliveries.put(None)
-                with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields) as probe,
-                      mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": message_id}}) as api):
-                    self.service.send_events()
-                    keyboard = api.call_args.args[2]["reply_markup"]["inline_keyboard"]
-                    buttons = {row[0]["text"]: row[0]["callback_data"] for row in keyboard}
-                    self.assertEqual(set(buttons), {"Screen", "Allow", "Deny"})
-                    action = buttons[decision.title()]
-                    probe.reset_mock()
-                    self.api.reset_mock()
-                    self.press(action, message_id, user=203)
-                    self.press(action, message_id, chat=-102)
-                    self.api.assert_not_called()
-                    self.press(action, message_id - 1)
-                    self.assertIn("expired", self.api.call_args.args[2]["text"])
-                    self.press("choice:0", message_id)
-                    probe.assert_not_called()
-                    self.assertIs(self.one.prompt, prompt)
-                    self.press(action, message_id)
-                    self.assertIn("sent to Claude", self.api.call_args.args[2]["text"])
-                    self.press(action, message_id)
-                    self.assertIn("expired", self.api.call_args.args[2]["text"])
-                    probe.assert_called_once_with(self.one)
-                    self.assertEqual(json.loads(hook.recv(1024)), decision)
-                    self.assertEqual(hook.recv(1), b"")
-                    self.assertEqual(self.one.generation, generation + 1)
-
-    def reap_once(self):
-        with (mock.patch.object(self.service.stopped, "wait", side_effect=[False, True]),
-              mock.patch.object(notify_service, "_target_live", return_value=notify_service.TargetState.LIVE)):
-            self.service.retire_closed()
-
-    def expire_hook(self, client):
-        # A stale open socket must not mask a lost receipt.
-        self.one.prompt.deadline = time.monotonic() - 1
-        self.reap_once()
-        self.assertEqual(client.recv(1), b"")
-
-    def test_question_reply_returns_only_a_unique_complete_label_to_the_live_hook(self):
-        """A reply selects the original spelling. Prefixes and case collisions cannot choose for the user."""
-        self.bot.connected = True
-        route = self.event_route()
-        client, _ = self.native_prompt(route, QUESTION, kind="native-question")
-        with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields),
-              mock.patch.object(control, "capture") as capture):
-            self.handle("blu", reply=88)
-            self.assertIn("Tap an option", self.requests("sendMessage")[-1]["text"])
-            self.handle("  bLUE\n", reply=88)
-            self.assertEqual(json.loads(client.recv(1024)), "Blue")
-            ambiguous = QUESTION | {"options": [{"label": "Tea"}, {"label": "TEA"}]}
-            client, _ = self.native_prompt(route, ambiguous, kind="native-question")
-            self.handle("tea", reply=88)
-            self.assertIn("Tap an option", self.requests("sendMessage")[-1]["text"])
-            self.press("choice:0", 88)
-            self.assertEqual(json.loads(client.recv(1024)), "Tea")
-            capture.assert_not_called()
-
-    def test_literal_question_reply_wins_over_a_case_insensitive_collision(self):
-        """Distinct spellings are unambiguous only when the reply preserves the label's case."""
-        self.bot.connected = True
-        route = self.event_route()
-        question = QUESTION | {"options": [{"label": "Tea"}, {"label": "TEA"}]}
-        with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
-            for label in ("Tea", "TEA"):
-                with self.subTest(label=label):
-                    client, _ = self.native_prompt(route, question, kind="native-question")
-                    self.handle("tea", reply=88)
-                    self.assertIn("Tap an option", self.requests("sendMessage")[-1]["text"])
-                    self.handle(f"  {label} ", reply=88)
-                    self.assertEqual(json.loads(client.recv(1024)), label)
-
-    def test_expired_question_uses_the_original_menu_once_for_a_button_or_label(self):
-        """A timeout changes the delivery path without changing the answer or the target."""
-        self.bot.connected = True
-        self.bot.selected = self.two
-        route = self.event_route()
-        for reply, digit in ((None, "2"), (" red ", "1")):
-            with self.subTest(reply=reply):
-                client, _ = self.native_prompt(route, QUESTION, kind="native-question")
-                self.expire_hook(client)
-                with (mock.patch.object(control, "capture", return_value=(self.screen(), QUESTION_MENU)),
-                      mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-                    if reply:
-                        self.handle(reply, reply=88)
-                    else:
-                        self.press("choice:1", 88)
-                    self.assertIn("sent to Claude", self.requests("sendMessage")[-1]["text"])
-                    self.press("choice:1", 88)
-                tmux.assert_called_once()
-                origin, command = tmux.call_args.args
-                self.assertIs(origin, self.one.origin)
-                self.assertEqual(command[0], "if-shell")
-                self.assertEqual(command[-2], f"send-keys -t 0 {digit} ; display-message -p sent")
-                self.assertIs(self.one.turn, notify_service.Turn.BUSY)
-                self.assertIs(self.bot.selected, self.two)
-
-    def test_expired_question_rejects_different_menu_replacement_and_turn_races(self):
-        """Transcript matches, renumbered answers and a stale capture must never type into a new pane."""
-        self.bot.connected = True
-        route = self.event_route()
-        client, _ = self.native_prompt(route, QUESTION, kind="native-question")
-        self.expire_hook(client)
-        screen = self.screen()
-        with mock.patch.object(control, "_tmux") as tmux:
-            for frame, raw in (
-                (screen, QUESTION_MENU.replace(b"Which", b"Another")),
-                (screen, QUESTION_MENU.replace(b"Blue", b"Blueberry")),
-                (screen, QUESTION_MENU.replace(b"2.", b"3.")),
-                (screen, QUESTION_MENU + b"\n" + CLAUDE_EDITOR),
-                (screen, QUESTION_MENU + b"\n" + PERMISSION_MENU),
-                (screen, QUESTION_MENU + b"\nPermission required"),
-                (self.screen(pane_id="%2"), QUESTION_MENU),
-                (self.screen(pane_in_mode="1"), QUESTION_MENU),
-                (None, b""),
-            ):
-                with self.subTest(raw=raw, frame=frame), mock.patch.object(control, "capture", return_value=(frame, raw)):
-                    self.press("choice:1", 88)
-                    self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            changed = replace(screen, digest=b"changed")
-            with mock.patch.object(control, "capture", side_effect=[(screen, QUESTION_MENU), (changed, b"")]):
-                self.press("choice:1", 88)
-                self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-
-            def stop_before_commit(entry):
-                self.advance("finished")
-                return screen
-
-            with (mock.patch.object(control, "capture", return_value=(screen, QUESTION_MENU)),
-                  mock.patch.object(control, "read_screen", side_effect=stop_before_commit)):
-                self.press("choice:1", 88)
-                self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            self.assertIs(self.one.turn, notify_service.Turn.WAITING)
-            tmux.assert_not_called()
-
-    def test_guard_refusal_allows_a_fresh_capture_but_a_lost_key_ack_consumes_the_choice(self):
-        """Only explicit guard failure proves that a second tap cannot submit the same answer twice."""
-        self.bot.connected = True
-        route = self.event_route()
-        client, _ = self.native_prompt(route, QUESTION, kind="native-question")
-        self.expire_hook(client)
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), QUESTION_MENU)),
-              mock.patch.object(control, "_tmux", side_effect=[b"changed\n", None]) as tmux):
-            self.press("choice:0", 88)
-            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            self.press("choice:0", 88)
-            self.assertIn("unconfirmed", self.requests("sendMessage")[-1]["text"])
-            self.press("choice:0", 88)
-            self.assertIn("expired", self.requests("sendMessage")[-1]["text"])
-        self.assertEqual(tmux.call_count, 2)
-
-    def test_queued_question_cannot_regain_buttons_after_an_early_disconnect(self):
-        """Slow delivery can outlast a live hook, but must never revive a cancelled one."""
-        self.bot.connected = True
-        route = self.event_route()
-        for outcome in ("cancelled", "cancelled between checks", "timed out"):
-            with self.subTest(outcome=outcome):
-                if outcome == "timed out":
-                    with mock.patch.object(notify_service, "PROMPT_TIMEOUT", 0.02):
-                        self.assertIsNone(notify_service.submit_prompt(route, "native-question", QUESTION))
-                else:
-                    client = self.queue_prompt(route, "native-question", QUESTION)
-                    client.close()
-                with self.service.lock:
-                    prompt = self.one.prompt
-                if outcome == "cancelled":
-                    self.reap_once()
-                prompt.deadline = time.monotonic() - 1
-                self.reap_once()
-                self.service.deliveries.put(None)
-                with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields),
-                      mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api,
-                      mock.patch.object(control, "capture", return_value=(self.screen(), QUESTION_MENU)),
-                      mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-                    self.service.send_events()
-                    markup = api.call_args.args[2]["reply_markup"]
-                    self.press("choice:0", 88)
-                    if outcome != "timed out":
-                        self.assertEqual(markup, notify.inline_keyboard(notify.SCREEN_BUTTON))
-                        self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-                        tmux.assert_not_called()
-                    else:
-                        self.assertEqual(markup, notify.inline_keyboard(
-                            notify.SCREEN_BUTTON, ("Red", "choice:0"), ("Blue", "choice:1")))
-                        tmux.assert_called_once()
-                        self.assertIn("send-keys -t 0 1 ", tmux.call_args.args[1][-2])
-
-    def test_cancelled_hook_and_expired_codex_approval_never_gain_menu_access(self):
-        """An early disconnect or a different agent cannot authorize a later lookalike menu."""
-        self.bot.connected = True
-        route = self.event_route()
-        client, _ = self.native_prompt(route)
-        cancelled = self.one.prompt
-        client.close()
-        self.reap_once()
-        self.assertIsNone(self.one.prompt)
-        cancelled.deadline = time.monotonic() - 1
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), PERMISSION_MENU)) as capture,
-              mock.patch.object(control, "_tmux") as tmux):
-            self.press("allow", 88)
-            self.assertIn("expired", self.requests("sendMessage")[-1]["text"])
-            self.codex_session()
-            client, _ = self.native_prompt(route, message_id=89)
-            self.expire_hook(client)
-            self.press("allow", 89)
-            self.assertIn("expired", self.requests("sendMessage")[-1]["text"])
-            capture.assert_not_called()
-            tmux.assert_not_called()
-
-    def test_expired_permissions_use_only_the_numbered_one_time_decision(self):
-        """Deny can move below a persistent grant. Neither button may authorize that grant."""
-        self.bot.connected = True
-        route = self.event_route()
-        for action, digit in (("allow", "1"), ("deny", "3")):
-            with self.subTest(action=action):
-                client, _ = self.native_prompt(route, BASH_REQUEST)
-                self.expire_hook(client)
-                self.assertTrue(notify_service.submit(route, "claude", "permission", ""))
-                self.assertTrue(self.service.deliveries.empty())
-                with (mock.patch.object(control, "capture") as capture,
-                      mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-                    for pane in (CLAUDE_EDITOR, QUESTION_MENU, PERMISSION_MENU.replace(b"1. Yes", b"1. Yes, always"),
-                                 PERMISSION_MENU.replace(b"Do you want to proceed?", b"Is this useful?")):
-                        capture.return_value = self.screen(), pane
-                        self.press(action, 88)
-                        self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-                    tmux.assert_not_called()
-                    capture.return_value = self.screen(), PERMISSION_MENU
-                    self.press(action, 88)
-                    self.assertIn("sent to Claude", self.requests("sendMessage")[-1]["text"])
-                tmux.assert_called_once()
-                self.assertEqual(tmux.call_args.args[1][-2], f"send-keys -t 0 {digit} ; display-message -p sent")
-
-    def test_expired_permission_must_identify_the_request_in_the_active_menu(self):
-        """A generic companion event cannot transfer either button to another command or file."""
-        self.bot.connected = True
-        route = self.event_route()
-        generic = PERMISSION_MENU[PERMISSION_MENU.index(b"Do you want"):]
-        options = generic[generic.index(b"\n"):]
-        for detail, expected, changed in (
-            (BASH_REQUEST, PERMISSION_MENU, PERMISSION_MENU.replace(b"make check", b"make check && make install")),
-            (BASH_REQUEST, PERMISSION_MENU, b"Bash command\n  make install\n  make check\n" + generic),
-            ('"Edit"\n{"file_path": "/work/config"}', b"Do you want to make this edit to /work/config?" + options,
-             b"Do you want to make this edit to /work/config.old?" + options),
-            ('"Read"\n{"file_path": "/work/config"}', b"Allow Claude to read /work/config?" + options,
-             b"Allow Claude to edit /work/config?" + options),
-            ('"WebFetch"\n{}', b"Allow Claude to use WebFetch?" + options, b"Allow Claude to use WebSearch?" + options),
-            (notify.ASK_PERMISSION + "Which colour?\nRed\nBlue", b"Allow Claude to use AskUserQuestion?" + options,
-             b"Allow Claude to use Bash?" + options),
-        ):
-            with self.subTest(detail=detail, changed=changed):
-                client, _ = self.native_prompt(route, detail)
-                self.expire_hook(client)
-                self.assertTrue(notify_service.submit(route, "claude", "permission", ""))
-                with (mock.patch.object(control, "capture") as capture,
-                      mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-                    for pane in (generic, changed, expected + b"\n" + changed):
-                        capture.return_value = self.screen(), pane
-                        self.press("allow", 88)
-                        self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-                        self.handle("/deny", reply=88)
-                        self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-                    tmux.assert_not_called()
-                    capture.return_value = self.screen(), expected
-                    self.press("allow", 88)
-                    tmux.assert_called_once()
-                    self.assertIn("send-keys -t 0 1 ", tmux.call_args.args[1][-2])
-
-    def test_expired_permission_with_unshown_arguments_never_matches_by_tool_name(self):
-        """A heading naming only the tool could belong to a later fetch of another URL."""
-        self.bot.connected = True
-        route = self.event_route()
-        generic = PERMISSION_MENU[PERMISSION_MENU.index(b"Do you want"):]
-        options = generic[generic.index(b"\n"):]
-        client, _ = self.native_prompt(route, '"WebFetch"\n{"url": "https://a.example/"}')
-        self.expire_hook(client)
-        self.assertTrue(notify_service.submit(route, "claude", "permission", ""))
-        with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-            capture.return_value = self.screen(), b"Allow Claude to use WebFetch?" + options
-            self.press("allow", 88)
-            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            tmux.assert_not_called()
-
-    def test_expired_permission_matches_claudes_framed_four_option_menu(self):
-        """Live Claude draws the description first, dashed rules around the command and two grant rows."""
-        self.bot.connected = True
-        route = self.event_route()
-        rule = "╌" * 40
-        live = (f"Bash command\n Run tests\n{rule}\n make check\n{rule}\nDo you want to proceed?\n"
-                "❯ 1. Yes\n  2. Yes, and always allow access to /work from this project\n"
-                "  3. Yes, and switch to auto mode · auto mode handles these prompts for you\n  4. No\n"
-                "tab to amend · esc to cancel").encode()
-        client, _ = self.native_prompt(route, BASH_REQUEST)
-        self.expire_hook(client)
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), live)),
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-            self.handle("/deny", reply=88)
-        tmux.assert_called_once()
-        self.assertIn("send-keys -t 0 4 ", tmux.call_args.args[1][-2])
-
-    def test_expired_permission_follows_wrapped_rows_but_not_a_changed_command(self):
-        """A long command or description wraps in the pane; only its own spaces may vanish at a break."""
-        self.bot.connected = True
-        route = self.event_route()
-        rule = "╌" * 40
-        command = "make check TESTS='unit integration' && make lint"
-        detail = '"Bash"\n' + json.dumps({"command": command, "description": "Run the unit and integration tests"})
-        options = ("Do you want to proceed?\n❯ 1. Yes\n  2. Yes, and always allow access to /work from this project\n"
-                   "  3. No\ntab to amend · esc to cancel")
-
-        def pane(rows):
-            return (f"Bash command\n Run the unit and\n integration tests\n{rule}\n" + "\n".join(rows)
-                    + f"\n{rule}\n" + options).encode()
-
-        wrapped = pane([" make check TESTS='unit", " integration' && make lint"])
-        joined = pane([" make check TESTS='unitintegration' && make lint"])
-        changed = pane([" make check TESTS='unit", " integration' && make install"])
-        client, _ = self.native_prompt(route, detail)
-        self.expire_hook(client)
-        with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-            for refused in (changed, joined):
-                capture.return_value = self.screen(), refused
-                self.handle("/allow", reply=88)
-                self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            tmux.assert_not_called()
-            capture.return_value = self.screen(), wrapped
-            self.handle("/allow", reply=88)
-        tmux.assert_called_once()
-        self.assertIn("send-keys -t 0 1 ", tmux.call_args.args[1][-2])
-
-    def test_expired_permission_never_reads_a_description_as_part_of_the_framed_command(self):
-        """A description repeating the command's prefix must not complete a shorter command."""
-        self.bot.connected = True
-        route = self.event_route()
-        rule = "╌" * 40
-        detail = '"Bash"\n' + json.dumps({"command": "DRY_RUN=1 make deploy", "description": "DRY_RUN=1"})
-        options = ("Do you want to proceed?\n❯ 1. Yes\n  2. No\ntab to amend · esc to cancel")
-        changed = f"Bash command\n DRY_RUN=1\n{rule}\n make deploy\n{rule}\n{options}".encode()
-        same = f"Bash command\n DRY_RUN=1\n{rule}\n DRY_RUN=1 make deploy\n{rule}\n{options}".encode()
-        client, _ = self.native_prompt(route, detail)
-        self.expire_hook(client)
-        with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-            capture.return_value = self.screen(), changed
-            self.handle("/allow", reply=88)
-            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            tmux.assert_not_called()
-            capture.return_value = self.screen(), same
-            self.handle("/allow", reply=88)
-        tmux.assert_called_once()
-
-    def test_expired_permission_treats_a_short_row_break_as_a_changed_command(self):
-        """`echo ./release.sh` fits on one row, so the same words on two rows are a new command."""
-        self.bot.connected = True
-        route = self.event_route()
-        rule = "╌" * 40
-        detail = '"Bash"\n' + json.dumps({"command": "echo ./release.sh"})
-        options = "Do you want to proceed?\n❯ 1. Yes\n  2. No\ntab to amend · esc to cancel"
-        split = f"Bash command\n{rule}\n echo\n ./release.sh\n{rule}\n{options}".encode()
-        same = f"Bash command\n{rule}\n echo ./release.sh\n{rule}\n{options}".encode()
-        client, _ = self.native_prompt(route, detail)
-        self.expire_hook(client)
-        wide = self.screen(pane_width="130")
-        with (mock.patch.object(control, "capture") as capture,
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-            capture.return_value = wide, split
-            self.handle("/allow", reply=88)
-            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            tmux.assert_not_called()
-            capture.return_value = wide, same
-            self.handle("/allow", reply=88)
-        tmux.assert_called_once()
-
-    def test_expired_question_matches_a_decomposed_title_against_the_normalized_capture(self):
-        """The pane capture is NFC; the hook's own spelling of the same text must still match."""
-        self.bot.connected = True
-        route = self.event_route()
-        question = {"question": "Cafe\u0301 or tea?", "multiSelect": False,
-                    "options": [{"label": "Cafe\u0301"}, {"label": "Tea"}]}
-        client, _ = self.native_prompt(route, question, kind="native-question")
-        self.expire_hook(client)
-        menu = "Café or tea?\n❯ 1. Café\n  2. Tea\nEnter to select".encode()
-        with (mock.patch.object(control, "capture", return_value=(self.screen(), menu)),
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-            self.press("choice:1", 88)
-        tmux.assert_called_once()
-        self.assertIn("send-keys -t 0 2 ", tmux.call_args.args[1][-2])
-
-    def test_oversized_claude_permission_retires_the_old_buttons_before_its_companion(self):
-        """An omitted tool input can share the old command, so even a matching menu is unsafe."""
-        self.bot.connected = True
-        route = self.event_route()
-        client, _ = self.native_prompt(route, BASH_REQUEST)
-        self.expire_hook(client)
-        request = {"hook_event_name": "PermissionRequest", "tool_name": "Bash",
-                   "tool_input": {"command": "make check", "description": "Run tests", "extra": "x" * 1000}}
-        with (mock.patch.dict(os.environ, route, clear=True),
-              mock.patch.object(sys, "stdin", io.StringIO(json.dumps(request))),
-              mock.patch.object(sys, "stdout", io.StringIO()) as output,
-              mock.patch.object(control, "capture", return_value=(self.screen(), PERMISSION_MENU)),
-              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-            notify.notify_claude()
-            self.assertEqual(output.getvalue(), "")
-            self.press("allow", 88)
-            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            self.assertTrue(notify_service.submit(route, "claude", "permission", ""))
-            self.press("allow", 88)
-            self.assertIn("Screen", self.requests("sendMessage")[-1]["text"])
-            tmux.assert_not_called()
-        notice = self.service.deliveries.get(timeout=2)
-        self.service.deliveries.task_done()
-        self.assertEqual(notice[2:4], ("permission", ""))
-        self.assertTrue(self.service.deliveries.empty())
-
-    def test_question_permission_preserves_the_choice_after_allow_and_skips_a_visible_question(self):
-        """AskUserQuestion can interpose a permission before the menu, or the menu can already be live."""
-        self.bot.connected = True
-        route = self.event_route()
-        for visible in (False, True):
-            with self.subTest(visible=visible):
-                client, _ = self.native_prompt(route, QUESTION, kind="native-question")
-                self.expire_hook(client)
-                pane = QUESTION_MENU if visible else PERMISSION_MENU
-                with mock.patch.object(control, "capture", return_value=(self.screen(), pane)):
-                    permission, notice = self.native_prompt(route, "Allow Claude to ask?\nWhich colour?\nRed\nBlue",
-                                                            message_id=89)
-                if visible:
-                    self.assertIsNone(notice)
-                    self.assertEqual(permission.recv(1), b"")
-                else:
-                    self.assertIn("Which colour?\nRed\nBlue", notice["text"])
-                    self.assertEqual(notice["reply_markup"], notify.inline_keyboard(
-                        ("Screen", "screen"), ("Allow", "allow"), ("Deny", "deny")))
-                    with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
-                        self.handle("/allow", reply=89)
-                    self.assertEqual(json.loads(permission.recv(1024)), "allow")
-                with (mock.patch.object(control, "capture", return_value=(self.screen(), QUESTION_MENU)),
-                      mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
-                    self.press("choice:1", 88)
-                tmux.assert_called_once()
-                self.assertIn("send-keys -t 0 2 ", tmux.call_args.args[1][-2])
 
     def test_native_input_outlives_its_decision_window_for_screen_only(self):
         """An MCP text field has no numbered menu to answer after the hook expires."""
@@ -2805,22 +2078,19 @@ class TelegramControlTests(unittest.TestCase):
         now = time.monotonic()
         hook, peer = socket.socketpair()
         with hook, peer:
-            prompt = notify_service.Prompt(peer, "native-input", now + 20)
+            prompt = notify_service.Prompt(peer, now + 20)
             self.one.prompt = prompt
             with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
-                self.service.notice_receipt(self.one, prompt.kind, 0, prompt)(11)
+                self.service.notice_receipt(self.one, notify_service.NATIVE_INPUT, 0, prompt)(11)
 
             with (mock.patch.object(control.time, "monotonic", return_value=prompt.deadline + 1),
-                  mock.patch.object(control, "capture", return_value=(self.screen(), b"origin pane")) as capture,
+                  mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)) as capture,
                   mock.patch.object(control, "pane_fields") as fields):
                 self.handle("text answer", reply=11)
                 self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
-                for action in ("allow", "deny"):
-                    self.press(action, 11)
-                    self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
                 fields.assert_not_called()
                 self.handle("/screen", reply=11)
-                self.assertIn("Input is unavailable", self.assert_photo(b"origin pane"))
+                self.assertIn("Reply with text", self.assert_photo(CLAUDE_EDITOR))
                 capture.assert_called_once_with(self.one)
 
         self.assertIs(self.bot.selected, self.two)
@@ -2836,156 +2106,180 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual([call.args[1][0] for call in tmux.call_args_list], ["load-buffer", "delete-buffer"])
         commit.assert_not_called()
 
-    def test_question_button_returns_only_the_offered_label_to_the_waiting_hook(self):
-        """A choice reaches Claude through the original receipt even when another pane is selected."""
-        token = "a" * 64
-        self.service.registrations[token] = self.one
-        self.bot.connected = True
-        self.bot.selected = self.two
-        label = "Detailed <answer> & " + "é" * 60
-        question = {
-            "question": "Which <format>?", "header": "Format", "multiSelect": False,
-            "options": [{"label": "Brief", "description": "Summary"},
-                        {"label": label, "description": "Include examples"}],
-        }
-        tool_input = {"questions": [question], "metadata": {"source": "test"}}
-        payload = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_input": tool_input}
-        with TemporaryDirectory() as tmp, notify_service._listener(
-            Path(tmp) / "events", socket.SOCK_STREAM,
-        ) as listener:
-            route = {notify_service.ROUTE_ENV: token, notify_service.SOCKET_ENV: listener.getsockname()}
-            worker = Thread(target=self.service.receive_events, args=(listener,), daemon=True)
-            worker.start()
-            with (mock.patch.dict(os.environ, route, clear=True),
-                  mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
-                  mock.patch.object(sys, "stdout", io.StringIO()) as output,
-                  mock.patch.object(control, "pane_fields", return_value=self.screen().fields) as probe,
-                  mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api):
-                hook = Thread(target=notify.notify_claude, daemon=True)
-                hook.start()
-                try:
-                    job = self.service.deliveries.get(timeout=2)
-                    self.service.deliveries.task_done()
-                    self.service.deliveries.put(job)
-                    self.service.deliveries.put(None)
-                    self.service.send_events()
-                    notice = api.call_args.args[2]
-                    self.assertIn("Which &lt;format&gt;?", notice["text"])
-                    self.assertIn("Include examples", notice["text"])
-                    buttons = {row[0]["text"]: row[0]["callback_data"]
-                               for row in notice["reply_markup"]["inline_keyboard"]}
-                    self.assertEqual(set(buttons), {"Screen", "Brief", label})
-                    choice = buttons[label]
-                    self.assertLessEqual(len(choice.encode()), 64)
-                    probe.reset_mock()
-                    self.press(choice, 88, user=203)
-                    self.press(choice, 88, chat=-102)
-                    self.api.assert_not_called()
-                    self.handle(label + " extra", reply=88)
-                    self.assertIn("Tap an option", self.api.call_args.args[2]["text"])
-                    for action in ("allow", "deny", "choice:999"):
-                        self.press(action, 88)
-                        self.assertIn("expired", self.api.call_args.args[2]["text"])
-                    self.press(choice, 87)
-                    probe.assert_not_called()
-                    self.press(choice, 88)
-                    self.assertIn("sent to Claude", self.api.call_args.args[2]["text"])
-                    self.press(buttons["Brief"], 88)
-                    self.assertIn("expired", self.api.call_args.args[2]["text"])
-                    probe.assert_called_once_with(self.one)
-                    self.assertIs(self.bot.selected, self.two)
-                finally:
-                    self.service.stopped.set()
-                    worker.join(2)
-                    if self.one.prompt:
-                        self.one.prompt.finish()
-                    hook.join(2)
-                self.assertFalse(hook.is_alive())
-                self.assertEqual(json.loads(output.getvalue()), {"hookSpecificOutput": {
-                    "hookEventName": "PreToolUse", "permissionDecision": "allow",
-                    "updatedInput": {**tool_input, "answers": {question["question"]: label}},
-                }})
-
-    def test_terminal_question_never_waits_or_grants_a_choice(self):
-        """A partial answer could skip a whole dialog, so the fallback offers only Screen."""
-        token = "a" * 64
-        self.service.registrations[token] = self.one
-        with TemporaryDirectory() as tmp, notify_service._listener(
-            Path(tmp) / "events", socket.SOCK_STREAM,
-        ) as listener:
-            route = {notify_service.ROUTE_ENV: token, notify_service.SOCKET_ENV: listener.getsockname()}
-            worker = Thread(target=self.service.receive_events, args=(listener,), daemon=True)
-            worker.start()
-            try:
-                # Before polling connects, the question still gets its terminal notice.
-                self.assertIsNone(notify_service.submit_prompt(route, "native-question", {}))
-                queued = self.service.deliveries.get(timeout=2)
-                self.assertEqual((queued[2], queued[-1]), ("terminal-question", None))
-                self.bot.connected = True
-                self.assertIsNone(notify_service.submit_prompt(route, "native-question", {}))
-                self.assertIsNone(self.one.prompt)
-                self.service.deliveries.put(None)
-                with mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as api:
-                    self.service.send_events()
-                notice = api.call_args.args[2]
-                self.assertIn("question in the terminal", notice["text"])
-                self.assertEqual(notice["reply_markup"], notify.inline_keyboard(("Screen", "screen")))
-                self.press("choice:0", 88)
-                self.assertIn("expired", self.api.call_args.args[2]["text"])
-                with mock.patch.object(control, "capture", return_value=(self.screen(), b"question")):
-                    self.press("screen", 88)
-                    self.assert_photo(b"question")
-            finally:
-                self.service.stopped.set()
-                worker.join(2)
-
-    def test_claude_companion_notice_keeps_one_native_permission(self):
-        """Claude's visible-dialog event leaves the pending decision and its notice intact."""
-        token = "b" * 64
-        self.service.registrations[token] = self.one
-        self.bot.connected = True
-        with TemporaryDirectory() as tmp, notify_service._listener(
-            Path(tmp) / "events", socket.SOCK_STREAM,
-        ) as listener, socket.socket(socket.AF_UNIX) as hook:
-            worker = Thread(target=self.service.receive_events, args=(listener,), daemon=True)
-            worker.start()
-            try:
-                hook.settimeout(2)
-                hook.connect(listener.getsockname())
-                hook.sendall(json.dumps([token, "claude", "native-permission", "example"]).encode() + b"\n")
-                self.assertEqual(hook.recv(1), b"1")
-                job = self.service.deliveries.get(timeout=2)
-                entry, _, kind, _, _, generation, prompt = job
-                self.service.deliveries.task_done()
-                self.assertEqual(kind, "native-permission")
-
-                route = {notify_service.ROUTE_ENV: token, notify_service.SOCKET_ENV: listener.getsockname()}
-                notify_service.submit(route, "claude", "permission", "")
-                self.assertTrue(self.service.deliveries.empty())
-                self.assertIs(entry.prompt, prompt)
-                self.assertEqual(entry.generation, generation)
-                with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
-                    self.service.notice_receipt(entry, kind, generation, prompt)(11)
-                    self.handle("/deny", reply=11)
-                with hook.makefile("rb") as response:
-                    self.assertEqual(response.readline(), b'"deny"\n')
-
-                notify_service.submit(route, "claude", "permission", "")
-                self.assertEqual(self.service.deliveries.get(timeout=2)[2], "permission")
-                self.service.deliveries.task_done()
-            finally:
-                self.service.stopped.set()
-                worker.join(2)
-
-    def test_disconnected_hook_cannot_receive_an_approval(self):
-        """A local cancellation closes the native request before a delayed reply can act."""
-        hook, peer = socket.socketpair()
-        hook.close()
-        with peer:
-            prompt = notify_service.Prompt(peer, "native-permission", time.monotonic() + 20)
-            self.assertFalse(prompt.finish("allow"))
-
     @unittest.skipUnless(shutil.which("tmux"), "private tmux is required")
+    def send_notices(self):
+        self.service.deliveries.put(None)
+        self.service.send_events()
+        self.service.deliveries.join()
+
+    def test_dialog_keys_edit_the_message_and_stop_at_the_composer(self):
+        """Quick taps act on the updated receipt, even after a newer generation."""
+        self.one.origin = replace(self.one.origin, agent="codex", provider_remote=True)
+        self.one.turn = notify_service.Turn.DIALOG
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80", bracket_paste_flag="0")
+        moved = CODEX_DIALOG.replace(b"\xe2\x80\xba 1.", b"  1.").replace(b"  2.", b"\xe2\x80\xba 2.")
+        frames = [CODEX_DIALOG] * 2 + [CODEX_DIALOG] + [moved] * 2 + [moved] + ["›".encode()] * 2
+        with (mock.patch.object(control, "capture", side_effect=[(screen, raw) for raw in frames]),
+              mock.patch.object(control.time, "sleep"),
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.handle("/screen")
+            photo, = self.requests("sendPhoto")
+            self.assertEqual(photo["reply_markup"], control.screen_keyboard(True))
+            self.one.generation += 1
+            self.press("key:Down", 71)
+            self.press("key:Escape", 71)
+            self.press("key:Enter", 71)
+        self.assertEqual([call.args[1][-2].split(" ; ")[0] for call in tmux.call_args_list],
+                         ["send-keys -t %7 Down", "send-keys -t %7 Escape"])
+        first, second = self.requests("editMessageMedia")
+        for edit in first, second:
+            self.assertEqual(edit["message_id"], 71)
+            self.assertEqual(edit["media"]["media"], "attach://screen")
+            self.assertIn("screen", edit)
+        self.assertEqual(first["reply_markup"], control.screen_keyboard(True))
+        self.assertEqual(second["reply_markup"], control.screen_keyboard(False))
+        self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
+
+    def test_editor_drafts_never_offer_enter_even_with_menu_words(self):
+        """Enter on a recognized editor would submit its draft instead of answering a dialog."""
+        self.bot.selected = self.one
+        for agent, raw, row in (
+            ("claude", "────\n❯ Write about Enter to confirm\n────", "1"),
+            ("codex", "› 1. Yes, list the options", "0"),
+            ("agy", "────\n> Enter to confirm\n────\nesc to cancel", "1"),
+        ):
+            with (self.subTest(agent=agent),
+                  mock.patch.object(control, "capture", return_value=(self.screen(cursor_y=row), raw.encode()))):
+                self.one.origin = replace(self.one.origin, agent=agent)
+                self.handle("/screen")
+                self.assertEqual(self.requests("sendPhoto")[-1]["reply_markup"], control.screen_keyboard(False))
+                self.assertIsNone(self.bot.receipts[71].picture)
+
+    def test_edit_failure_posts_the_new_picture_and_retires_the_old_keys(self):
+        """A Telegram edit failure cannot leave two actionable receipts for one tap."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        moved = CODEX_DIALOG.replace(b"12:02", b"12:03")
+        calls = iter(({"result": {"message_id": 71}}, None, {"result": {"message_id": 72}}))
+
+        def request(_token, method, *_args, **_kwargs):
+            return next(calls) if method in {"sendPhoto", "editMessageMedia"} else {"result": True}
+
+        with (mock.patch.object(control, "capture", side_effect=[(screen, CODEX_DIALOG)] * 3 + [(screen, moved)] * 2),
+              mock.patch.object(control.time, "sleep"),
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.api.side_effect = request
+            self.handle("/screen")
+            self.press("key:Down", 71)
+            self.press("key:Enter", 71)
+        tmux.assert_called_once()
+        self.assertIsNone(self.bot.receipts[71].picture)
+        self.assertEqual(self.bot.receipts[72].picture.raw, moved)
+
+    def test_changed_approval_only_refreshes_its_picture(self):
+        """A visually different request cannot receive a key from the original photo."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        newer = CODEX_DIALOG.replace(b"make check", b"make install")
+        with (mock.patch.object(control, "capture", side_effect=[(screen, CODEX_DIALOG)] * 2 + [(screen, newer)] * 2),
+              mock.patch.object(control.time, "sleep"),
+              mock.patch.object(control, "_tmux") as tmux):
+            self.handle("/screen")
+            self.press("key:Enter", 71)
+        tmux.assert_not_called()
+        edit, = self.requests("editMessageMedia")
+        self.assertIn("screen changed", edit["media"]["caption"])
+        self.assertEqual(self.bot.receipts[71].picture.raw, newer)
+
+    def test_volatile_rows_allow_keys_but_a_moving_pane_needs_a_refresh(self):
+        """Clock and spinner changes are ignored, while broad redraws cannot authorize input."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="15", pane_width="80")
+        for count in (1, 4):
+            with self.subTest(changing_rows=count):
+                self.api.reset_mock()
+                frames = [(screen, (f"spinner {i}\n".encode() * count) +
+                           CODEX_DIALOG.replace(b"12:02", str(i).encode())) for i in range(5)]
+                frames.extend([frames[-1]] * 4)
+                with (mock.patch.object(control, "capture", side_effect=frames),
+                      mock.patch.object(control.time, "sleep"),
+                      mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+                    self.handle("/screen")
+                    self.press("key:Space", 71)
+                self.assertEqual(tmux.call_count, int(count == 1))
+                edit, = self.requests("editMessageMedia")
+                self.assertEqual(control.SCREEN_CHANGED in edit["media"]["caption"], count > 3)
+
+    def test_local_codex_signal_without_a_dialog_is_silent(self):
+        """Automatic review, inherited routes and private app-server sessions need no local notice."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        route = self.event_route()
+        self.advance("started")
+        self.assertTrue(notify_service.submit(route, "codex", notify_service.LOCAL_PERMISSION, "make check"))
+        with (mock.patch.object(control, "capture", return_value=(self.screen(), "›".encode())),
+              mock.patch.object(notify_service, "time", mock.Mock(monotonic=mock.Mock(side_effect=[0, 1, 6])))):
+            self.send_notices()
+        self.api.assert_not_called()
+        self.assertIs(self.one.turn, notify_service.Turn.BUSY)
+        self.one.codex_endpoint = "/private/codex.sock"
+        for inherited in (False, True):
+            event_route = notify_service.route_environment(route, inherited=inherited)
+            self.assertFalse(notify_service.submit(event_route, "codex", notify_service.LOCAL_PERMISSION, ""))
+        self.assertTrue(self.service.deliveries.empty())
+
+    def test_dialog_notice_offers_one_picture_and_a_text_fallback(self):
+        """Claude's companion keeps one receipt with the original request, including on upload failure."""
+        self.bot.connected = True
+        route = self.event_route()
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        menu = ("Bash command\n  make <check>\nDo you want to proceed?\n"
+                "❯ 1. Yes\n  2. No\nEnter to select\nEsc to cancel\n").encode()
+        for upload in (True, False):
+            with (self.subTest(upload=upload),
+                  mock.patch.object(control, "capture", return_value=(screen, menu)),
+                  mock.patch.object(control.time, "sleep"),
+                  mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}}) as fallback):
+                self.api.reset_mock()
+                self.api.return_value = {"result": {"message_id": 71}} if upload else None
+                self.advance("started")
+                self.assertTrue(notify_service.submit(route, "claude", notify_service.CLAUDE_PERMISSION, "make <check>"))
+                self.assertTrue(notify_service.submit(route, "claude", "permission", ""))
+                self.send_notices()
+                self.assertTrue(notify_service.submit(route, "claude", "permission", ""))
+                self.send_notices()
+                photo, = self.requests("sendPhoto")
+                self.assertIn("make &lt;check&gt;", photo["caption"])
+                self.assertEqual(photo["reply_markup"], control.screen_keyboard(True))
+                if upload:
+                    fallback.assert_not_called()
+                    self.assertIs(self.bot.receipts[71].entry, self.one)
+                else:
+                    fallback.assert_called_once()
+                    self.assertIn("make &lt;check&gt;", fallback.call_args.args[2]["text"])
+                    self.assertEqual(fallback.call_args.args[2]["reply_markup"], control.screen_keyboard(False))
+
+    def test_native_input_reply_reaches_the_waiting_claude_hook(self):
+        """Only the original simple MCP text form consumes a reply."""
+        self.bot.connected = True
+        route = self.event_route()
+        client = self.enterContext(socket.socket(socket.AF_UNIX))
+        client.settimeout(2)
+        client.connect(route[notify_service.SOCKET_ENV])
+        event = [route[notify_service.ROUTE_ENV], "claude", notify_service.NATIVE_INPUT, "Your preference?"]
+        client.sendall(json.dumps(event).encode() + b"\n")
+        self.assertEqual(client.recv(1), b"1")
+        with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields),
+              mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}})):
+            self.send_notices()
+            self.handle("answer", reply=88)
+            self.handle("answer again", reply=88)
+        self.assertEqual(json.loads(client.recv(1024)), "answer")
+        self.assertEqual(client.recv(1), b"")
+
     def test_private_tmux_screen_literal_input_and_replacement(self):
         """A real tmux editor must keep drafts intact and receive only literal bracketed input."""
         script = (

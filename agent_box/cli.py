@@ -946,6 +946,7 @@ def config_check() -> None:
     print("Telegram notifications are configured for outbound delivery through the host service. Run agent-box notify test to check delivery.")
     if notifications.control_user:
         print("Telegram session control is configured. Relaunch eligible sessions and send /help to the bot.")
+        print("For local Codex dialogs, trust the agent-box PermissionRequest and PreToolUse hooks with /hooks.")
     elif notifications.telegram_control:
         print("Telegram session control is inactive. Set a numeric chat ID and a positive numeric user ID under Host > Notifications.")
     else:

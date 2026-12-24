@@ -83,15 +83,11 @@ A fresh or restored session whose running turn started before the service
 saw it has no turn end to wait for, so the bot refuses the text instead;
 resend it when the turn finishes.
 
-The launcher follows the conversation across `/resume` and `/new`. It
-withdraws pending prompts on a switch and offers no approval buttons while
-several user conversations are loaded. When Codex routes approvals to you,
-Telegram can offer **Allow** and **Deny** for command and file-change
-requests with those one-time decisions. You can still answer in the
-terminal or the ChatGPT app. Use either for other
-requests and for approvals that time out in Telegram. With
-`approvals_reviewer = "auto_review"`, Codex handles approvals without
-sending them to Telegram.
+The launcher follows the conversation across `/resume` and `/new`. When Codex
+opens an approval or a question in the terminal, Telegram sends an interactive
+terminal picture. The keys act on the pane shown in that picture, and you can
+also answer in the terminal or the ChatGPT app. With
+`approvals_reviewer = "auto_review"`, approvals handled automatically stay silent.
 
 For first-time pairing on a slow connection, run
 `agent-box --remote-control codex` in a workspace or

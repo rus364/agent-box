@@ -203,9 +203,10 @@ def reconcile_hook_entries(
         from .herdr import reconcile_identity_hooks
         changed = reconcile_identity_hooks(settings, herdr_desktop, settings_path, report)
     if codex_notify is not None:
-        from .codex_settings import NOTIFY_EVENTS, NOTIFY_HOOK
-        for event in NOTIFY_EVENTS:
-            changed = reconcile_exact_hook(settings, event, NOTIFY_HOOK, codex_notify,
+        from .codex_settings import DIALOG_HOOKS, NOTIFY_EVENTS, NOTIFY_HOOK
+        for event, entry in ({event: NOTIFY_HOOK for event in NOTIFY_EVENTS} | DIALOG_HOOKS).items():
+            enabled = codex_notify and (event in NOTIFY_EVENTS or telegram_control)
+            changed = reconcile_exact_hook(settings, event, entry, enabled,
                                            settings_path, report, "Codex") or changed
     if claude_notify is not None:
         from .notify import reconcile_claude_notify_hooks

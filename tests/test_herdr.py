@@ -736,10 +736,10 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(marker.stat().st_ino, initial)
         report = "\n".join(runtime.apply_desktop_settings(cfg))
         self.assertIn(f"preserved non-regular hook file {path}", report)
-        self.assertNotIn("could not install Codex Stop notices", report)
+        self.assertNotIn("could not install Codex notices", report)
         with mock.patch.object(cfg.host.notifications, "enabled", True):
             report = "\n".join(runtime.apply_desktop_settings(cfg))
-        for detail in ("could not install Codex Stop notices", "regular hooks.json", "agent-box config apply", "/hooks"):
+        for detail in ("could not install Codex notices", "regular hooks.json", "agent-box config apply", "/hooks"):
             self.assertIn(detail, report)
         self.assertTrue(path.is_symlink())
         self.assertEqual(marker.stat().st_ino, initial)
@@ -768,7 +768,7 @@ class HerdrTests(unittest.TestCase):
         self.assertTrue(path.is_symlink())
         self.assertEqual(target.read_text(), "{}\n")
         with mock.patch.object(cfg.host.notifications, "enabled", True):
-            with self.assertRaisesRegex(HerdrApplyError, "could not install Codex Stop notices") as error:
+            with self.assertRaisesRegex(HerdrApplyError, "could not install Codex notices") as error:
                 runtime.apply_desktop_settings(cfg)
         for detail in (str(path), "regular hooks.json", "agent-box config apply", "/hooks"):
             self.assertIn(detail, str(error.exception))

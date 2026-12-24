@@ -17,7 +17,6 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from threading import Event, Thread
 from pathlib import Path
 
@@ -407,7 +406,6 @@ class UnixRpc(Rpc):
                     self.reader.settimeout(reply_time_left(deadline))
                     self.send_frame(payload, 10)
                 if not started:
-                    # Give the subscriber a chance to send a decision between keepalives.
                     return {}
                 continue
             if opcode not in (0, 1) or (opcode == 0) != started:
@@ -484,33 +482,6 @@ def codex_turn(endpoint: Path, text: str, *, thread_id: str | None = None) -> st
         return None if starting else "unavailable"
 
 
-_DECISIONS = {"allow": "accept", "deny": "decline"}
-
-
-@dataclass
-class _Approval:
-    turn: str | None
-    item: str | None
-    flag: str
-    client: socket.socket | None = None
-    decision: str | None = None
-
-    def ask(self, route, detail, actions):
-        from . import notify_service
-
-        answer = notify_service.submit_prompt(route, "native-permission", detail, agent="codex", client=self.client)
-        if answer in actions:
-            self.decision = _DECISIONS[answer]
-
-    def cancel(self):
-        if self.client is None:
-            return
-        # A blocked makefile read retains the descriptor even after close.
-        with contextlib.suppress(OSError):
-            self.client.shutdown(socket.SHUT_RDWR)
-        self.client.close()
-
-
 def _file_paths(changes):
     if not isinstance(changes, list):
         return []
@@ -522,7 +493,7 @@ def _approval_detail(method, params, files):
     if method == "item/commandExecution/requestApproval":
         command = params.get("command")
         if not isinstance(command, str) or not command.strip():
-            return None
+            return ""
         detail = "Command " + json.dumps(command, ensure_ascii=False)
         cwd = params.get("cwd")
         if isinstance(cwd, str) and cwd:
@@ -537,25 +508,23 @@ def _approval_detail(method, params, files):
         else:
             detail += " (check /screen for paths)"
     else:
-        return None
-    # As with Claude, never offer Allow for a command with a hidden suffix.
-    if len(detail) > 900:
-        return None
+        return ""
     reason = params.get("reason")
     if isinstance(reason, str) and reason.strip():
         detail += "\n" + reason.strip()
-    return detail if len(detail) <= 900 else detail[:899] + "…"
+    return detail
 
 
 def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float, stopped: Event):
     from . import notify_service
+    from .notify import NOTICE_DETAIL_LIMIT, questions_detail
 
-    pending: dict[int | str, _Approval] = {}
+    pending = {}
     files = {}
 
     def retire(keys):
         for key in keys:
-            pending.pop(key).cancel()
+            del pending[key]
         if keys and not pending:
             notify_service.submit(route, "codex", "resumed", "")
 
@@ -576,7 +545,8 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float, stopp
                 item = data.get("id")
             if isinstance(turn, str) and isinstance(item, str):
                 files.pop((turn, item), None)
-            resolved = [key for key, req in pending.items() if req.item == item and turn in (None, req.turn)]
+            resolved = [key for key, (request_turn, request_item, _) in pending.items()
+                        if request_item == item and turn in (None, request_turn)]
         elif method == "turn/completed":
             data = params.get("turn")
             if isinstance(data, dict):
@@ -584,7 +554,7 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float, stopp
             for key in list(files):
                 if key[0] == turn:
                     del files[key]
-            resolved = [key for key, req in pending.items() if req.turn == turn]
+            resolved = [key for key, (request_turn, _, _) in pending.items() if request_turn == turn]
         elif method == "serverRequest/resolved":
             resolved = [key for key in pending if key == params.get("requestId")]
         elif method == "thread/status/changed":
@@ -594,30 +564,25 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float, stopp
             flags = status.get("activeFlags", [])
             if not isinstance(flags, list):
                 return
-            resolved = [key for key, req in pending.items() if req.flag not in flags]
+            resolved = [key for key, (_, _, flag) in pending.items() if flag not in flags]
         else:
-            key, decisions = message.get("id"), params.get("availableDecisions")
+            key = message.get("id")
             if type(key) not in (int, str) or key in pending or not isinstance(method, str):
                 return
             if method.endswith("/requestApproval"):
                 kind, flag = "terminal-permission", "waitingOnApproval"
+                paths = files.get((turn, item)) if isinstance(turn, str) and isinstance(item, str) else None
+                detail = _approval_detail(method, params, paths)
             elif method in ("item/tool/requestUserInput", "mcpServer/elicitation/request"):
                 kind, flag = "terminal-input", "waitingOnUserInput"
+                message = params.get("message")
+                detail = message if isinstance(message, str) else questions_detail(params)
             else:
                 return
-            # Some dialogs have no item or turn ID. Track the request until resolution
-            # so a repeated notification cannot create a second notice or a new grant.
-            request = pending[key] = _Approval(turn, item, flag)
-            if isinstance(turn, str) and turn and isinstance(item, str) and item and isinstance(decisions, list):
-                actions = [action for action, decision in _DECISIONS.items() if decision in decisions]
-                detail = _approval_detail(method, params, files.get((turn, item)))
-                if actions and detail:
-                    if len(actions) == 1:
-                        detail = {"detail": detail, "action": actions[0]}
-                    request.client = socket.socket(socket.AF_UNIX)
-                    Thread(target=request.ask, args=(route, detail, actions), daemon=True).start()
-                    return
-            notify_service.submit(route, "codex", kind, notify_service.CODEX_TERMINAL)
+            # The terminal owns the answer. Track requests only to deduplicate
+            # notices and observe when the thread has resumed.
+            pending[key] = (turn, item, flag)
+            notify_service.submit(route, "codex", kind, detail[:NOTICE_DETAIL_LIMIT])
             return
         retire(resolved)
 
@@ -629,31 +594,21 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float, stopp
                  timeout=reply_time_left(deadline), on_message=messages.append)
         recheck = time.monotonic() + CONVERSATION_POLL_INTERVAL
         while not stopped.is_set():
-            answers = [(key, request) for key, request in pending.items() if request.decision]
             timeout = max(0, recheck - time.monotonic())
-            if pending:
-                timeout = min(timeout, INITIAL_POLL_INTERVAL)
-            if not messages and select.select([rpc.reader], [], [], 0 if answers else timeout)[0]:
+            if not messages and select.select([rpc.reader], [], [], timeout)[0]:
                 message = rpc.read_message(time.monotonic() + START_TIMEOUT)
                 if not isinstance(message, dict):
                     raise Unavailable("Codex app-server returned an invalid message")
                 messages.append(message)
-            if (answers or time.monotonic() >= recheck
+            if (time.monotonic() >= recheck
                     or any("id" in msg or msg.get("method") == "thread/started" for msg in messages)):
                 current = _conversation(rpc, time.monotonic() + START_TIMEOUT, on_message=messages.append)
                 if not current or current[0] != thread_id:
                     return
                 recheck = time.monotonic() + CONVERSATION_POLL_INTERVAL
-            # Process a local resolution already on the wire before sending a Telegram answer.
             for message in messages:
                 receive(message)
             messages.clear()
-            for key, request in answers:
-                if pending.get(key) is not request:
-                    continue
-                reply = {"id": key, "result": {"decision": request.decision}}
-                rpc.send_text(json.dumps(reply).encode(), time.monotonic() + TURN_TIMEOUT)
-                del pending[key]
     finally:
         retire(list(pending))
 

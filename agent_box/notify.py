@@ -115,7 +115,7 @@ def _multipart_png(body):
         if isinstance(value, bytes):
             header += '; filename="screen.png"\r\nContent-Type: image/png'
         else:
-            value = str(value).encode()
+            value = (json.dumps(value) if isinstance(value, dict) else str(value)).encode()
         parts.extend((header.encode(), b"\r\n\r\n", value, b"\r\n"))
     parts.append(f"--{boundary}--\r\n".encode())
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
@@ -126,7 +126,7 @@ def bot_request(token, method, body, *, proxy=None, timeout=20):
 
     url = f"https://{TELEGRAM_HOST}/bot{token}/{method}"
     try:
-        if method in {"sendPhoto", "sendDocument"}:
+        if method in {"sendPhoto", "sendDocument", "editMessageMedia"}:
             data, content_type = _multipart_png(body)
         else:
             data, content_type = json.dumps(body).encode(), "application/json"
@@ -616,12 +616,9 @@ def turn_finished(agent: str, project: str, detail: Any = "") -> None:
 
 
 SCREEN_BUTTON = ("Screen", "screen")
-ASK_PERMISSION = "Allow Claude to ask?\n"
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
-    "native-permission": ("🔐", "Tap Allow or Deny for this request. Reply /allow or /deny to decide by text."),
-    "native-question": ("💬", "Tap an option or reply with its exact label to answer Claude."),
-    "terminal-question": ("💬", "Claude is asking a question in the terminal"),
+    "terminal-question": ("💬", "Question in the terminal"),
     "native-input": ("💬", "Reply with an answer to this Claude question"),
     "terminal-permission": ("🔐", "Permission required in the terminal"),
     "input": ("💬", "Waiting for input"),
@@ -637,29 +634,33 @@ def event_granted(environment):
     return not environment.get(NOTIFY_OFF_ENV) and bool(notify_service.route_environment(environment))
 
 
-def _render_event(agent, project, kind, detail, *, choices=None):
+def event_notice(agent, project, kind, detail, *, caption=False):
+    icon, title = NOTICE_KINDS[kind]
+    if caption:
+        # Limit the plain fields before escaping so entities and tags stay intact.
+        project = project[:255]
+        limit = 1024 - len(f"{icon} {agent} · {project}\n{title}\n")
+    else:
+        limit = NOTICE_DETAIL_LIMIT
+    if len(detail) > limit:
+        detail = detail[:limit - 1] + "…"
+    return telegram_notice(icon, agent, project, title, detail)
+
+
+def _render_event(agent, project, kind, detail):
     if kind == "finished":
         turn_finished(agent, project, detail)
     elif kind == "oversized":
         _telegram_report_notice(agent, project, "Turn finished", "Full report was too large for bounded Telegram delivery.")
     else:
-        icon, title = NOTICE_KINDS[kind]
-        if kind == "native-permission" and choices:
-            action, = choices
-            title = f"Tap {choices[action]} or reply /{action}. Use Codex for other decisions."
-        telegram_send(telegram_notice(icon, agent, project, title, detail[:NOTICE_DETAIL_LIMIT]))
+        telegram_send(event_notice(agent, project, kind, detail))
 
 
-def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None, choices=None):
+def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None):
     marker = _delivery.set((credentials, proxy))
-    buttons = [SCREEN_BUTTON]
-    if choices:
-        buttons.extend((label, data) for data, label in choices.items())
-    elif kind == "native-permission":
-        buttons.extend((("Allow", "allow"), ("Deny", "deny")))
-    controls = _message_controls.set((receipt, inline_keyboard(*buttons) if receipt else None))
+    controls = _message_controls.set((receipt, inline_keyboard(SCREEN_BUTTON) if receipt else None))
     try:
-        _render_event(agent, display_project or origin.project, kind, detail, choices=choices)
+        _render_event(agent, display_project or origin.project, kind, detail)
     finally:
         _message_controls.reset(controls)
         _delivery.reset(marker)
@@ -693,7 +694,7 @@ def notify_claude() -> None:
     if event == "UserPromptSubmit":
         _turn_boundary("claude", "started")
     elif event in {"PermissionRequest", "Elicitation", "PreToolUse"}:
-        _claude_prompt(event, obj)
+        _claude_dialog(event, obj)
     elif event == "Notification":
         # These notifications correspond to visible prompts. PermissionRequest
         # can also run in print mode, and idle_prompt follows ordinary replies.
@@ -712,111 +713,52 @@ def notify_claude() -> None:
         emit("claude", project, "failed", detail)
 
 
-def question_notice(question, *, permission=False):
-    """Permission can cover a whole form. A choice must answer it completely."""
-    if not isinstance(question, dict) or (not permission and question.get("multiSelect") is not False):
-        return "", ()
-    title, options = question.get("question"), question.get("options")
-    # Leave one of Telegram's 100 keyboard buttons for Screen.
-    if (not isinstance(title, str) or not title.strip() or not isinstance(options, list)
-            or not 1 <= len(options) <= 99):
-        return "", ()
-    labels = []
-    lines = [title]
-    for option in options:
-        if not isinstance(option, dict):
-            return "", ()
-        label, description = option.get("label"), option.get("description", "")
-        if (not isinstance(label, str) or not label.strip() or not label.isprintable()
-                or not isinstance(description, str)
-                or not permission and (label.strip().casefold() == SCREEN_BUTTON[0].casefold() or label in labels)):
-            return "", ()
-        labels.append(label)
-        lines.append(f"{label} — {description}" if description else label)
-    detail = "\n".join(lines)
-    if len(detail) > NOTICE_DETAIL_LIMIT:
-        return "", ()
-    return detail, () if permission else tuple(labels)
-
-
-def _claude_question(route, tool_input):
-    if not isinstance(tool_input, dict) or tool_input.get("answers"):
-        return
-    questions = tool_input.get("questions")
-    if not isinstance(questions, list) or not questions:
-        return
-    question = questions[0] if len(questions) == 1 else None
-    _, options = question_notice(question)
-    # A terminal-only notice also needs a control grant. The host declines
-    # the wait when no complete answer can be offered.
-    result = notify_service.submit_prompt(route, "native-question", question if options else {})
-    if result in options:
-        updated = {**tool_input, "answers": {question["question"]: result}}
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": updated,
-        }}))
-
-
-def _claude_permission_detail(obj):
-    tool, tool_input = obj.get("tool_name"), obj.get("tool_input")
-    if not isinstance(tool, str) or not tool or not isinstance(tool_input, dict):
+def questions_detail(tool_input):
+    if not isinstance(tool_input, dict):
         return ""
-    if tool == "AskUserQuestion":
-        questions = tool_input.get("questions")
-        if not isinstance(questions, list) or not questions:
-            return ""
-        parts = [question_notice(question, permission=True)[0] for question in questions]
-        detail = ASK_PERMISSION + "\n\n".join(parts)
-        return detail if all(parts) and len(detail) <= NOTICE_DETAIL_LIMIT else ""
-    detail = json.dumps(tool) + "\n" + json.dumps(tool_input)
-    return detail if len(detail) <= 900 else ""
+    questions = tool_input.get("questions")
+    if not isinstance(questions, list):
+        return ""
+    return "\n".join(question["question"] for question in questions
+                     if isinstance(question, dict) and isinstance(question.get("question"), str))
 
 
-def _claude_prompt(event, obj):
+def _claude_dialog(event, obj):
     route = notify_service.route_environment(os.environ)
     if not route or route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX):
         return
+    tool, tool_input = obj.get("tool_name"), obj.get("tool_input")
     if event == "PreToolUse":
-        if obj.get("tool_name") == "AskUserQuestion":
-            _claude_question(route, obj.get("tool_input"))
+        if tool == "AskUserQuestion" and isinstance(tool_input, dict) and not tool_input.get("answers"):
+            detail = questions_detail(tool_input)
+            notify_service.submit(route, "claude", notify_service.CLAUDE_QUESTION, detail[:NOTICE_DETAIL_LIMIT])
         return
     if event == "PermissionRequest":
-        detail = _claude_permission_detail(obj)
-        if not detail:
-            # Retire any previous buttons before the generic permission_prompt
-            # notification arrives, without sending a partial request.
-            notify_service.submit(route, "claude", "unsupported-permission", "")
-            return
-        field = ""
-        kind = "native-permission"
-    else:
-        # A URL, structured form, enum or constrained string still needs the native dialog.
-        schema = obj.get("requested_schema")
-        message = obj.get("message")
-        if obj.get("mode", "form") != "form" or not isinstance(schema, dict) or not isinstance(message, str):
-            return
-        properties = schema.get("properties")
-        if (schema.get("type") != "object" or not isinstance(properties, dict) or len(properties) != 1
-                or schema.keys() - {"type", "properties", "required", "additionalProperties", "$schema"}):
-            return
-        field, spec = next(iter(properties.items()))
-        if (not field or not isinstance(spec, dict) or spec.get("type") != "string"
-                or spec.keys() - {"type", "title", "description"}):
-            return
-        detail = message + "\n" + field + " " + json.dumps(spec, ensure_ascii=False)
-        if len(detail) > 900:
-            return
-        kind = "native-input"
-    result = notify_service.submit_prompt(route, kind, detail)
-    if kind == "native-permission" and result in ("allow", "deny"):
-        output = {"decision": {"behavior": result}}
-        if result == "deny":
-            output["decision"]["message"] = "Denied by the user in Telegram."
-    elif kind == "native-input" and result:
-        output = {"action": "accept", "content": {field: result}}
-    else:
+        detail = ""
+        if isinstance(tool, str) and isinstance(tool_input, dict):
+            detail = (questions_detail(tool_input) if tool == "AskUserQuestion"
+                      else f"{tool}\n" + json.dumps(tool_input, ensure_ascii=False))
+        notify_service.submit(route, "claude", notify_service.CLAUDE_PERMISSION, detail[:NOTICE_DETAIL_LIMIT])
         return
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, **output}}))
+
+    # A URL, structured form, enum or constrained string still needs the native dialog.
+    schema = obj.get("requested_schema")
+    message = obj.get("message")
+    if obj.get("mode", "form") != "form" or not isinstance(schema, dict) or not isinstance(message, str):
+        return
+    properties = schema.get("properties")
+    if (schema.get("type") != "object" or not isinstance(properties, dict) or len(properties) != 1
+            or schema.keys() - {"type", "properties", "required", "additionalProperties", "$schema"}):
+        return
+    field, spec = next(iter(properties.items()))
+    if (not field or not isinstance(spec, dict) or spec.get("type") != "string"
+            or spec.keys() - {"type", "title", "description"}):
+        return
+    detail = message + "\n" + field + " " + json.dumps(spec, ensure_ascii=False)
+    if len(detail) <= 900 and (result := notify_service.submit_prompt(route, detail)):
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event, "action": "accept", "content": {field: result},
+        }}))
 
 
 def notify_mcode(event: str, project: str, detail: str = "") -> None:
@@ -873,12 +815,31 @@ def _codex_background_rollout(transcript: str) -> bool:
 
 
 def notify_codex(payload: str | None = None) -> None:
+    from .codex_settings import PERMISSION_EVENT, QUESTION_EVENT, QUESTION_TOOLS
+
     obj = parse_payload(sys.stdin.read() if payload is None else payload)
     event = obj.get("hook_event_name")
-    if os.environ.get(NOTIFY_OFF_ENV) or event not in ("Stop", "UserPromptSubmit") or obj.get("agent_id"):
+    if (os.environ.get(NOTIFY_OFF_ENV) or event not in ("Stop", "UserPromptSubmit", PERMISSION_EVENT, QUESTION_EVENT)
+            or obj.get("agent_id")):
         return
+    route = None
+    if event in (PERMISSION_EVENT, QUESTION_EVENT):
+        if event == QUESTION_EVENT and obj.get("tool_name") not in QUESTION_TOOLS:
+            return
+        route = notify_service.route_environment(os.environ)
+        if not route or route[notify_service.ROUTE_ENV].endswith(notify_service.INHERITED_ROUTE_SUFFIX):
+            return
     transcript = obj.get("transcript_path")
     if isinstance(transcript, str) and _codex_background_rollout(transcript):
+        return
+    if route:
+        tool_input = obj.get("tool_input")
+        if event == QUESTION_EVENT:
+            kind, detail = notify_service.LOCAL_QUESTION, questions_detail(tool_input)
+        else:
+            command = tool_input.get("command") if isinstance(tool_input, dict) else None
+            kind, detail = notify_service.LOCAL_PERMISSION, command if isinstance(command, str) else ""
+        notify_service.submit(route, "codex", kind, detail[:NOTICE_DETAIL_LIMIT])
         return
     if event == "UserPromptSubmit":
         _turn_boundary("codex", "started")
@@ -1088,7 +1049,13 @@ def reconcile_claude_notify_hooks(settings, enabled, path, report, *, control=Fa
                                        path, report, "Claude") or changed
     for event, matcher in (("PermissionRequest", None), ("Elicitation", None), ("PreToolUse", "AskUserQuestion")):
         entry = hook_entry(matcher)
-        entry["hooks"][0]["timeout"] = notify_service.PROMPT_TIMEOUT + 2
+        waiting = hook_entry(matcher)
+        waiting["hooks"][0]["timeout"] = notify_service.INPUT_TIMEOUT + 2
+        if event == "Elicitation":
+            entry = waiting
+        else:
+            # Retire the exact formerly owned waiting handler, preserving custom hooks.
+            changed = reconcile_exact_hook(settings, event, waiting, False, path, None, "Claude") or changed
         changed = reconcile_exact_hook(settings, event, entry, enabled and control,
                                        path, report, "Claude") or changed
     return changed

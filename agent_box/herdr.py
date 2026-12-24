@@ -467,20 +467,21 @@ def blocked_hook_entry(entry):
     return [entry.st_dev, entry.st_ino, entry.st_mode, entry.st_mtime_ns, entry.st_ctime_ns]
 
 
-def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, cleanup_errors=None):
+def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, telegram_control=False, cleanup_errors=None):
     from .claude_settings import reconcile_hook_entries
+    from .codex_settings import DIALOG_HOOKS, NOTIFY_EVENTS
     path = codex_home / "hooks.json"
     report = []
     label = "Codex hooks" if notifications is not None else "Herdr Desktop"
+    events = ", ".join((*NOTIFY_EVENTS, *DIALOG_HOOKS)) if telegram_control else " and ".join(NOTIFY_EVENTS)
     try:
         snapshot = read_shared_file(path, preserve_special=True)
         blocked = blocked_hook_entry(snapshot[1])
         if blocked is not None:
             message = f"{label}: preserved non-regular hook file {path}"
             if notifications:
-                message += (". Agent-box could not install Codex Stop notices. Use a regular hooks.json, "
-                            "run agent-box config apply, then review and trust UserPromptSubmit and Stop "
-                            "in Codex with /hooks")
+                message += (". Agent-box could not install Codex notices. Use a regular hooks.json, "
+                            f"run agent-box config apply, then review and trust {events} in Codex with /hooks")
             # With no Desktop registration or notification install, a user
             # symlink need not be repaired for refresh to proceed.
             unused_link = enabled is None and notifications is False and stat.S_ISLNK(snapshot[1].st_mode)
@@ -488,10 +489,11 @@ def reconcile_codex_hooks(enabled, codex_home, *, notifications=None, cleanup_er
                 cleanup_errors.append(message)
             return ([message] if enabled or notifications else []), blocked
         if reconcile_hook_entries(path, {}, [], shared=True, herdr_desktop=enabled, codex_notify=notifications,
+                                  telegram_control=telegram_control,
                                   report=report, snapshot=snapshot):
             report.append(f"updated agent-box hooks in {path}")
         if notifications:
-            report.append("Codex: review and trust the agent-box UserPromptSubmit and Stop hooks with /hooks if prompted.")
+            report.append(f"Codex: review and trust the agent-box {events} hooks with /hooks if prompted.")
     except SharedFileConflict:
         raise
     except (AgentBoxError, OSError, ValueError) as exc:

@@ -6004,6 +6004,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
             notifications = None if first_use or hooks_only else config.host.notifications.enabled
             hooks, blocked_hooks = herdr.reconcile_codex_hooks(
                 enabled if manage else None, CODEX_HOME, notifications=notifications,
+                telegram_control=bool(config.host.notifications.control_user),
                 cleanup_errors=None if enabled and manage else errors)
             report.extend(hooks)
         if manage:

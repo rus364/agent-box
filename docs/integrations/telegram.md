@@ -16,7 +16,9 @@ running boxes before setting up a separate host poller.
    the bot token and chat ID (`host.notifications.*`).
 2. Save, then run `agent-box notify test` from the host to check bot delivery.
 3. In Codex, open `/hooks` and review and trust the agent-box `UserPromptSubmit`
-   and `Stop` hooks when prompted. `agent-box config check` reports notification configuration.
+   and `Stop` hooks when prompted. For local dialog notices, also trust
+   `PermissionRequest` and the `PreToolUse` hook for questions.
+   `agent-box config check` reports notification configuration.
 
 Start events are silent and carry no prompt text to Telegram. With
 [session control](#session-control), replies to the latest completion notice
@@ -24,11 +26,11 @@ and to a current screen follow the same rules as text to the selected session.
 
 | Agent | Start and final notice | Reply while busy / idle | Dialog notices and input checks |
 | --- | --- | --- | --- |
-| Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Queue / send | Permission, question and input notices. Terminal text needs an empty editor between two rules. |
-| Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Queue / send | Local panes need an empty editor. Private Remote Control reports permission and input requests and checks the thread, leaving terminal drafts intact. |
-| MiniMax | `UserPromptSubmit` → top-level `Stop` | Queue / send | Permission notices. Answer dialogs in the terminal and clear drafts before sending. |
+| Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Queue / send | Permission, question and input notices. A simple MCP form can take a text reply. Terminal text needs an empty editor between two rules. |
+| Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Queue / send | Local and private Remote Control dialogs have terminal pictures with session control. Private Remote Control checks the thread for new text and preserves terminal drafts. |
+| MiniMax | `UserPromptSubmit` → top-level `Stop` | Queue / send | Interactive permission notices. The first row allows matching actions for the whole conversation. Clear drafts before sending text. |
 | Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. A list of running background commands may follow the input. |
-| Freehand | No start hook. `post_turn` reports success or failure, including interruption or full context. | Refuse / send | No dialog notices. The idle prompt, empty placeholder and shortcuts footer must all be visible. |
+| Freehand | No start hook. `post_turn` reports success or failure, including interruption or full context. | Refuse / send | Freehand 0.1.6 asks for no tool permissions. The idle prompt, empty placeholder and shortcuts footer must all be visible for text. |
 
 Only the Claude and Antigravity hooks tell agent-box when background work
 remains. For the other three, waiting for every background task to finish
@@ -61,7 +63,7 @@ if you pass `--notify` or opt out of notifications for that launch. To connect,
 clear the launch overrides and manage notifications on the server.
 
 Saving or running `agent-box config apply` registers Claude hooks in
-`~/.claude/settings.json` and Codex turn hooks in `~/.codex/hooks.json`.
+`~/.claude/settings.json` and Codex hooks in `~/.codex/hooks.json`.
 This also covers native CLI launches with `agent-box` on PATH. For headless
 Codex, review the hooks in the interactive CLI first. Disabling notifications
 or uninstalling removes unchanged agent-box hooks. Customized Claude handlers
@@ -155,7 +157,7 @@ and a positive private chat ID equal to your user ID. Telegram stores the menu
 for that chat across restarts. It adds any missing entries for `/sessions`,
 `/status`, `/screen`, `/usage` and `/help` to the first nonempty unlocalized menu found
 for the chat, private chats or the bot default, in that order. It removes
-the retired `/send` command and reply-only `/allow` and `/deny` from the chat menu.
+retired commands from the chat menu.
 Other commands and their descriptions stay intact. Run the command again
 to refresh an existing menu.
 
@@ -184,6 +186,16 @@ The embedded public-domain X11 misc-fixed 9×15 font needs no installation.
 Missing glyphs appear as boxes. Images outside Telegram's photo limits arrive
 as PNG files. If rendering or upload fails, the bot sends the last part of the
 pane as text.
+
+With session control, permission, question and input notices can show the
+dialog as a picture. The arrows, **Enter**, **Space** and **Esc** work on
+that picture and on a `/screen` picture when the pane shows a dialog or the
+bot cannot identify an editor. A tap sends the key and updates the same
+message. If the pane changed, the bot refreshes the picture. Review it before
+tapping again. The comparison ignores the footer and rows that visibly
+animate. **Esc** interrupts the turn in Antigravity and Codex. A dialog
+handled by automatic review stays silent. A failed capture or upload leaves
+a text notice with **Screen** when the session is controllable.
 
 Tap **Screen** on a notice or reply to it with `/screen` to see its origin
 without changing the selection. Send plain text to the selected session, or
@@ -233,21 +245,6 @@ as busy after the Stop hook, the bot rechecks for up to 10 seconds. You can
 still tap **Cancel**. If the conversation stays busy, the message waits for
 the next Stop. Switching conversations with `/resume` or `/new` cannot redirect it.
 
-When Codex routes approvals to you, Telegram can answer command and file-change
-requests. Tap **Allow** or **Deny** on the notice, or reply `/allow` or `/deny`.
-The bot offers only the one-time decisions Codex lists for that request.
-If you reply with an unavailable decision, the bot names the available
-choice. Use Codex for other decisions. Check the command or file paths
-and reason before approving. The buttons expire after 35 seconds including
-delivery time. If you answer in the terminal or the ChatGPT app first, the
-bot withdraws the buttons. A timeout leaves the Codex dialog open.
-
-If the bot is starting or reconnecting when an approval arrives, the notice
-directs you to the terminal or the ChatGPT app. The same applies to permission
-grants, questions, MCP forms and approvals the bot cannot show or answer
-safely. With `approvals_reviewer = "auto_review"`, Codex sends no approval
-requests to the bot.
-
 **Terminal input.** For local Codex and other eligible sessions, the bot
 pastes into an empty editor. Clear a draft, close a dialog or leave tmux
 copy mode before sending. The bot refuses input if it cannot recognize an
@@ -258,42 +255,15 @@ paste disabled, enter text in the terminal.
 
 Claude and Antigravity launches that request [provider Remote Control](remote-control.md),
 including native `--remote-control` and Claude's `--rc`, allow selection, screen
-capture and eligible Claude hook responses. A phone can start a turn before
+capture, dialog keys and eligible Claude MCP text replies. A phone can start a turn before
 the terminal reports any activity. Use the provider app or terminal for
 follow-up text, even if setup falls back to a local session. For Telegram
 text in these sessions, relaunch with `--no-remote-control` and omit native
 remote-control flags.
 
-When a Claude permission notice offers **Allow** and **Deny**, tap a button
-or reply `/allow` or `/deny` to that notice. A native Claude MCP form requesting
-one unconstrained string can receive a text reply.
-
-For one single-choice Claude question, tap an option or reply to the question
-notice with its exact label. The bot ignores capitalization and surrounding
-spaces. If several labels match, tap the button. Use **Screen** and answer in
-the terminal for multiple questions, multiple selections, an option named
-**Screen** or choices too large to show in full. Complex forms and sign-in
-also need the terminal.
-
-Claude waits up to 35 seconds for a hook reply, including delivery time.
-After that, the same question and permission buttons and replies can still
-work. The bot checks the original pane for the question or permission menu
-and the numbered option. It sends only that digit. If the pane has changed
-or the option cannot be verified, check **Screen**. MCP text replies expire
-with the hook.
-
-Claude may ask for permission before showing the question menu. If you get
-a separate permission notice with the question and options, **Allow** opens
-the menu. Then answer on the original question notice. If the menu is already
-visible and the original buttons work, the bot skips the extra notice.
-Use `agent-box attach`, `agent-box --host attach` or Herdr Desktop to return
-to the terminal if needed.
-
-The Claude Code 2.1.353 probe confirmed that a `PreToolUse` hook matching
-`AskUserQuestion` can skip the terminal menu by returning
-`permissionDecision: "allow"` with the original tool input in `updatedInput`
-and an `answers` mapping from question text to option label. Without a valid
-selection the hook prints nothing, leaving the terminal menu in charge.
+A native Claude MCP form requesting one unconstrained string can receive a
+text reply while its hook is waiting. Use `agent-box attach`,
+`agent-box --host attach` or Herdr Desktop for dialogs that need other input.
 
 Direct launches, independently launched hooks, nested `--host` and
 reports from a different CLI can deliver notices without a controllable

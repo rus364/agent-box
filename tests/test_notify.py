@@ -154,63 +154,59 @@ class NotifyLogicTests(unittest.TestCase):
             self.assertEqual(settings["model"], "opus")
             self.assertIn("PreToolUse", settings["hooks"])
 
-    def test_question_hook_leaves_unsupported_or_unanswered_dialogs_to_claude(self):
-        """Absent grants, timeouts and incomplete or ambiguous choices cannot authorize a tool."""
+    def test_dialog_hooks_submit_signals_without_waiting_or_answering(self):
+        """A foreground hook reports its question or command and lets the TUI open the dialog."""
         route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events"}
-        question = {"question": "Which?", "multiSelect": False,
-                    "options": [{"label": "One"}, {"label": "Two"}]}
-        event = {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
-                 "tool_input": {"questions": [question]}}
+        question = {"tool_input": {"questions": [{"question": "Which?"}]}}
+        for agent, event, kind, args, detail in (
+            ("claude", "PreToolUse", notify_service.CLAUDE_QUESTION, {"tool_name": "AskUserQuestion", **question}, "Which?"),
+            ("claude", "PermissionRequest", notify_service.CLAUDE_PERMISSION,
+             {"tool_name": "Bash", "tool_input": {"command": "make check"}}, 'Bash\n{"command": "make check"}'),
+            ("codex", "PreToolUse", notify_service.LOCAL_QUESTION, {"tool_name": "request_user_input", **question}, "Which?"),
+            ("codex", "PermissionRequest", notify_service.LOCAL_PERMISSION, {"tool_input": {"command": "make check"}}, "make check"),
+        ):
+            with self.subTest(agent=agent, event=event):
+                payload = json.dumps({"hook_event_name": event, **args})
+                invoke = notify.notify_claude if agent == "claude" else notify.notify_codex
+                for env in ({}, notify_service.route_environment(route, inherited=True),
+                            {**route, notify.NOTIFY_OFF_ENV: "1"}, route):
+                    with (mock.patch.dict(os.environ, env, clear=True),
+                          mock.patch.object(notify.sys, "stdin", io.StringIO(payload)),
+                          mock.patch.object(notify.sys, "stdout", io.StringIO()) as output,
+                          mock.patch.object(notify_service, "submit_prompt") as waiting,
+                          mock.patch.object(notify_service, "submit") as submit):
+                        invoke()
+                    waiting.assert_not_called()
+                    self.assertEqual(output.getvalue(), "")
+                    if env == route:
+                        submit.assert_called_once_with(route, agent, kind, detail)
+                    else:
+                        submit.assert_not_called()
 
-        def invoke(payload, env):
-            with (mock.patch.dict(os.environ, env, clear=True),
-                  mock.patch.object(notify.sys, "stdin", io.StringIO(json.dumps(payload))),
-                  mock.patch.object(notify.sys, "stdout", io.StringIO()) as output):
-                notify.notify_claude()
-            self.assertEqual(output.getvalue(), "")
+    def test_apply_replaces_waiting_dialog_hooks_and_preserves_custom_handlers(self):
+        """Only the formerly owned Claude handlers are replaced with signals."""
+        from agent_box.claude_settings import reconcile_hook_entries
+        from agent_box.codex_settings import DIALOG_HOOKS
 
-        with mock.patch.object(notify_service, "submit_prompt", return_value="One") as submit:
-            invoke(event, {})
-            invoke(event, notify_service.route_environment(route, inherited=True))
-            invoke(event, {**route, notify.NOTIFY_OFF_ENV: "1"})
-            invoke({**event, "agent_id": "child"}, route)
-            invoke({**event, "tool_name": "Bash"}, route)
-            invoke({**event, "tool_input": {**event["tool_input"], "answers": {"Which?": "Two"}}}, route)
-            submit.assert_not_called()
-            for questions in (
-                [question, question], [{**question, "multiSelect": True}],
-                [{**question, "options": [{"label": "One"}, {"label": "One"}]}],
-                [{**question, "options": [{"label": "One"}, {"label": "Screen"}]}],
-                [{**question, "options": [{"label": "One"}, {"label": "  sCrEeN  "}]}],
-                [{**question, "question": "x" * 2000}], [{**question, "options": [None]}],
-            ):
-                with self.subTest(questions=questions):
-                    submit.reset_mock()
-                    invoke({**event, "tool_input": {"questions": questions}}, route)
-                    submit.assert_called_once_with(route, "native-question", {})
-            for answer in (None, "Unknown"):
-                submit.reset_mock()
-                submit.return_value = answer
-                invoke(event, route)
-                submit.assert_called_once_with(route, "native-question", question)
+        with tempfile.TemporaryDirectory() as tmp:
+            claude, codex = (Path(tmp) / name for name in ("settings.json", "hooks.json"))
+            custom = {"type": "command", "command": "user-permission"}
+            waiting = notify.hook_entry()
+            waiting["hooks"][0]["timeout"] = notify_service.INPUT_TIMEOUT + 2
+            waiting["hooks"].append(custom)
+            claude.write_text(json.dumps({"hooks": {"PermissionRequest": [waiting]}}))
+            reconcile_hook_entries(claude, {}, [], claude_notify=True, telegram_control=True)
+            hooks = json.loads(claude.read_text())["hooks"]
+            self.assertEqual(hooks["PermissionRequest"], [{"hooks": [custom]}, notify.hook_entry()])
+            self.assertEqual(hooks["PreToolUse"], [notify.hook_entry("AskUserQuestion")])
+            self.assertEqual(hooks["Elicitation"][0]["hooks"][0]["timeout"], notify_service.INPUT_TIMEOUT + 2)
 
-    def test_question_permission_offers_readable_choices_without_tool_json(self):
-        """After PreToolUse times out, the user still needs to see what Allow authorizes."""
-        route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events"}
-        question = {"question": "Which colour?", "multiSelect": False,
-                    "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue"}]}
-        event = {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
-                 "tool_input": {"questions": [question], "metadata": {"source": "hidden"}}}
-        with (mock.patch.dict(os.environ, route, clear=True),
-              mock.patch.object(notify.sys, "stdin", io.StringIO(json.dumps(event))),
-              mock.patch.object(notify.sys, "stdout", io.StringIO()) as output,
-              mock.patch.object(notify_service, "submit_prompt", return_value="allow") as submit):
-            notify.notify_claude()
-        _, kind, detail = submit.call_args.args
-        self.assertEqual(kind, "native-permission")
-        self.assertIn("Which colour?\nRed — Warm\nBlue", detail)
-        self.assertNotRegex(detail, r"[{}]|hidden")
-        self.assertEqual(json.loads(output.getvalue())["hookSpecificOutput"]["decision"], {"behavior": "allow"})
+            reconcile_hook_entries(codex, {}, [], codex_notify=True, telegram_control=True)
+            hooks = json.loads(codex.read_text())["hooks"]
+            self.assertEqual({event: hooks[event] for event in DIALOG_HOOKS},
+                             {event: [hook] for event, hook in DIALOG_HOOKS.items()})
+            reconcile_hook_entries(codex, {}, [], codex_notify=True, telegram_control=False)
+            self.assertEqual(set(json.loads(codex.read_text())["hooks"]), {"UserPromptSubmit", "Stop"})
 
     def test_claude_sends_only_foreground_actionable_notifications(self):
         """Print-mode permission checks, idle redraws and child prompts must stay quiet."""
@@ -959,12 +955,18 @@ class NotifyLogicTests(unittest.TestCase):
     def test_screen_multipart_preserves_binary_data_and_delivery_proxy(self):
         """Photos and files must reach the chosen proxy without re-encoding the PNG as text."""
         png = b"\x89PNG\r\n\x1a\n\x00\xff\r\n"
-        for method, field in (("sendPhoto", "photo"), ("sendDocument", "document")):
+        for method, field in (("sendPhoto", "photo"), ("sendDocument", "document"), ("editMessageMedia", "screen")):
             with (self.subTest(method=method),
                   mock.patch.object(notify.urllib.request, "build_opener") as build):
                 opener = build.return_value
                 opener.open.return_value = io.BytesIO(b'{"ok":true,"result":{"message_id":71}}')
-                body = {"chat_id": -101, "caption": "É &amp; Ж", "parse_mode": "HTML", field: png}
+                input_media = {"caption": "É &amp; Ж", "parse_mode": "HTML"}
+                body = {"chat_id": -101, field: png}
+                if method == "editMessageMedia":
+                    body.update(message_id=71, media={"type": "photo", "media": "attach://screen", **input_media},
+                                reply_markup=notify.inline_keyboard(notify.SCREEN_BUTTON))
+                else:
+                    body.update(input_media)
                 response = notify.bot_request("secret-token", method, body, proxy="http://proxy:8080", timeout=5)
                 self.assertEqual(response["result"]["message_id"], 71)
                 self.assertEqual(build.call_args.args[-1].proxy.hostname, "proxy")
@@ -979,8 +981,11 @@ class NotifyLogicTests(unittest.TestCase):
                 self.assertEqual(parts[field].get_filename(), "screen.png")
                 self.assertEqual(parts[field].get_content_type(), "image/png")
                 for name, value in body.items():
-                    expected = png if name == field else str(value).encode()
-                    self.assertEqual(parts[name].get_payload(decode=True), expected)
+                    part = parts[name].get_payload(decode=True)
+                    if isinstance(value, dict):
+                        self.assertEqual(json.loads(part), value)
+                    else:
+                        self.assertEqual(part, png if name == field else str(value).encode())
 
     def test_telegram_errors_do_not_leak_token(self):
         output = io.StringIO()

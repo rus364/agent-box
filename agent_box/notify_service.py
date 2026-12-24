@@ -24,7 +24,7 @@ from . import host_k3s, host_podman, paths, sessions
 from .errors import AgentBoxError
 
 if TYPE_CHECKING:
-    from .telegram_control import PendingText
+    from .telegram_control import PendingText, Picture
 
 ROUTE_ENV = "AGENT_BOX_NOTIFY_ROUTE"
 SOCKET_ENV = "AGENT_BOX_NOTIFY_SOCKET"
@@ -33,20 +33,22 @@ SOCKET_NAME = "events.sock"
 EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
 TARGET_PROBE_GRACE = 60
-PROMPT_TIMEOUT = 35
-# The reaper can first see a closed socket after the deadline. Only a normal
-# Claude timeout leaves this byte behind, so a cancelled hook cannot gain menu access.
-HOOK_TIMED_OUT = b"T"
-CLAUDE_MENUS = {"native-question", "native-permission"}
-TERMINAL_PROMPTS = {
-    "native-permission": "terminal-permission",
-    "native-input": "terminal-input",
-    "native-question": "terminal-question",
+INPUT_TIMEOUT = 35
+NATIVE_INPUT = "native-input"
+LOCAL_PERMISSION = "local-permission"
+LOCAL_QUESTION = "local-question"
+CLAUDE_PERMISSION = "claude-permission"
+CLAUDE_QUESTION = "claude-question"
+POSSIBLE_DIALOGS = {
+    LOCAL_PERMISSION: "terminal-permission",
+    LOCAL_QUESTION: "terminal-question",
+    CLAUDE_PERMISSION: "terminal-permission",
+    CLAUDE_QUESTION: "terminal-question",
 }
+PICTURE_NOTICES = {"permission", "terminal-permission", "terminal-question", "terminal-input", "input"}
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
-CODEX_TERMINAL = "Respond in the terminal or the ChatGPT app."
-SILENT_EVENTS = {"started", "paused", "stopped", "resumed", "unsupported-permission", CODEX_ENDPOINT}
+SILENT_EVENTS = {"started", "paused", "stopped", "resumed", CODEX_ENDPOINT}
 TOKEN = re.compile(r"[0-9a-f]{64}")
 INHERITED_ROUTE_SUFFIX = ":inherited"
 AGENTS = {"claude": "Claude", "codex": "Codex", "mcode": "MiniMax", "agy": "Antigravity", "freehand": "Freehand"}
@@ -90,7 +92,8 @@ class Registration:
     last_completion: int | None = None
     queued: PendingText | None = field(default=None, repr=False)
     prompt: Prompt | None = field(default=None, repr=False)
-    prompt_overlap: bool = False
+    dialog_notice: DialogNotice | None = field(default=None, repr=False)
+    dialog_picture: Picture | None = field(default=None, repr=False)
     codex_endpoint: str = ""
     watcher: socket.socket | None = field(default=None, repr=False)
 
@@ -119,44 +122,28 @@ class Registration:
 
 
 @dataclass
+class DialogNotice:
+    kind: str
+    detail: str
+    possible: bool
+
+
+@dataclass
 class Prompt:
     peer: socket.socket
-    kind: str
     deadline: float
-    queued: bool = True
-    choices: dict[str, str] = field(default_factory=dict, repr=False)
-    message_id: int | None = None
-    resolved: bool = False
-    cancelled: bool = False
-    # Only Claude menus with a verified original pane can outlive their hook.
-    pane: tuple | None = field(default=None, repr=False)
-    question: str = field(default="", repr=False)
-    permission_detail: str = field(default="", repr=False)
-    prior_question: Prompt | None = field(default=None, repr=False)
-
-    def menu_ready(self):
-        return self.pane is not None and not self.cancelled and time.monotonic() >= self.deadline
-
-    def answerable(self):
-        return self.pending() or self.menu_ready()
-
-    def covers(self, kind):
-        if kind == "permission" and self.kind == "native-question":
-            return self.menu_ready()
-        return ((kind, self.kind) in {("permission", "native-permission"), ("input", "native-input")}
-                and (self.queued or self.answerable()))
+    delivered: bool = False
 
     def pending(self):
-        if self.cancelled or self.peer.fileno() < 0:
+        if self.peer.fileno() < 0 or time.monotonic() >= self.deadline:
             return False
         try:
             self.peer.setblocking(False)
-            marker = self.peer.recv(1, socket.MSG_PEEK)
+            self.peer.recv(1, socket.MSG_PEEK)
         except BlockingIOError:
-            return time.monotonic() < self.deadline
+            return True
         except OSError:
-            marker = b""
-        self.cancelled = marker != HOOK_TIMED_OUT or time.monotonic() < self.deadline
+            pass
         return False
 
     def finish(self, response=None):
@@ -203,22 +190,16 @@ def submit(route, agent, kind, detail, *, display_project="") -> bool:
         return False
 
 
-def submit_prompt(route, kind, detail, *, agent="claude", client=None):
-    """A subscriber can shut down the prompt socket if another client answers first."""
+def submit_prompt(route, detail):
     try:
-        with (client or socket.socket(socket.AF_UNIX)) as client:
+        with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(0.5)
             client.connect(route[SOCKET_ENV])
-            client.sendall(json.dumps([route[ROUTE_ENV], agent, kind, detail]).encode() + b"\n")
+            client.sendall(json.dumps([route[ROUTE_ENV], "claude", NATIVE_INPUT, detail]).encode() + b"\n")
             if client.recv(1) == b"1":
-                client.settimeout(PROMPT_TIMEOUT)
+                client.settimeout(INPUT_TIMEOUT)
                 with client.makefile("rb") as stream:
-                    try:
-                        result = json.loads(stream.readline(CONTROL_LIMIT))
-                    except TimeoutError:
-                        if agent == "claude" and kind in CLAUDE_MENUS:
-                            client.sendall(HOOK_TIMED_OUT)
-                        return None
+                    result = json.loads(stream.readline(CONTROL_LIMIT))
                     return result if isinstance(result, str) else None
     except (OSError, ValueError, RecursionError):
         pass
@@ -491,10 +472,9 @@ class Service:
 
         if kind == "resumed":
             # A local answer continues the same turn. A delayed report must not undo Stop.
+            entry.dialog_notice = None
+            entry.dialog_picture = None
             if entry.turn is Turn.DIALOG:
-                if entry.prompt and entry.prompt.menu_ready():
-                    entry.prompt.finish()
-                    entry.prompt = None
                 entry.turn = Turn.BUSY
             return
         # PreInvocation also runs between model calls and when background results arrive.
@@ -514,13 +494,15 @@ class Service:
                 bot.drop_locked(entry, TURN_CHANGED)
             return
         if completed or paused:
-            entry.prompt_overlap = False
+            entry.dialog_notice = None
+            entry.dialog_picture = None
             if bot and entry.turn is Turn.BUSY and entry.queued and entry.queued.message_id:
                 bot.schedule_locked(entry)
             entry.turn = Turn.PAUSED if paused else Turn.WAITING
         elif kind == "started":
             entry.turn = Turn.BUSY
-            entry.prompt_overlap = False
+            entry.dialog_notice = None
+            entry.dialog_picture = None
             if bot:
                 bot.drop_locked(entry, "A newer local turn started.")
         else:
@@ -529,7 +511,7 @@ class Service:
                 bot.drop_locked(entry, DIALOG)
 
     def receive_events(self, listener):
-        from .notify import ASK_PERMISSION, NOTICE_KINDS, question_notice
+        from .notify import NOTICE_KINDS
 
         while not self.stopped.is_set():
             try:
@@ -542,24 +524,9 @@ class Service:
                         and all(isinstance(item, str) for item in event[:3] + event[4:])):
                     continue
                 token, agent, kind, detail, *project = event
-                if agent not in AGENTS or (kind not in SILENT_EVENTS and kind not in NOTICE_KINDS):
-                    continue
-                if kind == "paused" and agent not in ("claude", "agy"):
-                    continue
-                choices = {}
-                question = ""
-                if kind == "native-question":
-                    if not isinstance(detail, dict):
-                        continue
-                    question = detail.get("question")
-                    detail, options = question_notice(detail)
-                    choices = {f"choice:{i}": label for i, label in enumerate(options)}
-                elif agent == "codex" and kind == "native-permission" and isinstance(detail, dict):
-                    action, detail = detail.get("action"), detail.get("detail")
-                    if action not in ("allow", "deny") or not isinstance(detail, str):
-                        continue
-                    choices = {action: action.title()}
-                elif not isinstance(detail, str):
+                if (not isinstance(detail, str) or agent not in AGENTS
+                        or kind not in SILENT_EVENTS | NOTICE_KINDS.keys() | POSSIBLE_DIALOGS.keys()
+                        or kind == "paused" and agent not in ("claude", "agy")):
                     continue
                 registered_token = token.removesuffix(INHERITED_ROUTE_SUFFIX)
                 with self.lock:
@@ -591,149 +558,169 @@ class Service:
                             label = project[0]
                             if len(label) <= 255 and label.isprintable() and "/" not in label:
                                 display_project = label
-                        native = kind in TERMINAL_PROMPTS
-                        controlled = entry.control_marker and entry.origin.target
+                        controlled = bool(entry.control_marker and entry.origin.target)
                         private_codex = agent == "codex" and entry.codex_endpoint
-                        permission = private_codex and kind == "native-permission"
-                        if native and not (controlled and (agent == "claude" or permission)):
-                            continue
-                        if kind == "resumed" and agent != "agy":
-                            if not (controlled and private_codex):
+                        possible = kind in POSSIBLE_DIALOGS
+                        if possible:
+                            expected = "codex" if kind in {LOCAL_PERMISSION, LOCAL_QUESTION} else "claude"
+                            if not controlled or agent != expected or private_codex:
                                 continue
-                            entry.prompt_overlap = False
-                        # A companion has no request ID. Suppress the duplicate notice,
-                        # but any later menu answer still needs the original request on screen.
-                        if controlled and entry.prompt and entry.prompt.covers(kind):
+                        if kind == "resumed" and agent != "agy" and not (controlled and private_codex):
+                            continue
+                        if controlled and kind == "input" and entry.prompt and entry.prompt.pending():
+                            peer.sendall(b"1")
+                            continue
+                        if controlled and (possible or kind in PICTURE_NOTICES):
+                            self.queue_dialog_locked(entry, agent, kind, detail, display_project)
                             peer.sendall(b"1")
                             continue
                         prompt = None
-                        # Claude may ask for permission between a timed-out question
-                        # and its menu. Only that exact question shares the generation.
-                        prior = None
-                        if (controlled and kind == "native-permission" and entry.prompt
-                                and entry.prompt.kind == "native-question" and time.monotonic() >= entry.prompt.deadline
-                                and detail == entry.prompt.permission_detail):
-                            prior = entry.prompt
-                        if controlled and not prior:
-                            self.advance_locked(entry, kind)
-                        if controlled and entry.prompt:
-                            # The Stop hook can beat the subscriber's resolution notice.
-                            if private_codex and (kind == "resumed" or kind in COMPLETIONS):
-                                entry.prompt.resolved = True
-                                if bot := self.bots.get(entry.credentials[0]):
-                                    bot.resolved_locked(entry, entry.prompt)
-                            overlap = native and entry.prompt.pending()
-                            entry.prompt.finish()
-                            entry.prompt = None
-                            # Concurrent native requests have no unique dialog.
-                            if overlap:
-                                entry.prompt_overlap = True
-                        if kind in SILENT_EVENTS:
-                            peer.sendall(b"1")
-                            continue
-                        # Terminal notices close the hook socket without promising a decision.
-                        if native:
+                        if kind == NATIVE_INPUT:
                             bot = self.bots.get(entry.credentials[0])
-                            if (entry.prompt_overlap or not bot or not bot.connected
-                                    or not bot.current_locked(entry, entry.generation)):
-                                # Claude's permission and input dialogs have companion notices;
-                                # a question has none, so say it waits in the terminal.
-                                if permission:
-                                    kind, detail = TERMINAL_PROMPTS[kind], CODEX_TERMINAL
-                                elif kind == "native-question":
-                                    kind = "terminal-question"
-                                else:
-                                    continue
-                            elif kind == "native-question" and not choices:
-                                kind = "terminal-question"
-                            else:
-                                deadline = time.monotonic() + PROMPT_TIMEOUT
-                                peer.sendall(b"1")
-                                prompt = Prompt(peer.dup(), kind, deadline, choices=choices, prior_question=prior)
-                                if question:
-                                    prompt.question = question
-                                    prompt.permission_detail = ASK_PERMISSION + detail
-                                elif agent == "claude" and kind == "native-permission":
-                                    prompt.permission_detail = detail
-                        try:
-                            self.deliveries.put_nowait(
-                                (entry, agent, kind, detail, display_project, entry.generation, prompt)
-                            )
-                        except Full:
-                            if prompt:
-                                prompt.finish()
-                            continue
+                            if (not controlled or agent != "claude" or not bot or not bot.connected
+                                    or not bot.has_entry_locked(entry) or entry.prompt and entry.prompt.pending()):
+                                continue
+                            prompt = Prompt(peer.dup(), time.monotonic() + INPUT_TIMEOUT)
                         if controlled:
+                            self.advance_locked(entry, kind)
+                            if entry.prompt:
+                                entry.prompt.finish()
                             entry.prompt = prompt
-                if entry and not native:
+                        if kind not in SILENT_EVENTS:
+                            try:
+                                self.deliveries.put_nowait(
+                                    (entry, agent, kind, detail, display_project, entry.generation, prompt)
+                                )
+                            except Full:
+                                if prompt:
+                                    prompt.finish()
+                                    entry.prompt = None
+                                continue
+                if entry:
                     peer.sendall(b"1")
 
-    def send_events(self):
-        from .telegram_control import capture, menu_keys
+    def queue_dialog_locked(self, entry, agent, kind, detail, display_project=""):
+        possible = kind in POSSIBLE_DIALOGS or (agent == "mcode" and kind == "terminal-permission")
+        # The Claude permission hook and its Notification can arrive on
+        # either side of the same redraw. Keep the payload from the hook.
+        if pending := entry.dialog_notice:
+            if detail and not pending.detail:
+                pending.detail = detail
+                pending.kind = POSSIBLE_DIALOGS.get(kind, kind)
+            pending.possible &= possible
+            if not pending.possible and entry.turn is not Turn.DIALOG:
+                self.advance_locked(entry, pending.kind)
+            return
+        if not possible and entry.turn is not Turn.DIALOG:
+            self.advance_locked(entry, kind)
+        notice = DialogNotice(POSSIBLE_DIALOGS.get(kind, kind), detail, possible)
+        self.deliveries.put_nowait((entry, agent, kind, detail, display_project, entry.generation, notice))
+        entry.dialog_notice = notice
 
-        while True:
-            job = self.deliveries.get()
-            if job is None:
-                return
-            entry, agent, kind, detail, display_project, *control = job
-            prompt = control[1] if control else None
+    def send_events(self):
+        while (job := self.deliveries.get()) is not None:
+            control = job[-1]
+            if isinstance(control, DialogNotice):
+                entry, agent, _, _, display_project, _, _ = job
+                args = (entry, agent, display_project, control)
+                # The hook returns before the CLI draws its dialog. Waiting
+                # for that redraw must not hold up reports for other sessions.
+                worker = Thread(target=self.send_dialog, args=args, daemon=True)
+                try:
+                    worker.start()
+                    continue
+                except RuntimeError:
+                    self.send_dialog(*args, probe=False)
+                    continue
             try:
                 with suppress(OSError, ValueError, RecursionError):
-                    can_reply = control and entry.control_marker and entry.origin.target
-                    if prompt and (prior := prompt.prior_question) and menu_keys(prior, *capture(entry)):
-                        with self.lock:
-                            bot = self.bots.get(entry.credentials[0])
-                            if entry.prompt is prompt and bot and bot.remembers_prompt_locked(entry, prior):
-                                prompt.finish()
-                                entry.prompt = prior
-                                continue
-                    receipt = self.notice_receipt(entry, kind, *control) if can_reply else None
-                    if prompt and prompt.resolved:
-                        continue
-                    if kind in TERMINAL_PROMPTS and receipt is None:
-                        kind = TERMINAL_PROMPTS[kind]
-                        if can_reply:
-                            receipt = self.notice_receipt(entry, kind, control[0], None)
-                    self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials,
-                                 proxy=entry.proxy, display_project=display_project,
-                                 **({"receipt": receipt} if receipt else {}),
-                                 **({"choices": prompt.choices} if kind in TERMINAL_PROMPTS and prompt.choices else {}))
+                    self.send_event(*job)
             finally:
-                if prompt is not None:
+                if isinstance(control, Prompt):
+                    entry = job[0]
                     with self.lock:
-                        prompt.queued = False
-                        if entry.prompt is prompt:
-                            bot = self.bots.get(entry.credentials[0])
-                            if not (prompt.answerable() and bot and bot.remembers_prompt_locked(entry, prompt)):
-                                prompt.finish()
-                                entry.prompt = prompt.prior_question
+                        if entry.prompt is control and not control.delivered:
+                            control.finish()
+                            entry.prompt = None
                 self.deliveries.task_done()
+        self.deliveries.task_done()
 
-    def notice_receipt(self, entry, kind, generation, prompt):
-        from .telegram_control import Receipt, pane_fields, pane_identity
+    def send_event(self, entry, agent, kind, detail, display_project, generation=None, prompt=None):
+        receipt = self.notice_receipt(entry, kind, generation, prompt) if generation is not None else None
+        if kind == NATIVE_INPUT and receipt is None:
+            kind = "terminal-input"
+            receipt = self.notice_receipt(entry, kind, generation)
+        self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials, proxy=entry.proxy,
+                     display_project=display_project, **({"receipt": receipt} if receipt else {}))
 
-        if kind in TERMINAL_PROMPTS:
-            if prompt is None:
-                return None
-            fields = pane_fields(entry) if entry.origin.target else None
+    def send_dialog(self, entry, agent, display_project, notice, *, probe=True):
+        from .notify import event_notice
+        from .telegram_control import DIALOG, Picture, Receipt, sample_picture
+
+        try:
+            picture = None
+            saw_dialog = False
+            deadline = time.monotonic() + 5
+            while probe and time.monotonic() < deadline:
+                with self.lock:
+                    bot = self.bots.get(entry.credentials[0])
+                    if entry.dialog_notice is not notice or self.stopped.is_set():
+                        return
+                    if not bot or not bot.has_entry_locked(entry):
+                        break
+                    possible = notice.possible
+                candidate = Picture.capture(entry)
+                if candidate and (candidate.refusal(entry) == DIALOG if possible else candidate.has_keys(entry)):
+                    saw_dialog = True
+                    picture = sample_picture(entry, candidate, deadline=deadline)
+                    if picture and (picture.refusal(entry) == DIALOG if possible else picture.has_keys(entry)):
+                        break
+                    picture = None
+                self.stopped.wait(0.1)
             with self.lock:
                 bot = self.bots.get(entry.credentials[0])
-                receipt = Receipt(entry, generation, prompt=prompt)
-                if (fields and bot and bot.connected and bot.has_entry_locked(entry) and receipt.current_prompt()):
-                    if (entry.origin.agent == "claude" and entry.turn is Turn.DIALOG
-                            and kind in CLAUDE_MENUS):
-                        prompt.pane = pane_identity(fields)
-                    if prompt.answerable():
-                        return lambda message_id: bot.remember(message_id, receipt, notice=True)
-                if entry.prompt is prompt:
-                    prompt.finish()
-            return None
+                if entry.dialog_notice is not notice or self.stopped.is_set():
+                    return
+                entry.dialog_notice = None
+                if not bot or not bot.has_entry_locked(entry):
+                    picture = None
+                if notice.possible and not saw_dialog:
+                    return
+                if picture and (previous := entry.dialog_picture) and previous.matches(picture):
+                    return
+                if entry.turn is not Turn.DIALOG:
+                    self.advance_locked(entry, notice.kind)
+                generation = entry.generation
+                entry.dialog_picture = picture
+            if picture:
+                receipt = Receipt(entry, generation, text=False, picture=picture)
+                caption = event_notice(AGENTS[agent], display_project or entry.origin.project, notice.kind,
+                                       notice.detail, caption=True)
+                if bot.send_picture(receipt, picture, caption, proxy=entry.proxy):
+                    return
+            self.send_event(entry, agent, notice.kind, notice.detail, display_project, generation)
+        except (OSError, ValueError, RecursionError):
+            pass
+        finally:
+            with self.lock:
+                if entry.dialog_notice is notice:
+                    entry.dialog_notice = None
+            self.deliveries.task_done()
 
+    def notice_receipt(self, entry, kind, generation, prompt=None):
+        from .telegram_control import Receipt, pane_fields
+
+        fields = pane_fields(entry) if prompt and entry.origin.target else None
         with self.lock:
             bot = self.bots.get(entry.credentials[0])
             if not entry.origin.target or not bot or not bot.has_entry_locked(entry):
                 return None
-        receipt = Receipt(entry, generation, text=kind in COMPLETIONS)
+            receipt = Receipt(entry, generation, prompt=prompt, text=kind in COMPLETIONS)
+            if prompt and not (fields and bot.connected and receipt.current_prompt() and prompt.pending()):
+                prompt.finish()
+                if entry.prompt is prompt:
+                    entry.prompt = None
+                return None
         return lambda message_id: bot.remember(message_id, receipt, notice=True)
 
     def retire_closed(self):
@@ -742,16 +729,9 @@ class Service:
                 registrations = list(self.registrations.items())
                 for _, entry in registrations:
                     prompt = entry.prompt
-                    if not prompt or prompt.peer.fileno() < 0:
-                        continue
-                    # Codex reports local resolutions separately. Claude can cancel
-                    # while its notice is still queued and has no assigned pane.
-                    if entry.origin.agent != "claude" and time.monotonic() < prompt.deadline:
-                        continue
-                    if not prompt.pending():
+                    if prompt and not prompt.pending():
                         prompt.finish()
-                        if prompt.cancelled or (not prompt.menu_ready() and not prompt.queued):
-                            entry.prompt = None
+                        entry.prompt = None
             cache = {}
             for token, entry in registrations:
                 if entry.owner and host_k3s.alive(entry.owner):
@@ -777,6 +757,8 @@ class Service:
             return
         entry.close_watch(retired=not self.stopped.is_set())
         entry.codex_endpoint = ""
+        entry.dialog_notice = None
+        entry.dialog_picture = None
         if bot := self.bots.get(entry.credentials[0]):
             bot.drop_locked(entry, "The session closed.")
         if entry.prompt:
@@ -910,6 +892,7 @@ class Service:
             receiver.join()
             self.deliveries.put(None)
             sender.join()
+            self.deliveries.join()
             self.text_jobs.put(None)
             texts.join()
 

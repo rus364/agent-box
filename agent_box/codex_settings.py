@@ -6,7 +6,14 @@ from .atomicio import read_shared_file, write_shared_text
 from .errors import AgentBoxError
 
 NOTIFY_EVENTS = ("UserPromptSubmit", "Stop")
+PERMISSION_EVENT = "PermissionRequest"
+QUESTION_EVENT = "PreToolUse"
+QUESTION_TOOLS = ("request_user_input", "request_user_input_async")
 NOTIFY_HOOK = {"hooks": [{"type": "command", "command": "agent-box notify codex"}]}
+DIALOG_HOOKS = {
+    PERMISSION_EVENT: NOTIFY_HOOK,
+    QUESTION_EVENT: {**NOTIFY_HOOK, "matcher": "^(" + "|".join(QUESTION_TOOLS) + ")$"},
+}
 NOTIFY_MARKER = "# BEGIN AGENT-BOX NOTIFY"
 NOTIFY_BLOCK = (
     f"{NOTIFY_MARKER}\n"

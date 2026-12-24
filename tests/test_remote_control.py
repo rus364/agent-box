@@ -978,33 +978,19 @@ class CodexLifecycleTests(unittest.TestCase):
         except ConnectionResetError:
             pass
 
-    def decide(self, key, decision, expected):
-        peer, detail = self.notification('native-permission')
-        peer.sendall(json.dumps(decision).encode() + b'\n')
-        self.assertEqual(self.wait_event('approval_reply')['reply'], {'id': key, 'result': {'decision': expected}})
+    def dialog_signal(self, kind="terminal-permission"):
+        peer, detail = self.notification(kind)
+        self.assert_withdrawn(peer)
         return detail
 
-    def test_codex_command_approval_accepts_only_the_telegram_decision(self):
-        """The original server request ID and a one-time decision keep the grant scoped to one command."""
-        self.approval_session([self.approval(0, reason='Check the project ' * 100)])
-        detail = self.decide(0, 'allow', 'accept')
+    def test_codex_command_dialog_signal_carries_the_request_without_answering_it(self):
+        """The subscriber reports the command and leaves the server request for the TUI."""
+        self.approval_session([self.approval(0)])
+        detail = self.dialog_signal()
         self.assertIn('make check', detail)
         self.assertIn('/workspace', detail)
         self.assertIn('Check the project', detail)
-        self.assertLessEqual(len(detail), 900)
-
-    def test_codex_command_denial_declines_without_canceling_the_turn(self):
-        """Deny must decline this request, leaving the rest of the turn to Codex."""
-        self.approval_session([
-            self.approval('request-2'),
-            {'method': 'serverRequest/resolved', 'params': {'threadId': 'tui', 'requestId': 'other'}},
-            {'method': 'turn/completed', 'params': {'threadId': 'tui', 'turn': {'id': 'older'}}},
-            {'method': 'thread/status/changed', 'params': {'threadId': 'phone', 'status': {'type': 'idle'}}},
-            {'method': 'thread/status/changed', 'params': {
-                'threadId': 'tui', 'status': {'type': 'active', 'activeFlags': ['waitingOnApproval']},
-            }},
-        ])
-        self.decide('request-2', 'deny', 'decline')
+        self.assertFalse(any(e['kind'] == 'approval_reply' for e in self.events()))
 
     def test_codex_file_approval_names_the_changed_paths_without_forwarding_the_patch(self):
         """The file item supplies paths when the approval itself only carries a reason."""
@@ -1012,40 +998,26 @@ class CodexLifecycleTests(unittest.TestCase):
             'type': 'fileChange', 'id': 'item', 'changes': [{'path': 'notes.txt', 'diff': 'private contents'}],
         }}}
         self.approval_session([started, self.approval(3, 'item/fileChange/requestApproval', command=None)])
-        detail = self.decide(3, 'allow', 'accept')
+        detail = self.dialog_signal()
         self.assertIn('notes.txt', detail)
         self.assertIn('Check the project', detail)
         self.assertNotIn('private contents', detail)
 
-    def test_codex_missing_decision_leaves_the_dialog_to_the_tui(self):
-        """Closing the prompt socket must never synthesize a denial or stop the subscriber."""
-        self.approval_session([self.approval(4)], later=[self.approval(5, itemId='next', availableDecisions=['decline'])])
-        peer, _ = self.notification('native-permission')
-        peer.close()
-        (self.home / 'release-approval').touch()
-        detail = self.decide(5, 'deny', 'decline')
-        self.assertEqual(detail['action'], 'deny')
-        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [5])
-
     def assert_local_resolution(self, method, **params):
         completed = {'method': method, 'params': {'threadId': 'tui', **params}}
         self.approval_session([self.approval(6)], later=[completed, self.approval(7, turnId='new', itemId='next')])
-        peer, _ = self.notification('native-permission')
+        self.dialog_signal()
         (self.home / 'release-approval').touch()
-        self.assert_withdrawn(peer)
-        with self.assertRaises(OSError):
-            peer.sendall(b'"allow"\n')
-        resumed, _ = self.notification('resumed')
-        resumed.close()
-        self.decide(7, 'deny', 'decline')
-        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
+        self.dialog_signal('resumed')
+        self.dialog_signal()
+        self.assertFalse(any(e['kind'] == 'approval_reply' for e in self.events()))
 
-    def test_codex_terminal_resolution_cancels_the_prompt_before_a_late_answer(self):
-        """The reader must see a local answer while Telegram waits and leave only the next request live."""
+    def test_codex_terminal_resolution_resumes_the_session(self):
+        """The reader reports a local answer before forwarding the next request."""
         self.assert_local_resolution('serverRequest/resolved', requestId=6)
 
-    def test_codex_completed_item_cancels_its_pending_approval(self):
-        """An item that already ran in the terminal must never get a second decision."""
+    def test_codex_completed_item_retires_its_approval(self):
+        """An item completion can resolve a dialog before a request-resolution message."""
         self.assert_local_resolution('item/completed', turnId='turn', item={'id': 'item'})
 
     def test_codex_completed_turn_retires_its_approvals(self):
@@ -1053,56 +1025,43 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assert_local_resolution('turn/completed', turn={'id': 'turn'})
 
     def test_codex_cleared_approval_flag_retires_the_dialog(self):
-        """A thread that resumed work no longer has an approval to answer."""
+        """A thread that resumed work no longer has an open approval."""
         self.assert_local_resolution('thread/status/changed', status={'type': 'active', 'activeFlags': []})
 
-    def test_codex_unsupported_requests_get_one_terminal_notice_and_no_decision(self):
-        """A hidden command or unsupported dialog needs a local answer, even if Codex repeats the request."""
-        requests = [self.approval(index, method) for index, method in enumerate((
-            'item/permissions/requestApproval', 'item/tool/requestUserInput', 'mcpServer/elicitation/request',
-        ))]
-        requests.extend([self.approval(3, availableDecisions=['acceptForSession', 'cancel']),
-                         self.approval(4, threadId='phone'), self.approval(5, availableDecisions=None),
-                         self.approval(6, command='ok ' + 'x' * 900 + ' && hidden'),
-                         self.approval(7, command='only this request')])
-        requests[2]['params'] = {'threadId': 'tui'}
-        requests.insert(1, requests[0])
-        self.approval_session(requests)
-        for kind in ('permission', 'input', 'input', 'permission', 'permission', 'permission'):
-            peer, detail = self.notification('terminal-' + kind)
-            self.assertIn('terminal or the ChatGPT app', detail)
-            self.assertNotIn('hidden', detail)
-            self.assert_withdrawn(peer)
-        self.assertIn('only this request', self.decide(7, 'allow', 'accept'))
-        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
+    def test_codex_dialog_signals_cover_questions_and_deduplicate_requests(self):
+        """A private subscription reports only the current thread's unique dialogs."""
+        permission = self.approval(0, 'item/permissions/requestApproval')
+        question = self.approval(1, 'item/tool/requestUserInput', questions=[{'question': 'Which plan?'}])
+        mcp = self.approval(2, 'mcpServer/elicitation/request', message='Enter a value')
+        self.approval_session([permission, permission, self.approval(3, threadId='phone'), question, mcp])
+        self.dialog_signal()
+        self.assertEqual(self.dialog_signal('terminal-input'), 'Which plan?')
+        self.assertEqual(self.dialog_signal('terminal-input'), 'Enter a value')
+        self.assertFalse(any(e['kind'] == 'approval_reply' for e in self.events()))
 
-    def test_codex_disconnect_retires_the_old_prompt_and_reconnects_for_later_approvals(self):
-        """A broken subscription must close stale buttons and let the same session answer a later request."""
+    def test_codex_disconnect_reports_resolution_and_reconnects_for_later_approvals(self):
+        """A broken subscription must clear the old dialog state and forward a later request."""
         self.approval_session([self.approval(12)])
-        old, _ = self.notification('native-permission')
+        self.dialog_signal()
         self.set_threads(disconnect=True)
-        self.assert_withdrawn(old)
-        resumed, _ = self.notification('resumed')
-        resumed.close()
+        self.dialog_signal('resumed')
         self.set_threads(requests=[self.approval(13, command='after reconnect')])
-        self.assertIn('after reconnect', self.decide(13, 'deny', 'decline'))
-        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [13])
+        self.assertIn('after reconnect', self.dialog_signal())
+        self.assertFalse(any(e['kind'] == 'approval_reply' for e in self.events()))
 
-    def test_codex_switch_retires_old_prompt_and_waits_for_a_single_conversation(self):
-        """An ambiguous /resume must withdraw old buttons and allow decisions only on the new thread."""
+    def test_codex_switch_retires_previous_dialog_state_and_waits_for_one_conversation(self):
+        """An ambiguous /resume must retire the previous subscription before reporting new requests."""
         self.approval_session([self.approval(8)])
-        old, _ = self.notification('native-permission')
+        self.dialog_signal()
         self.set_threads(loaded={'data': ['tui', 'next']}, requests=[self.approval(9)])
-        self.assert_withdrawn(old)
-        resumed, _ = self.notification('resumed')
-        resumed.close()
+        self.dialog_signal('resumed')
         self.wait_event('thread_read', after=len(self.events()))
         self.set_threads(loaded={'data': ['title', 'next']},
                          requests=[self.approval(10), self.approval(11, threadId='next', command='new command')])
-        self.assertIn('new command', self.decide(11, 'deny', 'decline'))
+        self.assertIn('new command', self.dialog_signal())
         self.assertEqual([e['params'] for e in self.events() if e['kind'] == 'subscribed'],
                          [{'threadId': name, 'excludeTurns': True} for name in ('tui', 'next')])
-        self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [11])
+        self.assertFalse(any(e['kind'] == 'approval_reply' for e in self.events()))
 
     def test_codex_outbound_only_route_never_subscribes_after_endpoint_rejection(self):
         """A notification grant alone must not expose private Codex dialogs to the bot."""
