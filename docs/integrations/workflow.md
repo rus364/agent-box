@@ -174,7 +174,7 @@ under `execution.worker.parallel`. That route needs worktrees on, a limit above 
 models for the task, from its enabled tier or the worker list. Otherwise it is
 absent and `workflow delegate` refuses. Worker and scout routes come
 from the task checkout's own settings; `mode: unavailable` names a problem that
-keeps them from being read. The coordinator chooses which task to keep.
+keeps them from being read, such as a missing checkout. The coordinator chooses which task to keep.
 `begin` and inspecting a task without a parent repeat this advice under `parallel`.
 Inspecting a parent and finishing a subtask report `parallel`: the limit and,
 within that task tree, subtasks in progress and subtasks that can start now.

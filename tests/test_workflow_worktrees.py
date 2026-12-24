@@ -2032,6 +2032,9 @@ class ManagedWorktreeTests(unittest.TestCase):
         report = self.begin()["parallel"]
         # Another task may have its own tier or project file, so this one's settings cannot answer for it.
         self.assertIn("each task's own execution.worker", report["next_step"])
+        # A task whose route already delegates is never the one the coordinator keeps.
+        self.assertIn("with mode delegate, delegate it; with mode self, implement one such task yourself",
+                      report["next_step"])
 
         # Its last subtask is done, so the parent only waits for its own validation and review.
         child = self.child()
@@ -2066,6 +2069,12 @@ class ManagedWorktreeTests(unittest.TestCase):
                 shown = self.dispatch("inspect", self.parent.id)["execution"][route]
                 self.assertEqual(shown["mode"], "unavailable")
                 self.assertIn("parallel_tasks", shown["reason"])
+            shutil.rmtree(target)
+            # Delegate refuses until recovery, so a worker or scout command would only fail.
+            execution = self.dispatch("inspect", self.parent.id)["execution"]
+            for route in ("worker", "scout"):
+                self.assertEqual(execution[route]["mode"], "unavailable")
+                self.assertIn("agent-box workflow resume 7", execution[route]["reason"])
 
     def test_subtasks_of_a_backlog_root_are_not_offered(self):
         """Begin also claims the root, so offering its subtasks before the root is Ready leads to a refusal."""

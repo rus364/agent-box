@@ -319,8 +319,8 @@ def tree(adapter, task):
 
 
 #: Only a task's own route knows who may implement it: its tier, checkout and project file can all differ.
-PARALLEL_IMPLEMENTERS = ("Follow each task's own execution.worker: delegate by it or by its parallel route, "
-                         "and implement one task without delegating yourself")
+PARALLEL_IMPLEMENTERS = ("Follow each task's own execution.worker: with mode delegate, delegate it; with mode self, "
+                         "implement one such task yourself and delegate the others by their parallel route")
 
 
 def parallel_advice(config):
@@ -2123,7 +2123,7 @@ def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
 def delegate_routes(root, task, config):
     """Routes from the settings ``delegate`` will read: a task branch may carry another project file."""
     try:
-        checkout = task_checkout(root, task, allow_missing=True)
+        checkout = task_checkout(root, task)
         if checkout != root:
             config = effective_config(project_root=checkout)
             if errors := config.workflow.validate(config.agents.external_apis):
