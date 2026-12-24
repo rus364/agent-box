@@ -2368,6 +2368,20 @@ class TelegramControlTests(unittest.TestCase):
         self.assertIn("Screen ·", edit["media"]["caption"])
         self.assertNotIn("Older permission detail", edit["media"]["caption"])
 
+    def test_a_key_withheld_after_a_local_selection_move_keeps_the_question(self):
+        """The owner still has to answer the same request, so its text must survive the refresh."""
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        moved = CODEX_DIALOG.replace("› 1.".encode(), b"  1.").replace(b"  2.", "› 2.".encode())
+        with (mock.patch.object(control, "capture", return_value=(screen, CODEX_DIALOG)) as capture,
+              mock.patch.object(control, "_tmux") as tmux):
+            self.show()
+            self.bot.receipts[71] = replace(self.bot.receipts[71], kind="permission", detail="make check")
+            capture.return_value = screen, moved
+            self.press_key("Enter", 71)
+        tmux.assert_not_called()
+        self.assertIn("make check", self.requests("editMessageMedia")[-1]["media"]["caption"])
+
     def test_answered_dialog_resumes_follow_ups_but_escape_can_interrupt(self):
         """Enter continues a known busy turn, but a refusal or Escape can end it without a Stop hook."""
         self.bot.selected = self.one

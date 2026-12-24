@@ -1232,7 +1232,9 @@ class Bot:
         answered = key is not None and sent and current.dialog
         closed = bool(answered and picture and not picture.dialog)
         frame_changed = picture is not None and not receipt.picture.matches(picture)
-        forget_request = changed and (frame_changed or current is not None and not receipt.picture.matches(current))
+        # A selection moved in the terminal withholds the key, but the question is still the same.
+        forget_request = changed and any(frame and not (receipt.picture.matches(frame) or receipt.picture.same_dialog(frame))
+                                         for frame in (current, picture))
         next_request = None
         with self.service.lock:
             # The watcher can resume once the answer and its redraw have been accounted for.
