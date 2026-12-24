@@ -38,7 +38,7 @@ from .agent_profiles import (PROFILE_SUFFIXES, PROJECT_REVIEWER_PROFILE, PROJECT
                              UNPINNED_DELEGATE_PROFILES, UNPINNED_TIER)
 from .atomicio import atomic_write_bytes, atomic_write_file, atomic_write_text
 from . import migrations
-from .config import AGENT_PROVIDERS, candidate_label, effective_config, effective_config_source, vendor, vendor_names
+from .config import AGENT_PROVIDERS, REVIEW_DISMISS, candidate_label, effective_config, effective_config_source, vendor, vendor_names
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
@@ -530,6 +530,15 @@ def valid_review_input_binding(value):
             and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None)
 
 
+def valid_review_dismissals(value):
+    return (isinstance(value, list) and all(
+        isinstance(item, dict) and type(item.get("number")) is int and item["number"] > 0
+        and item.get("severity") in REVIEW_DISMISS[1:]
+        and (item.get("location") is None or isinstance(item["location"], str))
+        and isinstance(item.get("reason"), str) and item["reason"].strip() for item in value)
+        and len({item["number"] for item in value}) == len(value))
+
+
 def read_review_state(root, binding, task):
     path = review_budget_path(root, binding, task)
     try:
@@ -569,6 +578,8 @@ def read_review_state(root, binding, task):
                        or not isinstance(item.get("receipt"), dict)
                        or item.get("status") not in ("saved", "error", "blocked", "applied", "stale", "superseded", "invalid_input")
                        or not isinstance(item.get("changes"), list) or not isinstance(item.get("reason"), str)
+                       or ("dismissals" in item and (item["status"] != "applied"
+                                                    or not valid_review_dismissals(item["dismissals"])))
                        for item in results)):
             raise ValueError("invalid review result index")
     except FileNotFoundError:
@@ -1128,6 +1139,12 @@ def review_result_summary(task, config, state, record, value, path, root, *, cur
               "reconciliation": {key: record[key] for key in ("status", "changes", "reason")},
               "review_budget": (review_budget_summary(state, config.workflow.review.max_rounds)
                                 if state is not None else None)}
+    if findings:
+        result["numbered_findings"] = [
+            {**item, "text": item["text"][:240] + ("…" if len(item["text"]) > 240 else "")}
+            for item in numbered_findings(output["report"])]
+    if record.get("dismissals"):
+        result["dismissals"] = record["dismissals"]
     if notes := output["report"].get("notes"):
         result["notes"] = {"LOW": len(notes)}
     if "repair_usage" in output.get("diagnostics", {}):
@@ -1249,14 +1266,18 @@ def final_review_status(review, saved):
     return {"reviewer": final, "stage": stage or "initial", "started": bool(stage)}
 
 
-def review_reasons(config, tasks, files, lines):
-    """Share the decision with diagnostics so thresholds cannot be misreported."""
+def review_reasons(config, tasks, files, lines, *, delta=False):
+    """Share the decision with diagnostics so thresholds cannot be misreported.
+
+    A fix and its test already make two files, so a delta after an accepted
+    round ignores ``max_files``; every other trigger still applies.
+    """
     if config.policy == "off":
         return []
     reasons = []
     if config.policy == "always":
         reasons.append("review policy is always")
-    if len(files) >= config.max_files:
+    if not delta and len(files) >= config.max_files:
         reasons.append(f"changed files {len(files)} >= max_files {config.max_files}")
     if lines >= config.max_lines:
         reasons.append(f"changed lines {lines} >= max_lines {config.max_lines}")
@@ -1284,24 +1305,69 @@ def applied_round(root, binding, task, record):
     return descriptor, value["output"]
 
 
-def delta_review(root, review, tasks, descriptor, report, fork, head):
+def dismissal_text(round_id, item):
+    location = item.get("location") or "unknown location"
+    return (f"Review round `{round_id}`, finding {item['number']} [{item['severity']}] ({location}) "
+            f"was dismissed by the coordinator.\n\n{item['reason']}")
+
+
+def review_dismissal_note(state):
+    """Reasons for the next reviewer. A round that ended without an answer, such as a bot timeout, leaves them due."""
+    records = state.get("results", [])
+    return "\n\n".join(dismissal_text(records[-1]["round"], item) for item in records[-1].get("dismissals", ())) if records else ""
+
+
+def numbered_findings(report):
+    from .provider_runner import review_finding_texts
+
+    findings = report["findings"]
+    texts = []
+    if any("text" not in item for item in findings):
+        texts = review_finding_texts(report["text"])
+        if len(texts) != len(findings):
+            # Codex reports render the inline comment as a separate Markdown block.
+            blocks = re.split(r"(?m)^- \[(?:LOW|MEDIUM|HIGH|CRITICAL)\] [^\n]+ —\n\n", report["text"])
+            texts = blocks[1:] if len(blocks) == len(findings) + 1 else [""] * len(findings)
+            if texts and texts[-1]:
+                texts[-1] = texts[-1].rsplit("\n\nVerdict: ", 1)[0].rstrip()
+    return [{"number": number, **item, "text": item.get("text", texts[number - 1] if texts else "")}
+            for number, item in enumerate(findings, 1)]
+
+
+def dismissed_findings(review, findings, dismissals):
+    if review.dismiss == "off":
+        return set()
+    ceiling = SEVERITIES.index(review.dismiss)
+    return {item["number"] for item in dismissals
+            if item["number"] <= len(findings)
+            and item["severity"] == findings[item["number"] - 1]["severity"]
+            and SEVERITIES.index(item["severity"]) <= ceiling}
+
+
+def delta_review(root, review, tasks, descriptor, report, fork, head, *, dismissals=()):
     """The incremental threshold always starts at the reviewed head, even after small accepted steps."""
     if review.incremental == "off" or review.final_review or descriptor["base_head"] != fork:
         return None
     reviewed = descriptor["head"]
     ceiling = SEVERITIES.index(review.incremental)
+    dismissed = set()
     if report["verdict"] == "NEEDS_WORK":
-        if not report["findings"] or any(SEVERITIES.index(item["severity"]) > ceiling for item in report["findings"]):
+        findings = report["findings"]
+        dismissed = dismissed_findings(review, findings, dismissals)
+        if not findings or any(SEVERITIES.index(item["severity"]) > ceiling
+                               for number, item in enumerate(findings, 1) if number not in dismissed):
             return None
     elif report["verdict"] != "PASS":
         return None
-    if (reviewed == head or not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid)
-                                    for oid in (reviewed, head)) or not gw._is_ancestor(root, reviewed, head)):
+    if (reviewed == head and not dismissed
+            or not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (reviewed, head))
+            or reviewed != head and not gw._is_ancestor(root, reviewed, head)):
         return None
-    files, lines = diff_stats(root, None, review, span=f"{reviewed}..{head}")
+    files, lines = ([], 0) if reviewed == head else diff_stats(root, None, review, span=f"{reviewed}..{head}")
     return {"round": descriptor["delegation"], "verdict": report["verdict"],
             "reviewed_head": reviewed, "head": head, "files": len(files), "lines": lines,
-            "reasons": review_reasons(review, tasks, files, lines)}
+            **({"dismissed": sorted(dismissed)} if dismissed else {}),
+            "reasons": review_reasons(review, tasks, files, lines, delta=True)}
 
 
 def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, prepare=False):
@@ -1344,13 +1410,14 @@ def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, pr
             return unavailable("A later round retired acceptance")
         descriptor, output = applied_round(root, binding, task, records[-1])
         report = output["report"]
+        dismissals = records[-1].get("dismissals", ())
         if approved_overlap:
             if report["verdict"] == "INCONCLUSIVE":
                 return unavailable("Previous review was inconclusive")
             approved_overlap["focus"]["whole_round"] = descriptor.get("focused", {}).get("whole_round", round_id)
             return approved_overlap
         if descriptor["base_head"] == fork:
-            delta = delta_review(root, review, tasks, descriptor, report, fork, head)
+            delta = delta_review(root, review, tasks, descriptor, report, fork, head, dismissals=dismissals)
             if not prepare or delta and not delta["reasons"]:
                 return {"delta_review": delta}
         else:
@@ -1358,7 +1425,8 @@ def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, pr
         origin = {"round": round_id}
         if descriptor["base_head"] != fork and (prior := saved.get("delta_head")):
             # A threshold exemption can disappear when the policy, paths or labels change.
-            threshold = delta_review(root, review, tasks, descriptor, report, descriptor["base_head"], prior)
+            threshold = delta_review(root, review, tasks, descriptor, report, descriptor["base_head"], prior,
+                                     dismissals=dismissals)
             if threshold and not threshold["reasons"]:
                 return compare_review(root, review, {**descriptor, "head": prior}, head, fork,
                                       {**origin, "threshold": True}, prepare=prepare)
@@ -1596,6 +1664,8 @@ def configuration_summary(config, root):
             "worktrees": config.workflow.worktrees,
             "parallel_tasks": config.workflow.parallel_tasks if config.workflow.worktrees else 1,
             "use_tiers": config.workflow.use_tiers,
+            "incremental": config.workflow.review.incremental,
+            "dismiss": config.workflow.review.dismiss,
             "native_agent_wait": config.agents.codex.native_agent_wait.to_dict(),
             **scout_diagnostics(config),
             "cleanup_local_branches": cleanup.workflow.cleanup_local_branches,
@@ -1905,7 +1975,9 @@ def recorded_step(task, parent, config, saved, blockers, review, *, no_work, mer
             # A cloud round changes state only when polled.
             return f"Poll the open pull request review with agent-box workflow review {task.id}"
         return "Wait for the open review round of this head and record its answer; see review.pending_round"
-    findings = review["independent_verdict"] in ("NEEDS_WORK", "INCONCLUSIVE") and not review["human_accepted"]
+    dismissal_eligible = (saved.get("delta_review") or {}).get("dismissed")
+    findings = (review["independent_verdict"] in ("NEEDS_WORK", "INCONCLUSIVE")
+                and not (review["human_accepted"] or dismissal_eligible))
     if blockers or findings:
         if stop := review_budget_stop(task, review["budget"]):
             return stop
@@ -2188,6 +2260,7 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
               "budget": review_budget_summary(review_state, config.workflow.review.max_rounds),
               "max_files": config.workflow.review.max_files, "max_lines": config.workflow.review.max_lines,
               "incremental": config.workflow.review.incremental,
+              "dismiss": config.workflow.review.dismiss,
               "files": None, "lines": None, "required": None, "reasons": [],
               "independent_verdict": None, "human_accepted": None, "delta": None}
     if review_state.get("abandoned_round"):
@@ -2195,6 +2268,9 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
     if review_state.get("results"):
         latest = review_state["results"][-1]
         review["last_result"] = {key: latest[key] for key in ("round", "status", "changes", "reason")}
+        if dismissals := [{"round": record["round"], **item} for record in review_state["results"]
+                          for item in record.get("dismissals", ())]:
+            review["dismissals"] = dismissals
         if latest.get("focused"):
             review["last_result"]["focused"] = latest["focused"]
         review["result_command"] = recovery or f"agent-box workflow review-result {task.id} --round={latest['round']}"
@@ -2870,9 +2946,13 @@ def read_delegation_input(root, descriptor, *, required_reads=None, fallback=Non
             for filename, expected in sources:
                 source = review_package_file(path, recorded.parent, filename)
                 with source.open("rb") as stream:
-                    if fallback is not None and source.name == "previous-findings.md":
-                        findings = stream.read(REVIEW_READING_MAX_BYTES + 1)
-                        digest = hashlib.sha256(findings)
+                    if fallback is not None and source.name in ("previous-findings.md", "previous-dismissals.md"):
+                        content = stream.read(REVIEW_READING_MAX_BYTES + 1)
+                        digest = hashlib.sha256(content)
+                        if source.name == "previous-findings.md":
+                            findings = content
+                        else:
+                            fallback["dismissal_note"] = content.decode("utf-8")
                     else:
                         digest = hashlib.file_digest(stream, "sha256")
                 if digest.hexdigest() != expected:
@@ -3093,7 +3173,7 @@ def check_required_reading(directory, manifest, recorded_directory):
 
 
 def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_context, delegation, language="", *,
-                     text_settings, text_config=None, focus=None, findings=None, before_summary=None):
+                     text_settings, text_config=None, focus=None, findings=None, dismissal_note="", before_summary=None):
     """Compose the same neutral, complete review input for native and managed runs.
 
     Keep the original evidence/descriptor lifecycle while delivering one canonical
@@ -3104,6 +3184,8 @@ def reviewer_handoff(root, base, task, parent, tasks, brief, saved, review_conte
     boundaries = {"base_branch": base, "base_commit": base_commit,
                   "head_commit": head, "diff_range": diff_range}
     descriptions = review_descriptions(task, parent, tasks)
+    if dismissal_note:
+        descriptions["previous-dismissals.md"] = dismissal_note
     if focus:
         boundaries["focused"] = focus
         if findings:
@@ -3154,6 +3236,8 @@ def _render_reviewer_handoff(root, evidence_path, manifest_sha256, boundaries, r
                               "Use start and limit to page through it with inspect_path.")
         else:
             originals += "The delta shows the base changes in overlapping files. Check the combined code at head."
+    if "previous-dismissals.md" in manifest_data["artifacts"]:
+        question = (question if focus else "Judge afresh. ") + "Verify the coordinator's prior dismissal reasons against the code. "
     prompt = (
         f"Read the task checkout at `{root}`. "
         "If mcp__scope__inspect_path is available, your ONLY tools are mcp__scope__inspect_path and "
@@ -3506,7 +3590,8 @@ def parser():
     behavior = sub.add_parser("behavior", help="Read role instructions without project settings, a task or tracker access")
     behavior.add_argument("--role", choices=ROLES, required=True,
                           help="Required: coordinator, worker, reviewer, scout, or sync; never inferred")
-    for name in ("begin", "pause", "resume", "inspect", "approve", "delegate", "review", "review-result", "review-budget", "validate", "finish", "pr", "land", "sync"):
+    for name in ("begin", "pause", "resume", "inspect", "approve", "delegate", "review", "review-result",
+                 "review-dismiss", "review-budget", "validate", "finish", "pr", "land", "sync"):
         description = {
             "pause": "Preserve committed task work in its managed checkout or return a regular checkout to the base",
             "resume": "Resume verified branches and recreate a missing registered managed checkout on the host",
@@ -3518,10 +3603,11 @@ def parser():
                         "records nothing. A worker needs the task branch",
             "review": "Apply review policy in the clean task branch checkout and run a required review on the first available "
                       "reviewer candidate. Before opening a round, follow ab-review. "
-                      "New cloud requests post task descriptions and any brief to the GitHub PR. "
+                      "New cloud requests post task descriptions, any brief and dismissal reasons to the GitHub PR. "
                       "Polling may post one format repair request to Claude. "
                       "--native writes the input for a native reviewer and --result records its answer.",
             "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
+            "review-dismiss": "Record the coordinator's reason for dismissing one finding of the latest applied round",
             "validate": f"Run the project validation command in the clean task branch checkout: {VALIDATE_FORM}",
             "finish": "Integrate a subtask into its parent branch and mark the subtask Done. "
                       "For a parent, move it to In review. Landing records Done after merge.",
@@ -3539,6 +3625,10 @@ def parser():
         if name == "review-budget":
             cmd.add_argument("--limit", type=int, help="Absolute task review attempt ceiling, including attempts already used")
             cmd.add_argument("--reason", required=True, help="The user's explicit decision; also clears the failure streak")
+        if name == "review-dismiss":
+            cmd.add_argument("--finding", type=int, required=True, metavar="N", help="Number shown in numbered_findings")
+            cmd.add_argument("--reason", required=True, help="Evidence from the code for dismissing this finding")
+            cmd.add_argument("--round", help="Require this round to still be the latest applied round")
         if name == "sync":
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument("--native", action="store_true", help="Read the tracker and save the native assignment locally; the coordinator starts the sync agent")
@@ -4488,6 +4578,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             return {"task": task.id, "scope": fingerprint, "delta": delta,
                     "outcome": f"accepted by the delta threshold of round {delta['round']}; not a PASS, no round started",
                     "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
+        dismissal_note = review_dismissal_note(read_review_state(root, binding, task))
     final = final_review_status(settings, saved)
     if final and final["stage"] == "complete" and not args.whole_diff:
         return {"task": task.id, "scope": fingerprint, **saved["review"], "final_review": final,
@@ -4502,7 +4593,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             raise AgentBoxError("No native fallback for this stage or scope. Inspect the current review route")
         if not matches_pending_input(previous, pending_input):
             raise AgentBoxError("Native review input binding differs from the pending round")
-        read_delegation_input(root, previous, fallback=None if args.whole_diff else changes)
+        read_delegation_input(root, previous, fallback=changes)
+        if args.whole_diff:
+            changes.pop("focus", None)
+            changes.pop("findings", None)
     required = (review_required(settings, tasks, files, lines) or bool(final and final["started"])
                 or settings.policy != "off" and (args.whole_diff or args.round is not None or changes.get("carry_reason")))
     review_context = ""
@@ -4536,11 +4630,16 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     def prepare_local_handoff(saved, descriptor, before_summary=None):
         nonlocal focus
 
+        note = changes.get("dismissal_note", dismissal_note)
+        if args.round is None and note != review_dismissal_note(read_review_state(root, binding, task)):
+            raise AgentBoxError("Review dismissals changed before launch. Inspect the task and retry")
+
         def render(context):
             return reviewer_handoff(root, base, task, parent, tasks, brief, saved, context, round_id,
                                     config.workflow.languages().engineering,
                                     text_settings=config.workflow, text_config=config,
-                                    focus=focus, findings=changes.get("findings"), before_summary=before_summary)
+                                    focus=focus, findings=changes.get("findings"), dismissal_note=note,
+                                    before_summary=before_summary)
 
         try:
             prompt = render(review_context)
@@ -4662,7 +4761,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         retry = shlex.join(["agent-box", "workflow", "review", task.id, *retry_options,
                             *(["--author", *args.author] if args.author else [])])
         result = in_pull_request(root, binding, adapter, config, task, parent, tasks, base, fingerprint,
-                                 identity, brief, review_context, whole_diff=args.whole_diff, retry=retry)
+                                 identity, brief, review_context, whole_diff=args.whole_diff, retry=retry,
+                                 dismissal_note=dismissal_note)
         if result.get("fallback") == "local":
             # Approval belongs to the coordinator. Explicit local flags prevent another bot poll.
             path, models = config.workflow.models_for("reviewer", tier)
@@ -4988,7 +5088,102 @@ def _approve(root, binding, config, adapter, task_id, reason):
     return {"task": task.id, "human_acceptance": saved["human_acceptance"]}
 
 
-TASK_CHECKOUT_COMMANDS = {"review-result", "sync", "review", "review-budget", "validate", "delegate", "finish",
+def _review_dismiss(args, root, binding, config, adapter, task):
+    settings = config.workflow.review
+    if settings.dismiss == "off":
+        raise AgentBoxError("workflow.review.dismiss is off. Ask the user to enable it or answer the finding in another round")
+    if settings.incremental == "off" or settings.final_review:
+        raise AgentBoxError("Dismissal requires workflow.review.incremental enabled and Final review off. "
+                            "Ask the user to change review settings or continue independent review")
+    if not (reason := args.reason.strip()):
+        raise AgentBoxError("Review dismissal requires a non-empty --reason with evidence from the code")
+    with (lock(root, "review", task=task.id), lock(root, "review-budget", task=task.id),
+          lock(root, "work", operation="review-dismiss", work_task=task.id)):
+        task = adapter.get(task.id)
+        if task.state not in ("In progress", "In review") or task.assignees != [str(adapter.identity()["id"])]:
+            raise AgentBoxError("Review dismissal requires the current user's In progress or In review task")
+        state = read_review_state(root, binding, task)
+        records = state.get("results", [])
+        before = f"Inspect the current scope with agent-box workflow inspect {task.id}"
+        if (not records or records[-1]["status"] != "applied"
+                or state.get("pending") or (args.round is not None and args.round != records[-1]["round"])):
+            raise AgentBoxError(f"No matching latest applied NEEDS_WORK round with findings. {before} "
+                                "and reconcile a saved result or review the current head")
+        record = records[-1]
+        try:
+            descriptor, output = applied_round(root, binding, task, record)
+        except AgentBoxError as exc:
+            raise AgentBoxError(f"Cannot use the latest review result. {exc}. {before}") from exc
+        report = output["report"]
+        if report["verdict"] != "NEEDS_WORK" or not report["findings"]:
+            raise AgentBoxError(f"No latest applied NEEDS_WORK round with findings. {before}")
+        parent, info, current, base = resolve(root, adapter, task, config=config)
+        require_task_branch(root, gw.current_branch(root), current.get("branch") or info["branch"])
+        require_current_task_base(root, config, task, parent, info, current)
+        recovered_base, _ = review_base(root, config, task, parent, info, base)
+        if recovered_base != base:
+            raise AgentBoxError(f"The task head is already integrated. {before}")
+        saved = evidence(root, task, scope(root, base), base)
+        head, fork = saved.get("head"), saved.get("base_head")
+        if (record["round"] != saved.get("review_round") or fork != descriptor["base_head"] or head == fork
+                or not head or not gw._is_ancestor(root, descriptor["head"], head)):
+            raise AgentBoxError(f"The applied review is stale or superseded. {before} and review the current head")
+        findings = numbered_findings(report)
+        if not 1 <= args.finding <= len(findings):
+            choices = ", ".join(f"{item['number']} [{item['severity']}]" for item in findings)
+            raise AgentBoxError(f"Unknown finding {args.finding}. Choose from {choices}")
+        finding = findings[args.finding - 1]
+        if SEVERITIES.index(finding["severity"]) > SEVERITIES.index(settings.dismiss):
+            raise AgentBoxError(f"Finding {args.finding} is {finding['severity']}, above workflow.review.dismiss "
+                                f"{settings.dismiss}. Only the reviewer in another round or the user through "
+                                f"workflow approve {task.id} --reason TEXT can lift it")
+        tasks = tree(adapter, task)
+        binding.require_task_projects(adapter, [parent, task] if task.id != parent.id else tasks)
+        entry = {key: finding[key] for key in ("number", "severity", "location")}
+        entry["reason"] = reason
+        dismissals = [item for item in record.get("dismissals", ()) if item["number"] != args.finding]
+        dismissals = sorted([*dismissals, entry], key=lambda item: item["number"])
+        delta = delta_review(root, settings, tasks, descriptor, report, fork, head, dismissals=dismissals)
+        files, lines = diff_stats(root, base, settings)
+        blockers = review_blockers(settings, tasks, files, lines, {**saved, "delta_review": delta})
+        dismissed = dismissed_findings(settings, findings, dismissals)
+        remaining = [item for item in findings if item["number"] not in dismissed]
+        if blockers and delta is None:
+            above = [str(item["number"]) for item in remaining
+                     if SEVERITIES.index(item["severity"]) > SEVERITIES.index(settings.incremental)]
+            if above:
+                blockers.append(f"Remaining findings {', '.join(above)} exceed workflow.review.incremental {settings.incremental}")
+        if committed_scope(root, base) != saved["scope"]:
+            raise AgentBoxError(f"Code or base changed before dismissal. {before}")
+        if delta and not delta["reasons"] and settings.policy != "off" and not human_accepted(saved):
+            # Carry rechecks the indexed reasons, so this pointer alone cannot grant acceptance after a failed write.
+            saved["delta_head"] = head
+            save_evidence(root, task, saved)
+        try:
+            adapter.comment(task.id, dismissal_text(record["round"], entry), expected=task)
+        except TrackerError as exc:
+            raise AgentBoxError(f"Journal write for round {record['round']} could not be confirmed. "
+                                "Check the task journal and retry with the same --round and --finding if needed") from exc
+        record["dismissals"] = dismissals
+        try:
+            save_review_state(root, binding, task, state)
+        except OSError as exc:
+            raise AgentBoxError(f"Round {record['round']} dismissal was journaled. Restore access to the local "
+                                "review state and retry with the same --round and --finding") from exc
+    result = {"task": task.id, "round": record["round"], "finding": finding, "reason": reason,
+              "remaining_findings": remaining, "review_required": bool(blockers)}
+    if blockers:
+        result["reasons"] = blockers
+    elif saved.get("validation", {}).get("exit") != 0:
+        result["next_step"] = f"Validate this head with agent-box workflow validate {task.id} -- COMMAND ARGS"
+    elif task.id == parent.id and task.state == "In review":
+        result["next_step"] = landing_step(config, task, False)
+    else:
+        result["next_step"] = f"Continue with agent-box workflow finish {task.id}"
+    return result
+
+
+TASK_CHECKOUT_COMMANDS = {"review-result", "review-dismiss", "sync", "review", "review-budget", "validate", "delegate", "finish",
                           "pr", "land", "pause", "approve"}
 
 
@@ -5022,7 +5217,7 @@ def _dispatch(args, *, resolved_binding=None):
     invocation = repository_root() if routes_checkout else None
     root = invocation
     read_review_result = args.command == "review-result" and not args.reconcile
-    route_user_checkout = (args.command in ("validate", "review")
+    route_user_checkout = (args.command in ("validate", "review", "review-dismiss")
                            or args.command == "review-result" and args.reconcile
                            or args.command == "land" and args.action != "cleanup")
     if args.command == "delegate-result" and args.mcode_scout is not None:
@@ -5062,7 +5257,7 @@ def _dispatch(args, *, resolved_binding=None):
             raise AgentBoxError("Pass the native worker or scout reply on stdin")
         return report_checkout({"response_path": archive_delegate_reply(root, reply)}, root, invocation)
     adapter = make_adapter(binding, config=config) if routed else make_adapter(binding)
-    if args.command in ("review-result", "sync", "review", "review-budget", "validate"):
+    if args.command in ("review-result", "review-dismiss", "sync", "review", "review-budget", "validate"):
         # A read-only receipt lookup needs no tracker read just to discover its checkout.
         task = SimpleNamespace(id=args.task) if args.command == "review-result" else adapter.get(args.task)
         if args.command == "sync" and task.id != args.task:
@@ -5115,6 +5310,8 @@ def backup_warning(branch, backup):
 def _task_command(args, root, binding, config, adapter, task):
     if args.command == "review-result":
         return review_result(root, binding, adapter, task, config, args.round, reconcile=args.reconcile)
+    if args.command == "review-dismiss":
+        return _review_dismiss(args, root, binding, config, adapter, task)
     if args.command == "sync":
         from .plan_sync import run as sync
         return sync(root, binding, adapter, config, task, args.event,

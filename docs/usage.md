@@ -40,8 +40,7 @@ path. Native `--host` launches always retain their own permission settings.
 See the [integration matrix and verification notes](integrations/minimax.md)
 for browser access, status, notifications, recovery and troubleshooting.
 Workspace launches, [managed roles](integrations/minimax.md#managed-workflow-roles)
-and native scouts support MiniMax Code 0.8.x starting at 0.8.8. A compatible
-host update requires no workspace rebuild.
+and native scouts support MiniMax Code 0.8.8 or newer. A host update requires no workspace rebuild.
 
 Run `agent-box mcode login --region global --no-browser` and follow the device
 verification instructions in your terminal. Keep the link and code private.
@@ -353,7 +352,9 @@ updated limit or key setting, end its sessions with `agent-box stop`, then launc
 
 ## Extra mounts
 
-The workspace root is the only project path mounted automatically:
+The workspace root is the only project path mounted automatically. A box opened
+from a linked worktree also gets the repository's common Git directory. Add other
+paths with `--mount`:
 
 ```bash
 agent-box --mount ~/code claude

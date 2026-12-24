@@ -807,6 +807,7 @@ WORKFLOW_SKILLS = ("ab-setup", "ab-adopt", "ab-normalize", "ab-interview", "ab-p
 REVIEW_PRESETS = {"thorough": (2, 80), "balanced": (5, 200), "light": (10, 500)}
 # Off, or the highest finding severity a NEEDS_WORK round may carry for its delta to count.
 REVIEW_INCREMENTAL = ("off", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+REVIEW_DISMISS = ("off", "LOW", "MEDIUM")
 
 
 def _mapping(value):
@@ -1014,6 +1015,7 @@ class ReviewConfig:
         "**/config*", ".github/**", "**/*schema*", "**/api/**", "**/AGENTS.md"])
     ignored_paths: list[str] = field(default_factory=list)
     incremental: str = "off"
+    dismiss: str = "off"
     label: str = "ab:review"
     github_provider: str = "auto"
     github_model: str = ""
@@ -1041,6 +1043,9 @@ class ReviewConfig:
         for key in ("policy", "incremental", "label", "github_provider", "github_model", "github_effort"):
             if key in data and isinstance(data[key], str):
                 setattr(result, key, data[key].strip())
+        if "dismiss" in data:
+            value = data["dismiss"]
+            result.dismiss = value.strip() if isinstance(value, str) else value
         for key in ("max_files", "max_lines", "max_rounds", "wait_seconds"):
             setattr(result, key, _number(data, key, getattr(result, key)))
         for key in ("sensitive_paths", "ignored_paths"):
@@ -1245,6 +1250,8 @@ class WorkflowConfig:
             errors.append("workflow.review.final_reviewer: select a candidate under Review / Models")
         if self.review.incremental not in REVIEW_INCREMENTAL:
             errors.append("workflow.review.incremental must be off, LOW, MEDIUM, HIGH, or CRITICAL")
+        if self.review.dismiss not in REVIEW_DISMISS:
+            errors.append("workflow.review.dismiss must be off, LOW, or MEDIUM")
         if self.review.github_provider not in ("auto", "local", "codex", "claude"):
             errors.append("workflow.review.github_provider must be auto, local, codex, or claude")
         for name in ("max_files", "max_lines", "max_rounds", "wait_seconds"):
@@ -1770,6 +1777,7 @@ CHOICES = {
     "workflow.sync.scope": ("parent", "project"),
     "workflow.review.policy": ("off", "auto", "always"),
     "workflow.review.incremental": REVIEW_INCREMENTAL,
+    "workflow.review.dismiss": REVIEW_DISMISS,
     "workflow.review.github_provider": ("auto", "local", "codex", "claude"),
     "box.k3s.lifetime": K3S_LIFETIMES,
 }

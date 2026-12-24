@@ -290,7 +290,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                         ("session_runtime", root / "snapshot.json"),
                         ("tracker_mounts", [(root, root, False)]),
                         ("ensure_workspace_image", "sha256:test"), ("tmux_enabled", False),
-                        ("launch_in_workspace_container", 0),
+                        ("linked_common_directory", None), ("launch_in_workspace_container", 0),
                         ("workspace_container_spec", Mock(binds={})),
                     ):
                         stack.enter_context(patch.object(runtime, name, return_value=value))

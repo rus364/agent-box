@@ -188,13 +188,17 @@ def launch_root(directory):
     An inherited GIT_DIR, or a checkout whose metadata names another worktree,
     would otherwise pair one project's grants with another one's box.
     """
-    root = repository_root(directory, fallback=True, require_inside=True, environ=direct_git_environment())
+    environment = direct_git_environment()
+    root = repository_root(directory, fallback=True, require_inside=True, environ=environment)
     # A nested checkout's metadata can name its parent as the worktree; it is still a project of its own.
     start = Path(directory).resolve()
     for path in (start, *start.parents):
         if path == root:
             break
-        if (path / ".git").is_file() or os.path.lexists(path / ".git/HEAD"):
+        marker = path / ".git"
+        # Git passes over the remains of an interrupted init, and so must the project choice.
+        if marker.is_file() or os.path.lexists(marker / "HEAD") and \
+                git_dir(path, environ=environment).resolve() == marker.resolve():
             return path
     return root
 

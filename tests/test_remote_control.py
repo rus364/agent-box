@@ -971,6 +971,13 @@ class CodexLifecycleTests(unittest.TestCase):
         peer.settimeout(3)
         return peer, event[3]
 
+    def assert_withdrawn(self, peer):
+        """The reader closed the request; on a loaded machine it can do so before reading the reply, which resets the socket."""
+        try:
+            self.assertEqual(peer.recv(1), b'')
+        except ConnectionResetError:
+            pass
+
     def decide(self, key, decision, expected):
         peer, detail = self.notification('native-permission')
         peer.sendall(json.dumps(decision).encode() + b'\n')
@@ -1025,7 +1032,7 @@ class CodexLifecycleTests(unittest.TestCase):
         self.approval_session([self.approval(6)], later=[completed, self.approval(7, turnId='new', itemId='next')])
         peer, _ = self.notification('native-permission')
         (self.home / 'release-approval').touch()
-        self.assertEqual(peer.recv(1), b'')
+        self.assert_withdrawn(peer)
         with self.assertRaises(OSError):
             peer.sendall(b'"allow"\n')
         resumed, _ = self.notification('resumed')
@@ -1065,7 +1072,7 @@ class CodexLifecycleTests(unittest.TestCase):
             peer, detail = self.notification('terminal-' + kind)
             self.assertIn('terminal or the ChatGPT app', detail)
             self.assertNotIn('hidden', detail)
-            self.assertEqual(peer.recv(1), b'')
+            self.assert_withdrawn(peer)
         self.assertIn('only this request', self.decide(7, 'allow', 'accept'))
         self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
 
@@ -1074,7 +1081,7 @@ class CodexLifecycleTests(unittest.TestCase):
         self.approval_session([self.approval(12)])
         old, _ = self.notification('native-permission')
         self.set_threads(disconnect=True)
-        self.assertEqual(old.recv(1), b'')
+        self.assert_withdrawn(old)
         resumed, _ = self.notification('resumed')
         resumed.close()
         self.set_threads(requests=[self.approval(13, command='after reconnect')])
@@ -1086,7 +1093,7 @@ class CodexLifecycleTests(unittest.TestCase):
         self.approval_session([self.approval(8)])
         old, _ = self.notification('native-permission')
         self.set_threads(loaded={'data': ['tui', 'next']}, requests=[self.approval(9)])
-        self.assertEqual(old.recv(1), b'')
+        self.assert_withdrawn(old)
         resumed, _ = self.notification('resumed')
         resumed.close()
         self.wait_event('thread_read', after=len(self.events()))
@@ -1322,6 +1329,23 @@ class CodexLifecycleTests(unittest.TestCase):
         client, = [event for event in self.events() if event['kind'] == 'client']
         self.assertEqual(client['handoff_dir'], roots[0])
         self.assertEqual(client['workflow_state'], str(self.home))
+
+    @unittest.skipIf(Path('/run/.containerenv').is_file(), 'a box always names its workflow directory')
+    def test_fallback_on_the_host_leaves_a_path_its_commands_derive_unnamed(self):
+        """An exported path would outlive a move to another project and win over that project's directories."""
+        state = (self.home / 'state').resolve()
+        family = state / 'workflow/families' / ('a' * 24)
+        # Commands in a subdirectory would resolve a relative one elsewhere.
+        for directory, named in (str(state), ''), (os.path.relpath(state), str(state / 'workflow')):
+            with self.subTest(directory=directory):
+                process = self.launch('fixture input', session_options=['--no-daemon-fallback', '--local-handoffs',
+                                                                        str(family / 'worktrees' / ('b' * 24)), str(family)],
+                                      AGENT_BOX_STATE_DIR=directory, AGENT_BOX_WORKFLOW_STATE='',
+                                      RC_TEST_PROBE_METHOD='remoteControl/pairing/start',
+                                      RC_TEST_PROBE_RELEASE_FILE=str(self.home / 'pairing-release'))
+                self.assertEqual(process.wait(timeout=8), 23)
+                client = [event for event in self.events() if event['kind'] == 'client'][-1]
+                self.assertEqual(client['workflow_state'], named)
 
     def test_stalled_pairing_start_falls_back_with_checkout_grants(self):
         """An unpaired user keeps local checkout grants when the code request stalls."""

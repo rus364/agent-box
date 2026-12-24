@@ -11,12 +11,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime
+from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime, workflow_state
 from agent_box.config import Config, TrackerConnection, effective_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import resolve_workspace
 from test_config_menu import Screen, select
+from test_workflow_session_storage import bind_checkout
 
 GRANTS = {"credentials": {"github": {"token": True}, "kubernetes": {"enabled": True, "files": ["dev"]}},
           "host": {"personal_browser": {"enabled": True, "profiles": ["Profile 1"]}},
@@ -210,6 +211,54 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertTrue(self.move(self.second))
             self.assertFalse(builtin_environment(os.environ).keys() & {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"})
 
+    def test_workflow_storage_of_one_project_never_reaches_the_next_project(self):
+        """The next project's directories count only while no earlier launch named the path for it."""
+        saved = Config()
+        saved.workflow.enabled = saved.tracker.enabled = True
+        bind_checkout(self.first)
+        chosen, own = str(self.root / "chosen"), str(self.root / "own")
+        for assigned, shell, shared, kept in (
+                ({"XDG_DATA_HOME": chosen}, None, None, None), ({"AGENT_BOX_STATE_DIR": chosen}, own, None, own),
+                ({"AGENT_BOX_WORKFLOW_STATE": chosen}, own, None, own), ({"AGENT_BOX_STATE_DIR": chosen}, None, own, own),
+                ({}, None, own, own), ({}, own, None, own),
+                ({}, None, None, None), ({"AGENT_BOX_STATE_DIR": "../chosen"}, None, None, None)):
+            with self.subTest(assigned=assigned, shell=shell, shared=shared), patch.dict(os.environ):
+                os.chdir(self.first)
+                os.environ.pop("AGENT_BOX_STATE_DIR", None)
+                os.environ.pop("AGENT_BOX_WORKFLOW_STATE", None)
+                if shell:
+                    os.environ["AGENT_BOX_WORKFLOW_STATE"] = shell
+                saved.box.env.set = {"AGENT_BOX_WORKFLOW_STATE": shared} if shared else {}
+                save_config(saved)
+                self.save({"box": {"env": {"set": assigned}}} if assigned else {})
+                with patch.object(runtime.shutil, "which", return_value="/usr/bin/codex"), \
+                        patch.object(runtime, "tmux_enabled", return_value=False), \
+                        patch.object(runtime, "prepare_repository_guidance"), \
+                        patch.object(runtime.subprocess, "call", return_value=0) as call:
+                    self.assertEqual(runtime.host_main("codex", []), 0)
+                exported = call.call_args.kwargs["env"]
+                self.assertTrue(exported[workflow_state.HANDOFF_DIR_ENV])
+                os.environ.update(exported)
+                relative = chosen + "/workflow" if "../chosen" in assigned.values() else None
+                self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"),
+                                 relative or assigned.get("AGENT_BOX_WORKFLOW_STATE", kept))
+                self.move(self.second)
+                self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), kept)
+
+    def test_a_replaced_place_stays_out_of_a_box_and_returns_on_the_host(self):
+        """A box cannot open another project, so the value it replaced would only be exposed there."""
+        os.environ.update({"MODEL_PATH": "/private/model", "AGENT_BOX_WORKFLOW_STATE": "/private/workflow"})
+        self.save({"box": {"env": {"set": {"MODEL_PATH": "/first/fixture"}}}})
+        launched = runtime.launch_config()
+        personal_config.record_environment(launched, ("AGENT_BOX_WORKFLOW_STATE",))  # As Antigravity does.
+        with self.session(launched, container=True):
+            self.assertNotIn("/private/", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
+        with self.session(launched):
+            os.environ.update({"MODEL_PATH": "/first/fixture", "AGENT_BOX_WORKFLOW_STATE": "/profile/workflow"})
+            self.assertTrue(self.move(self.second))
+            self.assertEqual((os.environ["MODEL_PATH"], os.environ["AGENT_BOX_WORKFLOW_STATE"]),
+                             ("/private/model", "/private/workflow"))
+
     def test_the_login_of_one_projects_cluster_never_reaches_the_next_project(self):
         """The launch adds it by itself, so no setting names it; the shell's own choice must come back."""
         os.environ["KUBECONFIG"] = "/home/user/.kube/own"
@@ -383,14 +432,16 @@ class PersonalConfigTests(unittest.TestCase):
         personal_config.save(self.first, {
             "tracker": {"enabled": False}, "host": {"notifications": {"enabled": False}},
             "box": {"network": {"ports": ["0.0.0.0:8080:80"]},
-                    "env": {"set": {"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first"}}}}, baseline=saved)
+                    "env": {"set": {"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first",
+                                "AGENT_BOX_STATE_DIR": "/first"}}}}, baseline=saved)
         os.environ["TMPDIR"] = "/before"
-        before = {name: os.environ[name] for name in ("PATH", "XDG_CONFIG_HOME", "TMPDIR")}
+        os.environ.setdefault("AGENT_BOX_STATE_DIR", str(self.first / "state"))
+        before = {name: os.environ[name] for name in ("PATH", "XDG_CONFIG_HOME", "TMPDIR", "AGENT_BOX_STATE_DIR")}
         launched = runtime.launch_config(LaunchOptions(overrides={"api-keys": True}))
         self.assertEqual(launched.box.network.ports, ["0.0.0.0:8080:80"])
         with self.session(launched):
             os.environ.update({"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first",
-                               "AGENT_BOX_NOTIFY_OFF": "1"})
+                               "AGENT_BOX_NOTIFY_OFF": "1", "AGENT_BOX_STATE_DIR": "/first"})
             self.assertFalse(self.move(self.first))
             again = runtime.launch_config()
             self.assertEqual((again.tracker.enabled, again._launch["notify"]), (False, False))
@@ -404,8 +455,8 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertTrue(there.tracker.enabled)
             self.assertEqual(there.box.network.ports, [])
             self.assertEqual(there._launch, {"api-keys": True})
-            self.assertNotIn("STAGE", os.environ)
-            self.assertNotIn("AGENT_BOX_NOTIFY_OFF", os.environ)
+            for name in ("STAGE", "AGENT_BOX_NOTIFY_OFF"):
+                self.assertNotIn(name, os.environ)
             self.assertEqual({name: os.environ[name] for name in before}, before)
 
     def test_a_session_of_a_project_without_personal_settings_also_starts_the_next_one_afresh(self):
@@ -634,9 +685,13 @@ class PersonalConfigTests(unittest.TestCase):
     def test_an_empty_variable_reaches_a_box_opened_from_the_projects_session(self):
         """Empty and absent differ to many programs, as GIT_PAGER does to Git."""
         self.save({"box": {"env": {"set": {"GIT_PAGER": ""}, "forward": ["UNSET"]}}})
-        with self.session(runtime.launch_config()):
-            os.environ.update({"GIT_PAGER": "", "UNSET": ""})
-            self.assertEqual(runtime.user_env(runtime.launch_config()), ["--env=GIT_PAGER"])
+        for shared in {}, {"GIT_PAGER": ""}:
+            base = Config()
+            base.box.env.set = shared
+            save_config(base)
+            with self.subTest(shared), self.session(runtime.launch_config()):
+                os.environ.update({"GIT_PAGER": "", "UNSET": ""})
+                self.assertEqual(runtime.user_env(runtime.launch_config()), ["--env=GIT_PAGER"])
 
     def test_a_nested_checkout_naming_its_parent_as_worktree_keeps_its_own_settings(self):
         """Its own box would otherwise receive what the owner granted the parent."""
