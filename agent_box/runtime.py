@@ -1756,6 +1756,17 @@ def _inherited_project_file(workspace: Workspace) -> Path | None:
     return None
 
 
+def _replaced_bind(spec, path: Path) -> bool:
+    """Saving a file replaces it, while a running box keeps the bound original."""
+    try:
+        verify_mounted_object(inspect_workspace_container(spec.admitted_id or spec.name) or {}, path, path)
+    except ValueError:
+        return True
+    except OSError:
+        return False  # Unverifiable: a restart might not help.
+    return False
+
+
 def workspace_binds(
     workspace: Workspace, extra_mounts: list[MountSpec], script_dir: Path,
     config: Config | None = None,
@@ -4723,13 +4734,13 @@ def _runtime_main(
         binds = existing.binds
         if common := linked_common_directory(workspace):
             required = ((common, "this worktree's Git metadata"),
-                        (_inherited_project_file(workspace), "the inherited project settings and tracker binding"))
+                        (_inherited_project_file(workspace), "the current inherited project settings and tracker binding"))
             for path, description in required:
                 if path is None:
                     continue
                 covering = next((parent for parent in (path, *path.parents) if parent in binds), None)
-                if covering is None or binds[covering][0] != covering:
-                    warn(f"the running box is missing {description} at {path}. Leave its sessions, run "
+                if covering is None or binds[covering][0] != covering or covering.is_file() and _replaced_bind(existing, covering):
+                    warn(f"the running box does not see {description} at {path}. Leave its sessions, run "
                          f"'{shlex.join(['agent-box', '--workspace', str(workspace.host_root), 'stop'])}' and start again.")
                     break
     admit_binds(binds)

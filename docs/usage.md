@@ -353,8 +353,9 @@ updated limit or key setting, end its sessions with `agent-box stop`, then launc
 ## Extra mounts
 
 The workspace root is the only project path mounted automatically. A box opened
-from a linked worktree also gets the repository's common Git directory. Add other
-paths with `--mount`:
+from a linked worktree also gets the repository's common Git directory and,
+read-only, the main checkout's `.agent-box.json` if the worktree has none of its
+own. Add other paths with `--mount`:
 
 ```bash
 agent-box --mount ~/code claude

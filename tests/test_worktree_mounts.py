@@ -158,6 +158,7 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
               mock.patch.object(runtime, "resolved_workspace", return_value=workspace),
               mock.patch.object(runtime, "launch_config", return_value=Config()),
               mock.patch.object(runtime, "existing_workspace_spec", return_value=box),
+              mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Pid": os.getpid()}}),
               mock.patch.object(runtime.host_k3s, "inherit"),
               mock.patch.object(runtime, "protect_mounts"),
               mock.patch.object(runtime, "session_runtime", side_effect=SystemExit),
@@ -198,6 +199,10 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
             with self.subTest(covering=path):
                 self.assertFalse(any(str(main_file) in message for message in
                                      self.join_warnings(workspace, {**binds, path: (path, read_only)})))
+        with mock.patch("agent_box.mounts.os.path.samefile", return_value=False):  # The file was saved again since.
+            message, = [message for message in self.join_warnings(workspace, {**binds, main_file: (main_file, True)})
+                        if str(main_file) in message]
+        self.assertIn(f"agent-box --workspace {worktree} stop", message)
         project_config.save(worktree / BINDING_FILE, document, baseline=Config())
         self.assertFalse(any(str(main_file) in message for message in self.join_warnings(workspace, binds)))
 
