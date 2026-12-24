@@ -2126,6 +2126,15 @@ def task_checkout(root, task, *, allow_missing=False, include_user_owned=False):
     return path
 
 
+def delegate_settings(root, task, config):
+    """The settings ``delegate`` will read: a task branch may carry another project file than this checkout."""
+    try:
+        checkout = task_checkout(root, task, allow_missing=True)
+        return config if checkout == root else effective_config(project_root=checkout)
+    except AgentBoxError:
+        return config  # Delegation reports the broken checkout or file itself.
+
+
 def report_checkout(result, checkout, invocation):
     if "checkout" not in result and (checkout != invocation or
                                      result.get("launch") == "native" and managed_storage_key(checkout) is not None):
@@ -2194,14 +2203,15 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
             "status": "awaiting --result" if backend == "native" else "awaiting the pull request answer"}
         if review_state.get("pending_repair"):
             review["pending_round"]["repair"] = REVIEW_REPAIR if backend == "native" else "requested"
+    launch = delegate_settings(root, task, config)
     result = {"task": task.id, **info, **starts, "task_branch": expected, "current_branch": branch,
               "head": head, "scope": None, "configuration": configuration_summary(config, root),
               "session_provider": session_provider(),
               "resume_blocker": mismatch, "base_change": change,
               "acceptance": {"available": not unavailable, "reasons": unavailable},
               "review": review, "validation": None,
-              "execution": {"worker": execution(config, "worker", config.workflow.effective_tier(task.tier), task.id),
-                            "scout": execution(config, "scout", None, task.id),
+              "execution": {"worker": execution(launch, "worker", launch.workflow.effective_tier(task.tier), task.id),
+                            "scout": execution(launch, "scout", None, task.id),
                             "reviewer": ({"mode": "cloud", "command": f"agent-box workflow review {task.id}"}
                                          if cloud_review(config, task, parent) else
                                          execution(config, "reviewer", config.workflow.effective_tier(task.tier),

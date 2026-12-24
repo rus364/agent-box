@@ -2047,6 +2047,24 @@ class ManagedWorktreeTests(unittest.TestCase):
         self.assertEqual(report["can_start"], [])
         self.assertIn("other unblocked tasks the user requested", report["next_step"])
 
+    def test_inspect_from_main_shows_the_route_delegate_will_use(self):
+        """A task branch may carry another project file, so main's settings would advertise a refused command."""
+        settings = self.config.workflow
+        settings.parallel_tasks, settings.worker.delegate = 3, False
+        settings.worker.models = [{"provider": "codex", "model": "worker", "effort": "high"}]
+        target = Path(self.begin()["worktree"]["path"])
+        brief = self.root.parent / "brief.md"
+        brief.write_text("Change one file\n")
+        document = binding_document(target, BINDING)
+        with patch.object(workflow, "effective_config",
+                          side_effect=lambda **kwargs: effective_config(self.config, **kwargs)):
+            self.assertIn("parallel", self.dispatch("inspect", self.parent.id)["execution"]["worker"])
+            document["workflow"] = {"parallel_tasks": 1}
+            project_config.save(target / BINDING_FILE, document)
+            self.assertNotIn("parallel", self.dispatch("inspect", self.parent.id)["execution"]["worker"])
+            with self.assertRaisesRegex(AgentBoxError, "workflow.parallel_tasks is 1"):
+                self.dispatch("delegate", self.parent.id, "--role", "worker", "--brief", str(brief))
+
     def test_subtasks_of_a_backlog_root_are_not_offered(self):
         """Begin also claims the root, so offering its subtasks before the root is Ready leads to a refusal."""
         child = self.child()
