@@ -553,7 +553,8 @@ verify the affected tracker text and record recovery with `--reconcile`.
   labels, scope, validation or the diff a reviewer reads.
 - **Incremental economy.** With `review.incremental` set, the triggers run on
   the delta from the task's own latest applied round (PASS, or NEEDS_WORK with
-  no finding above the level) to the current head. A delta that triggers
+  no finding above the level) to the current head. `max_files` does not apply
+  there, because a fix and its test already count as two. A delta that triggers
   nothing is accepted by that round's threshold, never a PASS. The delta always
   starts at the reviewed head, so small steps add up. A parent's first review
   is always of its whole diff; subtask rounds never shorten it. Stale,
