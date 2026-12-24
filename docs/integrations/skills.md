@@ -60,6 +60,10 @@ Agent-box leaves `instruction_fallbacks` and `projects` unchanged.
 | --- | --- |
 | `ab-tracker` | Tracker or workflow enabled |
 | `ab-setup`, `ab-adopt`, `ab-normalize`, `ab-interview`, `ab-plan`, `ab-work`, `ab-sync`, `ab-review`, `ab-pr`, `ab-land` | Workflow enabled |
+| `ab-kubernetes` | `box.tools.kubernetes` or `box.k3s.enabled` on |
+| `ab-containers` | `box.tools.podman` or `box.tools.skopeo` on |
+| `ab-aws` | `box.tools.aws` on |
+| `ab-yandex-cloud` | `box.tools.yc` on |
 | `ab-config` | Never installed; `agent-box config ai` reads it from the installed package |
 
 Saving in `agent-box config` or running `agent-box config apply` installs or refreshes
@@ -71,6 +75,45 @@ fingerprint. agent-box updates or removes only intact copies it installed;
 user-owned directories, symlinks and locally edited copies are kept with a
 diagnostic. Claude links are removed only when they point into the shared
 tree. Native agent profiles follow the same rules.
+
+## Tool skills
+
+These four skills cover what an agent gets wrong with a tool inside agent-box:
+which cluster or account a command reaches, how a local image gets into the
+project's k3s cluster, what nested Podman cannot do, and mistakes that the
+tools do not report. They are not tutorials.
+
+Each follows the tool that brings it. It is installed when the tool is on in
+the global settings or in your [personal settings](../configuration.md#personal-project-settings)
+for any project, and removed when no settings enable the tool. A tool enabled
+only in a repository's `.agent-box.json` installs nothing, because a checkout
+must not change your home. A fresh installation installs no skills until you
+first save your settings in `agent-box config` or run `agent-box config apply`.
+The skills also reach host sessions, which share the same tree. Turn off
+**Host → Tool skills** (`host.tool_skills`) to remove them all.
+
+The texts are our own. On 2026-12-24 we compared public skills for the same
+tools and kept only points that we could check against the tools:
+
+| Source | License | Use |
+| --- | --- | --- |
+| [Jeffallan/claude-skills](https://github.com/Jeffallan/claude-skills) | MIT | Topics for Kubernetes and Helm |
+| [wshobson/agents](https://github.com/wshobson/agents) | MIT | Topics for Kubernetes and containers |
+| [aws/agent-toolkit-for-aws](https://github.com/aws/agent-toolkit-for-aws) | Apache-2.0 | Ideas for the IAM mistakes |
+| [itsmostafa/aws-agent-skills](https://github.com/itsmostafa/aws-agent-skills) | MIT | Topics for the AWS CLI |
+| [rodion-m/yandex-cloud-skill](https://github.com/rodion-m/yandex-cloud-skill) | MIT | Topics for `yc` |
+
+We also read these and used nothing from them:
+[addyosmani/agent-skills](https://github.com/addyosmani/agent-skills) (MIT),
+[github/awesome-copilot](https://github.com/github/awesome-copilot) (MIT),
+[google/skills](https://github.com/google/skills) (Apache-2.0), and, without a
+license file at the repository root,
+[anthropics/skills](https://github.com/anthropics/skills),
+[vercel-labs/agent-skills](https://github.com/vercel-labs/agent-skills),
+[kcns008/cluster-skills](https://github.com/kcns008/cluster-skills),
+[eximoelle/yandex-cloud-skill](https://github.com/eximoelle/yandex-cloud-skill) and
+[rickliujh/podman-skill](https://github.com/rickliujh/podman-skill). `analysis`, `virtualization` and
+`freehand` have no skill: nothing we found adds enough to what agents know.
 
 Planning, debugging, proportionate testing and fresh review are built into the
 workflow skills; the sources they draw on are recorded in the

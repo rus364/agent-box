@@ -45,7 +45,7 @@ from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
 from .config import AgentProxyConfig, K3sConfig, environment_overrides
-from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
+from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, TOOL_SKILLS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, HerdrStateUnavailable,
                      ProfileRefreshError, SharedFileConflict, WorkspaceAppeared)
@@ -789,18 +789,26 @@ def managed_skills(config: Config) -> set[str]:
         wanted.add("ab-tracker")
     if config.workflow.enabled:
         wanted.update(WORKFLOW_SKILLS)
+    if config.host.tool_skills:
+        wanted.update(name for name, groups in TOOL_SKILLS.items()
+                      if any(config.box.tools.groups[group] for group in groups))
+        if config.box.k3s.enabled:
+            wanted.add("ab-kubernetes")
     return wanted
 
 
 def sync_managed_skills(config: Config, directory: Path | None = None, *, remove=True) -> None:
-    """Bring one skill tree in line with what the configuration enables."""
+    """Bring one skill tree in line with what the configuration enables.
+
+    ``remove`` names the unwanted skills that may go; True means all of them.
+    """
     directory = directory or AGENT_SKILLS_DIR
     wanted = managed_skills(config)
     for name in sorted(wanted):
         install_managed_skill(name, directory)
     if remove and directory.is_dir():
         for target in sorted(directory.iterdir()):
-            if target.name not in wanted and not target.is_symlink():
+            if target.name not in wanted and (remove is True or target.name in remove) and not target.is_symlink():
                 remove_managed_skill(target.name, directory)
 
 
@@ -5711,7 +5719,7 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
         raise AgentBoxError("\n".join(errors + report))
 
 
-def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
+def _freehand_integrations(config, report, *, cleanup_errors=None, removable=True):
     from . import freehand_settings
 
     home = paths.FREEHAND_HOME
@@ -5724,7 +5732,7 @@ def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
         if skills.is_symlink():
             report.append(f"warning: preserved symlinked Freehand skills directory {skills}")
         else:
-            sync_managed_skills(config, skills, remove=retire)
+            sync_managed_skills(config, skills, remove=removable)
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"Cannot reconcile Freehand skills in {home} ({exc})")
     try:
@@ -5872,14 +5880,20 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
         sync_tracker_runtime(config)
 
     shared, retire = saved, False
-    if not session:
+    if session:
+        # Its tools are one project's; the host decides which tool skills the shared tree needs.
+        shared = copy.deepcopy(saved)
+        shared.host.tool_skills = False
+    else:
         from .personal_config import enabled_anywhere
         shared, problems = enabled_anywhere(saved)
         report.extend(problems)
         retire = not problems
     wanted = managed_skills(shared)
     # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
-    sync_managed_skills(shared, remove=retire)
+    # Except for the tool skills the owner turned off: no project's settings can turn them back on.
+    removable = retire or (TOOL_SKILLS if not session and not saved.host.tool_skills else ())
+    sync_managed_skills(shared, remove=removable)
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 
@@ -5907,7 +5921,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     # the other usable, but neither failure can advance the package marker.
     if include_freehand and freehand_error is None:
         try:
-            _freehand_integrations(shared, report, retire=retire)
+            _freehand_integrations(shared, report, removable=removable)
         except FreehandRefreshError as exc:
             freehand_error = exc
     from . import agent_profiles
@@ -6269,6 +6283,7 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
     done.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
 
     disabled = Config()
+    disabled.host.tool_skills = False
     if include_freehand:
         _freehand_integrations(disabled, done, cleanup_errors=profile_errors)
     disabled.host.claude_skill_links = False
