@@ -1,5 +1,6 @@
 """Several desktop profiles reach the agent through one server, without mixing them up."""
 from contextlib import contextmanager
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_box import browser, browser_profiles, config_menu, launch_options, personal_browser, personal_config, runtime
 from agent_box.config import Config, PersonalBrowserConfig
@@ -244,6 +245,37 @@ class RelayTests(unittest.TestCase):
         self.assertFalse(self.thread.is_alive())
         self.assertEqual(sorted(self.released), ["chrome:Default", "chromium:Default"])
 
+    def test_the_agents_exit_drops_a_queued_call_before_it_can_start_a_profile(self):
+        """A queued call could open an installation page or container after its agent has left."""
+        profile = self.relay.profiles["chrome:Default"]
+        entered, resume, stopping = threading.Event(), threading.Event(), threading.Event()
+        stop = profile.stop
+
+        def fail_start(_ident):
+            entered.set()
+            resume.wait(20)
+            raise AgentBoxError("not ready yet")
+
+        def shutdown():
+            stop()
+            stopping.set()
+
+        with patch.object(profile, "start", side_effect=fail_start) as start, \
+                patch.object(profile, "stop", side_effect=shutdown):
+            try:
+                self.call(2, "https://a", "chrome:Default")
+                self.assertTrue(entered.wait(20))
+                self.call(3, "https://b", "chrome:Default")
+                self.send(4, "ping")
+                self.assertEqual(self.answer()["id"], 4)
+                self.agent.close()
+                self.assertTrue(stopping.wait(20))
+            finally:
+                resume.set()
+            self.thread.join(20)
+            self.assertFalse(self.thread.is_alive())
+            start.assert_called_once_with("chrome:Default")
+
 
 class Desktop(unittest.TestCase):
     """Chrome and Chromium with their own profile stores."""
@@ -285,7 +317,6 @@ class DiscoveryTests(Desktop):
         self.assertEqual(found, [("chrome:Default", "Work", "registered"), ("chrome:Profile 2", "Home", "registered"),
                                  ("chrome:Profile 10", "Bank", "missing"), ("chromium:Default", "Tests", "disabled")])
         self.assertEqual(problems, [])
-        self.assertEqual([ident for ident, _, _ in personal_browser.discover("chromium")[0]], ["chromium:Default"])
         del self.installed["chromium"]
         self.assertEqual(len(personal_browser.discover()[0]), 3)
 
@@ -340,12 +371,12 @@ class DiscoveryTests(Desktop):
         launch_options.apply(config, {"personal-browser-profile": "last"})
         self.assertEqual(config.host.personal_browser.profiles, [])
 
-    def test_the_menu_ticks_detected_profiles_and_keeps_a_missing_choice_visible(self):
-        """Dropping an unknown entry silently would widen or lose the owner's selection."""
+    def test_the_browser_preference_only_resolves_bare_directories(self):
+        """Both browsers stay selectable, including saved choices and profiles selected by all."""
         import curses
 
         config = Config()
-        config.host.personal_browser = PersonalBrowserConfig(True, "auto", ["Default", "chrome:Old"])
+        config.host.personal_browser = PersonalBrowserConfig(True, "chromium", ["Default", "chrome:Old"])
         path = ("host", "personal_browser")
         screen = Screen([*select("host"), "\n", *select("personal_browser", ("host",)), "\n",
                          *select("profiles", path), "\n",
@@ -357,7 +388,11 @@ class DiscoveryTests(Desktop):
                 patch.object(curses, "curs_set"):
             result = config_menu.edit(config)
         self.assertEqual(result.config.host.personal_browser.profiles,
-                         ["chrome:Default", "chrome:Profile 2", "chrome:Old"])
+                         ["chrome:Profile 2", "chromium:Default", "chrome:Old"])
+        self.assertEqual([profile["id"] for profile in self.prepare("chrome:Default", browser="chromium")[0]["profiles"]],
+                         ["chrome:Default"])
+        self.assertEqual([profile["id"] for profile in self.prepare("all", browser="chromium")[0]["profiles"]],
+                         ["chrome:Default", "chrome:Profile 2", "chrome:Profile 10", "chromium:Default"])
 
 
 class SelectionTests(Desktop):
@@ -422,6 +457,7 @@ class SelectionTests(Desktop):
 
     def test_all_with_the_only_profile_behaves_like_choosing_it(self):
         """There is nothing to choose between, so calls need no argument and launch gives the advice."""
+        del self.installed["google-chrome-stable"]
         self.browser("chromium", {"Default": ("Tests", {"state": 1})})
         selection, _ = self.prepare("all", browser="chromium")
         self.assertFalse(browser.several(selection))
@@ -430,6 +466,18 @@ class SelectionTests(Desktop):
                 self.assertRaisesRegex(AgentBoxError, "opened its installation page"):
             self.prepare("all", browser="chromium")
         opened.assert_called_once()
+
+    def test_a_single_remaining_profile_keeps_the_plain_connection_and_launch_check(self):
+        """An unavailable choice should not add a tool argument or delay extension setup."""
+        selection, notice = self.prepare("chrome:Default", "chrome:Old")
+        self.assertFalse(browser.several(selection))
+        self.assertEqual(browser.single(selection)["id"], "chrome:Default")
+        self.assertIn("chrome:Old (Old): no longer exists", notice)
+        with patch.object(personal_browser.subprocess, "Popen") as opened, \
+                self.assertRaisesRegex(AgentBoxError, "opened its installation page.*chrome:Old .*no longer exists"):
+            self.prepare("chrome:Profile 10", "chrome:Old")
+        self.assertEqual(opened.call_args.args[0],
+                         ["/opt/google-chrome-stable", "--profile-directory=Profile 10", personal_browser.STORE])
 
     def test_no_existing_profile_explains_each_reason(self):
         """A server without profiles would leave the agent with tools that cannot work."""
@@ -555,6 +603,29 @@ class ContainerTests(unittest.TestCase):
             removed.assert_called_once()
             session.run()
             self.assertEqual(removed.call_args_list[0], removed.call_args_list[1])
+
+    def test_a_slow_tool_list_container_removal_keeps_the_reply_and_is_retried(self):
+        """A cleanup timeout must not hide the tools or orphan the probe container."""
+        desktop = {"note": "", "profiles": [{"id": ident, "label": ident, "argv": [], "directory": ""}
+                                            for ident in ("chrome:Default", "chromium:Default")]}
+        requests = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                    {"id": 2, "method": "tools/list"}, {"id": 3, "method": "ping"}]
+        source = [json.dumps(message) for message in requests]
+        sink = BytesIO()
+        process = Mock(stdin=BytesIO(), stdout=BytesIO(json.dumps({"id": 2, "result": {"tools": [TOOL]}}).encode()))
+        process.poll.return_value = 0
+        with tempfile.TemporaryDirectory() as temporary, patch.object(browser, "STATE_ROOT", Path(temporary)), \
+                patch.object(browser, "create_container", side_effect=lambda argv: argv), \
+                patch.object(browser, "remove_container", side_effect=[subprocess.TimeoutExpired("podman", 20), None]) as removed, \
+                patch.object(browser.subprocess, "Popen", return_value=process):
+            session = browser.relay(self.ARGV, desktop, source, sink)
+            session.finishing = removed.assert_called_once
+            session.run()
+        initialized, listed, ping = map(json.loads, sink.getvalue().splitlines())
+        self.assertEqual((initialized["id"], listed["id"], ping["id"]), (1, 2, 3))
+        self.assertEqual([tool["name"] for tool in listed["result"]["tools"]], ["browser_profiles", TOOL["name"]])
+        self.assertEqual(removed.call_count, 2)
+        self.assertEqual(removed.call_args_list[0], removed.call_args_list[1])
 
     def test_a_container_that_dies_before_listing_reports_it_and_is_removed(self):
         """A cached empty list would hide the browser from every later session."""

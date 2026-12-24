@@ -55,8 +55,8 @@ def require_desktop():
                             "remote, nested and headless sessions are unsupported")
 
 
-def allowed(browser):
-    """Browser names the setting admits, in order of preference."""
+def preferred_browsers(browser):
+    """Browsers to try for a bare directory or the last-used profile."""
     if browser == "auto":
         return list(BROWSERS)
     if browser not in BROWSERS:
@@ -101,10 +101,10 @@ def local_state(root):
     return names, last if valid_directory(last) else ""
 
 
-def discover(browser="auto"):
+def discover():
     """Every profile of the installed browsers: ``[(id, name, extension status)]`` and what could not be read."""
     found, problems = [], []
-    for name in allowed(browser):
+    for name in BROWSERS:
         try:
             root = browser_user_data_dir(executable([name])[1])
             names, _ = local_state(root) if root is not None else ({}, "")
@@ -122,7 +122,7 @@ def discover(browser="auto"):
 def canonical(chosen, browser="auto"):
     """Add the browser a bare directory stands for, so the menu ticks the row it means."""
     try:
-        preferred = executable(allowed(browser))[0]
+        preferred = executable(preferred_browsers(browser))[0]
     except AgentBoxError:
         return list(chosen)
     return list(dict.fromkeys(choice if choice == ALL or ":" in choice else f"{preferred}:{choice}" for choice in chosen))
@@ -143,9 +143,9 @@ def names(text):
     return [item.strip() for item in text.split(",") if item.strip()]
 
 
-def choices(chosen, browser="auto"):
+def choices(chosen):
     """Menu options, their labels, details, marks and problems, like the other host pickers."""
-    found, problems = discover(browser)
+    found, problems = discover()
     ready = sum(status == "registered" for _, _, status in found)
     options, labels = [ALL], ["All profiles"]
     details = ["Every detected profile, including ones you add later. One without the extension offers to install it on first use."]
@@ -212,7 +212,7 @@ def last_used(root):
 def resolve(choice, browser):
     """One selected profile as the opener needs it, with its extension status."""
     prefix, directory = split_choice(choice)
-    name, path = executable([prefix] if prefix else allowed(browser))
+    name, path = executable([prefix] if prefix else preferred_browsers(browser))
     root = browser_user_data_dir(path)
     directory = directory or last_used(root)
     label = directory or "last-used profile"
@@ -237,22 +237,26 @@ def prepare(config):
         raise AgentBoxError(problems[0])
     if len(config.profiles) > 1 or config.profiles == [ALL]:
         return prepare_several(config)
-    profile, status = resolve(config.profiles[0] if config.profiles else "", config.browser)
-    selection = {"profiles": [profile], "note": ""}
+    return prepare_single(*resolve(config.profiles[0] if config.profiles else "", config.browser))
+
+
+def prepare_single(profile, status, note=""):
+    selection = {"profiles": [profile], "note": note}
+    suffix = f". {note}" if note else ""
     name = f"{profile['label']!r} ({profile['id']})"
     if status == "absent":
         raise AgentBoxError(f"profile {profile['id']} no longer exists; choose another in agent-box config")
     if status == "missing":
         action = "opened its installation page" if open_store(profile) else "could not open its installation page"
         raise AgentBoxError(f"Playwright extension is not registered in profile {name}; {action}. "
-                            f"Install it there, then start a new agent-box session: {STORE}")
+                            f"Install it there, then start a new agent-box session: {STORE}{suffix}")
     if status == "disabled":
         raise AgentBoxError(f"Playwright extension is disabled in profile {name}; "
-                            "enable it at chrome://extensions, then start a new agent-box session")
+                            f"enable it at chrome://extensions, then start a new agent-box session{suffix}")
     if status == "unknown":
         return selection, ("could not verify extension registration; install/enable Playwright Extension "
-                           f"in the selected profile: {STORE}. Approve access when its consent page opens")
-    return selection, "Playwright Extension is registered; approve access when its consent page opens"
+                           f"in the selected profile: {STORE}. Approve access when its consent page opens{suffix}")
+    return selection, f"Playwright Extension is registered; approve access when its consent page opens{suffix}"
 
 
 def open_store(profile):
@@ -303,11 +307,10 @@ def prepare_several(config):
     """Profiles without the extension stay selectable: their first call helps the user install it."""
     wanted, problems = config.profiles, []
     if wanted == [ALL]:
-        found, problems = discover(config.browser)
-        if not found or len(found) == 1 and not problems:
-            # The only profile, or the last-used one when none is listed, needs no choice for each call.
-            return prepare(replace(config, profiles=[ident for ident, _, _ in found]))
+        found, problems = discover()
         wanted = [ident for ident, _, _ in found]
+        if not wanted:
+            return prepare(replace(config, profiles=[]))
     chosen, skipped, waiting = {}, list(problems), []
     for choice in wanted:
         try:
@@ -321,17 +324,20 @@ def prepare_several(config):
         if status == "absent":
             skipped.append(f"{name}: {NOT_READY[status]}")
             continue
-        chosen[profile["id"]] = profile
+        chosen[profile["id"]] = profile, status
         if status in NOT_READY:
             waiting.append(f"{name}: {NOT_READY[status]}")
     if not chosen:
         raise AgentBoxError(f"no selected browser profile is usable. {'; '.join(skipped)}. "
                             "Choose others in agent-box config")
     note = "Not available: " + "; ".join(skipped) if skipped else ""
+    if len(chosen) == 1:
+        profile, status = next(iter(chosen.values()))
+        return prepare_single(profile, status, note)
     notice = [f"{', '.join(chosen)}; approve access in each when its consent page opens"]
     if waiting:
         notice.append(f"Needs attention on first use: {'; '.join(waiting)}")
-    return {"profiles": list(chosen.values()), "note": note}, ". ".join([*notice, *([note] if note else [])])
+    return {"profiles": [profile for profile, _ in chosen.values()], "note": note}, ". ".join([*notice, *([note] if note else [])])
 
 
 def loaded(directory):

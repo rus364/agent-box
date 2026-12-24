@@ -37,13 +37,11 @@ class Profile:
         self.lock = threading.Lock()
         self.process = self.ended = None
         self.release = lambda: None
-        self.stopping = False
         self.thread = threading.Thread(target=self.work, daemon=True)
         self.thread.start()
 
     def stop(self):
         """Ends a call in progress too: nothing waits for its answer any more."""
-        self.stopping = True
         self.outgoing.put(None)
         if (process := self.process) is not None:
             process.terminate()
@@ -54,13 +52,15 @@ class Profile:
         self.outgoing.put(message)
 
     def work(self):
-        while (message := self.outgoing.get()) is not None:
+        while (message := self.outgoing.get()) is not None and not self.relay.stopping:
             calls = {json.dumps(message["id"])} if message.get("method") == "tools/call" else set()
             try:
                 if self.process is None or self.ended is self.process:
                     if not calls:
                         continue  # A reply or cancellation meant for a container that is gone.
                     self.open()
+                if self.relay.stopping:
+                    break
                 sent = self.sent
                 with self.lock:
                     sent |= calls
@@ -77,10 +77,12 @@ class Profile:
 
     def open(self):
         self.close()
+        if self.relay.stopping:
+            raise RuntimeError("the session ended")
         # Its own set: an earlier container's late end must not fail calls made on this one.
         self.sent = set()
         self.process, self.release = self.start(self.ident)
-        if self.stopping:
+        if self.relay.stopping:
             raise RuntimeError("the session ended")
         ready = threading.Event()
         threading.Thread(target=self.read, args=(self.process, ready, self.sent), daemon=True).start()
@@ -182,6 +184,8 @@ class Relay:
     def run(self):
         try:
             for line in self.source:
+                if self.stopping:
+                    break
                 try:
                     message = json.loads(line)
                 except ValueError:
@@ -190,6 +194,7 @@ class Relay:
                     self.handle(message)
         finally:
             self.finishing()
+            self.stopping = True
             for profile in self.profiles.values():
                 profile.stop()
             for profile in self.profiles.values():

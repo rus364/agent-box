@@ -135,7 +135,7 @@ def renamed(argv):
     return argv
 
 
-def browser_tools(argv, client, started=lambda _process: None):
+def browser_tools(argv, client, started=lambda _process: None, *, cleanup=None):
     """The pinned image's tools, read once without starting any profile's connection."""
     cache = STATE_ROOT / "runtime" / "browser-tools" / f"{IMAGE.rsplit(':', 1)[1]}.json"
     with suppress(OSError, ValueError):
@@ -168,13 +168,20 @@ def browser_tools(argv, client, started=lambda _process: None):
             timer.cancel()
         if process is not None:
             browser_profiles.end_process(process)
-        remove_container(argv)
+        (cleanup or remove_container)(argv)
 
 
 def relay(argv, desktop, source, sink):
     """One connection over several profiles, each with its own container and opener."""
     profiles = {profile["id"]: profile for profile in desktop["profiles"]}
     asked, left = set(), []
+
+    def remove_or_retry(own):
+        try:
+            remove_container(own)
+        except subprocess.TimeoutExpired:
+            # The relay can keep answering while cleanup waits for the session to end.
+            left.append(own)
 
     def start(ident):
         personal_browser.require_extension(profiles[ident], asked)
@@ -184,11 +191,7 @@ def relay(argv, desktop, source, sink):
 
         def release():
             opening.__exit__(None, None, None)
-            try:
-                remove_container(own)
-            except subprocess.TimeoutExpired:
-                # The next call must still get a connection; the session's end tries again.
-                left.append(own)
+            remove_or_retry(own)
 
         try:
             return subprocess.Popen(create_container(actual), stdin=subprocess.PIPE, stdout=subprocess.PIPE), release
@@ -209,7 +212,7 @@ def relay(argv, desktop, source, sink):
             if session.stopping:
                 process.kill()
 
-        return browser_tools(argv, client, started)
+        return browser_tools(argv, client, started, cleanup=remove_or_retry)
 
     session = browser_profiles.Relay(source, sink, [(ident, profile["label"]) for ident, profile in profiles.items()],
                                   start, tools, desktop["note"],
@@ -219,8 +222,7 @@ def relay(argv, desktop, source, sink):
 
 
 def several(desktop):
-    """A note about an unavailable profile also needs the relay: only its tools can tell the agent."""
-    return bool(desktop) and (len(desktop["profiles"]) > 1 or bool(desktop["note"]))
+    return bool(desktop) and len(desktop["profiles"]) > 1
 
 
 def single(desktop):
@@ -285,9 +287,9 @@ def serve_relay(connection, argv, desktop, owner):
             while work.is_alive() and owner_alive(owner):
                 work.join(.5)
         finally:
+            session.abandon()
             with suppress(OSError):
                 connection.shutdown(socket.SHUT_RDWR)
-            session.abandon()
             work.join(SHUTDOWN_TIMEOUT)
 
 

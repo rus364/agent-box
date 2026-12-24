@@ -109,7 +109,9 @@ HELP = {
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
     "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; agent-box config --personal overrides it for one project; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
     "host.personal_browser.enabled": "Requires Playwright Extension in each chosen profile. A single profile without it opens the store page at launch; install it and start a new session. With several, the page opens on the agent's first call to that profile, and the session continues after you install it. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
-    "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",
+    "host.personal_browser.browser": "Preferred browser for bare profile directories and the last-used profile. "
+    "Auto prefers Google Chrome, then Chromium. The checklist and All profiles cover both installed browsers. "
+    "Browser-qualified choices use the named browser. Snap/Flatpak and remote/headless desktops are unsupported.",
     "host.personal_browser.profiles": "Chrome and Chromium profiles found on this computer. Tick one, several, or all; nothing ticked uses the browser's last-used profile. With several, the agent names a profile for each action and each asks for its own browser consent. A profile that is not listed can be typed by hand. The host reads profile names and extension registration only; no profile data is copied or mounted.",
     "host.claude_skill_links": "Link agent-box's managed shared skills into Claude's skill directory when applying configuration.",
     "box.tools": "Tool groups baked into the workspace image. Each group changes box identity and may make the image larger; a changed selection takes effect after the image is rebuilt.",
@@ -1788,6 +1790,7 @@ def edit(config, *, project=None, personal=None):
                     continue
                 accepted = False
                 options = value_choices(full, section, draft)
+                personal_profiles = full == ("host", "personal_browser", "profiles")
                 if full == USAGE_LAYOUT_PATH:
                     from .usage_menu import edit_layout
                     section[name] = edit_layout(value, lambda *args, **kwargs: choose(screen, *args, **kwargs),
@@ -1804,12 +1807,13 @@ def edit(config, *, project=None, personal=None):
                     if edit_candidates(screen, value, full):
                         notice = "Draft updated; save to keep changes"
                         accepted = True
-                elif full in HOST_CHOICES and isinstance(value, list):
+                elif full in HOST_CHOICES and isinstance(value, list) and (
+                        not personal_profiles or all(isinstance(item, str) for item in value)):
                     labels = None
-                    if full == ("host", "personal_browser", "profiles"):
+                    if personal_profiles:
                         from . import personal_browser
                         value = personal_browser.canonical(value, data["browser"])
-                        options, labels, details, marks, problems = personal_browser.choices(value, data["browser"])
+                        options, labels, details, marks, problems = personal_browser.choices(value)
                         empty = ""
                     elif name == "files":
                         from . import kubeconfigs
@@ -1832,7 +1836,7 @@ def edit(config, *, project=None, personal=None):
                         continue
                     picked = check(screen, options, ".".join(full), value, details,
                                    "\n\n".join([help_for(full), *problems]), marks, labels)
-                    if picked is not None and full[:2] == ("host", "personal_browser"):
+                    if picked is not None and personal_profiles:
                         if personal_browser.MANUAL in picked:
                             picked.remove(personal_browser.MANUAL)
                             typed = input_value(screen, "Profiles, separated by commas", ", ".join(picked))
@@ -1874,6 +1878,8 @@ def edit(config, *, project=None, personal=None):
                             parsed = parse_value(changed, value)
                             if full[:2] == ("box", "env"):
                                 parsed = env_entries(name, parsed)
+                            if personal_profiles and (errors := PersonalBrowserConfig(profiles=parsed).validate()):
+                                raise ValueError(errors[0])
                             if error := editor_url_error(full, parsed):
                                 raise ValueError(error)
                             section[name], notice = parsed, "Draft updated; save to keep changes"

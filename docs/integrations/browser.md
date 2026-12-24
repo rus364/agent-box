@@ -181,12 +181,17 @@ agent-box --host --personal-browser claude
 agent-box --no-personal-browser codex
 ```
 
-Choose Chrome or Chromium in the same menu (Auto prefers Chrome). Install the
+**Browser** sets the preference for a bare profile directory or the last-used
+profile. **Auto** prefers Chrome, then Chromium. A browser-qualified choice uses
+the browser it names.
+
+**Profiles** lists profiles from both installed browsers by name, directory and
+extension status. Tick one, several, or **All profiles** to select every detected
+profile. With nothing ticked, the preferred browser's last-used profile is used.
+Install the
 [official Playwright extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)
-in each intended profile, or let agent-box open its page when it is needed. **Profiles** lists the Chrome and Chromium profiles
-found on this computer by name, with the state of their extension. Tick one,
-several, or **All profiles**; with nothing ticked, the browser's last-used
-profile is used. No profile is copied or mounted.
+in each intended profile, or let agent-box open its page when it is needed. No
+profile is copied or mounted.
 
 To give every project all profiles and narrow that for one of them, set the
 global choice and override it in the project's personal settings:
