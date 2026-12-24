@@ -194,19 +194,36 @@ class PersonalConfigTests(unittest.TestCase):
         saved.tracker.provider = "vikunja"
         saved.tracker.connections["vikunja"] = TrackerConnection("https://tracker.example", "token")
         save_config(saved)
+        older = runtime.launch_config()
         personal_config.save(self.second, {"tracker": {"enabled": True}}, baseline=saved)
+        for launched in (older, runtime.launch_config()):
+            os.chdir(self.first)
+            with self.subTest(older=launched is older), self.session(launched):
+                os.chdir(self.second)
+                account = config_module.session_account(runtime.launch_config())
+                self.assertEqual(account.connection("vikunja").token, "token")
+
+    def test_a_nested_launch_of_the_same_project_keeps_its_variables_and_git_choice(self):
+        """Names and switches are no secrets, and without them the new box silently misses what the owner chose."""
+        self.save({"box": {"env": {"forward": ["DEPLOY_TOKEN"], "set": {"KEY": "secret-value"}}},
+                   "credentials": {"git": {"full_config": True}}})
         with self.session(runtime.launch_config()):
+            self.assertNotIn("secret-value", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
+            nested = runtime.launch_config()
+            self.assertEqual(runtime.forwarded_user_values(nested, {"DEPLOY_TOKEN": "x"}), {"DEPLOY_TOKEN": "x"})
+            self.assertTrue(nested.credentials.git.full_config)
             os.chdir(self.second)
-            self.assertEqual(config_module.session_account(runtime.launch_config()).connection("vikunja").token, "token")
+            self.assertEqual(runtime.launch_config().box.env.forward, [])
 
     def test_a_redirected_git_command_cannot_lend_another_projects_grants(self):
         """Git answers for the project its environment names, wherever the launch happens."""
         self.save(GRANTS)
-        outside = self.root / "outside"
+        outside, nested = self.root / "outside", self.first / "vendor"
         outside.mkdir()
+        subprocess.run(["git", "init", "-q", nested], check=True)
         redirected = {"GIT_DIR": str(self.first / ".git"), "GIT_WORK_TREE": str(self.first)}
         with patch.dict(os.environ, redirected):
-            for directory, granted in ((self.second, False), (outside, False), (self.first / "src", True)):
+            for directory, granted in ((self.second, False), (outside, False), (nested, False), (self.first / "src", True)):
                 os.chdir(directory)
                 with self.subTest(directory=directory):
                     self.assertEqual(effective_config().credentials.github.token, granted)

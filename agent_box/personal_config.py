@@ -17,7 +17,7 @@ from . import config as config_module, migrations
 from .config import Config
 from .errors import AgentBoxError
 from .repo_binding import repository_root
-from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, field_rule, merge, project_path)
+from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, field_rule, merge)
 from .project_config import apply as apply_project
 
 _DEFAULTS = Config()
@@ -42,7 +42,7 @@ GRANT_FIELDS = {
 # The repository's binding names its tracker; a second identity here could only contradict it.
 PERSONAL_FIELDS = merge({key: value for key, value in PROJECT_FIELDS.items() if key != "tracker"}, GRANT_FIELDS)
 #: Sections a session snapshot omits, because it never needs them and some hold environment values.
-_HOST_ONLY = (("host",), ("agents", "host_env"), ("agents", "proxy"), ("box", "env"), ("credentials", "git"))
+_HOST_ONLY = (("host",), ("agents", "proxy"), ("box", "env", "set"))
 
 
 def personal_field(path):
@@ -86,11 +86,9 @@ def project_root(root=None):
     from .workflow_state import managed_main_checkout
 
     if root is None:
-        root, here = project_path().parent, Path.cwd()
-        if not here.resolve().is_relative_to(root.resolve()):
-            # GIT_DIR or GIT_WORK_TREE can name any project, which must not lend this directory its grants.
-            environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-            root = repository_root(here, fallback=True, environ=environment)
+        # GIT_DIR or GIT_WORK_TREE can name any project, which must not lend this directory its grants.
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        root = repository_root(Path.cwd(), fallback=True, environ=environment)
     root = Path(root)
     return managed_main_checkout(root) or root
 
@@ -256,7 +254,15 @@ def reopened(base, launch, root=None):
     from .runtime import inside_box
 
     opened = getattr(base, "_personal_snapshot", None)
-    if opened is None or inside_box() or set(_names(project_root(root))) & set(opened["projects"]):
+    if inside_box() or opened is None and not directory().is_dir():
+        return base, launch
+    root = project_root(root)
+    if opened is None:
+        # This session is older than the first personal settings, so it cannot say whose it is.
+        if not os.path.lexists(file_for(root)):
+            return base, launch
+        opened = {"silenced": False, "environment": (), "restore": {}}
+    elif set(_names(root)) & set(opened["projects"]):
         return base, launch
     fresh = config_module.load_config()
     for name in ("_private_paths", "_workflow_guidance"):
