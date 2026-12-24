@@ -121,6 +121,15 @@ class NoWorktree(AgentBoxError):
     """Git found no checkout for a worktree-only operation."""
 
 
+def without_git_redirects():
+    """The environment for finding which project a directory belongs to.
+
+    An inherited GIT_DIR or GIT_WORK_TREE can name any project. The box and the
+    owner's grants must both follow the directory, or one could get the other's.
+    """
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, require_inside=False):
     directory = Path.cwd() if cwd is None else Path(cwd)
     env = dict(os.environ if environ is None else environ, LC_ALL="C")

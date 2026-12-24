@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .errors import AgentBoxError
 from .paths import expand_user
-from .repo_binding import repository_root
+from .repo_binding import repository_root, without_git_redirects
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,7 @@ def resolve_workspace(cwd: Path | None = None, override: str = "") -> Workspace:
         return Workspace(root, pwd)
 
     try:
-        root = repository_root(pwd, require_inside=True)
+        root = repository_root(pwd, require_inside=True, environ=without_git_redirects())
     except AgentBoxError:
         root = pwd
     return Workspace(root, pwd)

@@ -13,6 +13,7 @@ from agent_box import cli, config as config_module, config_menu, personal_config
 from agent_box.config import Config, TrackerConnection, effective_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
+from agent_box.workspace import resolve_workspace
 from test_config_menu import Screen, select
 
 GRANTS = {"credentials": {"github": {"token": True}, "kubernetes": {"enabled": True, "files": ["dev"]}},
@@ -210,10 +211,39 @@ class PersonalConfigTests(unittest.TestCase):
         with self.session(runtime.launch_config()):
             self.assertNotIn("secret-value", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
             nested = runtime.launch_config()
-            self.assertEqual(runtime.forwarded_user_values(nested, {"DEPLOY_TOKEN": "x"}), {"DEPLOY_TOKEN": "x"})
+            # The host agent runs with the variable, so its name is enough to hand the value on.
+            passed = {"DEPLOY_TOKEN": "x", "KEY": "secret-value"}
+            self.assertEqual(runtime.forwarded_user_values(nested, passed), passed)
+            self.assertNotIn("--env=KEY=secret-value", runtime.user_env(nested, environment=passed))
             self.assertTrue(nested.credentials.git.full_config)
             os.chdir(self.second)
             self.assertEqual(runtime.launch_config().box.env.forward, [])
+
+    def test_a_nested_launch_keeps_global_switches_beside_the_projects_own(self):
+        """Changing one switch of a group must not reset its neighbours, or describe them as unknown."""
+        saved = Config()
+        saved.credentials.git.full_config = saved.agents.host_env.transport = True
+        save_config(saved)
+        self.save({"credentials": {"git": {"identity": False}}, "agents": {"host_env": {"api_keys": True}},
+                   "box": {"env": {"forward": ["DEPLOY_TOKEN"]}}})
+        with self.session(runtime.launch_config()):
+            nested = runtime.launch_config()
+            self.assertEqual((nested.credentials.git.full_config, nested.credentials.git.identity), (True, False))
+            self.assertEqual((nested.agents.host_env.api_keys, nested.agents.host_env.transport), (True, True))
+            fields = {field["path"]: field for field in cli.config_description()["fields"]}
+            for path in ("credentials.git.identity", "agents.host_env.api_keys", "box.env.forward"):
+                self.assertEqual(fields[path]["source"], "personal", path)
+
+    def test_the_first_personal_file_does_not_change_running_sessions(self):
+        """A session that did not record its project would take that file for another project's."""
+        saved = Config()
+        saved.tracker.enabled = True
+        save_config(saved)
+        with self.session(runtime.launch_config()):
+            self.save({"tracker": {"enabled": False}})
+            self.assertTrue(effective_config().tracker.enabled)
+            self.assertTrue(runtime.launch_config().tracker.enabled)
+        self.assertFalse(effective_config().tracker.enabled)
 
     def test_a_redirected_git_command_cannot_lend_another_projects_grants(self):
         """Git answers for the project its environment names, wherever the launch happens."""
@@ -227,6 +257,8 @@ class PersonalConfigTests(unittest.TestCase):
                 os.chdir(directory)
                 with self.subTest(directory=directory):
                     self.assertEqual(effective_config().credentials.github.token, granted)
+                    # The box must belong to the project whose grants it receives.
+                    self.assertEqual(resolve_workspace().host_root == self.first, granted)
 
     def test_repeated_launches_in_one_project_still_let_the_next_project_go(self):
         """The session copy of these settings is empty, which once dropped the record of what to undo."""

@@ -16,7 +16,7 @@ from pathlib import Path
 from . import config as config_module, migrations
 from .config import Config
 from .errors import AgentBoxError
-from .repo_binding import repository_root
+from .repo_binding import repository_root, without_git_redirects
 from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, field_rule, merge)
 from .project_config import apply as apply_project
 
@@ -86,9 +86,7 @@ def project_root(root=None):
     from .workflow_state import managed_main_checkout
 
     if root is None:
-        # GIT_DIR or GIT_WORK_TREE can name any project, which must not lend this directory its grants.
-        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        root = repository_root(Path.cwd(), fallback=True, environ=environment)
+        root = repository_root(Path.cwd(), fallback=True, environ=without_git_redirects())
     root = Path(root)
     return managed_main_checkout(root) or root
 
@@ -174,11 +172,9 @@ def current(base, root=None):
     from .runtime import inside_box
 
     snapshot = getattr(base, "_personal_snapshot", None)
-    if inside_box():
-        if snapshot is None:
-            return {}, []
-    elif snapshot is None and not directory().is_dir():
+    if inside_box() and snapshot is None:
         return {}, []
+    # Even a project without personal settings is named, or its first file would change running sessions.
     root = project_root(root)
     names = _names(root)
     if snapshot is not None and set(names) & set(snapshot["projects"]):
@@ -222,12 +218,19 @@ def layered(base, project, settings, names=()):
     return apply_project(base, merge(project, overrides))
 
 
+def rendered(settings):
+    """The part of a layer a session keeps; its own variables stay as names, whose values its process has."""
+    result = _nested((path, value) for path, value in _leaves(settings, PERSONAL_FIELDS)
+                     if not any(path[:len(prefix)] == prefix for prefix in _HOST_ONLY))
+    environment = settings.get("box", {}).get("env", {})
+    if environment.get("set"):
+        names = dict.fromkeys([*environment.get("forward", ()), *sorted(environment["set"])])
+        result.setdefault("box", {}).setdefault("env", {})["forward"] = list(names)
+    return result
+
+
 def snapshot(personal):
     """What a session keeps, including the global values another project opened from it returns to."""
-    def rendered(data):
-        return _nested((path, value) for path, value in _leaves(data, PERSONAL_FIELDS)
-                       if not any(path[:len(prefix)] == prefix for prefix in _HOST_ONLY))
-
     return {**personal, "settings": rendered(personal["settings"]), "global": rendered(personal["global"])}
 
 
@@ -262,7 +265,9 @@ def reopened(base, launch, root=None):
         if not os.path.lexists(file_for(root)):
             return base, launch
         opened = {"silenced": False, "environment": (), "restore": {}}
-    elif set(_names(root)) & set(opened["projects"]):
+    elif (set(_names(root)) & set(opened["projects"])
+          or not any(opened[key] for key in ("settings", "environment", "silenced"))
+          and not os.path.lexists(file_for(root))):
         return base, launch
     fresh = config_module.load_config()
     for name in ("_private_paths", "_workflow_guidance"):

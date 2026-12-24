@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
-from agent_box import browser, paths, personal_browser, project_config, runtime
+from agent_box import browser, paths, personal_browser, personal_config, project_config, runtime
 from agent_box.config import Config, PersonalBrowserConfig
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import apply as apply_overrides
@@ -295,6 +295,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                     stack.enter_context(patch.object(runtime.shutil, "which", return_value="/test/native-browser"))
                     stack.enter_context(patch.dict(os.environ, {"DISPLAY": ":0"}, clear=True))
                     stack.enter_context(patch.object(project_config, "load", return_value={}))
+                    stack.enter_context(patch.object(personal_config, "current", return_value=({}, [])))
                     selected = stack.enter_context(patch.object(personal_browser, "command", wraps=personal_browser.command))
                     stack.enter_context(patch.object(personal_browser, "browser_user_data_dir", return_value=root))
                     opened = stack.enter_context(patch.object(personal_browser.subprocess, "Popen"))

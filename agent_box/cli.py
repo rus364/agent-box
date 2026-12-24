@@ -493,7 +493,7 @@ def config_description(prefix: str = "") -> dict:
         rendered = _snapshot_sections(source)
         known, resolved = _rendered_only(known, rendered), _rendered_only(actual, rendered)
         # Read from the host's file when this session changed projects, unlike the copy a session starts with.
-        personal = _rendered_only(personal, rendered)
+        personal = personal_config.rendered(personal)
         # A snapshot carries every global URL on its own, but a token only for an account it renders.
         rendered_accounts = rendered.get("tracker", {}).get("connections", {})
         if "tracker" in known:

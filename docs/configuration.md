@@ -411,6 +411,8 @@ stored with mode 0600 in `~/.config/agent-box/projects/`, one file per project
 path; the repository does not change. Moving the project leaves its settings
 behind under the old path. A task worktree created by agent-box uses the main
 checkout's personal settings. Other worktrees and clones have their own.
+The current directory selects the settings, also with `--workspace`; an
+inherited `GIT_DIR` or `GIT_WORK_TREE` does not.
 
 Besides everything a project file may set except `tracker`, the personal layer accepts:
 
@@ -448,11 +450,12 @@ Variables the first project set are removed, not returned to the values your
 shell had before; only `PATH` and `HOME` are restored. Inside a box, personal
 settings apply only to the project the box was started for: the box cannot read
 the host's files. Everything started in that box, in any directory, shares the
-network, variables and credentials given to it. As with the global
-values, a launch from inside an existing session does not carry `host` settings
-such as the personal browser, and a new box started there does not get
-`box.env.set` values, because sessions never store them. Pass
-`--personal-browser` or `--env`, or use a new terminal.
+network, variables and credentials given to it. A session never stores
+`box.env.set` values. A new box started from a host session of the same project
+gets the project's variables from that session's own environment, but not the
+global ones. As with the global values, such a launch does not carry `host`
+settings such as the personal browser. Pass `--env` or `--personal-browser`, or
+use a new terminal.
 
 ## Session tracker override
 
