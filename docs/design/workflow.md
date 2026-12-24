@@ -384,7 +384,8 @@ verify the affected tracker text and record recovery with `--reconcile`.
 - Managed sync advances past an unavailable candidate before launch, a
   verified initial provider rejection or a failed read-only attempt. The
   runner rejects an unfinished response and checks for possible writes before
-  switching. An unfinished scoped read alone allows fallback. Exhaustion
+  switching. An unfinished scoped read alone allows fallback. When Codex
+  completed its turn, the answer counts and the read stays a diagnostic. Exhaustion
   leaves the original event and commit REQUIRED with the latest failure
   evidence. Configuration errors and handled interruptions stop selection.
   Possible tracker writes require reconciliation.
