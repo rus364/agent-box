@@ -162,9 +162,24 @@ def repository_root(cwd: Path | None = None, *, fallback=False, environ=None, re
     raise NoWorktree("Run this command inside a Git worktree")
 
 
+def command_root():
+    """The checkout Git commands act on here, or None; a command takes its binding and settings from this one.
+
+    A launch uses :func:`launch_root` instead: its box belongs to the directory.
+    """
+    try:
+        return repository_root()
+    except AgentBoxError:
+        return None
+
+
 def direct_git_environment():
-    """Git must answer for the directory it is asked about, not for one an inherited variable names."""
-    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    """Git must answer for the directory it is asked about, not for one an inherited variable names.
+
+    A project can set a PATH without Git; its settings must stay findable.
+    """
+    return {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+            "PATH": os.pathsep.join(filter(None, (os.environ.get("PATH"), os.defpath)))}
 
 
 def launch_root(directory):

@@ -203,7 +203,7 @@ def _in_git_checkout(root):
 def _uses_workflow_storage(root):
     from ..runtime import bound_workflow_checkout
 
-    return _in_git_checkout(root) and bound_workflow_checkout(effective_config(), root)
+    return _in_git_checkout(root) and bound_workflow_checkout(effective_config(project_root=root), root)
 
 
 def move_journal(root):
@@ -450,7 +450,7 @@ def dispatch(args):
         from ..project_config import effective_path, load
         root = repository_root(fallback=not args.apply)
         source = effective_path(root)
-        config = effective_config()
+        config = effective_config(project_root=root)
         project = make_adapter(provider=args.provider).project(args.project)
         binding = Binding(args.provider or config.tracker.provider,
                           config.tracker.connection(args.provider).url,
@@ -511,7 +511,7 @@ def dispatch(args):
         return result
     if args.command == "status":
         user = adapter.identity()
-        config = effective_config()
+        config = effective_config(project_root=root)
         return {"provider": args.provider or (binding.provider if binding else config.tracker.provider),
                 "user": {"id": str(user["id"]), "username": user.get("username")},
                 "capabilities": sorted(adapter.capabilities), "binding": asdict(binding) if binding else None,
@@ -519,7 +519,7 @@ def dispatch(args):
                 "language": config.workflow.languages().tracker}
     if args.command == "audit":
         if args.project:
-            config = effective_config()
+            config = effective_config(project_root=root)
             provider = args.provider or (binding.provider if binding else config.tracker.provider)
             selected = Binding(provider, config.tracker.connection(provider).url,
                                str(adapter.project(args.project)["id"]), args.recursive)
@@ -527,7 +527,7 @@ def dispatch(args):
         if binding is None:
             raise TrackerError("Pass --project to audit a project, or run ab-setup")
         return audit_project(adapter, binding.project, binding.recursive or args.recursive,
-                             effective_config().workflow.languages().tracker)
+                             effective_config(project_root=root).workflow.languages().tracker)
     if args.command == "projects":
         return [{"id": str(p["id"]), "title": p["title"], "parent": str(p.get("parent_project_id") or "")}
                 for p in adapter.projects() if args.query.casefold() in p["title"].casefold()]

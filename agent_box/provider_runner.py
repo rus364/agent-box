@@ -1054,11 +1054,12 @@ def role_binary(executable, original, env, cwd, *, bundled, check_path=None):
 
 def preflight(route):
     """Check local launch facts without guessing live model or account availability."""
+    from .repo_binding import command_root
     check_settings(route)
     if route.get("api_provider"):
         from .config import effective_config
         from .external_launch import check_model_effort, check_route
-        config = effective_config()
+        config = effective_config(project_root=command_root())
         check_route(config, route)
         try:
             check_model_effort(config, route)
@@ -1073,7 +1074,7 @@ def preflight(route):
         from .runtime import provider_transport_environment
         try:
             config = effective_config(include_project=False)
-            env = provider_transport_environment(config, env)
+            env = provider_transport_environment(config, env, command_root())
             with private_api_temp({}, Path.cwd()) as directory:
                 role_environment(Path(directory), env, config,
                                  bundled=agy.in_managed_workspace(), external=bool(route.get("api_provider")))
@@ -1088,7 +1089,7 @@ def preflight(route):
         label = "Freehand" if route["provider"] == "freehand" else "MiniMax"
         try:
             config = runtime_config_base()
-            env = provider_transport_environment(config, env)
+            env = provider_transport_environment(config, env, command_root())
             with private_api_temp({}, Path.cwd()) as directory:
                 if route["provider"] == "freehand":
                     from .freehand_auth import plan_login
@@ -1592,9 +1593,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
     try:
         setup = "provider configuration"
         env = builtin_environment(os.environ)
-        api_config = effective_config(include_project=bool(route.get("api_provider")))
+        api_config = effective_config(include_project=bool(route.get("api_provider")), project_root=Path(root))
         setup = "agent proxy settings or workspace proxy handoff"
-        env = provider_transport_environment(api_config, env)
+        env = provider_transport_environment(api_config, env, Path(root))
         setup = "workflow scratch directory"
         managed_key = managed_storage_key(Path(root))
         key = managed_key or checkout_key()

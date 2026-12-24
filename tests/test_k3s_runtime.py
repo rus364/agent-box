@@ -34,6 +34,9 @@ def k3s_config(**settings) -> Config:
 class K3sRuntimeTest(IsolatedRuntimeTest):
     def setUp(self):
         super().setUp()
+        # Git is a stub in many of these tests, and the suite itself can run in a linked worktree.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self._state_tmp.name)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / "project"

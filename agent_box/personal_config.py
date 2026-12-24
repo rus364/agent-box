@@ -20,7 +20,7 @@ from . import config as config_module, migrations
 from .atomicio import read_json
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, Config
 from .errors import AgentBoxError
-from .repo_binding import direct_git_environment, launch_root
+from .repo_binding import command_root, direct_git_environment, git_dir, launch_root
 from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, check_tracker_server, field_rule, merge)
 from .project_config import apply as apply_project
 
@@ -90,13 +90,23 @@ def split(settings):
 
 
 def project_root(root=None):
-    """The checkout whose choices apply; only a registered task worktree borrows its main checkout's."""
-    from .workflow_state import managed_main_checkout
+    """The main checkout of the repository, because all its worktrees are one project to their owner.
 
-    if root is None:
-        root = launch_root(Path.cwd())
-    root = Path(root)
-    return managed_main_checkout(root, environ=direct_git_environment()) or root
+    Workflow commands move between them, so settings of their own would let one
+    command mix two projects. Only a worktree that the repository itself lists
+    counts: any directory can hold a .git file that names it.
+    """
+    from .git_workflow import worktree_inventory
+
+    root = launch_root(Path.cwd()) if root is None else Path(root)
+    marker = root / ".git"
+    if marker.is_symlink() or not marker.is_file():
+        return root
+    environ = direct_git_environment()
+    main, worktrees = worktree_inventory(root, environ=environ)
+    if root not in worktrees:
+        return root
+    return main or git_dir(root, common=True, environ=environ)
 
 
 def directory():
@@ -301,6 +311,7 @@ def leave_session():
     """
     from . import mcode
     from .external_launch import builtin_environment
+    from .launch_options import parse
     from .runtime import inside_box
 
     if not (snapshot_file := os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) or inside_box():
@@ -308,7 +319,9 @@ def leave_session():
     try:
         opened = read_json(Path(snapshot_file)).get("personal")
         opened = from_snapshot(opened) if opened is not None else None
-        if not _left(opened, project_root()):
+        # These two commands follow Git, so what they run belongs to the project it names.
+        target = command_root() if parse(sys.argv[1:])[1][:1] in (["tracker"], ["workflow"]) else None
+        if not _left(opened, project_root(target)):
             return
     except (AgentBoxError, OSError, ValueError, AttributeError):
         return  # Loading the configuration reports it.

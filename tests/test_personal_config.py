@@ -1,6 +1,7 @@
 """The owner can grant access to one project; its repository, other projects and agents cannot."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -268,6 +269,20 @@ class PersonalConfigTests(unittest.TestCase):
         os.chdir(self.second)
         self.assertFalse(proxied())
 
+    def test_requests_in_a_box_use_the_proxy_only_its_project_turned_on(self):
+        """The box knows that the proxy is on but gets its address from the launch, not from the settings."""
+        saved = Config()
+        saved.agents.proxy.url = "http://proxy.example:8080"
+        save_config(saved)
+        personal_config.save(self.first, {"agents": {"proxy": {"enabled": True}}}, baseline=saved)
+        launched = runtime.launch_config()
+        handoff = runtime.agent_proxy_environment(launched, {})
+        with self.session(launched, container=True), patch.object(runtime, "inside_box", return_value=True):
+            for directory in (self.first, self.second):
+                os.chdir(directory)
+                environment = runtime.provider_transport_environment(runtime.runtime_config_base(), handoff)
+                self.assertIn("proxy.example", environment["HTTPS_PROXY"])
+
     def test_a_nested_host_launch_keeps_the_projects_browser_choice(self):
         """It starts on the same desktop, so the owner should not have to repeat the choice as a flag."""
         saved = Config()
@@ -306,24 +321,27 @@ class PersonalConfigTests(unittest.TestCase):
         personal_config.save(self.first, {"agents": {"proxy": {"enabled": False}}}, baseline=saved)
         seen = []
 
-        def transport(config, inherited):
-            seen.append(runtime.agent_proxy_environment(config, {}))
+        def transport(config, inherited, root):
+            seen.append(runtime.agent_proxy_environment(config, {}, root))
             raise AgentBoxError("stop before the provider")
 
-        def run():
+        def run(root):
             with patch.object(runtime, "provider_transport_environment", side_effect=transport), \
                     self.assertRaises(provider_runner.ProviderFailure):
-                provider_runner._run_once({"provider": "codex", "model": "fixture"}, "scout", self.first, "brief", timeout=1,
+                provider_runner._run_once({"provider": "codex", "model": "fixture", **api}, "scout", root, "brief", timeout=1,
                                           read_paths=(), diagnostics=None, on_completed=None, streams=None,
                                           on_sync_checkpoint=None, work_fds=(), repair=False)
 
-        run()
-        with self.session(runtime.launch_config()):
-            run()
-        os.chdir(self.second)
-        run()
-        self.assertEqual(seen[:2], [{}, {}])
-        self.assertIn("proxy.example", seen[2]["HTTPS_PROXY"])
+        # The task's checkout decides, also when the command starts in another one.
+        for directory, api, nested in itertools.product((self.first, self.second), ({}, {"api_provider": "named"}), (False, True)):
+            os.chdir(directory)
+            with self.subTest(directory=directory, api=api, nested=nested):
+                with self.session(runtime.launch_config()) if nested else contextlib.nullcontext():
+                    seen.clear()
+                    run(self.first)
+                    run(self.second)
+                    self.assertEqual(seen[0], {})
+                    self.assertIn("proxy.example", seen[1]["HTTPS_PROXY"])
 
     def test_a_nested_launch_sends_notifications_past_the_proxy_its_project_bypasses(self):
         """The session's own launch honored that choice, so the next one must not route them elsewhere."""
@@ -379,7 +397,7 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertEqual(os.environ["STAGE"], "first")
             self.assertEqual(again._project_base._personal["environment"], launched._project_base._personal["environment"])
             self.assertTrue(again._project_base._personal["silenced"])
-            os.environ["PATH"] = before["PATH"]  # The entry point runs Git before it can restore anything.
+            self.assertFalse(self.move(self.first / "src"), "a PATH without Git must not hide the project")
             self.assertTrue(self.move(self.second))
             there = runtime.launch_config()
             self.assertEqual(config_module.session_account(there).connection("vikunja").token, "token")
@@ -552,16 +570,28 @@ class PersonalConfigTests(unittest.TestCase):
             cli.config_command(["ai"])
         launch.assert_not_called()
 
-    def test_only_a_registered_task_worktree_shares_its_main_checkouts_settings(self):
-        """A checkout can write any .git pointer, so the pointer alone must not claim another project's grants."""
+    def test_every_worktree_of_a_repository_shares_its_settings_but_a_pointer_does_not(self):
+        """The owner sees one project; a directory whose .git file merely names it must not get its grants."""
         self.save(GRANTS)
-        with patch("agent_box.workflow_state.managed_main_checkout", return_value=self.first):
-            self.assertEqual(personal_config.project_root(self.second), self.first)
-        claimed = self.root / "claimed"
-        claimed.mkdir()
-        (claimed / ".git").write_text(f"gitdir: {self.first / '.git'}\n")
-        os.chdir(claimed)
-        self.assertFalse(effective_config().credentials.github.token)
+        git = ["git", "-c", "user.email=a@example.com", "-c", "user.name=a", "-C"]
+        subprocess.run([*git, str(self.first), "commit", "-q", "--allow-empty", "-m", "first"], check=True)
+        linked = self.root / "linked"
+        subprocess.run([*git, str(self.first), "worktree", "add", "-q", str(linked)], check=True)
+        (linked / "src").mkdir()
+        bare, checkouts = self.root / "bare.git", [self.root / "one", self.root / "two"]
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.first), str(bare)], check=True)
+        for checkout in checkouts:
+            subprocess.run([*git, str(bare), "worktree", "add", "-q", str(checkout)], check=True)
+        self.assertEqual({personal_config.project_root(checkout) for checkout in checkouts}, {bare})
+        for pointer, granted in ((None, True), (self.first / ".git", False), (self.first / ".git/worktrees/linked", False)):
+            with self.subTest(pointer=pointer):
+                directory = linked / "src"
+                if pointer:
+                    directory = self.root / f"claimed-{pointer.name}"
+                    directory.mkdir()
+                    (directory / ".git").write_text(f"gitdir: {pointer}\n")
+                os.chdir(directory)
+                self.assertEqual(effective_config().credentials.github.token, granted)
 
     def test_a_task_worktree_finds_its_settings_despite_an_inherited_git_directory(self):
         """Falling back to its own path would silently drop what the owner turned off."""
@@ -576,6 +606,37 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertEqual(personal_config.project_root(), self.first)
             # Both layers must describe one project, or their combination can be one that nobody chose.
             self.assertEqual(project_config.effective_path(), self.first / ".agent-box.json")
+
+    def test_a_redirected_command_takes_its_settings_with_its_binding(self):
+        """Tracker access that the owner gave one project must not open the board of another."""
+        from agent_box.tracker import cli as tracker_cli
+        saved = Config()
+        saved.tracker.connections["vikunja"] = TrackerConnection("http://tracker.local", "token")
+        save_config(saved)
+        self.save({"tracker": {"enabled": True}})
+        for root, project in ((self.first, "1"), (self.second, "2")):
+            project_config.save(root / ".agent-box.json", {"tracker": {
+                "provider": "vikunja", "project": project, "connections": {"vikunja": {"url": "http://tracker.local"}}}})
+        os.chdir(self.first)
+        self.assertEqual(tracker_cli.context()[1].project, "1")
+        self.save({"tracker": {"enabled": True}, "box": {"env": {"set": {"TOKEN": "first"}}}})
+        launched = runtime.launch_config()
+        with patch.dict(os.environ, {"GIT_DIR": str(self.second / ".git"), "GIT_WORK_TREE": str(self.second)}):
+            with self.assertRaisesRegex(AgentBoxError, "Tracker is disabled"):
+                tracker_cli.context()
+            # The other repository's tests must not run with this project's variables either.
+            with self.session(launched), patch.dict(os.environ, {"TOKEN": "first"}):
+                for arguments, restarted in (["config"], False), (["--", "workflow"], True):
+                    with patch.object(sys, "argv", ["agent-box", *arguments]):
+                        self.assertEqual(self.move(self.first), restarted)
+                self.assertNotIn("TOKEN", os.environ)
+
+    def test_an_empty_variable_reaches_a_box_opened_from_the_projects_session(self):
+        """Empty and absent differ to many programs, as GIT_PAGER does to Git."""
+        self.save({"box": {"env": {"set": {"GIT_PAGER": ""}, "forward": ["UNSET"]}}})
+        with self.session(runtime.launch_config()):
+            os.environ.update({"GIT_PAGER": "", "UNSET": ""})
+            self.assertEqual(runtime.user_env(runtime.launch_config()), ["--env=GIT_PAGER"])
 
     def test_a_nested_checkout_naming_its_parent_as_worktree_keeps_its_own_settings(self):
         """Its own box would otherwise receive what the owner granted the parent."""
@@ -770,7 +831,7 @@ class PersonalConfigTests(unittest.TestCase):
         saved.host.notifications.enabled = True
         keys = [*select("host"), "\n", *select("notifications", ("host",)), "g", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
         result, screen = self.edit(keys, {}, {}, config=saved)
-        self.assertIn("turning notifications on stays inherited", "\n".join(screen.drawn))
+        self.assertIn("Notifications follow the global setting", "\n".join(screen.drawn))
         self.assertFalse(result.personal.get("host", {}).get("notifications", {}).get("enabled"))
 
 
