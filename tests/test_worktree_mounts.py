@@ -55,7 +55,9 @@ class LinkedWorktreeMountTests(IsolatedRuntimeTest):
             with self.subTest(name=name):
                 main, common = self.repository(name, bare=bare)
                 worktree = self.worktree(main, self.root / location)
-                (worktree / "sub/.git").mkdir(parents=True)  # An interrupted init, which Git passes over.
+                for part in ("objects", "refs"):  # An interrupted init, which Git passes over.
+                    (worktree / "sub/.git" / part).mkdir(parents=True)
+                (worktree / "sub/.git/HEAD").touch()
                 for cwd in (worktree, worktree / "sub"):
                     self.assertEqual(self.binds(cwd), {worktree: False, common: False})
 
