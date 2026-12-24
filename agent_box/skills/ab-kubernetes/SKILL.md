@@ -12,6 +12,7 @@ Before the first command that changes anything, and again after switching kubeco
 - agent-box sets `KUBECONFIG` to one file with the context `agent-box` when the project has its own k3s cluster. You are its admin: deploy, experiment and break things freely. Its data survives restarts by default, so ask before you delete namespaces or volumes that you did not create.
 - Any other context is a real cluster, forwarded from the owner's `~/.kube`. Read freely. Change it only when the user asked for that change on that cluster, and name the cluster in your report.
 - Forwarded files are never merged. Pass `--kubeconfig ~/.kube/NAME`, plus `--context NAME` when the file has several. In a box every managed kubeconfig is read-only, so `kubectl config use-context` and `set-context` fail; pass `--context` and `-n` instead.
+- No `kubectl` or `helm` in the box: the tool group `kubernetes` is off, which k3s does not turn on. Ask the user to enable `box.tools.kubernetes` and rebuild the image.
 - No cluster and the task needs one: ask the user to turn on `box.k3s.enabled` for the project or launch with `--k3s`. Do not start k3s, kind or minikube yourself.
 
 ## Get a locally built image into the project cluster
@@ -19,7 +20,7 @@ Before the first command that changes anything, and again after switching kubeco
 The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one. This needs Podman (tool group `podman`):
 
 ```bash
-command -v podman && : "${KUBECONFIG:?no project cluster}"
+command -v podman && : "${KUBECONFIG:?no project cluster}" &&
 kubectl --context agent-box apply -f - <<'Y'
 apiVersion: v1
 kind: Pod
@@ -33,7 +34,7 @@ spec:
     volumeMounts: [{name: node, mountPath: /node}]
   volumes: [{name: node, hostPath: {path: /}}]
 Y
-kubectl --context agent-box -n kube-system wait --for=condition=Ready pod/image-loader --timeout=90s
+kubectl --context agent-box -n kube-system wait --for=condition=Ready pod/image-loader --timeout=90s &&
 podman save localhost/app:dev | kubectl --context agent-box -n kube-system exec -i image-loader -- chroot /node /bin/ctr -n k8s.io images import -
 ```
 
