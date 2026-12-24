@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime
+from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime, workflow_state
 from agent_box.config import Config, TrackerConnection, effective_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -212,7 +212,7 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertFalse(builtin_environment(os.environ).keys() & {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"})
 
     def test_workflow_storage_of_one_project_never_reaches_the_next_project(self):
-        """Codex exports a path that the project's variables can move, so no setting names it."""
+        """The next project's directories count only while no earlier launch named the path for it."""
         saved = Config()
         saved.workflow.enabled = saved.tracker.enabled = True
         bind_checkout(self.first)
@@ -236,37 +236,29 @@ class PersonalConfigTests(unittest.TestCase):
                         patch.object(runtime, "prepare_repository_guidance"), \
                         patch.object(runtime.subprocess, "call", return_value=0) as call:
                     self.assertEqual(runtime.host_main("codex", []), 0)
-                os.environ.update(call.call_args.kwargs["env"])
-                self.assertEqual(os.environ["AGENT_BOX_WORKFLOW_STATE"].startswith(chosen),
-                                 bool(assigned) and (kept is None or "AGENT_BOX_WORKFLOW_STATE" in assigned))
+                exported = call.call_args.kwargs["env"]
+                self.assertTrue(exported[workflow_state.HANDOFF_DIR_ENV])
+                os.environ.update(exported)
+                self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"),
+                                 assigned.get("AGENT_BOX_WORKFLOW_STATE", kept))
                 self.move(self.second)
                 self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), kept)
 
     def test_a_replaced_place_stays_out_of_a_box_and_returns_on_the_host(self):
         """A box cannot open another project, so the value it replaced would only be exposed there."""
         saved = Config()
-        saved.box.env.set = {"MODEL_PATH": "/private/model"}
+        saved.box.env.set = {"MODEL_PATH": "/private/model", "AGENT_BOX_WORKFLOW_STATE": "/private/workflow"}
         save_config(saved)
         self.save({"box": {"env": {"set": {"MODEL_PATH": "/first/fixture"}}}})
         launched = runtime.launch_config()
+        personal_config.record_environment(launched, ("AGENT_BOX_WORKFLOW_STATE",))  # As Antigravity does.
         with self.session(launched, container=True):
             self.assertNotIn("/private/model", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
         with self.session(launched):
-            os.environ["MODEL_PATH"] = "/first/fixture"
+            os.environ.update({"MODEL_PATH": "/first/fixture", "AGENT_BOX_WORKFLOW_STATE": "/profile/workflow"})
             self.assertTrue(self.move(self.second))
             self.assertEqual(os.environ["MODEL_PATH"], "/private/model")
-
-    def test_an_exported_workflow_path_alone_does_not_make_a_session_change_its_settings(self):
-        """Two projects without personal settings share the session, whatever was saved since."""
-        os.environ.pop("AGENT_BOX_WORKFLOW_STATE", None)
-        config = runtime.launch_config()
-        personal_config.record_environment(config, ("AGENT_BOX_WORKFLOW_STATE",))
-        with self.session(config):
-            os.environ["AGENT_BOX_WORKFLOW_STATE"] = "/default/workflow"
-            self.assertFalse(self.move(self.second))
-            personal_config.save(self.second, {"workflow": {"parallel_tasks": 2}}, baseline=Config())
-            self.assertTrue(self.move(self.second))
-            self.assertNotIn("AGENT_BOX_WORKFLOW_STATE", os.environ)
+            self.assertEqual(os.environ["AGENT_BOX_WORKFLOW_STATE"], "/private/workflow")
 
     def test_the_login_of_one_projects_cluster_never_reaches_the_next_project(self):
         """The launch adds it by itself, so no setting names it; the shell's own choice must come back."""

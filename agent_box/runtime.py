@@ -6475,7 +6475,10 @@ def _host_main(
             env = agy.native_environment(env)
             if not nested and config.agents.agy.workflow_permissions and agy.interactive(rest, batch=True):
                 # Match the workflow directory allowed by the host profile.
-                env["AGENT_BOX_WORKFLOW_STATE"] = str(WORKFLOW_STATE)
+                if state_roots(env)[2] != WORKFLOW_STATE:
+                    from .personal_config import record_environment
+                    record_environment(config, ("AGENT_BOX_WORKFLOW_STATE",))
+                    env["AGENT_BOX_WORKFLOW_STATE"] = str(WORKFLOW_STATE)
         if "PATH" in config.box.env.set:
             env["PATH"] = coordinator_path(env)
         if bundled_agy and config.box.links.enabled:
@@ -6513,13 +6516,9 @@ def _host_main(
         for name in SESSION_ENV:
             env.pop(name, None)
         env.update(proxy)
-        from .personal_config import record_environment
         if reservation:
+            from .personal_config import record_environment
             record_environment(config, (host_k3s.ENV, host_k3s.CHILD_ENV, *(["KUBECONFIG"] if config.box.k3s.enabled else [])))
-        if agent in {"codex", "agy"} and not (config.box.env.set.get("AGENT_BOX_WORKFLOW_STATE")
-                                              or os.environ.get("AGENT_BOX_WORKFLOW_STATE")):
-            # Exported by this launch, not chosen by the owner: it would win over the next project's directories.
-            record_environment(config, ("AGENT_BOX_WORKFLOW_STATE",))
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(
             config, container=False, freehand_connection=freehand_connection,
@@ -6604,11 +6603,15 @@ def _host_main(
         roots = []
         if agent == "codex":
             _, local, state = state_roots(env)
+            # On the host, commands derive the same directory themselves. Exporting it would
+            # look like the owner's choice and win over the directories of the next project.
+            exported = bool(env.get("AGENT_BOX_WORKFLOW_STATE")) or inside_box() or not state.is_absolute()
             state = workspace.cwd / state
             roots = codex_workflow_storage(config, rest, workspace.cwd, state,
                                            default_state=workspace.cwd / local / "workflow", environ=env)
             if roots and not remote:
-                env["AGENT_BOX_WORKFLOW_STATE"] = str(state.resolve())
+                if exported:
+                    env["AGENT_BOX_WORKFLOW_STATE"] = str(state.resolve())
                 env[workflow_state.HANDOFF_DIR_ENV] = str(roots[0])
                 command[1:1] = [arg for path in roots for arg in ("--add-dir", str(path))]
         desktop_created = desktop_launch(config, agent, rest)

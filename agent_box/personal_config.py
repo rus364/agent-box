@@ -303,9 +303,7 @@ def _left(opened, root):
     """Whether ``root`` is another project than the host session's, and either has personal settings."""
     if opened is not None and set(_names(root)) & set(opened["projects"]):
         return False
-    # Every Codex launch exports this path, so it does not show that the project has settings of its own.
-    if opened is not None and (set(opened["environment"]) - {"AGENT_BOX_WORKFLOW_STATE"}
-                               or any(opened[key] for key in ("settings", "silenced", "proxy"))):
+    if opened is not None and any(opened[key] for key in ("settings", "environment", "silenced", "proxy")):
         return True
     return _present(file_for(root))
 
@@ -379,11 +377,12 @@ def reopened(base, launch, root=None):
 
 def record_environment(config, names):
     """Variables a launch adds by itself, such as its cluster's login, must not outlive the project either."""
-    if personal := getattr(getattr(config, "_project_base", config), "_personal", None):
+    base = getattr(config, "_project_base", config)
+    if personal := getattr(base, "_personal", None):
         added = set(names) - set(personal["environment"])
         personal["environment"] = sorted({*personal["environment"], *added})
-        personal["restore"].update({name: os.environ[name] for name in added & os.environ.keys()
-                                    if _LOCATION.fullmatch(name)})
+        personal["restore"].update({name: value for name in added if _LOCATION.fullmatch(name) and
+                                    (value := base.box.env.set.get(name, os.environ.get(name))) is not None})
 
 
 def silence(config):
