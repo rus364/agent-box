@@ -812,18 +812,29 @@ class TelegramControlTests(unittest.TestCase):
                     deliver.assert_called_once_with(self.one, "follow-up", self.one.generation)
 
     def test_a_freehand_reply_survives_the_end_of_its_own_turn(self):
-        """Freehand reports no start, so a picture of the next turn looks like the previous report."""
+        """No start event tells a working picture from the previous report. Only the picture outlives that turn."""
         self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
-        self.advance("finished")
-        generation = self.one.generation
-        report = control.Receipt(self.one, generation)
-        picture = replace(report, pictured_turn=(generation, 0))
-        reopened = replace(report, pictured_turn=(generation + 1, 0))
-        for valid in (True, False):
-            self.advance("finished")
-            self.assertEqual(picture.current_text(), valid)
-            self.assertFalse(report.current_text())
-            self.assertFalse(reopened.current_text())
+        screen = self.screen(cursor_y="2", cursor_x="2", pane_width="80", pane_height="5")
+        rule = "─" * 76
+        idle = f"\n{rule}\n› Ask anything · / commands · @ files\n{rule}\n  gpt-6-luna · low   ? for shortcuts".encode()
+        busy = (f" ● Running…  4s\n{rule}\n› Write to the model; it reads this before its next step\n{rule}\n"
+                "  gpt-6-luna · low   enter queues a message").encode()
+        for frame, outlives in ((busy, True), (idle, False)):
+            with self.subTest(outlives=outlives), mock.patch.object(self.bot, "deliver_text", return_value="") as deliver:
+                self.completion()
+                with mock.patch.object(control, "capture", return_value=(screen, frame)):
+                    self.press("screen", 11)
+                self.api.return_value = {"result": {"message_id": 72}}
+                self.advance("finished")
+                self.handle("about the previous report", reply=11)
+                deliver.assert_not_called()
+                self.handle("follow-up", reply=71)
+                self.assertEqual(deliver.called, outlives)
+                deliver.reset_mock()
+                self.advance("finished")
+                self.handle("too late", reply=71)
+                deliver.assert_not_called()
+                self.api.return_value = {"result": {"message_id": 71}}
 
     def test_escape_on_an_idle_freehand_picture_spares_a_turn_started_later(self):
         """No start event tells the turns apart, so only a picture of a running turn may skip the frame check."""
