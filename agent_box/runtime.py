@@ -379,14 +379,19 @@ def runtime_config_base() -> Config:
     return load_config()
 
 
+def saved_host_settings(config: Config) -> Config:
+    """What a host session's snapshot omits, read live except for the proxy choice its project made."""
+    from .project_config import merge
+    personal = getattr(getattr(config, "_project_base", config), "_personal", None)
+    chosen = {"agents": {"proxy": personal["proxy"] if personal else {}}}
+    return Config.from_dict(merge(load_config().to_dict(), chosen))
+
+
 def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dict[str, str]:
     # A host session's snapshot omits proxy settings. Its next launch can
     # read the live global choice; a workspace only has the launch handoff.
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
-        from .project_config import merge
-        personal = getattr(getattr(config, "_project_base", config), "_personal", None)
-        chosen = {"agents": {"proxy": personal["proxy"] if personal else {}}}
-        return Config.from_dict(merge(load_config().to_dict(), chosen)).agents.proxy.environment()
+        return saved_host_settings(config).agents.proxy.environment()
     return config.agents.proxy.environment(inherited)
 
 
@@ -4112,7 +4117,7 @@ def session_notifications(config, agent, rest, *, host_env=None):
         return None, ""
     # Rendered settings omit host notification and agent proxy settings.
     if env.get("AGENT_BOX_RUNTIME_CONFIG"):
-        config = load_config()
+        config = saved_host_settings(config)
     settings = config.host.notifications
     credentials = notify_module.configured_credentials(settings)
     if credentials and interactive_terminal(agent, rest) and (user := settings.control_user):

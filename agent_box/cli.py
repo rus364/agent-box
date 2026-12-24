@@ -1309,7 +1309,10 @@ def main() -> None:
         notify_command(sys.argv[2:])
         return
     from . import launch_options, mcode, personal_config
-    personal_config.leave_session()
+    try:
+        personal_config.leave_session()
+    except AgentBoxError as exc:
+        die(str(exc))
     mcode.restore_account(os.environ)
     try:
         options, args = launch_options.parse(sys.argv[1:])

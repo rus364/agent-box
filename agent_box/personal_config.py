@@ -50,7 +50,7 @@ _HOST_ONLY = (("host",), ("agents", "proxy"), ("box", "env", "set"))
 
 
 #: Variables that name places, such as PATH, HOME or XDG_CONFIG_HOME.
-_LOCATION = re.compile(r"(?:.*_)?(?:PATH|HOME|DIR)")
+_LOCATION = re.compile(r".*(?:PATH|HOME|DIR)")
 
 
 def personal_field(path):
@@ -283,6 +283,7 @@ def leave_session():
     Undoing it later cannot work: paths and proxy logins are read before the
     new project's settings, and its own session would record the old values.
     """
+    from .external_launch import builtin_environment
     from .runtime import inside_box
 
     if not (snapshot_file := os.environ.get("AGENT_BOX_RUNTIME_CONFIG")) or inside_box():
@@ -294,7 +295,8 @@ def leave_session():
             return
     except (AgentBoxError, OSError, ValueError, AttributeError):
         return  # Loading the configuration reports it.
-    environment = dict(os.environ)
+    # An external API session keeps the variables it replaced in a file, which would bring them back later.
+    environment = builtin_environment(os.environ)
     if environment.pop(AGENT_PROXY_ACTIVE, None) == "1":
         for name in AGENT_PROXY_VARIABLES:
             environment.pop(name, None)

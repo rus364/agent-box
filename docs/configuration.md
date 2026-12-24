@@ -456,7 +456,12 @@ network, variables and credentials given to it. A session never stores
 gets the project's variables from that session's own environment, but not the
 global ones. As with the global values, such a launch does not carry `host`
 settings such as the personal browser. Pass `--env` or `--personal-browser`, or
-use a new terminal.
+use a new terminal. The session keeps its project's proxy choice, but
+`config describe` shows the proxy there as `host-only`.
+
+Variables also reach the agent-box commands that an agent runs. A project that
+sets `XDG_CONFIG_HOME` or a `PATH` without Git changes where those commands look
+for your global settings and programs.
 
 ## Session tracker override
 

@@ -194,6 +194,31 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertFalse(any("proxy.example" in value for value in os.environ.values()))
             self.assertEqual(runtime.agent_proxy_environment(runtime.launch_config(), {}), {})
 
+    def test_an_external_api_session_cannot_bring_back_the_first_projects_key(self):
+        """Such a session keeps the variables it replaced in a file for the agents it starts."""
+        from agent_box.external_launch import BASELINE_ENV, builtin_environment
+        self.save({"box": {"env": {"set": {"ANTHROPIC_API_KEY": "first-key"}}}})
+        baseline = self.root / "baseline.json"
+        baseline.write_text(json.dumps({"ANTHROPIC_API_KEY": "first-key", "ANTHROPIC_BASE_URL": None}))
+        with self.session(runtime.launch_config()):
+            os.environ.update({BASELINE_ENV: str(baseline), "ANTHROPIC_BASE_URL": "https://external.example"})
+            self.assertFalse(self.move(self.first / "src"))
+            self.assertTrue(self.move(self.second))
+            self.assertFalse(builtin_environment(os.environ).keys() & {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"})
+
+    def test_a_nested_launch_sends_notifications_past_the_proxy_its_project_bypasses(self):
+        """The session's own launch honored that choice, so the next one must not route them elsewhere."""
+        saved = Config()
+        saved.agents.proxy.enabled, saved.agents.proxy.url = True, "http://proxy.example:8080"
+        saved.host.notifications.enabled = True
+        saved.host.notifications.telegram_token, saved.host.notifications.telegram_chat_id = "token", "1"
+        save_config(saved)
+        personal_config.save(self.first, {"agents": {"proxy": {"no_proxy": "api.telegram.org"}}}, baseline=saved)
+        with self.session(runtime.launch_config()), patch.object(runtime, "notification_invocation", return_value=True):
+            self.assertEqual(runtime.session_notifications(runtime.launch_config(), "codex", [])[1], "")
+            os.chdir(self.second)
+            self.assertIn("proxy.example", runtime.session_notifications(runtime.launch_config(), "codex", [])[1])
+
     def test_a_command_in_another_project_restarts_before_it_reads_any_settings(self):
         """In a process that already resolved its paths, the first project's variables would choose the second's settings."""
         home = self.root / "xdg"
@@ -221,12 +246,14 @@ class PersonalConfigTests(unittest.TestCase):
         personal_config.save(self.first, {
             "tracker": {"enabled": False}, "host": {"notifications": {"enabled": False}},
             "box": {"network": {"ports": ["0.0.0.0:8080:80"]},
-                    "env": {"set": {"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first"}}}}, baseline=saved)
-        before = {name: os.environ[name] for name in ("PATH", "XDG_CONFIG_HOME")}
+                    "env": {"set": {"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first"}}}}, baseline=saved)
+        os.environ["TMPDIR"] = "/before"
+        before = {name: os.environ[name] for name in ("PATH", "XDG_CONFIG_HOME", "TMPDIR")}
         launched = runtime.launch_config(LaunchOptions(overrides={"api-keys": True}))
         self.assertEqual(launched.box.network.ports, ["0.0.0.0:8080:80"])
         with self.session(launched):
-            os.environ.update({"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "AGENT_BOX_NOTIFY_OFF": "1"})
+            os.environ.update({"STAGE": "first", "PATH": "/first", "XDG_CONFIG_HOME": "/first", "TMPDIR": "/first",
+                               "AGENT_BOX_NOTIFY_OFF": "1"})
             self.assertFalse(self.move(self.first))
             again = runtime.launch_config()
             self.assertEqual((again.tracker.enabled, again._launch["notify"]), (False, False))
