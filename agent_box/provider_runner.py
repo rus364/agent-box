@@ -1296,7 +1296,8 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
         scope_failed |= not read_only
     if issues:
         counters.update(scope_failed=scope_failed, **issues)
-        if active and not scope_failed:
+        # Codex can finish its turn without reporting how a read ended. The answer is still whole.
+        if active and not scope_failed and event.get("type") != "turn.completed":
             counters["incomplete_read"] = True
     return counters
 
