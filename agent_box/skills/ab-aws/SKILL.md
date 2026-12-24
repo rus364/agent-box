@@ -23,7 +23,7 @@ description: Use AWS CLI v2 from agent-box with the forwarded profiles. Use for 
 
 ## IAM mistakes to avoid
 
-- Validate each policy you write: `aws accessanalyzer validate-policy --profile NAME --policy-type IDENTITY_POLICY --policy-document file://policy.json`. Say so if you could not run it.
+- Validate each policy you write: `aws accessanalyzer validate-policy --profile NAME --policy-type IDENTITY_POLICY --policy-document file://policy.json`. For a bucket, key or role trust policy use `RESOURCE_POLICY`; a trust policy also takes `--validate-policy-resource-type AWS::IAM::AssumeRolePolicyDocument`. Say so if you could not run it.
 - `iam:PassRole` on `"*"` together with rights to create compute is privilege escalation. Name the role ARNs.
 - `ForAllValues` is true when the key is missing. Add a `Null` condition on the same key.
 - A service role's trust policy needs `aws:SourceAccount` or `aws:SourceArn` against confused-deputy access.

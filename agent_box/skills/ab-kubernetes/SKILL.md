@@ -7,7 +7,7 @@ description: Work with Kubernetes and Helm from agent-box, including the project
 
 ## Know which cluster you are on
 
-Before the first command that changes anything, and again after switching kubeconfig or context, run `kubectl config current-context` and `kubectl cluster-info`.
+Before the first command that changes anything, and again after switching kubeconfig or context, run `kubectl config current-context` and `kubectl cluster-info` with the same `--kubeconfig` and `--context` as that command: without them you check the default cluster, not the one you are about to change.
 
 - agent-box sets `KUBECONFIG` to one file with the context `agent-box` when the project has its own k3s cluster. You are its admin: deploy, experiment and break things freely. Its data survives restarts by default, so ask before you delete namespaces or volumes that you did not create.
 - Any other context is a real cluster, forwarded from the owner's `~/.kube`. Read freely. Change it only when the user asked for that change on that cluster, and name the cluster in your report.
@@ -17,7 +17,7 @@ Before the first command that changes anything, and again after switching kubeco
 
 ## Get a locally built image into the project cluster
 
-The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one. This needs Podman (tool group `podman`):
+The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one: if `KUBECONFIG` was set by hand or came from the user's shell, the context name `agent-box` proves nothing, so stop and ask. This needs Podman (tool group `podman`):
 
 ```bash
 command -v podman && : "${KUBECONFIG:?no project cluster}" &&

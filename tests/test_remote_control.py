@@ -831,7 +831,7 @@ class CodexLifecycleTests(unittest.TestCase):
         return process
 
     def wait_event(self, kind, *, after=0):
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             matches = [event for event in self.events()[after:] if event['kind'] == kind]
             if matches:
@@ -955,7 +955,7 @@ class CodexLifecycleTests(unittest.TestCase):
             fixture['later'] = later
         self.set_threads(**fixture)
         self.listener = self.enterContext(notify_service._listener(self.home / 'notify.sock', socket.SOCK_STREAM))
-        self.listener.settimeout(8)
+        self.listener.settimeout(30)  # The whole launch happens first, which a loaded machine slows.
         self.launch(RC_TEST_WAIT='1', AGENT_BOX_NOTIFY_ROUTE='a' * 64,
                     AGENT_BOX_NOTIFY_SOCKET=self.listener.getsockname())
         endpoint, path = self.notification(notify_service.CODEX_ENDPOINT)

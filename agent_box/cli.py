@@ -996,7 +996,7 @@ def _save_personal(root, before: dict, after: dict, **layers) -> None:
     from . import personal_config, upgrades
     personal_config.save(root, after, **layers)
     print(f"Saved your settings for {root}: {personal_config.file_for(root)}. New launches use them.")
-    if any(before.get(name, {}).get("enabled") != after.get(name, {}).get("enabled") for name in ("tracker", "workflow")):
+    if personal_config.shared_switches(before) != personal_config.shared_switches(after):
         # Their skills and agent profiles are installed on the host, not at launch.
         for line in upgrades.reconcile(force=True):
             print(line)

@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime, workflow_state
+from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime, upgrades, workflow_state
 from agent_box.config import Config, TrackerConnection, effective_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -640,6 +640,16 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertEqual(applied(), {"ab-kubernetes"})
             saved.host.tool_skills = False
             self.assertEqual(applied(), set())
+
+    def test_saving_a_tool_installs_its_skill_at_once(self):
+        """Launches do not install skills, so a saved choice would otherwise wait for an unrelated `config apply`."""
+        with patch.object(upgrades, "reconcile", return_value=[]) as reconcile:
+            for change, installs in (("box.tools.aws=true", True), ("box.audio=true", False), ("box.k3s.enabled=true", True),
+                                     ("box.k3s.enabled=true", False), ("box.tools.aws=false", True)):
+                with self.subTest(change=change):
+                    reconcile.reset_mock()
+                    self.run_set("--personal", change)
+                    self.assertEqual(reconcile.called, installs)
 
     def test_config_ai_checks_the_agent_it_will_start(self):
         """Freehand cannot run the setup skill, whichever layer selected it."""
