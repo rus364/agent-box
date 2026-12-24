@@ -313,7 +313,7 @@ def version_status(text: str) -> str:
     if len(parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]{0,8}", part) for part in parts):
         return "malformed"
     version = tuple(map(int, parts))
-    return "too_old" if version < MIN_VERSION else "supported"
+    return "too_old" if version < MIN_VERSION else "compatible"
 
 
 def version_error(problem, *, workspace):

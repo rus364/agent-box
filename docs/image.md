@@ -79,7 +79,7 @@ The build pins `@minimax-ai/code@0.8.9`, verifies the tarball SHA-512,
 installs the CLI and native SQLite dependency in a root-owned prefix and
 checks the exact installed version. Workspace admission and `agent-box doctor`
 accept [MiniMax Code 0.8.8 or newer](integrations/minimax.md#managed-workflow-roles).
-A newer version requires no rebuild. Running boxes keep their original
+Updating the host CLI requires no rebuild. Running boxes keep their original
 launcher. To pick up a new version rule, save active sessions, run
 `agent-box stop` and relaunch.
 
