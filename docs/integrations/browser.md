@@ -277,7 +277,7 @@ Turn on **Connect without confirmation** under **Host → Personal browser** in
 to override it for one project. The checkbox starts off. It applies to new
 sessions in both launch modes and requires no additional setup. Use **Profiles**
 in the same menu to narrow the selection. Profiles whose directory cannot be
-resolved still ask for consent.
+resolved still ask for consent, and that page waits until you answer.
 
 ```bash
 agent-box config set --global host.personal_browser.auto_connect=true
@@ -297,7 +297,7 @@ so the extension can create its token. The browser receives the token in the
 extension URL on its command line, as in the upstream flow.
 
 The local storage format belongs to the browser. If agent-box cannot read the
-token, the usual consent page opens with Playwright's 30-second connection
+token, the usual consent page opens with a 45-second connection
 deadline. If the call fails, approve the page if one is asking in that profile,
 check that the extension is enabled and up to date, and repeat the call. If you just rotated
 the token, wait a minute before repeating the call so the browser can save it.

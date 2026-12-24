@@ -8,7 +8,7 @@
   sessions can act in without a click. agent-box reads only the Playwright
   extension's token from local storage on the host and never saves it. The
   browser receives the token on its command line. If the token cannot be read,
-  the consent page opens with Playwright's 30-second deadline. After rotating a
+  the consent page opens with a 45-second deadline. After rotating a
   token, allow about a minute for agent-box to see the new one. Turn off the
   checkbox for new sessions and disconnect current clients.
   [Setup, limits and revocation](docs/integrations/browser.md#connect-without-confirmation)

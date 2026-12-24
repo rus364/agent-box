@@ -118,7 +118,7 @@ HELP = {
         "Any session with personal browser access can act in the chosen signed-in profiles without a click. No extra setup.\n\n"
         "agent-box reads only the Playwright extension's token from the profile's local storage on the host and never saves it. "
         "The browser receives it on its command line. Unknown profile directories still ask for consent. If the token cannot be "
-        "read, approve the consent page before the call's 30-second deadline.\n\n"
+        "read, approve the consent page before the call's 45-second deadline.\n\n"
         "Turn this off for new sessions and disconnect current clients on the extension's Manage clients page. Rotate token ends access "
         "with other copies of the token. agent-box picks up the new token, but may take about a minute to see it."
     ),

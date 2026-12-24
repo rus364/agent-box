@@ -201,6 +201,7 @@ class PersonalBrowserTests(unittest.TestCase):
                     self.assertEqual(personal_browser.TOKEN_ARGUMENT in argv, enabled)
                     # Without the checkbox a person approves, and may take longer than the server's default deadline.
                     self.assertEqual(personal_browser.CONSENT_ARGUMENT in argv, not enabled)
+                    self.assertEqual(personal_browser.CONNECT_ARGUMENT in argv, enabled)
                     extra = {"token": personal_browser.TOKEN_PLACEHOLDER} if enabled else {}
                     for sequence, token in enumerate(("A" * 43, "B" * 43), 1):
                         token_log(Path(profile["directory"]), token, sequence=sequence)
@@ -246,6 +247,42 @@ class PersonalBrowserTests(unittest.TestCase):
                     self.assertEqual(urls[0], personal_browser.MANAGE_URL)
                     expected = consent_url(token=token) if created else consent_url()
                     self.assertEqual(urls[1:], [expected, expected])
+
+    def test_the_browser_opens_the_data_root_the_token_came_from(self):
+        """A session's CHROME_USER_DATA_DIR must not deliver one profile's token to a namesake elsewhere."""
+        with tempfile.TemporaryDirectory() as temporary:
+            chosen, other = Path(temporary) / "chosen", Path(temporary) / "other"
+            profile = {**opening("/usr/bin/google-chrome"), "directory": str(chosen / "Default")}
+            for session in (other, chosen):
+                with (self.subTest(session=session.name), patch.dict(os.environ, CHROME_USER_DATA_DIR=str(session)),
+                      patch.object(personal_browser.subprocess, "Popen") as popen):
+                    personal_browser.launch_browser(profile, "url")
+                    env = popen.call_args.kwargs["env"] or os.environ
+                    self.assertEqual(env["CHROME_USER_DATA_DIR"], str(chosen))
+
+    def test_a_management_page_that_failed_to_open_is_tried_again(self):
+        """One failed launch must not leave a fresh profile asking for consent until the session ends."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, opened, failures = Path(temporary), threading.Event(), [OSError("busy")]
+            profile = {**opening("/browser"), "directory": str(root), "auto_connect": True}
+
+            def open_page(argv, **_kwargs):
+                if argv[-1] != personal_browser.MANAGE_URL:
+                    opened.set()
+                elif failures:
+                    raise failures.pop()
+
+            with (patch.object(personal_browser, "loaded", return_value=True),
+                  patch.object(personal_browser, "STATE_ROOT", root),
+                  patch.object(personal_browser, "TOKEN_POLL_TIMEOUT", 0), patch.object(personal_browser, "TOKEN_RETRY_TIMEOUT", 0),
+                  patch.object(personal_browser.subprocess, "Popen", side_effect=open_page) as popen,
+                  personal_browser.opener(["podman", "run", "image"], profile)):
+                for _ in range(3):
+                    opened.clear()
+                    request_opener(root, consent_url(token=personal_browser.TOKEN_PLACEHOLDER))
+                    self.assertTrue(opened.wait(2))
+                urls = [call.args[0][-1] for call in popen.call_args_list]
+                self.assertEqual(urls.count(personal_browser.MANAGE_URL), 2)
 
     def test_a_read_during_a_browser_write_is_repeated_without_opening_a_page(self):
         """A busy signed-in browser must not get a stray tab or a consent page because one scan was inconclusive."""

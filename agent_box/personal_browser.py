@@ -27,14 +27,15 @@ OPENER_SHUTDOWN_TIMEOUT = 3
 TOKEN_ENV = "PLAYWRIGHT_MCP_EXTENSION_TOKEN"
 TOKEN_PLACEHOLDER = "agent-box-host-token-placeholder"
 TOKEN_ARGUMENT = f"--env={TOKEN_ENV}={TOKEN_PLACEHOLDER}"
-# The server's 30 s deadline is for automatic connection; a person may approve the consent page later.
+# Leaves time to load a closed profile, wait for a new token and still approve the consent page.
+CONNECT_TIMEOUT = 45
+CONNECT_ARGUMENT = f"--env=PLAYWRIGHT_MCP_CDP_TIMEOUT={CONNECT_TIMEOUT * 1000}"
+# Without a token a person approves the consent page, whenever they get to it.
 CONSENT_ARGUMENT = "--env=PLAYWRIGHT_MCP_CDP_TIMEOUT=0"
-TOKEN_POLL_TIMEOUT = 12
+TOKEN_POLL_TIMEOUT = 10
 # A browser writing to its storage during the scan makes one read inconclusive.
 TOKEN_RETRY_TIMEOUT = 1.5
-# Leave the browser time to open the page before the pinned server's 30 s deadline.
-TOKEN_OPEN_BUDGET = 28
-TOKEN_TIMEOUT = "Playwright extension did not connect within 30s after opening the connect page."
+TOKEN_TIMEOUT = f"Playwright extension did not connect within {CONNECT_TIMEOUT}s after opening the connect page."
 
 # The pinned MCP runtime invokes this as its browser executable. Only the
 # connection URL crosses the socket; the host alone selects browser and profile.
@@ -113,7 +114,7 @@ def explain_timeout(message, ident, label):
         if isinstance(value, str) and TOKEN_TIMEOUT in value:
             # The rest is advice about options the agent cannot set, followed by a call log.
             entry[key] = value[:value.index(TOKEN_TIMEOUT)] + (
-                f"The Playwright extension in profile {label} ({ident}) did not connect within 30s. Approve the "
+                f"The Playwright extension in profile {label} ({ident}) did not connect within {CONNECT_TIMEOUT}s. Approve the "
                 "consent page if it is asking in that profile and check that the extension is enabled and up to date. "
                 "If its token was rotated within the last minute, wait a minute. Then repeat the call.")
             changed = True
@@ -404,7 +405,11 @@ def loaded(directory):
 
 
 def launch_browser(profile, *args):
-    subprocess.Popen([*profile["argv"], *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    env, root = None, Path(profile["directory"]).parent
+    # A session's own environment can move the browser's data away from the profile chosen at launch.
+    if profile["directory"] and browser_user_data_dir(profile["argv"][0]) != root:
+        env = {**os.environ, "CHROME_USER_DATA_DIR": str(root)}
+    subprocess.Popen([*profile["argv"], *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -472,7 +477,8 @@ def opener(argv, profile):
         stopped = threading.Event()
         tried_manage = False
 
-        def wait_token(deadline):
+        def wait_token(timeout):
+            deadline = time.monotonic() + timeout
             while (token := read_token(profile["directory"])) is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or stopped.wait(min(.25, remaining)):
@@ -481,16 +487,15 @@ def opener(argv, profile):
 
         def connect(url, use_token):
             nonlocal tried_manage
-            deadline = time.monotonic() + TOKEN_OPEN_BUDGET
             open_profile(profile, stopped)
             if use_token:
-                token = wait_token(min(deadline, time.monotonic() + TOKEN_RETRY_TIMEOUT))
+                token = wait_token(TOKEN_RETRY_TIMEOUT)
                 if token is None and not tried_manage and not stopped.is_set():
-                    tried_manage = True
                     # The consent page can still work if the management page failed to open.
                     with suppress(OSError):
                         launch_browser(profile, MANAGE_URL)
-                        token = wait_token(min(deadline, time.monotonic() + TOKEN_POLL_TIMEOUT))
+                        tried_manage = True
+                        token = wait_token(TOKEN_POLL_TIMEOUT)
                 if token is not None:
                     url += "&" + urlencode({"token": token})
             if not stopped.is_set():
@@ -525,7 +530,8 @@ def opener(argv, profile):
         thread.start()
         # This directory is never mounted into the agent workspace.
         index = argv.index("run") + 1
-        actual = [*argv[:index], TOKEN_ARGUMENT if auto_connect else CONSENT_ARGUMENT, "--mount",
+        policy = [TOKEN_ARGUMENT, CONNECT_ARGUMENT] if auto_connect else [CONSENT_ARGUMENT]
+        actual = [*argv[:index], *policy, "--mount",
                   f"type=bind,src={directory},dst=/agent-box-opener,ro=true", *argv[index:]]
         try:
             yield actual
