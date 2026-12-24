@@ -174,7 +174,7 @@ def browser_tools(argv, client, started=lambda _process: None):
 def relay(argv, desktop, source, sink):
     """One connection over several profiles, each with its own container and opener."""
     profiles = {profile["id"]: profile for profile in desktop["profiles"]}
-    asked = set()
+    asked, left = set(), []
 
     def start(ident):
         personal_browser.require_extension(profiles[ident], asked)
@@ -187,14 +187,21 @@ def relay(argv, desktop, source, sink):
             try:
                 remove_container(own)
             except subprocess.TimeoutExpired:
-                # The next call must still get a connection; stopping the session removes what is left.
-                print("agent-box: a personal browser container could not be removed in time", file=sys.stderr)
+                # The next call must still get a connection; the session's end tries again.
+                left.append(own)
 
         try:
             return subprocess.Popen(create_container(actual), stdin=subprocess.PIPE, stdout=subprocess.PIPE), release
         except BaseException:
             release()
             raise
+
+    def finished():
+        for own in left:
+            try:
+                remove_container(own)
+            except subprocess.TimeoutExpired:
+                print("agent-box: a personal browser container could not be removed in time", file=sys.stderr)
 
     def tools(client):
         def started(process):
@@ -207,6 +214,7 @@ def relay(argv, desktop, source, sink):
     session = browser_profiles.Relay(source, sink, [(ident, profile["label"]) for ident, profile in profiles.items()],
                                   start, tools, desktop["note"],
                                      lambda ident: personal_browser.NOT_READY.get(personal_browser.readiness(profiles[ident])))
+    session.finished = finished
     return session
 
 

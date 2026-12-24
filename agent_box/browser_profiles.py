@@ -32,7 +32,7 @@ class Profile:
     def __init__(self, relay, ident, label, start):
         self.relay, self.ident, self.label, self.start = relay, ident, label, start
         self.outgoing = queue.SimpleQueue()
-        #: Calls without an answer, and which of them a container may already have acted on.
+        #: Calls without an answer, and which of them the current container may already have acted on.
         self.pending, self.sent = {}, set()
         self.lock = threading.Lock()
         self.process = self.ended = None
@@ -55,32 +55,35 @@ class Profile:
 
     def work(self):
         while (message := self.outgoing.get()) is not None:
-            if message.get("method") == "tools/call":
-                with self.lock:
-                    self.sent.add(json.dumps(message["id"]))
+            calls = {json.dumps(message["id"])} if message.get("method") == "tools/call" else set()
             try:
                 if self.process is None or self.ended is self.process:
-                    if "method" not in message or message["method"] != "tools/call":
+                    if not calls:
                         continue  # A reply or cancellation meant for a container that is gone.
                     self.open()
+                sent = self.sent
+                with self.lock:
+                    sent |= calls
                 self.send(message)
                 if self.ended is self.process:
-                    self.fail(ENDED)  # It left while this message was on its way.
+                    self.fail(ENDED, sent)  # It left while this message was on its way.
             except OSError:
                 self.close()
-                self.fail(ENDED)
+                self.fail(ENDED, self.sent | calls)
             except (AgentBoxError, ValueError, RuntimeError) as exc:
                 self.close()
-                self.fail(str(exc))
+                self.fail(str(exc), self.sent | calls)
         self.close()
 
     def open(self):
         self.close()
+        # Its own set: an earlier container's late end must not fail calls made on this one.
+        self.sent = set()
         self.process, self.release = self.start(self.ident)
         if self.stopping:
             raise RuntimeError("the session ended")
         ready = threading.Event()
-        threading.Thread(target=self.read, args=(self.process, ready), daemon=True).start()
+        threading.Thread(target=self.read, args=(self.process, ready, self.sent), daemon=True).start()
         self.send({"jsonrpc": "2.0", "id": f"{LISTING}:start", "method": "initialize", "params": self.relay.client})
         if not ready.wait(START_TIMEOUT) or self.ended is self.process:
             raise RuntimeError("its browser connection did not start")
@@ -90,7 +93,7 @@ class Profile:
         self.process.stdin.write(json.dumps(message).encode() + b"\n")
         self.process.stdin.flush()
 
-    def read(self, process, ready):
+    def read(self, process, ready, sent):
         for line in process.stdout:
             try:
                 message = json.loads(line)
@@ -106,21 +109,20 @@ class Profile:
             else:
                 with self.lock:
                     key = json.dumps(message.get("id"))
-                    self.sent.discard(key)
+                    sent.discard(key)
                     known = self.pending.pop(key, None)
                 if known is not None:
                     self.relay.reply(message)
         # The process may take a moment to exit after closing its output.
         self.ended = process
         ready.set()
-        if process is self.process:
-            self.fail(ENDED)
+        self.fail(ENDED, sent)
 
-    def fail(self, reason):
+    def fail(self, reason, calls):
         """Queued calls stay: reporting them as failed and running them later would repeat an action."""
         with self.lock:
-            lost = [self.pending.pop(key) for key in self.sent if key in self.pending]
-            self.sent.clear()
+            lost = [self.pending.pop(key) for key in calls if key in self.pending]
+            calls.clear()
         for ident in lost:
             self.relay.reply({"jsonrpc": "2.0", "id": ident,
                               "result": tool_error(f"Browser profile {self.ident} ({self.label}): {reason}")})
@@ -160,8 +162,8 @@ class Relay:
         #: The container that lists the tools; the broker ends it when the agent leaves during that wait.
         self.probe, self.stopping = None, False
         self.writing = threading.Lock()
-        #: Called before cleanup, which a late signal must not interrupt.
-        self.finishing = lambda: None
+        #: Called before cleanup, which a late signal must not interrupt, and after it.
+        self.finishing = self.finished = lambda: None
         self.profiles = {ident: Profile(self, ident, label, start) for ident, label in profiles}
 
     def abandon(self):
@@ -192,6 +194,7 @@ class Relay:
                 profile.stop()
             for profile in self.profiles.values():
                 profile.thread.join()
+            self.finished()
 
     def handle(self, message):
         method, ident = message.get("method"), message.get("id")

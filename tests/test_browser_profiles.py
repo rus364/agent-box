@@ -191,6 +191,33 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.text(self.answer(), 3), "chrome:Default {'url': 'https://b'}")
         self.assertTrue(self.answers.empty())
 
+    def test_a_late_end_of_the_old_connection_leaves_calls_on_the_new_one(self):
+        """Reporting a running call as failed would make the agent repeat the action."""
+        profile = self.relay.profiles["chrome:Default"]
+        fail, ending, go, done = profile.fail, threading.Event(), threading.Event(), threading.Event()
+
+        def late(reason, *calls):
+            if threading.current_thread() is profile.thread:
+                fail(reason, *calls)
+                return
+            ending.set()
+            go.wait(20)
+            fail(reason, *calls)
+            done.set()
+
+        self.call(2, "https://a", "chrome:Default")
+        self.answer()
+        with patch.object(profile, "fail", side_effect=late):
+            profile.process.terminate()
+            self.assertTrue(ending.wait(20))
+            self.call(3, "hold", "chrome:Default")
+            while not profile.sent or len(self.started) < 2:
+                threading.Event().wait(.02)
+            go.set()
+            self.assertTrue(done.wait(20))
+        self.post({"method": "notifications/cancelled", "params": {"requestId": 3}})
+        self.assertEqual(self.text(self.answer(), 3), "chrome:Default cancelled")
+
     def test_a_question_from_one_profiles_server_gets_its_own_answer(self):
         """Both servers number their questions from zero, so an unmarked answer could reach either."""
         self.call(2, "ask", "chrome:Default")
@@ -305,6 +332,13 @@ class DiscoveryTests(Desktop):
         self.assertIn("profiles must be a list", config.host.personal_browser.validate()[0])
         with self.assertRaisesRegex(AgentBoxError, "needs a profile"):
             launch_options.apply(Config(), {"personal-browser-profile": " , "})
+
+    def test_one_launch_can_return_to_the_last_used_profile(self):
+        """With all saved, omitting the option keeps all, and an empty value is refused as a mistake."""
+        config = Config()
+        config.host.personal_browser.profiles = ["all"]
+        launch_options.apply(config, {"personal-browser-profile": "last"})
+        self.assertEqual(config.host.personal_browser.profiles, [])
 
     def test_the_menu_ticks_detected_profiles_and_keeps_a_missing_choice_visible(self):
         """Dropping an unknown entry silently would widen or lose the owner's selection."""
@@ -496,16 +530,18 @@ class ContainerTests(unittest.TestCase):
             self.assertFalse(waiting.is_alive())
             self.assertEqual(removed.call_count, 2)
 
-    def test_a_slow_container_removal_does_not_end_the_profile(self):
-        """Its worker would stop answering for the rest of the session."""
+    def test_a_slow_container_removal_neither_ends_the_profile_nor_is_forgotten(self):
+        """Its worker would stop answering, and the container would outlive the session."""
         desktop = {"note": "", "profiles": [{"id": "chrome:Default", "label": "Work", "argv": [], "directory": ""}]}
         with patch.object(browser.personal_browser, "opener", side_effect=lambda argv, _profile: contextmanager(lambda: iter([argv]))()), \
                 patch.object(browser, "create_container", side_effect=lambda argv: argv), \
-                patch.object(browser, "remove_container", side_effect=subprocess.TimeoutExpired("podman", 20)), \
+                patch.object(browser, "remove_container", side_effect=[subprocess.TimeoutExpired("podman", 20), None]) as removed, \
                 patch.object(browser.subprocess, "Popen"):
             session = browser.relay(self.ARGV, desktop, [], None)
             session.profiles["chrome:Default"].start("chrome:Default")[1]()
+            removed.assert_called_once()
             session.run()
+            self.assertEqual(removed.call_args_list[0], removed.call_args_list[1])
 
     def test_a_container_that_dies_before_listing_reports_it_and_is_removed(self):
         """A cached empty list would hide the browser from every later session."""

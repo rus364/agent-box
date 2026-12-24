@@ -76,7 +76,7 @@ OPTIONS = (
     Option("links", ACCESS, "Host web-link broker and temporary localhost callback forwarding", form="pair", container=True),
     Option("api-keys", ACCESS, "Provider API key variables", form="pair", container=True),
     Option("personal-browser", ACCESS, "Connect to the desktop browser through its Playwright extension", form="pair"),
-    Option("personal-browser-profile", ACCESS, "Desktop browser profiles for this launch, such as chrome:Default,Profile 2 or all; does not enable access", "PROFILES"),
+    Option("personal-browser-profile", ACCESS, "Desktop browser profiles for this launch, such as chrome:Default,Profile 2, all or last (last used); does not enable access", "PROFILES"),
     Option("browser", ACCESS, "Do not start the agent browser MCP server", form="negated"),
     Option("remote-control", ACCESS, "Claude, Codex and Antigravity Remote Control. The --no- form also keeps Claude off Telegram", form="pair"),
     Option("notify", ACCESS, "Telegram notifications; turning them on needs them set up in agent-box config",
@@ -268,8 +268,8 @@ def apply(config, overrides):
         elif key == "personal-browser-profile":
             from .personal_browser import names
             if not (chosen := names(value)):
-                raise AgentBoxError("--personal-browser-profile needs a profile, such as chrome:Default, or all")
-            config.host.personal_browser.profiles = chosen
+                raise AgentBoxError("--personal-browser-profile needs a profile, such as chrome:Default, all or last (last used)")
+            config.host.personal_browser.profiles = [] if chosen == ["last"] else chosen
         elif key == "browser":
             config.box.browser.off = True
         elif key == "remote-control":

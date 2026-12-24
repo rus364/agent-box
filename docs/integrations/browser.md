@@ -189,7 +189,8 @@ profile is used. No profile is copied or mounted.
 
 Saved entries name the browser and the profile directory, such as
 `chrome:Default` or `chromium:Profile 2`. A directory alone belongs to the
-preferred browser. To choose for one launch, list them with commas or use `all`:
+preferred browser. To choose for one launch, list them with commas,
+or use `all`, or `last` for the browser's last-used profile:
 
 ```bash
 agent-box --host --personal-browser --personal-browser-profile "Profile 1" codex
