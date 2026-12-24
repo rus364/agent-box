@@ -4,8 +4,8 @@ Start with [login, profiles and workspace storage](../usage.md#minimax-code).
 Use `agent-box mcode` in a workspace box or `agent-box --host mcode` on the host.
 The [workspace image](../image.md#the-workspace-image) pins `@minimax-ai/code@0.8.9`.
 Your installer manages the host CLI. Workspace launches, managed roles and
-native scouts accept **0.8.x starting at 0.8.8**. The two installations
-can use different patches.
+native scouts accept **0.8.8 or newer**. The two installations can use
+different versions.
 Use the same mode, worktree and profile when returning to a session.
 
 ## Settings and cleanup
@@ -146,7 +146,7 @@ evidence says otherwise. Open checks still need evidence before claiming parity.
 ## Native scout
 
 Agent-box publishes the native scout only for a CLI that passes the
-[managed version check](#managed-workflow-roles). A compatible patch
+[managed version check](#managed-workflow-roles). A supported version
 still needs evidence of the active model, effort and tools.
 
 Save a built-in scout with explicit effort in `workflow.scout.models`, for
@@ -235,16 +235,15 @@ Agent-box therefore uses a separate managed reviewer.
 Use `mcode` in worker, scout, reviewer and sync lists, including tiers and
 session pins. Managed preflight and dispatch check the executable before
 giving it the assignment or credentials. `mcode --version` must exit zero
-and print a plain `MAJOR.MINOR.PATCH` release on the **0.8.x line, patch 8
-or later**. This admits 0.8.8, 0.8.9, 0.8.10 and subsequent patches. A new
-minor or major line needs separate verification. Prereleases and extra
-output fail the check. The CLI version does not establish the stream schema,
+and print a plain `MAJOR.MINOR.PATCH` release, **0.8.8 or newer**. There is
+no upper bound, so an ordinary update keeps MiniMax available. Prereleases
+and extra output fail the check. The CLI version does not establish the stream schema,
 tool permissions or scout evidence. Agent-box verifies each independently.
 
-On the host, install a compatible `@minimax-ai/code` and check `mcode --version`
-on the launcher's `PATH`. For a missing or incompatible workspace CLI, run
+On the host, install or update `@minimax-ai/code` and check `mcode --version`
+on the launcher's `PATH`. For a missing or too old workspace CLI, run
 `agent-box build` on the host, save active sessions, run `agent-box stop`
-and relaunch. A compatible patch alone requires no rebuild.
+and relaunch. A newer host CLI alone requires no rebuild.
 
 The provider list returns no built-in model IDs. Use `minimax/MiniMax-M4` or
 `minimax/MiniMax-M3.1-Flash` with default, low, medium, high, xhigh or max.
