@@ -223,6 +223,7 @@ class ManagedSkillSyncTests(unittest.TestCase):
         self.shipped = self.root / "shipped"
         self.shipped.mkdir()
         _skill(self.shipped, "ab-tracker")
+        _skill(self.shipped, "ab-setup")
         self.installed = self.root / "home/.agents/skills"
         self.patches = mock.patch.multiple(
             runtime,
@@ -241,14 +242,11 @@ class ManagedSkillSyncTests(unittest.TestCase):
         runtime.sync_managed_skills(self._enabled())
         self.assertTrue((self.installed / "ab-tracker/SKILL.md").is_file())
 
-    def test_a_disabled_integration_installs_nothing(self):
-        runtime.sync_managed_skills(Config())
-        self.assertFalse((self.installed / "ab-tracker").exists())
-
-    def test_turning_an_integration_off_removes_its_skill(self):
+    def test_turning_tracker_off_removes_its_skill_and_keeps_setup(self):
+        """Setup must remain discoverable so the user can enable the tracker later."""
         runtime.sync_managed_skills(self._enabled())
         runtime.sync_managed_skills(Config())
-        self.assertFalse((self.installed / "ab-tracker").exists())
+        self.assertEqual([entry.name for entry in self.installed.iterdir()], ["ab-setup"])
 
     def test_turning_it_off_leaves_the_users_own_copy_alone(self):
         _skill(self.installed, "ab-tracker", body="# mine\n")

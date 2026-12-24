@@ -34,14 +34,13 @@ def named_settings():
 
 
 class FreehandCommandTests(TestCase):
-    def test_freehand_offers_workflow_roles_without_a_separate_endpoint_or_setup_agent(self):
-        """Managed and interactive Freehand share a connection while guided setup stays separate."""
+    def test_freehand_offers_workflow_roles_without_a_separate_endpoint(self):
+        """Managed and interactive Freehand use the shared connection schema."""
         settings = config.Config.from_dict({"agents": {"default": "freehand"}})
         self.assertEqual(config.Config.from_dict(settings.to_dict()).agents.default, "freehand")
         self.assertIn("freehand", config.EXTERNAL_AGENTS)
         self.assertNotIn("freehand", config.EXTERNAL_ENDPOINTS)
         self.assertIn("freehand", config.AGENT_PROVIDERS)
-        self.assertNotIn("freehand", config.CONFIG_AI_AGENTS)
         with contextlib.redirect_stdout(io.StringIO()) as output:
             cli.usage_text()
         self.assertIn("|freehand|shell", output.getvalue())

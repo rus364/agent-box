@@ -58,9 +58,12 @@ Agent-box leaves `instruction_fallbacks` and `projects` unchanged.
 
 | Skill | Installed when |
 | --- | --- |
+| `ab-setup` | Whenever saved settings are applied |
 | `ab-tracker` | Tracker or workflow enabled |
-| `ab-setup`, `ab-adopt`, `ab-normalize`, `ab-interview`, `ab-plan`, `ab-work`, `ab-sync`, `ab-review`, `ab-pr`, `ab-land` | Workflow enabled |
-| `ab-config` | Never installed; `agent-box config ai` reads it from the installed package |
+| `ab-adopt`, `ab-normalize`, `ab-interview`, `ab-plan`, `ab-work`, `ab-sync`, `ab-review`, `ab-pr`, `ab-land` | Workflow enabled |
+
+Ask the agent “set up agent-box here” to use `ab-setup`. See
+[project setup](../configuration.md#set-up-a-project-with-an-agent).
 
 Saving in `agent-box config` or running `agent-box config apply` installs or refreshes
 the skills and the native agent profiles. The first host launch after a package

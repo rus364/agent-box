@@ -21,14 +21,15 @@ How the guarantees below are implemented is recorded in the
    [Git and GitHub](git.md)) to push branches and open pull requests; the
    tracker's own GitHub token does not cover it. Local merge mode needs only
    working Git transport.
-3. Run `ab-setup` to bind the repository and install workflow instructions.
+3. Ask the agent “set up agent-box here” to bind the repository and install
+   workflow instructions. See [project setup](../configuration.md#set-up-a-project-with-an-agent).
 4. Configure model lists for the roles you want to delegate (optional, see
    [models and routing](#models-and-routing)). MiniMax, Antigravity and Freehand
    coordinators need a configured managed reviewer for local review.
 
 | Skill | Use it to |
 | --- | --- |
-| `ab-setup` | Bind a repository to its tracker project |
+| `ab-setup` | Configure a project and bind it to its tracker when enabled |
 | `ab-adopt`, `ab-normalize` | Bring existing tasks in line with the workflow |
 | `ab-interview` | Resolve open decisions and write implementation-ready acceptance |
 | `ab-plan` | Turn a deliverable into a checklist or a parent with subtasks |

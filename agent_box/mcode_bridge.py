@@ -94,7 +94,7 @@ def shared_skills():
         return str(source.absolute())
 
 
-def command(argv, browsers, *, container=False, notifications=False, desktop=False, skills=None, setup=False):
+def command(argv, browsers, *, container=False, notifications=False, desktop=False, skills=None):
     if mcode.invocation(argv[1:]).info:
         return argv
     from . import runtime
@@ -104,8 +104,6 @@ def command(argv, browsers, *, container=False, notifications=False, desktop=Fal
         # Nested launches must inherit this client's selection, including a return to the default.
         root = paths.AGENT_SKILLS_DIR.parent
         options["agents_dir"] = str(root.absolute()) if root != paths.DEFAULT_AGENTS_DIR else None
-    if setup:
-        options["setup"] = True
     if desktop and (replacement := herdr.mcode_replacement()):
         options["replacement"] = replacement
     if skills:
@@ -725,12 +723,6 @@ def registrations(directory, names, events=(), skills=None, *, session=True, lau
         expected = launch.get("skills_identity") if launch else None
         warning = stack.enter_context(skill_view(skills, launch is not None, expected))
         claim_skills(lock, None if warning else skills)
-        if launch and launch.get("setup"):
-            # Guided setup shares the database and skill view, but never
-            # publishes registrations or participates in their retirement.
-            fcntl.flock(folder, fcntl.LOCK_UN)
-            yield [warning] if warning else []
-            return
         retiring = idle(lock)
         if launch is not None and not (names or events or skills or scout):
             # A plain client has no observer to retire a sibling's registrations.
@@ -965,7 +957,7 @@ def start(options, argv):
         events = session_events(settings, os.getpid())
         os.environ.pop(mcode.SCOUT_PID, None)
         notices = []
-        scout = scout_models(argv[0], notices) if session and not settings.get("setup") else None
+        scout = scout_models(argv[0], notices) if session else None
         # A successful exec leaves the claim on the provider. The observer
         # retires registrations after exit. A failed exec unwinds them here.
         with registrations(directory, settings["browsers"], events, skills, session=session, launch=settings,

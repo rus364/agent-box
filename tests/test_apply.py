@@ -52,6 +52,8 @@ class ApplyConfigTests(unittest.TestCase):
         self.shared.mkdir(parents=True)
         (self.shipped / "ab-tracker/scripts").mkdir(parents=True)
         (self.shipped / "ab-tracker/SKILL.md").write_text("# vikunja\n")
+        (self.shipped / "ab-setup").mkdir()
+        (self.shipped / "ab-setup/SKILL.md").write_text("# setup\n")
         self.patches = mock.patch.multiple(
             runtime,
             CLAUDE_HOME=self.claude,
@@ -293,7 +295,7 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertEqual(set(json.loads(settings.read_text())["permissions"]["allow"]), set(allowed))
 
     def test_nonwriting_box_conversations_verify_active_workflow_grants(self):
-        """Guided setup and rendered host launches refuse stale grants without editing the private profile."""
+        """Rendered host launches refuse stale grants without editing the private profile."""
         saved = Config()
         saved.agents.agy.workflow_permissions = True
         config_module.save_config(saved)
@@ -1896,6 +1898,21 @@ class ApplyConfigTests(unittest.TestCase):
         config_module.save_config(self._enabled())
         cli.config_apply()
         self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
+
+    def test_saved_defaults_make_setup_available_without_workflow(self):
+        """A regular session can discover setup after the first save, even on a tracker-free host."""
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              mock.patch("agent_box.personal_config.used", return_value=False),
+              mock.patch.object(runtime, "MANAGED_SKILLS_SOURCE", runtime.PACKAGE_ROOT / "skills")):
+            self.assertEqual(upgrades.reconcile(), [])
+            self.assertEqual(list(self.shared.iterdir()), [])
+            config_module.save_config(Config())
+            upgrades.reconcile()
+        skill = self.shared / "ab-setup/SKILL.md"
+        self.assertTrue(skill.is_file())
+        self.assertTrue((self.shared / "ab-setup/board-preparation.md").is_file())
+        self.assertEqual((self.claude / "skills/ab-setup/SKILL.md").resolve(), skill)
+        self.assertEqual([entry.name for entry in self.shared.iterdir()], ["ab-setup"])
 
     def test_config_apply_reports_an_incomplete_integration(self):
         """Turning Vikunja on without a URL must not look like it worked."""

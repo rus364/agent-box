@@ -784,7 +784,7 @@ def remove_managed_skill(name: str, directory: Path | None = None) -> None:
 
 def managed_skills(config: Config) -> set[str]:
     """The shipped skills the current configuration asks for."""
-    wanted: set[str] = set()
+    wanted = {"ab-setup"}
     if config.tracker.enabled or config.workflow.enabled:
         wanted.add("ab-tracker")
     if config.workflow.enabled:
@@ -792,10 +792,10 @@ def managed_skills(config: Config) -> set[str]:
     return wanted
 
 
-def sync_managed_skills(config: Config, directory: Path | None = None, *, remove=True) -> None:
-    """Bring one skill tree in line with what the configuration enables."""
+def sync_managed_skills(config: Config | None, directory: Path | None = None, *, remove=True) -> None:
+    """Reconcile one skill tree. Uninstall passes None to retire every owned skill."""
     directory = directory or AGENT_SKILLS_DIR
-    wanted = managed_skills(config)
+    wanted = managed_skills(config) if config is not None else set()
     for name in sorted(wanted):
         install_managed_skill(name, directory)
     if remove and directory.is_dir():
@@ -4533,17 +4533,17 @@ def separate_agent_proxy():
 
 
 def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | None = None,
-                 *, api_provider: str = "", apply_integrations: bool = True, before_launch=None) -> None:
+                 *, api_provider: str = "", before_launch=None) -> None:
     with separate_agent_proxy() as inherited_proxy:
         try:
             _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
-                          apply_integrations=apply_integrations, before_launch=before_launch)
+                          before_launch=before_launch)
         except HerdrStateUnavailable as exc:
             if herdr.recovering():
                 raise
             warn(f"{exc}; starting an ordinary tmux session")
             _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
-                          apply_integrations=apply_integrations, desktop_recovery=False)
+                          desktop_recovery=False)
 
 
 def freehand_arguments(config, connection, call, rest, cwd, *, container=False):
@@ -4560,7 +4560,7 @@ def freehand_arguments(config, connection, call, rest, cwd, *, container=False):
 
 def _runtime_main(
     args: list[str], script_dir: Path, options: LaunchOptions | None = None,
-    *, api_provider: str, inherited_proxy: dict[str, str], apply_integrations: bool, desktop_recovery: bool = True,
+    *, api_provider: str, inherited_proxy: dict[str, str], desktop_recovery: bool = True,
     before_launch=None,
 ) -> None:
     from .mounts import MountError, parse_mount_arg, plan_mounts
@@ -4698,7 +4698,7 @@ def _runtime_main(
     ensure_state_dirs()
     ensure_refresh_token()
     proxy = agent_proxy_environment(config, inherited_proxy) if agent != "doctor" else {}
-    if apply_integrations and desktop_recovery:  # A retry already prepared repository guidance.
+    if desktop_recovery:  # A retry already prepared repository guidance.
         prepare_repository_guidance(config, workspace, agent, rest)
     # Reserve private host paths even before Desktop or a sibling container starts.
     if existing is None:
@@ -4729,7 +4729,7 @@ def _runtime_main(
     for problem in audio_warnings(config) + nested + k3s_warnings(config) + tool_warnings(config) + model_warnings(config):
         warn(problem)
 
-    desktop_created = desktop_launch(config, agent, rest, register=apply_integrations) if desktop_recovery else None
+    desktop_created = desktop_launch(config, agent, rest) if desktop_recovery else None
     # A failed admission can indicate a writable launcher bundle. Retrying
     # must use the ordinary provider path without loading any Desktop helper.
     herdr_terminal = bool(desktop_created)
@@ -4744,7 +4744,7 @@ def _runtime_main(
         herdr_key = None
         herdr.require_recovery_terminal()
     # The session directory is already mounted; browser choice is per invocation.
-    session_tools = apply_integrations and browser_invocation(agent, rest)
+    session_tools = browser_invocation(agent, rest)
     browser_problems = browser_warnings(config, agent) if session_tools else []
     for problem in browser_problems:
         warn(problem)
@@ -4785,7 +4785,7 @@ def _runtime_main(
     if config.tracker.enabled or config.workflow.enabled:
         workflow_env.append(f"AGENT_BOX_WORKFLOW_STATE={CONTAINER_WORKFLOW_STATE}")
 
-    agy_git = (agent == "agy" and apply_integrations and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
+    agy_git = (agent == "agy" and not os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
                and config.workflow.enabled
                and config.agents.agy.workflow_permissions and agy.workflow_git_candidate(rest))
     pane_git = session is not None and agent == "codex" and config.workflow.enabled
@@ -4835,9 +4835,8 @@ def _runtime_main(
             browsers = {name: browser.box_client(directory) for name, directory in
                         ((BROWSER_MCP_SERVER_NAME, browser_dir), (personal_browser.SERVER, personal_dir)) if directory}
             command = mcode_bridge.command([mcode.BINARY, *rest], browsers, container=True, notifications=bool(credentials),
-                                            desktop=bool(herdr_key) and apply_integrations,
-                                            skills=mcode_bridge.shared_skills() if session_tools or not apply_integrations else None,
-                                            setup=not apply_integrations)
+                                            desktop=bool(herdr_key),
+                                            skills=mcode_bridge.shared_skills() if session_tools else None)
         elif agent == "freehand":
             warn(freehand.BOX_NOTICE)
             command = [freehand.BINARY, *rest]
@@ -4858,7 +4857,7 @@ def _runtime_main(
         else:
             spec = replace(existing, check_mcode=admits_mcode, check_agy=admits_agy)
         # Herdr must compare the original native policy before setup can change it.
-        setup_agy = (apply_integrations and not herdr.recovering() and has_agy_state
+        setup_agy = (not herdr.recovering() and has_agy_state
                      and not (agy_call and agy_call.read_only))
         if not information and (setup_agy or requested_agy):
             spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy,
@@ -4994,8 +4993,7 @@ def _runtime_main(
                     provider_gate = herdr.start_record(herdr_key, agent, workspace, config, options, rest, api_provider,
                                                        created_ms=desktop_created, spec=spec,
                                                        workflow_dirs=(agy_dir,) if agy_dir else roots if not codex_remote else (),
-                                                       route_env=route_env,
-                                                       allow_cold=apply_integrations)
+                                                       route_env=route_env)
                     herdr_rollback.callback(herdr.cancel_box_start, provider_gate)
                     herdr_rollback.callback(herdr.retire, agent, herdr_key)
                     command = [*BOX_HELPER, "_herdr-start", agent, herdr_key, *command]
@@ -5289,7 +5287,7 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
     return int(bool(browser_errors))
 
 
-def desktop_launch(config, agent, rest, *, register=True) -> int | None:
+def desktop_launch(config, agent, rest) -> int | None:
     """The first interactive launch from a real Core terminal owns initial registration."""
     def unavailable():
         if not herdr.recovering():
@@ -5305,7 +5303,7 @@ def desktop_launch(config, agent, rest, *, register=True) -> int | None:
     recovery = created_ms
     # Recovery uses the original provider policy and confirmed identity.
     # Optional menu reconciliation belongs to a fresh launch or config apply.
-    if not register or herdr.recovering() or herdr.registration_deferred():
+    if herdr.recovering() or herdr.registration_deferred():
         return recovery
     from . import upgrades
     try:
@@ -5682,7 +5680,7 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
         raise AgentBoxError("\n".join(errors + report))
 
 
-def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
+def _freehand_integrations(config: Config | None, report, *, cleanup_errors=None, retire=True):
     from . import freehand_settings
 
     home = paths.FREEHAND_HOME
@@ -5699,8 +5697,8 @@ def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"Cannot reconcile Freehand skills in {home} ({exc})")
     try:
-        freehand_settings.reconcile(notifications=config.host.notifications.usable,
-                                    isolated_browser=config.box.browser.enabled, report=report)
+        freehand_settings.reconcile(notifications=config is not None and config.host.notifications.usable,
+                                    isolated_browser=config is not None and config.box.browser.enabled, report=report)
     except AgentBoxError as exc:
         errors.append(str(exc))
     if cleanup_errors is None and errors:
@@ -5851,8 +5849,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     wanted = managed_skills(shared)
     # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
     sync_managed_skills(shared, remove=retire)
-    report.append(
-        f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
+    report.append(f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted))}")
 
     if not session:
         claude_skill_links(config)
@@ -6241,12 +6238,12 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
 
     disabled = Config()
     if include_freehand:
-        _freehand_integrations(disabled, done, cleanup_errors=profile_errors)
+        _freehand_integrations(None, done, cleanup_errors=profile_errors)
     disabled.host.claude_skill_links = False
     claude_skill_links(disabled)
     done.append(f"removed agent-box's skill links from {CLAUDE_HOME / 'skills'}")
 
-    sync_managed_skills(disabled)
+    sync_managed_skills(None)
     from . import agent_profiles
     try:
         done.extend(agent_profiles.sync(disabled, CODEX_HOME, CLAUDE_HOME))

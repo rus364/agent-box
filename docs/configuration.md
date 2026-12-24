@@ -26,7 +26,6 @@ agent-box config apply      # apply the saved file without questions
 agent-box config check      # check notification setup
 agent-box config check mcode  # inspect the selected MiniMax profile for hook and MCP conflicts
 agent-box config check agy    # inspect Antigravity settings, hooks, MCP and skill sources
-agent-box config ai         # set things up together with an agent
 ```
 
 **Configured integrations refresh automatically.** The first host agent launch
@@ -144,12 +143,27 @@ grant removed in Antigravity stays removed on ordinary launches. To restore
 the saved grants after editing permissions or restoring a verified bind in a
 running box, run `agent-box config apply` from the host. A package refresh also
 reapplies the saved grants.
-When a host launch skips reconciliation, such as guided setup or a launch
-from a rendered host session, it checks the private profile against the
+A launch from a rendered host session checks the private profile against the
 saved host choice and the running box’s bind before starting an Antigravity
 conversation. If active managed grants exceed that policy, run
 `agent-box config apply` from a host terminal. Login and listing commands
 remain available.
+When an information command starts an Antigravity box, the next ordinary host
+launch can initialize its private profile using the mounted skills tree.
+Host `config apply`, package refresh and Herdr registration add integrations
+only to active boxes whose runtime and private profile mount can be verified.
+If the skills bind of a configured box could not be verified, retry host
+`config apply` after restoring the mount to refresh its custom skills source.
+Agent-box can also revoke disabled integrations after confirming the box has
+stopped or been removed. An Antigravity workspace profile directory or a
+retained workspace box policy triggers a local Podman inventory check. A live
+box can still use its original bind after the entire profile tree moves.
+If local Podman cannot verify the inventory, agent-box preserves the workspace
+profiles and leaves the refresh pending.
+Restore access to local Podman and retry `agent-box config apply`.
+If an active box uses an older runtime, finish its sessions, run
+`agent-box stop` in that workspace, and relaunch to apply your saved choices.
+
 If you replace the box’s private Antigravity profile directory while the box
 runs, the box still uses the original directory. Agent-box defers profile
 updates until it can verify the mount. Stop and relaunch the box to apply
@@ -496,43 +510,29 @@ GitHub account, but the keys of enabled
 [external API providers](integrations/external-providers.md) are rendered
 there for the sessions of that box.
 
-## Guided setup with `config ai`
+## Set up a project with an agent
 
-`agent-box config ai [claude|codex|mcode|agy]` starts an interactive session in this
-workspace's box whose first prompt is the shipped `ab-config` skill. The agent
-reads the repository and `agent-box config describe`, asks about your goals in
-your language, and explains each recommendation: its purpose, consequences,
-alternatives, and whether it belongs to the project or your global
-configuration. Starting it installs and applies nothing, including in Herdr Desktop.
-MiniMax guided setup keeps the account and shared skill directory checks.
-It skips temporary skill links, browser registration and event hooks.
-You can reattach to a running pane. After process loss, restart guided setup.
-If Antigravity guided setup creates a box, the next regular host launch into
-that box initializes its private profile using the skills tree already mounted.
-Antigravity help, version and listing commands leave that setup pending.
-Host `config apply`, package refresh and Herdr registration add integrations
-only to active boxes whose runtime and private profile mount can be verified.
-If the skills bind of a configured box could not be verified, retry host
-`config apply` after restoring the mount to refresh its custom skills source.
-Agent-box can also revoke disabled integrations after confirming the box has
-stopped or been removed. An Antigravity workspace profile directory or a
-retained workspace box policy triggers a local Podman inventory check. A live
-box can still use its original bind after the entire profile tree moves.
-If local Podman cannot verify the inventory, agent-box preserves the workspace
-profiles and leaves the refresh pending.
-Restore access to local Podman and retry `agent-box config apply`.
-If an active box uses an older runtime, finish its sessions, run
-`agent-box stop` in that workspace, and relaunch to apply your saved choices.
+Ask your agent “set up agent-box here” from a session in the project. Saving
+in `agent-box config` installs the shared [`ab-setup` skill](integrations/skills.md),
+even with workflow disabled. The agent reads your repository and settings,
+recommends values for your goals, and previews the changes for your approval.
+It handles tracker binding and workflow instructions when enabled.
 
 The agent changes settings only through checked commands, after showing you
 the change:
 
 ```bash
-agent-box config describe [PATH]    # every setting as JSON, secrets redacted
+agent-box config describe [PATH]    # settings as JSON, secrets redacted
 agent-box config set --project [--dry-run] PATH=JSON... [--reset PATH]...
 agent-box config set --global [--dry-run] PATH=JSON... [--reset PATH]...
 agent-box config proposal [apply | discard]
 ```
+
+The overview lists each external API once. Run
+`agent-box config describe agents.external_apis.NAME` for that API's settings
+and models, or add a more specific path. For [personal project settings](#personal-project-settings),
+the agent gives you the exact `agent-box config set --personal` command to
+run in your own host terminal.
 
 Project changes are validated as a whole `.agent-box.json` and saved with a
 diff. An agent never writes global settings: `config set --global` saves a
@@ -541,8 +541,7 @@ value, so when the old value is not in its snapshot or equals the proposed one,
 the preview shows `<unknown>` and keeps the proposal. You review it with
 `agent-box config proposal apply` in your own host terminal, which rechecks it
 against the saved configuration, shows the changes and applies them only after
-you answer yes. `config ai` offers a pending proposal before the session and
-again when it ends or detaches. Credentials, tokens, API keys, environment and
+you answer yes. Credentials, tokens, API keys, environment and
 installation settings are never proposed this way. This includes credential
 forwarding switches and selections, tracker connections, agent proxy settings
 and the switches, URLs and native Codex options of external API connections. Use `agent-box config`

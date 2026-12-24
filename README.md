@@ -74,6 +74,9 @@ cd ~/code/my-project
 agent-box claude          # or use codex, mcode, agy or freehand
 ```
 
+Ask the agent “set up agent-box here” to configure the project after you save
+your initial settings. See [project setup](docs/configuration.md#set-up-a-project-with-an-agent).
+
 Shell completion, updating and uninstalling are covered in
 [Installation](docs/installation.md).
 
@@ -148,7 +151,7 @@ supported; unchanged launches leave them alone. See the
 | --- | --- |
 | [Installation](docs/installation.md) | Requirements, setup, shell completion, updating, uninstalling |
 | [Usage](docs/usage.md) | Sessions, options, mounts, environment, host mode, usage limits and status line |
-| [Configuration](docs/configuration.md) | The menu, defaults, project configuration, `config ai` |
+| [Configuration](docs/configuration.md) | The menu, defaults, and project setup with an agent |
 | [Workspace image](docs/image.md) | Included tools, optional groups, building and refreshing |
 | [Security model](docs/security.md) | What a box can reach and how it is hardened |
 | [Integrations](docs/integrations/README.md) | Tracker and workflow, browser, k3s, Telegram, credentials and more — all optional |

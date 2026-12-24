@@ -1,8 +1,9 @@
-"""`config describe` is what `config ai` agents read; it must match the menu and never leak a secret."""
+"""Setup agents rely on `config describe` to match the menu without revealing secrets."""
 import contextlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,10 +36,10 @@ class ConfigDescribeTests(unittest.TestCase):
         self.document = document
         return output.getvalue(), {field["path"]: field for field in document["fields"]}
 
-    def in_session(self, config, launch=None):
+    def in_session(self, config, launch=None, *, policy=False):
         """Describe from inside a box whose snapshot was rendered from ``config``."""
         config._launch = launch or {}
-        runtime.sync_tracker_runtime(config, self.root / "rendered")
+        runtime.sync_tracker_runtime(config, self.root / "rendered", policy=policy)
         with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(self.root / "rendered" / "config.json")}):
             return self.describe()
 
@@ -58,6 +59,9 @@ class ConfigDescribeTests(unittest.TestCase):
         for config in (Config(), rich_config()):
             save_config(config, self.global_file)
             _, fields = self.describe()
+            for name in config.agents.external_apis:
+                _, provider_fields = self.describe(f"agents.external_apis.{name}")
+                fields.update(provider_fields)
             data = config.to_dict()
             data.pop("version")
             check(data)
@@ -71,6 +75,27 @@ class ConfigDescribeTests(unittest.TestCase):
             config_menu.help_for(("agents", "external_apis", "deepseek", "models", "v4-pro", "new_field"))
         with self.assertRaises(KeyError):
             config_menu.help_for(("agents", "external_apis", "deepseek", "new_field"))
+
+    def test_setup_maps_every_configuration_section_to_user_goals(self):
+        """A new top-level section needs a goal in setup before agents can recommend its settings."""
+        skill = (runtime.PACKAGE_ROOT / "skills/ab-setup/SKILL.md").read_text()
+        goals = re.findall(r"^\| `([\w]+)` \| .+ \|$", skill, re.MULTILINE)
+        self.assertCountEqual(goals, set(Config().to_dict()) - {"version"})
+
+    def test_overview_size_does_not_depend_on_external_model_catalogs(self):
+        """Setup can discover the available API paths without reading every model in each connection."""
+        config = rich_config()
+        config.agents.external_apis["another"] = config.agents.external_apis["deepseek"]
+        save_config(config, self.global_file)
+        paths = [f"agents.external_apis.{name}" for name in config.agents.external_apis]
+        for output, fields in (self.describe(), self.in_session(config, policy=True)):
+            self.assertCountEqual((path for path in fields if path.startswith("agents.external_apis.")), paths)
+            for path in paths:
+                self.assertIn(f"agent-box config describe {path}", fields[path]["help"])
+            self.assertNotIn(config.agents.external_apis["deepseek"].api_key, output)
+        _, detailed = self.describe(paths[0])
+        self.assertIn(paths[0] + ".models.v4-pro.effort", detailed)
+        self.assertTrue(all(path == paths[0] or path.startswith(paths[0] + ".") for path in detailed))
 
     def test_inherited_model_limits_show_their_effective_type_value_and_source(self):
         """A null override is editable as its effective type and never hides the published or fallback limit."""
@@ -181,7 +206,7 @@ class ConfigDescribeTests(unittest.TestCase):
         """A value the configured API model rejects must not be offered as allowed."""
         config = rich_config()
         save_config(config, self.global_file)
-        output, fields = self.describe()
+        output, fields = self.describe("agents.external_apis.deepseek")
         self.assertEqual(fields["agents.external_apis.deepseek.models.v4-pro.effort"]["choices"],
                          ["default", "low", "high", "max"])
         self.assertEqual(fields["agents.external_apis.deepseek.claude.default_model"]["choices"], ["", "v4-flash", "v4-pro"])
@@ -194,7 +219,7 @@ class ConfigDescribeTests(unittest.TestCase):
         codex.provider_options = {"http_headers": {"X-Site": "private-header-value"}}
         codex.config = {"web_search": "live"}
         save_config(config, self.global_file)
-        output, fields = self.describe()
+        output, fields = self.describe("agents.external_apis.deepseek")
         prefix = "agents.external_apis.deepseek.codex."
         self.assertEqual(fields[prefix + "provider_options"]["effective"], {"http_headers": "<redacted>"})
         self.assertEqual(fields[prefix + "env"]["effective"]["ENDPOINT_ONLY"], "<redacted>")
@@ -277,7 +302,7 @@ class ConfigDescribeTests(unittest.TestCase):
             self.describe(f"{path}.commands")
 
     def test_antigravity_settings_are_described_as_opt_in_global_settings(self):
-        """Guided setup must see the new switches without proposing repository permission policy."""
+        """Setup needs to surface permission opt-ins in the user's own settings."""
         _, fields = self.describe()
         for path in ("agents.agy.remote_control", "agents.agy.bypass_permissions",
                      "agents.agy.workflow_permissions", "agents.agy.statusline"):

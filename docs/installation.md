@@ -80,6 +80,9 @@ cd ~/code/my-project
 agent-box claude          # or: agent-box codex, agent-box mcode, agent-box agy
 ```
 
+Ask the agent “set up agent-box here” to configure this project. See
+[project setup](configuration.md#set-up-a-project-with-an-agent).
+
 ## Arch Linux / AUR
 
 The AUR package is `agent-box`; its Python distribution is still

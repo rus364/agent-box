@@ -291,7 +291,6 @@ class HerdrTests(unittest.TestCase):
         self.assertEqual(launch.call_count, 2)
         self.assertEqual(launch.call_args.args, (["codex"], runtime.PACKAGE_ROOT, options))
         self.assertFalse(launch.call_args.kwargs["desktop_recovery"])
-        self.assertTrue(launch.call_args.kwargs["apply_integrations"])
         warn.assert_called_once()
         with (mock.patch.object(runtime, "_runtime_main", side_effect=denied) as launch,
               mock.patch.object(herdr, "recovering", return_value=True), self.assertRaises(HerdrStateUnavailable)):

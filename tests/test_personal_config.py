@@ -613,14 +613,6 @@ class PersonalConfigTests(unittest.TestCase):
             runtime.apply_config(Config())
             self.assertFalse((skills / "ab-work").exists() or profile.exists())
 
-    def test_config_ai_checks_the_agent_it_will_start(self):
-        """Freehand cannot run the setup skill, whichever layer selected it."""
-        self.save({"agents": {"default": "freehand"}})
-        with patch.object(cli, "_offer_global_proposal"), patch.object(runtime, "runtime_main") as launch, \
-             self.assertRaisesRegex(AgentBoxError, "Choose an interactive setup agent"):
-            cli.config_command(["ai"])
-        launch.assert_not_called()
-
     def test_every_worktree_of_a_repository_shares_its_settings_but_a_pointer_does_not(self):
         """The owner sees one project; a directory whose .git file merely names it must not get its grants."""
         self.save(GRANTS)
