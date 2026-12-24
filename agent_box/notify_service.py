@@ -618,7 +618,12 @@ class Service:
                 # Telegram may have advanced the queue while capture was outside the lock.
                 if (entry.dialog_picture is previous and entry.dialog_queue and not entry.dialog_notice
                         and not entry.dialog_input and not self.stopped.is_set()):
-                    self.probe_next_dialog_locked(entry, saw_no_dialog=picture.refusal != DIALOG)
+                    if (picture.dialog and picture.screen.identity == previous.screen.identity
+                            and picture.screen.size != previous.screen.size):
+                        # Line wrapping can change without the current request being answered.
+                        entry.dialog_picture = picture
+                    else:
+                        self.probe_next_dialog_locked(entry, saw_no_dialog=picture.refusal != DIALOG)
         with self.lock:
             entry.dialog_watcher = None
 
@@ -739,7 +744,7 @@ class Service:
                 self.start_dialog_watch_locked(entry)
             if picture:
                 receipt = Receipt(entry, generation, text=False, picture=picture, kind=notice.kind,
-                                  detail=notice.detail, project=notice.project)
+                                  detail=notice.detail, project=notice.project, picture_generation=generation)
                 if bot.send_picture(receipt, picture, bot.screen_note(entry, picture, generation),
                                     proxy=entry.proxy):
                     return

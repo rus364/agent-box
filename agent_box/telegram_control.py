@@ -174,6 +174,10 @@ class Screen:
     def identity(self):
         return pane_identity(self.fields)
 
+    @property
+    def size(self):
+        return self.fields["pane_width"], self.fields["pane_height"]
+
 
 @dataclass
 class PendingText:
@@ -396,12 +400,14 @@ class Picture:
         if screen is None:
             return None
         cursor = int(screen.fields["cursor_y"])
-        rows = tuple((row if i == cursor else _ELAPSED.sub(b"", _BLINKING_BULLET.sub(rb"\1 ", row))).rstrip(b" ")
-                     for i, row in enumerate(raw.split(b"\n")))
+        refusal = input_refusal(entry.origin.agent, screen, raw, "text", for_keys=True)
+        rows = tuple(raw.split(b"\n"))
+        if refusal in (DIALOG, UNSURE):
+            rows = tuple((row if i == cursor else _ELAPSED.sub(b"", _BLINKING_BULLET.sub(rb"\1 ", row))).rstrip(b" ")
+                         for i, row in enumerate(rows))
         nonempty = [(i, row) for i, row in enumerate(visible_text(raw).split("\n")) if row.strip()]
         footer = frozenset(i for i, row in nonempty[-2:]
                            if i != cursor and _STATUS_ROW.search(row) and not _CHOICE_ROW.match(row))
-        refusal = input_refusal(entry.origin.agent, screen, raw, "text", for_keys=True)
         if refusal not in (DIALOG, UNSURE):
             # Enter would submit a draft, so an editor near the bottom has to match too.
             footer = frozenset(i for i in footer if i > cursor)
@@ -417,7 +423,7 @@ class Picture:
 
     def changes(self, other, *, dialog_text=False):
         if (self.screen.identity != other.screen.identity or len(self.rows) != len(other.rows)
-                or any(self.screen.fields[name] != other.screen.fields[name] for name in ("pane_width", "pane_height"))):
+                or self.screen.size != other.screen.size):
             return None
         # Input checks retain the styles because a selection can change by color alone.
         a_rows, b_rows = (self._dialog_rows(), other._dialog_rows()) if dialog_text else (self.rows, other.rows)
@@ -542,6 +548,8 @@ class Receipt:
     detail: str = ""
     project: str = ""
     revision: str = ""
+    picture_generation: int | None = None
+    dialog_closed_at: int | None = None
 
     def current_text(self):
         # The latest completion still identifies a busy session. Once a newer
@@ -789,7 +797,7 @@ class Bot:
                     or type(target_id) is not int or "external_reply" in message):
                 self.refuse(message_id, "This reply does not identify a local session. Use /menu.")
                 return
-            self.reply(target_id, value, source_id=message_id)
+            self.reply(target_id, value, source_id=message_id, date=date)
             return
 
         if command in {"/menu", "/start", "/help", "/usage"} and arg:
@@ -944,7 +952,7 @@ class Bot:
                 status += " · dialog open"
         return f"{self.label(entry)} · {mode} · {status}"
 
-    def send_picture(self, receipt, picture, note, *, edit_id=None, proxy=None):
+    def send_picture(self, receipt, picture, note, *, edit_id=None, proxy=None, closed_dialog=False):
         entry = receipt.entry
         if edit_id:
             # The time proves that a refresh happened, and Telegram rejects an unchanged message.
@@ -967,6 +975,9 @@ class Bot:
                 "media": {"type": media_type, "media": "attach://screen", "caption": caption, "parse_mode": "HTML"},
                 "screen": png, "reply_markup": markup,
             }, timeout=20, **request_options)
+            if message_id and closed_dialog:
+                # A reply in the same second may have been sent before the edit reached the phone.
+                receipt = replace(receipt, dialog_closed_at=int(time.time()))
         if not message_id:
             with self.service.lock:
                 if not self.has_entry_locked(entry) or self.service.stopped.is_set():
@@ -1040,17 +1051,18 @@ class Bot:
                 picture = None
             elif picture:
                 self.settle_locked(entry, picture)
-                if picture.dialog and entry.dialog_picture and entry.dialog_picture.matches(picture):
+                if entry.dialog_picture and entry.dialog_picture.same_dialog(picture):
                     request = entry.dialog_request
         if picture is None:
             self.say_about(entry, "The pane is unavailable or changed during capture. Tap Screen to try again.")
             return
         note = note or self.screen_note(entry, picture, generation)
-        receipt = Receipt(entry, generation, text=not picture.dialog, picture=picture)
-        edit_id = None
+        receipt = Receipt(entry, generation, text=not picture.dialog, picture=picture, picture_generation=capture_generation)
+        edit_id, closed_dialog = None, False
         if refreshed:
             edit_id, previous = refreshed
-            receipt = replace(receipt, project=previous.project)
+            receipt = replace(receipt, project=previous.project, dialog_closed_at=previous.dialog_closed_at)
+            closed_dialog = previous.picture.dialog and not picture.dialog
             # The request still describes the same dialog, but not whatever replaced it.
             if request is None and picture.dialog and (same or previous.picture.matches(picture)):
                 request = previous
@@ -1058,7 +1070,7 @@ class Bot:
                 self.receipts[edit_id] = replace(previous, picture=None)
         if request:
             receipt = replace(receipt, kind=request.kind, detail=request.detail, project=request.project)
-        if self.send_picture(receipt, picture, note, edit_id=edit_id):
+        if self.send_picture(receipt, picture, note, edit_id=edit_id, closed_dialog=closed_dialog):
             return
         # The grant or turn can disappear while the upload is in flight.
         with self.service.lock:
@@ -1166,7 +1178,7 @@ class Bot:
             if not frame or not frame.screen.accepts_keys:
                 return False
             # Output can move while Esc is in flight, but only the pictured turn can take that shortcut.
-            interrupts = (key == "Escape" and receipt.generation == generation
+            interrupts = (key == "Escape" and receipt.picture_generation == generation
                           and not receipt.picture.dialog and not frame.dialog
                           and frame.screen.identity == receipt.picture.screen.identity)
             return (interrupts or receipt.picture.matches(frame)) and (value is None or frame.dialog)
@@ -1238,7 +1250,7 @@ class Bot:
             forget_request |= replaced
             if entry.generation == generation or entry.generation == entry.last_completion == generation + 1:
                 # The redrawn picture belongs to the live turn, even if that turn ended during the redraw.
-                receipt = replace(receipt, generation=entry.generation)
+                receipt = replace(receipt, generation=entry.generation, picture_generation=entry.generation)
             if picture and entry.generation == generation:
                 if closed and entry.turn in (Turn.DIALOG, Turn.BUSY, Turn.UNKNOWN):
                     self.service.answer_dialog_locked(entry, None, interrupted=key == "Escape")
@@ -1262,11 +1274,12 @@ class Bot:
         if (value is not None and sent and receipt.picture.matches(picture)
                 and all(current.screen.fields[name] == picture.screen.fields[name] for name in ("cursor_x", "cursor_y"))):
             note = "The dialog took no text."
+        closed_dialog = receipt.picture.dialog and not picture.dialog
         receipt = replace(receipt, picture=picture, text=not picture.dialog)
         if not note:
             # The caption still names the request, so say that it is over.
             note = ("The dialog closed. " if closed else "") + self.screen_note(entry, picture, receipt.generation)
-        if not self.send_picture(receipt, picture, note, edit_id=message_id):
+        if not self.send_picture(receipt, picture, note, edit_id=message_id, closed_dialog=closed_dialog):
             with self.service.lock:
                 if not self.has_entry_locked(entry) or self.service.stopped.is_set():
                     return
@@ -1286,8 +1299,12 @@ class Bot:
         else:
             self.say("This message has no controllable session. Use /menu.")
 
-    def reply(self, message_id, value, *, source_id):
+    def reply(self, message_id, value, *, source_id, date):
         receipt, generation = self.receipt_target(message_id)
+        if receipt and receipt.dialog_closed_at is not None and date <= receipt.dialog_closed_at:
+            self.refuse(source_id, "The dialog closed while you were replying. Review the picture and resend your text.",
+                        receipt.entry)
+            return
         if not receipt or not receipt.accepts:
             self.refuse(source_id, "This reply target expired, changed or has no controllable session. "
                         "Tap Screen on it or use /menu.", receipt and receipt.entry)

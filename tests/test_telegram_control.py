@@ -2296,6 +2296,21 @@ class TelegramControlTests(unittest.TestCase):
                     tmux.assert_not_called()
                     self.assertIn(control.SCREEN_CHANGED, self.requests("editMessageMedia")[-1]["media"]["caption"])
 
+    def test_enter_refreshes_when_an_earlier_claude_draft_line_changes(self):
+        """A duration in an unfocused draft line must be checked before Enter submits the whole draft."""
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="8", pane_width="80", cursor_y="3")
+        shown = "Output\n────\n❯ Wait (5s)\n  then retry\n────".encode()
+        with (mock.patch.object(control, "capture", return_value=(screen, shown)) as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.show()
+            self.assertEqual(self.bot.receipts[71].picture.refusal, control.DRAFT)
+            capture.return_value = screen, shown.replace(b"5s", b"9s")
+            self.press_key("Enter", 71)
+            tmux.assert_not_called()
+            edit, = self.requests("editMessageMedia")
+            self.assertIn(control.SCREEN_CHANGED, edit["media"]["caption"])
+
     def test_edit_failure_posts_the_new_picture_and_retires_the_old_keys(self):
         """A Telegram edit failure cannot leave two actionable receipts for one tap."""
         self.one.origin = replace(self.one.origin, agent="codex")
@@ -2389,7 +2404,8 @@ class TelegramControlTests(unittest.TestCase):
         self.advance("started")
         self.advance("permission")
         with (mock.patch.object(control, "capture", return_value=(screen, CODEX_DIALOG)) as capture,
-              mock.patch.object(control, "_tmux", return_value=b"sent\n")):
+              mock.patch.object(control, "_tmux", return_value=b"sent\n"),
+              mock.patch.object(control.time, "time", return_value=100) as clock):
             self.bot.show(self.one)
 
             def redraw(entry, _picture=None):
@@ -2400,6 +2416,7 @@ class TelegramControlTests(unittest.TestCase):
             with mock.patch.object(control, "fresh_picture", side_effect=redraw):
                 self.press_key("Enter", 71)
             self.assertIn("Reply with text", self.requests("editMessageMedia")[-1]["media"]["caption"])
+            clock.return_value = 101
             with mock.patch.object(control, "send_text", return_value=True) as send:
                 self.handle("follow-up", reply=71)
         send.assert_called_once()
@@ -2681,6 +2698,20 @@ class TelegramControlTests(unittest.TestCase):
             self.press_key("Escape", 71)
             tmux.assert_called_once()
 
+    def test_escape_interrupts_the_turn_shown_by_screen_on_an_old_notice(self):
+        """Screen on an expired notice can interrupt the pictured turn while its text target stays expired."""
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        self.receipt(self.one, 11)
+        self.advance("started")
+        with (mock.patch.object(control, "capture", return_value=(screen, CLAUDE_BUSY)) as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.press("screen", 11)
+            self.assertEqual(self.bot.receipts[71].generation, self.bot.receipts[11].generation)
+            self.assertFalse(self.bot.receipts[71].accepts)
+            capture.return_value = screen, b"new output\n" + CLAUDE_BUSY
+            self.press_key("Escape", 71)
+            tmux.assert_called_once_with(self.one.origin, control._guarded_input(screen, "send-keys -t %7 Escape"))
+
     def test_a_request_that_arrives_while_the_answer_is_redrawn_keeps_its_notice(self):
         """Its hook can beat the picture of the closed dialog, and the CLI will not report it again."""
         route = self.event_route()
@@ -2751,10 +2782,10 @@ class TelegramControlTests(unittest.TestCase):
                                      notify.inline_keyboard(notify.SCREEN_BUTTON))
 
     def test_screen_and_menu_keep_the_matching_questions_caption(self):
-        """An upload retry and a menu selection carry the current question, and a different dialog drops it."""
+        """Screen and session selection keep the question after a local selection move and drop a replaced question."""
         self.one.origin = replace(self.one.origin, agent="codex")
         screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
-        question = b"Choose a plan\nEnter to select\nEsc to cancel"
+        question = "Choose a plan\n› Test\n  Build\nEnter to select\nEsc to cancel".encode()
         detail = "Which plan?\n1. Test"
         with (mock.patch.object(control, "capture", return_value=(screen, question)) as capture,
               mock.patch.object(control, "pane_fields", return_value=screen.fields),
@@ -2766,9 +2797,11 @@ class TelegramControlTests(unittest.TestCase):
                                                  detail, "displayed project")
             self.send_notices()
             self.api.return_value = {"result": {"message_id": 71}}
+            moved = question.replace("› Test\n  Build".encode(), "  Test\n› Build".encode())
+            capture.return_value = screen, moved
             for button in ("screen", f"select:{self.one.session_id}"):
                 self.press(button, 88)
-                caption = self.assert_photo(question, screen)
+                caption = self.assert_photo(moved, screen)
                 self.assertIn("Question in the terminal", caption)
                 self.assertIn(detail, caption)
                 self.assertIn("displayed project", caption)
@@ -2847,6 +2880,58 @@ class TelegramControlTests(unittest.TestCase):
             _, second = self.requests("editMessageMedia")
             self.assertEqual(second["message_id"], 71)
             self.assertIn("The dialog took no text.", second["media"]["caption"])
+
+    def test_replies_sent_during_a_dialog_edit_do_not_start_an_editor_turn(self):
+        """A reply sent before or in the second an edit finishes can still be meant for the old dialog."""
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80", cursor_y="1")
+
+        for action in ("key", "reply", "refresh"):
+            with (self.subTest(action=action),
+                  mock.patch.object(control.time, "time", return_value=100.5) as clock,
+                  mock.patch.object(control, "capture", return_value=(screen, CODEX_DIALOG)) as capture,
+                  mock.patch.object(control, "_tmux") as tmux,
+                  mock.patch.object(self.bot, "accept_text") as accept):
+                self.api.reset_mock()
+
+                def request(_token, method, _body, **_kwargs):
+                    if method == "editMessageMedia":
+                        clock.return_value = max(103.5, clock.return_value)
+                    return {"result": {"message_id": 72 if method == "sendMessage" else 71}}
+
+                self.api.side_effect = request
+                self.show()
+                if action == "key":
+                    def close_dialog(*_args):
+                        capture.return_value = screen, CLAUDE_EDITOR
+                        return b"sent\n"
+
+                    tmux.side_effect = close_dialog
+                    self.press_key("Enter", 71)
+                else:
+                    capture.return_value = screen, CLAUDE_EDITOR
+                    if action == "reply":
+                        self.handle("answer", reply=71)
+                    else:
+                        self.press("refresh", 71)
+
+                edit, = self.requests("editMessageMedia")
+                self.assertEqual(edit["message_id"], 71)
+                self.assertFalse(self.bot.receipts[71].picture.dialog)
+                clock.return_value = 105.5
+                self.press("refresh", 71)
+                for date in (102, 103):
+                    self.handle("answer", reply=71, date=date)
+                accept.assert_not_called()
+                refusals = self.requests("sendMessage")
+                self.assertEqual(len(refusals), 2)
+                for refusal in refusals:
+                    self.assertEqual(refusal["text"], "The dialog closed while you were replying. "
+                                     "Review the picture and resend your text.")
+                    self.assertEqual(refusal["reply_markup"], SCREEN_KEYBOARD)
+                self.handle("new request", reply=71, date=104)
+                accept.assert_called_once_with(self.one, "new request", self.message_id,
+                                               generation=self.one.generation)
 
     def test_dialog_replies_refuse_unsafe_paste_and_unanchored_text(self):
         """Menu shortcuts and unverified replies must stay out of the pane."""
