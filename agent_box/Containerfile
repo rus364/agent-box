@@ -644,9 +644,14 @@ RUN set -eux; \
 #
 # AWS's installer verifies the archive signature with its published key and
 # supports x86_64/aarch64. System paths avoid a per-user updater/home install.
+# `aws ... help` formats its pages with groff.
 
-RUN set -eux; \
+RUN --mount=type=cache,id=agent-box-apt,target=/var/cache/apt,sharing=locked \
+    set -eux; \
     if [ "${TOOLS_AWS}" != "1" ]; then echo "agent-box: aws skipped"; exit 0; fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends groff-base; \
+    rm -rf /var/lib/apt/lists/*; \
     curl -fsSL https://awscli.amazonaws.com/v2/install.sh -o /tmp/aws-install.sh; \
     AWS_CLI_INSTALL_SKIP_SIGNATURE_VERIFICATION=false bash /tmp/aws-install.sh --system --quiet; \
     ln -s /usr/local/bin/aws /usr/bin/aws; \
@@ -748,7 +753,8 @@ RUN set -eux; \
 RUN set -eux; \
     if [ "${TOOLS_AWS}" != "1" ]; then exit 0; fi; \
     aws --version; \
-    /usr/bin/aws --version
+    /usr/bin/aws --version; \
+    AWS_PAGER= aws sts get-caller-identity help > /dev/null
 
 RUN set -eux; \
     if [ "${TOOLS_YC}" != "1" ]; then exit 0; fi; \
