@@ -88,6 +88,27 @@ class DeltaReviewTests(WorkflowCase):
         self.config.workflow.review.incremental = "off"
         self.assertTrue(self.run_workflow("inspect", "1")["review"]["required"])
 
+    def test_a_delta_counts_lines_and_sensitive_paths_but_not_files(self):
+        """A fix with its test is two files; only its size or a sensitive path makes it worth a round."""
+        review = self.config.workflow.review
+        review.max_files = 2
+        self.config.workflow.review.sensitive_paths = ["guarded/*"]
+        for path in ("second.py", "third.py"):
+            self.commit(path, 1)
+        self.assertIn("changed files 3 >= max_files 2", self.run_workflow("inspect", "1")["review"]["reasons"])
+        self.reviewed("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo")
+        for path in ("change.py", "second.py", "third.py"):
+            self.commit(path, 1)
+        accepted = gw.head_sha(self.root)
+        self.assertFalse(self.run_workflow("inspect", "1")["review"]["required"])
+        for path, lines, reason in ("guarded/rule", 1, "sensitive path"), ("change.py", review.max_lines, "changed lines"):
+            with self.subTest(path=path):
+                self.commit(path, lines)
+                found = self.run_workflow("inspect", "1")["review"]
+                self.assertTrue(found["required"])
+                self.assertIn(reason, " ".join(found["reasons"]))
+                gw.git(self.root, "reset", "--hard", accepted)
+
     def test_extra_edit_and_retiring_round_both_prevent_carry(self):
         """Resetting to a mechanical merge after another round opens must not revive the old PASS."""
         self.reviewed("Verdict: PASS")

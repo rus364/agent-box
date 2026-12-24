@@ -1004,8 +1004,9 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   `agent-box workflow review-budget TASK --reason TEXT [--limit TOTAL]`.
 - **Incremental review.** `workflow.review.incremental` (`off` by default, or a
   severity) lets a small fix after a round with only minor findings be judged
-  by the size of the fix instead of the whole diff. A fix that triggers nothing
-  is *accepted by the delta threshold* — enough to finish, never a PASS.
+  by the size of the fix instead of the whole diff. The same triggers apply,
+  except `max_files`: a fix and its test should not need a round for being two
+  files. A fix that triggers nothing is *accepted by the delta threshold* — enough to finish, never a PASS.
 - **Your approval.** Instead of a required review you may accept the current
   head yourself: `agent-box workflow approve TASK --reason TEXT`. It needs
   successful validation and can carry over a proven base move.
