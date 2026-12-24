@@ -38,7 +38,7 @@ would require tracking tasks separately. Freehand also lacks a start event
 to tie queued text to a running turn. Retry when its prompt is ready.
 
 Notices and pictures show the kind, CLI color, project and the same short ID as
-`/sessions` for controllable sessions. Completion notices include sanitized,
+`/menu` for controllable sessions. Completion notices include sanitized,
 size-limited assistant text when available.
 An oversized report can be replaced by a short notice. Managed workflow roles,
 native subagents, Codex turns without a transcript (such as ambient suggestions),
@@ -158,16 +158,16 @@ relaunching to adopt the new transport and clear the old notification environmen
 
 Optionally run `agent-box notify menu` on the host. It requires session control
 and a positive private chat ID equal to your user ID. Telegram stores the menu
-for that chat across restarts. It adds any missing entries for `/sessions`,
-`/status`, `/screen`, `/usage` and `/help` to the first nonempty unlocalized menu found
-for the chat, private chats or the bot default, in that order. It removes
-retired commands from the chat menu.
-Other commands and their descriptions stay intact. Run the command again
-to refresh an existing menu.
+for that chat across restarts. It adds missing entries for `/menu`, `/usage`
+and `/help` to the first nonempty unlocalized menu found for the chat,
+private chats or the bot default, in that order. Run it again to refresh an
+existing menu and remove retired agent-box entries. Custom descriptions for
+the former session list, status and screen commands are preserved.
 
-Send `/help` or `/sessions`. The list shows up to 20 sessions per page and
-includes commands for adjacent pages, such as `/sessions 2`. Tap a session or
-send `/select 7e28d91c052a` using its ID. Use `/status` to check the selection.
+Send `/menu` or `/start`. The menu lists up to 20 sessions per page and marks
+the selected session with ✓. Use **‹** and **›** to page in place. Tap a session
+to select it and open its pane. The last row opens **Usage** or **Help**.
+An older menu keeps working for every session that is still open.
 
 Send `/usage` to see what is left of every enabled subscription limit, with a
 bar and the time until reset. It needs no selected session. The bot reads the
@@ -183,8 +183,8 @@ the same indicators in the same order as your other usage displays. Choose
 them in **agent-box config → Usage**. In a group chat, everyone can see the bot's
 `/usage` replies.
 
-Tap **Screen** or send `/screen` to see the selected session's visible pane.
-Agent-box renders a PNG with the terminal's columns, colors and bold text,
+Tap a session in the menu, or **Screen** under a notice, delivery confirmation
+or refusal, to see that session's visible pane. Agent-box renders a PNG with the terminal's columns, colors and bold text,
 without the cursor or scrollback. Open the photo and zoom in to read wide lines.
 The embedded public-domain X11 misc-fixed 9×15 font needs no installation.
 Missing glyphs appear as boxes. Images outside Telegram's photo limits arrive
@@ -192,16 +192,18 @@ as PNG files. If rendering or upload fails, the bot sends the last part of the
 pane as text.
 
 With session control, permission, question and input notices can show the
-dialog as a picture. Every picture, including `/screen`, has the same keys.
+dialog as a picture. Every picture has the same keys.
 The arrows, **Enter**, **Tab**, **Space** and **Esc** go to the terminal and
 update the same message. If the pane changed, the bot only refreshes the
-picture. Review it before tapping again. The comparison ignores the footer and
-rows that visibly animate. With an open editor, **Enter** submits the draft
+picture. Review it before tapping again. The comparison ignores status rows near
+the bottom and rows that visibly animate. Leave copy mode or unlock the pane
+before using the keys. With an open editor, **Enter** submits the draft
 shown and **Esc** can interrupt the turn. In Antigravity and Codex, **Esc** in
 a dialog also interrupts the turn. **PgUp** and **PgDn** show earlier output:
 a full-screen CLI such as Claude scrolls itself, for the others the bot reads
 the tmux history without moving the terminal. **Refresh** returns to the live
-screen and tells whether the agent is working or idle. Pictures do not update
+screen and tells whether the agent is working or idle. Tap **Menu** to switch
+sessions. Pictures do not update
 on their own. The next dialog or the end of the turn sends its own notice. A
 dialog handled by automatic review stays silent. A failed capture or upload
 leaves a text notice with **Screen** when the session is controllable.
@@ -214,8 +216,7 @@ Claude MCP form, use **Enter** to move to **Accept**, then again to submit. If
 the pane changed, review the refreshed picture and resend your reply. A reply
 to a picture of an open editor submits or queues text as usual.
 
-Tap **Screen** on a notice or reply to it with `/screen` to see its origin
-without changing the selection. Send plain text to the selected session, or
+**Screen** shows the origin of the message without changing the selection. Send plain text to the selected session, or
 reply to any part of the latest turn report or its screen to target that
 session. An unknown or stale reply never falls through to the selection.
 Older reports can still show the original pane while the bot remembers them.
@@ -237,25 +238,28 @@ pause. These calls continue the request. A new Claude prompt starts a new
 turn and expires screens from the paused turn.
 
 Except for Freehand, the bot queues one message during a turn. Tap **Cancel**
-on the acknowledgement to withdraw it. A new accepted message for the same
+on the acknowledgement to withdraw it, or **Screen** to see the pane. A new accepted message for the same
 session replaces it. At the next idle prompt the bot rechecks the target
-and tries delivery once. A newer local turn, a reported dialog or session
+and tries delivery once. Interrupting a turn or declining a request can end it
+without a report. The bot then recognizes an idle pane that stays still: new text
+goes straight in, and opening the pane or tapping **Esc** releases the queued one.
+A newer local turn, a reported dialog or session
 exit discards the queued text. Queues live in the host service's memory.
 If the service missed the start of a running turn, resend when it finishes.
 Text starting with `/` or `!` is reserved for commands. Send `/help` for the list.
 
 The bot reacts to your message with 👀 when accepted or queued, 👍 when
 delivered and 👎 when refused, cancelled or replaced. It edits its
-acknowledgement to show the outcome and remove **Cancel**. A reaction can
+acknowledgement to show the outcome and replace **Cancel** with **Screen**. A reaction can
 be unavailable in your chat without affecting delivery. If input is
-unconfirmed, check `/screen` before retrying.
+unconfirmed, tap **Screen** to check before retrying.
 
 **Codex Remote Control.** The bot checks the private app-server for each new
 message and again when queued text is due. It starts a turn only if a single
 user conversation is loaded and idle with no active flags. An unconfirmed
 message is never retried automatically. The turn appears in the terminal and
 leaves any draft intact. Multiline text works independently of tmux paste
-support. Use `/screen` to see the pane.
+support. Tap **Screen** to see the pane.
 
 Queued text stays with its original conversation. If Codex still reports it
 as busy after the Stop hook, the bot rechecks for up to 10 seconds. You can

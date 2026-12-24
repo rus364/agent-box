@@ -506,7 +506,7 @@ def _approval_detail(method, params, files):
         elif isinstance(params.get("grantRoot"), str):
             detail += " under " + json.dumps(params["grantRoot"], ensure_ascii=False)
         else:
-            detail += " (check /screen for paths)"
+            detail += " (tap Screen for paths)"
     else:
         return ""
     reason = params.get("reason")

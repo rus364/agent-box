@@ -368,6 +368,12 @@ class TelegramCommandTests(unittest.TestCase):
             {"command": "send", "description": "Existing send action"},
             {"command": "allow", "description": "Existing allow action"},
             {"command": "deny", "description": "Existing deny action"},
+            {"command": "sessions", "description": "List live agent-box sessions"},
+            {"command": "status", "description": "Check the selected session"},
+        ]
+        custom_retired_names = [
+            {"command": "sessions", "description": "Custom session action"},
+            {"command": "status", "description": "Custom status action"},
         ]
         with (
             unittest.mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://fixture-proxy"}, clear=True),
@@ -375,7 +381,9 @@ class TelegramCommandTests(unittest.TestCase):
             unittest.mock.patch.object(cli, "load_config", return_value=config),
             unittest.mock.patch("builtins.print"),
         ):
-            for inherited_from, extra_commands in ((0, []), (0, reply_only), (1, reply_only), (2, reply_only)):
+            for inherited_from, extra_commands in ((0, []), (0, reply_only), (1, reply_only), (2, reply_only),
+                                                    (0, custom_retired_names)):
+                kept = base_commands + (custom_retired_names if extra_commands is custom_retired_names else [])
                 existing = [*base_commands, *extra_commands]
                 with self.subTest(
                     scope=scopes[inherited_from], reply_only=bool(extra_commands),
@@ -396,9 +404,9 @@ class TelegramCommandTests(unittest.TestCase):
                     self.assertEqual([call.kwargs for call in api.call_args_list],
                                      [{"proxy": "http://fixture-proxy"}] * (inherited_from + 2))
                     commands = api.call_args.args[2]["commands"]
-                    self.assertEqual(commands[:len(base_commands)], base_commands)
-                    self.assertEqual([item["command"] for item in commands[len(base_commands):]],
-                                     ["sessions", "status", "usage", "help"])
+                    self.assertEqual(commands[:len(kept)], kept)
+                    self.assertEqual([item["command"] for item in commands[len(kept):]],
+                                     ["menu", "usage", "help"])
 
     def test_notify_menu_guards_settings_and_fails_safely_on_fetch_error(self):
         """An unapproved destination never reaches Telegram, and a failed read prevents a write."""

@@ -43,7 +43,9 @@ POSSIBLE_DIALOGS = {
     CLAUDE_PERMISSION: "terminal-permission",
     CLAUDE_QUESTION: "terminal-question",
 }
-PICTURE_NOTICES = {"permission", "terminal-permission", "terminal-question", "terminal-input", "input"}
+PERMISSION_NOTICES = {"permission", "terminal-permission"}
+PICTURE_NOTICES = PERMISSION_NOTICES | {"terminal-question", "terminal-input", "input"}
+MAX_DIALOG_QUEUE = 4
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
 CODEX_LOCAL = "local"  # Sent as the endpoint when Remote Control fell back to an isolated local client.
@@ -92,6 +94,8 @@ class Registration:
     queued: PendingText | None = field(default=None, repr=False)
     dialog_notice: DialogNotice | None = field(default=None, repr=False)
     dialog_picture: Picture | None = field(default=None, repr=False)
+    dialog_request: DialogNotice | None = field(default=None, repr=False)
+    dialog_queue: list[DialogNotice] = field(default_factory=list, repr=False)
     codex_endpoint: str = ""
     watcher: socket.socket | None = field(default=None, repr=False)
 
@@ -113,6 +117,12 @@ class Registration:
                     self.watcher.sendall(b"retired")
             self.watcher = None
 
+    def clear_dialog(self):
+        self.dialog_notice = None
+        self.dialog_picture = None
+        self.dialog_request = None
+        self.dialog_queue.clear()
+
     @property
     def pane_only(self):
         # Freehand has no turn-start hook. Even a recent completion cannot prove idleness.
@@ -128,6 +138,8 @@ class DialogNotice:
     kind: str
     detail: str
     possible: bool
+    project: str
+    behind: int = 0  # Requests already waiting behind the previous dialog.
 
 
 class TargetState(Enum):
@@ -431,8 +443,7 @@ class Service:
 
         if kind == "resumed":
             # A local answer continues the same turn. A delayed report must not undo Stop.
-            entry.dialog_notice = None
-            entry.dialog_picture = None
+            entry.clear_dialog()
             if entry.turn is Turn.DIALOG:
                 entry.turn = Turn.BUSY
             return
@@ -453,15 +464,13 @@ class Service:
                 bot.drop_locked(entry, TURN_CHANGED)
             return
         if completed or paused:
-            entry.dialog_notice = None
-            entry.dialog_picture = None
+            entry.clear_dialog()
             if bot and entry.turn is Turn.BUSY and entry.queued and entry.queued.message_id:
                 bot.schedule_locked(entry)
             entry.turn = Turn.PAUSED if paused else Turn.WAITING
         elif kind == "started":
             entry.turn = Turn.BUSY
-            entry.dialog_notice = None
-            entry.dialog_picture = None
+            entry.clear_dialog()
             if bot:
                 bot.drop_locked(entry, "A newer local turn started.")
         else:
@@ -545,28 +554,76 @@ class Service:
 
     def queue_dialog_locked(self, entry, agent, kind, detail, display_project=""):
         possible = kind in POSSIBLE_DIALOGS or (agent == "mcode" and kind == "terminal-permission")
-        # The Claude dialog hook and its Notification can arrive on
-        # either side of the same redraw. Keep the payload from the hook.
+        notice = DialogNotice(POSSIBLE_DIALOGS.get(kind, kind), detail, possible, display_project)
+        # A companion can arrive on either side of the redraw. A distinct
+        # request must wait for its own frame before it can label a picture.
+        # An open dialog cannot decide that here: a local answer leaves no event,
+        # so only the next frame tells whether the new request replaced it.
         if pending := entry.dialog_notice:
+            if detail and pending.detail and detail != pending.detail:
+                self.hold_dialog_locked(entry, notice)
+                return
             if detail and not pending.detail:
                 pending.detail = detail
-                pending.kind = POSSIBLE_DIALOGS.get(kind, kind)
+                pending.kind = notice.kind
+                pending.project = display_project
             pending.possible &= possible
             if not pending.possible and entry.turn is not Turn.DIALOG:
                 self.advance_locked(entry, pending.kind)
             return
         if not possible and entry.turn is not Turn.DIALOG:
             self.advance_locked(entry, kind)
-        notice = DialogNotice(POSSIBLE_DIALOGS.get(kind, kind), detail, possible)
-        self.deliveries.put_nowait((entry, agent, kind, detail, display_project, entry.generation, notice))
+        notice.behind = len(entry.dialog_queue)
+        self.probe_dialog_locked(entry, notice)
+
+    @staticmethod
+    def hold_dialog_locked(entry, notice):
+        if entry.dialog_request and entry.dialog_request.detail == notice.detail:
+            return
+        if (len(entry.dialog_queue) < MAX_DIALOG_QUEUE
+                and all(request.detail != notice.detail for request in entry.dialog_queue)):
+            entry.dialog_queue.append(notice)
+
+    def probe_dialog_locked(self, entry, notice):
+        self.deliveries.put_nowait((entry, entry.origin.agent, notice.kind, notice.detail, notice.project,
+                                    entry.generation, notice))
         entry.dialog_notice = notice
+
+    def probe_next_dialog_locked(self, entry):
+        if entry.dialog_queue:
+            # The next prompt may appear after the current frame has closed.
+            with suppress(Full):
+                self.probe_dialog_locked(entry, replace(entry.dialog_queue[0], possible=True))
+                entry.dialog_queue.pop(0)
+
+    def answer_dialog_locked(self, entry, next_picture, *, interrupted):
+        pending, answered = entry.dialog_notice, entry.dialog_request
+        if pending and (not pending.detail or answered and pending.detail == answered.detail):
+            pending = None  # A companion notice of the answered dialog.
+        if next_picture is not None:
+            entry.dialog_notice = None
+            entry.dialog_picture = next_picture
+            entry.dialog_request = entry.dialog_queue.pop(0) if entry.dialog_queue else pending
+            return entry.dialog_request
+        queued = entry.dialog_queue.copy()
+        self.advance_locked(entry, "resumed")
+        if interrupted:
+            entry.turn = Turn.UNKNOWN
+        entry.dialog_queue.extend(queued)
+        if pending:
+            # The next request is already looking for its own frame.
+            pending.behind = 0
+            entry.dialog_notice = pending
+        else:
+            self.probe_next_dialog_locked(entry)
+        return None
 
     def send_events(self):
         while (job := self.deliveries.get()) is not None:
             control = job[-1]
             if isinstance(control, DialogNotice):
-                entry, agent, _, _, display_project, _, _ = job
-                args = (entry, agent, display_project, control)
+                entry, agent, *_ = job
+                args = (entry, agent, control)
                 # The hook returns before the CLI draws its dialog. Waiting
                 # for that redraw must not hold up reports for other sessions.
                 worker = Thread(target=self.send_dialog, args=args, daemon=True)
@@ -589,11 +646,12 @@ class Service:
                      display_project=display_project, session_id=entry.session_id,
                      **({"receipt": receipt} if receipt else {}))
 
-    def send_dialog(self, entry, agent, display_project, notice, *, probe=True):
+    def send_dialog(self, entry, agent, notice, *, probe=True):
         from .telegram_control import DIALOG, Picture, Receipt, sample_picture
 
         try:
             picture = None
+            saw_capture = False
             saw_dialog = False
             deadline = time.monotonic() + 5
             while probe and time.monotonic() < deadline:
@@ -605,6 +663,7 @@ class Service:
                         break
                     possible = notice.possible
                 candidate = Picture.capture(entry)
+                saw_capture |= candidate is not None
                 if candidate and (candidate.refusal == DIALOG if possible else candidate.dialog):
                     saw_dialog = True
                     picture = sample_picture(entry, candidate, deadline=deadline)
@@ -619,21 +678,31 @@ class Service:
                 entry.dialog_notice = None
                 if not bot or not bot.has_entry_locked(entry):
                     picture = None
-                if notice.possible and not saw_dialog:
+                if notice.possible and saw_capture and not saw_dialog:
+                    if entry.dialog_picture is None:
+                        self.probe_next_dialog_locked(entry)
                     return
-                if picture and (previous := entry.dialog_picture) and previous.matches(picture):
-                    return
+                if picture and (previous := entry.dialog_picture):
+                    if previous.matches(picture):
+                        if entry.dialog_request is None:
+                            entry.dialog_request = notice
+                        elif notice.detail and entry.dialog_request.detail:
+                            self.hold_dialog_locked(entry, notice)
+                        return
+                    # Answered in the terminal: what waited behind that dialog is no longer known.
+                    del entry.dialog_queue[:notice.behind]
                 if entry.turn is not Turn.DIALOG:
                     self.advance_locked(entry, notice.kind)
                 generation = entry.generation
                 entry.dialog_picture = picture
+                entry.dialog_request = notice if picture else None
             if picture:
                 receipt = Receipt(entry, generation, text=False, picture=picture, kind=notice.kind,
-                                  detail=notice.detail, project=display_project)
+                                  detail=notice.detail, project=notice.project)
                 if bot.send_picture(receipt, picture, bot.screen_note(entry, picture, generation),
                                     proxy=entry.proxy):
                     return
-            self.send_event(entry, agent, notice.kind, notice.detail, display_project, generation)
+            self.send_event(entry, agent, notice.kind, notice.detail, notice.project, generation)
         except (OSError, ValueError, RecursionError):
             pass
         finally:
@@ -681,8 +750,7 @@ class Service:
             return
         entry.close_watch(retired=not self.stopped.is_set())
         entry.codex_endpoint = ""
-        entry.dialog_notice = None
-        entry.dialog_picture = None
+        entry.clear_dialog()
         if bot := self.bots.get(entry.credentials[0]):
             bot.drop_locked(entry, "The session closed.")
         if entry.event_socket and not any(

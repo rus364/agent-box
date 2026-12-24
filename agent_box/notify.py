@@ -166,12 +166,13 @@ def telegram_install_menu(credentials, *, proxy):
             raise AgentBoxError("Could not read Telegram commands. The menu was left unchanged.")
         if commands:
             break
+    retired = {"sessions": "List live agent-box sessions", "status": "Check the selected session",
+               "screen": "Show the selected session's pane"}
     merged = {item["command"]: item["description"] for item in commands
-              if item["command"] not in {"send", "allow", "deny"}}
+              if item["command"] not in {"send", "allow", "deny"}
+              and retired.get(item["command"]) != item["description"]}
     for command, description in (
-        ("sessions", "List live agent-box sessions"),
-        ("status", "Check the selected session"),
-        ("screen", "Show the selected session's pane"),
+        ("menu", "Choose an agent-box session"),
         ("usage", "Show remaining limits of all agents"),
         ("help", "Show agent-box Telegram help"),
     ):

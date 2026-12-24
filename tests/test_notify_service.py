@@ -406,7 +406,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
 
         bot.request = mock.Mock(return_value={"result": {"message_id": 1}})
         with mock.patch.object(telegram_control, "pane_fields", return_value={"session_attached": "1"}):
-            for message_id, command in enumerate(("/help", "/sessions"), 1):
+            for message_id, command in enumerate(("/help", "/menu"), 1):
                 bot.handle({"message": {
                     "message_id": message_id, "date": int(time.time()), "text": command,
                     "from": {"id": 202, "is_bot": False}, "chat": {"id": -101},

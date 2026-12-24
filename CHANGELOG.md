@@ -9,6 +9,11 @@ Changes that need your attention:
   profile again in `agent-box config`; until then, the last-used profile is used.
 - `agent-box config ai` is gone. Open a session in the project and ask the agent
   to "set up agent-box here".
+- Use `/menu` or `/start` in Telegram to select a session and open its terminal
+  picture. The picture's keys answer dialogs in place. `/sessions`, `/select`,
+  `/status` and `/screen` are gone. Run `agent-box notify menu`
+  again to refresh your private chat's command list.
+  [Telegram session control](docs/integrations/telegram.md#session-control)
 - Skills for Kubernetes, containers, AWS and Yandex Cloud are installed with
   their tools, and `ab-setup` with any saved settings. Turn off **Host → Tool
   skills** (`host.tool_skills`) if you do not want the tool skills.

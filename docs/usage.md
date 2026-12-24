@@ -188,7 +188,7 @@ from this file. Agent-box preserves your settings, servers and trust choices.
   ask Freehand to run `freehand mcp tools agent_box_browser` in the session
   and use the browser to visit a test page.
 - Enable [Telegram](integrations/telegram.md) for turn outcomes. Opt into
-  session control separately for `/screen` and text in an idle tmux pane.
+  session control separately for terminal pictures and text in an idle tmux pane.
 - Use Ctrl+V for [PNG paste](integrations/clipboard.md). Check `status` and
   `stats` for native account and usage information. The TUI shows context use.
 

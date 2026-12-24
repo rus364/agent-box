@@ -18,48 +18,44 @@ import unicodedata
 from . import host_podman, sessions, usage_message
 from .errors import AgentBoxError
 from .notify import SCREEN_BUTTON, TELEGRAM_TEXT_LIMIT, event_notice, inline_keyboard, telegram_agent
-from .notify_service import AGENTS, Turn
+from .notify_service import AGENTS, PERMISSION_NOTICES, Turn
 from .screen_image import HEIGHT, WIDTH, render, styled_lines, visible_text
 
 if TYPE_CHECKING:
     from .notify_service import Registration
 
 PANE_MARKER = "@agent-box-telegram-pane"
-PAGE_AGE = 300
 UPDATE_AGE = 90
 MAX_RECEIPTS = 512
 SESSION_PAGE_SIZE = 20
 HELP = (
-    "/sessions lists enabled sessions. Use /sessions 2 for the next page if available. "
-    "Tap a session or use /select ID. /status checks it. "
-    "/usage shows the remaining limits of all agents. "
-    "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
-    "Freehand needs an idle pane. Other busy sessions queue one message. "
-    "Tap Cancel to withdraw it or send new text to replace it. "
-    "The keys under a picture go to its terminal. Each tap refreshes the picture. "
-    "Tap Refresh under any picture to update it and see if the agent is working, PgUp and PgDn to read earlier output. "
-    "Reply to the picture to fill a question or form, then tap Enter to submit. If a menu offers Tab to amend, tap it before replying. "
-    "If the pane changed, review the refreshed picture before retrying. "
-    "In MiniMax, the first row allows for this conversation. Esc interrupts the turn in Antigravity and Codex. "
-    "Freehand has no permission requests."
+    "/menu or /start lists sessions. Tap one to select it and see its pane. "
+    "/usage shows remaining limits. /help opens this help.\n\n"
+    "Picture keys go to the terminal and update the picture. Use PgUp and PgDn for earlier output, "
+    "Refresh for the live pane, and Menu to switch sessions. If the pane changed, review it before retrying. "
+    "Reply to a dialog picture to fill its text field, then tap Enter. "
+    "Tap Tab first if the dialog offers it for editing. Esc can interrupt a turn.\n\n"
+    "Send text to the selected session or reply to its latest notice. A busy session queues one message "
+    "with a Cancel button. Freehand needs an idle pane and has no permission requests."
 )
 NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
-UNAVAILABLE = "That session is unavailable. Use /sessions."
+UNAVAILABLE = "That session is unavailable. Use /menu."
 OFFLINE = "The bot was offline. Please resend your commands and replies or tap the buttons again."
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
-DIALOG = "A dialog is open. Use its picture buttons or reply to the picture with text. Tap Screen or use /screen."
-ACTIVE_TURN = "The terminal shows an active turn. Wait for it to finish and check /screen."
+DIALOG = "A dialog is open. Use its picture buttons or reply to the picture with text. Tap Screen to see it."
+ACTIVE_TURN = "The terminal shows an active turn. Wait for it to finish, then tap Screen to check."
 DRAFT = "The input contains a local draft. Clear it first."
-PANE_CHANGED = "The pane changed. Check /screen."
+PANE_CHANGED = "The pane changed. Tap Screen to check."
 SCREEN_CHANGED = "The screen changed. Review it before tapping again."
-PICTURE_GONE = "This picture is unavailable. Use /screen for a new one."
+PANE_LOCKED = "The terminal is in copy mode or locked. Leave copy mode or unlock it to send input."
+PICTURE_GONE = "This picture is unavailable. Open /menu for a new one."
 PASTE_CHANGED = "The screen changed. Review it and resend your reply."
 CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
-UNSURE = "Cannot verify an empty input field. Check /screen."
+UNSURE = "Cannot verify an empty input field. Tap Screen to check."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
 TURN_CHANGED = "The turn changed. Please resend."
 USAGE_FAILED = "Could not read the limits. Run agent-box usage all on the host."
-UNCONFIRMED = "Input unconfirmed. Check /screen before retrying."
+UNCONFIRMED = "Input unconfirmed. Tap Screen to check before retrying."
 
 
 # Numeric formats can be reused in tmux's final guard without parsing TUI content.
@@ -202,7 +198,7 @@ _ACTIVE_TURN = re.compile(r"\besc(?:ape)?\s+to\s+(?:interrupt|stop)\b|^\s*[✢�
 _MENU = re.compile(
     r"^\s*(?:[❯›>]\s*)?\d+[.)]\s+(?:yes|no|allow|deny)\b|^\s*[❯›>]\s*\d+[.)]\s+"
     rf"|{_MENU_FOOTER.pattern}|do you want to proceed\?"
-    r"|permission required|allow once|choose an option|\[y/n\]", re.I | re.M,
+    r"|(?:permission|approval) required|allow once|choose an option|\[y/n\]", re.I | re.M,
 )
 
 
@@ -243,7 +239,7 @@ def _freehand_refusal(screen, lines):
 
 def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=False):
     """A prompt in the transcript is insufficient evidence of an empty composer."""
-    if not screen or not (screen.accepts_keys if for_keys else screen.accepts_text):
+    if not screen or (not for_keys and not screen.accepts_text):
         return "The pane is unavailable, changing or not accepting input."
     if not for_keys and screen.single_line_only and value.splitlines() != [value]:
         return "This pane accepts only one line."
@@ -359,17 +355,22 @@ _KEY_ROWS = (
 # Dialogs indent their rows or use other markers.
 _BLINKING_BULLET = re.compile(r"^((?:\x1b\[[0-9;:]*m)*)(?:●|⏺|•|◦)".encode())
 _ELAPSED = re.compile(r"(?:\x1b\[[0-9;:]*m)* (?:·|\() ?(?:\d+[hm] ?)*\d+s\b(?:\x1b\[[0-9;:]*m)*".encode())
-DIALOG_KEYS = {f"key:{key}": key for row in _KEY_ROWS for _, key in row}
+DIALOG_KEYS = {key for row in _KEY_ROWS for _, key in row}
+SELECTION_KEYS = {key for _, key in _KEY_ROWS[0]}
+_CHOICE_ROW = re.compile(r"^\s*[│|]?\s*(?:[❯›>]|\d+(?:[.)]|\s))")
+_STATUS_ROW = re.compile(r"\d{1,2}:\d{2}|[│|·].*[│|·]")
 
 
 PAGE_KEYS = (("PgUp", "PPage"), ("PgDn", "NPage"))
 REFRESH_BUTTON = ("🔄 Refresh", "refresh")
+MENU_BUTTON = ("☰ Menu", "menu")
+QUEUED_KEYBOARD = {"inline_keyboard": [[{"text": label, "callback_data": data}
+                                        for label, data in (("Cancel", "cancel"), SCREEN_BUTTON)]]}
 
 
-def screen_keyboard():
-    """Every picture carries the same menu: the owner sees what a key would act on."""
-    rows = [[{"text": label, "callback_data": f"key:{key}"} for label, key in row] for row in _KEY_ROWS]
-    row = [{"text": label, "callback_data": data} for label, data in (*PAGE_KEYS, REFRESH_BUTTON)]
+def screen_keyboard(revision):
+    rows = [[{"text": label, "callback_data": f"key:{key}:{revision}"} for label, key in row] for row in _KEY_ROWS]
+    row = [{"text": label, "callback_data": data} for label, data in (*PAGE_KEYS, REFRESH_BUTTON, MENU_BUTTON)]
     return {"inline_keyboard": [*rows, row]}
 
 
@@ -388,9 +389,8 @@ class Picture:
         if screen is None:
             return None
         rows = tuple(_ELAPSED.sub(b"", _BLINKING_BULLET.sub(rb"\1 ", row)).rstrip(b" ") for row in raw.split(b"\n"))
-        nonempty = [i for i, row in enumerate(visible_text(raw).split("\n")) if row.strip()]
-        # A short capture may show only the dialog. Keep its rows comparable.
-        footer = frozenset(nonempty[-2:]) if len(nonempty) > 2 else frozenset()
+        nonempty = [(i, row) for i, row in enumerate(visible_text(raw).split("\n")) if row.strip()]
+        footer = frozenset(i for i, row in nonempty[-2:] if _STATUS_ROW.search(row) and not _CHOICE_ROW.match(row))
         refusal = input_refusal(entry.origin.agent, screen, raw, "text", for_keys=True)
         if refusal not in (DIALOG, UNSURE):
             # Enter would submit a draft, so an editor near the bottom has to match too.
@@ -400,15 +400,16 @@ class Picture:
     @property
     def dialog(self):
         """Text fills the open field instead of starting a turn."""
-        return self.screen.accepts_keys and self.refusal in (DIALOG, UNSURE)
+        return self.refusal in (DIALOG, UNSURE)
 
     def changes(self, other):
         # Keep the color and attributes tmux captured. A selection can change
-        # by color alone. Ignore the footer positions from the displayed frame.
+        # by color alone. A new choice can also replace a footer row.
         if (self.screen.identity != other.screen.identity or len(self.rows) != len(other.rows)
                 or any(self.screen.fields[name] != other.screen.fields[name] for name in ("pane_width", "pane_height"))):
             return None
-        return frozenset(i for i, (a, b) in enumerate(zip(self.rows, other.rows)) if i not in self.footer and a != b)
+        footer = self.footer & other.footer
+        return frozenset(i for i, (a, b) in enumerate(zip(self.rows, other.rows)) if i not in footer and a != b)
 
     def matches(self, other):
         changes = self.changes(other)
@@ -524,29 +525,22 @@ class Receipt:
     kind: str = "screen"
     detail: str = ""
     project: str = ""
+    revision: str = ""
 
     def current_text(self):
         # The latest completion still identifies a busy session. Once a newer
         # completion arrives, replies to the old turn can only request a screen.
-        return self.text and (self.entry.generation == self.generation
-                              or self.entry.last_completion == self.generation
-                              and self.entry.turn in (Turn.BUSY, Turn.PAUSED, Turn.DIALOG))
+        return self.text and self.generation in (self.entry.generation, self.entry.last_completion)
 
-    def accepts(self, value, callback):
-        if value == "/screen":
-            return True
-        return not callback and (self.picture is not None and not self.text or self.entry.generation == self.generation or self.current_text())
+    @property
+    def accepts(self):
+        return (self.picture is not None and not self.text or self.entry.generation == self.generation
+                or self.current_text())
 
     def caption(self, note=""):
         origin = self.entry.origin
         return event_notice(AGENTS[origin.agent], self.project or origin.project, self.kind, self.detail,
                             session_id=self.entry.session_id, caption=True, note=note)
-
-
-@dataclass(frozen=True)
-class SessionPage:
-    entries: tuple[Registration, ...]
-    expires: float
 
 
 class Bot:
@@ -597,12 +591,11 @@ class Bot:
 
     def remember(self, message_id, receipt, *, notice=False):
         with self.service.lock:
-            if isinstance(receipt, Receipt):
-                entry = receipt.entry
-                if not entry.origin.target or not self.has_entry_locked(entry):
-                    return
-                if entry.generation != receipt.generation and not (notice or receipt.picture):
-                    return
+            entry = receipt.entry
+            if not entry.origin.target or not self.has_entry_locked(entry):
+                return
+            if entry.generation != receipt.generation and not (notice or receipt.picture):
+                return
             self.receipts[message_id] = receipt
             while len(self.receipts) > MAX_RECEIPTS:
                 del self.receipts[next(iter(self.receipts))]
@@ -762,6 +755,9 @@ class Bot:
         if command == "/help" and not arg:
             self.say(HELP)
             return
+        if command in {"/menu", "/start"} and not arg:
+            self.show_menu(entries)
+            return
         # Limits belong to the account, so a reply to some session notice changes nothing.
         if command == "/usage" and not arg:
             if entries:
@@ -775,40 +771,17 @@ class Bot:
             target_id = original.get("message_id") if isinstance(original, dict) else None
             if (not isinstance(original_chat, dict) or original_chat.get("id") != self.chat
                     or type(target_id) is not int or "external_reply" in message):
-                self.refuse(message_id, "This reply does not identify a local session. Use /sessions.")
+                self.refuse(message_id, "This reply does not identify a local session. Use /menu.")
                 return
             self.reply(target_id, value, source_id=message_id)
             return
 
-        if command in {"/screen", "/status", "/help", "/usage"} and arg:
+        if command in {"/menu", "/start", "/help", "/usage"} and arg:
             self.say(f"Use {command} without arguments.")
-        elif command == "/sessions":
-            self.show_sessions(entries, arg.strip())
-        elif command == "/select":
-            if not entries:
-                self.say(NO_SESSIONS)
-            elif not arg:
-                self.say("Use /select ID with a session ID from /sessions.")
-            else:
-                self.select(next((item for item in entries if item.session_id == arg.strip()), None))
-        elif command in {"/status", "/screen"}:
-            entry = self.selected
-            if not entries:
-                self.say(NO_SESSIONS)
-            elif entry is None:
-                self.say("No session selected. Choose one with /sessions.")
-            elif not any(entry is item for item in entries):
-                self.say(UNAVAILABLE)
-            elif command == "/status":
-                self.say(self.describe(entry, pane_fields(entry)))
-            else:
-                self.show(entry)
-        elif command == "/start":
-            self.say("Use /sessions to select a session or /help for commands." if entries else NO_SESSIONS)
         elif command.startswith(("/", "!")):
             self.refuse(message_id, "Unknown command. Text starting with / or ! is reserved. Use /help.")
         elif not entries or self.selected is None:
-            self.refuse(message_id, "No session selected. Choose one with /sessions." if entries else NO_SESSIONS)
+            self.refuse(message_id, "No session selected. Choose one with /menu." if entries else NO_SESSIONS)
         else:
             self.accept_text(self.selected, value, message_id)
 
@@ -868,7 +841,8 @@ class Bot:
             if not entry:
                 self.say("This queued message is no longer available.")
             return
-        if not self.entries():
+        entries = self.entries()
+        if not entries:
             self.say(NO_SESSIONS)
             return
         data = query.get("data")
@@ -876,67 +850,66 @@ class Bot:
         # bot message's date, so the poll offset determines when it was pressed.
         if (type(date) is not int or date <= 0 or type(message_id) is not int or message_id <= 0
                 or not isinstance(data, str)):
-            self.say("This button is unavailable. Use /sessions.")
+            self.say("This button is unavailable. Use /menu.")
             return
         action, sep, arg = data.partition(":")
+        # Session IDs outlive the message, so a menu of any age still works.
         if action == "select" and sep:
-            with self.service.lock:
-                page = self.receipts.get(message_id)
-                entry = None
-                if isinstance(page, SessionPage) and time.monotonic() < page.expires:
-                    entry = next((item for item in page.entries
-                                  if item.session_id == arg and self.has_entry_locked(item)), None)
-            self.select(entry)
+            self.select(next((item for item in entries if item.session_id == arg), None))
+        elif action == "menu-page" and re.fullmatch(r"[0-9]{1,4}", arg):
+            self.show_menu(entries, number=int(arg), edit_id=message_id)
+        elif data == "menu":
+            self.show_menu(entries)
+        elif data == "usage":
+            self.show_usage()
+        elif data == "help":
+            self.say(HELP)
         elif data == "screen":
-            self.reply(message_id, "/screen", source_id=None, callback=True)
+            self.show_origin(message_id)
         elif data == "refresh":
             self.refresh(message_id)
         elif data in ("PPage", "NPage"):
             self.page(message_id, data)
-        elif key := DIALOG_KEYS.get(data):
-            self.interact_picture(message_id, key=key)
+        elif action == "key":
+            key, _, revision = arg.partition(":")
+            if key in DIALOG_KEYS and re.fullmatch(r"[0-9a-f]{16}", revision):
+                self.interact_picture(message_id, key=key, revision=revision)
+            else:
+                self.say(PICTURE_GONE)
         else:
-            self.say("Unknown button. Use /sessions.")
+            self.say("Unknown button. Use /menu.")
 
     def select(self, entry):
-        fields = pane_fields(entry) if entry is not None else None
         with self.service.lock:
-            if not fields or not self.has_entry_locked(entry):
-                entry = None
-            else:
-                self.selected = entry
-                generation = entry.generation
-        if entry is None:
+            registered = entry is not None and self.has_entry_locked(entry)
+        if not registered or not pane_fields(entry):
             self.say(UNAVAILABLE)
             return
-        message_id = self.say(self.describe(entry, fields), reply_markup=inline_keyboard(SCREEN_BUTTON))
-        if message_id:
-            self.remember(message_id, Receipt(entry, generation), notice=True)
+        with self.service.lock:
+            if self.has_entry_locked(entry):
+                self.selected = entry
+        self.show(entry)
 
-    def show_sessions(self, entries, arg):
-        if not entries:
-            self.say(NO_SESSIONS)
-            return
+    def show_menu(self, entries, *, number=1, edit_id=None):
         pages = (len(entries) + SESSION_PAGE_SIZE - 1) // SESSION_PAGE_SIZE
-        if arg and (len(arg) > len(str(pages)) or not arg.isascii() or not arg.isdecimal()
-                    or not 1 <= int(arg) <= pages):
-            self.say(f"Choose a page from 1 to {pages} with /sessions PAGE.")
-            return
-        page = int(arg) if arg else 1
-        start = (page - 1) * SESSION_PAGE_SIZE
-        lines, buttons, offered = [], [], []
-        for entry in entries[start:start + SESSION_PAGE_SIZE]:
-            fields = pane_fields(entry)
-            lines.append(self.describe(entry, fields))
-            if fields:
-                buttons.append((self.label(entry), f"select:{entry.session_id}"))
-                offered.append(entry)
+        # Closed sessions can shorten the list since the page was drawn.
+        number = max(1, min(number, pages))
+        start = (number - 1) * SESSION_PAGE_SIZE
+        offered = entries[start:start + SESSION_PAGE_SIZE]
+        lines = [("✓ " if entry is self.selected else "") + self.describe(entry, pane_fields(entry))
+                 for entry in offered]
+        rows = [[{"text": self.label(entry), "callback_data": f"select:{entry.session_id}"}] for entry in offered]
         if pages > 1:
-            navigation = [f"/sessions {n}" for n in (page - 1, page + 1) if 1 <= n <= pages]
-            lines.append(f"Page {page} of {pages} · " + " · ".join(navigation))
-        message_id = self.say("\n".join(lines), reply_markup=inline_keyboard(*buttons))
-        if message_id and offered:
-            self.remember(message_id, SessionPage(tuple(offered), time.monotonic() + PAGE_AGE))
+            rows.append([{"text": label, "callback_data": f"menu-page:{page}"}
+                         for label, page in (("‹", number - 1), ("›", number + 1)) if 1 <= page <= pages])
+        rows.append([{"text": "📊 Usage", "callback_data": "usage"}, {"text": "❓ Help", "callback_data": "help"}])
+        text = "\n".join(lines) or NO_SESSIONS
+        markup = {"inline_keyboard": rows}
+        if edit_id:
+            self._send("editMessageText", {"message_id": edit_id, "text": text, "reply_markup": markup,
+                                           "link_preview_options": {"is_disabled": True}})
+        else:
+            self.say(text, reply_markup=markup)
 
     @staticmethod
     def label(entry):
@@ -966,7 +939,9 @@ class Bot:
             if not media or not self.has_entry_locked(entry) or self.service.stopped.is_set():
                 return None
         method, attachment = media
-        markup = screen_keyboard()
+        # Even an identical redraw must retire a queued tap of a submit key.
+        receipt = replace(receipt, revision=secrets.token_hex(8))
+        markup = screen_keyboard(receipt.revision)
         request_options = {"chat": int(entry.credentials[1]), "proxy": proxy}
         message_id = None
         if edit_id:
@@ -1046,8 +1021,10 @@ class Bot:
         with self.service.lock:
             if not self.current_locked(entry, capture_generation):
                 picture = None
+            elif picture:
+                self.settle_locked(entry, picture)
         if picture is None:
-            self.say("The pane is unavailable or changed during capture. Try /screen again.")
+            self.say_about(entry, "The pane is unavailable or changed during capture. Tap Screen to try again.")
             return
         note = note or self.screen_note(entry, picture, generation)
         receipt = Receipt(entry, generation, text=not picture.dialog, picture=picture)
@@ -1067,12 +1044,40 @@ class Bot:
             current = self.current_locked(entry, capture_generation)
             registered = current or self.has_entry_locked(entry)
         if not current:
-            self.say("The pane changed while the screen was uploading. Try /screen again."
-                     if registered else UNAVAILABLE)
+            self.say_about(entry, "The pane changed while the screen was uploading. Tap Screen to try again."
+                           if registered else UNAVAILABLE)
             return
         self.picture_fallback(receipt, picture, note)
 
+    @staticmethod
+    def idle_picture(entry, screen, raw):
+        """An interrupted turn has no Stop, so text queued behind it would wait forever."""
+        if input_refusal(entry.origin.agent, screen, raw, "text", require_idle=True):
+            return None
+        # A spinner can sit above a task list, too far from the editor. Only a still pane is idle.
+        return sample_picture(entry)
+
+    def settle_locked(self, entry, picture):
+        """Catch up with the pane: neither a local answer nor an interrupted turn always sends an event."""
+        if picture.dialog or not picture.screen.accepts_keys:
+            return
+        # Antigravity reports its own resumption. A pending notice can precede its dialog's redraw.
+        if entry.turn is Turn.DIALOG and entry.origin.agent != "agy" and entry.dialog_notice is None:
+            self.service.answer_dialog_locked(entry, None, interrupted=False)
+        if entry.turn is not Turn.BUSY or picture.volatile:
+            return
+        refusal = input_refusal(entry.origin.agent, picture.screen, picture.raw, "text", require_idle=True)
+        # Claude can put an interrupted prompt back into its editor. Antigravity's draft check precedes its busy check.
+        if refusal and (refusal != DRAFT or entry.origin.agent == "agy"):
+            return
+        if not entry.codex_endpoint:
+            entry.turn = Turn.UNKNOWN
+        if entry.queued and entry.queued.message_id:
+            self.schedule_locked(entry)
+
     def screen_note(self, entry, picture, generation):
+        if not picture.screen.accepts_keys:
+            return PANE_LOCKED
         if picture.dialog:
             return "Use the keys or reply to fill a text field. Tap Enter when ready."
         return self.screen_state(entry, picture) + self.reply_note(entry, picture, generation)
@@ -1110,17 +1115,17 @@ class Bot:
         if message_id:
             self.remember(message_id, replace(receipt, picture=None), notice=True)
 
-    def interact_picture(self, message_id, *, key=None, value=None, source_id=None):
+    def interact_picture(self, message_id, *, key=None, revision=None, value=None, source_id=None):
         receipt = self.picture_receipt(message_id)
         if receipt is None:
             self.refuse(source_id, PICTURE_GONE)
             return
         if value is not None and (reason := text_refusal(value)):
-            self.refuse(source_id, reason)
+            self.refuse(source_id, reason, receipt.entry)
             return
         entry = receipt.entry
-        if receipt.scroll:
-            # The owner looked at history. Show what the input would reach first.
+        if receipt.scroll or (key and key not in SELECTION_KEYS and revision != receipt.revision):
+            # A history picture or a queued tap can show an older selection.
             self.show(entry, refreshed=(message_id, receipt), note=PASTE_CHANGED if value is not None else SCREEN_CHANGED)
             return
         generation = entry.generation
@@ -1148,7 +1153,7 @@ class Bot:
             else:
                 reason = dialog_paste_refusal(current.screen, value)
                 if reason:
-                    self.refuse(source_id, reason)
+                    self.refuse(source_id, reason, entry)
                     return
 
                 def confirm():
@@ -1165,36 +1170,57 @@ class Bot:
                 result = None
                 send_text(entry, current.screen, value, commit=commit, enter=False, confirm=confirm)
                 if reason:
-                    self.refuse(source_id, reason)
+                    self.refuse(source_id, reason, entry)
                     return
         changed = result == b"changed\n"
-        note = "" if result == b"sent\n" else UNCONFIRMED
-        if changed:
-            note = PASTE_CHANGED if value is not None else SCREEN_CHANGED
+        sent = result == b"sent\n"
         picture = fresh_picture(entry, current if changed else None)
-        editor = picture and picture.refusal in ("", DRAFT)
+        note = "" if sent else UNCONFIRMED
+        if changed:
+            if any(frame and not frame.screen.accepts_keys for frame in (current, picture)):
+                note = PANE_LOCKED
+            else:
+                note = PASTE_CHANGED if value is not None else SCREEN_CHANGED
+        answered = key is not None and sent and current.dialog
+        closed = bool(answered and picture and not picture.dialog)
+        frame_changed = picture is not None and not receipt.picture.matches(picture)
+        forget_request = changed and (frame_changed or current is not None and not receipt.picture.matches(current))
+        next_request = None
         with self.service.lock:
             if not self.has_entry_locked(entry) or self.service.stopped.is_set():
                 return
             # Retire this frame before trying another upload. It may still be
             # visible on the phone if Telegram rejects the edit.
             self.receipts[message_id] = replace(receipt, picture=None)
-            if picture and entry.generation == generation and entry.turn is Turn.DIALOG:
-                if editor:
-                    entry.turn = Turn.UNKNOWN
-                    entry.dialog_picture = None
-                elif (previous := entry.dialog_picture) and (previous is receipt.picture or previous.matches(receipt.picture)):
-                    entry.dialog_picture = picture
+            previous = entry.dialog_picture
+            tracked = previous is not None and current is not None and previous.matches(current)
+            kind = entry.dialog_request.kind if tracked and entry.dialog_request else receipt.kind
+            replaced = (answered and key in {"Enter", "Escape"} and kind in PERMISSION_NOTICES
+                        and frame_changed and picture.dialog)
+            forget_request |= replaced
+            if picture and entry.generation == generation:
+                if closed and entry.turn in (Turn.DIALOG, Turn.BUSY, Turn.UNKNOWN):
+                    self.service.answer_dialog_locked(entry, None, interrupted=key == "Escape")
+                elif entry.turn is Turn.DIALOG:
+                    if replaced:
+                        next_request = self.service.answer_dialog_locked(entry, picture, interrupted=False)
+                    elif sent and tracked:
+                        entry.dialog_picture = picture
+                if key in {"Enter", "Escape"} and sent:
+                    self.settle_locked(entry, picture)
+        if next_request:
+            receipt = replace(receipt, kind=next_request.kind, detail=next_request.detail, project=next_request.project)
+        elif forget_request:
+            receipt = replace(receipt, kind="screen", detail="")
         if not picture:
             message = self.say(receipt.caption(note or PANE_CHANGED), screen=True, reply_markup=inline_keyboard(SCREEN_BUTTON),
                                chat=int(entry.credentials[1]))
             if message:
                 self.remember(message, replace(receipt, picture=None, text=False), notice=True)
             return
-        if (value is not None and result == b"sent\n" and receipt.picture.matches(picture)
+        if (value is not None and sent and receipt.picture.matches(picture)
                 and all(current.screen.fields[name] == picture.screen.fields[name] for name in ("cursor_x", "cursor_y"))):
             note = "The dialog took no text."
-        closed = editor and receipt.picture.dialog
         receipt = replace(receipt, picture=picture, text=not picture.dialog)
         if not note:
             # The caption still names the request, so say that it is over.
@@ -1205,24 +1231,32 @@ class Bot:
                     return
             self.picture_fallback(receipt, picture, note)
 
-    def reply(self, message_id, value, *, source_id, callback=False):
+    def receipt_target(self, message_id):
         with self.service.lock:
             receipt = self.receipts.get(message_id)
-            available = (isinstance(receipt, Receipt) and self.has_entry_locked(receipt.entry)
-                         and receipt.accepts(value, callback))
-            if available:
-                generation = receipt.entry.generation if receipt.current_text() else receipt.generation
-        if not available:
+            if receipt is None or not self.has_entry_locked(receipt.entry):
+                return None, 0
+            return receipt, receipt.entry.generation if receipt.current_text() else receipt.generation
+
+    def show_origin(self, message_id):
+        receipt, generation = self.receipt_target(message_id)
+        if receipt:
+            self.show(receipt.entry, generation=generation)
+        else:
+            self.say("This message has no controllable session. Use /menu.")
+
+    def reply(self, message_id, value, *, source_id):
+        receipt, generation = self.receipt_target(message_id)
+        if not receipt or not receipt.accepts:
             self.refuse(source_id, "This reply target expired, changed or has no controllable session. "
-                        "Check Screen or use /sessions.")
+                        "Tap Screen on it or use /menu.", receipt and receipt.entry)
             return
         entry = receipt.entry
-        if value == "/screen":
-            self.show(entry, generation=generation)
-        elif receipt.picture and not receipt.text:
+        if receipt.picture and not receipt.text:
             self.interact_picture(message_id, value=value, source_id=source_id)
         elif not receipt.text:
-            self.refuse(source_id, DIALOG if entry.turn is Turn.DIALOG else "This notice is for /screen only.")
+            self.refuse(source_id, DIALOG if entry.turn is Turn.DIALOG
+                        else "This notice takes no text. Tap Screen for the live pane.", entry)
         else:
             self.accept_text(entry, value, source_id, generation=generation)
 
@@ -1233,20 +1267,35 @@ class Bot:
                 "chat_id": chat, "message_id": source_id, "reaction": [{"type": "emoji", "emoji": emoji}],
             }, proxy=self.proxy, timeout=2)
 
-    def refuse(self, source_id, reason):
+    def refuse(self, source_id, reason, entry=None):
         if source_id is not None:
             self.react(self.chat, source_id, "👎")
-        self.say(reason, reply_to=source_id)
+        self.say_about(entry, reason, reply_to=source_id)
 
-    def outcome(self, pending, reason):
+    def screen_receipt(self, entry):
+        with self.service.lock:
+            return Receipt(entry, entry.generation) if entry and self.has_entry_locked(entry) else None
+
+    def say_about(self, entry, text, *, reply_to=None):
+        """Offer the pane right where the message sends the user to look at it."""
+        receipt = self.screen_receipt(entry)
+        message_id = self.say(text, reply_to=reply_to, reply_markup=inline_keyboard(SCREEN_BUTTON) if receipt else None)
+        if message_id and receipt:
+            self.remember(message_id, receipt, notice=True)
+
+    def outcome(self, entry, pending, reason):
         # The last grant can retire and the poller change chats during delivery.
         self.react(pending.chat, pending.source_id, "👎" if reason else "👍")
-        body = {"chat_id": pending.chat, "message_id": pending.message_id,
-                "text": reason or "Delivered.", "reply_markup": {"inline_keyboard": []}}
-        if not self.request(self.token, "editMessageText", body, proxy=self.proxy, timeout=5):
-            self.request(self.token, "sendMessage", {
-                "chat_id": pending.chat, "text": body["text"], "reply_parameters": {"message_id": pending.source_id},
-            }, proxy=self.proxy, timeout=5)
+        receipt = self.screen_receipt(entry)
+        text, markup = reason or "Delivered.", inline_keyboard(SCREEN_BUTTON) if receipt else {"inline_keyboard": []}
+        message_id = self._send("editMessageText", {
+            "message_id": pending.message_id, "text": text, "reply_markup": markup}, chat=pending.chat)
+        if not message_id:
+            message_id = self._send("sendMessage", {
+                "text": text, "reply_markup": markup, "reply_parameters": {"message_id": pending.source_id},
+            }, chat=pending.chat)
+        if message_id and receipt:
+            self.remember(message_id, receipt, notice=True)
 
     def drop_locked(self, entry, reason):
         pending = entry.queued
@@ -1254,7 +1303,7 @@ class Bot:
             entry.queued = None
             pending.reason = "Not delivered. " + reason
             if pending.message_id:
-                self.service.text_jobs.put(partial(self.outcome, pending, pending.reason))
+                self.service.text_jobs.put(partial(self.outcome, entry, pending, pending.reason))
 
     def schedule_locked(self, entry):
         self.service.text_jobs.put(partial(self.deliver_text, entry, entry.queued, after_stop=True))
@@ -1272,7 +1321,7 @@ class Bot:
 
     def accept_text(self, entry, value, source_id, *, generation=None):
         if reason := text_refusal(value):
-            self.refuse(source_id, reason)
+            self.refuse(source_id, reason, entry)
             return
         with self.service.lock:
             reason = self.blocked_locked(entry, probe_dialog=True)
@@ -1282,12 +1331,14 @@ class Bot:
             require_idle = entry.turn is Turn.UNKNOWN
             endpoint = entry.codex_endpoint
         if reason:
-            self.refuse(source_id, reason)
+            self.refuse(source_id, reason, entry)
             return
-        screen, refusal = None, ""
+        screen, refusal, picture = None, "", None
         if not endpoint:
             screen, raw = capture(entry, for_queue=for_queue)
             refusal = input_refusal(entry.origin.agent, screen, raw, value, require_idle=require_idle)
+            if for_queue and not refusal:
+                picture = self.idle_picture(entry, screen, raw)
         with self.service.lock:
             reason = self.blocked_locked(entry, probe_dialog=True)
             if entry.generation != generation:
@@ -1296,7 +1347,11 @@ class Bot:
             # Antigravity reports its own resumption, so its blocked state stands.
             if (not reason and not endpoint and entry.turn is Turn.DIALOG and entry.origin.agent != "agy"
                     and refusal in ("", DRAFT)):
-                self.service.advance_locked(entry, "resumed")
+                self.service.answer_dialog_locked(entry, None, interrupted=False)
+            if not reason and picture:
+                self.settle_locked(entry, picture)
+                if entry.turn is Turn.UNKNOWN:
+                    screen = picture.screen
             reason = reason or (DIALOG if entry.turn is Turn.DIALOG and not endpoint else refusal)
             if not reason:
                 # A lost turn/start reply can leave us without a matching Stop.
@@ -1305,18 +1360,20 @@ class Bot:
                 pending = PendingText(source_id, self.chat, value, screen.identity if screen else None)
                 entry.queued = pending
         if reason:
-            self.refuse(source_id, reason)
+            self.refuse(source_id, reason, entry)
             return
         self.react(self.chat, source_id, "👀")
         self.acknowledge_text(entry, pending, busy, screen)
 
     def acknowledge_text(self, entry, pending, busy, screen=None, *, edit_id=None):
         text = ("Queued for " if busy else "Sending to ") + self.label(entry) + "."
-        markup = inline_keyboard(("Cancel", "cancel")) if busy else None
+        markup = QUEUED_KEYBOARD if busy else None
         if edit_id:
             ack = self._send("editMessageText", {"message_id": edit_id, "text": text, "reply_markup": markup})
         else:
             ack = self.say(text, reply_to=pending.source_id, reply_markup=markup)
+        if ack and busy and (receipt := self.screen_receipt(entry)):
+            self.remember(ack, receipt, notice=True)
         with self.service.lock:
             # Stop, a new turn or retirement can arrive before Telegram returns the button ID.
             if not ack:
@@ -1326,13 +1383,13 @@ class Bot:
                 pending.message_id = ack
                 reason = pending.reason
                 if not reason and busy:
-                    if entry.turn in (Turn.PAUSED, Turn.WAITING):
+                    if entry.turn in (Turn.PAUSED, Turn.WAITING, Turn.UNKNOWN):
                         self.schedule_locked(entry)
                     return
         if not ack:
-            self.refuse(pending.source_id, "Could not acknowledge the message. Text was not sent.")
+            self.refuse(pending.source_id, "Could not acknowledge the message. Text was not sent.", entry)
         elif reason:
-            self.outcome(pending, reason)
+            self.outcome(entry, pending, reason)
         else:
             self.deliver_text(entry, pending, screen)
 
@@ -1399,9 +1456,9 @@ class Bot:
             self.service.text_jobs.put(partial(self.deliver_codex, entry, pending,
                                                deadline=time.monotonic() + CODEX_RECHECK, generation=recheck))
         elif pending.cancelled and result not in ("sent", None):
-            self.outcome(pending, "Cancelled.")
+            self.outcome(entry, pending, "Cancelled.")
         elif result in ("sent", None):
-            self.outcome(pending, "" if result else UNCONFIRMED)
+            self.outcome(entry, pending, "" if result else UNCONFIRMED)
         else:
             reason = {"busy": TURN_CHANGED, "dialog": DIALOG}.get(result, UNAVAILABLE)
             if result == "busy" and after_stop and changed:
@@ -1409,7 +1466,7 @@ class Bot:
             elif result == "busy" and previous is Turn.UNKNOWN and not changed:
                 # Nothing promises a Stop for a thread this service never saw start.
                 reason = "Codex is not idle yet. Resend when its turn finishes."
-            self.outcome(pending, "Not delivered. " + reason)
+            self.outcome(entry, pending, "Not delivered. " + reason)
 
     def deliver_text(self, entry, pending, screen=None, *, after_stop=False):
         if after_stop:
@@ -1453,7 +1510,7 @@ class Bot:
 
         sent = not reason and send_text(entry, screen, pending.value, commit=commit)
         if attempted:
-            self.outcome(pending, "" if sent else UNCONFIRMED)
+            self.outcome(entry, pending, "" if sent else UNCONFIRMED)
         else:
             with self.service.lock:
                 if ready_locked():
