@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest import mock
@@ -2278,6 +2278,24 @@ class TelegramControlTests(unittest.TestCase):
             self.press_key("Enter", 71)
             tmux.assert_called_once()
 
+    def test_enter_refreshes_when_an_actionable_duration_changes(self):
+        """An elapsed-looking duration in a command or a focused draft must still match before Enter."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        self.bot.selected = self.one
+        for text, cursor_y in (("Wait (5s) before retrying", "0"),
+                               ("Wait · 5s before retrying", "0"), ("› Wait (5s)", "2")):
+            with self.subTest(text=text):
+                screen = self.screen(pane_id="%7", pane_height="12", pane_width="80", cursor_y=cursor_y)
+                shown = (CODEX_DIALOG.replace(b"make check", text.encode()) if cursor_y == "0"
+                         else f"answer\nmore\n{text}\n? for shortcuts".encode())
+                with (mock.patch.object(control, "capture", return_value=(screen, shown)) as capture,
+                      mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+                    self.show()
+                    capture.return_value = screen, shown.replace(b"5s", b"9s")
+                    self.press_key("Enter", 71)
+                    tmux.assert_not_called()
+                    self.assertIn(control.SCREEN_CHANGED, self.requests("editMessageMedia")[-1]["media"]["caption"])
+
     def test_edit_failure_posts_the_new_picture_and_retires_the_old_keys(self):
         """A Telegram edit failure cannot leave two actionable receipts for one tap."""
         self.one.origin = replace(self.one.origin, agent="codex")
@@ -2408,17 +2426,25 @@ class TelegramControlTests(unittest.TestCase):
 
     def test_a_running_tool_row_keeps_the_same_dialog(self):
         """Its bullet and clock move slower than sampling; a tap would be refused and the dialog announced twice."""
-        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
-        frame = "\x1b[38;5;248m● Calling probe\x1b[38;5;248m · 9s\x1b[39m…  \n\n Do you want to proceed?\n ● 1. Yes\n ○ 2. No\n\nEsc to cancel\n12:02\n"
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80", cursor_y="8")
+        menu = "\n\n Do you want to proceed?\n ● 1. Yes\n ○ 2. No\n\nEsc to cancel\n12:02\n"
+        frame = "\x1b[38;5;248m● Calling probe\x1b[38;5;248m · 9s\x1b[39m  " + menu
 
         def picture(text):
             with mock.patch.object(control, "capture", return_value=(screen, text.encode())):
                 return control.Picture.capture(self.one)
 
         clock = "\x1b[38;5;248m · 9s\x1b[39m"
-        for running in (frame.replace("248m●", "248m "), frame.replace("9s\x1b[39m…  ", "1m 10s\x1b[39m… "),
+        for running in (frame.replace("248m●", "248m "), frame.replace("9s\x1b[39m  ", "1m 10s\x1b[39m "),
                         frame.replace(clock, "")):
             self.assertTrue(picture(frame).matches(picture(running)))
+        for status in ("● Running… · 43s", "✽ Working… (\x1b[2m43s\x1b[0m)\x1b[0m  ",
+                       "• Working (43s \x1b[2m•\x1b[0m esc to interrupt)"):
+            with self.subTest(status=status):
+                self.assertTrue(picture(status + menu).matches(picture(status.replace("43s", "44s") + menu)))
+        ellipsis = frame.replace("9s\x1b[39m  ", "9s\x1b[39m…  ")
+        # Claude draws this one while it calls an MCP tool.
+        self.assertTrue(picture(ellipsis).matches(picture(ellipsis.replace("9s", "8s"))))
         moved = frame.replace(" ● 1", "   1")
         self.assertFalse(picture(frame).matches(picture(moved)))
 
@@ -2529,6 +2555,54 @@ class TelegramControlTests(unittest.TestCase):
             self.advance("finished")
             self.assertEqual(self.one.dialog_queue, [])
 
+    def test_dialog_watch_leaves_the_telegram_answer_to_update_its_picture(self):
+        """A watcher tick during a key's redraw must leave the next caption for the existing message edit."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        second = CODEX_DIALOG.replace(b"make check", b"make test")
+        tick, waiting = Event(), Event()
+        wait = self.service.stopped.wait
+
+        def wait_for_tick(interval):
+            if interval != notify_service.DIALOG_WATCH_INTERVAL:
+                return wait(interval)
+            waiting.set()
+            if not tick.wait(2):
+                return True
+            tick.clear()
+            return self.service.stopped.is_set()
+
+        with (mock.patch.object(self.service.stopped, "wait", side_effect=wait_for_tick),
+              mock.patch.object(control, "capture", return_value=(screen, CODEX_DIALOG)) as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            with self.service.lock:
+                for detail in ("make check", "make test"):
+                    self.service.queue_dialog_locked(self.one, "codex", "terminal-permission", detail)
+            self.send_notices()
+            watcher = self.one.dialog_watcher
+            try:
+                self.assertTrue(waiting.wait(2))
+
+                def redraw(entry, _picture=None):
+                    tmux.assert_called_once()
+                    capture.return_value = screen, second
+                    waiting.clear()
+                    tick.set()
+                    self.assertTrue(waiting.wait(2))
+                    self.assertTrue(self.service.deliveries.empty())
+                    return control.Picture.capture(entry)
+
+                with mock.patch.object(control, "fresh_picture", side_effect=redraw):
+                    self.press_key("Enter", 71)
+                edit, = self.requests("editMessageMedia")
+                self.assertIn("make test", edit["media"]["caption"])
+                self.assertEqual(len(self.requests("sendPhoto")), 1)
+            finally:
+                self.service.stopped.set()
+                tick.set()
+                if watcher:
+                    watcher.join(2)
+
     def test_text_after_an_interrupted_turn_does_not_wait_for_a_stop_that_never_comes(self):
         """Claude reports neither a refusal nor Esc, so only the still, idle pane shows that nothing will flush a queue."""
         self.bot.selected = self.one
@@ -2588,6 +2662,24 @@ class TelegramControlTests(unittest.TestCase):
                 capture.return_value = screen, frame
                 self.press_key(key, 71)
                 self.assertEqual(tmux.called, sent)
+
+    def test_escape_on_a_moving_pane_refreshes_after_a_new_turn(self):
+        """A busy picture may interrupt its own turn, but must show the next turn before that bypass applies."""
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        with (mock.patch.object(control, "capture", return_value=(screen, CLAUDE_BUSY)) as capture,
+              mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
+            self.advance("started")
+            self.show()
+            self.advance("started")
+            capture.return_value = screen, b"new turn\n" + CLAUDE_BUSY
+            self.press_key("Escape", 71)
+            tmux.assert_not_called()
+            edit, = self.requests("editMessageMedia")
+            self.assertIn(control.SCREEN_CHANGED, edit["media"]["caption"])
+            capture.return_value = screen, b"new output\n" + CLAUDE_BUSY
+            self.press_key("Escape", 71)
+            tmux.assert_called_once()
 
     def test_a_request_that_arrives_while_the_answer_is_redrawn_keeps_its_notice(self):
         """Its hook can beat the picture of the closed dialog, and the CLI will not report it again."""
@@ -2657,6 +2749,35 @@ class TelegramControlTests(unittest.TestCase):
                     self.assertIn("make &lt;check&gt;", fallback.call_args.args[2]["text"])
                     self.assertEqual(fallback.call_args.args[2]["reply_markup"],
                                      notify.inline_keyboard(notify.SCREEN_BUTTON))
+
+    def test_screen_and_menu_keep_the_matching_questions_caption(self):
+        """An upload retry and a menu selection carry the current question, and a different dialog drops it."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        question = b"Choose a plan\nEnter to select\nEsc to cancel"
+        detail = "Which plan?\n1. Test"
+        with (mock.patch.object(control, "capture", return_value=(screen, question)) as capture,
+              mock.patch.object(control, "pane_fields", return_value=screen.fields),
+              mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}})):
+            self.advance("started")
+            self.api.return_value = None
+            with self.service.lock:
+                self.service.queue_dialog_locked(self.one, "codex", notify_service.LOCAL_QUESTION,
+                                                 detail, "displayed project")
+            self.send_notices()
+            self.api.return_value = {"result": {"message_id": 71}}
+            for button in ("screen", f"select:{self.one.session_id}"):
+                self.press(button, 88)
+                caption = self.assert_photo(question, screen)
+                self.assertIn("Question in the terminal", caption)
+                self.assertIn(detail, caption)
+                self.assertIn("displayed project", caption)
+
+            capture.return_value = screen, CODEX_DIALOG
+            self.press("screen", 88)
+            caption = self.assert_photo(CODEX_DIALOG, screen)
+            self.assertNotIn(detail, caption)
+            self.assertNotIn("displayed project", caption)
 
     def test_dialog_reply_pastes_then_updates_the_same_picture(self):
         """A question or native form keeps the answer in its field until Enter is tapped."""

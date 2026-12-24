@@ -12,7 +12,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event, Thread, current_thread
 import time
 import unittest
 from unittest import mock
@@ -499,6 +499,77 @@ notify_service.run(paths.HOST_LOCK_ROOT)
              for call in https_open.call_args_list],
             ["first error", "second error"],
         )
+
+    def test_held_dialogs_get_their_own_notices_after_local_answers(self):
+        """Selection and status changes keep the first dialog active, but local answers need no new signal."""
+        service = notify_service.Service(deliver=mock.Mock())
+        entry = notify_service.Registration(
+            notify_service.Origin("codex", "project", "id", "target"), ("fake", "101"), None,
+            control_user=101, control_marker="marker", codex_endpoint="/fixture/socket",
+        )
+        bot = telegram_control.Bot(service, "fake", 101, 101, "", request=mock.Mock())
+        service.registrations["id"] = entry
+        service.bots["fake"] = bot
+        fields = dict.fromkeys(telegram_control._FORMATS, "0")
+        screen = telegram_control.Screen(fields | {"pane_width": "80", "pane_height": "12", "cursor_y": "9"}, b"")
+        first = ("spinner a\n● Running… · 5s\nWould you like to run the following command?\n  $ make check\n"
+                 "› 1. Yes\n  2. No\nPress enter to confirm or esc to cancel\n12:01\n").encode()
+        frame = first
+        captures = Queue()
+        main = current_thread()
+
+        def capture(_entry):
+            if current_thread() is not main:
+                captures.put((current_thread(), frame))
+            return screen, frame
+
+        def signal(detail):
+            with service.lock:
+                service.queue_dialog_locked(entry, "codex", "terminal-permission", detail)
+
+        def pending():
+            return service.deliveries.get(timeout=2)[-1]
+
+        with (mock.patch.object(telegram_control, "capture", side_effect=capture),
+              mock.patch.object(telegram_control, "SAMPLE_PAUSE", 0),
+              mock.patch.object(notify_service, "DIALOG_WATCH_INTERVAL", 0.02, create=True),
+              mock.patch.object(bot, "send_picture", return_value=71) as send):
+            watcher = None
+            try:
+                signal("make check")
+                signal("make test")
+                service.send_dialog(entry, "codex", pending())
+                moved = (first.replace("› 1. Yes\n  2. No".encode(), "  1. Yes\n\x1b[1m› 2. No\x1b[0m".encode())
+                         .replace(b"5s", b"9s").replace(b"12:01", b"12:02"))
+                frame = moved
+                signal("make install")
+                service.send_dialog(entry, "codex", pending())
+                self.assertEqual([call.args[0].detail for call in send.call_args_list], ["make check"])
+                for _ in range(2):
+                    while True:
+                        watcher, seen = captures.get(timeout=2)
+                        if seen == moved:
+                            break
+                self.assertTrue(service.deliveries.empty())
+
+                frame = "›".encode()
+                notice = pending()
+                self.assertTrue(notice.possible)
+                self.assertEqual(notice.detail, "make test")
+                frame = first.replace(b"make check", b"make test")
+                service.send_dialog(entry, "codex", notice)
+
+                frame = first.replace(b"make check", b"make install")
+                service.send_dialog(entry, "codex", pending())
+                self.assertEqual([call.args[0].detail for call in send.call_args_list],
+                                 ["make check", "make test", "make install"])
+                watcher.join(timeout=2)
+                self.assertFalse(watcher.is_alive())
+                self.assertTrue(service.deliveries.empty())
+            finally:
+                service.stopped.set()
+                if watcher:
+                    watcher.join(timeout=2)
 
     def test_target_state_distinguishes_paused_stopped_removed_and_unknown(self):
         """A failed tmux listing gives no proof of a live pane or a closed container."""

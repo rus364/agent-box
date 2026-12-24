@@ -353,11 +353,18 @@ _KEY_ROWS = (
 # counts its seconds after a while ("· 43s", "(43s"), both too slowly for
 # sampling to catch.
 # Dialogs indent their rows or use other markers.
-_BLINKING_BULLET = re.compile(r"^((?:\x1b\[[0-9;:]*m)*)(?:●|⏺|•|◦)".encode())
-_ELAPSED = re.compile(r"(?:\x1b\[[0-9;:]*m)* (?:·|\() ?(?:\d+[hm] ?)*\d+s\b(?:\x1b\[[0-9;:]*m)*".encode())
+_SGR = r"\x1b\[[0-9;:]*m"
+_COUNTER_GAP = rf"(?: |{_SGR})*"
+_BLINKING_BULLET = re.compile(rf"^((?:{_SGR})*)(?:●|⏺|•|◦)".encode())
+# A duration inside a sentence can be part of the action the owner is about to approve.
+_ELAPSED = re.compile(
+    (rf"(?:{_SGR})* (?:{_SGR})*(?:·|\(){_COUNTER_GAP}(?:\d+[hm]{_COUNTER_GAP})*\d+s(?:{_SGR})*"
+     rf"(?=(?:…)?{_COUNTER_GAP}(?:$|\){_COUNTER_GAP}$|·|•))").encode()
+)
 DIALOG_KEYS = {key for row in _KEY_ROWS for _, key in row}
 SELECTION_KEYS = {key for _, key in _KEY_ROWS[0]}
 _CHOICE_ROW = re.compile(r"^\s*[│|]?\s*(?:[❯›>]|\d+(?:[.)]|\s))")
+_SELECTION_MARKER = re.compile(r"^(\s*(?:[│|]\s*)?)[❯›>](?=\s|$)")
 _STATUS_ROW = re.compile(r"\d{1,2}:\d{2}|[│|·].*[│|·]")
 
 
@@ -388,13 +395,16 @@ class Picture:
         screen, raw = capture(entry)
         if screen is None:
             return None
-        rows = tuple(_ELAPSED.sub(b"", _BLINKING_BULLET.sub(rb"\1 ", row)).rstrip(b" ") for row in raw.split(b"\n"))
+        cursor = int(screen.fields["cursor_y"])
+        rows = tuple((row if i == cursor else _ELAPSED.sub(b"", _BLINKING_BULLET.sub(rb"\1 ", row))).rstrip(b" ")
+                     for i, row in enumerate(raw.split(b"\n")))
         nonempty = [(i, row) for i, row in enumerate(visible_text(raw).split("\n")) if row.strip()]
-        footer = frozenset(i for i, row in nonempty[-2:] if _STATUS_ROW.search(row) and not _CHOICE_ROW.match(row))
+        footer = frozenset(i for i, row in nonempty[-2:]
+                           if i != cursor and _STATUS_ROW.search(row) and not _CHOICE_ROW.match(row))
         refusal = input_refusal(entry.origin.agent, screen, raw, "text", for_keys=True)
         if refusal not in (DIALOG, UNSURE):
             # Enter would submit a draft, so an editor near the bottom has to match too.
-            footer = frozenset(i for i in footer if i > int(screen.fields["cursor_y"]))
+            footer = frozenset(i for i in footer if i > cursor)
         return cls(screen, raw, rows, footer, refusal)
 
     @property
@@ -402,18 +412,24 @@ class Picture:
         """Text fills the open field instead of starting a turn."""
         return self.refusal in (DIALOG, UNSURE)
 
-    def changes(self, other):
-        # Keep the color and attributes tmux captured. A selection can change
-        # by color alone. A new choice can also replace a footer row.
+    def _dialog_rows(self):
+        return [_SELECTION_MARKER.sub(r"\1 ", row).rstrip() for row in visible_text(b"\n".join(self.rows)).split("\n")]
+
+    def changes(self, other, *, dialog_text=False):
         if (self.screen.identity != other.screen.identity or len(self.rows) != len(other.rows)
                 or any(self.screen.fields[name] != other.screen.fields[name] for name in ("pane_width", "pane_height"))):
             return None
+        # Input checks retain the styles because a selection can change by color alone.
+        a_rows, b_rows = (self._dialog_rows(), other._dialog_rows()) if dialog_text else (self.rows, other.rows)
         footer = self.footer & other.footer
-        return frozenset(i for i, (a, b) in enumerate(zip(self.rows, other.rows)) if i not in footer and a != b)
+        return frozenset(i for i, (a, b) in enumerate(zip(a_rows, b_rows)) if i not in footer and a != b)
 
-    def matches(self, other):
-        changes = self.changes(other)
+    def matches(self, other, *, dialog_text=False):
+        changes = self.changes(other, dialog_text=dialog_text)
         return changes is not None and len(self.volatile) <= 3 and changes <= self.volatile
+
+    def same_dialog(self, other):
+        return self.dialog and other.dialog and self.matches(other, dialog_text=True)
 
 
 SAMPLE_PAUSE = 0.5
@@ -1018,11 +1034,14 @@ class Bot:
             self.say(UNAVAILABLE)
             return
         picture = fresh_picture(entry)
+        request = None
         with self.service.lock:
             if not self.current_locked(entry, capture_generation):
                 picture = None
             elif picture:
                 self.settle_locked(entry, picture)
+                if picture.dialog and entry.dialog_picture and entry.dialog_picture.matches(picture):
+                    request = entry.dialog_request
         if picture is None:
             self.say_about(entry, "The pane is unavailable or changed during capture. Tap Screen to try again.")
             return
@@ -1033,10 +1052,12 @@ class Bot:
             edit_id, previous = refreshed
             receipt = replace(receipt, project=previous.project)
             # The request still describes the same dialog, but not whatever replaced it.
-            if picture.dialog and (same or previous.picture.matches(picture)):
-                receipt = replace(receipt, kind=previous.kind, detail=previous.detail)
+            if request is None and picture.dialog and (same or previous.picture.matches(picture)):
+                request = previous
             with self.service.lock:
                 self.receipts[edit_id] = replace(previous, picture=None)
+        if request:
+            receipt = replace(receipt, kind=request.kind, detail=request.detail, project=request.project)
         if self.send_picture(receipt, picture, note, edit_id=edit_id):
             return
         # The grant or turn can disappear while the upload is in flight.
@@ -1128,14 +1149,25 @@ class Bot:
             # A history picture or a queued tap can show an older selection.
             self.show(entry, refreshed=(message_id, receipt), note=PASTE_CHANGED if value is not None else SCREEN_CHANGED)
             return
-        generation = entry.generation
+        with self.service.lock:
+            entry.dialog_input = True
+            generation = entry.generation
+        try:
+            self._interact_picture(message_id, receipt, generation, key=key, value=value, source_id=source_id)
+        finally:
+            with self.service.lock:
+                entry.dialog_input = False
+
+    def _interact_picture(self, message_id, receipt, generation, *, key, value, source_id):
+        entry = receipt.entry
         current = Picture.capture(entry)
 
         def matches(frame):
             if not frame or not frame.screen.accepts_keys:
                 return False
-            # The pane of a working agent never holds still, and interrupting it approves nothing.
-            interrupts = (key == "Escape" and not receipt.picture.dialog and not frame.dialog
+            # Output can move while Esc is in flight, but only the pictured turn can take that shortcut.
+            interrupts = (key == "Escape" and receipt.generation == generation
+                          and not receipt.picture.dialog and not frame.dialog
                           and frame.screen.identity == receipt.picture.screen.identity)
             return (interrupts or receipt.picture.matches(frame)) and (value is None or frame.dialog)
 
@@ -1191,6 +1223,8 @@ class Bot:
         forget_request = changed and (frame_changed or current is not None and not receipt.picture.matches(current))
         next_request = None
         with self.service.lock:
+            # The watcher can resume once the answer and its redraw have been accounted for.
+            entry.dialog_input = False
             if not self.has_entry_locked(entry) or self.service.stopped.is_set():
                 return
             # Retire this frame before trying another upload. It may still be

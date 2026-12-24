@@ -197,9 +197,10 @@ The arrows, **Enter**, **Tab**, **Space** and **Esc** go to the terminal and
 update the same message. If the pane changed, the bot only refreshes the
 picture. Review it before tapping again. The comparison ignores status rows near
 the bottom and rows that visibly animate. Leave copy mode or unlock the pane
-before using the keys. With an open editor, **Enter** submits the draft
-shown and **Esc** interrupts the turn, even while the output keeps moving. In Antigravity and Codex, **Esc** in
-a dialog also interrupts the turn. **PgUp** and **PgDn** show earlier output:
+before using the keys. With an open editor, **Enter** submits the draft shown
+and **Esc** interrupts the pictured turn, even while its output keeps moving.
+In Antigravity and Codex, **Esc** in a dialog also interrupts the turn.
+**PgUp** and **PgDn** show earlier output:
 a full-screen CLI such as Claude scrolls itself, for the others the bot reads
 the tmux history without moving the terminal. **Refresh** returns to the live
 screen and tells whether the agent is working or idle. Tap **Menu** to switch

@@ -46,6 +46,7 @@ POSSIBLE_DIALOGS = {
 PERMISSION_NOTICES = {"permission", "terminal-permission"}
 PICTURE_NOTICES = PERMISSION_NOTICES | {"terminal-question", "terminal-input", "input"}
 MAX_DIALOG_QUEUE = 4
+DIALOG_WATCH_INTERVAL = 1
 COMPLETIONS = {"finished", "failed", "oversized", "stopped"}
 CODEX_ENDPOINT = "codex-endpoint"
 CODEX_LOCAL = "local"  # Sent as the endpoint when Remote Control fell back to an isolated local client.
@@ -96,6 +97,8 @@ class Registration:
     dialog_picture: Picture | None = field(default=None, repr=False)
     dialog_request: DialogNotice | None = field(default=None, repr=False)
     dialog_queue: list[DialogNotice] = field(default_factory=list, repr=False)
+    dialog_watcher: Thread | None = field(default=None, repr=False)
+    dialog_input: bool = field(default=False, repr=False)
     codex_endpoint: str = ""
     watcher: socket.socket | None = field(default=None, repr=False)
 
@@ -140,6 +143,7 @@ class DialogNotice:
     possible: bool
     project: str
     behind: int = 0  # Requests already waiting behind the previous dialog.
+    saw_no_dialog: bool = False
 
 
 class TargetState(Enum):
@@ -576,24 +580,59 @@ class Service:
         notice.behind = len(entry.dialog_queue)
         self.probe_dialog_locked(entry, notice)
 
-    @staticmethod
-    def hold_dialog_locked(entry, notice):
+    def hold_dialog_locked(self, entry, notice):
         if entry.dialog_request and entry.dialog_request.detail == notice.detail:
             return
         if (len(entry.dialog_queue) < MAX_DIALOG_QUEUE
                 and all(request.detail != notice.detail for request in entry.dialog_queue)):
             entry.dialog_queue.append(notice)
+            self.start_dialog_watch_locked(entry)
+
+    def start_dialog_watch_locked(self, entry):
+        if (entry.dialog_watcher is None and entry.dialog_picture and entry.dialog_queue
+                and not self.stopped.is_set()):
+            watcher = Thread(target=self.watch_dialog, args=(entry,), daemon=True)
+            with suppress(RuntimeError):
+                watcher.start()
+                entry.dialog_watcher = watcher
+
+    def watch_dialog(self, entry):
+        from .telegram_control import DIALOG, Picture
+
+        while not self.stopped.wait(DIALOG_WATCH_INTERVAL):
+            with self.lock:
+                previous = entry.dialog_picture
+                bot = self.bots.get(entry.credentials[0])
+                if not (previous and entry.dialog_queue and bot and bot.has_entry_locked(entry)):
+                    entry.dialog_watcher = None
+                    return
+                if entry.dialog_notice or entry.dialog_input:
+                    continue
+            try:
+                picture = Picture.capture(entry)
+                if picture is None or previous.same_dialog(picture):
+                    continue
+            except (OSError, ValueError, RecursionError):
+                continue
+            with self.lock:
+                # Telegram may have advanced the queue while capture was outside the lock.
+                if (entry.dialog_picture is previous and entry.dialog_queue and not entry.dialog_notice
+                        and not entry.dialog_input and not self.stopped.is_set()):
+                    self.probe_next_dialog_locked(entry, saw_no_dialog=picture.refusal != DIALOG)
+        with self.lock:
+            entry.dialog_watcher = None
 
     def probe_dialog_locked(self, entry, notice):
         self.deliveries.put_nowait((entry, entry.origin.agent, notice.kind, notice.detail, notice.project,
                                     entry.generation, notice))
         entry.dialog_notice = notice
 
-    def probe_next_dialog_locked(self, entry):
+    def probe_next_dialog_locked(self, entry, *, saw_no_dialog=False):
         if entry.dialog_queue:
             # The next prompt may appear after the current frame has closed.
             with suppress(Full):
-                self.probe_dialog_locked(entry, replace(entry.dialog_queue[0], possible=True))
+                self.probe_dialog_locked(entry, replace(entry.dialog_queue[0], possible=True, behind=0,
+                                                        saw_no_dialog=saw_no_dialog))
                 entry.dialog_queue.pop(0)
 
     def answer_dialog_locked(self, entry, next_picture, *, interrupted):
@@ -604,6 +643,7 @@ class Service:
             entry.dialog_notice = None
             entry.dialog_picture = next_picture
             entry.dialog_request = entry.dialog_queue.pop(0) if entry.dialog_queue else pending
+            self.start_dialog_watch_locked(entry)
             return entry.dialog_request
         queued = entry.dialog_queue.copy()
         self.advance_locked(entry, "resumed")
@@ -651,7 +691,7 @@ class Service:
 
         try:
             picture = None
-            saw_capture = False
+            saw_capture = notice.saw_no_dialog
             saw_dialog = False
             deadline = time.monotonic() + 5
             while probe and time.monotonic() < deadline:
@@ -683,7 +723,7 @@ class Service:
                         self.probe_next_dialog_locked(entry)
                     return
                 if picture and (previous := entry.dialog_picture):
-                    if previous.matches(picture):
+                    if previous.same_dialog(picture):
                         if entry.dialog_request is None:
                             entry.dialog_request = notice
                         elif notice.detail and entry.dialog_request.detail:
@@ -696,6 +736,7 @@ class Service:
                 generation = entry.generation
                 entry.dialog_picture = picture
                 entry.dialog_request = notice if picture else None
+                self.start_dialog_watch_locked(entry)
             if picture:
                 receipt = Receipt(entry, generation, text=False, picture=picture, kind=notice.kind,
                                   detail=notice.detail, project=notice.project)
