@@ -215,26 +215,31 @@ class PersonalConfigTests(unittest.TestCase):
         """Codex exports a path that the project's variables can move, so no setting names it."""
         saved = Config()
         saved.workflow.enabled = saved.tracker.enabled = True
-        save_config(saved)
         bind_checkout(self.first)
-        for assigned, own in ("XDG_DATA_HOME", None), ("AGENT_BOX_STATE_DIR", str(self.root / "own/workflow")):
-            with self.subTest(assigned), patch.dict(os.environ):
+        chosen, own = str(self.root / "chosen"), str(self.root / "own")
+        for assigned, shell, shared, kept in (
+                ({"XDG_DATA_HOME": chosen}, None, None, None), ({"AGENT_BOX_STATE_DIR": chosen}, own, None, own),
+                ({"AGENT_BOX_WORKFLOW_STATE": chosen}, own, None, own), ({"AGENT_BOX_STATE_DIR": chosen}, None, own, own),
+                ({}, None, own, own)):
+            with self.subTest(assigned=assigned, shell=shell, shared=shared), patch.dict(os.environ):
                 os.chdir(self.first)
                 os.environ.pop("AGENT_BOX_STATE_DIR", None)
                 os.environ.pop("AGENT_BOX_WORKFLOW_STATE", None)
-                if own:
-                    os.environ["AGENT_BOX_WORKFLOW_STATE"] = own
-                self.save({"box": {"env": {"set": {assigned: str(self.root / "chosen")}}}})
+                if shell:
+                    os.environ["AGENT_BOX_WORKFLOW_STATE"] = shell
+                saved.box.env.set = {"AGENT_BOX_WORKFLOW_STATE": shared} if shared else {}
+                save_config(saved)
+                self.save({"box": {"env": {"set": assigned}}} if assigned else {})
                 with patch.object(runtime.shutil, "which", return_value="/usr/bin/codex"), \
                         patch.object(runtime, "tmux_enabled", return_value=False), \
                         patch.object(runtime, "prepare_repository_guidance"), \
                         patch.object(runtime.subprocess, "call", return_value=0) as call:
                     self.assertEqual(runtime.host_main("codex", []), 0)
-                exported = call.call_args.kwargs["env"]
-                self.assertEqual(exported["AGENT_BOX_WORKFLOW_STATE"].startswith(str(self.root / "chosen")), not own)
-                os.environ.update(exported)
-                self.assertTrue(self.move(self.second))
-                self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), own)
+                os.environ.update(call.call_args.kwargs["env"])
+                self.assertEqual(os.environ["AGENT_BOX_WORKFLOW_STATE"].startswith(chosen),
+                                 kept is None or "AGENT_BOX_WORKFLOW_STATE" in assigned)
+                self.move(self.second)
+                self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), kept)
 
     def test_the_login_of_one_projects_cluster_never_reaches_the_next_project(self):
         """The launch adds it by itself, so no setting names it; the shell's own choice must come back."""

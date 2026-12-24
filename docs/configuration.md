@@ -449,7 +449,8 @@ a host session, and either project has personal settings, that launch reads your
 settings as a new terminal would and keeps only the flags you gave the session.
 Variables the first project set are removed, together with its proxy. So is the login of its
 k3s cluster. They do not return to the values your shell had before, except
-`KUBECONFIG` and those that name places and end in `PATH`, `HOME` or `DIR`. Inside a box, personal
+`KUBECONFIG`, `AGENT_BOX_WORKFLOW_STATE` and those that name places and end in
+`PATH`, `HOME` or `DIR`. Inside a box, personal
 settings apply only to the project the box was started for: the box cannot read
 the host's files. Everything started in that box, in any directory, shares the
 network, variables and credentials given to it. That includes a launch from
