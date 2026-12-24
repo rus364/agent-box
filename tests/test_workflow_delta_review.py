@@ -229,6 +229,9 @@ class DeltaReviewTests(WorkflowCase):
         with patch.object(workflow.review_results, "MAX_AGE", -1):
             validation = self.run_workflow("validate", "1", "--", "true")
             self.assertEqual(validation["validation"]["exit"], 0)
+            review = self.run_workflow("inspect", "1")["review"]
+            self.assertIn("expired", review["receipt_loss"])
+            self.assertFalse(review["required"])
             self.assertEqual(self.run_workflow("finish", "1")["state"], "In review")
 
     def test_fix_after_base_move_uses_the_mechanical_baseline_and_carries_findings_in_required_reading(self):

@@ -2405,6 +2405,8 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
         reasons.append("already integrated scope requires acceptance of the original work")
     if reason := saved.get("carry_reason"):
         reasons.append("Acceptance not carried: " + reason)
+    if loss := saved.get("receipt_loss"):
+        review["receipt_loss"] = loss  # Explains a whole round; never a reason to require one.
     accepted = bool(reasons) and not integrated and delta_accepted(saved)
     review.update(files=len(files), lines=lines, required=bool(reasons) and not accepted, reasons=reasons,
                   independent_verdict=saved.get("review", {}).get("verdict"),
