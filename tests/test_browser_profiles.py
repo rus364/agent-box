@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agent_box import browser, browser_profiles, config_menu, launch_options, personal_browser, runtime
+from agent_box import browser, browser_profiles, config_menu, launch_options, personal_browser, personal_config, runtime
 from agent_box.config import Config, PersonalBrowserConfig
 from agent_box.errors import AgentBoxError
 from test_config_menu import Screen, select
@@ -399,6 +399,19 @@ class SelectionTests(Desktop):
             personal_browser.require_extension(profile, set())
         self.assertNotIn("page is open", str(failure.exception))
         self.assertIn(personal_browser.STORE, str(failure.exception))
+
+    def test_a_project_narrows_all_profiles_and_returns_to_them(self):
+        """The owner grants everything once and restricts single projects, not the other way round."""
+        config = Config()
+        config.host.personal_browser = PersonalBrowserConfig(True, "auto", ["all"])
+        for settings, enabled, profiles in (
+                ({"profiles": ["chrome:Default"]}, True, ["chrome:Default"]),
+                ({"enabled": False}, False, ["all"]), ({}, True, ["all"])):
+            with self.subTest(settings=settings):
+                merged = personal_config.layered(config, {}, {"host": {"personal_browser": settings}} if settings else {})
+                self.assertEqual((merged.host.personal_browser.enabled, merged.host.personal_browser.profiles),
+                                 (enabled, profiles))
+        self.assertEqual(config.host.personal_browser.profiles, ["all"])
 
     def test_all_follows_the_profiles_found_at_launch(self):
         """A saved list would miss a profile created later."""

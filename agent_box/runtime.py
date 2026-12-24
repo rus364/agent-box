@@ -44,7 +44,7 @@ from . import host_podman, nested_podman, runtime_bundle
 from . import aws_cloud, cloud, kubeconfigs, registries, links, glab_config
 from .atomicio import atomic_write_bytes, atomic_write_json, atomic_write_text, read_json, read_shared_file, write_shared_text
 from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, LAUNCH_AGENTS, vendor_names
-from .config import K3sConfig, environment_overrides
+from .config import AgentProxyConfig, K3sConfig, environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
 from .errors import (AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, HerdrStateUnavailable,
@@ -379,12 +379,37 @@ def runtime_config_base() -> Config:
     return load_config()
 
 
+def project_proxy(config: Config) -> dict:
+    """The proxy choice of the project a command serves.
+
+    Quota, model, login and built-in provider requests load no project, but
+    they must not use a proxy that its owner turned off either.
+    """
+    from . import personal_config
+    base = getattr(config, "_project_base", config)
+    record = getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None)
+    if record:
+        return record["proxy"]
+    if base is not config or inside_box() or not personal_config.used():
+        return {}
+    return personal_config.current(config)[0].get("agents", {}).get("proxy", {})
+
+
+def saved_host_settings(config: Config) -> Config:
+    """What a host session's snapshot omits, read live except for the proxy choice its project made."""
+    from .project_config import merge
+    return Config.from_dict(merge(load_config().to_dict(), {"agents": {"proxy": project_proxy(config)}}))
+
+
 def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dict[str, str]:
     # A host session's snapshot omits proxy settings. Its next launch can
     # read the live global choice; a workspace only has the launch handoff.
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
-        return load_config().agents.proxy.environment()
-    return config.agents.proxy.environment(inherited)
+        return saved_host_settings(config).agents.proxy.environment()
+    settings = config.agents.proxy
+    if not hasattr(config, "_project_base") and (chosen := project_proxy(config)):
+        settings = AgentProxyConfig.from_dict({**settings.to_dict(), **chosen})
+    return settings.environment(inherited)
 
 
 def image_build_arguments(config: Config, identity: HostIdentity) -> list[str]:
@@ -757,13 +782,13 @@ def managed_skills(config: Config) -> set[str]:
     return wanted
 
 
-def sync_managed_skills(config: Config, directory: Path | None = None) -> None:
+def sync_managed_skills(config: Config, directory: Path | None = None, *, remove=True) -> None:
     """Bring one skill tree in line with what the configuration enables."""
     directory = directory or AGENT_SKILLS_DIR
     wanted = managed_skills(config)
     for name in sorted(wanted):
         install_managed_skill(name, directory)
-    if directory.is_dir():
+    if remove and directory.is_dir():
         for target in sorted(directory.iterdir()):
             if target.name not in wanted and not target.is_symlink():
                 remove_managed_skill(target.name, directory)
@@ -1275,9 +1300,11 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
                        "bypass_permissions": config.agents.claude.bypass_permissions},
             "codex": config.agents.codex.to_dict(),
             "agy": config.agents.agy.to_dict(),
+            "host_env": config.agents.host_env.to_dict(),
             "external_apis": external,
         },
-        "credentials": {"github": config.credentials.github.to_dict(),
+        "credentials": {"git": config.credentials.git.to_dict(),
+                        "github": config.credentials.github.to_dict(),
                         "gitlab": config.credentials.gitlab.to_dict(),
                         "registries": config.credentials.registries.to_dict(),
                         "kubernetes": config.credentials.kubernetes.to_dict(),
@@ -1309,6 +1336,9 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["agy_state"] = agy_state
     if freehand_state is not None:
         rendered["freehand_state"] = freehand_state
+    if personal := getattr(config, "_personal", None):
+        from .personal_config import snapshot as personal_snapshot
+        rendered["personal"] = personal_snapshot(personal)
     if env_forward:
         rendered["env_forward"] = list(dict.fromkeys(env_forward))
     atomic_write_json(directory / "config.json", rendered, 0o600)
@@ -1341,13 +1371,22 @@ def requested_network(saved, options):
 
 
 def launch_config(options=None, *, box_policy=None):
-    """Saved settings, then the project, then this launch's flags."""
-    from . import launch_options
+    """Saved settings, then the project and its owner's choices, then this launch's flags."""
+    from . import launch_options, personal_config
     options = options or launch_options.LaunchOptions()
     base = runtime_config_base()
     overrides = {**getattr(base, "_launch", {}), **options.overrides}
-    policy = base.box.env.overlay(options.env)
     config = effective_config(base)
+    if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
+        # The snapshot omits host settings, but this launch still runs on the owner's desktop.
+        config.host.personal_browser = personal_config.saved_browser()
+    if "notify" in options.overrides:
+        personal_config.speak_by_flag(config)
+    if overrides.get("notify"):
+        config.host.notifications.enabled = base.host.notifications.enabled
+    elif "notify" not in overrides and personal_config.silence(config):
+        overrides["notify"] = False
+    policy = config._project_base.box.env.overlay(options.env)
     if box_policy is not None:
         browser_enabled = config.box.browser.active()
         if not box_policy["workflow_mount"]:
@@ -2870,7 +2909,8 @@ def protect_mounts(binds, *, notify_workspace_source=None, freehand_state=False)
             binds,
             protected_sources=sources.union((
                 HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT, paths.CONFIG_FILE, CONFIG_ROOT / "config.json",
-                NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE,
+                CONFIG_ROOT / "projects",
+                NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE, paths.DEFAULT_HOST_CONFIG_FILE.parent / "projects",
             )),
             reserved_destinations=destinations,
             protected_writable_sources=(*reservations, *active_mount_reservations()),
@@ -4097,7 +4137,7 @@ def session_notifications(config, agent, rest, *, host_env=None):
         return None, ""
     # Rendered settings omit host notification and agent proxy settings.
     if env.get("AGENT_BOX_RUNTIME_CONFIG"):
-        config = load_config()
+        config = saved_host_settings(config)
     settings = config.host.notifications
     credentials = notify_module.configured_credentials(settings)
     if credentials and interactive_terminal(agent, rest) and (user := settings.control_user):
@@ -5605,7 +5645,7 @@ def _delegation_grants(enabled, report, *, include_freehand=False, cleanup_error
         raise AgentBoxError("\n".join(errors + report))
 
 
-def _freehand_integrations(config, report, *, cleanup_errors=None):
+def _freehand_integrations(config, report, *, cleanup_errors=None, retire=True):
     from . import freehand_settings
 
     home = paths.FREEHAND_HOME
@@ -5618,7 +5658,7 @@ def _freehand_integrations(config, report, *, cleanup_errors=None):
         if skills.is_symlink():
             report.append(f"warning: preserved symlinked Freehand skills directory {skills}")
         else:
-            sync_managed_skills(config, skills)
+            sync_managed_skills(config, skills, remove=retire)
     except (AgentBoxError, OSError, ValueError) as exc:
         errors.append(f"Cannot reconcile Freehand skills in {home} ({exc})")
     try:
@@ -5765,8 +5805,15 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
             report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
         sync_tracker_runtime(config)
 
-    wanted = managed_skills(config)
-    sync_managed_skills(config)
+    shared, retire = saved, False
+    if not session:
+        from .personal_config import enabled_anywhere
+        shared, problems = enabled_anywhere(saved)
+        report.extend(problems)
+        retire = not problems
+    wanted = managed_skills(shared)
+    # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
+    sync_managed_skills(shared, remove=retire)
     report.append(
         f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted)) or 'none'}")
 
@@ -5794,12 +5841,12 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     # the other usable, but neither failure can advance the package marker.
     if include_freehand and freehand_error is None:
         try:
-            _freehand_integrations(saved, report)
+            _freehand_integrations(shared, report, retire=retire)
         except FreehandRefreshError as exc:
             freehand_error = exc
     from . import agent_profiles
     try:
-        report.extend(agent_profiles.sync(saved, CODEX_HOME, CLAUDE_HOME))
+        report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME, retire=retire))
     except ProfileRefreshError as exc:
         if freehand_error is None:
             raise
@@ -6453,6 +6500,9 @@ def _host_main(
         for name in SESSION_ENV:
             env.pop(name, None)
         env.update(proxy)
+        if reservation:
+            from .personal_config import record_environment
+            record_environment(config, (host_k3s.ENV, host_k3s.CHILD_ENV, *(["KUBECONFIG"] if config.box.k3s.enabled else [])))
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(
             config, container=False, freehand_connection=freehand_connection,

@@ -420,7 +420,7 @@ def guard_removal(directory, name, is_directory, *, provider_home, named_credent
         raise AgentBoxError(f"Move preserved profile files outside agent-box state before removal: {directory / name}")
 
 
-def _sync_directory(directory, suffix, profiles, messages, conflicts):
+def _sync_directory(directory, suffix, profiles, messages, conflicts, retire):
     from .workflow_state import open_directory
 
     create = any(profiles.values())
@@ -446,6 +446,8 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts):
         for name in sorted(os.listdir(folder)):
             if name.startswith("ab-") and name.endswith(suffix + ".agent-box"):
                 profiles.setdefault(name.removesuffix(".agent-box"), None)
+        if not retire:
+            profiles = {name: content for name, content in profiles.items() if content is not None}
         pinned = Path(f"/proc/self/fd/{folder}")
         report = []
         for name, content in profiles.items():
@@ -458,7 +460,8 @@ def _sync_directory(directory, suffix, profiles, messages, conflicts):
             raise ProfileRefreshError(f"Profile directory changed: {directory}. Retry agent-box config apply.")
 
 
-def sync(config, codex_home, claude_home):
+def sync(config, codex_home, claude_home, *, retire=True):
+    """Render the configured profiles; without ``retire`` the caller cannot tell which others are unused."""
     messages = []
     conflicts = []
     for provider, home in (("codex", codex_home), ("claude", claude_home)):
@@ -488,7 +491,7 @@ def sync(config, codex_home, claude_home):
                     enabled = False
             profiles[name] = content_for(provider, role, tier, spec, models) if enabled else None
         try:
-            _sync_directory(directory, suffix, profiles, messages, conflicts)
+            _sync_directory(directory, suffix, profiles, messages, conflicts, retire)
         except (AgentBoxError, OSError) as exc:
             conflicts.append(str(exc))
     if conflicts:

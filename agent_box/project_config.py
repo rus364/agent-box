@@ -8,7 +8,7 @@ from pathlib import Path
 from . import migrations
 from .config import Config, MODEL_ENTRY, TRACKER_PROVIDERS, TrackerConfig, TrackerConnection, candidate_list
 from .errors import AgentBoxError
-from .repo_binding import BINDING_FILE, repository_root, server_identity
+from .repo_binding import BINDING_FILE, direct_git_environment, launch_root, server_identity
 
 
 def _fields(value, parts=()):
@@ -40,13 +40,39 @@ CREDENTIAL_FIELDS = {("host", "notifications", "telegram_token"), ("credentials"
                      *(("tracker", "connections", provider, "token") for provider in TRACKER_PROVIDERS)}
 
 
-def project_field(path):
-    rule = PROJECT_FIELDS
+def field_rule(rule, path):
     for part in path:
         if not isinstance(rule, dict) or part not in rule:
             return None
         rule = rule[part]
     return rule
+
+
+def project_field(path):
+    return field_rule(PROJECT_FIELDS, path)
+
+
+def check_fields(value, rule, where, kind, parts=()):
+    """Refuse unknown fields and wrong types in one sparse layer."""
+    dotted = '.'.join(parts) or '<root>'
+    if isinstance(rule, list):
+        if not isinstance(value, list):
+            raise AgentBoxError(f"{where}: {dotted} must be a list")
+        for index, item in enumerate(value):
+            check_fields(item, rule[0], where, kind, (*parts, str(index)))
+    elif isinstance(rule, dict):
+        if not isinstance(value, dict):
+            raise AgentBoxError(f"{where}: {dotted} must be an object")
+        for key, item in value.items():
+            if key not in rule:
+                raise AgentBoxError(f"{where}: {'.'.join((*parts, key))} is not {kind}")
+            check_fields(item, rule[key], where, kind, (*parts, key))
+    elif type(value) is not rule and not (rule in (int, float) and type(value) in (int, float)):
+        raise AgentBoxError(f"{where}: {dotted} has an invalid type")
+    elif parts and parts[-1] == 'effort' and not value:
+        raise AgentBoxError(f"{where}: {dotted} must be nonempty")
+    elif rule is list and any(not isinstance(item, str) for item in value):
+        raise AgentBoxError(f"{where}: {dotted} must contain strings")
 
 
 def merge(base, overrides):
@@ -106,28 +132,8 @@ def validate(data, path, *, baseline=None):
                 raise AgentBoxError(f"PROJECT_CREDENTIALS_FORBIDDEN: {path}: {'.'.join(full)}; stop, notify the user, and do not commit this file")
             credentials(item, full)
 
-    def fields(value, rule, parts=()):
-        dotted = '.'.join(parts) or '<root>'
-        if isinstance(rule, list):
-            if not isinstance(value, list):
-                raise AgentBoxError(f"Invalid project configuration: {path}: {dotted} must be a list")
-            for index, item in enumerate(value):
-                fields(item, rule[0], (*parts, str(index)))
-        elif isinstance(rule, dict):
-            if not isinstance(value, dict):
-                raise AgentBoxError(f"Invalid project configuration: {path}: {dotted} must be an object")
-            for key, item in value.items():
-                if key not in rule:
-                    raise AgentBoxError(f"Invalid project configuration: {path}: {'.'.join((*parts, key))} is not a project field")
-                fields(item, rule[key], (*parts, key))
-        elif type(value) is not rule and not (rule in (int, float) and type(value) in (int, float)):
-            raise AgentBoxError(f"Invalid project configuration: {path}: {dotted} has an invalid type")
-        elif parts and parts[-1] == 'effort' and not value:
-            raise AgentBoxError(f"Invalid project configuration: {path}: {dotted} must be nonempty")
-        elif rule is list and any(not isinstance(item, str) for item in value):
-            raise AgentBoxError(f"Invalid project configuration: {path}: {dotted} must contain strings")
     credentials(data)
-    fields(data, PROJECT_FIELDS)
+    check_fields(data, PROJECT_FIELDS, f"Invalid project configuration: {path}", "a project field")
     from . import networking
     import ipaddress
     for section in ("network", "k3s"):
@@ -176,7 +182,8 @@ def validate(data, path, *, baseline=None):
 
 
 def project_path(cwd=None):
-    return repository_root(cwd, fallback=True) / BINDING_FILE
+    """The same checkout as the owner's personal settings, whatever Git variables were inherited."""
+    return launch_root(Path.cwd() if cwd is None else cwd) / BINDING_FILE
 
 
 def effective_path(root=None):
@@ -186,7 +193,7 @@ def effective_path(root=None):
         return path
     from .workflow_state import managed_main_checkout
 
-    main = managed_main_checkout(path.parent)
+    main = managed_main_checkout(path.parent, environ=direct_git_environment())
     return main / BINDING_FILE if main is not None else path
 
 

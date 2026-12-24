@@ -608,12 +608,12 @@ def launcher_private_paths(environ, *, overrides_only=False):
     # Include the paths fixed at import as well as current session overrides.
     # A config directory can itself be the checkout, so name the file too.
     if not overrides_only:
-        yield from (CONFIG_ROOT, CONFIG_FILE, STATE_ROOT / "runtime", NOTIFY_CREDENTIALS.parent,
+        yield from (CONFIG_ROOT, CONFIG_FILE, CONFIG_ROOT / "projects", STATE_ROOT / "runtime", NOTIFY_CREDENTIALS.parent,
                     NOTIFY_CREDENTIALS, XDG_DATA_HOME / "agent-box/runtime")
     if data := environ.get("XDG_DATA_HOME"):
         yield expand_user(data) / "agent-box/runtime"
     if not overrides_only or environ.get("AGENT_BOX_CONFIG_DIR") or environ.get("XDG_CONFIG_HOME"):
-        yield from (config, config / "config.json")
+        yield from (config, config / "config.json", config / "projects")
     if not overrides_only or environ.get("AGENT_BOX_STATE_DIR") or environ.get("XDG_DATA_HOME"):
         yield from (shared / "runtime", local / "runtime")
     if snapshot := environ.get("AGENT_BOX_RUNTIME_CONFIG"):
@@ -630,6 +630,7 @@ def integration_private_paths(environ, *, overrides_only=False):
     for config in configs:
         yield config / "agent-box"
         yield config / "agent-box/config.json"
+        yield config / "agent-box/projects"
         for directory in ("gh", "glab-cli"):
             yield config / directory
             yield config / directory / "config.yml"

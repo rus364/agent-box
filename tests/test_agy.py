@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import TestCase, mock
 
 from agent_box import (
-    agy, agy_settings, cli, config, herdr, launch_options, mcode, migrations, paths, project_config, runtime, upgrades,
+    agy, agy_settings, cli, config, herdr, launch_options, mcode, migrations, paths, personal_config, project_config, runtime, upgrades,
 )
 from agent_box.config import AGENT_PROVIDERS, EXTERNAL_AGENTS, Config
 from agent_box.errors import AgentBoxError
@@ -1186,6 +1186,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         process.poll.return_value = process.wait.return_value = 0
         with (mock.patch.object(runtime, "launch_config", self.real_launch_config),
               mock.patch.object(project_config, "load", return_value={}),
+              mock.patch.object(personal_config, "current", return_value=({}, [])),
               mock.patch.object(runtime, "existing_workspace_spec", return_value=existing),
               mock.patch.object(runtime, "protect_mounts"),
               mock.patch.object(runtime, "ensure_workspace_container"),

@@ -70,6 +70,7 @@ class Schema:
 
 GLOBAL_CONFIG = Schema("global configuration", 4, key="version")
 PROJECT_CONFIG = Schema("project configuration", 2, key="version")
+PERSONAL_CONFIG = Schema("personal project settings", key="version")
 WORKFLOW_EVIDENCE = Schema("workflow evidence")
 REVIEW_BUDGET = Schema("review budget")
 PLAN_SYNC = Schema("plan sync record")

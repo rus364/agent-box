@@ -170,8 +170,9 @@ their own project tooling. Existing built images are not modified in place.
 ## Personal desktop browser
 
 **Host → Personal browser → Enabled** adds `agent_box_personal_browser` alongside
-any isolated browser. It is off by default and cannot be enabled by project
-configuration. Like other integration switches, `--personal-browser` and
+any isolated browser. It is off by default and `.agent-box.json` cannot enable
+it. To enable it or choose other profiles for one project, use your
+[personal project settings](../configuration.md#personal-project-settings). Like other integration switches, `--personal-browser` and
 `--no-personal-browser` override the saved checkbox for one launch:
 
 ```bash
@@ -186,6 +187,19 @@ in each intended profile, or let agent-box open its page when it is needed. **Pr
 found on this computer by name, with the state of their extension. Tick one,
 several, or **All profiles**; with nothing ticked, the browser's last-used
 profile is used. No profile is copied or mounted.
+
+To give every project all profiles and narrow that for one of them, set the
+global choice and override it in the project's personal settings:
+
+```bash
+agent-box config set host.personal_browser.enabled=true 'host.personal_browser.profiles=["all"]'
+cd ~/code/shop
+agent-box config set --personal 'host.personal_browser.profiles=["chrome:Profile 1"]'
+agent-box config set --personal --reset host.personal_browser.profiles
+```
+
+The last command returns the project to the global choice. A project can also
+turn access off with `host.personal_browser.enabled=false`.
 
 Saved entries name the browser and the profile directory, such as
 `chrome:Default` or `chromium:Profile 2`. A directory alone belongs to the
