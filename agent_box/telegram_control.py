@@ -216,13 +216,16 @@ def _freehand_refusal(screen, lines, require_idle):
         return UNSURE
     if prompt not in (_FREEHAND_IDLE, _FREEHAND_BUSY) or int(screen.fields["cursor_x"]) > lines[row].index("›") + 2:
         return DRAFT
+    if prompt == _FREEHAND_BUSY:
+        # The rows above quote the running command and waiting messages.
+        return ACTIVE_TURN if require_idle else ""
     status = "\n".join(lines[max(0, row - 4):row - 1]).rstrip()
     if not re.search(r"╰─\s*✓ Worked for [^\n]+$", status):
         if _MENU.search(status):
             return DIALOG
-        if prompt == _FREEHAND_IDLE and re.search(r"esc (?:to )?(?:interrupt|stop)|\b(?:working|thinking)\b", status, re.I):
+        if re.search(r"esc (?:to )?(?:interrupt|stop)|\b(?:working|thinking)\b", status, re.I):
             return UNSURE
-    return ACTIVE_TURN if require_idle and prompt == _FREEHAND_BUSY else ""
+    return ""
 
 
 def input_refusal(agent, screen, raw, value, *, require_idle=False, for_keys=False, editor_row=None):
@@ -395,7 +398,8 @@ def pasted_draft(agent, screen, raw, value):
             continue
         prefix = match[0] + " "
         if agent == "freehand":
-            prefix = match[0][:-1] + _FREEHAND_BUSY
+            busy = "enter queues a message" in visible_text(raw).rstrip().split("\n")[-1]
+            prefix = match[0][:-1] + (_FREEHAND_BUSY if busy else _FREEHAND_IDLE)
         blank = b"\n".join([*rows[:row], prefix.encode(), *rows[end:]])
         editor = replace(screen, fields=screen.fields | {"cursor_x": str(match.end() + 1), "cursor_y": str(row)})
         if not input_refusal(agent, editor, blank, value, editor_row=row):
@@ -604,9 +608,9 @@ class Receipt:
     dialog_closed_at: int | None = None
 
     def current_text(self):
-        # The latest completion still identifies a busy session. Once a newer
-        # completion arrives, replies to the old turn can only request a screen.
-        return self.text and self.generation in (self.entry.generation, self.entry.last_completion)
+        # The latest finished turn and its report still identify a busy session. Once a
+        # newer completion arrives, replies to the old turn can only request a screen.
+        return self.text and self.generation >= self.entry.replies_since
 
     @property
     def accepts(self):
@@ -1203,11 +1207,11 @@ class Bot:
         def matches(frame):
             if not frame or not frame.screen.accepts_keys:
                 return False
-            # Output can move while Esc is in flight, but only the pictured turn can take that shortcut.
-            interrupts = (key == "Escape" and receipt.pictured_turn == (generation, prompts)
-                          and not receipt.picture.dialog and not frame.dialog
-                          and frame.screen.identity == receipt.picture.screen.identity)
-            return (interrupts or receipt.picture.matches(frame)) and (value is None or frame.dialog)
+            if key == "Escape" and not receipt.picture.dialog and not frame.dialog:
+                # Output can move while Esc is in flight, and the next turn can look the same.
+                return (receipt.pictured_turn == (generation, prompts)
+                        and frame.screen.identity == receipt.picture.screen.identity)
+            return receipt.picture.matches(frame) and (value is None or frame.dialog)
 
         result = b"changed\n"
 

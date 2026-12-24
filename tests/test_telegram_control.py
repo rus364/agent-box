@@ -797,12 +797,26 @@ class TelegramControlTests(unittest.TestCase):
                         tmux.assert_not_called()
                         self.assertEqual(self.reactions()[-1], (self.message_id, "👎"))
 
+    def test_a_reply_written_while_its_turn_ends_still_arrives(self):
+        """The picture invited the reply. Only the end of the next turn makes it about older work."""
+        self.advance("started")
+        self.receipt(self.one, 11)
+        for ending in ("finished", "started", "finished"):
+            expired = ending == "finished" and self.one.last_completion is not None
+            self.advance(ending)
+            with (self.subTest(ending=ending, expired=expired),
+                  mock.patch.object(self.bot, "deliver_text", return_value="") as deliver):
+                self.handle("follow-up", reply=11)
+                self.assertEqual(deliver.called, not expired)
+                if deliver.called:
+                    deliver.assert_called_once_with(self.one, "follow-up", self.one.generation)
+
     def test_freehand_takes_text_during_a_turn_from_its_busy_editor(self):
         """The layout recorded during a turn invites a message, and Freehand reads it before its next step."""
         self.one.origin = replace(self.one.origin, agent="freehand", target="freehand-one")
         self.bot.selected = self.one
         screen = self.screen(cursor_y="4", cursor_x="2", pane_width="80", pane_height="7")
-        busy = (" ● Running…  4s · ↓ 13 tokens · esc to interrupt\n │  $ sleep 14 · 2s\n │  ↳ earlier · at the next step\n"
+        busy = (" ● Running…  4s · ↓ 13 tokens · esc to interrupt\n │  $ rg 'permission required' docs · 2s\n │  ↳ earlier · at the next step\n"
                 + "─" * 76 + "\n› Write to the model; it reads this before its next step\n" + "─" * 76
                 + "\n  gpt-6-luna · low   enter queues a message   context ━━━ 1%").encode()
         placeholder = b"Write to the model; it reads this before its next step"
@@ -963,8 +977,8 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual([call.kwargs["data"] for call in tmux.call_args_list if "data" in call.kwargs], [value.encode()])
         self.assertEqual(tmux.call_count, 4)
 
-    def test_antigravity_model_calls_and_pauses_keep_screen_replies_until_the_final_stop(self):
-        """Repeated model calls and pauses keep a screen reply valid until the final Stop."""
+    def test_antigravity_model_calls_and_pauses_keep_screen_replies_valid(self):
+        """Repeated model calls and pauses are one turn. Its screen expires when the next turn finishes."""
         self.one.origin = replace(self.one.origin, agent="agy")
         route = self.event_route()
         self.completion()
@@ -986,6 +1000,9 @@ class TelegramControlTests(unittest.TestCase):
             self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
             notify.notify_agy(json.dumps({"hookEventName": "Stop", "fullyIdle": True}))
             self.assertEqual(self.service.deliveries.get_nowait()[2], "finished")
+            self.assertTrue(self.bot.receipts[71].current_text())
+            notify.notify_agy(start)
+            notify.notify_agy(json.dumps({"hookEventName": "Stop", "fullyIdle": True}))
             self.handle("too late", reply=71)
             self.assertIn("reply target expired", self.requests("sendMessage")[-1]["text"])
         self.assertEqual(tmux.call_count, 4)
@@ -2335,8 +2352,9 @@ class TelegramControlTests(unittest.TestCase):
         self.bot.selected = self.one
         screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
         # Claude sends no Stop for a turn interrupted in the terminal.
-        for ending in (("finished",), ()):
-            with (self.subTest(ending=ending),
+        # The next turn can also look exactly like the pictured one.
+        for ending, output in ((("finished",), b"new turn\n"), ((), b"new turn\n"), ((), b"")):
+            with (self.subTest(ending=ending, output=output),
                   mock.patch.object(control, "capture", return_value=(screen, CLAUDE_BUSY)) as capture,
                   mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
                 self.api.reset_mock()
@@ -2344,7 +2362,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.show()
                 for kind in (*ending, "started"):
                     self.advance(kind)
-                capture.return_value = screen, b"new turn\n" + CLAUDE_BUSY
+                capture.return_value = screen, output + CLAUDE_BUSY
                 self.press_key("Escape", 71)
                 tmux.assert_not_called()
                 edit, = self.requests("editMessageMedia")
@@ -2357,7 +2375,8 @@ class TelegramControlTests(unittest.TestCase):
         """Screen on an expired notice can interrupt the pictured turn while its text target stays expired."""
         screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
         self.receipt(self.one, 11)
-        self.advance("started")
+        for kind in ("finished", "finished", "started"):
+            self.advance(kind)
         with (mock.patch.object(control, "capture", return_value=(screen, CLAUDE_BUSY)) as capture,
               mock.patch.object(control, "_tmux", return_value=b"sent\n") as tmux):
             self.press("screen", 11)

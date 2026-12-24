@@ -92,6 +92,7 @@ class Registration:
     prompts: int = 0
     turn: Turn = Turn.UNKNOWN
     last_completion: int | None = None
+    replies_since: int = 0  # The oldest generation whose messages still take text.
     dialog_notice: DialogNotice | None = field(default=None, repr=False)
     dialog_picture: Picture | None = field(default=None, repr=False)
     dialog_request: DialogNotice | None = field(default=None, repr=False)
@@ -449,6 +450,9 @@ class Service:
         if not paused:
             entry.generation += 1
         if completed:
+            # A reply written while its turn ends is still about that turn.
+            if entry.last_completion is not None:
+                entry.replies_since = entry.last_completion + 1
             entry.last_completion = entry.generation
         if entry.pane_only:
             entry.turn = Turn.UNKNOWN

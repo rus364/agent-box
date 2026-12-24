@@ -219,8 +219,8 @@ sends the text as a new message. A reply
 to a picture of an open editor submits text as usual.
 
 **Screen** shows the origin of the message without changing the selection. Send plain text to the selected session, or
-reply to any part of the latest turn report or its screen to target that
-session. An unknown or stale reply never falls through to the selection.
+reply to any part of the latest turn report or to a screen from that turn or
+later to target that session. An unknown or stale reply never falls through to the selection.
 Older reports can still show the original pane while the bot remembers them.
 
 You can start a turn or send a follow-up during a turn from Telegram, whether
@@ -231,9 +231,9 @@ and runs it next. Text starting with `/` or `!` is reserved for commands. Send
 
 A Claude `Stop` with a nonempty `background_tasks` list or an Antigravity
 `Stop` with `fullyIdle: false` pauses the request. The final stop sends the
-completion notice and expires replies to the previous turn. Prompts and
-background results received during the running or paused request keep its
-reply targets valid.
+completion notice and expires replies to the turn before it, so a reply
+written while its own turn ends still arrives. Prompts and background results
+received during the running or paused request keep its reply targets valid.
 
 The bot replies directly with the outcome, with 👍 for delivery and 👎 for
 refusal. If delivery is unconfirmed, tap **Screen** to check before retrying.
