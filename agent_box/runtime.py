@@ -1348,7 +1348,7 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["freehand_state"] = freehand_state
     if personal := getattr(config, "_personal", None):
         from .personal_config import snapshot as personal_snapshot
-        rendered["personal"] = personal_snapshot(personal)
+        rendered["personal"] = personal_snapshot(personal, container=container)
     if env_forward:
         rendered["env_forward"] = list(dict.fromkeys(env_forward))
     atomic_write_json(directory / "config.json", rendered, 0o600)

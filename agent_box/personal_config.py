@@ -269,9 +269,11 @@ def rendered(settings):
     return result
 
 
-def snapshot(personal):
+def snapshot(personal, *, container):
     """What a session keeps, including the global values another project opened from it returns to."""
-    return {**personal, "settings": rendered(personal["settings"]), "global": rendered(personal["global"])}
+    return {**personal, "settings": rendered(personal["settings"]), "global": rendered(personal["global"]),
+            # Only a host session changes projects, so a box does not learn the values it replaced.
+            "restore": {} if container else personal["restore"]}
 
 
 def from_snapshot(data):
@@ -301,7 +303,9 @@ def _left(opened, root):
     """Whether ``root`` is another project than the host session's, and either has personal settings."""
     if opened is not None and set(_names(root)) & set(opened["projects"]):
         return False
-    if opened is not None and any(opened[key] for key in ("settings", "environment", "silenced", "proxy")):
+    # Every Codex launch exports this path, so it does not show that the project has settings of its own.
+    if opened is not None and (set(opened["environment"]) - {"AGENT_BOX_WORKFLOW_STATE"}
+                               or any(opened[key] for key in ("settings", "silenced", "proxy"))):
         return True
     return _present(file_for(root))
 

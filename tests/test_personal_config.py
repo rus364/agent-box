@@ -242,6 +242,32 @@ class PersonalConfigTests(unittest.TestCase):
                 self.move(self.second)
                 self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), kept)
 
+    def test_a_replaced_place_stays_out_of_a_box_and_returns_on_the_host(self):
+        """A box cannot open another project, so the value it replaced would only be exposed there."""
+        saved = Config()
+        saved.box.env.set = {"MODEL_PATH": "/private/model"}
+        save_config(saved)
+        self.save({"box": {"env": {"set": {"MODEL_PATH": "/first/fixture"}}}})
+        launched = runtime.launch_config()
+        with self.session(launched, container=True):
+            self.assertNotIn("/private/model", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
+        with self.session(launched):
+            os.environ["MODEL_PATH"] = "/first/fixture"
+            self.assertTrue(self.move(self.second))
+            self.assertEqual(os.environ["MODEL_PATH"], "/private/model")
+
+    def test_an_exported_workflow_path_alone_does_not_make_a_session_change_its_settings(self):
+        """Two projects without personal settings share the session, whatever was saved since."""
+        os.environ.pop("AGENT_BOX_WORKFLOW_STATE", None)
+        config = runtime.launch_config()
+        personal_config.record_environment(config, ("AGENT_BOX_WORKFLOW_STATE",))
+        with self.session(config):
+            os.environ["AGENT_BOX_WORKFLOW_STATE"] = "/default/workflow"
+            self.assertFalse(self.move(self.second))
+            personal_config.save(self.second, {"workflow": {"parallel_tasks": 2}}, baseline=Config())
+            self.assertTrue(self.move(self.second))
+            self.assertNotIn("AGENT_BOX_WORKFLOW_STATE", os.environ)
+
     def test_the_login_of_one_projects_cluster_never_reaches_the_next_project(self):
         """The launch adds it by itself, so no setting names it; the shell's own choice must come back."""
         os.environ["KUBECONFIG"] = "/home/user/.kube/own"
