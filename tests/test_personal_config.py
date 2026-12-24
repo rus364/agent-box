@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime, workflow_state
+from agent_box import cli, config as config_module, config_menu, paths, personal_config, project_config, runtime, upgrades, workflow_state
 from agent_box.config import Config, TrackerConnection, effective_config, save_config
 from agent_box.errors import AgentBoxError
 from agent_box.launch_options import LaunchOptions
@@ -42,6 +42,8 @@ class PersonalConfigTests(unittest.TestCase):
         for patcher in (patch.dict(os.environ, environment, clear=True),
                         patch.object(config_module, "CONFIG_FILE", self.root / "config" / "config.json"),
                         patch.object(runtime, "inside_box", return_value=False),
+                        # A saved setting can apply integrations, and tests must not reach the real home.
+                        patch.object(upgrades, "reconcile", return_value=[]),
                         patch.object(cli, "_inside_session", side_effect=lambda: "AGENT_BOX_RUNTIME_CONFIG" in os.environ),
                         patch.object(cli, "die", side_effect=die)):
             patcher.start()
@@ -612,6 +614,58 @@ class PersonalConfigTests(unittest.TestCase):
             self.save({}, self.second)
             runtime.apply_config(Config())
             self.assertFalse((skills / "ab-work").exists() or profile.exists())
+
+    def test_one_projects_tool_brings_its_skill_but_a_repository_cannot(self):
+        """The skill lands in the home every project shares, which a checkout must not change."""
+        skills = self.root / "skills"
+        saved = Config()
+        saved.box.tools.groups["kubernetes"] = False
+        project_config.save(self.first / ".agent-box.json", {"box": {"tools": {"aws": True}, "k3s": {"enabled": True}}})
+        with patch.object(runtime, "AGENT_SKILLS_DIR", skills), patch.object(runtime, "CODEX_HOME", self.root / "codex"), \
+             patch.object(runtime, "CLAUDE_HOME", self.root / "claude"), \
+             patch.object(runtime, "NOTIFY_CREDENTIALS", self.root / "notify"), \
+             patch.object(runtime, "TRACKER_RUNTIME_DIR", self.root / "tracker"):
+            def applied(config=saved, **kwargs):
+                runtime.apply_config(config, **kwargs)
+                return {path.name for path in skills.iterdir()} - {"ab-setup"}  # It comes with any saved settings.
+
+            save_config(saved)
+            os.chdir(self.first)
+            self.assertEqual(applied(effective_config()), set())
+            self.save({"box": {"tools": {"yc": True}}}, self.second)
+            self.save({"box": {"k3s": {"enabled": True}, "tools": {"aws": False}}})
+            self.assertEqual(applied(), {"ab-yandex-cloud", "ab-kubernetes"})
+            os.chdir(self.first)
+            with self.session(runtime.launch_config(), container=True):
+                self.assertEqual(applied(effective_config(), session=True), {"ab-yandex-cloud", "ab-kubernetes"})
+            self.save({}, self.second)
+            self.assertEqual(applied(), {"ab-kubernetes"})
+            freehand = self.root / "freehand"
+            freehand.mkdir()
+            with patch.object(paths, "FREEHAND_HOME", freehand):
+                for damaged in (False, True):
+                    with self.subTest(damaged=damaged):
+                        saved.host.tool_skills = True
+                        self.assertEqual(applied(), {"ab-kubernetes"})
+                        self.assertTrue((freehand / "skills/ab-kubernetes").is_dir())
+                        if damaged:  # No project's file can turn the switch back on, so an unreadable one changes nothing.
+                            personal_config.file_for(self.second).write_text("{")
+                            (skills / "ab-aws").symlink_to(self.root / "own")  # The owner's link stays as it is.
+                        saved.host.tool_skills = False
+                        self.assertEqual(applied(), {"ab-aws"} if damaged else set())
+                        self.assertFalse((freehand / "skills/ab-kubernetes").exists())
+
+    def test_saving_a_tool_installs_its_skill_at_once(self):
+        """Launches do not install skills, so a saved choice would otherwise wait for an unrelated `config apply`."""
+        with patch.object(upgrades, "reconcile", return_value=[]) as reconcile:
+            # The first settings bring ab-setup, whatever they turn on.
+            for change, installs in (("box.audio=true", True), ("box.audio=false", False), ("box.tools.aws=true", True),
+                                     ("box.audio=true", False), ("box.k3s.enabled=true", True),
+                                     ("box.k3s.enabled=true", False), ("box.tools.aws=false", True)):
+                with self.subTest(change=change):
+                    reconcile.reset_mock()
+                    self.run_set("--personal", change)
+                    self.assertEqual(reconcile.called, installs)
 
     def test_every_worktree_of_a_repository_shares_its_settings_but_a_pointer_does_not(self):
         """The owner sees one project; a directory whose .git file merely names it must not get its grants."""

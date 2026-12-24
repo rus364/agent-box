@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_box import runtime
-from agent_box.config import Config
+from agent_box.config import TOOL_SKILLS, Config
 
 
 def _skill(root: Path, name: str, body: str = "# skill\n") -> Path:
@@ -247,6 +247,47 @@ class ManagedSkillSyncTests(unittest.TestCase):
         runtime.sync_managed_skills(self._enabled())
         runtime.sync_managed_skills(Config())
         self.assertEqual([entry.name for entry in self.installed.iterdir()], ["ab-setup"])
+
+    def test_tool_skills_follow_the_tools_that_bring_them(self):
+        """Advice about a tool nobody enabled costs context in every session and explains nothing."""
+        config = Config()
+        groups = config.box.tools.groups
+        for group in groups:
+            groups[group] = False
+        self.assertEqual(runtime.managed_skills(config), {"ab-setup"})
+        for group, skill in (("kubernetes", "ab-kubernetes"), ("podman", "ab-containers"), ("skopeo", "ab-containers"),
+                             ("aws", "ab-aws"), ("yc", "ab-yandex-cloud")):
+            with self.subTest(group=group):
+                groups[group] = True
+                self.assertEqual(runtime.managed_skills(config), {"ab-setup", skill})
+                groups[group] = False
+        # The project cluster also serves host sessions, which use the host's own kubectl.
+        config.box.k3s.enabled = True
+        self.assertEqual(runtime.managed_skills(config), {"ab-setup", "ab-kubernetes"})
+        config.host.tool_skills = False
+        self.assertEqual(runtime.managed_skills(config), {"ab-setup"})
+        self.assertFalse(Config.from_dict(config.to_dict()).host.tool_skills)
+
+    def test_every_tool_skill_ships_under_its_own_name(self):
+        """A missing file would only show as a warning on the user's machine."""
+        self.patches.stop()
+        try:
+            for name in TOOL_SKILLS:
+                with self.subTest(name=name):
+                    text = (runtime.shipped_skill(name) / "SKILL.md").read_text()
+                    self.assertTrue(text.startswith(f"---\nname: {name}\ndescription: "))
+        finally:
+            self.patches.start()
+
+    def test_a_tool_skill_never_replaces_the_users_own(self):
+        """The names are plausible for a skill the user wrote or downloaded."""
+        _skill(self.shipped, "ab-kubernetes")
+        _skill(self.installed, "ab-kubernetes", body="# mine\n")
+        config = Config()
+        for enabled in (True, False):
+            config.box.tools.groups["kubernetes"] = enabled
+            runtime.sync_managed_skills(config)
+            self.assertEqual((self.installed / "ab-kubernetes/SKILL.md").read_text(), "# mine\n")
 
     def test_turning_it_off_leaves_the_users_own_copy_alone(self):
         _skill(self.installed, "ab-tracker", body="# mine\n")

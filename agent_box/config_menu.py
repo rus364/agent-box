@@ -114,6 +114,7 @@ HELP = {
     "Browser-qualified choices use the named browser. Snap/Flatpak and remote/headless desktops are unsupported.",
     "host.personal_browser.profiles": "Chrome and Chromium profiles found on this computer. Tick one, several, or all; nothing ticked uses the browser's last-used profile. With several, the agent names a profile for each action and each asks for its own browser consent. A profile that is not listed can be typed by hand. The host reads profile names and extension registration only; no profile data is copied or mounted.",
     "host.claude_skill_links": "Link agent-box's managed shared skills into Claude's skill directory when applying configuration.",
+    "host.tool_skills": "Install short agent-box skills for the tools you enable: Kubernetes or k3s, Podman or Skopeo, AWS CLI and Yandex Cloud CLI. They appear and disappear with those tools, also when only your personal settings for a project enable one. Off removes them all.",
     "box.tools": ("Optional groups baked into the workspace image. Python, Node.js, uv, Bun and mise are built in. "
                   "Declare other toolchains in the project with mise. Changing groups changes box identity and takes effect after an image rebuild."),
     "box.k3s": "Shared per-project k3s in rootless Podman for host and container sessions. Both inherit the active project choice and use one managed kubeconfig. Host mode needs local Podman and kubectl.",
@@ -228,7 +229,7 @@ LABELS = {
     "default": "Default agent", "statusline": "Status line",
     **AGENT_LABELS, "claude": "Claude", "github": "GitHub", "gitlab": "GitLab", "git": "Git",
     "workflow_permissions": "Workflow permissions",
-    "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "personal_browser": "Personal browser", "herdr_desktop": "Herdr Desktop",
+    "command": "Custom command", "k3s": "k3s cluster", "links": "Web links", "claude_skill_links": "Claude skill links", "tool_skills": "Tool skills", "personal_browser": "Personal browser", "herdr_desktop": "Herdr Desktop",
     "env": "Environment", "host_env": "Provider environment", "tools": "Image tools",
     "registries": "Container registries", "hosts": "Registry hosts", "helm_repositories": "Helm repositories",
     "url": "URL", "token": "Access token", "effort": "Reasoning effort",
@@ -387,7 +388,7 @@ MENU_GROUPS = {
         ("", ("git", "github", "gitlab", "registries", "kubernetes", "cloud")),
     ),
     ("host",): (
-        ("", ("notifications", "personal_browser", "claude_skill_links")),
+        ("", ("notifications", "personal_browser", "claude_skill_links", "tool_skills")),
     ),
     ("workflow",): (
         ("Workflow", ("enabled", "worktrees", "parallel_tasks")),

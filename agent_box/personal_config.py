@@ -399,8 +399,16 @@ def speak_by_flag(config):
         personal["silenced"] = False
 
 
+def shared_switches(settings):
+    """What a project turned on that installs skills or profiles in the homes all projects share."""
+    box = settings.get("box", {})
+    return ({name for name in ("tracker", "workflow") if settings.get(name, {}).get("enabled")}
+            | ({"k3s"} if box.get("k3s", {}).get("enabled") else set())
+            | {group for groups in config_module.TOOL_SKILLS.values() for group in groups if box.get("tools", {}).get(group)})
+
+
 def enabled_anywhere(config):
-    """``config`` with the tracker or workflow on if any project turned it on, and files it could not read.
+    """``config`` with everything on that brings skills if any project turned it on, and files it could not read.
 
     Their skills and native profiles live in homes all projects share, so one
     project's choice must install them and another's must not remove them.
@@ -421,7 +429,11 @@ def enabled_anywhere(config):
         except (AgentBoxError, OSError, TypeError) as exc:
             problems.append(f"skipped personal project settings, keeping installed skills and profiles: {exc}")
             continue
-        for section in ("tracker", "workflow"):
-            if settings.get(section, {}).get("enabled"):
-                getattr(result, section).enabled = True
+        for name in shared_switches(settings):
+            if name in ("tracker", "workflow"):
+                getattr(result, name).enabled = True
+            elif name == "k3s":
+                result.box.k3s.enabled = True
+            else:
+                result.box.tools.groups[name] = True
     return result, problems
