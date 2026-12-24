@@ -14,7 +14,8 @@ from .errors import AgentBoxError
 from .workflow_state import family_directory, family_lock_key, lock, review_lock_held
 
 MAX_FILES = 20
-MAX_AGE = 7 * 24 * 3600
+RETENTION_DAYS = 7
+MAX_AGE = RETENTION_DAYS * 24 * 3600
 MAX_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 OWNER = "agent-box-review-result"
@@ -66,14 +67,22 @@ def read_file(path):
         seal = {"sha256": hashlib.sha256(raw).hexdigest(), "inode": info.st_ino,
                 "device": info.st_dev, "ctime_ns": info.st_ctime_ns}
         return value, seal
-    except (FileNotFoundError, ValueError, AttributeError) as exc:
-        raise InvalidReceipt("Review result is missing, replaced or invalid; no acceptance recorded") from exc
+    except FileNotFoundError as exc:
+        raise InvalidReceipt("Review result is missing") from exc
+    except (ValueError, AttributeError) as exc:
+        raise InvalidReceipt("Review result is invalid") from exc
     except OSError as exc:
         raise AgentBoxError("Cannot read review result. Restore access before reconciliation") from exc
 
 
 def result_id(binding, task, round_id):
     return hashlib.sha256(json.dumps([binding, task, round_id]).encode()).hexdigest()
+
+
+def whole_round(record):
+    focused = record.get("focused")
+    if isinstance(focused, dict) and isinstance(anchor := focused.get("whole_round"), str):
+        return anchor
 
 
 def seal_file(path, seal):
@@ -110,27 +119,38 @@ def save(state, root, value):
     target = receipt_directory(state, root)
     ident = result_id(value["descriptor"]["binding"], value["descriptor"]["task"], value["descriptor"]["delegation"])
     path = target / (ident + ".json")
+    now = time.time()
     if path.exists() or path.is_symlink():
         previous, seal = read_file(path)
         if any(previous.get(key) != item for key, item in value.items()):
             raise AgentBoxError("This round already has a different saved result")
-        seal_file(path, seal)
-        return {"id": ident, **seal}
-    now = time.time()
-    raw = json.dumps(migrations.REVIEW_RECEIPT.prepare(
-        {"format_version": migrations.REVIEW_RECEIPT.version,
-         **value, "owner": OWNER, "id": ident, "created_at": now}),
-                     ensure_ascii=False, sort_keys=True) + "\n"
-    size = len(raw.encode())
-    if size > MAX_BYTES:
-        raise AgentBoxError("Review result exceeds the private 8 MiB limit; input retained")
-    owned = []
+    else:
+        raw = json.dumps(migrations.REVIEW_RECEIPT.prepare(
+            {"format_version": migrations.REVIEW_RECEIPT.version,
+             **value, "owner": OWNER, "id": ident, "created_at": now}),
+                         ensure_ascii=False, sort_keys=True) + "\n"
+        if len(raw.encode()) > MAX_BYTES:
+            raise AgentBoxError("Review result exceeds the private 8 MiB limit; input retained")
+        atomic_write_text(path, raw, 0o400)
+        _, seal = read_file(path)
+    seal_file(path, seal)
+    prune_receipts(target, now)
+    return {"id": ident, **seal}
+
+
+def prune_receipts(target, now):
+    """Keep focused reuse possible within the same count and family byte limits."""
+    owned = {}
     for candidate in target.glob("*.json"):
         if len(candidate.stem) != 64:
             continue
         try:
             record, candidate_seal = read_file(candidate)
             created = float(record["created_at"])
+            descriptor = record["descriptor"]
+            binding, task, round_id = (descriptor[key] for key in ("binding", "task", "delegation"))
+            if candidate.stem != result_id(binding, task, round_id):
+                continue
             companion = candidate.with_suffix(".seal")
             extra = 0
             if companion.exists() or companion.is_symlink():
@@ -138,21 +158,40 @@ def save(state, root, value):
                 if sealed.get("receipt") != {"id": candidate.stem, **candidate_seal}:
                     continue
                 extra = companion.stat().st_size
-            owned.append((created, candidate, candidate.stat().st_size + extra))
+            owned[candidate] = (created, candidate.stat().st_size + extra, descriptor)
         except (AgentBoxError, KeyError, TypeError, ValueError):
             continue
-    count, total = 1, size + 512
-    for created, candidate, length in sorted(owned, reverse=True):
-        if now - created > MAX_AGE or count >= MAX_FILES or total + length > MAX_TOTAL_BYTES:
+
+    tasks, protected, discarded = {}, set(), set()
+    for candidate in sorted(owned, key=lambda path: (owned[path][0], path), reverse=True):
+        created, _, descriptor = owned[candidate]
+        if now - created > MAX_AGE:
+            discarded.add(candidate)
+            continue
+        binding, task = descriptor["binding"], descriptor["task"]
+        rounds = tasks.setdefault(json.dumps([binding, task]), [])
+        if not rounds:
+            protected.add(candidate)
+            if anchor := whole_round(descriptor):
+                protected.add(target / (result_id(binding, task, anchor) + ".json"))
+        rounds.append(candidate)
+
+    # With count pruning settled first, rounds put under pressure by their own
+    # task do not also cause a byte eviction in another task.
+    for rounds in tasks.values():
+        discarded.update(sorted(rounds, key=lambda path: path in protected, reverse=True)[MAX_FILES:])
+    eviction_order = sorted(owned, key=lambda path: (path in protected, owned[path][0], path))
+    total = sum(owned[path][1] for path in owned.keys() - discarded)
+    for candidate in eviction_order:
+        if total <= MAX_TOTAL_BYTES:
+            break
+        if candidate not in discarded:
+            discarded.add(candidate)
+            total -= owned[candidate][1]
+    for candidate in eviction_order:
+        if candidate in discarded:
             candidate.unlink()
             candidate.with_suffix(".seal").unlink(missing_ok=True)
-        else:
-            count += 1
-            total += length
-    atomic_write_text(path, raw, 0o400)
-    _, seal = read_file(path)
-    seal_file(path, seal)
-    return {"id": ident, **seal}
 
 
 def find(state, root, binding, task, round_id=None):
@@ -193,13 +232,13 @@ def read(state, root, receipt):
         raise AgentBoxError("Invalid review result reference")
     target = directory(state, root, create=False)
     if target is None:
-        raise InvalidReceipt("Review result is missing; no acceptance recorded")
+        raise InvalidReceipt("Review result is missing")
     path = target / (ident + ".json")
     record, seal = read_file(path)
     if any(receipt.get(key) != value for key, value in seal.items()):
-        raise InvalidReceipt("Review result was replaced or modified; no acceptance recorded")
+        raise InvalidReceipt("Review result was replaced or modified")
     if time.time() - record["created_at"] > MAX_AGE:
-        raise ExpiredReceipt("Review result expired; no acceptance recorded")
+        raise ExpiredReceipt(f"Review result expired after {RETENTION_DAYS} days")
     return record, path
 
 

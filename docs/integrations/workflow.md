@@ -898,6 +898,9 @@ Tests stay in the patch but do not count toward these limits. See the
 [design notes](../design/workflow.md#review-rounds) for the measurement and
 Git checks.
 
+If a saved receipt is missing, expired or changed, `review-result` reports
+the reason and names the command to start a whole round.
+
 ### Final reviewer
 
 In the global configuration, open **Workflow → Review** and turn on **Final
