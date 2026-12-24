@@ -53,7 +53,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(self.config.agents.default, "mcode")
         self.real_launch_config = runtime.launch_config
         for name, value in (("resolve_workspace", self.workspace), ("launch_config", self.config),
-                            ("ensure_workspace_image", "sha256:test-image")):
+                            ("ensure_workspace_image", "sha256:test-image"), ("linked_common_directory", None)):
             self.enterContext(mock.patch.object(runtime, name, return_value=value))
         self.enterContext(mock.patch.object(runtime.host_podman, "require"))
         self.enterContext(mock.patch.object(runtime.k3s, "check_start"))

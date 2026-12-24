@@ -95,6 +95,27 @@ with the session's launch options. If a managed checkout lacks
 land need access to the integration target's checkout to fast-forward it in
 place.
 
+A box opened from a linked worktree, including a task worktree, also mounts the
+repository's common Git directory, writable like the project. An `--mount` that
+covers that directory keeps its own access mode. The main checkout's working
+files are not mounted:
+
+- A task worktree without its own `.agent-box.json` takes the main checkout's
+  file, which the box cannot see, so agent-box commands there find none of its
+  project settings or tracker binding. Settings the host applied while creating
+  the box still apply.
+- Creating task worktrees and updating a branch checked out in the main checkout
+  need that checkout's files.
+
+Git in a box does not prune worktrees during automatic maintenance, because it
+cannot see the other checkouts. A `gc.worktreePruneExpire` set in the repository
+itself still applies, as does a Git configuration you pass instead of the box's
+own with `--env GIT_CONFIG_GLOBAL=…`. An explicit `git worktree prune` there
+would also unregister them; run it on the host.
+
+For settings and branches of the main checkout, use a host session or mount the
+whole checkout with `--mount /path/to/main`.
+
 Turning off **Git worktrees** stops creating or recreating task worktrees. Existing managed
 checkouts still support pause, resume, finish and landing. The `worktrees`
 field in `workflow inspect TASK` lists the family's managed checkouts with
@@ -761,9 +782,6 @@ scratch, work locks and scout slots. The main checkout's family grant covers
 worktrees created after launch. Its box mount already includes them and their
 Git metadata. Handoffs require the host store and its box mount to be outside
 the checkout. Box recreation preserves the configured tracker and storage.
-A box launched separately from a linked worktree needs its Git metadata in
-the workspace or in an explicit mount such as `--mount /path/to/main/.git:ro`
-for read-only Git operations.
 
 Codex workspace-write can require approval for Git metadata writes, including
 `git worktree add`, and for protected review text outside the family grant.

@@ -115,10 +115,10 @@ review scratch files. The sandbox already grants the current workspace write
 access. For an opted-in workflow checkout opened from the host, agent-box can add
 a linked worktree’s common `.git` directory with a launch-scoped `--add-dir`.
 The directory must be a user-owned, ordinary Git directory, with a matching
-worktree backlink and writable access in the launch environment. Workspace
-boxes need an existing writable mount of that metadata, such as an explicit
-`--mount /path/to/main/.git`. Replacing a mounted Git directory at the same
-path requires a box restart to restore the grant. Agent-box keeps the native
+worktree backlink and writable access in the launch environment. A workspace
+box [opened from a linked worktree](integrations/workflow.md#git-worktrees)
+mounts that directory automatically. Replacing a mounted Git directory at the
+same path requires a box restart to restore the grant. Agent-box keeps the native
 permission rules and any existing `--add-dir` options. A session using `--settings` retains its
 own policy. If verification fails, the CLI keeps its existing sandbox access.
 The workflow directory must be dedicated to agent-box. Apply rejects broad paths,

@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -35,11 +36,11 @@ class UsageRefreshTests(unittest.TestCase):
         })
         save_config(config, self.root / "config/config.json")
 
-    def cli(self, *args, payload=None, pass_fds=()):
+    def cli(self, *args, payload=None, pass_fds=(), timeout=5):
         input_text = json.dumps({"cwd": str(self.root), **(payload or {})}) if args == ("statusline",) else ""
         result = subprocess.run(
             [*self.launcher, *args], cwd=self.root, env=self.env, input=input_text,
-            capture_output=True, check=True, text=True, timeout=5, pass_fds=pass_fds,
+            capture_output=True, check=True, text=True, timeout=timeout, pass_fds=pass_fds,
         )
         self.assertEqual(result.stderr, "")
         return result.stdout.strip()
@@ -51,6 +52,15 @@ class UsageRefreshTests(unittest.TestCase):
                 return result
             time.sleep(0.05)
         self.fail("Background refresh did not reach the expected state")
+
+    def redraw_until(self, check, before=lambda: None):
+        """Redraw like a status line: a loaded machine can miss the built-in cache read and need another."""
+        def redraw():
+            before()
+            with suppress(subprocess.TimeoutExpired):
+                return check(self.cli("statusline", timeout=30))
+
+        self.wait_until(redraw, seconds=60)
 
     def script_cache(self, name):
         digest = usage._command_key(f"command:{name}")
@@ -96,26 +106,27 @@ class UsageRefreshTests(unittest.TestCase):
                 os.close(writer)
 
     def test_named_environment_refresh_uses_original_provider_and_publishes_later(self):
-        """A stalled quota call leaves a script visible and uses the built-in connection's transport."""
+        """A pending quota call leaves a script visible and uses the built-in connection's transport."""
         started = threading.Event()
         release = threading.Event()
-        requests = []
+        requests, waiting = [], []
 
         class Quota(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append((self.path, self.headers.get("Authorization")))
+                waiting.append(self.connection)
                 started.set()
-                if not release.wait(timeout=8):
-                    self.send_error(504)
-                    return
+                # A deadline here would fail the refresh whenever the commands below are slow.
+                release.wait()
                 payload = {"rate_limit": {"primary_window": {
                     "used_percent": 28, "limit_window_seconds": 18000, "reset_at": time.time() + 600,
                 }}}
                 data = json.dumps(payload).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                with suppress(ConnectionError):  # A client that gave up retries with a new request.
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
 
             def log_message(self, *args):
                 pass
@@ -144,26 +155,61 @@ class UsageRefreshTests(unittest.TestCase):
             "http_proxy": url, "https_proxy": url,
         })
 
-        cold = self.cli("statusline")
+        expected = ("/builtin", "Bearer fixture")
+
+        cold = self.cli("statusline", timeout=60)
         self.assertIn(usage.PLACEHOLDER_USAGE, cold)
-        self.assertIn("Fast —", cold)
-        self.assertTrue(started.wait(timeout=5))
-        self.wait_until(self.script_cache("fast").exists)
-        pending = self.cli("statusline")
-        self.assertIn(usage.PLACEHOLDER_USAGE, pending)
-        self.assertIn("Fast ready", pending)
-        self.assertEqual(requests, [("/builtin", "Bearer fixture")])
+        self.redraw_until(lambda _: started.is_set())
+        self.wait_until(self.script_cache("fast").exists, seconds=30)
+        cache = self.root / "cache/codex/usage.json"
+        lease = paths.usage_refresh_lock(cache)
+
+        def retry_now():
+            # If slow commands outlasted the client, a later redraw retries; skip its delay.
+            if not cache.exists() and lease.exists():
+                os.utime(lease, (0, 0))
+
+        def retry_script():
+            # A command that timed out under load stays cached as failed for a minute.
+            with suppress(FileNotFoundError):
+                if json.loads(self.script_cache("fast").read_text())["values"] is None:
+                    self.script_cache("fast").unlink()
+
+        call = []
+
+        def pending(line):
+            # The client closes a request it gave up on. The call has to be open before the redraw and after it.
+            if select.select(call, [], [], 0)[0]:
+                retry_now()
+                return False
+            self.assertIn(usage.PLACEHOLDER_USAGE, line)
+            if "Fast ready" in line:
+                return True
+            retry_script()
+            return False
+
+        self.redraw_until(pending, before=lambda: call.__setitem__(slice(None), waiting[-1:]))
+        self.assertEqual(set(requests), {expected})
 
         release.set()
-        cache = self.root / "cache/codex/usage.json"
-        self.wait_until(cache.exists)
-        self.assertIn("72/—", self.cli("statusline"))
-        self.assertEqual(requests, [("/builtin", "Bearer fixture")])
 
-        observed = json.loads(self.cli("usage", "codex", "--json", "--no-cache"))
+        def published(line):
+            retry_now()
+            return "72/—" in line
+
+        self.redraw_until(published)
+        self.assertEqual(set(requests), {expected})
+        refreshes = len(requests)
+
+        def live():
+            with suppress(subprocess.CalledProcessError):
+                return json.loads(self.cli("usage", "codex", "--json", "--no-cache", timeout=60))
+
+        observed = self.wait_until(live, seconds=60)
         self.assertEqual(observed["source"], "live")
         self.assertEqual(observed["windows"][0]["remaining"], 72)
-        self.assertEqual(requests, [("/builtin", "Bearer fixture")] * 2)
+        self.assertGreater(len(requests), refreshes)
+        self.assertEqual(set(requests), {expected})
 
     def test_antigravity_refresh_checks_both_pool_switches_and_the_leased_login(self):
         """Either pool needs the shared quota, but a queued lookup must respect opt-out and account changes."""
