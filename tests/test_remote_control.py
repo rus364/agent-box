@@ -971,6 +971,13 @@ class CodexLifecycleTests(unittest.TestCase):
         peer.settimeout(3)
         return peer, event[3]
 
+    def assert_withdrawn(self, peer):
+        """The reader closed the request; on a loaded machine it can do so before reading the reply, which resets the socket."""
+        try:
+            self.assertEqual(peer.recv(1), b'')
+        except ConnectionResetError:
+            pass
+
     def decide(self, key, decision, expected):
         peer, detail = self.notification('native-permission')
         peer.sendall(json.dumps(decision).encode() + b'\n')
@@ -1025,7 +1032,7 @@ class CodexLifecycleTests(unittest.TestCase):
         self.approval_session([self.approval(6)], later=[completed, self.approval(7, turnId='new', itemId='next')])
         peer, _ = self.notification('native-permission')
         (self.home / 'release-approval').touch()
-        self.assertEqual(peer.recv(1), b'')
+        self.assert_withdrawn(peer)
         with self.assertRaises(OSError):
             peer.sendall(b'"allow"\n')
         resumed, _ = self.notification('resumed')
@@ -1065,7 +1072,7 @@ class CodexLifecycleTests(unittest.TestCase):
             peer, detail = self.notification('terminal-' + kind)
             self.assertIn('terminal or the ChatGPT app', detail)
             self.assertNotIn('hidden', detail)
-            self.assertEqual(peer.recv(1), b'')
+            self.assert_withdrawn(peer)
         self.assertIn('only this request', self.decide(7, 'allow', 'accept'))
         self.assertEqual([e['reply']['id'] for e in self.events() if e['kind'] == 'approval_reply'], [7])
 
@@ -1074,7 +1081,7 @@ class CodexLifecycleTests(unittest.TestCase):
         self.approval_session([self.approval(12)])
         old, _ = self.notification('native-permission')
         self.set_threads(disconnect=True)
-        self.assertEqual(old.recv(1), b'')
+        self.assert_withdrawn(old)
         resumed, _ = self.notification('resumed')
         resumed.close()
         self.set_threads(requests=[self.approval(13, command='after reconnect')])
@@ -1086,7 +1093,7 @@ class CodexLifecycleTests(unittest.TestCase):
         self.approval_session([self.approval(8)])
         old, _ = self.notification('native-permission')
         self.set_threads(loaded={'data': ['tui', 'next']}, requests=[self.approval(9)])
-        self.assertEqual(old.recv(1), b'')
+        self.assert_withdrawn(old)
         resumed, _ = self.notification('resumed')
         resumed.close()
         self.wait_event('thread_read', after=len(self.events()))

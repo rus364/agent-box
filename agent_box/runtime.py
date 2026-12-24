@@ -101,7 +101,7 @@ from .paths import (
 )
 from .sessions import (DESKTOP_RECOVERY_AGENTS, SESSION_ENV, desktop_session, discard_status, exit_status, host_tmux_env, recorder_active, request_pane_stop,
                        shell_status, tmux_argv, tmux_session_exists, tmux_sessions)
-from .workspace import Workspace, resolve_workspace
+from .workspace import Workspace, linked_common_directory, resolve_workspace
 
 IMAGE = os.environ.get("AGENT_BOX_IMAGE", "localhost/agent-box:latest")
 CHATGPT_DESKTOP_RESOURCES = "/usr/lib/chatgpt/resources/"
@@ -901,7 +901,11 @@ def seed_git_config(target: Path, config: Config) -> None:
       nothing else can ride along. That is what commit attribution needs and
       it reveals nothing beyond a name and address the commits would carry
       anyway.
-    * both off -- an empty directory; git falls back to its own defaults.
+    * both off -- only the pruning rule below; git falls back to its own defaults.
+
+    A box sees one checkout of a repository. Git's automatic maintenance would
+    take the others for deleted ones and drop their index with staged changes,
+    so it never prunes worktrees there; the host's Git still does.
 
     Independently of those three, when GitHub token passthrough is enabled
     (``github_enabled``), a
@@ -925,6 +929,9 @@ def seed_git_config(target: Path, config: Config) -> None:
                     lines.append(f"\t{key.split('.', 1)[1]} = {value}")
             if lines:
                 atomic_write_text(target / "config", "[user]\n" + "\n".join(lines) + "\n")
+    # The last value wins, so this has to follow any include in a copied configuration.
+    with (target / "config").open("a") as stream:
+        stream.write("\n[gc]\n\tworktreePruneExpire = never\n")
     if github_enabled(config):
         _set_git_config(target / "config", f"credential.{GH_CREDENTIAL_URL}.helper", GH_CREDENTIAL_HELPER)
         # SSH credentials never enter the box. Route the standard GitHub SSH
@@ -1668,8 +1675,10 @@ def build_mounts(
 
 
 def mount_flags(binds):
+    from .mounts import bind_mount_argument
+
     return [arg for dst, (src, ro) in binds.items()
-            for arg in ("--mount", f"type=bind,src={src},dst={dst}" + (",ro=true" if ro else ""))]
+            for arg in ("--mount", bind_mount_argument(src, dst, ro))]
 
 
 def mcode_runtime_admitted(config: Config, agent: str | None = None) -> bool:
@@ -1713,7 +1722,16 @@ def workspace_binds(
     # the documented way to expose sibling repos); plan_mounts collapses
     # that deterministically instead of issuing two overlapping podman
     # --mount flags for the same tree.
-    project_mounts = plan_mounts([MountSpec(workspace.host_root, False, "project root"), *extra_mounts])
+    requested = [MountSpec(workspace.host_root, False, "project root"), *extra_mounts]
+    # A linked worktree keeps its repository elsewhere; neither Git nor settings
+    # discovery works without it. It is writable like the project, as in a box of
+    # the main checkout. A mount that already covers it keeps its access mode; the
+    # read-only agent tree does not count, or work on its own repository would fail.
+    common = linked_common_directory(workspace)
+    if common and not any(common.is_relative_to(path)
+                          for path in (*(mount.path for mount in requested), CODEX_HOME, CLAUDE_HOME)):
+        requested.append(MountSpec(common, False, "Git metadata"))
+    project_mounts = plan_mounts(requested)
     for mount in project_mounts:
         if freehand.overlaps(mount.path, paths.FREEHAND_HOME):
             raise AgentBoxError("A workspace mount overlaps the Freehand home. Choose a narrower project or mount.")
@@ -4637,6 +4655,13 @@ def _runtime_main(
         binds = render_binds(bundle)
     else:
         binds = existing.binds
+        common = linked_common_directory(workspace)
+        covering = max((path for path in binds if common and common.is_relative_to(path)),
+                       key=lambda path: len(path.parts), default=None)
+        if common and (covering is None or binds[covering][0] != covering):
+            warn(f"the running box does not contain this worktree's repository {common}, so Git fails there. "
+                 f"Leave its sessions, run '{shlex.join(['agent-box', '--workspace', str(workspace.host_root), 'stop'])}' "
+                 "and start again.")
     admit_binds(binds)
     # Joining a running workspace never consults or replaces its image.
     information = information_invocation(agent, rest)

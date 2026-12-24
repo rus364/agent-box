@@ -12,6 +12,7 @@ what the user sees on the host.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 from .errors import AgentBoxError
@@ -65,3 +66,37 @@ def resolve_workspace(cwd: Path | None = None, override: str = "") -> Workspace:
     except AgentBoxError:
         root = pwd
     return Workspace(root, pwd)
+
+
+def linked_common_directory(workspace: Workspace) -> Path | None:
+    """The shared Git directory outside the linked worktree a launch starts in, or None.
+
+    A ``.git`` file is project content and can name any directory, so only an
+    administrative entry that points back to this checkout counts. Inherited
+    ``GIT_*`` variables must not choose what a box mounts. Anything else is left
+    for Git inside the box to report.
+    """
+    # --workspace can name a wider tree than the checkout.
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        root = repository_root(workspace.cwd, environ=environment, require_inside=True)
+    except AgentBoxError:
+        return None
+    marker = root / ".git"
+    try:
+        if not root.is_relative_to(workspace.host_root) or marker.is_symlink() or not marker.is_file():
+            return None
+        pointer = os.fsdecode(marker.read_bytes()).rstrip("\r\n")
+        if not pointer.startswith("gitdir: "):
+            return None
+        entry = (root / pointer.removeprefix("gitdir: ")).resolve(strict=True)
+        common = entry.parent.parent
+        # Git follows commondir, so mounting any other directory would not help it.
+        shared = os.fsdecode((entry / "commondir").read_bytes()).rstrip("\r\n")
+        backlink = os.fsdecode((entry / "gitdir").read_bytes()).rstrip("\r\n")
+        if (entry.parent.name == "worktrees" and (entry / shared).resolve() == common
+                and (entry / backlink).resolve() == marker.resolve()):
+            return common
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
