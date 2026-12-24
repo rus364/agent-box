@@ -174,8 +174,12 @@ def command_root():
 
 
 def direct_git_environment():
-    """Git must answer for the directory it is asked about, not for one an inherited variable names."""
-    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    """Git must answer for the directory it is asked about, not for one an inherited variable names.
+
+    A project can set a PATH without Git; its settings must stay findable.
+    """
+    return {**{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+            "PATH": os.pathsep.join(filter(None, (os.environ.get("PATH"), os.defpath)))}
 
 
 def launch_root(directory):

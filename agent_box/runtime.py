@@ -379,6 +379,12 @@ def runtime_config_base() -> Config:
     return load_config()
 
 
+def personal_record(config: Config) -> dict:
+    """What the project's personal settings did to this launch or session."""
+    base = getattr(config, "_project_base", config)
+    return getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None) or {}
+
+
 def project_proxy(config: Config, root: Path | None = None) -> dict:
     """The proxy choice of the project a command serves, or of the checkout ``root`` it was routed to.
 
@@ -387,7 +393,7 @@ def project_proxy(config: Config, root: Path | None = None) -> dict:
     """
     from . import personal_config
     base = getattr(config, "_project_base", config)
-    record = getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None)
+    record = personal_record(config)
     if record and root is None:
         return record["proxy"]
     if root is None and base is not config or inside_box() or not (record or personal_config.used()):
@@ -2151,8 +2157,10 @@ def strip_unforwarded_agy_credentials(config, environment, keys=(*PROVIDER_API_K
 
 
 def forwarded_user_values(config, environment):
+    # A session keeps its project's assignments as names; one that is empty on purpose is still an assignment.
+    assigned = personal_record(config).get("environment", ())
     return {key: environment[key] for key in config.box.env.forward
-            if key not in config.box.env.set and environment.get(key)}
+            if key not in config.box.env.set and (environment.get(key) or key in assigned and key in environment)}
 
 
 def box_global_git_config():

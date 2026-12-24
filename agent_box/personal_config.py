@@ -20,7 +20,7 @@ from . import config as config_module, migrations
 from .atomicio import read_json
 from .config import AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AGENT_PROXY_VARIABLES, Config
 from .errors import AgentBoxError
-from .repo_binding import direct_git_environment, git_dir, launch_root
+from .repo_binding import command_root, direct_git_environment, git_dir, launch_root
 from .project_config import (PROJECT_FIELDS, _fields, _unique_object, check_fields, check_tracker_server, field_rule, merge)
 from .project_config import apply as apply_project
 
@@ -318,7 +318,9 @@ def leave_session():
     try:
         opened = read_json(Path(snapshot_file)).get("personal")
         opened = from_snapshot(opened) if opened is not None else None
-        if not _left(opened, project_root()):
+        # These two commands follow Git, so what they run belongs to the project it names.
+        target = command_root() if sys.argv[1:2] in (["tracker"], ["workflow"]) else None
+        if not _left(opened, project_root(target)):
             return
     except (AgentBoxError, OSError, ValueError, AttributeError):
         return  # Loading the configuration reports it.

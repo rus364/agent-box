@@ -397,7 +397,7 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertEqual(os.environ["STAGE"], "first")
             self.assertEqual(again._project_base._personal["environment"], launched._project_base._personal["environment"])
             self.assertTrue(again._project_base._personal["silenced"])
-            os.environ["PATH"] = before["PATH"]  # The entry point runs Git before it can restore anything.
+            self.assertFalse(self.move(self.first / "src"), "a PATH without Git must not hide the project")
             self.assertTrue(self.move(self.second))
             there = runtime.launch_config()
             self.assertEqual(config_module.session_account(there).connection("vikunja").token, "token")
@@ -619,9 +619,24 @@ class PersonalConfigTests(unittest.TestCase):
                 "provider": "vikunja", "project": project, "connections": {"vikunja": {"url": "http://tracker.local"}}}})
         os.chdir(self.first)
         self.assertEqual(tracker_cli.context()[1].project, "1")
-        with patch.dict(os.environ, {"GIT_DIR": str(self.second / ".git"), "GIT_WORK_TREE": str(self.second)}), \
-             self.assertRaisesRegex(AgentBoxError, "Tracker is disabled"):
-            tracker_cli.context()
+        self.save({"tracker": {"enabled": True}, "box": {"env": {"set": {"TOKEN": "first"}}}})
+        launched = runtime.launch_config()
+        with patch.dict(os.environ, {"GIT_DIR": str(self.second / ".git"), "GIT_WORK_TREE": str(self.second)}):
+            with self.assertRaisesRegex(AgentBoxError, "Tracker is disabled"):
+                tracker_cli.context()
+            # The other repository's tests must not run with this project's variables either.
+            with self.session(launched), patch.dict(os.environ, {"TOKEN": "first"}):
+                for command, restarted in ("config", False), ("workflow", True):
+                    with patch.object(sys, "argv", ["agent-box", command]):
+                        self.assertEqual(self.move(self.first), restarted)
+                self.assertNotIn("TOKEN", os.environ)
+
+    def test_an_empty_variable_reaches_a_box_opened_from_the_projects_session(self):
+        """Empty and absent differ to many programs, as GIT_PAGER does to Git."""
+        self.save({"box": {"env": {"set": {"GIT_PAGER": ""}, "forward": ["UNSET"]}}})
+        with self.session(runtime.launch_config()):
+            os.environ.update({"GIT_PAGER": "", "UNSET": ""})
+            self.assertEqual(runtime.user_env(runtime.launch_config()), ["--env=GIT_PAGER"])
 
     def test_a_nested_checkout_naming_its_parent_as_worktree_keeps_its_own_settings(self):
         """Its own box would otherwise receive what the owner granted the parent."""

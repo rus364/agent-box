@@ -1058,7 +1058,8 @@ def preflight(route):
     if route.get("api_provider"):
         from .config import effective_config
         from .external_launch import check_model_effort, check_route
-        config = effective_config()
+        from .repo_binding import command_root
+        config = effective_config(project_root=command_root())
         check_route(config, route)
         try:
             check_model_effort(config, route)
