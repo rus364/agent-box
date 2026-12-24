@@ -5,7 +5,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 import hashlib
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 import re
 import secrets
@@ -17,12 +17,12 @@ import unicodedata
 
 from . import host_podman, sessions, usage_message
 from .errors import AgentBoxError
-from .notify import SCREEN_BUTTON, inline_keyboard
+from .notify import SCREEN_BUTTON, TELEGRAM_TEXT_LIMIT, event_notice, inline_keyboard, telegram_agent
 from .notify_service import AGENTS, Turn
 from .screen_image import HEIGHT, WIDTH, render, styled_lines, visible_text
 
 if TYPE_CHECKING:
-    from .notify_service import Prompt, Registration
+    from .notify_service import Registration
 
 PANE_MARKER = "@agent-box-telegram-pane"
 PAGE_AGE = 300
@@ -36,19 +36,21 @@ HELP = (
     "Tap Screen or use /screen to see the pane. Send text to the selection or reply to a turn notice or screen. "
     "Freehand needs an idle pane. Other busy sessions queue one message. "
     "Tap Cancel to withdraw it or send new text to replace it. "
-    "Use the arrows, Enter, Space and Esc on a dialog picture. Each tap refreshes the picture. "
-    "If the pane changed, review the refreshed picture and tap again. "
+    "Use the arrows, Enter, Tab, Space and Esc on a dialog picture. Each tap refreshes the picture. "
+    "Reply to the picture to fill a question or form, then tap Enter to submit. If a menu offers Tab to amend, tap it before replying. "
+    "If the pane changed, review the refreshed picture before retrying. "
     "In MiniMax, the first row allows for this conversation. Esc interrupts the turn in Antigravity and Codex. "
-    "Freehand has no permission requests. Reply with text to a Claude MCP text form."
+    "Freehand has no permission requests."
 )
 NO_SESSIONS = "No live sessions. Start a session with Telegram control enabled."
 UNAVAILABLE = "That session is unavailable. Use /sessions."
 OFFLINE = "The bot was offline. Please resend your commands and replies or tap the buttons again."
 TERMINAL = "Use agent-box attach (agent-box --host attach for host sessions) or return to Herdr Desktop."
-DIALOG = "A dialog is open. Answer it first."
+DIALOG = "A dialog is open. Use its picture buttons or reply to the picture with text. Tap Screen or use /screen."
 DRAFT = "The input contains a local draft. Clear it first."
 PANE_CHANGED = "The pane changed. Check /screen."
 SCREEN_CHANGED = "The screen changed. Review it before tapping again."
+PASTE_CHANGED = "The screen changed. Review it and resend your reply."
 CODEX_RECHECK = 10  # Seconds Codex may stay active after its Stop hook.
 UNSURE = "Cannot verify an empty input field. Check /screen."
 PROVIDER_REMOTE = "Use the provider's Remote Control or the terminal to send text."
@@ -346,7 +348,7 @@ def capture(entry, *, for_queue=False):
 
 _KEY_ROWS = (
     (("←", "Left"), ("↑", "Up"), ("↓", "Down"), ("→", "Right")),
-    (("Enter", "Enter"), ("Space", "Space"), ("Esc", "Escape")),
+    (("Enter", "Enter"), ("Tab", "Tab"), ("Space", "Space"), ("Esc", "Escape")),
 )
 DIALOG_KEYS = {f"key:{key}": key for row in _KEY_ROWS for _, key in row}
 
@@ -450,7 +452,23 @@ def _guarded_input(screen, command):
     )
 
 
-def send_text(entry, screen, value, *, commit):
+def text_refusal(value):
+    if value.lstrip().startswith(("/", "!")):
+        return "Text starting with / or ! is reserved."
+    if len(value) > 4096 or any(c != "\n" and unicodedata.category(c).startswith("C") for c in value):
+        return "Text is too long or contains unsupported control characters."
+    return ""
+
+
+def dialog_paste_refusal(screen, value):
+    if not screen.accepts_text:
+        return "This pane has bracketed paste disabled. Use the keys or enter text in the terminal."
+    if screen.single_line_only and value.splitlines() != [value]:
+        return "This pane accepts only one line."
+    return ""
+
+
+def send_text(entry, screen, value, *, commit, enter=True, confirm=None):
     # Telegram text travels on stdin. The parsed command contains only pinned
     # tmux identifiers, numeric fields and our generated buffer name.
     buffer = "agent-box-telegram-" + secrets.token_hex(8)
@@ -458,10 +476,16 @@ def send_text(entry, screen, value, *, commit):
     if _tmux(origin, ("load-buffer", "-b", buffer, "-"), data=value.encode("utf-8")) is None:
         return False
     try:
-        if read_screen(entry) != screen or not screen.accepts_text:
+        latest = confirm() if confirm else read_screen(entry)
+        if not latest or not latest.accepts_text or (confirm is None and latest != screen):
             return False
-        pane = screen.fields["pane_id"]
-        sent = commit(_guarded_input(screen, f"paste-buffer -dpr -b {buffer} -t {pane} ; send-keys -t {pane} Enter"))
+        if latest.single_line_only and value.splitlines() != [value]:
+            return False
+        pane = latest.fields["pane_id"]
+        command = f"paste-buffer -dpr -b {buffer} -t {pane}"
+        if enter:
+            command += f" ; send-keys -t {pane} Enter"
+        sent = commit(_guarded_input(latest, command))
         return sent == b"sent\n"
     finally:
         _tmux(origin, ("delete-buffer", "-b", buffer))
@@ -471,9 +495,11 @@ def send_text(entry, screen, value, *, commit):
 class Receipt:
     entry: Registration
     generation: int
-    prompt: Prompt | None = None
     text: bool = True
     picture: Picture | None = None
+    kind: str = "screen"
+    detail: str = ""
+    project: str = ""
 
     def current_text(self):
         # The latest completion still identifies a busy session. Once a newer
@@ -482,15 +508,15 @@ class Receipt:
                               or self.entry.last_completion == self.generation
                               and self.entry.turn in (Turn.BUSY, Turn.PAUSED, Turn.DIALOG))
 
-    def current_prompt(self):
-        return self.entry.generation == self.generation and self.entry.prompt is self.prompt
-
     def accepts(self, value, callback):
         if value == "/screen":
             return True
-        if self.prompt:
-            return not callback and self.current_prompt() and self.prompt.pending()
-        return not callback and (self.entry.generation == self.generation or self.current_text())
+        return not callback and (self.picture is not None or self.entry.generation == self.generation or self.current_text())
+
+    def caption(self, note=""):
+        origin = self.entry.origin
+        return event_notice(AGENTS[origin.agent], self.project or origin.project, self.kind, self.detail,
+                            session_id=self.entry.session_id, caption=True, note=note)
 
 
 @dataclass(frozen=True)
@@ -553,11 +579,6 @@ class Bot:
                     return
                 if entry.generation != receipt.generation and not (notice or receipt.picture):
                     return
-                if prompt := receipt.prompt:
-                    if self.connected and receipt.current_prompt() and prompt.pending():
-                        prompt.delivered = True
-                    else:
-                        receipt = replace(receipt, text=False, prompt=None)
             self.receipts[message_id] = receipt
             while len(self.receipts) > MAX_RECEIPTS:
                 del self.receipts[next(iter(self.receipts))]
@@ -745,7 +766,7 @@ class Bot:
             elif not arg:
                 self.say("Use /select ID with a session ID from /sessions.")
             else:
-                self.select(next((item for item in entries if item.control_marker[:12] == arg.strip()), None))
+                self.select(next((item for item in entries if item.session_id == arg.strip()), None))
         elif command in {"/status", "/screen"}:
             entry = self.selected
             if not entries:
@@ -840,12 +861,12 @@ class Bot:
                 entry = None
                 if isinstance(page, SessionPage) and time.monotonic() < page.expires:
                     entry = next((item for item in page.entries
-                                  if item.control_marker[:12] == arg and self.has_entry_locked(item)), None)
+                                  if item.session_id == arg and self.has_entry_locked(item)), None)
             self.select(entry)
         elif data == "screen":
             self.reply(message_id, "/screen", source_id=None, callback=True)
         elif key := DIALOG_KEYS.get(data):
-            self.key_picture(message_id, key)
+            self.interact_picture(message_id, key=key)
         else:
             self.say("Unknown button. Use /sessions.")
 
@@ -880,8 +901,7 @@ class Bot:
             fields = pane_fields(entry)
             lines.append(self.describe(entry, fields))
             if fields:
-                session_id = entry.control_marker[:12]
-                buttons.append((f"{self.label(entry)} · {session_id}", f"select:{session_id}"))
+                buttons.append((self.label(entry), f"select:{entry.session_id}"))
                 offered.append(entry)
         if pages > 1:
             navigation = [f"/sessions {n}" for n in (page - 1, page + 1) if 1 <= n <= pages]
@@ -895,7 +915,7 @@ class Bot:
         origin = entry.origin
         # Keep twenty complete rows within Telegram's message limit.
         project = "".join(ch for ch in origin.project if ch.isprintable())[:56]
-        return f"{project} · {AGENTS[origin.agent]}"
+        return f"{telegram_agent(AGENTS[origin.agent])} · {project} · {entry.session_id}"
 
     def describe(self, entry, fields):
         origin = entry.origin
@@ -904,11 +924,12 @@ class Bot:
         if fields:
             status = "attached" if fields["session_attached"] != "0" else "detached"
             if entry.turn is Turn.DIALOG:
-                status += f" · {AGENTS[origin.agent]} prompt"
-        return f"{entry.control_marker[:12]}  {self.label(entry)} · {mode} · {status}"
+                status += " · dialog open"
+        return f"{self.label(entry)} · {mode} · {status}"
 
-    def send_picture(self, receipt, picture, caption, *, edit_id=None, proxy=None):
+    def send_picture(self, receipt, picture, note, *, edit_id=None, proxy=None):
         entry = receipt.entry
+        caption = receipt.caption(note)
         media = _screen_media(picture.screen, picture.raw)
         with self.service.lock:
             if not media or not self.has_entry_locked(entry) or self.service.stopped.is_set():
@@ -956,8 +977,8 @@ class Bot:
             self.say("The pane is unavailable or changed during capture. Try /screen again.")
             return
         note = self.screen_note(entry, picture, generation, keys=keys)
-        receipt = Receipt(entry, generation, picture=picture if keys else None)
-        if self.send_picture(receipt, picture, escape(note)):
+        receipt = Receipt(entry, generation, text=not picture.has_keys(entry), picture=picture if keys else None)
+        if self.send_picture(receipt, picture, note):
             return
         # The grant or turn can disappear while the upload is in flight.
         with self.service.lock:
@@ -971,7 +992,7 @@ class Bot:
 
     def screen_note(self, entry, picture, generation, *, keys):
         if keys:
-            return "Use the keys to interact with the terminal. Tap Screen for a fresh picture."
+            return "Use the keys or reply to fill a text field. Tap Enter when ready."
         if picture.has_keys(entry):
             return "Tap Screen for a fresh picture."
         if entry.origin.provider_remote and not entry.codex_endpoint:
@@ -986,40 +1007,80 @@ class Bot:
         return "Input is unavailable for this screen. " + TERMINAL
 
     def picture_fallback(self, receipt, picture, note):
-        body = visible_text(picture.raw)
-        if len(body) > 3600:
-            body = "…\n" + body[-3600:]
         if picture.has_keys(receipt.entry) and note.startswith("Use the keys"):
             note = "Tap Screen for a fresh picture."
-        message_id = self.say(f"{escape(note)}\n<pre>{escape(body or ' ')}</pre>", screen=True,
+        caption = receipt.caption(note)
+        body = visible_text(picture.raw)
+        heading_length = len(unescape(caption.replace("<b>", "").replace("</b>", "")))
+        limit = min(3600, TELEGRAM_TEXT_LIMIT - heading_length - 3)
+        if len(body) > limit:
+            body = "…\n" + body[-limit:]
+        message_id = self.say(f"{caption}\n<pre>{escape(body or ' ')}</pre>", screen=True,
                               reply_markup=screen_keyboard(False), chat=int(receipt.entry.credentials[1]))
         if message_id:
             self.remember(message_id, replace(receipt, picture=None), notice=True)
 
-    def key_picture(self, message_id, key):
+    def interact_picture(self, message_id, *, key=None, value=None, source_id=None):
         with self.service.lock:
             receipt = self.receipts.get(message_id)
             if (not isinstance(receipt, Receipt) or not receipt.picture
                     or not self.has_entry_locked(receipt.entry) or self.service.stopped.is_set()):
                 receipt = None
+            else:
+                generation = receipt.entry.generation
         if receipt is None:
-            self.say("This picture is unavailable. Tap Screen for a fresh picture.")
+            self.refuse(source_id, "This picture is unavailable. Tap Screen for a fresh picture.")
+            return
+        if value is not None and (reason := text_refusal(value)):
+            self.refuse(source_id, reason)
             return
         entry = receipt.entry
         current = Picture.capture(entry)
-        matches = current and current.has_keys(entry) and receipt.picture.matches(current)
-        changed = True
-        note = SCREEN_CHANGED
-        with self.service.lock:
-            if not self.has_entry_locked(entry) or self.service.stopped.is_set():
-                return
-            generation = entry.generation
-            if matches:
+
+        def matches(frame):
+            return frame and frame.has_keys(entry) and receipt.picture.matches(frame)
+
+        result = b"changed\n"
+
+        def commit(args):
+            nonlocal result
+            with self.service.lock:
+                if self.current_locked(entry, generation) and not self.service.stopped.is_set():
+                    result = _tmux(entry.origin, args)
+                else:
+                    result = b"changed\n"
+                return result
+
+        if matches(current):
+            if value is None:
                 screen = current.screen
-                pane = screen.fields["pane_id"]
-                result = _tmux(entry.origin, _guarded_input(screen, f"send-keys -t {pane} {key}"))
-                changed = result == b"changed\n"
-                note = SCREEN_CHANGED if changed else ("" if result == b"sent\n" else UNCONFIRMED)
+                commit(_guarded_input(screen, f"send-keys -t {screen.fields['pane_id']} {key}"))
+            else:
+                reason = dialog_paste_refusal(current.screen, value)
+                if reason:
+                    self.refuse(source_id, reason)
+                    return
+
+                def confirm():
+                    nonlocal current, result, reason
+                    current = Picture.capture(entry)
+                    if not matches(current):
+                        result = b"changed\n"
+                    else:
+                        reason = dialog_paste_refusal(current.screen, value)
+                        if not reason:
+                            return current.screen
+                    return None
+
+                result = None
+                send_text(entry, current.screen, value, commit=commit, enter=False, confirm=confirm)
+                if reason:
+                    self.refuse(source_id, reason)
+                    return
+        changed = result == b"changed\n"
+        note = "" if result == b"sent\n" else UNCONFIRMED
+        if changed:
+            note = PASTE_CHANGED if value is not None else SCREEN_CHANGED
         picture = sample_picture(entry, current if changed else None)
         if picture is None:
             picture = Picture.capture(entry)
@@ -1040,14 +1101,17 @@ class Bot:
                 elif (previous := entry.dialog_picture) and (previous is receipt.picture or previous.matches(receipt.picture)):
                     entry.dialog_picture = picture
         if not picture:
-            message = self.say(note or PANE_CHANGED, reply_markup=screen_keyboard(False),
+            message = self.say(receipt.caption(note or PANE_CHANGED), screen=True, reply_markup=screen_keyboard(False),
                                chat=int(entry.credentials[1]))
             if message:
                 self.remember(message, replace(receipt, picture=None, text=False), notice=True)
             return
+        if (value is not None and result == b"sent\n" and receipt.picture.matches(picture)
+                and all(current.screen.fields[name] == picture.screen.fields[name] for name in ("cursor_x", "cursor_y"))):
+            note = "The dialog took no text."
         receipt = replace(receipt, picture=keys, text=receipt.text or editor)
         note = note or self.screen_note(entry, picture, receipt.generation, keys=keys is not None)
-        if not self.send_picture(receipt, picture, escape(note), edit_id=message_id):
+        if not self.send_picture(receipt, picture, note, edit_id=message_id):
             with self.service.lock:
                 if not self.has_entry_locked(entry) or self.service.stopped.is_set():
                     return
@@ -1067,8 +1131,8 @@ class Bot:
         entry = receipt.entry
         if value == "/screen":
             self.show(entry, generation=generation)
-        elif receipt.prompt:
-            self.answer_prompt(receipt, value, source_id)
+        elif receipt.picture:
+            self.interact_picture(message_id, value=value, source_id=source_id)
         elif not receipt.text:
             self.refuse(source_id, DIALOG if entry.turn is Turn.DIALOG else "This notice is for /screen only.")
         else:
@@ -1110,20 +1174,17 @@ class Bot:
     def blocked_locked(self, entry, *, probe_dialog=False):
         if not self.has_entry_locked(entry):
             return UNAVAILABLE
+        if entry.turn is Turn.DIALOG and (not probe_dialog or entry.origin.provider_remote):
+            return DIALOG
         if entry.origin.provider_remote and not entry.codex_endpoint:
             return PROVIDER_REMOTE
-        if entry.prompt or (entry.turn is Turn.DIALOG and not probe_dialog):
-            return DIALOG
         if entry.turn is Turn.PROBING:
             return "Codex is checking the previous message. Please retry shortly."
         return ""
 
     def accept_text(self, entry, value, source_id, *, generation=None):
-        if value.lstrip().startswith(("/", "!")):
-            self.refuse(source_id, "Text starting with / or ! is reserved.")
-            return
-        if len(value) > 4096 or any(c != "\n" and unicodedata.category(c).startswith("C") for c in value):
-            self.refuse(source_id, "Text is too long or contains unsupported control characters.")
+        if reason := text_refusal(value):
+            self.refuse(source_id, reason)
             return
         with self.service.lock:
             reason = self.blocked_locked(entry, probe_dialog=True)
@@ -1146,7 +1207,7 @@ class Bot:
             # Claude and MiniMax have no resume hook. Only these results reached the pane's menu check.
             # Antigravity reports its own resumption, so its blocked state stands.
             if (not reason and not endpoint and entry.turn is Turn.DIALOG and entry.origin.agent != "agy"
-                    and refusal in ("", DRAFT, UNSURE)):
+                    and refusal in ("", DRAFT)):
                 self.service.advance_locked(entry, "resumed")
             reason = reason or (DIALOG if entry.turn is Turn.DIALOG and not endpoint else refusal)
             if not reason:
@@ -1309,19 +1370,3 @@ class Bot:
             with self.service.lock:
                 if ready_locked():
                     self.drop_locked(entry, reason or self.blocked_locked(entry) or PANE_CHANGED)
-
-    def answer_prompt(self, receipt, value, source_id):
-        if value.lstrip().startswith(("/", "!")) or len(value) > 1000:
-            self.refuse(source_id, "Reply with a text answer to this question.")
-            return
-        entry, prompt = receipt.entry, receipt.prompt
-        fields = pane_fields(entry)
-        with self.service.lock:
-            valid = fields is not None and receipt.current_prompt() and self.current_locked(entry, receipt.generation)
-            ok = valid and prompt.finish(value)
-            if valid:
-                entry.generation += 1
-                entry.prompt = None
-                if ok:
-                    entry.turn = Turn.BUSY
-        self.say("Response sent to Claude." if ok else "Claude's prompt is no longer available. Check Screen. " + TERMINAL)

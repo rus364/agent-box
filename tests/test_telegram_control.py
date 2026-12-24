@@ -89,8 +89,8 @@ class TelegramControlTests(unittest.TestCase):
     def handle(self, value, **kwargs):
         self.bot.handle(self.update(value, **kwargs), started=0)
 
-    def receipt(self, entry, message_id, *, prompt=None):
-        self.bot.remember(message_id, control.Receipt(entry, entry.generation, prompt=prompt))
+    def receipt(self, entry, message_id):
+        self.bot.remember(message_id, control.Receipt(entry, entry.generation))
 
     def screen(self, **overrides):
         fields = dict.fromkeys(control._FORMATS, "0")
@@ -124,7 +124,7 @@ class TelegramControlTests(unittest.TestCase):
 
     def completion(self):
         self.advance("finished")
-        remember = self.service.notice_receipt(self.one, "finished", self.one.generation, None)
+        remember = self.service.notice_receipt(self.one, "finished", self.one.generation)
         for message_id in (11, 12):
             remember(message_id)
 
@@ -443,8 +443,9 @@ class TelegramControlTests(unittest.TestCase):
         with mock.patch.object(control, "pane_fields", return_value=fields) as probe:
             self.handle("/sessions")
             first, second = self.api.call_args.args[2]["reply_markup"]["inline_keyboard"]
-            self.assertIn("one · Claude", first[0]["text"])
-            self.assertIn("two · Codex", second[0]["text"])
+            self.assertEqual(first[0]["text"], f"🟠 Claude · one · {self.one.session_id}")
+            self.assertEqual(second[0]["text"], f"🟢 Codex · two · {self.two.session_id}")
+            self.assertIn(second[0]["text"], self.api.call_args.args[2]["text"])
             select = second[0]["callback_data"]
             probe.reset_mock()
             self.api.reset_mock()
@@ -1251,10 +1252,6 @@ class TelegramControlTests(unittest.TestCase):
         self.bot.selected = self.one
         with mock.patch.object(control, "send_text") as send:
             self.completion()
-            self.one.prompt = object()
-            self.handle("blocked", reply=11)
-            self.assertIn("dialog", self.api.call_args.args[2]["text"])
-            self.one.prompt = None
             for value in (" /command", "  !shell", "/send"):
                 self.handle(value, reply=11)
                 self.assertIn("reserved", self.api.call_args.args[2]["text"])
@@ -1487,7 +1484,7 @@ class TelegramControlTests(unittest.TestCase):
                   mock.patch.object(control, "capture", return_value=(self.screen(**fields), CLAUDE_EDITOR))):
                 self.handle("/screen")
                 caption = self.assert_photo(CLAUDE_EDITOR)
-                self.assertEqual(caption.startswith("Reply with text"), invited, caption)
+                self.assertEqual("Reply with text" in caption, invited, caption)
 
     def test_screen_failures_keep_a_readable_text_reply_target(self):
         """An unavailable renderer or upload must not leave the user without a usable screen."""
@@ -1507,7 +1504,7 @@ class TelegramControlTests(unittest.TestCase):
                 methods = [call.args[1] for call in self.api.call_args_list]
                 self.assertEqual(methods, ["sendMessage"] if stage == "render" else ["sendPhoto", "sendMessage"])
                 body = self.api.call_args.args[2]
-                self.assertEqual(body["text"], "Reply with text for this session.\n<pre>&lt;&amp;&gt;\n────\n❯\n────</pre>")
+                self.assertTrue(body["text"].endswith("Reply with text for this session.\n<pre>&lt;&amp;&gt;\n────\n❯\n────</pre>"))
                 self.assertEqual(body["parse_mode"], "HTML")
                 self.assertIs(self.bot.receipts[71].entry, self.one)
 
@@ -1553,7 +1550,7 @@ class TelegramControlTests(unittest.TestCase):
         generation = self.one.generation
         self.advance("started")
         self.advance("finished")
-        self.service.notice_receipt(self.one, "finished", generation, None)(13)
+        self.service.notice_receipt(self.one, "finished", generation)(13)
         with mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)) as capture:
             self.handle("/screen", reply=13)
             self.assertIn("Input is unavailable", self.assert_photo(CLAUDE_EDITOR))
@@ -1666,9 +1663,11 @@ class TelegramControlTests(unittest.TestCase):
                   None, {"ok": True, "result": {"message_id": 13}},
               ]) as request):
             notify.deliver_event(self.one.origin, "Claude", "finished", "report", ("fake", "-101"),
-                                 receipt=receipt)
+                                 receipt=receipt, session_id=self.one.session_id)
         self.assertEqual(receipt.call_args_list, [mock.call(11), mock.call(12), mock.call(13)])
         self.assertEqual(request.call_args.args[1], "sendMessage")
+        self.assertTrue(request.call_args.args[2]["text"].startswith(
+            f"✅ <b>Turn finished · 🟠 Claude</b>\none · {self.one.session_id}\n"))
         for call in request.call_args_list:
             self.assertEqual(call.args[2]["reply_markup"], {
                 "inline_keyboard": [[{"text": "Screen", "callback_data": "screen"}]],
@@ -1688,7 +1687,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.advance("finished")
             return {"result": {"message_id": message_id}}
 
-        self.service.deliveries.put((self.one, "claude", "finished", "report", "", generation, None))
+        self.service.deliveries.put((self.one, "claude", "finished", "report", "", generation))
         self.service.deliveries.put(None)
         with (mock.patch.object(control, "pane_fields", return_value=screen.fields),
               mock.patch.object(notify, "split_rich_markdown", return_value=["a", "b", "c"]),
@@ -1704,24 +1703,6 @@ class TelegramControlTests(unittest.TestCase):
             self.assertEqual(capture.call_args_list, [mock.call(self.one)] * 3)
         self.assertIs(self.one.turn, notify_service.Turn.WAITING)
         self.assertIs(self.bot.selected, self.two)
-
-    def test_reserved_prefixes_never_answer_a_native_input(self):
-        """`!` and padded `/` replies stay commands; submitting them would consume Claude's request."""
-        hook, peer = socket.socketpair()
-        with hook, peer:
-            peer.settimeout(0.5)
-            self.bot.connected = True
-            prompt = notify_service.Prompt(peer, time.monotonic() + 20)
-            self.one.prompt = prompt
-            self.receipt(self.one, 61, prompt=prompt)
-            with mock.patch.object(control, "pane_fields", return_value={"live": "1"}):
-                for value in ("!help", "  /screen extra"):
-                    self.handle(value, reply=61)
-                    self.assertIn("text answer", self.api.call_args.args[2]["text"])
-            self.assertIs(self.one.prompt, prompt)
-            hook.setblocking(False)
-            with self.assertRaises(BlockingIOError):
-                hook.recv(1)
 
     def test_codex_endpoint_activates_only_its_own_remote_grant_until_retirement(self):
         """A fallback, another CLI or a nested launch must not redirect Telegram to a different socket."""
@@ -1790,7 +1771,7 @@ class TelegramControlTests(unittest.TestCase):
                 draft = "› draft".encode()
                 with mock.patch.object(control, "capture", return_value=(screen, draft)) as capture:
                     self.handle("/screen")
-                    self.assertEqual(self.assert_photo(draft, screen), "Reply with text for this session.")
+                    self.assertIn("Reply with text for this session.", self.assert_photo(draft, screen))
                     with mock.patch.object(control.subprocess, "run",
                                            return_value=mock.Mock(returncode=0, stdout=b"sent\n")) as run:
                         self.handle(value, reply=71)
@@ -2059,41 +2040,17 @@ class TelegramControlTests(unittest.TestCase):
         with (mock.patch.object(control, "pane_fields", return_value=screen.fields) as fields,
               mock.patch.object(control, "capture", return_value=(screen, CLAUDE_EDITOR)),
               mock.patch.object(control, "send_text") as send):
-            self.service.notice_receipt(self.one, "finished", 0, None)(11)
+            self.service.notice_receipt(self.one, "finished", 0)(11)
             fields.assert_not_called()
             self.assertIs(self.one.turn, notify_service.Turn.UNKNOWN)
             self.handle("/select " + self.one.control_marker[:12])
             self.assertIs(self.bot.selected, self.one)
             self.handle("/screen", reply=11)
-            self.assertEqual(self.assert_photo(CLAUDE_EDITOR), html.escape(control.PROVIDER_REMOTE))
+            self.assertIn(html.escape(control.PROVIDER_REMOTE), self.assert_photo(CLAUDE_EDITOR))
             for target in (11, 71):
                 self.handle("text", reply=target)
                 self.assertEqual(self.api.call_args.args[2]["text"], control.PROVIDER_REMOTE)
             send.assert_not_called()
-
-    def test_native_input_outlives_its_decision_window_for_screen_only(self):
-        """An MCP text field has no numbered menu to answer after the hook expires."""
-        self.bot.connected = True
-        self.bot.selected = self.two
-        now = time.monotonic()
-        hook, peer = socket.socketpair()
-        with hook, peer:
-            prompt = notify_service.Prompt(peer, now + 20)
-            self.one.prompt = prompt
-            with mock.patch.object(control, "pane_fields", return_value=self.screen().fields):
-                self.service.notice_receipt(self.one, notify_service.NATIVE_INPUT, 0, prompt)(11)
-
-            with (mock.patch.object(control.time, "monotonic", return_value=prompt.deadline + 1),
-                  mock.patch.object(control, "capture", return_value=(self.screen(), CLAUDE_EDITOR)) as capture,
-                  mock.patch.object(control, "pane_fields") as fields):
-                self.handle("text answer", reply=11)
-                self.assertIn("reply target expired", self.api.call_args.args[2]["text"])
-                fields.assert_not_called()
-                self.handle("/screen", reply=11)
-                self.assertIn("Reply with text", self.assert_photo(CLAUDE_EDITOR))
-                capture.assert_called_once_with(self.one)
-
-        self.assertIs(self.bot.selected, self.two)
 
     def test_local_screen_change_blocks_the_paste_commit(self):
         """Local activity after viewing a screen blocks the paste even with identical visible text."""
@@ -2262,23 +2219,102 @@ class TelegramControlTests(unittest.TestCase):
                     self.assertIn("make &lt;check&gt;", fallback.call_args.args[2]["text"])
                     self.assertEqual(fallback.call_args.args[2]["reply_markup"], control.screen_keyboard(False))
 
-    def test_native_input_reply_reaches_the_waiting_claude_hook(self):
-        """Only the original simple MCP text form consumes a reply."""
-        self.bot.connected = True
+    def test_dialog_reply_pastes_then_updates_the_same_picture(self):
+        """A question or native form keeps the answer in its field until Enter is tapped."""
+        self.bot.selected = self.two
         route = self.event_route()
-        client = self.enterContext(socket.socket(socket.AF_UNIX))
-        client.settimeout(2)
-        client.connect(route[notify_service.SOCKET_ENV])
-        event = [route[notify_service.ROUTE_ENV], "claude", notify_service.NATIVE_INPUT, "Your preference?"]
-        client.sendall(json.dumps(event).encode() + b"\n")
-        self.assertEqual(client.recv(1), b"1")
-        with (mock.patch.object(control, "pane_fields", return_value=self.screen().fields),
-              mock.patch.object(notify, "bot_request", return_value={"result": {"message_id": 88}})):
-            self.send_notices()
-            self.handle("answer", reply=88)
-            self.handle("answer again", reply=88)
-        self.assertEqual(json.loads(client.recv(1024)), "answer")
-        self.assertEqual(client.recv(1), b"")
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        empty = b"Preference\nType an answer here\n\nEnter to select\nEsc to cancel"
+        filled = empty.replace(b"Type an answer here", b"hello world")
+        for agent, signal in (("claude", notify_service.CLAUDE_QUESTION),
+                              ("codex", notify_service.LOCAL_QUESTION),
+                              ("claude", "terminal-input")):
+            with (self.subTest(agent=agent, signal=signal),
+                  mock.patch.object(control.time, "sleep"),
+                  mock.patch.object(control, "capture", return_value=(screen, empty)) as capture,
+                  mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b"", b"sent\n"]) as tmux):
+                self.api.reset_mock()
+                self.one.origin = replace(self.one.origin, agent=agent)
+                self.advance("started")
+                detail = "Plan\nWhich plan?\n• First"
+                self.assertTrue(notify_service.submit(route, agent, signal, detail))
+                if signal == "terminal-input":
+                    self.assertTrue(notify_service.submit(route, agent, "input", ""))
+                self.send_notices()
+                photo, = self.requests("sendPhoto")
+                self.assertIn(detail, photo["caption"])
+                self.assertIn(f"one · {self.one.session_id}", photo["caption"])
+                capture.side_effect = [(screen, empty)] * 2 + [(screen, filled)] * 4
+                self.handle("hello world", reply=71)
+                load, commit, delete = tmux.call_args_list
+                self.assertEqual(load.kwargs["data"], b"hello world")
+                self.assertIn("paste-buffer -dpr", commit.args[1][-2])
+                self.assertNotIn("send-keys", commit.args[1][-2])
+                self.assertEqual(delete.args[1][0], "delete-buffer")
+                edit, = self.requests("editMessageMedia")
+                self.assertEqual(edit["message_id"], 71)
+                self.assertIn(detail, edit["media"]["caption"])
+                self.assertEqual(edit["screen"], screen_image.render(filled, 80, 12))
+                self.assertEqual(edit["reply_markup"], control.screen_keyboard(True))
+                self.assertIs(self.bot.selected, self.two)
+                capture.side_effect = None
+                capture.return_value = screen, filled
+                self.press("key:Enter", 71)
+                self.assertIn("send-keys -t %7 Enter", tmux.call_args.args[1][-2])
+
+    def test_dialog_reply_refreshes_a_changed_frame_and_reports_ignored_paste(self):
+        """A stale reply never enters the pane, and a menu that ignores paste shows why."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        self.bot.selected = self.one
+        screen = self.screen(pane_id="%7", pane_height="12", pane_width="80")
+        newer = CODEX_DIALOG.replace(b"make check", b"make test")
+        with (mock.patch.object(control.time, "sleep"),
+              mock.patch.object(control, "capture", return_value=(screen, CODEX_DIALOG)) as capture,
+              mock.patch.object(control, "_tmux", side_effect=[b"", b"", b"", b"sent\n", b""]) as tmux):
+            self.handle("/screen")
+            self.assertIn(f"🖥️ <b>Screen · 🟢 Codex</b>\none · {self.one.session_id}",
+                          self.requests("sendPhoto")[0]["caption"])
+            capture.side_effect = [(screen, CODEX_DIALOG)] + [(screen, newer)] * 2
+            self.handle("my answer", reply=71)
+            self.assertEqual([call.args[1][0] for call in tmux.call_args_list], ["load-buffer", "delete-buffer"])
+            first, = self.requests("editMessageMedia")
+            self.assertEqual(first["message_id"], 71)
+            self.assertIn("resend your reply", first["media"]["caption"])
+            capture.side_effect = None
+            capture.return_value = screen, newer
+            self.handle("my answer", reply=71)
+            _, second = self.requests("editMessageMedia")
+            self.assertEqual(second["message_id"], 71)
+            self.assertIn("The dialog took no text.", second["media"]["caption"])
+
+    def test_dialog_replies_refuse_unsafe_paste_and_unanchored_text(self):
+        """Menu shortcuts and unverified replies must stay out of the pane."""
+        self.one.origin = replace(self.one.origin, agent="codex")
+        self.bot.selected = self.one
+        self.advance("terminal-permission")
+        for flag, value, reason in (("0", "text", "bracketed paste disabled"),
+                                    ("", "one\ntwo", "only one line"),
+                                    ("1", " !run", "reserved"),
+                                    ("1", " /screen extra", "reserved"),
+                                    ("1", "\x1btext", "control characters"),
+                                    ("1", "x" * 4097, "too long")):
+            with (self.subTest(flag=flag, reason=reason),
+                  mock.patch.object(control.time, "sleep"),
+                  mock.patch.object(control, "capture", return_value=(self.screen(bracket_paste_flag=flag), CODEX_DIALOG)),
+                  mock.patch.object(control, "_tmux") as tmux):
+                self.handle("/screen")
+                self.handle(value, reply=71)
+                self.assertIn(reason, self.requests("sendMessage")[-1]["text"])
+                tmux.assert_not_called()
+
+        self.advance("terminal-input")
+        self.one.origin = replace(self.one.origin, agent="claude")
+        with (mock.patch.object(control, "capture", return_value=(self.screen(), b"Form field")),
+              mock.patch.object(control, "send_text") as send):
+            self.handle("answer without a reply")
+        self.assertIn("reply to the picture", self.requests("sendMessage")[-1]["text"])
+        self.assertIs(self.one.turn, notify_service.Turn.DIALOG)
+        send.assert_not_called()
 
     def test_private_tmux_screen_literal_input_and_replacement(self):
         """A real tmux editor must keep drafts intact and receive only literal bracketed input."""

@@ -574,15 +574,17 @@ def _watch_approvals(rpc: UnixRpc, route, thread_id: str, deadline: float, stopp
                 paths = files.get((turn, item)) if isinstance(turn, str) and isinstance(item, str) else None
                 detail = _approval_detail(method, params, paths)
             elif method in ("item/tool/requestUserInput", "mcpServer/elicitation/request"):
-                kind, flag = "terminal-input", "waitingOnUserInput"
-                message = params.get("message")
-                detail = message if isinstance(message, str) else questions_detail(params)
+                flag = "waitingOnUserInput"
+                if method == "item/tool/requestUserInput":
+                    kind, detail = "terminal-question", questions_detail(params)
+                else:
+                    kind, detail = "terminal-input", params.get("message")
             else:
                 return
             # The terminal owns the answer. Track requests only to deduplicate
             # notices and observe when the thread has resumed.
             pending[key] = (turn, item, flag)
-            notify_service.submit(route, "codex", kind, detail[:NOTICE_DETAIL_LIMIT])
+            notify_service.submit(route, "codex", kind, detail[:NOTICE_DETAIL_LIMIT] if isinstance(detail, str) else "")
             return
         retire(resolved)
 

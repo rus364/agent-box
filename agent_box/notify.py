@@ -493,10 +493,11 @@ def _take_text_chunk(text: str, capacity: int) -> tuple[str, str]:
     return text[:cut], text[cut:]
 
 
-def plan_plain_report(agent: str, project: str, status: str, detail: str) -> list[str]:
+def plan_plain_report(agent: str, project: str, status: str, detail: str, *, session_id="") -> list[str]:
     """Serialize a complete escaped report into regular Telegram messages."""
-    visible_header = f"✅ {agent} · {project}\n{status}\n"
-    html_header = f"✅ <b>{html.escape(agent)} · {html.escape(project)}</b>\n{html.escape(status)}\n"
+    heading, label = notice_header(agent, project, status, session_id)
+    visible_header = f"✅ {heading}\n{label}\n"
+    html_header = telegram_notice("✅", agent, project, status, session_id=session_id) + "\n"
     remaining = detail
     first = True
     chunks: list[str] = []
@@ -510,32 +511,29 @@ def plan_plain_report(agent: str, project: str, status: str, detail: str) -> lis
     return chunks
 
 
-def _telegram_report_notice(agent: str, project: str, status: str, message: str) -> bool:
+def _telegram_report_notice(agent: str, project: str, status: str, message: str, *, session_id="") -> bool:
     """Send one explicit, bounded notice when a full report cannot be sent."""
-    return telegram_send(
-        f"✅ <b>{html.escape(agent)} · {html.escape(project)}</b>\n"
-        f"{html.escape(status)}\n{message}",
-    )
+    return telegram_send(telegram_notice("✅", agent, project, status, message, session_id=session_id))
 
 
 def telegram_send_plain_report(
     agent: str, project: str, status: str, detail: str,
-    *, max_messages: int = MAX_TELEGRAM_REPORT_MESSAGES,
+    *, max_messages: int = MAX_TELEGRAM_REPORT_MESSAGES, session_id="",
 ) -> bool:
     """Send a complete escaped report only when its complete plan is bounded."""
     if max_messages <= 0:
         return False
     try:
-        chunks = plan_plain_report(agent, project, status, detail)
+        chunks = plan_plain_report(agent, project, status, detail, session_id=session_id)
     except ValueError:
         return _telegram_report_notice(
             agent, project, status,
-            "Full report was too large for bounded Telegram delivery.",
+            "Full report was too large for bounded Telegram delivery.", session_id=session_id,
         )
     if len(chunks) > max_messages:
         return _telegram_report_notice(
             agent, project, status,
-            "Full report was too large for bounded Telegram delivery.",
+            "Full report was too large for bounded Telegram delivery.", session_id=session_id,
         )
     for chunk in chunks:
         if not telegram_send(chunk):
@@ -544,13 +542,11 @@ def telegram_send_plain_report(
 
 
 def telegram_send_rich_report(
-    agent: str, project: str, status: str, detail: str,
+    agent: str, project: str, status: str, detail: str, *, session_id="",
 ) -> bool:
     """Sanitize assistant Markdown and bound delivery, including plain HTML fallback."""
-    safe_agent = _escape_markdown_inline(agent)
-    safe_project = _escape_markdown_inline(project)
-    safe_status = _escape_markdown_inline(status)
-    prefix = f"✅ **{safe_agent} · {safe_project}**\n{safe_status}\n\n"
+    heading, label = notice_header(agent, project, status, session_id)
+    prefix = f"✅ **{_escape_markdown_inline(heading)}**\n{_escape_markdown_inline(label)}\n\n"
     # The first line's indentation determines how a fenced block renders.
     detail = detail.strip("\r\n")
     markdown = sanitize_rich_markdown(detail)
@@ -559,12 +555,12 @@ def telegram_send_rich_report(
     except ValueError:
         return telegram_send_plain_report(
             agent, project, status, detail,
-            max_messages=MAX_TELEGRAM_REPORT_MESSAGES,
+            max_messages=MAX_TELEGRAM_REPORT_MESSAGES, session_id=session_id,
         )
     if len(chunks) > MAX_RICH_MESSAGE_CHUNKS:
         return telegram_send_plain_report(
             agent, project, status, detail,
-            max_messages=MAX_TELEGRAM_REPORT_MESSAGES,
+            max_messages=MAX_TELEGRAM_REPORT_MESSAGES, session_id=session_id,
         )
     rich_successes = 0
     for chunk in chunks:
@@ -577,11 +573,11 @@ def telegram_send_rich_report(
                     return False
                 return _telegram_report_notice(
                     agent, project, status,
-                    "Some of the rich report was delivered; the remainder could not be sent.",
+                    "Some of the rich report was delivered; the remainder could not be sent.", session_id=session_id,
                 )
             return telegram_send_plain_report(
                 agent, project, status, detail,
-                max_messages=remaining_messages,
+                max_messages=remaining_messages, session_id=session_id,
             )
         rich_successes += 1
     return True
@@ -601,25 +597,38 @@ def parse_payload(payload: str) -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
-def telegram_notice(icon: str, agent: str, project: str, status: str, detail: str = "") -> str:
-    lines = [f"{icon} <b>{html.escape(agent)} · {html.escape(project)}</b>", html.escape(status)]
+AGENT_CIRCLES = {"Claude": "🟠", "Codex": "🟢", "Antigravity": "🟣", "MiniMax": "🔴", "Freehand": "🔵"}
+
+
+def telegram_agent(agent):
+    return f"{AGENT_CIRCLES[agent]} {agent}"
+
+
+def notice_header(agent, project, kind, session_id=""):
+    project = "".join(ch for ch in project if ch.isprintable())[:255] or "unknown"
+    label = f"{project} · {session_id}" if session_id else project
+    return f"{kind} · {telegram_agent(agent)}", label
+
+
+def telegram_notice(icon: str, agent: str, project: str, status: str, detail: str = "", *, session_id="") -> str:
+    heading, label = notice_header(agent, project, status, session_id)
+    lines = [f"{icon} <b>{html.escape(heading)}</b>", html.escape(label)]
     if detail.strip():
         lines.append(html.escape(detail.strip()))
     return "\n".join(lines)
 
 
-def turn_finished(agent: str, project: str, detail: Any = "") -> None:
+def turn_finished(agent: str, project: str, detail: Any = "", *, session_id="") -> None:
     if isinstance(detail, str) and detail.strip():
-        telegram_send_rich_report(agent, project, "Turn finished", detail)
+        telegram_send_rich_report(agent, project, "Turn finished", detail, session_id=session_id)
     else:
-        telegram_send(telegram_notice("✅", agent, project, "Turn finished"))
+        telegram_send(telegram_notice("✅", agent, project, "Turn finished", session_id=session_id))
 
 
 SCREEN_BUTTON = ("Screen", "screen")
 NOTICE_KINDS = {
     "permission": ("🔐", "Permission required"),
-    "terminal-question": ("💬", "Question in the terminal"),
-    "native-input": ("💬", "Reply with an answer to this Claude question"),
+    "terminal-question": ("❓", "Question in the terminal"),
     "terminal-permission": ("🔐", "Permission required in the terminal"),
     "input": ("💬", "Waiting for input"),
     "terminal-input": ("💬", "Waiting for input in the terminal"),
@@ -634,33 +643,34 @@ def event_granted(environment):
     return not environment.get(NOTIFY_OFF_ENV) and bool(notify_service.route_environment(environment))
 
 
-def event_notice(agent, project, kind, detail, *, caption=False):
-    icon, title = NOTICE_KINDS[kind]
+def event_notice(agent, project, kind, detail, *, session_id="", caption=False, note=""):
+    icon, title = ("🖥️", "Screen") if kind == "screen" else NOTICE_KINDS[kind]
     if caption:
-        # Limit the plain fields before escaping so entities and tags stay intact.
-        project = project[:255]
-        limit = 1024 - len(f"{icon} {agent} · {project}\n{title}\n")
+        heading, label = notice_header(agent, project, title, session_id)
+        limit = 1024 - len(f"{icon} {heading}\n{label}\n") - (len(note) + 1 if note else 0)
     else:
         limit = NOTICE_DETAIL_LIMIT
     if len(detail) > limit:
         detail = detail[:limit - 1] + "…"
-    return telegram_notice(icon, agent, project, title, detail)
+    return telegram_notice(icon, agent, project, title, detail + ("\n" + note if note else ""),
+                           session_id=session_id)
 
 
-def _render_event(agent, project, kind, detail):
+def _render_event(agent, project, kind, detail, *, session_id=""):
     if kind == "finished":
-        turn_finished(agent, project, detail)
+        turn_finished(agent, project, detail, session_id=session_id)
     elif kind == "oversized":
-        _telegram_report_notice(agent, project, "Turn finished", "Full report was too large for bounded Telegram delivery.")
+        _telegram_report_notice(agent, project, "Turn finished", "Full report was too large for bounded Telegram delivery.",
+                                session_id=session_id)
     else:
-        telegram_send(event_notice(agent, project, kind, detail))
+        telegram_send(event_notice(agent, project, kind, detail, session_id=session_id))
 
 
-def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None):
+def deliver_event(origin, agent, kind, detail, credentials, *, proxy="", display_project="", receipt=None, session_id=""):
     marker = _delivery.set((credentials, proxy))
     controls = _message_controls.set((receipt, inline_keyboard(SCREEN_BUTTON) if receipt else None))
     try:
-        _render_event(agent, display_project or origin.project, kind, detail)
+        _render_event(agent, display_project or origin.project, kind, detail, session_id=session_id)
     finally:
         _message_controls.reset(controls)
         _delivery.reset(marker)
@@ -719,8 +729,19 @@ def questions_detail(tool_input):
     questions = tool_input.get("questions")
     if not isinstance(questions, list):
         return ""
-    return "\n".join(question["question"] for question in questions
-                     if isinstance(question, dict) and isinstance(question.get("question"), str))
+    blocks = []
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        lines = [question[key].strip() for key in ("header", "question")
+                 if isinstance(question.get(key), str) and question[key].strip()]
+        options = question.get("options")
+        if isinstance(options, list):
+            lines.extend(f"• {option['label'].strip()}" for option in options
+                         if isinstance(option, dict) and isinstance(option.get("label"), str) and option["label"].strip())
+        if lines:
+            blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _claude_dialog(event, obj):
@@ -741,24 +762,8 @@ def _claude_dialog(event, obj):
         notify_service.submit(route, "claude", notify_service.CLAUDE_PERMISSION, detail[:NOTICE_DETAIL_LIMIT])
         return
 
-    # A URL, structured form, enum or constrained string still needs the native dialog.
-    schema = obj.get("requested_schema")
     message = obj.get("message")
-    if obj.get("mode", "form") != "form" or not isinstance(schema, dict) or not isinstance(message, str):
-        return
-    properties = schema.get("properties")
-    if (schema.get("type") != "object" or not isinstance(properties, dict) or len(properties) != 1
-            or schema.keys() - {"type", "properties", "required", "additionalProperties", "$schema"}):
-        return
-    field, spec = next(iter(properties.items()))
-    if (not field or not isinstance(spec, dict) or spec.get("type") != "string"
-            or spec.keys() - {"type", "title", "description"}):
-        return
-    detail = message + "\n" + field + " " + json.dumps(spec, ensure_ascii=False)
-    if len(detail) <= 900 and (result := notify_service.submit_prompt(route, detail)):
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": event, "action": "accept", "content": {field: result},
-        }}))
+    notify_service.submit(route, "claude", "terminal-input", message[:NOTICE_DETAIL_LIMIT] if isinstance(message, str) else "")
 
 
 def notify_mcode(event: str, project: str, detail: str = "") -> None:
@@ -1050,12 +1055,9 @@ def reconcile_claude_notify_hooks(settings, enabled, path, report, *, control=Fa
     for event, matcher in (("PermissionRequest", None), ("Elicitation", None), ("PreToolUse", "AskUserQuestion")):
         entry = hook_entry(matcher)
         waiting = hook_entry(matcher)
-        waiting["hooks"][0]["timeout"] = notify_service.INPUT_TIMEOUT + 2
-        if event == "Elicitation":
-            entry = waiting
-        else:
-            # Retire the exact formerly owned waiting handler, preserving custom hooks.
-            changed = reconcile_exact_hook(settings, event, waiting, False, path, None, "Claude") or changed
+        # Retire the exact formerly owned waiting handler, preserving custom hooks.
+        waiting["hooks"][0]["timeout"] = 37
+        changed = reconcile_exact_hook(settings, event, waiting, False, path, None, "Claude") or changed
         changed = reconcile_exact_hook(settings, event, entry, enabled and control,
                                        path, report, "Claude") or changed
     return changed

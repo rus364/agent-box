@@ -68,10 +68,10 @@ class NotificationServiceTests(unittest.TestCase):
             box_probe_fails = Event()
             processes = []
 
-            def sink(origin, agent, kind, detail, credentials, *, proxy, display_project):
+            def sink(origin, agent, kind, detail, credentials, *, proxy, display_project, session_id):
                 delivered.put((origin, agent, kind, detail, credentials))
                 notify.deliver_event(origin, agent, kind, detail, credentials,
-                                     proxy=proxy, display_project=display_project)
+                                     proxy=proxy, display_project=display_project, session_id=session_id)
 
             def https_open(_handler, request):
                 wire.put((request.host, json.loads(request.data), request.get_header("Proxy-authorization")))
@@ -247,7 +247,7 @@ class NotificationServiceTests(unittest.TestCase):
                 _, data, _ = wire.get(timeout=4)
                 self.assertEqual(data["chat_id"], "mcode-chat")
                 self.assertEqual(data["rich_message"]["markdown"],
-                                 "✅ **MiniMax · другой проект**\nTurn finished\n\n**Finished**")
+                                 "✅ **Turn finished · 🔴 MiniMax**\nдругой проект\n\n**Finished**")
                 notify_service.retire_host_target(minimax)
                 minimax_ctx.__exit__(None, None, None)
 
@@ -385,7 +385,7 @@ notify_service.run(paths.HOST_LOCK_ROOT)
             self.assertEqual(entry.proxy, proxy)
             self.assertIs(entry.turn, notify_service.Turn.UNKNOWN)
             self.assertIsNone(entry.queued)
-            self.assertIsNone(entry.prompt)
+            self.assertIsNone(entry.dialog_notice)
         remote = service.registrations[tokens[1]]
         self.assertEqual(remote.codex_endpoint, endpoint)
         self.assertTrue(Path(routes[1][notify_service.SOCKET_ENV]).samefile(routes[0][notify_service.SOCKET_ENV]))

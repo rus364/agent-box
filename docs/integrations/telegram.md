@@ -26,7 +26,7 @@ and to a current screen follow the same rules as text to the selected session.
 
 | Agent | Start and final notice | Reply while busy / idle | Dialog notices and input checks |
 | --- | --- | --- | --- |
-| Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Queue / send | Permission, question and input notices. A simple MCP form can take a text reply. Terminal text needs an empty editor between two rules. |
+| Claude | `UserPromptSubmit` → `Stop` without background tasks, or `StopFailure` | Queue / send | Permission, question and MCP form pictures. Reply to a question or form picture to fill its text field. |
 | Codex | `UserPromptSubmit` → top-level `Stop` with a transcript path | Queue / send | Local and private Remote Control dialogs have terminal pictures with session control. Private Remote Control checks the thread for new text and preserves terminal drafts. |
 | MiniMax | `UserPromptSubmit` → top-level `Stop` | Queue / send | Interactive permission notices. The first row allows matching actions for the whole conversation. Clear drafts before sending text. |
 | Antigravity | `PreInvocation` → `Stop` unless `fullyIdle` is false. Errors always report, cancellations stay silent. | Queue / send | Permission, question and sign-in notices. The busy `esc to cancel` footer requires an empty, framed input with the cursor on it. A list of running background commands may follow the input. |
@@ -37,7 +37,9 @@ remains. For the other three, waiting for every background task to finish
 would require tracking tasks separately. Freehand also lacks a start event
 to tie queued text to a running turn. Retry when its prompt is ready.
 
-Completion notices include sanitized, size-limited assistant text when available.
+Notices and pictures show the kind, CLI color, project and the same short ID as
+`/sessions` for controllable sessions. Completion notices include sanitized,
+size-limited assistant text when available.
 An oversized report can be replaced by a short notice. Managed workflow roles,
 native subagents, Codex turns without a transcript (such as ambient suggestions),
 Codex background threads identified by their transcript header and Claude's
@@ -188,7 +190,7 @@ as PNG files. If rendering or upload fails, the bot sends the last part of the
 pane as text.
 
 With session control, permission, question and input notices can show the
-dialog as a picture. The arrows, **Enter**, **Space** and **Esc** work on
+dialog as a picture. The arrows, **Enter**, **Tab**, **Space** and **Esc** work on
 that picture and on a `/screen` picture when the pane shows a dialog or the
 bot cannot identify an editor. A tap sends the key and updates the same
 message. If the pane changed, the bot refreshes the picture. Review it before
@@ -196,6 +198,14 @@ tapping again. The comparison ignores the footer and rows that visibly
 animate. **Esc** interrupts the turn in Antigravity and Codex. A dialog
 handled by automatic review stays silent. A failed capture or upload leaves
 a text notice with **Screen** when the session is controllable.
+
+Reply to a dialog picture to fill its text field. Question captions include
+the available question text and option labels. The bot pastes and refreshes
+the picture. Tap **Enter** when ready. If a menu offers Tab to amend, as in
+Antigravity, tap **Tab** first: the menu itself ignores pasted text. In a
+Claude MCP form, use **Enter** to move to **Accept**, then again to submit. If
+the pane changed, review the refreshed picture and resend your reply. A reply
+to a picture of an open editor submits or queues text as usual.
 
 Tap **Screen** on a notice or reply to it with `/screen` to see its origin
 without changing the selection. Send plain text to the selected session, or
@@ -246,24 +256,21 @@ still tap **Cancel**. If the conversation stays busy, the message waits for
 the next Stop. Switching conversations with `/resume` or `/new` cannot redirect it.
 
 **Terminal input.** For local Codex and other eligible sessions, the bot
-pastes into an empty editor. Clear a draft, close a dialog or leave tmux
-copy mode before sending. The bot refuses input if it cannot recognize an
-empty editor or the pane changes during delivery. If tmux reports bracketed
+pastes into an empty editor. Reply to the picture while a dialog is open.
+Clear drafts and leave tmux copy mode before sending editor text. The bot
+refuses input if it cannot recognize an empty editor or the pane changes
+during delivery. If tmux reports bracketed
 paste enabled, the bot accepts multiple lines. If tmux leaves the paste
 state unreported, as tmux 3.6 does, use one line. If it reports bracketed
 paste disabled, enter text in the terminal.
 
 Claude and Antigravity launches that request [provider Remote Control](remote-control.md),
 including native `--remote-control` and Claude's `--rc`, allow selection, screen
-capture, dialog keys and eligible Claude MCP text replies. A phone can start a turn before
+capture, dialog keys and dialog text replies. A phone can start a turn before
 the terminal reports any activity. Use the provider app or terminal for
 follow-up text, even if setup falls back to a local session. For Telegram
 text in these sessions, relaunch with `--no-remote-control` and omit native
 remote-control flags.
-
-A native Claude MCP form requesting one unconstrained string can receive a
-text reply while its hook is waiting. Use `agent-box attach`,
-`agent-box --host attach` or Herdr Desktop for dialogs that need other input.
 
 Direct launches, independently launched hooks, nested `--host` and
 reports from a different CLI can deliver notices without a controllable

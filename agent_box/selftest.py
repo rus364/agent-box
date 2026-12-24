@@ -65,7 +65,7 @@ def _checks() -> int:
     check(notify.parse_payload("bad"), {}, "bad json")
     check(
         notify.telegram_notice("💬", "Claude", "a<b", "Waiting & ready"),
-        "💬 <b>Claude · a&lt;b</b>\nWaiting &amp; ready",
+        "💬 <b>Waiting &amp; ready · 🟠 Claude</b>\na&lt;b",
         "telegram html",
     )
 

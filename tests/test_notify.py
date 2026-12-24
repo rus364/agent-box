@@ -56,7 +56,7 @@ class NotifyLogicTests(unittest.TestCase):
 
     def _codex_oversized_notice(self, project: str = "example") -> str:
         return (
-            f"✅ <b>Codex · {project}</b>\nTurn finished\n"
+            f"✅ <b>Turn finished · 🟢 Codex</b>\n{project}\n"
             "Full report was too large for bounded Telegram delivery."
         )
 
@@ -93,7 +93,20 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_html_escaping(self):
         text = notify.telegram_notice("💬", "Claude", "a<b>&", "Waiting & ready")
-        self.assertEqual(text, "💬 <b>Claude · a&lt;b&gt;&amp;</b>\nWaiting &amp; ready")
+        self.assertEqual(text, "💬 <b>Waiting &amp; ready · 🟠 Claude</b>\na&lt;b&gt;&amp;")
+
+    def test_notice_header_keeps_kind_and_cli_visible_and_bounds_the_caption(self):
+        """The header identifies each CLI and keeps the session and action hint under the caption limit."""
+        for agent, circle in (("Claude", "🟠"), ("Codex", "🟢"), ("Antigravity", "🟣"), ("MiniMax", "🔴"), ("Freehand", "🔵")):
+            with self.subTest(agent=agent):
+                caption = notify.event_notice(agent, "project<", "terminal-question", "&" * 1024,
+                                              session_id="a1b2c3d4e5f6", caption=True, note="Tap Enter.")
+                heading, project, detail, note = notify.html.unescape(caption).splitlines()
+                self.assertEqual(heading, f"❓ <b>Question in the terminal · {circle} {agent}</b>")
+                self.assertEqual(project, "project< · a1b2c3d4e5f6")
+                self.assertTrue(detail.endswith("…"))
+                self.assertEqual(note, "Tap Enter.")
+                self.assertEqual(len(notify.html.unescape(caption.replace("<b>", "").replace("</b>", ""))), 1024)
 
     def test_project_from_cwd(self):
         self.assertEqual(notify.notify_project("/tmp/my-project"), "my-project")
@@ -157,12 +170,18 @@ class NotifyLogicTests(unittest.TestCase):
     def test_dialog_hooks_submit_signals_without_waiting_or_answering(self):
         """A foreground hook reports its question or command and lets the TUI open the dialog."""
         route = {notify_service.ROUTE_ENV: "a" * 64, notify_service.SOCKET_ENV: "/fixture/events"}
-        question = {"tool_input": {"questions": [{"question": "Which?"}]}}
+        question = {"tool_input": {"questions": [{"header": "Plan", "question": "Which?",
+                                                   "options": [{"label": "First"}, {"label": "Second"}]}]}}
+        caption = "Plan\nWhich?\n• First\n• Second"
         for agent, event, kind, args, detail in (
-            ("claude", "PreToolUse", notify_service.CLAUDE_QUESTION, {"tool_name": "AskUserQuestion", **question}, "Which?"),
+            ("claude", "PreToolUse", notify_service.CLAUDE_QUESTION, {"tool_name": "AskUserQuestion", **question}, caption),
             ("claude", "PermissionRequest", notify_service.CLAUDE_PERMISSION,
              {"tool_name": "Bash", "tool_input": {"command": "make check"}}, 'Bash\n{"command": "make check"}'),
-            ("codex", "PreToolUse", notify_service.LOCAL_QUESTION, {"tool_name": "request_user_input", **question}, "Which?"),
+            ("claude", "Elicitation", "terminal-input",
+             {"message": "Preferences?", "requested_schema": {"type": "object", "properties": {
+                 "count": {"type": "integer"}, "language": {"enum": ["English", "Spanish"]},
+             }}}, "Preferences?"),
+            ("codex", "PreToolUse", notify_service.LOCAL_QUESTION, {"tool_name": "request_user_input", **question}, caption),
             ("codex", "PermissionRequest", notify_service.LOCAL_PERMISSION, {"tool_input": {"command": "make check"}}, "make check"),
         ):
             with self.subTest(agent=agent, event=event):
@@ -173,10 +192,8 @@ class NotifyLogicTests(unittest.TestCase):
                     with (mock.patch.dict(os.environ, env, clear=True),
                           mock.patch.object(notify.sys, "stdin", io.StringIO(payload)),
                           mock.patch.object(notify.sys, "stdout", io.StringIO()) as output,
-                          mock.patch.object(notify_service, "submit_prompt") as waiting,
                           mock.patch.object(notify_service, "submit") as submit):
                         invoke()
-                    waiting.assert_not_called()
                     self.assertEqual(output.getvalue(), "")
                     if env == route:
                         submit.assert_called_once_with(route, agent, kind, detail)
@@ -192,14 +209,14 @@ class NotifyLogicTests(unittest.TestCase):
             claude, codex = (Path(tmp) / name for name in ("settings.json", "hooks.json"))
             custom = {"type": "command", "command": "user-permission"}
             waiting = notify.hook_entry()
-            waiting["hooks"][0]["timeout"] = notify_service.INPUT_TIMEOUT + 2
+            waiting["hooks"][0]["timeout"] = 37
             waiting["hooks"].append(custom)
-            claude.write_text(json.dumps({"hooks": {"PermissionRequest": [waiting]}}))
+            claude.write_text(json.dumps({"hooks": {"PermissionRequest": [waiting], "Elicitation": [waiting]}}))
             reconcile_hook_entries(claude, {}, [], claude_notify=True, telegram_control=True)
             hooks = json.loads(claude.read_text())["hooks"]
             self.assertEqual(hooks["PermissionRequest"], [{"hooks": [custom]}, notify.hook_entry()])
             self.assertEqual(hooks["PreToolUse"], [notify.hook_entry("AskUserQuestion")])
-            self.assertEqual(hooks["Elicitation"][0]["hooks"][0]["timeout"], notify_service.INPUT_TIMEOUT + 2)
+            self.assertEqual(hooks["Elicitation"], [{"hooks": [custom]}, notify.hook_entry()])
 
             reconcile_hook_entries(codex, {}, [], codex_notify=True, telegram_control=True)
             hooks = json.loads(codex.read_text())["hooks"]
@@ -244,7 +261,7 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual(sent, [("sendRichMessage", {
             "chat_id": "chat",
             "rich_message": {"markdown": (
-                "✅ **Claude · project**\nTurn finished\n\n"
+                "✅ **Turn finished · 🟠 Claude**\nproject\n\n"
                 "## Done\n\n- Fixed `notify.py`\n- Ran the tests"
             )},
         })])
@@ -255,7 +272,7 @@ class NotifyLogicTests(unittest.TestCase):
                 self.assertEqual(self._claude_notices({
                     "hook_event_name": "Stop", "cwd": "/work/project",
                     "background_tasks": [], "last_assistant_message": message,
-                }), ["✅ <b>Claude · project</b>\nTurn finished"])
+                }), ["✅ <b>Turn finished · 🟠 Claude</b>\nproject"])
 
     def test_claude_stop_message_is_sanitized_like_any_model_output(self):
         sent = self._claude_requests({
@@ -305,7 +322,7 @@ class NotifyLogicTests(unittest.TestCase):
                     stream.write('{"type":"session_meta","payload":{"source":"background"}}\n')
                 (method, body), = self._codex_requests(detail, transcript=path)
                 self.assertEqual(method, "sendRichMessage")
-                self.assertEqual(body["rich_message"]["markdown"], "✅ **Codex · example**\nTurn finished\n\n" + detail)
+                self.assertEqual(body["rich_message"]["markdown"], "✅ **Turn finished · 🟢 Codex**\nexample\n\n" + detail)
 
     def test_codex_inaccessible_or_invalid_rollouts_keep_the_notice(self):
         """A missing file, a link or an incomplete header cannot establish a background turn."""
@@ -350,7 +367,7 @@ class NotifyLogicTests(unittest.TestCase):
               mock.patch("agent_box.project_config.load", side_effect=AssertionError("read project")),
               mock.patch.object(notify, "telegram_send_rich_report") as report):
             cli.main()
-        report.assert_called_once_with("Codex", "project", "Turn finished", "Finished")
+        report.assert_called_once_with("Codex", "project", "Turn finished", "Finished", session_id="")
 
     def test_only_notification_capable_invocations_select_a_host_destination(self):
         """Management commands and shell launches have no provider notification grant."""
@@ -373,7 +390,7 @@ class NotifyLogicTests(unittest.TestCase):
                   "- [LOW] tests/test_notify.py:12 — Second issue.")
         sent = self._codex_requests(report, responses=[b'{"ok": false}'])
         rich = sent[0][1]["rich_message"]["markdown"]
-        self.assertEqual(rich, "✅ **Codex · example**\nTurn finished\n\n" + notify.sanitize_rich_markdown(report))
+        self.assertEqual(rich, "✅ **Turn finished · 🟢 Codex**\nexample\n\n" + notify.sanitize_rich_markdown(report))
         self.assertIn("Verdict: NEEDS_WORK", rich)
         self.assertNotIn("<b>Issue</b>", rich)
         self.assertNotIn("tg://", rich)
@@ -411,7 +428,7 @@ class NotifyLogicTests(unittest.TestCase):
             "chat_id": "chat",
             "rich_message": {
                 "markdown": (
-                    "✅ **Codex · example**\nTurn finished\n\n"
+                    "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
                     "## Quality Audit — Standards axis\n\n"
                     "### Summary\n\n"
                     "- **Ship:** ✅ Ship\n"
@@ -620,7 +637,7 @@ class NotifyLogicTests(unittest.TestCase):
             signal.signal(signal.SIGALRM, previous_handler)
 
     def test_codex_first_line_near_limit_fence_falls_back_without_emitting_it_partially(self):
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         marker = "```"
         opener = marker + "x" * (notify.TELEGRAM_RICH_TEXT_LIMIT - len(marker) - 5)
         trusted_literal = '<tg-button type="copy_text" text="x">Copy</tg-button>'
@@ -693,7 +710,7 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_codex_allows_exactly_eight_planned_rich_chunks(self):
         rich_chunk_limit = 8
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         detail = "x" * (
             notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix)
             + (rich_chunk_limit - 1) * notify.TELEGRAM_RICH_TEXT_LIMIT
@@ -710,7 +727,7 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_codex_ninth_planned_rich_chunk_falls_back_before_any_rich_send(self):
         rich_chunk_limit = 8
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         detail = "x" * (
             notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix)
             + rich_chunk_limit * notify.TELEGRAM_RICH_TEXT_LIMIT
@@ -729,7 +746,7 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_codex_allows_exactly_eight_planned_plain_messages(self):
         plain_message_limit = 8
-        visible_header = "✅ Codex · example\nTurn finished\n"
+        visible_header = "✅ Turn finished · 🟢 Codex\nexample\n"
         inline_code = "`x`"
         detail = "x" * (
             notify.TELEGRAM_TEXT_LIMIT - len(visible_header)
@@ -742,12 +759,12 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual([method for method, _body in sent], ["sendMessage"] * plain_message_limit)
         self.assertEqual(
             "".join(body["text"] for _method, body in sent),
-            "✅ <b>Codex · example</b>\nTurn finished\n" + notify.html.escape(detail),
+            "✅ <b>Turn finished · 🟢 Codex</b>\nexample\n" + notify.html.escape(detail),
         )
 
     def test_codex_ninth_planned_plain_message_uses_compact_notice(self):
         plain_message_limit = 8
-        visible_header = "✅ Codex · example\nTurn finished\n"
+        visible_header = "✅ Turn finished · 🟢 Codex\nexample\n"
         inline_code = "`x`"
         detail = "x" * (
             notify.TELEGRAM_TEXT_LIMIT - len(visible_header)
@@ -786,7 +803,7 @@ class NotifyLogicTests(unittest.TestCase):
         )
 
     def test_codex_partial_rich_failure_sends_one_compact_notice_without_resend(self):
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         detail = "x" * (
             notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix)
             + 2 * notify.TELEGRAM_RICH_TEXT_LIMIT
@@ -801,12 +818,12 @@ class NotifyLogicTests(unittest.TestCase):
             ["sendRichMessage", "sendRichMessage", "sendRichMessage", "sendMessage"],
         )
         self.assertEqual(sent[-1][1]["text"], (
-            "✅ <b>Codex · example</b>\nTurn finished\n"
+            "✅ <b>Turn finished · 🟢 Codex</b>\nexample\n"
             "Some of the rich report was delivered; the remainder could not be sent."
         ))
 
     def test_codex_oversized_inline_code_line_falls_back_without_exposing_literal_html(self):
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         trusted_literal = '<tg-button type="copy_text" text="x">Copy</tg-button>'
         detail = "x" * (notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix) - 1)
         detail += f"`{trusted_literal}`"
@@ -830,7 +847,7 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual(sent[1][1], {
             "chat_id": "chat",
             "text": (
-                "✅ <b>Codex · example</b>\nTurn finished\n"
+                "✅ <b>Turn finished · 🟢 Codex</b>\nexample\n"
                 "## Report\n\n- **unsafe &lt;b&gt;tag&lt;/b&gt; &amp; useful**"
             ),
             "parse_mode": "HTML",
@@ -838,7 +855,7 @@ class NotifyLogicTests(unittest.TestCase):
         })
 
     def test_codex_rich_messages_split_at_documented_limit(self):
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         detail = "a" * (notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix) + 1)
 
         sent = self._codex_requests(detail)
@@ -850,7 +867,7 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual(chunks[1], "a")
 
     def test_codex_exact_rich_limit_stays_in_one_unicode_safe_request(self):
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         detail = "🙂" * (notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix))
 
         sent = self._codex_requests(detail)
@@ -861,7 +878,7 @@ class NotifyLogicTests(unittest.TestCase):
         self.assertEqual(markdown, prefix + detail)
 
     def test_codex_split_closes_and_reopens_fenced_code(self):
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         detail = "```text\n" + "x" * notify.TELEGRAM_RICH_TEXT_LIMIT + "\n```"
 
         sent = self._codex_requests(detail)
@@ -876,8 +893,8 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_split_keeps_a_trailing_marker_inside_literal_code_for_both_senders(self):
         """Moving a marker to its own line would expose the button after it."""
-        for agent in ("Claude", "Codex"):
-            prefix = f"✅ **{agent} · example**\nTurn finished\n\n"
+        for agent, circle in (("Claude", "🟠"), ("Codex", "🟢")):
+            prefix = f"✅ **Turn finished · {circle} {agent}**\nexample\n\n"
             for marker, overlap in (("```", 0), ("```", 5), ("~~~", 0), ("~~~", 5)):
                 with self.subTest(agent=agent, marker=marker, overlap=overlap):
                     capacity = notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix) - 2 * len(marker) - 2
@@ -892,7 +909,7 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_split_cannot_open_a_fence_in_prose_or_truncate_a_closer(self):
         """A synthetic delimiter reverses the meaning of the next real one."""
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         capacity = notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix)
         tail = "~~~\n~~~\n<tg-button>Copy</tg-button>\n~~~"
         sent = self._codex_requests("x" * capacity + tail)
@@ -906,7 +923,7 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_full_chunk_before_a_long_line_keeps_the_entire_report(self):
         """A full message leaves no room to split the next line until it is sent."""
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         limit = notify.TELEGRAM_RICH_TEXT_LIMIT
         for marker in ("", "~~~"):
             with self.subTest(marker=marker):
@@ -925,7 +942,7 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_inline_code_fits_the_last_rich_character_without_a_fence_reservation(self):
         """Only a reopened code block needs room for a synthetic closing line."""
-        prefix = "✅ **Codex · example**\nTurn finished\n\n"
+        prefix = "✅ **Turn finished · 🟢 Codex**\nexample\n\n"
         detail = "`" + "x" * (notify.TELEGRAM_RICH_TEXT_LIMIT - len(prefix) - 2) + "`"
         sent = self._codex_requests(detail)
         self.assertEqual(len(sent), 1)
@@ -933,13 +950,13 @@ class NotifyLogicTests(unittest.TestCase):
 
     def test_plain_fallback_counts_the_newline_at_the_capacity_boundary(self):
         """A break just beyond the limit must be sent with the next message."""
-        header = "✅ Codex · example\nTurn finished\n"
+        header = "✅ Turn finished · 🟢 Codex\nexample\n"
         detail = "x" * (notify.TELEGRAM_TEXT_LIMIT - len(header)) + "\ntail"
         chunks = notify.plan_plain_report("Codex", "example", "Turn finished", detail)
         self.assertEqual(chunks[1], "\ntail")
 
     def test_codex_plain_fallback_splits_at_regular_message_limit(self):
-        visible_header = "✅ Codex · example\nTurn finished\n"
+        visible_header = "✅ Turn finished · 🟢 Codex\nexample\n"
         detail = "🙂" * (notify.TELEGRAM_TEXT_LIMIT - len(visible_header) + 1)
 
         sent = self._codex_requests(detail, responses=[b'{"ok": false}'])
@@ -1008,7 +1025,7 @@ class NotifyLogicTests(unittest.TestCase):
             {"hook_event_name": "Notification", "notification_type": "idle_prompt"},
         ):
             notices.extend(self._claude_notices(base | event))
-        self.assertEqual(notices, ["✅ <b>Claude · project</b>\nTurn finished"])
+        self.assertEqual(notices, ["✅ <b>Turn finished · 🟠 Claude</b>\nproject"])
 
     def test_stop_with_background_work_pauses_the_request_silently(self):
         """Claude can take queued text before the final Stop retires the request's reply targets."""

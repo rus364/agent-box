@@ -33,8 +33,6 @@ SOCKET_NAME = "events.sock"
 EVENT_LIMIT = 2 * 1024 * 1024
 CONTROL_LIMIT = 16 * 1024
 TARGET_PROBE_GRACE = 60
-INPUT_TIMEOUT = 35
-NATIVE_INPUT = "native-input"
 LOCAL_PERMISSION = "local-permission"
 LOCAL_QUESTION = "local-question"
 CLAUDE_PERMISSION = "claude-permission"
@@ -91,7 +89,6 @@ class Registration:
     turn: Turn = Turn.UNKNOWN
     last_completion: int | None = None
     queued: PendingText | None = field(default=None, repr=False)
-    prompt: Prompt | None = field(default=None, repr=False)
     dialog_notice: DialogNotice | None = field(default=None, repr=False)
     dialog_picture: Picture | None = field(default=None, repr=False)
     codex_endpoint: str = ""
@@ -120,39 +117,16 @@ class Registration:
         # Freehand has no turn-start hook. Even a recent completion cannot prove idleness.
         return self.origin.agent == "freehand"
 
+    @property
+    def session_id(self):
+        return self.control_marker[:12] if self.origin.target else ""
+
 
 @dataclass
 class DialogNotice:
     kind: str
     detail: str
     possible: bool
-
-
-@dataclass
-class Prompt:
-    peer: socket.socket
-    deadline: float
-    delivered: bool = False
-
-    def pending(self):
-        if self.peer.fileno() < 0 or time.monotonic() >= self.deadline:
-            return False
-        try:
-            self.peer.setblocking(False)
-            self.peer.recv(1, socket.MSG_PEEK)
-        except BlockingIOError:
-            return True
-        except OSError:
-            pass
-        return False
-
-    def finish(self, response=None):
-        with self.peer, suppress(OSError):
-            if response is not None and self.pending():
-                self.peer.settimeout(0.1)
-                self.peer.sendall(json.dumps(response).encode() + b"\n")
-                return True
-        return False
 
 
 class TargetState(Enum):
@@ -188,22 +162,6 @@ def submit(route, agent, kind, detail, *, display_project="") -> bool:
             return client.recv(1) == b"1"
     except (OSError, ValueError):
         return False
-
-
-def submit_prompt(route, detail):
-    try:
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(0.5)
-            client.connect(route[SOCKET_ENV])
-            client.sendall(json.dumps([route[ROUTE_ENV], "claude", NATIVE_INPUT, detail]).encode() + b"\n")
-            if client.recv(1) == b"1":
-                client.settimeout(INPUT_TIMEOUT)
-                with client.makefile("rb") as stream:
-                    result = json.loads(stream.readline(CONTROL_LIMIT))
-                    return result if isinstance(result, str) else None
-    except (OSError, ValueError, RecursionError):
-        pass
-    return None
 
 
 def pane_marker(token):
@@ -561,47 +519,29 @@ class Service:
                         controlled = bool(entry.control_marker and entry.origin.target)
                         private_codex = agent == "codex" and entry.codex_endpoint
                         possible = kind in POSSIBLE_DIALOGS
+                        # Standalone Claude already emits its own notification for forms.
+                        if not controlled and agent == "claude" and kind == "terminal-input":
+                            continue
                         if possible:
                             expected = "codex" if kind in {LOCAL_PERMISSION, LOCAL_QUESTION} else "claude"
                             if not controlled or agent != expected or private_codex:
                                 continue
                         if kind == "resumed" and agent != "agy" and not (controlled and private_codex):
                             continue
-                        if controlled and kind == "input" and entry.prompt and entry.prompt.pending():
-                            peer.sendall(b"1")
-                            continue
                         if controlled and (possible or kind in PICTURE_NOTICES):
                             self.queue_dialog_locked(entry, agent, kind, detail, display_project)
                             peer.sendall(b"1")
                             continue
-                        prompt = None
-                        if kind == NATIVE_INPUT:
-                            bot = self.bots.get(entry.credentials[0])
-                            if (not controlled or agent != "claude" or not bot or not bot.connected
-                                    or not bot.has_entry_locked(entry) or entry.prompt and entry.prompt.pending()):
-                                continue
-                            prompt = Prompt(peer.dup(), time.monotonic() + INPUT_TIMEOUT)
                         if controlled:
                             self.advance_locked(entry, kind)
-                            if entry.prompt:
-                                entry.prompt.finish()
-                            entry.prompt = prompt
                         if kind not in SILENT_EVENTS:
-                            try:
-                                self.deliveries.put_nowait(
-                                    (entry, agent, kind, detail, display_project, entry.generation, prompt)
-                                )
-                            except Full:
-                                if prompt:
-                                    prompt.finish()
-                                    entry.prompt = None
-                                continue
+                            self.deliveries.put_nowait((entry, agent, kind, detail, display_project, entry.generation))
                 if entry:
                     peer.sendall(b"1")
 
     def queue_dialog_locked(self, entry, agent, kind, detail, display_project=""):
         possible = kind in POSSIBLE_DIALOGS or (agent == "mcode" and kind == "terminal-permission")
-        # The Claude permission hook and its Notification can arrive on
+        # The Claude dialog hook and its Notification can arrive on
         # either side of the same redraw. Keep the payload from the hook.
         if pending := entry.dialog_notice:
             if detail and not pending.detail:
@@ -636,25 +576,16 @@ class Service:
                 with suppress(OSError, ValueError, RecursionError):
                     self.send_event(*job)
             finally:
-                if isinstance(control, Prompt):
-                    entry = job[0]
-                    with self.lock:
-                        if entry.prompt is control and not control.delivered:
-                            control.finish()
-                            entry.prompt = None
                 self.deliveries.task_done()
         self.deliveries.task_done()
 
-    def send_event(self, entry, agent, kind, detail, display_project, generation=None, prompt=None):
-        receipt = self.notice_receipt(entry, kind, generation, prompt) if generation is not None else None
-        if kind == NATIVE_INPUT and receipt is None:
-            kind = "terminal-input"
-            receipt = self.notice_receipt(entry, kind, generation)
+    def send_event(self, entry, agent, kind, detail, display_project, generation=None):
+        receipt = self.notice_receipt(entry, kind, generation) if generation is not None else None
         self.deliver(entry.origin, AGENTS[agent], kind, detail, entry.credentials, proxy=entry.proxy,
-                     display_project=display_project, **({"receipt": receipt} if receipt else {}))
+                     display_project=display_project, session_id=entry.session_id,
+                     **({"receipt": receipt} if receipt else {}))
 
     def send_dialog(self, entry, agent, display_project, notice, *, probe=True):
-        from .notify import event_notice
         from .telegram_control import DIALOG, Picture, Receipt, sample_picture
 
         try:
@@ -693,10 +624,10 @@ class Service:
                 generation = entry.generation
                 entry.dialog_picture = picture
             if picture:
-                receipt = Receipt(entry, generation, text=False, picture=picture)
-                caption = event_notice(AGENTS[agent], display_project or entry.origin.project, notice.kind,
-                                       notice.detail, caption=True)
-                if bot.send_picture(receipt, picture, caption, proxy=entry.proxy):
+                receipt = Receipt(entry, generation, text=False, picture=picture, kind=notice.kind,
+                                  detail=notice.detail, project=display_project)
+                if bot.send_picture(receipt, picture, bot.screen_note(entry, picture, generation, keys=True),
+                                    proxy=entry.proxy):
                     return
             self.send_event(entry, agent, notice.kind, notice.detail, display_project, generation)
         except (OSError, ValueError, RecursionError):
@@ -707,31 +638,20 @@ class Service:
                     entry.dialog_notice = None
             self.deliveries.task_done()
 
-    def notice_receipt(self, entry, kind, generation, prompt=None):
-        from .telegram_control import Receipt, pane_fields
+    def notice_receipt(self, entry, kind, generation):
+        from .telegram_control import Receipt
 
-        fields = pane_fields(entry) if prompt and entry.origin.target else None
         with self.lock:
             bot = self.bots.get(entry.credentials[0])
             if not entry.origin.target or not bot or not bot.has_entry_locked(entry):
                 return None
-            receipt = Receipt(entry, generation, prompt=prompt, text=kind in COMPLETIONS)
-            if prompt and not (fields and bot.connected and receipt.current_prompt() and prompt.pending()):
-                prompt.finish()
-                if entry.prompt is prompt:
-                    entry.prompt = None
-                return None
+            receipt = Receipt(entry, generation, text=kind in COMPLETIONS)
         return lambda message_id: bot.remember(message_id, receipt, notice=True)
 
     def retire_closed(self):
         while not self.stopped.wait(1):
             with self.lock:
                 registrations = list(self.registrations.items())
-                for _, entry in registrations:
-                    prompt = entry.prompt
-                    if prompt and not prompt.pending():
-                        prompt.finish()
-                        entry.prompt = None
             cache = {}
             for token, entry in registrations:
                 if entry.owner and host_k3s.alive(entry.owner):
@@ -761,9 +681,6 @@ class Service:
         entry.dialog_picture = None
         if bot := self.bots.get(entry.credentials[0]):
             bot.drop_locked(entry, "The session closed.")
-        if entry.prompt:
-            entry.prompt.finish()
-            entry.prompt = None
         if entry.event_socket and not any(
                 other.event_socket == entry.event_socket for other in self.registrations.values()):
             with suppress(OSError):

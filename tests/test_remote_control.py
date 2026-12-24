@@ -1031,11 +1031,13 @@ class CodexLifecycleTests(unittest.TestCase):
     def test_codex_dialog_signals_cover_questions_and_deduplicate_requests(self):
         """A private subscription reports only the current thread's unique dialogs."""
         permission = self.approval(0, 'item/permissions/requestApproval')
-        question = self.approval(1, 'item/tool/requestUserInput', questions=[{'question': 'Which plan?'}])
+        question = self.approval(1, 'item/tool/requestUserInput', questions=[
+            {'header': 'Plan', 'question': 'Which plan?', 'options': [{'label': 'First'}]},
+        ])
         mcp = self.approval(2, 'mcpServer/elicitation/request', message='Enter a value')
         self.approval_session([permission, permission, self.approval(3, threadId='phone'), question, mcp])
         self.dialog_signal()
-        self.assertEqual(self.dialog_signal('terminal-input'), 'Which plan?')
+        self.assertEqual(self.dialog_signal('terminal-question'), 'Plan\nWhich plan?\n• First')
         self.assertEqual(self.dialog_signal('terminal-input'), 'Enter a value')
         self.assertFalse(any(e['kind'] == 'approval_reply' for e in self.events()))
 

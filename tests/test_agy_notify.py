@@ -64,7 +64,7 @@ class AgyNotifyTests(unittest.TestCase):
                 self.hook(fullyIdle=False, executionNum=execution)
             reply.assert_not_called()
         self.hook(fullyIdle=True, executionNum=3)
-        self.report.assert_called_once_with("Antigravity", "project", "Turn finished", "The final response.")
+        self.report.assert_called_once_with("Antigravity", "project", "Turn finished", "The final response.", session_id="")
         self.send.assert_not_called()
 
     def test_only_boolean_false_can_suppress_a_completion(self):
@@ -73,7 +73,7 @@ class AgyNotifyTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.report.reset_mock()
                 self.hook(**fields)
-                self.report.assert_called_once_with("Antigravity", "project", "Turn finished", "The final response.")
+                self.report.assert_called_once_with("Antigravity", "project", "Turn finished", "The final response.", session_id="")
         self.send.assert_not_called()
 
     def test_stop_acknowledges_even_in_a_project_with_broken_configuration(self):
