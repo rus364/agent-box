@@ -448,18 +448,19 @@ A session keeps the settings it started with. If you open another project from
 a host session, and either project has personal settings, that launch reads your saved
 settings as a new terminal would and keeps only the flags you gave the session.
 Variables the first project set are removed, together with its proxy. So is the login of its
-k3s cluster. They do not return to their global or shell values, except
+k3s cluster. They do not return to the values your shell had before, except
 `KUBECONFIG`, `AGENT_BOX_WORKFLOW_STATE` and those that name places and end in
 `PATH`, `HOME` or `DIR`. Inside a box, personal
 settings apply only to the project the box was started for: the box cannot read
 the host's files. Everything started in that box, in any directory, shares the
 network, variables and credentials given to it. That includes a launch from
 another repository that joins the box through the same `--workspace`. A session
-never stores `box.env.set` values, except that a host session keeps the earlier
-value of a place variable your project replaced, to return to it. A new box
-started from a host session of the same project gets the project's variables
-from that session's own environment, but not the
-global ones: pass `--env` or use a new terminal. A launch from a host session
+never stores `box.env.set` values. A host session keeps your shell's value of a
+place variable that the project replaced, to return to it. A new box started
+from a host session of the same project gets the project's variables from that
+session's own environment, but not the global ones: pass `--env` or use a new
+terminal. The same goes for commands you run in another project from that
+session. A launch from a host session
 uses your saved personal browser choice for its project. The session keeps its
 project's proxy choice. `config describe` shows both there as `host-only`.
 A session keeps the names of the variables you set, without their values, so

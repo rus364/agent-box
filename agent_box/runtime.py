@@ -6516,8 +6516,10 @@ def _host_main(
         for name in SESSION_ENV:
             env.pop(name, None)
         env.update(proxy)
+        from .personal_config import record_environment
+        if agent == "codex" and not state_roots(env)[2].is_absolute():
+            record_environment(config, ("AGENT_BOX_WORKFLOW_STATE",))  # Exported below, anchored here.
         if reservation:
-            from .personal_config import record_environment
             record_environment(config, (host_k3s.ENV, host_k3s.CHILD_ENV, *(["KUBECONFIG"] if config.box.k3s.enabled else [])))
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(

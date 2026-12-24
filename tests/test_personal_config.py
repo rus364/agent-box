@@ -220,8 +220,8 @@ class PersonalConfigTests(unittest.TestCase):
         for assigned, shell, shared, kept in (
                 ({"XDG_DATA_HOME": chosen}, None, None, None), ({"AGENT_BOX_STATE_DIR": chosen}, own, None, own),
                 ({"AGENT_BOX_WORKFLOW_STATE": chosen}, own, None, own), ({"AGENT_BOX_STATE_DIR": chosen}, None, own, own),
-                ({"AGENT_BOX_WORKFLOW_STATE": chosen}, None, own, own), ({}, None, own, own), ({}, own, None, own),
-                ({}, None, None, None)):
+                ({}, None, own, own), ({}, own, None, own),
+                ({}, None, None, None), ({"AGENT_BOX_STATE_DIR": "../chosen"}, None, None, None)):
             with self.subTest(assigned=assigned, shell=shell, shared=shared), patch.dict(os.environ):
                 os.chdir(self.first)
                 os.environ.pop("AGENT_BOX_STATE_DIR", None)
@@ -239,26 +239,25 @@ class PersonalConfigTests(unittest.TestCase):
                 exported = call.call_args.kwargs["env"]
                 self.assertTrue(exported[workflow_state.HANDOFF_DIR_ENV])
                 os.environ.update(exported)
+                relative = chosen + "/workflow" if "../chosen" in assigned.values() else None
                 self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"),
-                                 assigned.get("AGENT_BOX_WORKFLOW_STATE", kept))
+                                 relative or assigned.get("AGENT_BOX_WORKFLOW_STATE", kept))
                 self.move(self.second)
                 self.assertEqual(os.environ.get("AGENT_BOX_WORKFLOW_STATE"), kept)
 
     def test_a_replaced_place_stays_out_of_a_box_and_returns_on_the_host(self):
         """A box cannot open another project, so the value it replaced would only be exposed there."""
-        saved = Config()
-        saved.box.env.set = {"MODEL_PATH": "/private/model", "AGENT_BOX_WORKFLOW_STATE": "/private/workflow"}
-        save_config(saved)
+        os.environ.update({"MODEL_PATH": "/private/model", "AGENT_BOX_WORKFLOW_STATE": "/private/workflow"})
         self.save({"box": {"env": {"set": {"MODEL_PATH": "/first/fixture"}}}})
         launched = runtime.launch_config()
         personal_config.record_environment(launched, ("AGENT_BOX_WORKFLOW_STATE",))  # As Antigravity does.
         with self.session(launched, container=True):
-            self.assertNotIn("/private/model", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
+            self.assertNotIn("/private/", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
         with self.session(launched):
             os.environ.update({"MODEL_PATH": "/first/fixture", "AGENT_BOX_WORKFLOW_STATE": "/profile/workflow"})
             self.assertTrue(self.move(self.second))
-            self.assertEqual(os.environ["MODEL_PATH"], "/private/model")
-            self.assertEqual(os.environ["AGENT_BOX_WORKFLOW_STATE"], "/private/workflow")
+            self.assertEqual((os.environ["MODEL_PATH"], os.environ["AGENT_BOX_WORKFLOW_STATE"]),
+                             ("/private/model", "/private/workflow"))
 
     def test_the_login_of_one_projects_cluster_never_reaches_the_next_project(self):
         """The launch adds it by itself, so no setting names it; the shell's own choice must come back."""

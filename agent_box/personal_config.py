@@ -246,8 +246,7 @@ def layered(base, project, settings, names=()):
             # Kept apart from the settings: a session has no address or login to use it with.
             "proxy": copy.deepcopy(opened["proxy"]),
             # Another project must find its programs and settings again. Other variables may hold secrets.
-            "restore": {**{name: value for name in changed if _LOCATION.fullmatch(name) and
-                           (value := base.box.env.set.get(name, os.environ.get(name))) is not None},
+            "restore": {**{name: os.environ[name] for name in changed & os.environ.keys() if _LOCATION.fullmatch(name)},
                         **opened["restore"]},
             "global": _nested((path, _lookup(before, path)) for path, _ in _leaves(grants, GRANT_FIELDS))}
         if "credentials" in grants:
@@ -377,12 +376,11 @@ def reopened(base, launch, root=None):
 
 def record_environment(config, names):
     """Variables a launch adds by itself, such as its cluster's login, must not outlive the project either."""
-    base = getattr(config, "_project_base", config)
-    if personal := getattr(base, "_personal", None):
+    if personal := getattr(getattr(config, "_project_base", config), "_personal", None):
         added = set(names) - set(personal["environment"])
         personal["environment"] = sorted({*personal["environment"], *added})
-        personal["restore"].update({name: value for name in added if _LOCATION.fullmatch(name) and
-                                    (value := base.box.env.set.get(name, os.environ.get(name))) is not None})
+        personal["restore"].update({name: os.environ[name] for name in added & os.environ.keys()
+                                    if _LOCATION.fullmatch(name)})
 
 
 def silence(config):

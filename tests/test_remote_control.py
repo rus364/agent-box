@@ -1323,6 +1323,19 @@ class CodexLifecycleTests(unittest.TestCase):
         self.assertEqual(client['handoff_dir'], roots[0])
         self.assertEqual(client['workflow_state'], str(self.home))
 
+    @unittest.skipIf(Path('/run/.containerenv').is_file(), 'a box always names its workflow directory')
+    def test_fallback_on_the_host_leaves_a_path_its_commands_derive_unnamed(self):
+        """An exported path would outlive a move to another project and win over that project's directories."""
+        family = self.home / 'state/workflow/families' / ('a' * 24)
+        process = self.launch('fixture input', session_options=['--no-daemon-fallback', '--local-handoffs',
+                                                                str(family / 'worktrees' / ('b' * 24)), str(family)],
+                              AGENT_BOX_STATE_DIR=str(self.home / 'state'), AGENT_BOX_WORKFLOW_STATE='',
+                              RC_TEST_PROBE_METHOD='remoteControl/pairing/start',
+                              RC_TEST_PROBE_RELEASE_FILE=str(self.home / 'pairing-release'))
+        self.assertEqual(process.wait(timeout=8), 23)
+        client, = [event for event in self.events() if event['kind'] == 'client']
+        self.assertEqual(client['workflow_state'], '')
+
     def test_stalled_pairing_start_falls_back_with_checkout_grants(self):
         """An unpaired user keeps local checkout grants when the code request stalls."""
         release = self.home / 'pairing-release'

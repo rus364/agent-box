@@ -24,7 +24,7 @@ from pathlib import Path
 from .errors import AgentBoxError
 from . import agy, agy_bridge, host_k3s
 from .external_config import toml_string
-from .paths import CODEX_REMOTE_LOCK, SESSION_TEMP_ROOT, expand_user
+from .paths import CODEX_REMOTE_LOCK, SESSION_TEMP_ROOT, expand_user, state_roots
 
 START_TIMEOUT = 10
 CONNECT_TIMEOUT = 30
@@ -966,7 +966,10 @@ def run_codex(command: list[str], fallback_roots=(), *, no_daemon_fallback=False
         if state == str(fallback_roots[-1]):
             # A managed task worktree's handoffs nest inside STATE/families/KEY.
             state = os.path.dirname(os.path.dirname(state))
-        env = {**os.environ, HANDOFF_DIR_ENV: str(fallback_roots[0]), "AGENT_BOX_WORKFLOW_STATE": state}
+        env = {**os.environ, HANDOFF_DIR_ENV: str(fallback_roots[0])}
+        if Path("/run/.containerenv").is_file() or str(state_roots(env)[2].resolve()) != state:
+            # Elsewhere commands derive it, and an export would win over the next project's directories.
+            env["AGENT_BOX_WORKFLOW_STATE"] = state
         return wait_for_client([command[0], *args, *command[1:]], env=env)
     return wait_for_client(command)
 
