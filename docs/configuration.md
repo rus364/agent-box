@@ -2,10 +2,11 @@
 
 ## Layers
 
-Settings come from three layers: built-in defaults, your global overrides in
-`~/.config/agent-box/config.json`, then the project overrides in the
-repository's `.agent-box.json`. Missing settings inherit from the layer
-below. A global save keeps only what differs from the defaults; a project file
+Settings come from four layers: built-in defaults, your global overrides in
+`~/.config/agent-box/config.json`, the project overrides in the repository's
+`.agent-box.json`, then [your own settings for that project](#personal-project-settings),
+kept on this host. Launch flags win over all of them. Missing settings inherit
+from the layer below. A global save keeps only what differs from the defaults; a project file
 keeps every value it sets explicitly, even one equal to the global setting. The defaults are defined by the
 configuration dataclasses in `agent_box/config.py`; there is no separate JSON
 template.
@@ -19,6 +20,7 @@ lists the integrations available to each CLI in both modes.
 ```bash
 agent-box config            # global menu: save and apply
 agent-box config --project  # the same menu for .agent-box.json
+agent-box config --personal # the same menu for your own settings of this project
 agent-box config show       # effective settings, tokens redacted
 agent-box config apply      # apply the saved file without questions
 agent-box config check      # check notification setup
@@ -361,7 +363,8 @@ A project may set:
   `balance`, `text_max_bytes` and `text_retention_days` — including each role's
   candidate lists (`models`, and `tiers.N` for worker, sync and
   reviewer models), `use_tiers`, `language` and `tracker_language`;
-- `box.tools`, `box.k3s`, `box.podman` and `box.persistent_cache`;
+- `box.tools`, `box.browser`, `box.k3s`, `box.podman`, `box.persistent_cache` and
+  loopback `box.network.ports`;
 - `tracker.provider` and `tracker.connections.<provider>.url`;
 - `tracker.project` and `tracker.recursive`, which identify the project and
   exist only here.
@@ -390,6 +393,55 @@ from the settings saved on the host. For example, publishing workspace ports con
 with an inherited host network. Image tool changes trigger
 a cached build before the next new workspace; stop/relaunch existing workspaces
 explicitly, or run `agent-box build` to prepare the image ahead of time.
+
+## Personal project settings
+
+`.agent-box.json` travels with the repository, so it cannot open credentials,
+your desktop browser or the host network: any cloned project could then grant
+itself access. Make those choices for one project in your personal layer:
+
+```bash
+agent-box config --personal
+agent-box config set --personal host.personal_browser.enabled=true 'host.personal_browser.profile="Profile 1"'
+agent-box config set --personal --reset host.personal_browser
+```
+
+The global menu also opens it under **Personal project settings**. Values are
+stored with mode 0600 in `~/.config/agent-box/projects/`, one file per project
+path; the repository does not change. Moving the project leaves its settings
+behind under the old path. A task worktree created by agent-box uses the main
+checkout's personal settings. Other worktrees and clones have their own.
+
+Besides everything a project file may set except `tracker`, the personal layer accepts:
+
+- `agents.default`, and `remote_control` and `bypass_permissions` for Claude,
+  Codex and Antigravity;
+- `agents.host_env`, `agents.proxy.enabled` and `agents.proxy.no_proxy`;
+- `box.network.mode`, `box.network.host_ports`, published ports on any address,
+  `box.audio`, `box.links` and `box.env`;
+- every selection under `credentials`;
+- `tracker.enabled` and `workflow.enabled`. The binding stays in
+  `.agent-box.json` and the account in the global configuration. If workflow is
+  off globally, native agent profiles are not installed and roles run managed;
+- `host.personal_browser`, and `host.notifications.enabled=false` to silence a
+  project. Notifications must be set up and enabled globally.
+
+Named entries such as `box.env.set` merge with the global ones. To cancel an
+inherited variable, set it to an empty string.
+
+These stay global: tokens, the proxy address and login, external API
+connections, the standing delegation grant, the final reviewer, balancing and
+reserve, text retention, usage, status lines, Herdr, skill links and other
+settings applied to files that all projects share.
+
+Only you can change this layer, in a host terminal outside agent sessions.
+Agents can read it with `config describe`, where `personal_allowed` marks the
+fields and secrets stay redacted. Changes apply to new launches. A setting that
+belongs to the box, such as its network or credentials, needs `agent-box stop`
+and a relaunch.
+
+A session keeps the settings it started with. Opening another project from it
+uses that project's own personal settings, never the first one's.
 
 ## Session tracker override
 

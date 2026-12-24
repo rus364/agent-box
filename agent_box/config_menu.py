@@ -107,7 +107,7 @@ HELP = {
     "box.env": "Additional per-launch environment policy. Forward secrets by variable name; literal values are stored in config and exposed in process arguments.",
     "box.env.forward": "JSON list of host variable names to forward without putting their values in process arguments. Use this form for secrets.",
     "box.env.set": "JSON object of literal environment values. These values are stored in config and appear in Podman arguments, so do not put secrets here.",
-    "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
+    "host.personal_browser": "Personal Chrome/Chromium through the official Playwright extension. Off by default; agent-box config --personal overrides it for one project; --[no-]personal-browser overrides this for one session. Local Linux desktop and rootless Podman required. Browser-wide access to signed-in sessions requires browser consent; isolated browsing is separate.",
     "host.personal_browser.enabled": "Requires Playwright Extension in the chosen profile. At launch, missing registration opens its store page; install it and start a new session. When connected, approve browser consent; use the extension status page to disconnect. No profile copying or approval-bypass token.",
     "host.personal_browser.browser": "Choose the installed desktop browser. Auto prefers Google Chrome, then Chromium. Snap/Flatpak and remote/headless desktops are unsupported.",
     "host.personal_browser.profile": "Optional profile directory name, e.g. Default or Profile 2 (from Profile Path at chrome://version). Empty uses the browser's last-used profile. The host reads profile-selection and extension-registration metadata only; no profile data is copied or mounted.",
@@ -627,6 +627,8 @@ class EditResult:
     config: Config
     project: dict | None = None
     open_project: bool = False
+    personal: dict | None = None
+    open_personal: bool = False
 
 
 PROXY_URL = ("agents", "proxy", "url")
@@ -822,16 +824,28 @@ def sync_models(api, provider, listed, *, workflow=None):
     return notice
 
 
-def edit(config, *, project=None):
+def edit(config, *, project=None, personal=None):
+    """Edit the global file, or one layer above it: ``personal`` edits over ``project``, ``project`` over ``config``."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise AgentBoxError("agent-box config needs a terminal; edit config.json and run config apply for noninteractive use")
     try:
         import curses
     except ImportError:
         raise AgentBoxError("This Python build lacks stdlib curses; edit config.json and run config apply") from None
-    from .project_config import project_field, merge, validate as validate_project
+    from . import personal_config, project_config
+    from .project_config import merge
+    saved = config
+    # Both project layers edit sparse overrides; only their fields, checks and words differ.
     project_mode = project is not None
-    overrides = copy.deepcopy(project) if project_mode else None
+    if personal is not None:
+        config = project_config.apply(config, project)
+        layer_field, overrides = personal_config.personal_field, copy.deepcopy(personal)
+        scope, below, locked = "--personal", "inherited", "Not a personal setting"
+        locked_hint = f"{locked}. Edit in agent-box config, or in agent-box config --project if the project may set it. "
+    else:
+        layer_field, overrides = project_config.project_field, copy.deepcopy(project) if project_mode else None
+        scope, below, locked = "--project", "global", "Global only"
+        locked_hint = "Global only. Edit in agent-box config, or for this project in agent-box config --personal. "
     model_suggestions = None
     inherited = copy.deepcopy(config.to_dict())
     if project_mode and hasattr(config, "_global_tracker_urls"):
@@ -911,8 +925,10 @@ def edit(config, *, project=None):
             value = value[part]
         if project_mode and isinstance(value, dict):
             def allowed(value, parts):
+                if layer_field(parts) is dict:
+                    return copy.deepcopy(value)  # Its keys are the user's names, not settings.
                 return {key: allowed(item, (*parts, key)) if isinstance(item, dict) else copy.deepcopy(item)
-                        for key, item in value.items() if project_field((*parts, key)) is not None}
+                        for key, item in value.items() if layer_field((*parts, key)) is not None}
             value = allowed(value, path)
         return copy.deepcopy(value)
 
@@ -1473,8 +1489,13 @@ def edit(config, *, project=None):
             if not path:
                 extras = [("Project settings", "project", "Open this project's .agent-box.json using saved global values. "
                            "Unsaved global edits require an explicit discard; save them first to keep them."),
+                          ("Personal project settings", "personal", "Your own settings for this project, including credentials and "
+                           "browser access, kept on this host outside the repository. Unsaved global edits require an explicit discard."),
                           ("Save and apply", "save", ACTION_HELP["save"]), ("Cancel", "cancel", ACTION_HELP["cancel"])]
-                if project_mode:
+                if personal is not None:
+                    extras = [("Save personal settings", "save", "Save your own settings for this project on this host. The "
+                               "repository does not change. New launches use them."), ("Cancel", "cancel", ACTION_HELP["cancel"])]
+                elif project_mode:
                     extras = [("Save project", "save", "Save explicit project overrides without applying host integrations."), ("Cancel", "cancel", ACTION_HELP["cancel"])]
             labels = [label_for(key, path) for key in keys]
             rows = []
@@ -1505,9 +1526,9 @@ def edit(config, *, project=None):
                 if listed is not None and rel is not None and len(rel) == 2 and key not in listed:
                     shown += "  not listed"
                 if project_mode:
-                    status = "Global only" if project_field(full) is None else "Overridden" if explicit(full) else "Inherited"
-                    if project_field(full) is None:
-                        shown = (">  " if isinstance(value, dict) else "") + "[Global only]"
+                    status = locked if layer_field(full) is None else "Overridden" if explicit(full) else "Inherited"
+                    if layer_field(full) is None:
+                        shown = (">  " if isinstance(value, dict) else "") + f"[{locked}]"
                     else:
                         shown += "  [" + status + "]"
                 rows.append((label, shown))
@@ -1518,11 +1539,11 @@ def edit(config, *, project=None):
                 full, section, name = menu_field(data, path, keys[selected])
                 hint, help_title = help_for(selected_path), ".".join(selected_path)
                 if project_mode:
-                    hint = ("Global only. Edit in agent-box config. " if project_field(full) is None
-                            else "R: Inherit global (remove override; follow future global changes). "
+                    hint = (locked_hint if layer_field(full) is None
+                            else f"R: Inherit global (remove override; follow future {below} changes). "
                             + ("Copy current global unavailable: no global value for this project identity field. "
                                if default_value(full, global_values) is None
-                               else "G: Copy current global (copy and pin current effective global values). ")) + hint
+                               else f"G: Copy current global (copy and pin current effective {below} values). ")) + hint
                 elif model_values and keys[selected] not in EXTERNAL_ENDPOINTS:
                     hint = 'Edit to override. R follows the API or connection default. ' + hint
                 else:
@@ -1540,7 +1561,7 @@ def edit(config, *, project=None):
                         hint = "\n".join([*port_summary(values, target), hint])
                     except ValueError:
                         pass  # Invalid drafts still need their editing help.
-            title = ("agent-box config --project" if project_mode else "agent-box config") + (" / " + " / ".join(label_for(part, path[:index]) for index, part in enumerate(path)) if path else "")
+            title = (f"agent-box config {scope}" if project_mode else "agent-box config") + (" / " + " / ".join(label_for(part, path[:index]) for index, part in enumerate(path)) if path else "")
             controls = ("Enter R inherit G copy " if project_mode else "Enter open R reset ") + "? help Esc back"
             can_sync = not project_mode and rel is not None and len(rel) == 2 and rel[1] == 'models'
             if can_sync:
@@ -1565,8 +1586,8 @@ def edit(config, *, project=None):
             elif key in ("\x1b", curses.KEY_LEFT):
                 return None
             elif key in ("r", "R", "g", "G") and selected < len(keys):
-                if project_mode and project_field(full) is None:
-                    notice = "Global only"
+                if project_mode and layer_field(full) is None:
+                    notice = locked
                 elif project_mode and key in ("r", "R"):
                     section[name] = remove_override(full)
                     notice = "Inherit global: override removed; following global values"
@@ -1618,12 +1639,12 @@ def edit(config, *, project=None):
                                 except (ValueError, json.JSONDecodeError) as exc:
                                     notice = str(exc)
                         continue
-                    if action == "project":
+                    if action in ("project", "personal"):
                         if draft != initial_draft and choose(
                                 screen, ["Keep editing global settings", "Discard global edits and open project"],
                                 "Unsaved global changes", 0) != 1:
                             continue
-                        return EditResult(config, open_project=True)
+                        return EditResult(config, open_project=action == "project", open_personal=action == "personal")
                     if action == 'sync_models':
                         api = path[2]
                         fresh, error = provider_list(screen, api, sync=True)
@@ -1728,7 +1749,10 @@ def edit(config, *, project=None):
                         try:
                             result = drafted()
                             if project_mode:
-                                validate_project(overrides, Path(".agent-box.json"), baseline=config)
+                                if personal is not None:
+                                    personal_config.validate(overrides, "draft", baseline=saved, project=project)
+                                    return EditResult(result, personal=overrides)
+                                project_config.validate(overrides, Path(".agent-box.json"), baseline=config)
                                 return EditResult(result, project=overrides)
                             errors = validate(result)
                         except AgentBoxError as exc:
@@ -1743,8 +1767,8 @@ def edit(config, *, project=None):
                 value = section[name]
                 if model_values:
                     value = model_values[name]
-                if project_mode and project_field(full) is None:
-                    notice = "Global only: edit in agent-box config"
+                if project_mode and layer_field(full) is None:
+                    notice = locked + (": edit in agent-box config" if personal is None else "")
                     continue
                 accepted = False
                 options = value_choices(full, section, draft)

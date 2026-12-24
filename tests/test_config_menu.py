@@ -1630,10 +1630,12 @@ class ProjectMenuEntryTests(unittest.TestCase):
     def test_opening_project_settings_does_not_save_a_global_draft(self):
         """Changing scope is navigation, and discarding global edits must be explicit."""
         import curses
-        enter = [curses.KEY_END, curses.KEY_UP, curses.KEY_UP, '\n']
+        enter = [curses.KEY_END, *[curses.KEY_UP] * 3, '\n']
         edit = ConfigMenuTests().edit
         result, _ = edit(Config(), enter)
         self.assertTrue(result.open_project)
+        result, _ = edit(Config(), [curses.KEY_END, curses.KEY_UP, curses.KEY_UP, '\n'])
+        self.assertEqual((result.open_project, result.open_personal), (False, True))
         dirty = [*select('box'), '\n', *select('audio', ('box',)), ' ', '\x1b']
         kept, screen = edit(Config(), [*dirty, *enter, '\n', '\x1b'])
         self.assertIsNone(kept)

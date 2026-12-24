@@ -96,11 +96,11 @@ def config_words(args):
     if len(args) > 1 and args[0] == "check":
         return fixed("mcode", "agy")(args[1:])
     if len(args) > 1 and args[0] == "set":
-        once = ("--project", "--global", "--dry-run")
+        once = ("--project", "--personal", "--global", "--dry-run")
         return "words", [(word, "") for word in (*once, "--reset") if word == "--reset" or word not in args[1:-1]]
     if len(args) > 1 and args[0] in ("proposal", "ai"):
         return fixed(*(("apply", "discard") if args[0] == "proposal" else CONFIG_AI_AGENTS))(args[1:])
-    return fixed("--project", "show", "describe", "set", "proposal", "ai", "check", "apply")(args)
+    return fixed("--project", "--personal", "show", "describe", "set", "proposal", "ai", "check", "apply")(args)
 
 
 def notify_words(args):

@@ -1903,8 +1903,8 @@ def apply_box_policy(config, policy):
 
 
 def effective_config(base=None, *, include_project=True, project_root=None) -> Config:
-    """Global (or snapshot) < project < this session's launch flags."""
-    from . import launch_options, project_config
+    """Global (or snapshot) < project < the owner's settings for it < this session's launch flags."""
+    from . import launch_options, personal_config, project_config
     runtime_file = os.environ.get("AGENT_BOX_RUNTIME_CONFIG")
     launch = {}
     box_policy = getattr(base, "_box_policy", None)
@@ -1924,7 +1924,14 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
             # The snapshot is rendered once at launch; after a schema change in the
             # checkout it no longer loads or validates although nothing the user saved is wrong.
             try:
-                base = Config.from_dict(rendered)
+                personal = rendered.get("personal")
+                if personal is not None:
+                    personal = personal_config.from_snapshot(personal)
+                    # The snapshot renders one project's grants; another project opened here starts without them.
+                    base = Config.from_dict(project_config.merge(rendered, personal["global"]))
+                    base._personal_snapshot = personal
+                else:
+                    base = Config.from_dict(rendered)
                 exclusions = rendered.get("private_paths", [])
                 if not isinstance(exclusions, list) or not all(
                         isinstance(path, str) and "\0" not in path and Path(path).is_absolute() for path in exclusions):
@@ -1985,11 +1992,18 @@ def effective_config(base=None, *, include_project=True, project_root=None) -> C
         raise AgentBoxError(problem)
     project = (project_config.load(project_config.effective_path(project_root))
                if project_root is not None else project_config.load())
-    result = project_config.apply(base, project)
-    if hasattr(base, "_network_policy"):
+    settings, names = personal_config.current(base, project_root)
+    result = personal_config.layered(base, project, settings, names)
+    opened = getattr(base, "_personal_snapshot", None)
+    # A host session has no namespace of its own, so another project must not take over the first one's network grant.
+    elsewhere = opened is not None and settings is not opened["settings"] and not getattr(base, "_session_container", False)
+    if hasattr(base, "_network_policy") and not elsewhere:
         result.box.network = copy.deepcopy(base._network_policy)
     if box_policy is not None:
         apply_box_policy(result, box_policy)
+        if settings:
+            # The rendered layer just gained this project's grants; the box admitted its own.
+            apply_box_policy(result._project_base, box_policy)
     if cluster_policy is not None:
         result.box.k3s = K3sConfig.from_dict(cluster_policy)
         result._cluster_policy = cluster_policy

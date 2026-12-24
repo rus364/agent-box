@@ -383,7 +383,9 @@ def agent_proxy_environment(config: Config, inherited: Mapping[str, str]) -> dic
     # A host session's snapshot omits proxy settings. Its next launch can
     # read the live global choice; a workspace only has the launch handoff.
     if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
-        return load_config().agents.proxy.environment()
+        from . import personal_config
+        saved = load_config()
+        return personal_config.layered(saved, {}, personal_config.host_settings()).agents.proxy.environment()
     return config.agents.proxy.environment(inherited)
 
 
@@ -1309,6 +1311,9 @@ def sync_tracker_runtime(config: Config, directory: Path | None = None, *, polic
         rendered["agy_state"] = agy_state
     if freehand_state is not None:
         rendered["freehand_state"] = freehand_state
+    if personal := getattr(config, "_personal", None):
+        from .personal_config import snapshot as personal_snapshot
+        rendered["personal"] = personal_snapshot(personal)
     if env_forward:
         rendered["env_forward"] = list(dict.fromkeys(env_forward))
     atomic_write_json(directory / "config.json", rendered, 0o600)
@@ -1341,13 +1346,18 @@ def requested_network(saved, options):
 
 
 def launch_config(options=None, *, box_policy=None):
-    """Saved settings, then the project, then this launch's flags."""
-    from . import launch_options
+    """Saved settings, then the project and its owner's choices, then this launch's flags."""
+    from . import launch_options, personal_config
     options = options or launch_options.LaunchOptions()
     base = runtime_config_base()
     overrides = {**getattr(base, "_launch", {}), **options.overrides}
-    policy = base.box.env.overlay(options.env)
     config = effective_config(base)
+    if personal_config.turned_off_notifications(config):
+        if overrides.get("notify"):
+            config.host.notifications.enabled = base.host.notifications.enabled
+        else:
+            overrides["notify"] = False
+    policy = config._project_base.box.env.overlay(options.env)
     if box_policy is not None:
         browser_enabled = config.box.browser.active()
         if not box_policy["workflow_mount"]:
@@ -2870,6 +2880,7 @@ def protect_mounts(binds, *, notify_workspace_source=None, freehand_state=False)
             binds,
             protected_sources=sources.union((
                 HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT, paths.CONFIG_FILE, CONFIG_ROOT / "config.json",
+                CONFIG_ROOT / "projects",
                 NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE,
             )),
             reserved_destinations=destinations,

@@ -170,8 +170,9 @@ their own project tooling. Existing built images are not modified in place.
 ## Personal desktop browser
 
 **Host → Personal browser → Enabled** adds `agent_box_personal_browser` alongside
-any isolated browser. It is off by default and cannot be enabled by project
-configuration. Like other integration switches, `--personal-browser` and
+any isolated browser. It is off by default and `.agent-box.json` cannot enable
+it. To enable it or choose a profile for one project, use your
+[personal project settings](../configuration.md#personal-project-settings). Like other integration switches, `--personal-browser` and
 `--no-personal-browser` override the saved checkbox for one launch:
 
 ```bash

@@ -1,0 +1,299 @@
+"""The owner can grant access to one project; its repository, other projects and agents cannot."""
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_box import cli, config as config_module, config_menu, personal_config, project_config, runtime
+from agent_box.config import Config, TrackerConnection, effective_config, save_config
+from agent_box.errors import AgentBoxError
+from agent_box.launch_options import LaunchOptions
+from test_config_menu import Screen, select
+
+GRANTS = {"credentials": {"github": {"token": True}, "kubernetes": {"enabled": True, "files": ["dev"]}},
+          "host": {"personal_browser": {"enabled": True, "profile": "Profile 1"}},
+          "agents": {"default": "codex", "claude": {"bypass_permissions": True}},
+          "box": {"network": {"mode": "host"}, "env": {"set": {"STAGE": "secret-value"}}}}
+
+
+class PersonalConfigTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.first, self.second = self.root / "first", self.root / "second"
+        for project in (self.first, self.second):
+            (project / "src").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", project], check=True)
+
+        def die(message):
+            raise AgentBoxError(message)
+
+        environment = {key: value for key, value in os.environ.items() if key != "AGENT_BOX_RUNTIME_CONFIG"}
+        for patcher in (patch.dict(os.environ, environment, clear=True),
+                        patch.object(config_module, "CONFIG_FILE", self.root / "config" / "config.json"),
+                        patch.object(runtime, "inside_box", return_value=False),
+                        patch.object(cli, "_inside_session", side_effect=lambda: "AGENT_BOX_RUNTIME_CONFIG" in os.environ),
+                        patch.object(cli, "die", side_effect=die)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.first)
+
+    def save(self, settings, project=None):
+        personal_config.save(project or self.first, settings, baseline=Config())
+
+    def run_set(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.config_command(["set", *args])
+        return output.getvalue()
+
+    def session(self, config, *, container=False):
+        """Enter the session a launch with ``config`` would render."""
+        directory = self.root / f"session-{container}"
+        runtime.sync_tracker_runtime(config, directory, policy=True, container=container)
+        return patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(directory / "config.json")})
+
+    def test_personal_settings_win_over_the_repository_and_flags_win_over_both(self):
+        """The owner's explicit choice for a project is more specific than the file everyone shares."""
+        save_config(Config())
+        project_config.save(self.first / ".agent-box.json",
+                            {"workflow": {"auto_push": False, "parallel_tasks": 5}, "box": {"browser": {"enabled": True}}})
+        self.save({"workflow": {"parallel_tasks": 2}, "host": {"personal_browser": {"profile": "Work"}}})
+        os.chdir(self.first / "src")
+        config = effective_config()
+        self.assertEqual((config.workflow.parallel_tasks, config.workflow.auto_push), (2, False))
+        self.assertTrue(config.box.browser.enabled)
+        launched = runtime.launch_config(LaunchOptions(overrides={"personal-browser-profile": "Flag"}))
+        self.assertEqual(launched.host.personal_browser.profile, "Flag")
+
+    def test_grants_reach_a_launch_of_their_project_only(self):
+        """A credential or browser choice for one project must not follow the user into another."""
+        self.save(GRANTS)
+        config = runtime.launch_config()
+        self.assertTrue(config.credentials.github.token)
+        self.assertEqual(config.credentials.kubernetes.files, ["dev"])
+        self.assertEqual(config.host.personal_browser.profile, "Profile 1")
+        self.assertEqual((config.agents.default, config.box.network.mode), ("codex", "host"))
+        self.assertTrue(config.agents.claude.bypass_permissions)
+        self.assertEqual(config.box.env.set["STAGE"], "secret-value")
+        os.chdir(self.second)
+        self.assertEqual(runtime.launch_config().to_dict(), Config().to_dict())
+
+    def test_a_session_keeps_its_own_grants_and_drops_them_in_another_project(self):
+        """A nested launch elsewhere starts from the global values, not from the project it was opened in."""
+        saved = Config()
+        saved.credentials.github.config = True
+        save_config(saved)
+        self.save({**GRANTS, "credentials": {"github": {"token": True, "config": False}}, "workflow": {"parallel_tasks": 7}})
+        with self.session(runtime.launch_config()):
+            # A later edit must not reach a session that is already running.
+            self.save({})
+            here = effective_config()
+            self.assertEqual((here.credentials.github.token, here.credentials.github.config), (True, False))
+            self.assertEqual((here.agents.default, here.workflow.parallel_tasks), ("codex", 7))
+            self.assertFalse(effective_config(include_project=False).credentials.github.token)
+            self.save({"workflow": {"parallel_tasks": 1}}, self.second)
+            os.chdir(self.second)
+            there = runtime.launch_config()
+            self.assertEqual((there.credentials.github.token, there.credentials.github.config), (False, True))
+            self.assertEqual((there.agents.default, there.box.network.mode), ("claude", "default"))
+            self.assertFalse(there.agents.claude.bypass_permissions)
+            self.assertEqual(there.workflow.parallel_tasks, 1)
+
+    def test_a_box_uses_only_its_session_copy(self):
+        """The host's file is not mounted, and a same-named path inside the box is not the owner's choice."""
+        self.save(GRANTS)
+        with self.session(runtime.launch_config(), container=True) as _, patch.object(runtime, "inside_box", return_value=True):
+            snapshot = Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text()
+            self.assertNotIn("secret-value", snapshot)
+            self.assertNotIn("Profile 1", snapshot)
+            self.save({"workflow": {"parallel_tasks": 9}}, self.second)
+            self.assertTrue(effective_config().credentials.github.token)
+            os.chdir(self.second)
+            self.assertEqual(effective_config().workflow.parallel_tasks, Config().workflow.parallel_tasks)
+            self.assertFalse(effective_config().credentials.github.token)
+
+    def test_the_tracker_can_be_enabled_for_one_project_with_the_global_account(self):
+        """The session needs the saved token although the global switch is off."""
+        saved = Config()
+        saved.tracker.provider = "vikunja"
+        saved.tracker.connections["vikunja"] = TrackerConnection("https://tracker.example", "token")
+        save_config(saved)
+        personal_config.save(self.first, {"tracker": {"enabled": True}}, baseline=saved)
+        with self.session(runtime.launch_config()):
+            config = effective_config()
+            self.assertTrue(config.tracker.enabled)
+            self.assertEqual(config_module.session_account(config).connection("vikunja").token, "token")
+            os.chdir(self.second)
+            self.assertFalse(effective_config().tracker.enabled)
+
+    def test_notifications_can_be_silenced_for_a_project_and_restored_by_a_flag(self):
+        """Hooks read the global file, so the project's choice has to travel like --no-notify."""
+        saved = Config()
+        saved.host.notifications.enabled = True
+        saved.host.notifications.telegram_token, saved.host.notifications.telegram_chat_id = "token", "1"
+        save_config(saved)
+        personal_config.save(self.first, {"host": {"notifications": {"enabled": False}}}, baseline=saved)
+        silenced = runtime.launch_config()
+        self.assertEqual((silenced.host.notifications.enabled, silenced._launch["notify"]), (False, False))
+        self.assertTrue(runtime.launch_config(LaunchOptions(overrides={"notify": True})).host.notifications.enabled)
+        with self.assertRaisesRegex(AgentBoxError, "only turn notifications off"):
+            self.save({"host": {"notifications": {"enabled": True}}})
+
+    def test_a_disabled_proxy_stays_disabled_for_a_nested_host_launch(self):
+        """That launch reads the saved proxy again because a session snapshot omits it."""
+        saved = Config()
+        saved.agents.proxy.enabled, saved.agents.proxy.url = True, "http://proxy.example:8080"
+        save_config(saved)
+        personal_config.save(self.first, {"agents": {"proxy": {"enabled": False}}}, baseline=saved)
+        with self.session(runtime.launch_config()):
+            self.assertEqual(runtime.agent_proxy_environment(effective_config(), {}), {})
+            os.chdir(self.second)
+            self.assertTrue(runtime.agent_proxy_environment(effective_config(), {}))
+
+    def test_only_a_registered_task_worktree_shares_its_main_checkouts_settings(self):
+        """A checkout can write any .git pointer, so the pointer alone must not claim another project's grants."""
+        self.save(GRANTS)
+        with patch("agent_box.workflow_state.managed_main_checkout", return_value=self.first):
+            self.assertEqual(personal_config.project_root(self.second), self.first)
+        claimed = self.root / "claimed"
+        claimed.mkdir()
+        (claimed / ".git").write_text(f"gitdir: {self.first / '.git'}\n")
+        os.chdir(claimed)
+        self.assertFalse(effective_config().credentials.github.token)
+
+    def test_the_repository_file_still_cannot_name_any_granting_field(self):
+        """Widening the owner's layer must not widen what a cloned project can ask for."""
+        def leaves(rule, path=()):
+            for key, value in rule.items():
+                yield from leaves(value, (*path, key)) if isinstance(value, dict) else [(*path, key)]
+        for path in leaves(personal_config.GRANT_FIELDS):
+            with self.subTest(path=path):
+                self.assertIsNone(project_config.project_field(path))
+                self.assertIsNotNone(personal_config.personal_field(path))
+
+    def test_global_secrets_accounts_and_shared_integrations_are_refused(self):
+        """A second place for tokens, or a setting applied to files all projects share, would mislead."""
+        for name, value in (("host.notifications.telegram_token", "x"), ("agents.proxy.url", "http://other"),
+                            ("agents.external_apis", {}), ("tracker.connections", {}), ("tracker.project", "1"),
+                            ("workflow.delegation_grant", True), ("workflow.reserve_percent", 1),
+                            ("agents.claude.statusline", {}), ("host.herdr_desktop", False)):
+            settings = value
+            for part in reversed(name.split(".")):
+                settings = {part: settings}
+            with self.subTest(name=name), self.assertRaisesRegex(AgentBoxError, "not a personal project field"):
+                self.save(settings)
+
+    def test_invalid_values_and_conflicts_with_other_layers_are_refused_before_saving(self):
+        """The next launch would otherwise fail, or silently fall back to a default."""
+        for settings in ({"agents": {"default": "nope"}}, {"box": {"network": {"mode": "bridge"}}},
+                         {"credentials": {"kubernetes": {"files": ["../x"]}}}, {"box": {"audio": "yes"}},
+                         {"host": {"personal_browser": {"profile": "../x"}}}):
+            with self.subTest(settings=settings), self.assertRaises(AgentBoxError):
+                self.save(settings)
+        with self.assertRaisesRegex(AgentBoxError, "host network"):
+            personal_config.save(self.first, {"box": {"network": {"mode": "host"}}}, baseline=Config(),
+                                 project={"box": {"network": {"ports": ["8080:80"]}}})
+        self.assertFalse(personal_config.file_for(self.first).exists())
+
+    def test_damaged_foreign_or_newer_files_stop_and_are_never_overwritten(self):
+        """Reading one as empty would drop the owner's restrictions, and saving would delete them."""
+        self.save({"box": {"audio": True}})
+        path = personal_config.file_for(self.first)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        document = json.loads(path.read_text())
+        for content in ("{", json.dumps({**document, "version": 99}), json.dumps({**document, "path": "/other"}),
+                        json.dumps({**document, "extra": 1}), '{"version": 1, "version": 1}'):
+            path.write_text(content)
+            with self.subTest(content=content):
+                with self.assertRaises(AgentBoxError):
+                    effective_config()
+                with self.assertRaises(AgentBoxError):
+                    self.run_set("--personal", "box.audio=false")
+                self.assertEqual(path.read_text(), content)
+        path.unlink()
+        path.symlink_to(self.root / "elsewhere")
+        for action in (effective_config, lambda: self.save({})):
+            with self.assertRaisesRegex(AgentBoxError, "symlink"):
+                action()
+
+    def test_set_previews_saves_and_resets_without_printing_environment_values(self):
+        """The preview goes to a terminal and scrollback; a literal value may be a secret."""
+        self.assertIn("Dry run", self.run_set("--personal", "--dry-run", "box.audio=true"))
+        self.assertFalse(personal_config.file_for(self.first).exists())
+        output = self.run_set("--personal", "box.audio=true", 'box.env.set={"STAGE": "secret-value"}')
+        self.assertIn('"audio": true', output)
+        self.assertNotIn("secret-value", output)
+        self.assertNotIn("other-value", self.run_set("--personal", 'box.env.set={"STAGE": "other-value"}'))
+        self.run_set("--personal", "--reset", "box.env.set", "--reset", "box.audio")
+        self.assertEqual(personal_config.load(self.first), {})
+        self.assertFalse((self.first / ".agent-box.json").exists())
+
+    def test_agents_can_read_but_not_change_personal_settings(self):
+        """These fields grant access, so the agent that would receive it must not write them."""
+        self.save({"credentials": {"github": {"token": True}}, "workflow": {"parallel_tasks": 7}})
+        before = personal_config.file_for(self.first).read_bytes()
+        with self.session(runtime.launch_config()):
+            fields = {field["path"]: field for field in cli.config_description()["fields"]}
+            for path in ("credentials.github.token", "workflow.parallel_tasks"):
+                self.assertEqual(fields[path]["source"], "personal")
+            self.assertFalse(fields["credentials.github.token"]["global"])
+            for action in (lambda: self.run_set("--personal", "box.audio=true"), lambda: cli.config_command(["--personal"])):
+                with self.assertRaisesRegex(AgentBoxError, "only you can change them"):
+                    action()
+        self.assertEqual(personal_config.file_for(self.first).read_bytes(), before)
+
+    def test_describe_separates_repository_and_personal_eligibility(self):
+        """An agent must know which scope to recommend, and never see a literal environment value."""
+        self.save(GRANTS)
+        description = cli.config_description()
+        fields = {field["path"]: field for field in description["fields"]}
+        self.assertNotIn("secret-value", json.dumps(description))
+        self.assertEqual(description["personal_file"], str(personal_config.file_for(self.first)))
+        for path, project, personal in (("host.personal_browser.enabled", False, True), ("workflow.auto_push", True, True),
+                                        ("tracker.project", True, False), ("host.herdr_desktop", False, False)):
+            with self.subTest(path=path):
+                self.assertEqual((fields[path]["project_allowed"], fields[path]["personal_allowed"]), (project, personal))
+        self.assertEqual(fields["host.personal_browser.profile"]["personal"], "Profile 1")
+
+    def edit(self, keys, project, personal):
+        import curses
+        screen = Screen(keys)
+        with patch.object(config_menu.sys.stdin, "isatty", return_value=True), \
+             patch.object(config_menu.sys.stdout, "isatty", return_value=True), \
+             patch.object(curses, "wrapper", side_effect=lambda callback: callback(screen)), patch.object(curses, "curs_set"):
+            return config_menu.edit(Config(), project=project, personal=personal), screen
+
+    def test_the_menu_records_only_personal_choices_over_the_project_file(self):
+        """Values inherited from the repository must keep following it."""
+        import curses
+        path = ("host", "personal_browser")
+        keys = [*select("host"), "\n", *select("personal_browser", ("host",)), "\n", *select("enabled", path), " ",
+                "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, screen = self.edit(keys, {"workflow": {"auto_push": False}}, {})
+        self.assertEqual(result.personal, {"host": {"personal_browser": {"enabled": True}}})
+        self.assertIsNone(result.project)
+        drawn = "\n".join(screen.drawn)
+        self.assertIn("agent-box config --personal", drawn)
+        self.assertIn("[Not a personal setting]", drawn)
+
+    def test_copying_a_section_keeps_free_keyed_values(self):
+        """Mirror and variable names are the user's own; dropping them would pin an empty set."""
+        import curses
+        project = {"box": {"k3s": {"registry_mirrors": {"docker.io": ["https://mirror.example"]}}}}
+        path = ("box", "k3s")  # The menu shows its ports row under Network, one position less here.
+        keys = [*select("box"), "\n", *select("k3s", ("box",)), "\n", *select("registry_mirrors", path), curses.KEY_UP, "g",
+                "\x1b", "\x1b", curses.KEY_END, curses.KEY_UP, "\n"]
+        result, _ = self.edit(keys, project, {})
+        self.assertEqual(result.personal, project)
+
+
+
+if __name__ == "__main__":
+    unittest.main()

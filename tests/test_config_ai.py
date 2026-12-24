@@ -162,7 +162,7 @@ class ConfigAiTests(unittest.TestCase):
 
     def test_completion_offers_each_subcommands_own_arguments(self):
         config = completion.COMMANDS["config"]
-        self.assertEqual({word for word, _ in config(["set", ""])[1]}, {"--project", "--global", "--dry-run", "--reset"})
+        self.assertEqual({word for word, _ in config(["set", ""])[1]}, {"--project", "--personal", "--global", "--dry-run", "--reset"})
         self.assertNotIn(("--dry-run", ""), config(["set", "--dry-run", ""])[1])
         self.assertEqual({word for word, _ in config(["proposal", ""])[1]}, {"apply", "discard"})
         self.assertEqual({word for word, _ in config(["ai", ""])[1]}, {"claude", "codex", "mcode", "agy"})
