@@ -2133,7 +2133,7 @@ def delegate_routes(root, task, config):
         # Recovery depends on the task's state, which next_step already takes into account.
         reason = f"The managed worktree of task {task.id} is missing. Follow next_step"
         return dict.fromkeys(("worker", "scout"), {"mode": "unavailable", "reason": reason})
-    except AgentBoxError as exc:
+    except (AgentBoxError, OSError, subprocess.TimeoutExpired) as exc:
         # Another checkout's settings would advertise a command that delegate refuses.
         return dict.fromkeys(("worker", "scout"), {"mode": "unavailable", "reason": str(exc)})
     return {"worker": execution(config, "worker", config.workflow.effective_tier(task.tier), task.id),

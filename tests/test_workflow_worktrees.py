@@ -2069,6 +2069,10 @@ class ManagedWorktreeTests(unittest.TestCase):
                 shown = self.dispatch("inspect", self.parent.id)["execution"][route]
                 self.assertEqual(shown["mode"], "unavailable")
                 self.assertIn("parallel_tasks", shown["reason"])
+            with patch.object(gw, "verify_task_worktree", side_effect=PermissionError("no access")):
+                shown = self.dispatch("inspect", self.parent.id)
+            self.assertEqual(shown["execution"]["worker"], {"mode": "unavailable", "reason": "no access"})
+            self.assertEqual(shown["worktrees"][0]["error"], "no access")
             shutil.rmtree(target)
             # Delegate refuses until recovery, so a worker or scout command would only fail.
             for state, recovery in (("In progress", "workflow resume 7"), ("Done", "workflow land 7 cleanup")):
