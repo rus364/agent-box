@@ -1,13 +1,16 @@
 # Release notes
 
-## Unreleased
+## 0.6.2
 
-- **Send Telegram replies during a turn.** Claude, Codex, MiniMax and
-  Freehand receive follow-ups during the running turn. Antigravity receives them
-  in its own queue.
-  The bot reports delivery, refusal or an unconfirmed send. If it cannot verify
-  a pasted draft before pressing Enter, tap **Screen** to check the editor.
+- **Send Telegram replies during a turn.** Text goes straight to the session
+  instead of waiting in the bot's queue, so a finished background task can no
+  longer discard it. Claude, Codex, MiniMax and Freehand take it into the running
+  turn. Antigravity runs it next. The queue and its **Cancel** button are gone.
+  Open dialogs and local drafts still refuse text. If the bot cannot confirm that
+  the text was sent, it says so: tap **Screen** to check the editor.
   [Telegram session control](docs/integrations/telegram.md#session-control)
+- A reply to a picture of a working session still arrives if the turn ends first.
+- **Esc** on an old picture no longer interrupts a turn started after it.
 - **Connect to chosen personal browser profiles without a click.** Enable
   **Connect without confirmation** globally or for one project. It starts off
   and requires no extra setup. Use **Profiles** to limit which signed-in profiles
