@@ -20,7 +20,7 @@ from test_config_menu import Screen, select
 from test_workflow_session_storage import bind_checkout
 
 GRANTS = {"credentials": {"github": {"token": True}, "kubernetes": {"enabled": True, "files": ["dev"]}},
-          "host": {"personal_browser": {"enabled": True, "profile": "Profile 1"}},
+          "host": {"personal_browser": {"enabled": True, "profiles": ["Profile 1"]}},
           "agents": {"default": "codex", "claude": {"bypass_permissions": True}},
           "box": {"network": {"mode": "host"}, "env": {"set": {"STAGE": "secret-value"}}}}
 
@@ -83,13 +83,13 @@ class PersonalConfigTests(unittest.TestCase):
         save_config(Config())
         project_config.save(self.first / ".agent-box.json",
                             {"workflow": {"auto_push": False, "parallel_tasks": 5}, "box": {"browser": {"enabled": True}}})
-        self.save({"workflow": {"parallel_tasks": 2}, "host": {"personal_browser": {"profile": "Work"}}})
+        self.save({"workflow": {"parallel_tasks": 2}, "host": {"personal_browser": {"profiles": ["Work"]}}})
         os.chdir(self.first / "src")
         config = effective_config()
         self.assertEqual((config.workflow.parallel_tasks, config.workflow.auto_push), (2, False))
         self.assertTrue(config.box.browser.enabled)
         launched = runtime.launch_config(LaunchOptions(overrides={"personal-browser-profile": "Flag"}))
-        self.assertEqual(launched.host.personal_browser.profile, "Flag")
+        self.assertEqual(launched.host.personal_browser.profiles, ["Flag"])
 
     def test_grants_reach_a_launch_of_their_project_only(self):
         """A credential or browser choice for one project must not follow the user into another."""
@@ -97,7 +97,7 @@ class PersonalConfigTests(unittest.TestCase):
         config = runtime.launch_config()
         self.assertTrue(config.credentials.github.token)
         self.assertEqual(config.credentials.kubernetes.files, ["dev"])
-        self.assertEqual(config.host.personal_browser.profile, "Profile 1")
+        self.assertEqual(config.host.personal_browser.profiles, ["Profile 1"])
         self.assertEqual((config.agents.default, config.box.network.mode), ("codex", "host"))
         self.assertTrue(config.agents.claude.bypass_permissions)
         self.assertEqual(config.box.env.set["STAGE"], "secret-value")
@@ -335,13 +335,13 @@ class PersonalConfigTests(unittest.TestCase):
     def test_a_nested_host_launch_keeps_the_projects_browser_choice(self):
         """It starts on the same desktop, so the owner should not have to repeat the choice as a flag."""
         saved = Config()
-        saved.host.personal_browser.enabled, saved.host.personal_browser.profile = True, "Global"
+        saved.host.personal_browser.enabled, saved.host.personal_browser.profiles = True, ["Global"]
         save_config(saved)
-        self.save({"host": {"personal_browser": {"profile": "Work"}}})
+        self.save({"host": {"personal_browser": {"profiles": ["Work"]}}})
         self.save({"host": {"personal_browser": {"enabled": False}}}, self.second)
         with self.session(runtime.launch_config()):
             browser = runtime.launch_config().host.personal_browser
-            self.assertEqual((browser.enabled, browser.profile), (True, "Work"))
+            self.assertEqual((browser.enabled, browser.profiles), (True, ["Work"]))
             flagged = runtime.launch_config(LaunchOptions(overrides={"personal-browser": False})).host.personal_browser
             self.assertFalse(flagged.enabled)
             os.chdir(self.second)
@@ -724,7 +724,7 @@ class PersonalConfigTests(unittest.TestCase):
         """The next launch would otherwise fail, or silently fall back to a default."""
         for settings in ({"agents": {"default": "nope"}}, {"box": {"network": {"mode": "bridge"}}},
                          {"credentials": {"kubernetes": {"files": ["../x"]}}}, {"box": {"audio": "yes"}},
-                         {"host": {"personal_browser": {"profile": "../x"}}}):
+                         {"host": {"personal_browser": {"profiles": ["../x"]}}}):
             with self.subTest(settings=settings), self.assertRaises(AgentBoxError):
                 self.save(settings)
         with self.assertRaisesRegex(AgentBoxError, "host network"):
@@ -831,13 +831,13 @@ class PersonalConfigTests(unittest.TestCase):
                                         ("tracker.project", True, False), ("host.herdr_desktop", False, False)):
             with self.subTest(path=path):
                 self.assertEqual((fields[path]["project_allowed"], fields[path]["personal_allowed"]), (project, personal))
-        self.assertEqual(fields["host.personal_browser.profile"]["personal"], "Profile 1")
+        self.assertEqual(fields["host.personal_browser.profiles"]["personal"], ["Profile 1"])
         # A session reports host settings alike for its own project and one it moved to.
         for start in (self.first, self.second):
             os.chdir(start)
             with self.subTest(start=start), self.session(runtime.launch_config()):
                 os.chdir(self.first)
-                field = next(field for field in cli.config_description("host.personal_browser.profile")["fields"])
+                field = next(field for field in cli.config_description("host.personal_browser.profiles")["fields"])
                 self.assertEqual((field["source"], "personal" in field), ("host-only", False))
 
     def edit(self, keys, project, personal, *, config=None):

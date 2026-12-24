@@ -171,7 +171,7 @@ their own project tooling. Existing built images are not modified in place.
 
 **Host → Personal browser → Enabled** adds `agent_box_personal_browser` alongside
 any isolated browser. It is off by default and `.agent-box.json` cannot enable
-it. To enable it or choose a profile for one project, use your
+it. To enable it or choose other profiles for one project, use your
 [personal project settings](../configuration.md#personal-project-settings). Like other integration switches, `--personal-browser` and
 `--no-personal-browser` override the saved checkbox for one launch:
 
@@ -181,28 +181,72 @@ agent-box --host --personal-browser claude
 agent-box --no-personal-browser codex
 ```
 
-Choose Chrome or Chromium in the same menu (Auto prefers Chrome). Install the
-[official Playwright extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)
-in the intended profile. Optional **Profile** is its directory name, such as
-`Default` or `Profile 2`, shown at `chrome://version` under Profile Path. Empty
-uses the browser's last-used profile. No profile is copied or mounted.
+**Browser** sets the preference for a bare profile directory or the last-used
+profile. **Auto** prefers Chrome, then Chromium. A browser-qualified choice uses
+the browser it names.
 
-To override the saved profile for one launch, use its directory name, not the
-display name shown in Chrome:
+**Profiles** lists profiles from both installed browsers by name, directory and
+extension status. Tick one, several, or **All profiles** to select every detected
+profile. With nothing ticked, the preferred browser's last-used profile is used.
+Install the
+[official Playwright extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)
+in each intended profile, or let agent-box open its page when it is needed. No
+profile is copied or mounted.
+
+To give every project all profiles and narrow that for one of them, set the
+global choice and override it in the project's personal settings:
+
+```bash
+agent-box config set host.personal_browser.enabled=true 'host.personal_browser.profiles=["all"]'
+cd ~/code/shop
+agent-box config set --personal 'host.personal_browser.profiles=["chrome:Profile 1"]'
+agent-box config set --personal --reset host.personal_browser.profiles
+```
+
+The last command returns the project to the global choice. A project can also
+turn access off with `host.personal_browser.enabled=false`.
+
+Saved entries name the browser and the profile directory, such as
+`chrome:Default` or `chromium:Profile 2`. A directory alone belongs to the
+preferred browser. To choose for one launch, list them with commas,
+or use `all`, or `last` for the browser's last-used profile:
 
 ```bash
 agent-box --host --personal-browser --personal-browser-profile "Profile 1" codex
-agent-box --personal-browser --personal-browser-profile="Profile 1" claude
+agent-box --personal-browser --personal-browser-profile "chrome:Default,chromium:Default" claude
+agent-box --personal-browser --personal-browser-profile all claude
 ```
 
 `--personal-browser-profile` does not enable access by itself; the saved checkbox
 or `--personal-browser` must enable it. `--no-personal-browser` still disables
 access. The option requires a nonempty value and leaves saved settings unchanged.
 Start a new agent-box session to use the selection: attaching to an existing
-session or reconnecting its extension keeps that session's original profile.
+session or reconnecting its extension keeps that session's original profiles.
+
+### Several profiles
+
+Several profiles still make one MCP server. Every browser tool gets a required
+`profile` argument, and `browser_profiles` lists the available ones. The
+session's own helper process passes each call to that profile's Playwright
+container, which starts on the first call for the profile and asks for consent
+there. Calls to different profiles do not wait for each other. A failed or
+disconnected profile leaves the others working, and its next call reconnects.
+All containers stop with the session. A browser profile that is closed is opened first.
+
+A profile without the extension stays available. The first call to it opens the
+extension's installation page in that profile, once per session, and tells the
+agent to ask you to install it. Install it there, and the repeated call connects
+in the same session. A disabled extension gets an instruction to enable it.
+agent-box never installs the extension itself: the browser requires your click.
+The launch message and `browser_profiles` name the profiles that need this.
+
+**All profiles** is resolved again at each launch, so it includes profiles added
+later. Selected profiles that no longer exist are named and left out.
+With a single profile, chosen or the only one found, the tools keep their usual
+form without the `profile` argument, and the check happens at launch:
 
 On enabled launches, both native `--host` and workspace-container mode check
-extension registration on the host. If it is absent from the selected profile's
+extension registration on the host. If it is absent from a single selected profile's
 saved metadata, agent-box opens the official store page in that browser/profile.
 Install the extension there, then start a new agent-box session. That launch
 continues without the personal-browser MCP server. A disabled registration gets
@@ -210,7 +254,7 @@ an instruction to enable it at `chrome://extensions` instead.
 
 Only profile-selection and extension-registration metadata (`Local State`,
 `Preferences`, `Secure Preferences`) is read on the host; none is copied to the
-workspace. Empty Profile is resolved from last-used metadata when available and
+workspace. An empty selection is resolved from last-used metadata when available and
 pinned for that launch. Unknown/custom layouts, missing or unreadable metadata
 and conflicting records produce an explicit installation link and retain the
 normal consent flow. A saved registration does not prove the extension is loaded

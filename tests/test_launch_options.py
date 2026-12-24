@@ -83,21 +83,21 @@ class SessionPrecedenceTests(IsolatedLaunchTest):
         """A profile choice must survive snapshot replay without changing the saved opt-in."""
         for enabled, toggle in ((False, []), (True, []), (True, ["--no-personal-browser"]),
                                 (False, ["--personal-browser"])):
-            for flags in (["--personal-browser-profile", "Profile 1"],
-                          ["--personal-browser-profile=Profile 1"]):
+            for flags in (["--personal-browser-profile", "Profile 1,chromium:Default"],
+                          ["--personal-browser-profile=Profile 1, chromium:Default"]):
                 with self.subTest(enabled=enabled, toggle=toggle, flags=flags):
                     config = Config()
                     config.host.personal_browser.enabled = enabled
-                    config.host.personal_browser.profile = "Default"
+                    config.host.personal_browser.profiles = ["Default"]
                     before = config.to_dict()
                     options, rest = launch_options.parse([*flags, *toggle, "codex", "--profile", "agent-profile"])
                     self.assertEqual(rest, ["codex", "--profile", "agent-profile"])
                     launched, snapshot = self.launch(config, options.overrides)
                     with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}):
                         replay = effective_config()
-                        self.assertEqual(effective_config(include_project=False).host.personal_browser.profile, "")
+                        self.assertEqual(effective_config(include_project=False).host.personal_browser.profiles, [])
                     for result in (launched, replay):
-                        self.assertEqual(result.host.personal_browser.profile, "Profile 1")
+                        self.assertEqual(result.host.personal_browser.profiles, ["Profile 1", "chromium:Default"])
                     self.assertEqual(launched.host.personal_browser.enabled,
                                      toggle == ["--personal-browser"] if toggle else enabled)
                     self.assertEqual(replay.host.personal_browser.enabled, toggle == ["--personal-browser"])
