@@ -50,7 +50,7 @@ _HOST_ONLY = (("host",), ("agents", "proxy"), ("box", "env", "set"))
 
 
 #: Variables that name places, such as PATH, HOME or XDG_CONFIG_HOME.
-_LOCATION = re.compile(r".*(?:PATH|HOME|DIR)")
+_LOCATION = re.compile(r".*(?:PATH|HOME|DIR)|KUBECONFIG")
 
 
 def personal_field(path):
@@ -103,6 +103,11 @@ def directory():
     return config_module.CONFIG_FILE.parent / "projects"
 
 
+def used():
+    """Whether any project has personal settings that this process can reach."""
+    return _present(directory())
+
+
 def file_for(root):
     """``root`` is a :func:`project_root`."""
     return directory() / (hashlib.sha256(str(root.resolve()).encode(errors="surrogateescape")).hexdigest()[:16] + ".json")
@@ -126,7 +131,7 @@ def validate(settings, path, *, baseline=None, project=None):
         from .kubeconfigs import validate as check_kubeconfigs
 
         result = layered(baseline, project or {}, settings)
-        errors = config_module.validate(result)
+        errors = config_module.validate(result, reviewers=baseline.workflow.review)
         check_kubeconfigs(result)
     if errors:
         raise AgentBoxError(f"{where}: {errors[0]}")
@@ -321,7 +326,7 @@ def reopened(base, launch, root=None):
 
     opened = getattr(base, "_personal_snapshot", None)
     # A session without a snapshot of its project is older than the first personal settings.
-    if inside_box() or opened is None and not _present(directory()):
+    if inside_box() or opened is None and not used():
         return base, launch
     if not _left(opened, project_root(root)):
         return base, launch
@@ -334,6 +339,15 @@ def reopened(base, launch, root=None):
     if opened and opened["silenced"]:
         launch = {key: value for key, value in launch.items() if key != "notify"}
     return fresh, launch
+
+
+def record_environment(config, names):
+    """Variables a launch adds by itself, such as its cluster's login, must not outlive the project either."""
+    if personal := getattr(getattr(config, "_project_base", config), "_personal", None):
+        added = set(names) - set(personal["environment"])
+        personal["environment"] = sorted({*personal["environment"], *added})
+        personal["restore"].update({name: os.environ[name] for name in added & os.environ.keys()
+                                    if _LOCATION.fullmatch(name)})
 
 
 def silence(config):

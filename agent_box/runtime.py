@@ -382,7 +382,9 @@ def runtime_config_base() -> Config:
 def saved_host_settings(config: Config) -> Config:
     """What a host session's snapshot omits, read live except for the proxy choice its project made."""
     from .project_config import merge
-    personal = getattr(getattr(config, "_project_base", config), "_personal", None)
+    base = getattr(config, "_project_base", config)
+    # Quota, model and login requests load no project; the session still knows whose it is.
+    personal = getattr(base, "_personal", None) or getattr(base, "_personal_snapshot", None)
     chosen = {"agents": {"proxy": personal["proxy"] if personal else {}}}
     return Config.from_dict(merge(load_config().to_dict(), chosen))
 
@@ -2890,7 +2892,7 @@ def protect_mounts(binds, *, notify_workspace_source=None, freehand_state=False)
             protected_sources=sources.union((
                 HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT, paths.CONFIG_FILE, CONFIG_ROOT / "config.json",
                 CONFIG_ROOT / "projects",
-                NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE,
+                NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE, paths.DEFAULT_HOST_CONFIG_FILE.parent / "projects",
             )),
             reserved_destinations=destinations,
             protected_writable_sources=(*reservations, *active_mount_reservations()),
@@ -6480,6 +6482,9 @@ def _host_main(
         for name in SESSION_ENV:
             env.pop(name, None)
         env.update(proxy)
+        if reservation:
+            from .personal_config import record_environment
+            record_environment(config, (host_k3s.ENV, host_k3s.CHILD_ENV, *(["KUBECONFIG"] if config.box.k3s.enabled else [])))
         # Owned metadata describes this launch, even when box.env.set names these keys.
         env["AGENT_BOX_RUNTIME_CONFIG"] = str(session_runtime(
             config, container=False, freehand_connection=freehand_connection,

@@ -1583,6 +1583,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
 
 def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on_completed, streams,
               on_sync_checkpoint, work_fds, repair):
+    from . import personal_config
     from .config import effective_config
     from .external_launch import API_ENV, builtin_environment, prepare
     from .git_workflow import ORIGINAL_OBJECTS
@@ -1592,7 +1593,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
     try:
         setup = "provider configuration"
         env = builtin_environment(os.environ)
-        api_config = effective_config(include_project=bool(route.get("api_provider")))
+        # Built-in providers need nothing from the project, unless its owner may have chosen another proxy.
+        api_config = effective_config(include_project=bool(route.get("api_provider")) or personal_config.used())
         setup = "agent proxy settings or workspace proxy handoff"
         env = provider_transport_environment(api_config, env)
         setup = "workflow scratch directory"

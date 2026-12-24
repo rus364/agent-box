@@ -174,9 +174,12 @@ class PersonalConfigTests(unittest.TestCase):
             personal_config.save(self.first, {}, baseline=saved)
             with self.session(runtime.launch_config()):
                 self.assertEqual(runtime.agent_proxy_environment(runtime.launch_config(), {}), {})
+                # Requests about quota, models and logins start from the session without its project.
+                self.assertEqual(runtime.agent_proxy_environment(runtime.runtime_config_base(), {}), {})
             self.assertNotIn("proxy.example", Path(os.environ["AGENT_BOX_RUNTIME_CONFIG"]).read_text())
             os.chdir(self.second)
             self.assertTrue(runtime.agent_proxy_environment(runtime.launch_config(), {}))
+            self.assertTrue(runtime.agent_proxy_environment(runtime.runtime_config_base(), {}))
 
     def test_one_projects_proxy_login_never_reaches_the_next_project(self):
         """A project that forwards HTTPS_PROXY means its own shell's value, not another project's account."""
@@ -205,6 +208,51 @@ class PersonalConfigTests(unittest.TestCase):
             self.assertFalse(self.move(self.first / "src"))
             self.assertTrue(self.move(self.second))
             self.assertFalse(builtin_environment(os.environ).keys() & {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"})
+
+    def test_the_login_of_one_projects_cluster_never_reaches_the_next_project(self):
+        """The launch adds it by itself, so no setting names it; the shell's own choice must come back."""
+        os.environ["KUBECONFIG"] = "/home/user/.kube/own"
+        self.save({"box": {"k3s": {"enabled": True}}})
+        config = runtime.launch_config()
+        personal_config.record_environment(config, ("KUBECONFIG", "AGENT_BOX_HOST_CLUSTER"))
+        with self.session(config):
+            os.environ.update(KUBECONFIG="/state/first/admin", AGENT_BOX_HOST_CLUSTER="lease")
+            again = runtime.launch_config()
+            personal_config.record_environment(again, ("KUBECONFIG", "AGENT_BOX_HOST_CLUSTER"))
+            with self.session(again):
+                self.assertFalse(self.move(self.first / "src"))
+                self.assertEqual(os.environ["KUBECONFIG"], "/state/first/admin")
+                self.assertTrue(self.move(self.second))
+                self.assertEqual(os.environ["KUBECONFIG"], "/home/user/.kube/own")
+                self.assertNotIn("AGENT_BOX_HOST_CLUSTER", os.environ)
+
+    def test_a_managed_worker_of_any_provider_bypasses_the_proxy_its_project_turned_off(self):
+        """Built-in providers must not send the project's code through a proxy its owner excluded."""
+        from agent_box import provider_runner
+        saved = Config()
+        saved.agents.proxy.enabled, saved.agents.proxy.url = True, "http://proxy.example:8080"
+        save_config(saved)
+        personal_config.save(self.first, {"agents": {"proxy": {"enabled": False}}}, baseline=saved)
+        seen = []
+
+        def transport(config, inherited):
+            seen.append(runtime.agent_proxy_environment(config, {}))
+            raise AgentBoxError("stop before the provider")
+
+        def run():
+            with patch.object(runtime, "provider_transport_environment", side_effect=transport), \
+                    self.assertRaises(provider_runner.ProviderFailure):
+                provider_runner._run_once({"provider": "codex", "model": "fixture"}, "scout", self.first, "brief", timeout=1,
+                                          read_paths=(), diagnostics=None, on_completed=None, streams=None,
+                                          on_sync_checkpoint=None, work_fds=(), repair=False)
+
+        run()
+        with self.session(runtime.launch_config()):
+            run()
+        os.chdir(self.second)
+        run()
+        self.assertEqual(seen[:2], [{}, {}])
+        self.assertIn("proxy.example", seen[2]["HTTPS_PROXY"])
 
     def test_a_nested_launch_sends_notifications_past_the_proxy_its_project_bypasses(self):
         """The session's own launch honored that choice, so the next one must not route them elsewhere."""
@@ -477,6 +525,34 @@ class PersonalConfigTests(unittest.TestCase):
             personal_config.save(self.first, {"box": {"network": {"mode": "host"}}}, baseline=Config(),
                                  project={"box": {"network": {"ports": ["8080:80"]}}})
         self.assertFalse(personal_config.file_for(self.first).exists())
+
+    def test_no_box_can_mount_the_default_profiles_personal_files(self):
+        """A box of another configuration directory could otherwise write grants for later launches."""
+        default = self.root / "default/config.json"
+        (default.parent / "projects").mkdir(parents=True)
+        with patch.object(runtime.paths, "DEFAULT_HOST_CONFIG_FILE", default), \
+                patch.object(runtime.herdr, "host_mount_boundaries", return_value=(set(), set())), \
+                patch.object(runtime.herdr, "recovery_reservations", return_value={}), \
+                patch.object(runtime, "active_mount_reservations", return_value=()):
+            for source in (default.parent / "projects", default.parent / "projects/one.json"):
+                with self.subTest(source=source), self.assertRaises(AgentBoxError):
+                    runtime.protect_mounts({source: (source, False)})
+            runtime.protect_mounts({self.first: (self.first, False)})
+
+    def test_own_reviewers_are_accepted_beside_the_global_final_reviewer(self):
+        """The final reviewer is chosen from the global lists, also when a project reviews with others."""
+        saved = Config()
+        saved.workflow.review.models = [{"provider": "codex", "model": "gpt-6.2-sol"}]
+        saved.workflow.review.final_review, saved.workflow.review.final_reviewer = True, saved.workflow.review.models[0]
+        saved = Config.from_dict(saved.to_dict())
+        self.assertEqual(config_module.validate(saved), [])
+        save_config(saved)
+        own = {"workflow": {"review": {"models": [{"provider": "claude", "model": "opus"}]}}}
+        personal_config.save(self.first, own, baseline=saved)
+        self.assertEqual([item["provider"] for item in effective_config().workflow.review.models], ["claude"])
+        saved.workflow.review.models = saved.workflow.review.models[:0]
+        with self.assertRaisesRegex(AgentBoxError, "final_reviewer"):
+            personal_config.save(self.first, own, baseline=saved)
 
     def test_settings_that_cannot_be_reached_stop_the_launch(self):
         """Inheriting instead would bring back what the owner turned off for this project."""

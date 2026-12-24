@@ -1763,8 +1763,12 @@ CHOICES = {
 }
 
 
-def validate(config):
-    """Global drafts and hand-edited files must pass the same checks before applying."""
+def validate(config, *, reviewers=None):
+    """Global drafts and hand-edited files must pass the same checks before applying.
+
+    ``reviewers`` holds the global review settings when ``config`` includes a
+    project's: the final reviewer belongs to the global lists, not to its own.
+    """
     from .external_config import validate_connections
     from .repo_binding import server_identity
     errors = (config.workflow.validate(config.agents.external_apis) + config.agents.codex.validate() + config.box.validate()
@@ -1777,7 +1781,7 @@ def validate(config):
                 server_identity(connection.url)
             except AgentBoxError as exc:
                 errors.append(f"tracker.connections.{provider}.url: {exc}")
-    if not errors and (problem := config.workflow.review.final_selection_error()):
+    if not errors and (problem := (reviewers or config.workflow.review).final_selection_error()):
         errors.append(problem)
     return errors
 
