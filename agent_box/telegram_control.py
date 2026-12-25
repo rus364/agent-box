@@ -641,6 +641,7 @@ class Bot:
         self.receipts = {}
         self.selected = None
         self.connected = False
+        self.published_chat = None
         self.last_message_id = 0
         self.usage_running = Lock()
 
@@ -716,6 +717,7 @@ class Bot:
         started = 0
         try:
             while True:
+                publish = False
                 with self.service.lock:
                     entries = self.registrations_locked()
                     closing = not entries or self.service.stopped.is_set()
@@ -766,6 +768,12 @@ class Bot:
                     elif initializing and not updates and not closing:
                         # A new prompt's buttons must not be discarded with the backlog.
                         self.connected = True
+                        # Closing can begin while getUpdates is in flight.
+                        publish = (bool(self.registrations_locked())
+                                   and not self.service.stopped.is_set()
+                                   and self.published_chat != self.chat)
+                if publish:
+                    self.publish_commands()
                 if updates is None:
                     # Keep the offset across retries so an unconfirmed answer
                     # cannot be mistaken for a command sent while offline.
@@ -809,6 +817,22 @@ class Bot:
     def authorized_message(self, message):
         return (isinstance(message, dict) and self.authorized(message.get("chat"), message.get("from"))
                 and not message.get("sender_chat") and not message.get("forward_origin"))
+
+    COMMANDS = (
+        ("menu", "Choose an agent-box session"),
+        ("usage", "Show remaining limits of all agents"),
+        ("help", "Show agent-box Telegram help"),
+    )
+
+    def publish_commands(self):
+        """Replace the chat's stored list; leave a failed write unrecorded to retry on reconnect."""
+        payload = self.request(self.token, "setMyCommands", {
+            "scope": {"type": "chat", "chat_id": self.chat},
+            "commands": [{"command": command, "description": description}
+                         for command, description in self.COMMANDS],
+        }, proxy=self.proxy, timeout=5)
+        if isinstance(payload, dict) and payload.get("result") is True:
+            self.published_chat = self.chat
 
     def handle(self, update, *, started, received=None):
         with self.service.lock:

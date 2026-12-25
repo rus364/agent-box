@@ -113,8 +113,8 @@ service exits after its last registered session ends and its notices finish.
 Standalone host hooks and `agent-box notify test` can send from the host
 configuration.
 
-Launches and the host commands `agent-box notify test` and `agent-box notify menu`
-use the host's **Agents → HTTP proxy** setting, including its bypass list. With
+Launches and the host command `agent-box notify test` use the host's
+**Agents → HTTP proxy** setting, including its bypass list. With
 that setting disabled, they use the launcher's `HTTPS_PROXY` and `NO_PROXY`
 (the lowercase variables take
 precedence). The launcher resolves whether to bypass the proxy for
@@ -155,13 +155,9 @@ relaunching to adopt the new transport and clear the old notification environmen
    control-enabled sessions to revoke their grants after turning control off
    or changing the IDs. Use one poller per bot token.
 
-Optionally run `agent-box notify menu` on the host. It requires session control
-and a positive private chat ID equal to your user ID. Telegram stores the menu
-for that chat across restarts. It adds missing entries for `/menu`, `/usage`
-and `/help` to the first nonempty unlocalized menu found for the chat,
-private chats or the bot default, in that order. Run it again to refresh an
-existing menu and remove retired agent-box entries. Custom descriptions for
-the former session list, status and screen commands are preserved.
+When the bot connects, it replaces the command list for that chat with `/menu`,
+`/usage` and `/help`; other entries are removed. There is nothing to run.
+Without session control, agent-box leaves the list alone.
 
 Send `/menu` or `/start`. The menu lists up to 20 sessions per page and marks
 the selected session with ✓. Use **‹** and **›** to page in place. Tap a session

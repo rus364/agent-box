@@ -241,6 +241,8 @@ class TelegramControlTests(unittest.TestCase):
         def request(_token, method, body, *, proxy, timeout):
             nonlocal polls
             self.assertEqual(proxy, self.one.proxy)
+            if method == "setMyCommands":
+                return {"result": True}
             if method == "getUpdates":
                 polls += 1
                 self.assertLessEqual(polls, 3)
@@ -257,6 +259,138 @@ class TelegramControlTests(unittest.TestCase):
         bot.request = request
         bot.poll()
 
+    def test_connecting_replaces_the_chat_command_list_exactly(self):
+        """Telegram stores the list, so connecting must replace foreign and retired commands with the handled ones."""
+        writes = []
+
+        def request(_token, method, body, **_kwargs):
+            if method == "setMyCommands":
+                writes.append(body)
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            if body["timeout"]:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, [{
+            "scope": {"type": "chat", "chat_id": -101},
+            "commands": [
+                {"command": "menu", "description": "Choose an agent-box session"},
+                {"command": "usage", "description": "Show remaining limits of all agents"},
+                {"command": "help", "description": "Show agent-box Telegram help"},
+            ],
+        }])
+
+    def test_closing_before_connect_does_not_write_the_command_list(self):
+        """Session control can stop while getUpdates is in flight; the poller must leave the list alone."""
+        writes = []
+
+        def request(_token, method, body, **_kwargs):
+            if method == "setMyCommands":
+                writes.append(body)
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            self.service.stopped.set()
+            return {"result": []}
+
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, [])
+
+    def test_connected_bot_writes_the_command_list_once_across_polls(self):
+        """The list stays on Telegram's servers, so later polls must not keep replacing it."""
+        writes = 0
+        polls = 0
+
+        def request(_token, method, body, **_kwargs):
+            nonlocal writes, polls
+            if method == "setMyCommands":
+                writes += 1
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            polls += 1
+            if polls == 4:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, 1)
+        self.assertEqual(polls, 4)
+
+    def test_failed_command_write_retries_on_reconnect_while_commands_are_answered(self):
+        """A rejected menu write must neither stop updates nor wait for a restart to retry."""
+        calls = []
+        commands = []
+        polls = 0
+
+        def request(_token, method, body, **_kwargs):
+            nonlocal polls
+            calls.append(method)
+            if method == "setMyCommands":
+                commands.append(body)
+                return None if len(commands) == 1 else {"result": True}
+            if method == "sendMessage":
+                self.assertEqual(body["text"], control.HELP)
+                return {"result": {"message_id": 71}}
+            self.assertEqual(method, "getUpdates")
+            polls += 1
+            if polls == 1:
+                return {"result": []}
+            if polls == 2:
+                return {"result": [self.update("/help")]}
+            if polls == 3:
+                return None
+            if polls == 4:
+                return {"result": []}
+            self.service.stopped.set()
+            return {"result": []}
+
+        self.bot.request = request
+        with mock.patch.object(self.service.stopped, "wait", return_value=False):
+            self.bot.poll()
+        self.assertEqual(calls, [
+            "getUpdates", "setMyCommands",
+            "getUpdates", "sendMessage",
+            "getUpdates",
+            "getUpdates", "setMyCommands",
+            "getUpdates",
+        ])
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        self.assertEqual(commands[0]["scope"], {"type": "chat", "chat_id": -101})
+
+    def test_changed_chat_identity_publishes_its_command_list_again(self):
+        """A bot that starts serving another chat must replace that chat's list too."""
+        writes = []
+        polls = 0
+
+        def request(_token, method, body, **_kwargs):
+            nonlocal polls
+            if method == "setMyCommands":
+                writes.append(body["scope"])
+                return {"result": True}
+            self.assertEqual(method, "getUpdates")
+            polls += 1
+            if polls == 2:
+                with self.service.lock:
+                    for entry in self.service.registrations.values():
+                        entry.credentials = ("fake", "-102")
+                        entry.control_user = 203
+            elif polls == 4:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.bot.request = request
+        self.bot.poll()
+        self.assertEqual(writes, [
+            {"type": "chat", "chat_id": -101},
+            {"type": "chat", "chat_id": -102},
+        ])
+        self.assertEqual(polls, 4)
+
     def test_conflicting_identity_suspends_polling_until_one_identity_remains(self):
         """An in-flight update cannot act during a conflict, and the new identity discards backlog."""
         queued = self.update("/help", date=int(time.time()) + 2)
@@ -264,6 +398,9 @@ class TelegramControlTests(unittest.TestCase):
         offsets = []
 
         def request(_token, method, body, **_kwargs):
+            if method == "setMyCommands":
+                self.assertEqual(body["scope"], {"type": "chat", "chat_id": self.bot.chat})
+                return {"result": True}
             self.assertEqual(method, "getUpdates")
             offsets.append((body["offset"], body["timeout"]))
             if len(offsets) == 1:
@@ -553,6 +690,8 @@ class TelegramControlTests(unittest.TestCase):
         pending = []
 
         def request(token, method, body, **kwargs):
+            if method == "setMyCommands":
+                return {"result": True}
             if method != "getUpdates":
                 return self.api(token, method, body, **kwargs)
             if body["timeout"]:
@@ -620,6 +759,8 @@ class TelegramControlTests(unittest.TestCase):
         confirmations = []
 
         def request(token, method, body, **kwargs):
+            if method == "setMyCommands":
+                return {"result": True}
             if method != "getUpdates":
                 return self.api(token, method, body, **kwargs)
             if not self.service.registrations:
@@ -651,6 +792,8 @@ class TelegramControlTests(unittest.TestCase):
             pending = [old_command, old_callback]
 
             def request(_token, method, body, **_kwargs):
+                if method == "setMyCommands":
+                    return {"result": True}
                 if method == "sendPhoto":
                     return self.api(_token, method, body, **_kwargs)
                 if method == "answerCallbackQuery":
@@ -695,6 +838,8 @@ class TelegramControlTests(unittest.TestCase):
         pending.extend(self.update("/help", chat=-102) for _ in range(100))
 
         def request(_token, method, body, **_kwargs):
+            if method == "setMyCommands":
+                return {"result": True}
             self.assertEqual(method, "getUpdates")
             if body["timeout"]:
                 self.assertFalse(pending)
@@ -720,6 +865,8 @@ class TelegramControlTests(unittest.TestCase):
 
         def request(_token, method, body, **_kwargs):
             nonlocal failed_confirmation
+            if method == "setMyCommands":
+                return {"result": True}
             self.assertEqual(method, "getUpdates")
             if body["timeout"]:
                 batch = next(live)

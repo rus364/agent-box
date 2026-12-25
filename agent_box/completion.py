@@ -113,7 +113,7 @@ def notify_words(args):
         if args[-2] == "--message":
             return fixed()(args[1:])
         return fixed("--event", "--kind", "--message")(args[1:])
-    return fixed("test", "menu", "agy")(args) if len(args) <= 1 else fixed()(args)
+    return fixed("test", "agy")(args) if len(args) <= 1 else fixed()(args)
 
 
 def usage_words(args):
