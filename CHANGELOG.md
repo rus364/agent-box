@@ -1,5 +1,40 @@
 # Release notes
 
+## 0.6.4
+
+- **MiniMax and Antigravity logins from the host work in every new box.** Sign in
+  once on the host or in a box. This is on by default, so every process in a box
+  can use these logins. Conversations, databases and settings stay separate for
+  each workspace. A different Antigravity account chosen inside a box is kept.
+  The `--mcode-state` and `--agy-state` options are gone: remove them from your
+  commands and aliases.
+  [MiniMax Code](docs/usage.md#minimax-code),
+  [Antigravity CLI](docs/usage.md#antigravity-cli)
+- **Name a model for any role during a session.** Ask the coordinator to use a
+  model for workers, scouts, reviews or plan sync, and it does so until you change
+  it. Your configuration stays as it is.
+  [Switching models](docs/integrations/workflow.md#switching-models-during-a-session)
+- **MiniMax and Antigravity workers can run commands and tests.** They now work
+  with ordinary file and command tools, like Codex and Claude, and no longer need
+  `--write-path`. Pass it only to restrict a worker to certain files. Freehand
+  keeps its limited file tools and can now edit the whole checkout without it.
+- **You choose what happens when the final reviewer cannot run.** The first PASS is
+  kept, and you can try again later, name another model or accept the work
+  yourself.
+- **Reorder lists with the Left and Right arrows.** In `agent-box config`, they move
+  the selected model or Usage item right in the list. The move actions inside
+  items are gone. Press Esc to leave these lists.
+- Managed workers are told about the time limit and get a notice 10 minutes before
+  it, so they can finish with a report.
+- A finished worker or scout answer is no longer lost because of an unexpected
+  detail in the CLI's output. If a run fails after writing an answer, the error
+  says where that answer is saved.
+- A review rejected only for the form of its findings gets one request to restate
+  them instead of being discarded.
+
+- Relaunch to adopt the update: run `agent-box stop` for workspace boxes and
+  reopen host sessions.
+
 ## 0.6.3
 
 - A Telegram reply is sent even if the session draws the pasted text up to
