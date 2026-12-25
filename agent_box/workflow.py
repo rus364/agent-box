@@ -44,8 +44,8 @@ from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
 from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
-from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, VerdictCountError, cancellable, preflight,
-                              require_sync_coordinator, review_report, run, save_private)
+from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, VerdictCountError, cancellable,
+                              format_limit, preflight, require_sync_coordinator, review_report, run, save_private)
 from .repo_binding import Binding, command_root, git_dir, repository_root, server_identity
 from .review_navigation import (
     NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
@@ -2644,7 +2644,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 # Even read-only retries need positive evidence of rejection
                 # before a Freehand assignment can change providers.
                 failure = NoSyncProvider if role == "sync" and exc.sync_read_only else ProviderFailures
-                raise failure(f"Managed {role} failed ({exc.category}) without a confirmed pre-work rejection. "
+                detail = f": {exc}" if role == "worker" and exc.category == "timeout" else "."
+                raise failure(f"Managed {role} failed ({exc.category}) without a confirmed pre-work rejection{detail} "
                               "No provider fallback", failures) from None
             if role == "reviewer" and not prework_only:
                 # A read-only reviewer can switch even after starting work, with the same evidence grants.
@@ -2671,6 +2672,9 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             if strict or exc.category == "denied":
                 if before_work and retryable:
                     continue
+                if role == "worker" and exc.category == "timeout":
+                    raise ProviderFailures(f"Managed worker failed (timeout): {exc} No provider fallback",
+                                           failures) from None
                 raise ProviderFailures(settings_error or f"Managed {role} failed ({exc.category}) without a confirmed "
                                        "pre-work rejection; no provider fallback", failures) from None
             if role == "reviewer" and exc.category != "authentication":
@@ -2678,6 +2682,9 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             # A worker may have edited files before an error; never restart it blindly.
             if (role == "worker" and exc.category not in ("unavailable", "model-unavailable", "quota")
                     and not (before_work and exc.category == "authentication")):
+                if exc.category == "timeout":
+                    raise ProviderFailures(f"Worker failed (timeout): {exc} Reconcile files and task progress "
+                                           "before retrying", failures) from None
                 raise ProviderFailures(settings_error or f"Worker failed ({exc.category}); reconcile files and task progress "
                                        "before retrying", failures) from None
             if role == "worker" and not before_work and not gw._worktree_clean(root):
@@ -4522,7 +4529,11 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
             config, args.role, tier, task.id, selected, brief=args.brief)
     assignment = {"writes": writes}
     overhead = 0
+    timeout_seconds = config.workflow.timeout_seconds if not route and args.role == "worker" else None
     if not route:
+        if timeout_seconds is not None:
+            fixed = delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering,
+                                    timeout_seconds=timeout_seconds) + assignment_scope
         fixed = managed_prompt(config.workflow, selected, args.role, root, fixed, assignment=assignment) or fixed
         overhead = prompt_overhead([selected, *selected["fallbacks"]])
     budget = config.workflow.text_max_bytes - len(fixed.encode("utf-8")) - overhead
@@ -4538,7 +4549,8 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
                     raise
     brief, brief_summary = compact(brief, config, root, label="assignment notes", suggest_cut=True,
                                    scout_fds=scout_fds, budget=budget)
-    prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering)
+    prompt = delegate_prompt(args.role, task, brief, guidance, config.workflow.languages().engineering,
+                             timeout_seconds=timeout_seconds)
     prompt += assignment_scope
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, f"{args.role} assignment", suggest_cut=True)
     if route:
@@ -5440,7 +5452,11 @@ def _task_command(args, root, binding, config, adapter, task):
             try:
                 result = subprocess.run(command, cwd=root, stdout=sys.stderr, env={**os.environ, **gw.ORIGINAL_OBJECTS},
                                         timeout=config.workflow.timeout_seconds)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except subprocess.TimeoutExpired:
+                message = (f"Validation timed out after {format_limit(config.workflow.timeout_seconds)}. "
+                           "Adjust workflow.timeout_seconds (agent-box config > Workflow > Delegation).")
+                raise AgentBoxError(f"{message}{backup_note}") from None
+            except OSError as exc:
                 if not backup_note:
                     raise
                 raise AgentBoxError(f"{exc}{backup_note}") from None

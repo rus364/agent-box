@@ -3,6 +3,7 @@ from . import mcode
 from .atomicio import atomic_write_json
 from .errors import AgentBoxError
 from .external_config import API_EFFORTS
+from .provider_runner import write_time_notice_hook
 
 
 # The verified agent definition applies to task children. For managed exec,
@@ -235,6 +236,7 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config)
     server["enabled"] = True
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
+    write_time_notice_hook("mcode", role, profile, private, root)
     allowed = role_tools.names(role)
     command = [binary, "exec", "--model", target, "--advisor", "off", "--permission", "smart",
                "--no-ptc", "--input", "-", "--output-format", "stream-json"]

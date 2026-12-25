@@ -365,15 +365,18 @@ def server(route, role, private, root, read_paths, *, config=None, protected_pat
     own = Path(private).resolve()
     scope = private / "scope.json"
     local_workflow = [p for p in workflow_paths if Path(p).is_relative_to(project)]
-    atomic_write_json(scope, dict(role=role, root=str(project), paths=list(map(str, paths)),
-                                  launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
-                                  freehand=route.get("provider") == "freehand",
-                                  protected=protected + local_workflow, evidence_protected=protected,
-                                  workflow_paths=workflow_paths,
-                                  # Launch credentials and settings live in the run's private directory.
-                                  outside_protected=[*outside, *(() if any(base.is_relative_to(own) for base in roots) else (str(own),))],
-                                  profiles=str(MCODE_PROFILES_HOME), work_locks=route.get("work_locks", 0),
-                                  assignment=route.get("assignment", {})), 0o600)
+    data = dict(role=role, root=str(project), paths=list(map(str, paths)),
+                launcher=runtime.helper(), failed=str(failed), environment=environment, git=git,
+                freehand=route.get("provider") == "freehand",
+                protected=protected + local_workflow, evidence_protected=protected,
+                workflow_paths=workflow_paths,
+                # Launch credentials and settings live in the run's private directory.
+                outside_protected=[*outside, *(() if any(base.is_relative_to(own) for base in roots) else (str(own),))],
+                profiles=str(MCODE_PROFILES_HOME), work_locks=route.get("work_locks", 0),
+                assignment=route.get("assignment", {}))
+    if role == "worker" and route.get("timeout_notice"):
+        data["timeout_notice"] = route["timeout_notice"]
+    atomic_write_json(scope, data, 0o600)
     import agent_box
     script = Path(agent_box.__path__[0]) / "role_tools.py"
     if script.parent.is_relative_to(Path(root).resolve()):
@@ -1863,6 +1866,14 @@ def serve(config, work_fds=()):
             reply["error"] = {"code": -32601, "message": "Unknown method"}
             print(json.dumps(reply), flush=True)
             continue
+        notice = None
+        if role == "worker" and method == "tools/call" and config.get("timeout_notice"):
+            with contextlib.suppress(Exception):
+                from agent_box.timeout_notice import claim_notice
+                notice = claim_notice(config["timeout_notice"])
+            if notice:
+                current_text = result["content"][0]["text"]
+                result["content"][0]["text"] = f"{current_text}\n\n{notice}" if current_text else notice
         frame = json.dumps({**reply, "result": result})
         with delivery_lock(delivered[0]) if delivered else contextlib.nullcontext():
             print(frame, flush=True)
@@ -1872,7 +1883,7 @@ def serve(config, work_fds=()):
                 # The aggregate read marker can already exist even when the CLI truncates this reply.
                 # Empty replies also need evidence to distinguish them from lost output.
                 text = result["content"][0]["text"]
-                receipt = [call_digest(name, args), text if evidence_read or not text.strip() else None]
+                receipt = [call_digest(name, args), text if evidence_read or not text.strip() else notice]
                 with open_private_file(failed.with_name("freehand-replies"), append=True) as stream:
                     stream.write(json.dumps(receipt).encode() + b"\n")
 

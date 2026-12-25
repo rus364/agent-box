@@ -401,6 +401,29 @@ checks still prevent acceptance. Worker failures include bounded tool names
 and refusal codes under `tool_diagnostics` when available. Check the working
 tree and reconcile any effects before retrying.
 
+Managed workers and `workflow validate` share `workflow.timeout_seconds`
+(default `3600` seconds, 60 minutes; allowed range 30–86400), configured under
+**Workflow → Delegation** in `agent-box config`. Every managed worker
+assignment states the run limit and asks for a final report listing finished
+work, remaining work and checks not run. Native workers have no agent-box time
+limit and receive no limit line. Every managed worker receives one wrap-up
+notice 10 minutes before the limit (or one sixth of the limit when shorter),
+telling it to stop starting new work, leave edited files consistent and
+return its final report. Notices arrive only between tool calls or model
+invocations, so a long command or reasoning step delays delivery:
+
+- **Codex:** a `PostToolUse` command hook trusted by its SHA-256 hash only (user hooks stay untrusted).
+- **Claude Code:** a second user message on `--input-format stream-json --output-format stream-json --verbose` (stdin closes after `result`).
+- **MiniMax Code:** a `PostToolUse` command hook in the private profile's `hooks.json`.
+- **Antigravity:** a `PreInvocation` command hook in the private profile's `config/hooks.json` emitting an ephemeral message.
+- **Freehand (and any other scoped worker without a hook):** the notice appended once to the next scoped tool result.
+
+When a managed worker hits the limit, agent-box stops its process group, keeps any
+file changes in the checkout, and returns a timeout error naming the elapsed
+limit, `workflow.timeout_seconds` and `agent-box config > Workflow > Delegation`.
+Continue from a partial report, or after reconciling kept edits from a timeout,
+with a fresh follow-up assignment.
+
 Use one coordinator per checkout. Use separate worktrees for parallel
 coordinators ([#159](https://github.com/rus364/agent-box/issues/159)).
 The checkout's `work` lock serializes managed workers, validation,

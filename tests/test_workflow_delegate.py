@@ -989,13 +989,15 @@ class DelegateCommandTests(WorkflowCase):
                         child.stdin.flush()
                     self.assertTrue(select.select([child.stdout], [], [], 5)[0])
                     self.assertIn('"result"' if scoped else "ready", child.stdout.readline())
-                kwargs["stdout"].write(json.dumps({"result": ANSWER}))
+                kwargs["stdout"].write(json.dumps({"type": "result", "result": ANSWER}) + "\n")
             return unittest.mock.Mock(pid=None, returncode=0, communicate=exchange)
 
         key = workflow_state.repository_key(self.root)
         workflow_state.prepare_checkout(workflow_state.WORKFLOW_STATE, self.root)
         with patch.object(workflow_state, "checkout_key", return_value=key), \
                 patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner, "_claude_stream_communicate",
+                             side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)), \
                 patch.object(provider_runner, "subprocess", wraps=subprocess) as runner:
             runner.Popen.side_effect = launch
             for scoped in (False, True):
@@ -1059,13 +1061,16 @@ class DelegateCommandTests(WorkflowCase):
             with (patch.object(sys, "stdin", io.StringIO("\n".join(map(json.dumps, requests)))),
                   contextlib.redirect_stdout(io.StringIO())):
                 role_tools.serve(scope)
-            kwargs["stdout"].write(json.dumps({"result": ANSWER}))
+            payload = {"type": "result", "result": ANSWER} if role == "worker" else {"result": ANSWER}
+            kwargs["stdout"].write(json.dumps(payload) + "\n")
             return unittest.mock.Mock(pid=None, returncode=0)
 
         selected = dict(candidate("claude", "fixture", "high"), scope_required=True, fallbacks=[])
         for role, flags in (("worker", ["--write-path", "change.py"]), ("scout", [])):
             with (self.subTest(role=role), patch.object(config, "effective_config", return_value=self.config),
                   patch.object(workflow, "candidates", return_value=selected),
+                  patch.object(provider_runner, "_claude_stream_communicate",
+                               side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)),
                   patch.object(provider_runner, "subprocess", wraps=subprocess) as runner,
                   contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr):
                 runner.Popen.side_effect = launch
@@ -1272,14 +1277,17 @@ class DelegateCommandTests(WorkflowCase):
         scoped = candidate("freehand", "role-model", "high")
         self.config.workflow.worker.models.extend([candidate("codex", "worker-fallback", "high"), scoped])
         for category in ("authentication", "timeout", "provider-error", "unsupported", "invalid-report", "interrupted"):
-            failure = provider_runner.ProviderFailure("Worker failed", category, stage="execution")
+            message = provider_runner.timeout_error_message(60) if category == "timeout" else "Worker failed"
+            failure = provider_runner.ProviderFailure(message, category, stage="execution")
             with self.subTest(category=category), patch.object(workflow, "run", side_effect=failure) as run, \
-                 self.assertRaisesRegex(workflow.ProviderFailures, "reconcile files and task progress") as caught:
+                 self.assertRaisesRegex(workflow.ProviderFailures, r"(?i)reconcile files and task progress") as caught:
                 self.delegate("worker", "--managed")
             run.assert_called_once()
             self.assertTrue(gw._worktree_clean(self.root))
             self.assertIn(workflow.candidate_label(scoped), caught.exception.message)
             self.assertIn("--write-path PATH", caught.exception.message)
+            if category == "timeout":
+                self.assertIn(message, caught.exception.message)
             if category == "interrupted":
                 self.assertIn("interrupted by a signal", caught.exception.message)
 
@@ -1514,6 +1522,55 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual(run.call_args.args[0]["provider"], "codex")
         self.assertEqual(result["response"], ANSWER)
         self.assertIn("Ignoring --provider", result["warnings"][0])
+
+    def test_managed_worker_assignment_states_time_limit_and_report_unlike_native_or_scout(self):
+        """Every managed worker sees its limit and partial-report rules; native workers and scouts do not."""
+        from test_text_delivery import delivered_bytes
+        self.config.workflow.timeout_seconds = 1800
+        expected = ("Run time limit: 30 minutes. Before the limit ends, finish with a final "
+                    "report listing finished work, remaining work and checks not run.")
+        with routing_session("claude"), patch.object(workflow, "run", return_value=ANSWER) as run:
+            native = self.delegate("worker", "--native")
+            run.assert_not_called()
+            self.assertNotIn("Run time limit:", delivered_bytes(native["input"]).decode())
+            self.delegate("worker", "--managed")
+            self.assertIn(expected, run.call_args.args[3])
+            run.reset_mock()
+            self.delegate("worker", "--managed", "--write-path", "change.py")
+            self.assertIn(expected, run.call_args.args[3])
+            run.reset_mock()
+            self.delegate("scout", "--managed")
+            self.assertNotIn("Run time limit:", run.call_args.args[3])
+
+    def test_validate_and_worker_timeouts_name_setting_and_location(self):
+        """Timeout errors tell the coordinator how long ran, which setting to change and what stayed."""
+        self.config.workflow.timeout_seconds = 120
+        timeout = provider_runner.ProviderFailure(provider_runner.timeout_error_message(120), "timeout", stage="execution")
+        for label, extra in (
+                ("unscoped", []),
+                ("scoped", ["--write-path", "change.py"]),
+                ("prework_only", ["--model", "freehand:role-model:high", "--write-path", "change.py"])):
+            with self.subTest(label=label), patch.object(workflow, "run", side_effect=timeout), \
+                    self.assertRaises(workflow.ProviderFailures) as caught:
+                self.delegate("worker", "--managed", *extra)
+            message = caught.exception.message
+            for token in ("2 minutes", "workflow.timeout_seconds",
+                          "agent-box config > Workflow > Delegation", "kept in the checkout"):
+                self.assertIn(token, message)
+
+        self.config.workflow.auto_push = False
+        real_run = subprocess.run
+
+        def run_validate(command, *args, **kwargs):
+            if command == ["pytest"]:
+                raise subprocess.TimeoutExpired(command, 120)
+            return real_run(command, *args, **kwargs)
+
+        with patch.object(workflow.subprocess, "run", side_effect=run_validate), \
+                self.assertRaises(AgentBoxError) as caught:
+            self.run_workflow("validate", "1", "--", "pytest")
+        for token in ("2 minutes", "workflow.timeout_seconds", "agent-box config > Workflow > Delegation"):
+            self.assertIn(token, str(caught.exception))
 
     def test_inspect_exposes_the_root_native_wait_policy(self):
         """The coordinator can follow the global switch without passing it to delegates."""

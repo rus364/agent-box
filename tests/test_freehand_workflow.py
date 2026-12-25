@@ -282,7 +282,10 @@ args = sys.argv[1:]
 assert args[args.index("--model") + 1] == "first"
 assert set(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]) == {"scope"}
 assert args[args.index("--tools") + 1] == "" and "--bare" in args
-if sys.stdin.read().strip().endswith("write"):
+assert args[args.index("--input-format") + 1] == "stream-json"
+assert args[args.index("--output-format") + 1] == "stream-json"
+prompt = json.loads(sys.stdin.readline())["message"]["content"]
+if prompt.strip().endswith("write"):
     print(json.dumps(dict(type="result", is_error=True, terminal_reason="api_error", api_error_status=429,
                           num_turns=1, modelUsage={}, result="API Error: 429", usage=dict(
                               input_tokens=0, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0))))

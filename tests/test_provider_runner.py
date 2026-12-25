@@ -189,12 +189,14 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 codex_reply(kwargs["stdout"], "Report")
             else:
                 denial = dict(tool_name="mcp__scope__save_file", tool_input={"entry": "private"})
-                kwargs["stdout"].write(json.dumps(dict(result="Report", permission_denials=[denial])))
+                kwargs["stdout"].write(json.dumps(dict(type="result", result="Report", permission_denials=[denial])) + "\n")
             return unittest.mock.Mock(returncode=0)
 
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(config, "effective_config", return_value=config.Config()),
               patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(runner, "_claude_stream_communicate",
+                           side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)),
               patch.object(runner.subprocess, "Popen", side_effect=launch)):
             root = Path(tmp) / "repo"
             root.mkdir()
@@ -359,7 +361,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             elif provider == "claude":
                 denial = dict(tool_name="mcp__scope__save_file", tool_input=arguments)
                 stdout.write(json.dumps(dict(type="result", subtype="success", result=report,
-                                             permission_denials=[denial])))
+                                             permission_denials=[denial])) + "\n")
             elif provider == "mcode":
                 rows = events({"modelId": "fixture"}, report)
                 item = dict(id="write", type="tool_call",
@@ -388,6 +390,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
               patch.object(agy_launch, "managed", side_effect=managed),
               patch.object(mcode_launch, "managed", side_effect=managed),
               patch.object(runner, "_monitor_provider", wraps=runner._monitor_provider) as monitor,
+              patch.object(runner, "_claude_stream_communicate",
+                           side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)),
               patch.object(runner.subprocess, "Popen", side_effect=launch) as popen):
             root = Path(tmp) / "repo"
             root.mkdir()
@@ -607,11 +611,13 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             for name, value in settings.agents.proxy.environment().items():
                 self.assertEqual(kwargs['env'][name], value)
                 self.assertNotIn(value, command)
-            kwargs['stdout'].write(json.dumps({'result': 'Done'}))
+            kwargs['stdout'].write(json.dumps({'type': 'result', 'result': 'Done'}) + "\n")
             return unittest.mock.Mock(returncode=0)
 
         with (tempfile.TemporaryDirectory() as root,
               patch.object(config, 'effective_config', return_value=settings),
+              patch.object(provider_runner, '_claude_stream_communicate',
+                           side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)),
               patch.object(provider_runner.subprocess, 'Popen', side_effect=popen)):
             route = {'provider': 'claude', 'model': 'sonnet', 'effort': 'high'}
             self.assertEqual(provider_runner.run(route, 'worker', root, 'brief'), 'Done')
@@ -645,7 +651,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                         elif provider == "codex":
                             Path(command[command.index("-o") + 1]).write_text(report)
                         else:
-                            kwargs["stdout"].write(json.dumps({"result": report}))
+                            kwargs["stdout"].write(json.dumps({"type": "result", "result": report}) + "\n")
                             kwargs["stdout"].flush()
                         return unittest.mock.Mock(returncode=0)
                     def prepare(command, name, cli, cfg, directory, env, **kwargs):
@@ -661,6 +667,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                                                     "AGENT_BOX_NOTIFY_TOKEN": "bot", "AGENT_BOX_NOTIFY_CHAT_ID": "id",
                                                     "NODE_EXTRA_CA_CERTS": "./fixture/ca", "SSL_CERT_DIR": "trust:/etc/ssl",
                                                     "SSLKEYLOGFILE": "session.log"}, clear=True), \
+                            patch.object(r, "_claude_stream_communicate",
+                                         side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)), \
                             patch.object(r.subprocess, "Popen", side_effect=popen), \
                             patch.object(config, "effective_config", return_value=config.Config()), \
                             patch.object(external_launch, "check_route"), patch.object(external_launch, "check_model_effort"), \
@@ -1674,6 +1682,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
         report = "## Done\nEdited."
         with tempfile.TemporaryDirectory() as directory, \
              patch.dict(os.environ, {"CLAUDE_CODE_EFFORT_LEVEL": "high"}), \
+             patch.object(r, "_claude_stream_communicate",
+                          side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)), \
              patch.object(r.subprocess, "Popen", return_value=process) as popen, \
              patch.object(r, "parse_result", return_value=report):
             self.assertEqual(r.run(
@@ -1711,7 +1721,9 @@ class FailureDiagnosticsTests(unittest.TestCase):
             if timeout:
                 process.communicate.side_effect = self.r.subprocess.TimeoutExpired(command, 1)
             return process
-        with patch.object(self.r.subprocess, "Popen", side_effect=popen), \
+        with patch.object(self.r, "_claude_stream_communicate",
+                          side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)), \
+             patch.object(self.r.subprocess, "Popen", side_effect=popen), \
              patch.object(self.r.os, "killpg"):
             return self.r.run(route or self.route, role, self.root, "private prompt",
                               diagnostics=diagnostics, on_completed=on_completed, streams=streams)
@@ -2565,7 +2577,7 @@ print(json.dumps(dict(type="turn.completed")))
                   {"type": "item.completed", "item": {"type": "reasoning"}},
                   {"type": "turn.failed", "error": {"message": "unexpected status 429 Too Many Requests"}}]
         codex = b"\n".join(json.dumps(event).encode() for event in events)
-        claude = json.dumps({"is_error": True, "api_error_status": 503, "num_turns": 2}).encode()
+        claude = json.dumps({"type": "result", "is_error": True, "api_error_status": 503, "num_turns": 2}).encode()
         for provider, response, category in (("codex", codex, "quota"), ("claude", claude, "unavailable")):
             route = dict(self.route, provider=provider)
             with self.subTest(provider=provider):
@@ -2591,7 +2603,7 @@ print(json.dumps(dict(type="turn.completed")))
                                   ("API Error: 429 Too Many Requests", "quota"),
                                   ("API Error: 408 Request Timeout", "timeout")):
             with self.subTest(message=message):
-                response = json.dumps({"is_error": True, "num_turns": 2, "result": message}).encode()
+                response = json.dumps({"type": "result", "is_error": True, "num_turns": 2, "result": message}).encode()
                 reviewer = self.fail_response(response, code=1)
                 self.assertEqual((reviewer.category, reviewer.before_work), (category, False))
                 worker = self.fail_response(response, code=1, role="worker")
@@ -2679,8 +2691,11 @@ print(json.dumps(dict(type="turn.completed")))
         answer = "## Done\nEdited parser.\n\n## Evidence\n- tests passed\n\n## Limitations\nNone."
         for role in ("worker", "scout"):
             with self.subTest(role=role):
-                self.assertEqual(self.run_response(json.dumps({"result": answer, "usage": {"input_tokens": 3}}).encode(),
-                                                   role=role), answer)
+                envelope = ({"type": "result", "result": answer, "usage": {"input_tokens": 3}}
+                            if role == "worker" else {"result": answer, "usage": {"input_tokens": 3}})
+                with patch.object(self.r, "_claude_stream_communicate",
+                                  side_effect=lambda process, stdout, prompt, timeout: process.communicate(prompt, timeout=timeout)):
+                    self.assertEqual(self.run_response(json.dumps(envelope).encode() + b"\n", role=role), answer)
                 self.assertEqual(self.run_response(b"codex events", route={**self.route, "provider": "codex"},
                                                    result=answer.encode(), role=role), answer)
         self.assertFalse((self.state / "provider-failures").exists())
@@ -3007,3 +3022,361 @@ print(json.dumps(dict(result="Verdict: PASS")))
         self.assertIn(second.diagnostic["artifact"], public)
         self.assertNotIn("private-first", public)
         self.assertNotIn("private-second", public)
+
+
+class TimeoutNoticeTests(unittest.TestCase):
+    def test_timeout_notice_timing_and_formatting(self):
+        """Lead is ten minutes for long limits and one sixth for short limits."""
+        from agent_box import provider_runner as runner
+        for limit, lead, delay in (
+                (3600, 600, 3000),
+                (1800, 300, 1500),
+                (600, 100, 500),
+                (120, 20, 100),
+                (30, 5, 25),
+                (0.6, 0.1, 0.5)):
+            with self.subTest(limit=limit):
+                self.assertAlmostEqual(runner.timeout_notice_lead(limit), lead)
+                self.assertAlmostEqual(runner.timeout_notice_delay(limit), delay)
+        self.assertEqual(runner.format_limit(3600), "60 minutes")
+        self.assertEqual(runner.format_limit(60), "1 minute")
+        self.assertEqual(runner.format_limit(90), "90 seconds (1.5 minutes)")
+        self.assertEqual(runner.format_limit(30), "30 seconds")
+        self.assertEqual(runner.format_limit(1), "1 second")
+        self.assertIn("60 minutes", runner.worker_time_limit_note(3600))
+        self.assertIn("finished work, remaining work and checks not run", runner.worker_time_limit_note(3600))
+        worker_err = runner.timeout_error_message(3600, role="worker")
+        for token in ("60 minutes", "workflow.timeout_seconds",
+                      "agent-box config > Workflow > Delegation", "kept in the checkout"):
+            self.assertIn(token, worker_err)
+        self.assertNotIn("kept in the checkout", runner.timeout_error_message(3600, role="reviewer"))
+        notice = runner.worker_wrap_up_notice(600)
+        for token in ("10 minutes", "Stop starting new work", "Leave edited files consistent", "final report"):
+            self.assertIn(token, notice)
+
+    def test_timeout_notice_hook_formats_fire_once_and_never_fail(self):
+        """The isolated hook supports both output formats, warns once and never fails a tool call."""
+        import subprocess
+        import time
+        from agent_box import provider_runner as runner
+
+        script = Path(runner.__file__).resolve().parent / "timeout_notice.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            now = time.monotonic()
+            for fmt in ("post_tool_use", "pre_invocation"):
+                with self.subTest(fmt=fmt):
+                    state = Path(tmp) / f"notice-{fmt}.json"
+                    sent = Path(tmp) / f"notice-{fmt}.sent"
+                    state.write_text(json.dumps({"notice_at": now + 60, "deadline": now + 120, "sent_path": str(sent)}))
+                    argv = [sys.executable, "-B", "-I", "-S", "-X", "utf8", str(script), str(state), fmt]
+
+                    early = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+                    self.assertEqual((early.returncode, early.stderr), (0, ""))
+                    self.assertEqual(early.stdout, "{}\n" if fmt == "pre_invocation" else "")
+                    self.assertFalse(sent.exists())
+
+                    state.write_text(json.dumps({"notice_at": now - 1, "deadline": now + 300, "sent_path": str(sent)}))
+                    first = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+                    self.assertEqual((first.returncode, first.stderr), (0, ""))
+                    data = json.loads(first.stdout)
+                    if fmt == "post_tool_use":
+                        payload = data["hookSpecificOutput"]
+                        self.assertEqual(payload["hookEventName"], "PostToolUse")
+                        message = payload["additionalContext"]
+                    else:
+                        message = data["injectSteps"][0]["ephemeralMessage"]
+                    self.assertIn("Stop starting new work", message)
+                    self.assertIn("final report", message)
+                    self.assertTrue(sent.exists())
+
+                    second = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+                    self.assertEqual((second.returncode, second.stderr), (0, ""))
+                    self.assertEqual(second.stdout, "{}\n" if fmt == "pre_invocation" else "")
+
+            broken_state = Path(tmp) / "broken.json"
+            broken_state.write_text("{corrupt")
+            broken = subprocess.run([sys.executable, "-B", "-I", "-S", "-X", "utf8", str(script),
+                                     str(broken_state), "post_tool_use"], capture_output=True, text=True, timeout=5)
+            self.assertEqual((broken.returncode, broken.stdout, broken.stderr), (0, "", ""))
+            missing = subprocess.run([sys.executable, "-B", "-I", "-S", "-X", "utf8", str(script),
+                                      str(Path(tmp) / "missing.json"), "pre_invocation"],
+                                     capture_output=True, text=True, timeout=5)
+            self.assertEqual((missing.returncode, missing.stdout, missing.stderr), (0, "", ""))
+            bad_fmt = subprocess.run([sys.executable, "-B", "-I", "-S", "-X", "utf8", str(script),
+                                      str(broken_state), "unknown"], capture_output=True, text=True, timeout=5)
+            self.assertEqual((bad_fmt.returncode, bad_fmt.stdout, bad_fmt.stderr), (0, "", ""))
+
+    def test_codex_worker_command_trusts_only_its_hook_hash(self):
+        """Codex workers trust only their own frozen hook hash and never bypass hook trust globally."""
+        import contextlib
+        import hashlib
+        import shlex
+        import stat
+        import tomllib
+        import agent_box
+        from agent_box import config, provider_runner as runner
+
+        def launch(command, **kwargs):
+            hooks = [value for value in command if value.startswith("hooks.PostToolUse=")]
+            trust = [value for value in command if value.startswith("hooks.state=")]
+            self.assertNotIn("--dangerously-bypass-hook-trust", command)
+            if role == "worker":
+                self.assertEqual(command[-1], "-")
+                self.assertEqual((len(hooks), len(trust)), (1, 1))
+                hook_cmd = tomllib.loads(hooks[0])["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+                expected_payload = json.dumps(
+                    {"event_name": "post_tool_use",
+                     "hooks": [{"async": False, "command": hook_cmd, "timeout": 600, "type": "command"}]},
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                )
+                expected_hash = "sha256:" + hashlib.sha256(expected_payload.encode("utf-8")).hexdigest()
+                parsed_trust = tomllib.loads(trust[0])["hooks"]["state"]
+                self.assertEqual(parsed_trust, {
+                    "/<session-flags>/config.toml:post_tool_use:0:0": {"trusted_hash": expected_hash},
+                })
+                argv = shlex.split(hook_cmd)
+                self.assertEqual(argv[0], sys.executable)
+                self.assertIn("-I", argv)
+                self.assertIn("-S", argv)
+                self.assertEqual(argv[-1], "post_tool_use")
+                hook_script, state_path = Path(argv[-3]), Path(argv[-2])
+                self.assertEqual(hook_script.name, "timeout_notice.py")
+                self.assertTrue(hook_script.is_file())
+                if freeze:
+                    self.assertFalse(hook_script.is_relative_to(root.resolve()))
+                    self.assertEqual(stat.S_IMODE(hook_script.stat().st_mode), 0o400)
+                self.assertEqual(stat.S_IMODE(state_path.stat().st_mode), 0o600)
+                state = json.loads(state_path.read_text())
+                self.assertAlmostEqual(state["deadline"] - state["notice_at"], 50, places=2)
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text("Done")
+                codex_reply(kwargs["stdout"], "Done")
+            else:
+                self.assertEqual((hooks, trust), ([], []))
+                if "-o" in command:
+                    Path(command[command.index("-o") + 1]).write_text("Verdict: PASS")
+                codex_reply(kwargs["stdout"], "Verdict: PASS")
+            return unittest.mock.Mock(returncode=0, pid=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            fake_pkg = root / "agent_box"
+            fake_pkg.mkdir()
+            source_hook = Path(runner.__file__).resolve().parent / "timeout_notice.py"
+            (fake_pkg / "timeout_notice.py").write_bytes(source_hook.read_bytes())
+            with (patch.object(config, "effective_config", return_value=config.Config()),
+                  patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+                  patch.object(runner.subprocess, "Popen", side_effect=launch)):
+                for role, assignment, freeze in (("worker", None, True),
+                                                 ("worker", {"writes": ["a.txt"]}, False),
+                                                 ("scout", None, False),
+                                                 ("reviewer", None, False)):
+                    with (self.subTest(role=role, assignment=assignment),
+                          patch.object(agent_box, "__path__", [str(fake_pkg)]) if freeze else contextlib.nullcontext()):
+                        route = dict(provider="codex", model="fixture", effort="high",
+                                     **({"assignment": assignment} if assignment else {}))
+                        runner.run(route, role, root, "brief", timeout=300)
+
+    def test_profile_timeout_notice_hooks_for_minimax_and_antigravity(self):
+        """MiniMax and Antigravity write private-profile worker hooks only, with matching output formats."""
+        import shlex
+        import stat
+        import agent_box
+        from agent_box import paths, provider_runner as runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            fake_pkg = root / "agent_box"
+            fake_pkg.mkdir()
+            source_hook = Path(runner.__file__).resolve().parent / "timeout_notice.py"
+            (fake_pkg / "timeout_notice.py").write_bytes(source_hook.read_bytes())
+            private = Path(tmp) / "private"
+            profile = private / "profile"
+            profile.mkdir(parents=True)
+            paths.agy_config_dir(profile).mkdir(parents=True)
+
+            with patch.object(agent_box, "__path__", [str(fake_pkg)]):
+                self.assertIsNone(runner.write_time_notice_hook("mcode", "scout", profile, private, root))
+                self.assertFalse((profile / "hooks.json").exists())
+                self.assertIsNone(runner.write_time_notice_hook("agy", "reviewer", profile, private, root))
+                self.assertFalse(paths.agy_hooks_path(profile).exists())
+
+                mcode_state = runner.write_time_notice_hook("mcode", "worker", profile, private, root)
+                mcode_hooks = json.loads((profile / "hooks.json").read_text())
+                self.assertTrue(mcode_hooks["enabled"])
+                entry = mcode_hooks["hooks"]["PostToolUse"][0]
+                self.assertEqual(entry["matcher"], "*")
+                hook = entry["hooks"][0]
+                self.assertEqual((hook["type"], hook["timeout"]), ("command", 5))
+                argv = shlex.split(hook["command"])
+                self.assertEqual(argv[-2:], [str(mcode_state), "post_tool_use"])
+                self.assertFalse(Path(argv[-3]).is_relative_to(root.resolve()))
+                self.assertEqual(stat.S_IMODE(Path(argv[-3]).stat().st_mode), 0o400)
+
+                agy_state = runner.write_time_notice_hook("agy", "worker", profile, private, root)
+                agy_hooks = json.loads(paths.agy_hooks_path(profile).read_text())
+                self.assertTrue(agy_hooks["agent-box-time"]["enabled"])
+                agy_hook = agy_hooks["agent-box-time"]["PreInvocation"][0]
+                self.assertEqual(agy_hook["type"], "command")
+                self.assertEqual(shlex.split(agy_hook["command"])[-2:], [str(agy_state), "pre_invocation"])
+
+    def test_scope_notice_state_is_configured_only_for_non_hook_scoped_workers(self):
+        """Only scoped workers without a hook or stream-json notice get timeout_notice in scope.json."""
+        from agent_box import agy_launch, config, freehand_launch, mcode_launch, provider_runner as runner, role_tools
+        from test_agy_workflow import ROUTE, USAGE, events as agy_events
+        from test_mcode_workflow import events as mcode_events, stream as mcode_stream
+
+        seen = {}
+
+        def fake_managed(route, role, api_config, private, env, root, read_paths, **kwargs):
+            server, failed = role_tools.server(route, role, private, root, read_paths, config=api_config)
+            scope = json.loads(Path(server["args"][-1]).read_text())
+            notice_path = private / "timeout-notice.json"
+            seen[provider] = (scope.get("timeout_notice"), notice_path)
+            if provider == "mcode":
+                return [provider], env, private, {"modelId": "fixture"}, role_tools.names(role), failed
+            if provider == "agy":
+                return [provider], env, Path("/private/work"), ROUTE["model"], {t["name"] for t in role_tools.tools(role)}, failed
+            return [provider], env, private / "work", "fixture", {t["name"] for t in role_tools.tools(role)}, failed
+
+        def launch(command, **kwargs):
+            output = kwargs["stdout"]
+            notice_key, notice_path = seen[provider]
+            self.assertTrue(notice_path.is_file())
+            if provider == "mcode":
+                rows = mcode_events({"modelId": "fixture"}, "Done")
+                output.buffer.write(mcode_stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)]))
+            elif provider == "agy":
+                step = dict(step_type="agent_response", step_index=1, state="DONE")
+                result = dict(status="SUCCESS", response="Done", num_turns=1, usage=USAGE)
+                output.buffer.write(agy_events(steps=[step], result=result).read())
+            else:
+                private = notice_path.parent
+                session = private / "profile" / "sessions" / "sess1"
+                rows = [
+                    {"type": "session", "schema": 1, "resumed": False, "version": "0.1.6",
+                     "id": "sess1", "path": str(session)},
+                    {"type": "model_call", "turn": 1},
+                    {"type": "result", "session": str(session), "model": "fixture", "summary": "Done",
+                     "status": "done", "usage": {"input_tokens": 1, "output_tokens": 1, "cached_tokens": 0,
+                                                 "cache_write_tokens": 0, "model_calls": 1, "tool_calls": 0, "cost_usd": 0}},
+                ]
+                output.write("".join(json.dumps(row) + "\n" for row in rows))
+            return unittest.mock.Mock(returncode=0, pid=None)
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(agy_launch, "managed", side_effect=fake_managed),
+              patch.object(mcode_launch, "managed", side_effect=fake_managed),
+              patch.object(freehand_launch, "managed", side_effect=fake_managed),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for provider, model in (("mcode", "minimax/MiniMax-M3"), ("agy", ROUTE["model"]), ("freehand", "fixture")):
+                route = {"provider": provider, "model": model, "effort": "default", "assignment": {"writes": ["a.txt"]}}
+                runner.run(route, "worker", root, "brief", timeout=300)
+                notice_key, notice_path = seen[provider]
+                if provider == "freehand":
+                    self.assertEqual(notice_key, str(notice_path))
+                else:
+                    self.assertIsNone(notice_key)
+
+    def test_claude_worker_stream_json_timing_notice_and_timeout(self):
+        """Claude workers stream input/output, receive one wrap-up notice and close stdin after result."""
+        from agent_box import config, provider_runner as runner
+
+        for role in ("scout", "reviewer", "sync"):
+            cmd = runner.build_command({"provider": "claude", "model": "haiku", "effort": "high"},
+                                       role, Path("/tmp"), None)
+            self.assertEqual(cmd[cmd.index("--output-format") + 1], "json")
+            self.assertNotIn("--input-format", cmd)
+        worker_cmd = runner.build_command({"provider": "claude", "model": "haiku", "effort": "high"},
+                                          "worker", Path("/tmp"), None)
+        self.assertEqual(worker_cmd[worker_cmd.index("--input-format") + 1], "stream-json")
+        self.assertEqual(worker_cmd[worker_cmd.index("--output-format") + 1], "stream-json")
+        self.assertIn("--verbose", worker_cmd)
+
+        fast_script = (
+            "import json, sys\n"
+            "first = json.loads(sys.stdin.readline())\n"
+            "assert first == {'type': 'user', 'message': {'role': 'user', 'content': 'brief'}}\n"
+            "print(json.dumps({'type': 'assistant', 'message': {'content': 'working'}}), flush=True)\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'Finished early', "
+            "'usage': {'input_tokens': 7, 'output_tokens': 3}}), flush=True)\n"
+            "assert sys.stdin.readline() == ''\n"
+        )
+        noticed_script = (
+            "import json, select, sys\n"
+            "first = json.loads(sys.stdin.readline())\n"
+            "assert first['type'] == 'user'\n"
+            "second = json.loads(sys.stdin.readline())\n"
+            "text = second['message']['content']\n"
+            "assert 'Time limit notice:' in text and 'Stop starting new work' in text\n"
+            "assert not select.select([sys.stdin], [], [], 0.05)[0]\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'Wrapped up', "
+            "'usage': {'input_tokens': 11, 'output_tokens': 5}}), flush=True)\n"
+            "assert sys.stdin.readline() == ''\n"
+        )
+        ignore_script = (
+            "import json, sys, time\n"
+            "log = open(sys.argv[1], 'w', encoding='utf-8')\n"
+            "for _ in range(2):\n"
+            "    log.write(sys.stdin.readline()); log.flush()\n"
+            "time.sleep(30)\n"
+        )
+        large_script = (
+            "import json, sys\n"
+            "sys.stdin.readline()\n"
+            "for i in range(10):\n"
+            "    print(json.dumps({'type': 'assistant', 'text': 'x' * 300, 'i': i}), flush=True)\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'Large ok', "
+            "'usage': {'input_tokens': 19, 'output_tokens': 2}}), flush=True)\n"
+            "assert sys.stdin.readline() == ''\n"
+        )
+
+        popen = runner.subprocess.Popen
+        route = {"provider": "claude", "model": "haiku", "effort": "high"}
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state")):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            log_path = Path(tmp) / "received.jsonl"
+
+            for name, script, args, timeout, expected in (
+                    ("fast", fast_script, [], 10, ("Finished early", 7)),
+                    ("noticed", noticed_script, [], 3.0, ("Wrapped up", 11))):
+                with (self.subTest(name=name),
+                      patch.object(runner.subprocess, "Popen",
+                                   side_effect=lambda command, _s=script, _a=args, **kw: popen(
+                                       [sys.executable, "-c", _s, *_a], **kw))):
+                    diagnostics = {}
+                    report = runner.run(route, "worker", root, "brief", timeout=timeout, diagnostics=diagnostics)
+                    self.assertEqual(report, expected[0])
+                    self.assertEqual(diagnostics["usage"]["input_tokens"], expected[1])
+
+            with (patch.object(runner.subprocess, "Popen",
+                               side_effect=lambda command, **kw: popen(
+                                   [sys.executable, "-c", ignore_script, str(log_path)], **kw)),
+                  self.assertRaises(runner.ProviderFailure) as caught):
+                runner.run(route, "worker", root, "brief", timeout=1.2)
+            self.assertEqual(caught.exception.category, "timeout")
+            for token in ("1.2 seconds", "workflow.timeout_seconds",
+                          "agent-box config > Workflow > Delegation", "kept in the checkout"):
+                self.assertIn(token, str(caught.exception))
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("Time limit notice:", json.loads(lines[1])["message"]["content"])
+
+            with (patch.object(runner, "RESPONSE_LIMIT", 512),
+                  patch.object(runner.subprocess, "Popen",
+                               side_effect=lambda command, **kw: popen(
+                                   [sys.executable, "-c", large_script], **kw))):
+                diagnostics = {}
+                self.assertEqual(runner.run(route, "worker", root, "brief", timeout=10, diagnostics=diagnostics),
+                                 "Large ok")
+                self.assertEqual(diagnostics["usage"]["input_tokens"], 19)
+

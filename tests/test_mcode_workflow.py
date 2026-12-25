@@ -3898,7 +3898,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
                      protocol="openai-completions", providerSource="custom_provider", variant="thinking")
         version = "import sys\nif sys.argv[1:] == ['--version']: print('0.8.10'); sys.exit()\n"
         answer = "sys.stdout.buffer.write(" + repr(stream(events(model, "Verdict: PASS"))) + ")"
-        for name, script in (("claude", "open('change', 'w').write('done')\nprint('{\u0022result\u0022:\u0022Edited\u0022}')"),
+        for name, script in (("claude", "open('change', 'w').write('done')\nprint('{\"type\":\"result\",\"result\":\"Edited\"}')"),
                              ("mcode", version + answer)):
             exe = bin_dir / name
             exe.write_text("#!/usr/bin/env python3\n" + script)

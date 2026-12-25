@@ -8,7 +8,7 @@ from . import agy, paths
 from .atomicio import atomic_write_bytes, atomic_write_json, parse_shared_json
 from .atomicio import read_owned_file as _read_file
 from .errors import AgentBoxError
-from .provider_runner import ProviderFailure, role_binary
+from .provider_runner import ProviderFailure, role_binary, write_time_notice_hook
 from .workflow_state import open_directory
 
 
@@ -168,6 +168,7 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     agents = config_dir / "agents"
     agents.mkdir(mode=0o700, parents=True)
     atomic_write_json(paths.agy_mcp_path(profile), {"mcpServers": {"scope": server}}, 0o600)
+    write_time_notice_hook("agy", role, profile, private, root)
     tools = role_tools.tools(role)
     schemas = "\n".join(f'{tool["name"]}: {tool["description"]} {json.dumps(tool["inputSchema"], separators=(",", ":"))}'
                         for tool in tools)

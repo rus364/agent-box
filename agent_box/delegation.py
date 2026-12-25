@@ -77,11 +77,15 @@ def delegate_rules(role):
                    "unverified or blocked.")
 
 
-def delegate_prompt(role, task, brief, repository_instructions, language=""):
+def delegate_prompt(role, task, brief, repository_instructions, language="", *, timeout_seconds=None):
     """Both routes receive the role contract, project language, requirements and bounded scope."""
     named = f"Working language: {language}\n" if language and role == "worker" else ""
+    limit = ""
+    if role == "worker" and timeout_seconds is not None:
+        from .provider_runner import worker_time_limit_note
+        limit = worker_time_limit_note(timeout_seconds) + "\n"
     return (delegate_rules(role) + "\n" + behavior_instructions(role)
-            + f"\n\nTask {task.id}: {task.title}\n{named}"
+            + f"\n\nTask {task.id}: {task.title}\n{named}{limit}"
             + f"\n----- Task requirements -----\n{task.description}\n"
             + f"\n----- Assignment scope and supplemental notes -----\n{brief}\n"
             + "The assignment bounds your work; it does not replace the task requirements. "

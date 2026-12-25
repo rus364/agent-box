@@ -236,6 +236,9 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                         if not matched:
                             note_tool_issue(metadata, "operation_incomplete", name)
                             denial = True
+                elif step_type == "system_message" and "tool_name" not in step and "tool_info" not in step:
+                    # PreInvocation hooks inject informational steps without tool metadata.
+                    continue
                 else:
                     invalid("stream", "unrecognized Antigravity step")
             else:

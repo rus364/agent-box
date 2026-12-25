@@ -221,6 +221,19 @@ class AntigravityResultTests(unittest.TestCase):
                     agy_result.final_message(stream, 1, "", ROUTE["model"], "/private/work", set(), {})
                 self.assertEqual((failure.exception.category, failure.exception.before_work), (category, total == 0))
 
+    def test_system_message_steps_without_tool_metadata_are_ignored(self):
+        """PreInvocation hooks emit informational system_message steps; ones carrying tool fields still fail."""
+        system = dict(step_type="system_message", step_index=1, state="DONE", text_delta="notice")
+        answer = dict(step_type="agent_response", step_index=2, state="DONE")
+        stream = events(steps=[system, answer], result=dict(status="SUCCESS", response="done", num_turns=1))
+        self.assertEqual(agy_result.final_message(stream, 0, "", ROUTE["model"], "/private/work", set(), {}), b"done")
+        for extra in ({"tool_name": "call_mcp_tool"}, {"tool_info": {}}):
+            with self.subTest(extra=extra):
+                bad = events(steps=[dict(system, **extra), answer],
+                             result=dict(status="SUCCESS", response="done", num_turns=1))
+                with self.assertRaisesRegex(provider_runner.ProviderFailure, "unrecognized Antigravity step"):
+                    agy_result.final_message(bad, 0, "", ROUTE["model"], "/private/work", set(), {})
+
 
 FAKE_AGY = r'''
 import json, os, pathlib, stat, subprocess, sys, time
