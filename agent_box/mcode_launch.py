@@ -268,6 +268,7 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
         dict(tool_name=name, matcher=dict(kind="tool")) for name in DENIED_BUILTINS]), 0o600)
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config)
     server["enabled"] = True
+    server["timeout"] = role_tools.CLIENT_TOOL_TIMEOUT_SECONDS * 1000
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
     allowed = role_tools.names(role)
     command = [binary, "exec", "--model", target, "--advisor", "off", "--permission", "smart",

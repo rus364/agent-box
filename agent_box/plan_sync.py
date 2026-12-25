@@ -52,7 +52,8 @@ Report in English: IDs, saved/partial corrections, evidence, unresolved issues. 
 RULES = rules_text(tool=False)
 
 PENDING = ("RUNNING", "NATIVE", "ERROR", "BLOCKED")
-SYNC_EVIDENCE = ("outstanding_updates", "confirmed_updates", "unconfirmed_write", "tool_diagnostics", "provider_tool_issues")
+SYNC_EVIDENCE = ("outstanding_updates", "confirmed_updates", "unconfirmed_write", "tool_diagnostics",
+                 "provider_tool_issues", "warnings")
 # Count malformed markers too: a valid line must not hide a second attempted outcome.
 SYNC_LINE = re.compile(r"^[ \t>#*_`]*Sync[*_`]*[ \t]*:")
 

@@ -1250,9 +1250,13 @@ the coordinator's transport settings. Endpoint proxy overrides stay with
 the model process.
 
 Correct a tracker protocol hint in the same run. For example, supply a missing
-revision or verify the saved text before journaling. A failed tracker read
-still requires a successful retry. A write with an unresolved outcome blocks
-all later tracker writes in that run. Inspect
+revision or verify the saved text before journaling. A failed `get` or
+`comments` read still requires a successful retry and blocks writes until it
+succeeds. A failed `search` asks the agent to retry once and continue; if it
+remains unresolved, the finished sync is accepted with a warning in `warnings`
+naming the count of unresolved searches, since affected tasks may have been
+missed. A write with an unresolved outcome blocks all later tracker writes in
+that run. Inspect
 `tool_diagnostics` for scoped refusal codes and `provider_tool_issues` for
 provider-reported operations outside the assigned tool catalog, allowed
 operations that failed or were denied, and operations without a confirmed

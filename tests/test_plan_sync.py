@@ -3104,7 +3104,10 @@ sys.exit(fixture["exit_code"])
                 (["read", "pending-read"], {"result": "Sync: ERROR\nSync: UPDATED"}, False),
                 (["read", "pending-read"], {"result": "Sync: BLOCKED"}, False),
                 (["read", "pending-read", "pending"], {"result": "Sync: ERROR"}, False),
+                (["read", "pending-search"], {"result": "Sync: UNCHANGED"}, True),
+                (["read", "attempted", "verified", "pending-search"], {"result": "Sync: UPDATED"}, True),
                 (["pending-read"], json.loads(quota), False),
+                (["pending-search"], json.loads(quota), False),
                 (["read"], json.loads(quota), False),
                 (["read", "attempted"], json.loads(quota), False)):
             def launch(argv, **kwargs):
@@ -3112,7 +3115,8 @@ sys.exit(fixture["exit_code"])
                 cfg = json.loads(argv[argv.index("--mcp-config") + 1])
                 path = Path(cfg["mcpServers"]["scope"]["args"][-1])
                 self.assertEqual(json.loads(path.read_text())["assignment"], spec["assignment"])
-                markers = {"unverified": "journal-task", "pending-read": "pending-read-task"}
+                markers = {"unverified": "journal-task", "pending-read": "pending-read-task",
+                           "pending-search": "pending-search-task"}
                 for event in events:
                     (path.parent / markers.get(event, "tracker-" + event)).touch()
                 kwargs["stdout"].write(json.dumps(response))
@@ -3122,11 +3126,108 @@ sys.exit(fixture["exit_code"])
                     patch.object(config, "effective_config", return_value=self.config), \
                     patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
                 if accepted:
-                    self.assertEqual(provider_runner.run(spec, "sync", self.root, "brief"), response["result"])
+                    diagnostics = {}
+                    self.assertEqual(provider_runner.run(spec, "sync", self.root, "brief", diagnostics=diagnostics),
+                                     response["result"])
+                    if "pending-search" in events:
+                        self.assertEqual(len(diagnostics.get("warnings", [])), 1)
+                        self.assertIn("1 unresolved tracker search", diagnostics["warnings"][0])
+                    else:
+                        self.assertNotIn("warnings", diagnostics)
                 else:
                     with self.assertRaises(ProviderFailure) as error:
                         provider_runner.run(spec, "sync", self.root, "brief")
                     self.assertFalse(error.exception.before_work)
+
+    def test_unresolved_search_warns_and_persists_while_retry_clears_warning(self):
+        """A finished plan sync with unresolved searches must succeed with a persisted warning count."""
+        from agent_box import config
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
+        real_popen = subprocess.Popen
+        cases = (
+            ("UNCHANGED", ["tracker-read", "pending-search-a"], "1 unresolved tracker search"),
+            ("UPDATED", ["tracker-read", "tracker-attempted", "tracker-verified",
+                         "pending-search-a", "pending-search-b"], "2 unresolved tracker searches"),
+            ("UNCHANGED", ["tracker-read"], None),
+        )
+        for status, markers, expected_warning in cases:
+            def launch(argv, **kwargs):
+                if "--mcp-config" not in argv:
+                    return real_popen(argv, **kwargs)
+                cfg = json.loads(argv[argv.index("--mcp-config") + 1])
+                scope_path = Path(cfg["mcpServers"]["scope"]["args"][-1])
+                for marker in markers:
+                    (scope_path.parent / marker).touch()
+                kwargs["stdout"].write(json.dumps({"result": f"Checked.\nSync: {status}\n"}))
+                return Mock(returncode=0)
+
+            with self.subTest(status=status, markers=markers), \
+                    patch.object(config, "effective_config", return_value=self.config), \
+                    patch.object(provider_runner.subprocess, "Popen", side_effect=launch):
+                result = plan_sync.run(self.root, self.binding, self.adapter, self.config, self.task, managed=True)
+                saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual((result["status"], saved["status"]), (status, status))
+                if expected_warning:
+                    for record in (result, saved):
+                        self.assertEqual(len(record.get("warnings", [])), 1)
+                        self.assertIn(expected_warning, record["warnings"][0])
+                        self.assertIn("missed", record["warnings"][0])
+                else:
+                    self.assertNotIn("warnings", result)
+                    self.assertNotIn("warnings", saved)
+
+    def test_scoped_sync_configures_tracker_and_cli_timeouts(self):
+        """Managed CLIs must not cut off a 10-minute scoped tracker call before role_tools reports it."""
+        from agent_box import agy_launch, config, mcode_launch, role_tools
+        self.assertEqual(role_tools.TRACKER_CALL_TIMEOUT_SECONDS, 600)
+        self.assertGreater(role_tools.CLIENT_TOOL_TIMEOUT_SECONDS, role_tools.TRACKER_CALL_TIMEOUT_SECONDS)
+
+        seen = {}
+
+        def capture_launch(argv, **kwargs):
+            seen["argv"] = list(argv)
+            seen["env"] = dict(kwargs["env"])
+            if "-o" in argv:
+                Path(argv[argv.index("-o") + 1]).write_text("Sync: UNCHANGED\n")
+            else:
+                kwargs["stdout"].write(json.dumps({"result": "Sync: UNCHANGED"}))
+            return Mock(returncode=0)
+
+        with patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner.subprocess, "Popen", side_effect=capture_launch):
+            provider_runner.run(candidate("codex", "gpt-sync", "high"), "sync", self.root, "brief")
+        self.assertIn(f"mcp_servers.scope.tool_timeout_sec={role_tools.CLIENT_TOOL_TIMEOUT_SECONDS}", seen["argv"])
+
+        seen.clear()
+        with patch.object(config, "effective_config", return_value=self.config), \
+                patch.object(provider_runner.subprocess, "Popen", side_effect=capture_launch):
+            provider_runner.run(candidate("claude", "haiku", "default"), "sync", self.root, "brief")
+        self.assertEqual(seen["env"].get("MCP_TOOL_TIMEOUT"), str(role_tools.CLIENT_TOOL_TIMEOUT_SECONDS * 1000))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "mcode"
+            private.mkdir(mode=0o700)
+            profile = private / "profile"
+            profile.mkdir(mode=0o700)
+            with patch.object(mcode_launch, "role_environment", return_value=("mcode", profile, {})), \
+                    patch.object(mcode_launch, "builtin", return_value=("minimax/MiniMax-M2.5", {})):
+                mcode_launch.managed(candidate("mcode", "minimax/MiniMax-M2.5", "default"), "sync",
+                                     self.config, private, {}, self.root, ())
+            scope = json.loads((profile / "mcp.json").read_text())["mcpServers"]["scope"]
+            self.assertEqual(scope["timeout"], role_tools.CLIENT_TOOL_TIMEOUT_SECONDS * 1000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "agy"
+            private.mkdir(mode=0o700)
+            probe_cwd = private / "work"
+            probe_cwd.mkdir(mode=0o700)
+            with patch.object(agy_launch, "role_environment", return_value=("agy", {}, probe_cwd)), \
+                    patch.object(agy_launch, "_billing", return_value="gemini"):
+                agy_launch.managed(candidate("agy", "gemini-3-flash", "default"), "sync",
+                                   self.config, private, {}, self.root, (), redactions=set())
+            from agent_box import paths
+            scope = json.loads(paths.agy_mcp_path(private / paths.CONTAINER_AGY_ROOT.name).read_text())["mcpServers"]["scope"]
+            self.assertEqual(scope["timeoutSeconds"], role_tools.CLIENT_TOOL_TIMEOUT_SECONDS)
 
     def test_profile_and_runner_keep_tracker_access_separate_from_file_editing(self):
         self.assertLess(len(plan_sync.RULES.split()), 300)

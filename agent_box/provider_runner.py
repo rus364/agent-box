@@ -2196,6 +2196,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         "--skip-git-repo-check", "--disable", "shell_tool",
                         "--disable", "memories", "--disable", "view_image",
                         "-c", 'web_search="disabled"', "-c", "mcp_servers.scope.required=true",
+                        "-c", f"mcp_servers.scope.tool_timeout_sec={role_tools.CLIENT_TOOL_TIMEOUT_SECONDS}",
                         "-c", "mcp_servers.scope.command=" + toml_string(server["command"]),
                         "-c", "mcp_servers.scope.args=[" + ",".join(map(toml_string, server["args"])) + "]"]
                     # Exec cannot prompt. The server checks each operation
@@ -2205,6 +2206,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             command[-1:-1] = ["-c", f'mcp_servers.scope.tools.{tool["name"]}.approval_mode="approve"']
                 else:
                     command[command.index("--mcp-config") + 1] = json.dumps({"mcpServers": {"scope": server}})
+                    env["MCP_TOOL_TIMEOUT"] = str(role_tools.CLIENT_TOOL_TIMEOUT_SECONDS * 1000)
             if private_profile:
                 # An editable worker may rewrite its own parser during this run.
                 if mini:
@@ -2516,7 +2518,16 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         diagnostics["refused_commands"] = refused
                     if scoped and role != "sync" and (entries := metadata.get("tool_diagnostics")):
                         diagnostics["tool_diagnostics"] = entries
-                    if warnings := stream_warnings(metadata, include_tool_issues=role in ("worker", "scout") and not summary):
+                    warnings = stream_warnings(metadata, include_tool_issues=role in ("worker", "scout") and not summary)
+                    if scoped and role == "sync":
+                        unresolved_searches = sum(1 for _ in private.glob("pending-search-*"))
+                        if unresolved_searches:
+                            noun = "search" if unresolved_searches == 1 else "searches"
+                            warnings.append(
+                                f"Plan sync finished with {unresolved_searches} unresolved tracker {noun}; "
+                                "affected tasks may have been missed."
+                            )
+                    if warnings:
                         diagnostics["warnings"] = warnings
                 if reviewer:
                     # A format-only turn cannot establish that the original reviewer read the evidence.
@@ -2561,7 +2572,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         exc.category = "denied"
                 if scoped and role == "sync":
                     exc.sync_read_only = sync_read_only()
-                    if not exc.sync_read_only or (private / "tracker-read").exists() or any(private.glob("pending-read-*")):
+                    if (not exc.sync_read_only or (private / "tracker-read").exists()
+                            or any(private.glob("pending-read-*")) or any(private.glob("pending-search-*"))):
                         exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
