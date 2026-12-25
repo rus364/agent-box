@@ -49,9 +49,15 @@ def _failure(result, stderr, turns):
                 or re.match(r"--effort=\S+ is not supported for model ", detail)
                 or detail.startswith("invalid effort ")):
             return "unsupported", True
+    evidence = _reported_error(stderr)
+    code, status = evidence.get("error_code"), evidence.get("status")
+    if (type(code) is int and HTTP_STATUS_NAMES.get(code) == status and evidence.get("code_kind") == "http"
+            and evidence.get("short_error") == f"{status} (code {code}): {error}"
+            and (category := HTTP_REJECTIONS.get(code))):
+        # An exhausted subscription window has its own wording and can end a run at any turn.
+        return category, turns == 1
     if turns == 1 and (match := HTTP_ERROR.match(error)):
         code, status = int(match[1]), match[2]
-        evidence = _reported_error(stderr)
         if (HTTP_STATUS_NAMES.get(code) == status
                 and type(evidence.get("error_code")) is int and evidence["error_code"] == code
                 and evidence.get("code_kind") == "http" and evidence.get("status") == status
