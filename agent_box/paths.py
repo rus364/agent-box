@@ -356,6 +356,9 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
 
 
 CONTAINER_AGY_ROOT = HOST_HOME / ".gemini"
+#: Boxes created before profiles were mounted at their native paths. Nothing new mounts it, but a
+#: running box stays attachable, and must not block launches elsewhere, until it is stopped.
+RUNNING_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
 FREEHAND_HOME = HOST_HOME / ".freehand"
 AGY_USAGE_CACHE_DIR = XDG_CACHE_HOME / "agent-box/agy-usage"
 

@@ -4233,13 +4233,28 @@ def _workspace_mcode_file(mcode_state_root, profile, *names):
         return read_owned_file(directory, names[-1])
 
 
-def _check_workspace_mcode_login(directory, env, mcode_state_root):
+def _check_mcode_login(directory, env):
+    from . import mcode_account
+    from .atomicio import read_shared_file
+
+    raw, _ = read_shared_file(directory / "config.yaml")
+    if not mcode_account.billing_key(raw or b"", env):
+        mcode_account.login(directory, env, allow_expired=True)
+
+
+def _check_workspace_mcode_login(config, mcode_state_root):
     """Judge what the box will see: its own settings and region with the shared host ``auth/``."""
     from . import mcode, mcode_account, paths, runtime
+    from .launch_options import LaunchOptions
 
-    profile = paths.mcode_profile_name(directory)
-    if not profile:
-        raise AgentBoxError("The selected MiniMax directory is not a forwarded profile")
+    # A directory or key exported on the host reaches the box only when it is forwarded.
+    env = runtime.forwarded_user_values(config, os.environ) | config.box.env.set
+    selected = mcode.workspace_environment([], env, explicit=runtime.mcode_explicit_env(config, LaunchOptions()))
+    env |= selected
+    if mcode.PROFILE_DIR_ENV not in selected:
+        # A custom account directory is mounted at the same path.
+        return _check_mcode_login(Path(selected[mcode.DATA_ENV]), env)
+    profile = paths.mcode_profile_name(Path(selected[mcode.PROFILE_DIR_ENV]))
     if mcode_account.billing_key(_workspace_mcode_file(mcode_state_root, profile, "config.yaml") or b"", env):
         return
     if runtime._mcode_auth_source(profile)[0] is None:
@@ -4247,7 +4262,7 @@ def _check_workspace_mcode_login(directory, env, mcode_state_root):
     raw = _workspace_mcode_file(mcode_state_root, profile, "preferences", "mcode-region.json")
     if not env.get("MAVIS_REGION") and raw is not None and mcode._valid_region_preferences(raw):
         env = {**env, "MAVIS_REGION": json.loads(raw)["regions"]["prod"]}
-    mcode_account.login(directory, env, allow_expired=True)
+    mcode_account.login(paths.mcode_profile_home(profile), env, allow_expired=True)
 
 
 def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None):
@@ -4258,7 +4273,7 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
     ``workflow inspect`` report the same blockers quickly.
     """
     from . import agy, mcode_account, paths, runtime
-    from .atomicio import read_owned_file, read_shared_file
+    from .atomicio import read_owned_file
     from .external_launch import builtin_environment
     from .provider_runner import ProviderFailure, check_settings
 
@@ -4283,14 +4298,11 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
         if reason is None and not spec.get("api_provider"):
             if provider == "mcode":
                 try:
-                    env = mcode_account.configured_environment(config)
-                    directory = mcode_account.profile_directory(env)
                     if mcode_state_root is not None:
-                        _check_workspace_mcode_login(directory, env, mcode_state_root)
+                        _check_workspace_mcode_login(config, mcode_state_root)
                     else:
-                        raw, _ = read_shared_file(directory / "config.yaml")
-                        if not mcode_account.billing_key(raw or b"", env):
-                            mcode_account.login(directory, env, allow_expired=True)
+                        env = mcode_account.configured_environment(config)
+                        _check_mcode_login(mcode_account.profile_directory(env), env)
                 except mcode_account.MissingProfiles as exc:
                     reason = str(exc)
                     fix = ""

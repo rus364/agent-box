@@ -448,6 +448,22 @@ class HerdrTests(unittest.TestCase):
         for call in calls.call_args_list:
             self.assertFalse({"CONTAINER_HOST", "CONTAINER_CONNECTION"}.intersection(call.kwargs["env"]))
 
+    def test_a_running_box_with_the_earlier_minimax_mount_stays_attachable_and_blocks_nobody(self):
+        """An upgrade must not strand a live session or stop tracked launches in other projects."""
+        # The fixture's Desktop directory contains the default private root, unlike a real home.
+        private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", private))
+        source = private / ("a" * 64) / "mcode" / ("b" * 16)
+        source.mkdir(parents=True)
+        box = {"Mounts": [{"Type": "bind", "Source": str(source),
+                           "Destination": "/var/lib/agent-box/mcode", "RW": True}]}
+        runtime.protect_container_mounts(box)
+        inspected = subprocess.CompletedProcess([], 0, json.dumps([box]))
+        with (mock.patch.object(runtime, "managed_container_names", side_effect=(["old-box"], [])),
+              mock.patch.object(runtime.subprocess, "run", return_value=inspected),
+              runtime.private_host_state() as mounts):
+            self.assertEqual(mounts, box["Mounts"])
+
     def test_box_admission_protects_future_core_sockets_and_allows_sibling_projects(self):
         """A missing Core directory can appear under an already-admitted parent bind."""
         parent = self.root / "desktop runtime"

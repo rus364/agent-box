@@ -150,7 +150,8 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
     agy_root = paths.CONTAINER_AGY_ROOT
     managed_agy = any(Path(destination) == agy_root and (source is None or Path(source) != agy_root)
                       for destination, (source, _) in binds.items())
-    managed = {paths.CONTAINER_LAUNCH_ENV: "launch environment",
+    managed = {paths.RUNNING_MCODE_ROOT: "MiniMax profile",
+               paths.CONTAINER_LAUNCH_ENV: "launch environment",
                agy_root: "Antigravity CLI state"}
     managed_mcode_profiles = {}
     for destination, (source, _) in binds.items():

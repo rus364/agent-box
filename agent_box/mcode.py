@@ -43,8 +43,8 @@ def profile_unavailable_error(profile="default"):
     """Name the missing profile when a box was created before a named profile existed."""
     if profile == "default":
         return STATE_UNAVAILABLE
-    return (f"This box does not mount MiniMax profile {profile!r}. Save active sessions, run agent-box stop on the host, "
-            "and relaunch to recreate the box with current native profiles.")
+    return (f"This box does not mount MiniMax profile {profile!r}. Save active sessions, then on the host run "
+            f"agent-box stop and agent-box mcode --profile {profile} to create a box with it.")
 
 
 def profile_mount_error(profile="default", mountinfo=Path("/proc/self/mountinfo")):

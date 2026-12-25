@@ -699,6 +699,21 @@ class LoginForwardingTests(unittest.TestCase):
             issue, = workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root)
         self.assertEqual(issue["reason"], mcode.auth_unavailable_error("default"))
 
+        # A directory exported on the host stays there; the box still uses its default profile.
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        with mock.patch.dict(os.environ, {"MINIMAX_DATA_DIR": str(elsewhere)}):
+            self.assertEqual(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root), [])
+            # A forwarded one is mounted at the same path and is judged by its own settings.
+            config.box.env.forward = ["MINIMAX_DATA_DIR"]
+            self.assertTrue(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root))
+            (elsewhere / "config.yaml").write_text(keyed)
+            self.assertEqual(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root), [])
+            config.box.env.forward = []
+        config.box.env.set = {"MINIMAX_DATA_DIR": str(elsewhere)}
+        self.assertEqual(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root), [])
+        config.box.env.set = {}
+
         # Symlinked workspace preferences/ must not be trusted.
         sym_root = self.root / "ws-mcode-sym"
         (sym_root / "default").mkdir(parents=True)
