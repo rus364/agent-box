@@ -2717,7 +2717,8 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
     lines = [
         f"Final reviewer {failed_spec} could not run ({reason_text}). "
         f"{kept} and no attempt was spent{suffix}.",
-        "Ask the user how to proceed; do not choose a replacement model or approve for them. "
+        "Ask the user how to proceed, unless they already named a model for this case; "
+        "do not choose a replacement or approve for them. "
         "Continue other tasks meanwhile.",
         "Choices:",
         f"1. Rerun later: {rerun_cmd}",

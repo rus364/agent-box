@@ -991,7 +991,8 @@ come from the task's effective reviewer list (project and tier overrides
 included) without the unavailable final reviewer; unavailable alternatives
 appear with a short reason and no command, and the model that gave the first
 PASS is marked. The coordinator presents the choice and does not pick a
-replacement model or approve for the user. Interruption, invalid answers,
+replacement model or approve for the user. A model the user named in advance
+for this case counts as their choice. Interruption, invalid answers,
 findings, INCONCLUSIVE and an exhausted review budget do not open this choice.
 
 `--final-model` is valid only when final review is enabled and `stage=final`,
