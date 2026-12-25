@@ -241,8 +241,6 @@ class TelegramControlTests(unittest.TestCase):
         def request(_token, method, body, *, proxy, timeout):
             nonlocal polls
             self.assertEqual(proxy, self.one.proxy)
-            if method == "setMyCommands":
-                return {"result": True}
             if method == "getUpdates":
                 polls += 1
                 self.assertLessEqual(polls, 3)
@@ -259,6 +257,21 @@ class TelegramControlTests(unittest.TestCase):
         bot.request = request
         bot.poll()
 
+    def private_chat(self):
+        for entry in self.service.registrations.values():
+            entry.credentials = ("fake", str(entry.control_user))
+
+    def test_a_group_keeps_its_command_list(self):
+        """Commands picked from a group's list carry a bot name and mix with other bots' commands."""
+        def request(_token, method, body, **_kwargs):
+            self.assertEqual(method, "getUpdates")
+            if body["timeout"]:
+                self.service.stopped.set()
+            return {"result": []}
+
+        self.bot.request = request
+        self.bot.poll()
+
     def test_connecting_replaces_the_chat_command_list_exactly(self):
         """Telegram stores the list, so connecting must replace foreign and retired commands with the handled ones."""
         writes = []
@@ -272,10 +285,11 @@ class TelegramControlTests(unittest.TestCase):
                 self.service.stopped.set()
             return {"result": []}
 
+        self.private_chat()
         self.bot.request = request
         self.bot.poll()
         self.assertEqual(writes, [{
-            "scope": {"type": "chat", "chat_id": -101},
+            "scope": {"type": "chat", "chat_id": 202},
             "commands": [
                 {"command": "menu", "description": "Choose an agent-box session"},
                 {"command": "usage", "description": "Show remaining limits of all agents"},
@@ -295,6 +309,7 @@ class TelegramControlTests(unittest.TestCase):
             self.service.stopped.set()
             return {"result": []}
 
+        self.private_chat()
         self.bot.request = request
         self.bot.poll()
         self.assertEqual(writes, [])
@@ -315,6 +330,7 @@ class TelegramControlTests(unittest.TestCase):
                 self.service.stopped.set()
             return {"result": []}
 
+        self.private_chat()
         self.bot.request = request
         self.bot.poll()
         self.assertEqual(writes, 1)
@@ -340,7 +356,7 @@ class TelegramControlTests(unittest.TestCase):
             if polls == 1:
                 return {"result": []}
             if polls == 2:
-                return {"result": [self.update("/help")]}
+                return {"result": [self.update("/help", chat=202)]}
             if polls == 3:
                 return None
             if polls == 4:
@@ -348,6 +364,7 @@ class TelegramControlTests(unittest.TestCase):
             self.service.stopped.set()
             return {"result": []}
 
+        self.private_chat()
         self.bot.request = request
         with mock.patch.object(self.service.stopped, "wait", return_value=False):
             self.bot.poll()
@@ -360,7 +377,7 @@ class TelegramControlTests(unittest.TestCase):
         ])
         self.assertEqual(len(commands), 2)
         self.assertEqual(commands[0], commands[1])
-        self.assertEqual(commands[0]["scope"], {"type": "chat", "chat_id": -101})
+        self.assertEqual(commands[0]["scope"], {"type": "chat", "chat_id": 202})
 
     def test_changed_chat_identity_publishes_its_command_list_again(self):
         """A bot that starts serving another chat must replace that chat's list too."""
@@ -377,17 +394,18 @@ class TelegramControlTests(unittest.TestCase):
             if polls == 2:
                 with self.service.lock:
                     for entry in self.service.registrations.values():
-                        entry.credentials = ("fake", "-102")
+                        entry.credentials = ("fake", "203")
                         entry.control_user = 203
             elif polls == 4:
                 self.service.stopped.set()
             return {"result": []}
 
+        self.private_chat()
         self.bot.request = request
         self.bot.poll()
         self.assertEqual(writes, [
-            {"type": "chat", "chat_id": -101},
-            {"type": "chat", "chat_id": -102},
+            {"type": "chat", "chat_id": 202},
+            {"type": "chat", "chat_id": 203},
         ])
         self.assertEqual(polls, 4)
 
@@ -398,9 +416,6 @@ class TelegramControlTests(unittest.TestCase):
         offsets = []
 
         def request(_token, method, body, **_kwargs):
-            if method == "setMyCommands":
-                self.assertEqual(body["scope"], {"type": "chat", "chat_id": self.bot.chat})
-                return {"result": True}
             self.assertEqual(method, "getUpdates")
             offsets.append((body["offset"], body["timeout"]))
             if len(offsets) == 1:
@@ -426,20 +441,6 @@ class TelegramControlTests(unittest.TestCase):
             self.bot.poll()
         self.assertEqual(offsets, [(0, 0), (0, 4), (0, 0)])
         handle.assert_not_called()
-
-    def test_commands_from_a_group_list_carry_the_bot_name(self):
-        """Telegram appends the name when the owner picks a listed command in a group."""
-        with (mock.patch.object(self.bot, "show_usage") as usage, mock.patch.object(self.bot, "show_menu") as menu,
-              mock.patch.object(control, "paste_text") as paste):
-            for command, _ in self.bot.COMMANDS:
-                self.handle(f"/{command}@fixture_bot")
-            self.handle("/status@fixture_bot")
-        usage.assert_called_once()
-        menu.assert_called_once()
-        paste.assert_not_called()
-        texts = [body["text"] for body in self.requests("sendMessage")]
-        self.assertEqual(texts[0], control.HELP)
-        self.assertIn("Unknown command", texts[1])
 
     def test_commands_explain_the_missing_step_without_injecting_text(self):
         """Reserved commands must never be sent to the selected pane."""
@@ -704,8 +705,6 @@ class TelegramControlTests(unittest.TestCase):
         pending = []
 
         def request(token, method, body, **kwargs):
-            if method == "setMyCommands":
-                return {"result": True}
             if method != "getUpdates":
                 return self.api(token, method, body, **kwargs)
             if body["timeout"]:
@@ -773,8 +772,6 @@ class TelegramControlTests(unittest.TestCase):
         confirmations = []
 
         def request(token, method, body, **kwargs):
-            if method == "setMyCommands":
-                return {"result": True}
             if method != "getUpdates":
                 return self.api(token, method, body, **kwargs)
             if not self.service.registrations:
@@ -806,8 +803,6 @@ class TelegramControlTests(unittest.TestCase):
             pending = [old_command, old_callback]
 
             def request(_token, method, body, **_kwargs):
-                if method == "setMyCommands":
-                    return {"result": True}
                 if method == "sendPhoto":
                     return self.api(_token, method, body, **_kwargs)
                 if method == "answerCallbackQuery":
@@ -852,8 +847,6 @@ class TelegramControlTests(unittest.TestCase):
         pending.extend(self.update("/help", chat=-102) for _ in range(100))
 
         def request(_token, method, body, **_kwargs):
-            if method == "setMyCommands":
-                return {"result": True}
             self.assertEqual(method, "getUpdates")
             if body["timeout"]:
                 self.assertFalse(pending)
@@ -879,8 +872,6 @@ class TelegramControlTests(unittest.TestCase):
 
         def request(_token, method, body, **_kwargs):
             nonlocal failed_confirmation
-            if method == "setMyCommands":
-                return {"result": True}
             self.assertEqual(method, "getUpdates")
             if body["timeout"]:
                 batch = next(live)

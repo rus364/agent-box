@@ -773,8 +773,9 @@ class Bot:
                     elif initializing and not updates and not closing:
                         # A new prompt's buttons must not be discarded with the backlog.
                         self.connected = True
-                        # Closing can begin while getUpdates is in flight.
-                        publish = (bool(self.registrations_locked())
+                        # Closing can begin while getUpdates is in flight. A group's
+                        # list would send "/usage@bot_name" and mix with other bots.
+                        publish = (self.chat == self.user and bool(self.registrations_locked())
                                    and not self.service.stopped.is_set()
                                    and self.published_chat != self.chat)
                 if publish:
@@ -864,8 +865,6 @@ class Bot:
             return
         self.last_message_id = message_id
         command, _, arg = value.strip().partition(" ")
-        # A group's command list sends "/usage@bot_name".
-        command = command.partition("@")[0]
         if command == "/help" and not arg:
             self.say(HELP)
             return

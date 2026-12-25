@@ -155,9 +155,10 @@ relaunching to adopt the new transport and clear the old notification environmen
    control-enabled sessions to revoke their grants after turning control off
    or changing the IDs. Use one poller per bot token.
 
-When the bot connects, it replaces the command list for that chat with `/menu`,
-`/usage` and `/help`; other entries are removed. There is nothing to run.
-Without session control, agent-box leaves the list alone.
+When the bot connects in a private chat, it replaces the command list for that
+chat with `/menu`, `/usage` and `/help`; other entries are removed. There is
+nothing to run. In a group, or without session control, agent-box leaves the
+list alone.
 
 Send `/menu` or `/start`. The menu lists up to 20 sessions per page and marks
 the selected session with ✓. Use **‹** and **›** to page in place. Tap a session

@@ -2,10 +2,9 @@
 
 ## Unreleased
 
-- **The bot's command list updates itself.** When session control connects, the
-  bot sets its chat's list to `/menu`, `/usage` and `/help` and removes entries
-  left by other tools. `agent-box notify menu` is gone. Without session control,
-  agent-box leaves the list alone.
+- **The bot's command list updates itself.** When session control connects in a
+  private chat, the bot sets the list to `/menu`, `/usage` and `/help` and
+  removes entries left by other tools. `agent-box notify menu` is gone.
   [Telegram session control](docs/integrations/telegram.md#session-control)
 - A Telegram reply is sent even if the session draws the pasted text up to
   4 seconds late, for example on a busy computer.
