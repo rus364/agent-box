@@ -404,6 +404,10 @@ HISTORY_HELP = ("Use HEAD for the recorded commit, a full lowercase hex commit I
                 "of at least four digits in the allowed history. Omitted range ends default to HEAD.")
 PAGE_MAX_LINES = 2000
 PAGE_RANGE_HELP = f"Use start >= 1, limit 1..{PAGE_MAX_LINES}, and offset >= 0."
+# History searches on large boards can take several minutes; allow 10 minutes per
+# tracker call and give managed CLIs a small margin so our own diagnostic wins.
+TRACKER_CALL_TIMEOUT_SECONDS = 600
+CLIENT_TOOL_TIMEOUT_SECONDS = TRACKER_CALL_TIMEOUT_SECONDS + 30
 
 
 def read_only_call(name, arguments=None):
@@ -465,6 +469,7 @@ DIAGNOSTIC_MESSAGES = {
     "tracker_write_refused": "Tracker refused a write before dispatch",
     "tracker_description_conflict": "The update reply and reread did not confirm the submitted description",
     "tracker_read_failed": "Tracker read failed. Retry the same read before proceeding.",
+    "tracker_search_failed": "Tracker search failed. Retry this search once, then continue and list it under unresolved issues.",
     "source_encoding": "Cannot read source as UTF-8",
     "source_permission": "Cannot establish source access (permission denied)",
     "unreadable_navigation": "Review navigation evidence is missing, changed, or invalid",
@@ -923,9 +928,11 @@ def tracker(root, config, args, work_fds=()):
     pending = None
     if action in ("get", "comments", "search"):
         key = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()
-        pending = Path(config["failed"]).with_name("pending-read-" + key)
+        prefix = "pending-search-" if action == "search" else "pending-read-"
+        pending = Path(config["failed"]).with_name(prefix + key)
     try:
-        result = subprocess.run(cmd, cwd=root, env=env, input=data, encoding="utf-8", capture_output=True, timeout=90,
+        result = subprocess.run(cmd, cwd=root, env=env, input=data, encoding="utf-8", capture_output=True,
+                                timeout=TRACKER_CALL_TIMEOUT_SECONDS,
                                 pass_fds=work_fds if action in ("comment", "update") else ())
         if result.returncode:
             if isinstance(result.stderr, str):
@@ -982,10 +989,12 @@ def tracker(root, config, args, work_fds=()):
         if pending is None:
             raise
         # MiniMax permanently fails a turn on an MCP tool error. Return a
-        # diagnostic as data, and require this read to succeed before acceptance.
+        # diagnostic as data; failed get/comments still require retry, while a
+        # failed search becomes a warning if it remains unresolved.
         pending.touch()
-        diagnostic("tracker_read_failed")
-        return DIAGNOSTIC_MESSAGES["tracker_read_failed"]
+        code = "tracker_search_failed" if action == "search" else "tracker_read_failed"
+        diagnostic(code)
+        return DIAGNOSTIC_MESSAGES[code]
     if pending is not None:
         def clear_transient(path):
             # Nonempty records require an explicit choice even if a title

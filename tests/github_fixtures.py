@@ -6,6 +6,8 @@ does not know is an AssertionError, so a new call is visible.
 """
 import copy
 import re
+import threading
+from urllib.parse import parse_qs, urlsplit
 
 from agent_box.repo_binding import Binding
 from agent_box.tracker.github import GitHubAdapter
@@ -49,12 +51,17 @@ class FakeGitHub:
     web_host = "github.com"
     url = "https://api.github.com"
 
-    def __init__(self, issues=(), projects=None, drafts=0, pulls=0, page=50, list_page=None, login="octocat"):
+    def __init__(self, issues=(), projects=None, drafts=0, pulls=0, page=50, list_page=None, login="octocat",
+                 repo_id=101, canonical_repo=None, rest_pulls=()):
         self.projects = projects or {2: project()}
         self.list_page = list_page
         self.issues = {(raw["repo"], raw["number"]): raw for raw in copy.deepcopy(list(issues))}
         self.drafts, self.pulls, self.page, self.login = drafts, pulls, page, login
+        self.repo_id, self.canonical_repo = repo_id, canonical_repo
+        self.rest_pulls = list(rest_pulls)
+        self._lock = threading.Lock()
         self.operations = []
+        self.rest_requests = []
 
     def ref(self, value):
         repo, number = (REPO, value) if isinstance(value, int) else value
@@ -99,7 +106,8 @@ class FakeGitHub:
     def graphql(self, query, variables=None, **options):
         operation = re.match(r"\s*(?:query|mutation)\s+(\w+)", query)[1]
         variables = variables or {}
-        self.operations.append((operation, variables))
+        with self._lock:
+            self.operations.append((operation, variables))
         handler = getattr(self, "op_" + operation, None)
         if handler is None and operation.startswith("Issue") and operation != "Issue":
             name = operation[5].lower() + operation[6:]
@@ -159,6 +167,65 @@ class FakeGitHub:
             raise APIError(200, f"Issue: Could not resolve to an Issue with the number of {number}.", kind="NOT_FOUND")
         return {"repository": {"issue": self.render(raw)}}
 
+    def op_RepositoryId(self, owner, name):
+        canonical = self.canonical_repo or f"{owner}/{name}"
+        target_repo = canonical.casefold()
+        issue_count = sum(1 for raw in self.issues.values() if raw["repo"].casefold() == target_repo)
+        pr_count = len(self.rest_pulls) + self.pulls
+        return {"repository": {"id": f"R-{canonical}", "databaseId": self.repo_id, "nameWithOwner": canonical,
+                               "issues": {"totalCount": issue_count},
+                               "pullRequests": {"totalCount": pr_count}}}
+
+    def op_BoardIssueIds(self, project, query, after):
+        page = self.op_Items(project, query, after)
+        items = page["node"]["items"]
+        light = []
+        for node in items["nodes"]:
+            if node["type"] == "ISSUE":
+                content = node["content"]
+                light.append({"type": "ISSUE", "content": {
+                    "__typename": "Issue", "id": content["id"], "number": content["number"],
+                    "repository": content["repository"],
+                }})
+            else:
+                light.append(node)
+        items["nodes"] = light
+        return page
+
+    def op_IssuesByIds(self, ids):
+        by_id = {f"N-{raw['repo']}-{raw['number']}": raw for raw in self.issues.values()}
+        return {"nodes": [
+            {"__typename": "Issue", **{k: v for k, v in self.render(by_id[ident]).items() if k != "body"}}
+            if ident in by_id else None
+            for ident in ids
+        ]}
+
+    def request(self, method, url, body=None, *, write=False):
+        parts = urlsplit(url)
+        query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
+        with self._lock:
+            self.rest_requests.append((method, parts.path, query))
+        prefix = urlsplit(self.url).path.rstrip("/")
+        assert method == "GET" and parts.path == f"{prefix}/repositories/{self.repo_id}/issues", (method, url)
+        target_repo = (self.canonical_repo or REPO).casefold()
+        rows = [{"number": raw["number"], "node_id": f"N-{raw['repo']}-{raw['number']}",
+                 "title": raw["title"], "body": raw["body"]}
+                for raw in self.issues.values() if raw["repo"].casefold() == target_repo]
+        rows.extend({"number": 9000 + index, "node_id": f"PR-{index}",
+                     "title": pr.get("title", f"PR {index}"), "body": pr.get("body", ""),
+                     "pull_request": {"url": f"https://api.github.com/repos/{REPO}/pulls/{9000 + index}"}}
+                    for index, pr in enumerate(self.rest_pulls, 1))
+        rows.extend({"number": 8000 + index, "node_id": f"PR-auto-{index}",
+                     "title": f"Pull {index}", "body": "",
+                     "pull_request": {"url": f"https://api.github.com/repos/{REPO}/pulls/{8000 + index}"}}
+                    for index in range(1, self.pulls + 1))
+        if query.get("sort") == "created":
+            rows.sort(key=lambda row: row["number"], reverse=query.get("direction") == "desc")
+        per_page = int(query.get("per_page", 100))
+        page = int(query.get("page", 1))
+        start = (page - 1) * per_page
+        return rows[start:start + per_page]
+
     def op_Items(self, project, query, after):
         number = next(n for n, p in self.projects.items() if p["id"] == project)
         nodes = [{"type": "DRAFT_ISSUE", "content": {"__typename": "DraftIssue"}} for _ in range(self.drafts)]
@@ -207,8 +274,9 @@ class WritableGitHub(FakeGitHub):
                 self.fail.remove(operation[2])
                 from agent_box.tracker.github_api import APIError
                 raise APIError(502, "Bad Gateway", write=True)
-            self.writes.append(operation[2])
-            self.operations.append((operation[2], variables))
+            with self._lock:
+                self.writes.append(operation[2])
+                self.operations.append((operation[2], variables))
             return getattr(self, "op_" + operation[2])(**variables["input"])
         if operation[2] == "Issue":
             # Each read brings a lagging write one step closer to visible.

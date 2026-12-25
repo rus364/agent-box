@@ -238,6 +238,7 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
 
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config)
     server.pop("type")
+    server["timeoutSeconds"] = role_tools.CLIENT_TOOL_TIMEOUT_SECONDS
     agents = config_dir / "agents"
     agents.mkdir(mode=0o700)
     atomic_write_json(paths.agy_mcp_path(profile), {"mcpServers": {"scope": server}}, 0o600)

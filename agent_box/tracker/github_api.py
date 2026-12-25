@@ -7,16 +7,23 @@ on, and what a provider error names when it is reported.
 """
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, wait
+import gzip
 import http.client
 import json
 import re
+import threading
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+import zlib
 
 from .core import TrackerError
 
 DEFAULT_API = "https://api.github.com"
+REST_ISSUES_PAGE_SIZE = 100
+NODES_BATCH_SIZE = 50
+SEARCH_CONCURRENCY = 4
 
 REF = "number repository { nameWithOwner }"
 ITEM = """id updatedAt project { id }
@@ -40,8 +47,10 @@ def connection(name):
 
 
 ISSUE_EVIDENCE = "id number title body state stateReason url updatedAt repository { nameWithOwner }"
-ISSUE = (ISSUE_EVIDENCE + f" parent {{ {REF} }} duplicateOf {{ {REF} }} "
-         + " ".join(connection(name).replace(", after: $after", "") for name in CONNECTIONS))
+ISSUE_RELATIONS = (f" parent {{ {REF} }} duplicateOf {{ {REF} }} "
+                   + " ".join(connection(name).replace(", after: $after", "") for name in CONNECTIONS))
+ISSUE = ISSUE_EVIDENCE + ISSUE_RELATIONS
+ISSUE_WITHOUT_BODY = "id number title state stateReason url updatedAt repository { nameWithOwner }" + ISSUE_RELATIONS
 PROJECT = """
 id number title url closed
 owner { ... on User { login } ... on Organization { login } }
@@ -53,10 +62,10 @@ workflows(first: 50) { nodes { name enabled } }
 """
 
 
-def items_query(operation, fields):
-    """Title resolution only needs board membership and identity; full search also returns task details."""
+def items_query(operation, fields, *, page_size=50):
+    """Title resolution and board order need only light identity fields; full search also returns task details."""
     return f"""query {operation}($project: ID!, $query: String, $after: String) {{
-  node(id: $project) {{ ... on ProjectV2 {{ items(first: 50, after: $after, query: $query) {{
+  node(id: $project) {{ ... on ProjectV2 {{ items(first: {page_size}, after: $after, query: $query) {{
     pageInfo {{ hasNextPage endCursor }}
     nodes {{ type content {{ __typename ... on Issue {{ {fields} }} }} }}
   }} }} }}
@@ -104,12 +113,23 @@ QUERIES = {
   }} }} }}
 }}""",
     "Items": items_query("Items", ISSUE),
+    "BoardIssueIds": items_query("BoardIssueIds", "id " + REF, page_size=100),
+    "IssuesByIds": f"""query IssuesByIds($ids: [ID!]!) {{
+  nodes(ids: $ids) {{ __typename ... on Issue {{ {ISSUE_WITHOUT_BODY} }} }}
+}}""",
     "ContextTitles": items_query("ContextTitles", REF + " title url"),
     **{"Issue" + name[0].upper() + name[1:]:
        f"query Issue{name[0].upper() + name[1:]}($id: ID!, $after: String) {{ node(id: $id) {{ ... on Issue {{ {connection(name)} }} }} }}"
        for name in CONNECTIONS},
     "Repository": """query Repository($owner: String!, $name: String!, $label: String!) {
   repository(owner: $owner, name: $name) { id label(name: $label) { id name } }
+}""",
+    "RepositoryId": """query RepositoryId($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    id databaseId nameWithOwner
+    issues { totalCount }
+    pullRequests { totalCount }
+  }
 }""",
     **{name: f"mutation {name}($input: {kind}Input!) {{ {field}(input: $input) {{ {result} }} }}"
        for name, kind, field, result in (
@@ -201,6 +221,23 @@ def endpoints(server):
     return base, base[:-len("/v3")] + "/graphql", parts.hostname
 
 
+def _header(headers, name):
+    if not headers:
+        return None
+    if hasattr(headers, "get_all"):
+        values = headers.get_all(name)
+        return ", ".join(values) if values else None
+    for key, value in headers.items():
+        if key.casefold() == name.casefold():
+            return value
+    return None
+
+
+def _is_gzip(headers):
+    encoding = _header(headers, "Content-Encoding")
+    return bool(encoding and any(part.strip().casefold() in ("gzip", "x-gzip") for part in encoding.split(",")))
+
+
 class GitHubClient:
     def __init__(self, url, token, timeout=30, opener=None):
         self.url, self.graphql_url, self.web_host = endpoints(url)
@@ -209,7 +246,8 @@ class GitHubClient:
         self.opener = opener or urllib.request.build_opener(NoRedirect()).open
 
     def request(self, method, url, body=None, *, write=False):
-        headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + self.token,
+        headers = {"Accept": "application/vnd.github+json", "Accept-Encoding": "gzip",
+                   "Authorization": "Bearer " + self.token,
                    "User-Agent": "agent-box-tracker/1", "X-GitHub-Api-Version": "2022-11-28"}
         data = None
         if body is not None:
@@ -220,10 +258,14 @@ class GitHubClient:
             with self.opener(request, timeout=self.timeout) as response:
                 payload = response.read()
                 status = getattr(response, "status", 200)
+                response_headers = getattr(response, "headers", None)
         except urllib.error.HTTPError as exc:
             try:
-                raw = exc.read().decode("utf-8", "replace")
-            except (OSError, http.client.HTTPException):
+                raw_bytes = exc.read()
+                if _is_gzip(exc.headers) and raw_bytes:
+                    raw_bytes = gzip.decompress(raw_bytes)
+                raw = raw_bytes.decode("utf-8", "replace")
+            except (OSError, EOFError, zlib.error, http.client.HTTPException):
                 raw = ""
             finally:
                 exc.close()
@@ -233,13 +275,19 @@ class GitHubClient:
                 problem = {}
             detail = (problem.get("message") if isinstance(problem, dict) else None) or exc.reason
             limited = exc.code == 429 or exc.code == 403 and (
-                exc.headers.get("x-ratelimit-remaining") == "0" or exc.headers.get("retry-after") is not None
+                _header(exc.headers, "x-ratelimit-remaining") == "0"
+                or _header(exc.headers, "retry-after") is not None
                 or "rate limit" in str(detail).lower())
             raise APIError(exc.code, self.redact(detail), write=write, rate_limited=limited) from None
         except (OSError, http.client.HTTPException) as exc:
             raise APIError(0, f"request failed: {self.redact(exc)}", write=write) from None
         if not payload and status in (204, 205):
             return None
+        if _is_gzip(response_headers):
+            try:
+                payload = gzip.decompress(payload)
+            except (OSError, EOFError, zlib.error):
+                raise APIError(status, "invalid JSON response", write=write) from None
         try:
             return json.loads(payload.decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError):
@@ -266,9 +314,16 @@ class GitHubClient:
                              kind=kind, rate_limited=kind == "RATE_LIMITED")
             data = reply.get("data")
             if partial_error is None or not isinstance(data, dict) or not (
-                    (data.get("repository") or {}).get("issue") or data.get("node")):
+                    (data.get("repository") or {}).get("issue") or data.get("node")
+                    or isinstance(data.get("nodes"), list)):
                 raise error
-            partial_error(error)
+            for item in errors:
+                if isinstance(item, dict):
+                    item_kind = item.get("type")
+                    partial_error(APIError(200, f"{name}: {self.redact(item.get('message') or 'request refused')}",
+                                           kind=item_kind, rate_limited=item_kind == "RATE_LIMITED"))
+                else:
+                    partial_error(error)
         if not isinstance(reply, dict) or not isinstance(reply.get("data"), dict):
             raise APIError(200, "GraphQL reply carries no data", write=write)
         return reply["data"]
@@ -398,10 +453,12 @@ def project_record(raw):
                           for node in (raw.get("workflows") or {}).get("nodes") or []]}
 
 
-def pages(client, operation, variables, path, what):
+def pages(client, operation, variables, path, what, *, cancelled=None):
     """Every node of a paginated connection found at ``path`` in each reply."""
     after, nodes = None, []
     for _ in range(10000):
+        if cancelled is not None and cancelled.is_set():
+            return nodes
         data = client.graphql(QUERIES[operation], {**variables, "after": after})
         connection = data
         for key in path:
@@ -453,6 +510,164 @@ def project_issues(client, project_node, query=""):
     nodes = pages(client, "Items", {"project": project_node, "query": query or None}, ("node", "items"), "project items")
     return [issue_record(client, node["content"]) for node in nodes
             if node.get("type") == "ISSUE" and (node.get("content") or {}).get("__typename") == "Issue"]
+
+
+def repository_id(client, repository):
+    """Numeric repository ID, canonical name and total item count; GraphQL follows renames without REST redirects."""
+    owner, name = repository.split("/", 1)
+    found = client.graphql(QUERIES["RepositoryId"], {"owner": owner, "name": name})["repository"]
+    if not found:
+        raise APIError(404, f"repository {repository} not found", kind="NOT_FOUND")
+    database_id = found.get("databaseId")
+    canonical = found.get("nameWithOwner")
+    if type(database_id) is not int or database_id <= 0 or not isinstance(canonical, str) or not canonical:
+        raise APIError(200, f"repository {repository} returned no numeric ID")
+    issues_count = (found.get("issues") or {}).get("totalCount")
+    prs_count = (found.get("pullRequests") or {}).get("totalCount")
+    total_items = (issues_count if type(issues_count) is int and issues_count >= 0 else 0) + (
+        prs_count if type(prs_count) is int and prs_count >= 0 else 0)
+    return {"id": found["id"], "database_id": database_id, "name": canonical, "total_items": total_items}
+
+
+def _cancel_all(cancelled, pending):
+    cancelled.set()
+    for future in pending:
+        future.cancel()
+
+
+def _run_or_cancel(cancelled, fn, /, *args, **kwargs):
+    if cancelled.is_set():
+        return None
+    try:
+        return fn(*args, **kwargs)
+    except BaseException:
+        cancelled.set()
+        raise
+
+
+def _wait_step(pending, cancelled):
+    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+    for future in done:
+        if future.exception() is not None:
+            _cancel_all(cancelled, pending)
+            future.result()
+    ready = []
+    for future in done:
+        tag = pending.pop(future)
+        if not cancelled.is_set():
+            ready.append((tag, future.result()))
+    return ready
+
+
+def _rest_issues_page(client, database_id, page, per_page):
+    params = urlencode({"state": "all", "per_page": per_page, "sort": "created",
+                        "direction": "asc", "page": page})
+    rows = client.request("GET", f"{client.url}/repositories/{database_id}/issues?{params}")
+    if not isinstance(rows, list):
+        raise APIError(200, "invalid repository issues response")
+    return rows
+
+
+def scan_issues_and_board(client, database_id, total_items, project_node, needle, *, executor):
+    """Scan gzip-compressed REST issue pages concurrently with board IDs; follow full overflow pages."""
+    per_page = REST_ISSUES_PAGE_SIZE
+    planned = min(max(1, (total_items + per_page - 1) // per_page), 10000)
+    cancelled = threading.Event()
+    pending = {
+        executor.submit(_run_or_cancel, cancelled, board_issue_ids, client, project_node, cancelled=cancelled):
+            ("board", None),
+    }
+    for page in range(1, planned + 1):
+        pending[executor.submit(_run_or_cancel, cancelled, _rest_issues_page,
+                                client, database_id, page, per_page)] = ("page", page)
+    last_page = planned
+    pages_by_num = {}
+    board_entries = []
+    while pending:
+        for (kind, key), result in _wait_step(pending, cancelled):
+            if kind == "board":
+                board_entries = result
+            else:
+                pages_by_num[key] = result
+                if key == last_page and len(result) >= per_page:
+                    next_page = last_page + 1
+                    if next_page > 10000:
+                        _cancel_all(cancelled, pending)
+                        raise APIError(200, "pagination of repository issues did not converge")
+                    last_page = next_page
+                    pending[executor.submit(_run_or_cancel, cancelled, _rest_issues_page,
+                                            client, database_id, next_page, per_page)] = ("page", next_page)
+    seen = set()
+    matched = {}
+    for page in range(1, last_page + 1):
+        for row in pages_by_num[page]:
+            if not isinstance(row, dict):
+                raise APIError(200, "invalid repository issues response")
+            if row.get("pull_request") is not None:
+                continue
+            number = row.get("number")
+            if type(number) is not int:
+                raise APIError(200, "invalid repository issues response")
+            if number in seen:
+                continue
+            seen.add(number)
+            title = row.get("title") or ""
+            body = row.get("body") or ""
+            if needle in title.casefold() or needle in body.casefold():
+                node_id = row.get("node_id")
+                if not isinstance(node_id, str) or not node_id:
+                    raise APIError(200, "invalid repository issues response")
+                matched[node_id] = body
+    return matched, board_entries
+
+
+def board_issue_ids(client, project_node, *, cancelled=None):
+    """Board item order and issue IDs without descriptions or field values."""
+    nodes = pages(client, "BoardIssueIds", {"project": project_node, "query": None},
+                  ("node", "items"), "project items", cancelled=cancelled)
+    result = []
+    for node in nodes:
+        content = node.get("content") or {}
+        if node.get("type") == "ISSUE" and content.get("__typename") == "Issue":
+            result.append((content["id"], content["repository"]["nameWithOwner"]))
+    return result
+
+
+def _hydrate_batch(client, batch, bodies, cancelled):
+    errors = []
+    data = client.graphql(QUERIES["IssuesByIds"], {"ids": batch}, partial_error=errors.append)
+    for error in errors:
+        if error.kind != "NOT_FOUND":
+            raise error
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        raise APIError(200, "IssuesByIds: GraphQL reply carries no nodes")
+    records = []
+    for node in nodes:
+        if isinstance(node, dict) and node.get("__typename") == "Issue":
+            if cancelled.is_set():
+                return []
+            record = issue_record(client, node)
+            record["body"] = bodies.get(record["id"], "")
+            records.append(record)
+    return records
+
+
+def issues_by_ids(client, node_ids, bodies, *, executor):
+    """Hydrate matched issue nodes without bodies in GraphQL batches, attaching REST bodies and skipping deleted nodes."""
+    batches = [node_ids[start:start + NODES_BATCH_SIZE] for start in range(0, len(node_ids), NODES_BATCH_SIZE)]
+    if not batches:
+        return []
+    cancelled = threading.Event()
+    if len(batches) == 1:
+        return _hydrate_batch(client, batches[0], bodies, cancelled)
+    pending = {executor.submit(_run_or_cancel, cancelled, _hydrate_batch, client, batch, bodies, cancelled): index
+               for index, batch in enumerate(batches)}
+    results = {}
+    while pending:
+        for index, result in _wait_step(pending, cancelled):
+            results[index] = result
+    return [record for index in range(len(batches)) for record in results[index]]
 
 
 def comments(client, repository, number):

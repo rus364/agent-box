@@ -401,6 +401,47 @@ class MiniMaxTests(unittest.TestCase):
             for secret in ("APP-42", "private error"):
                 self.assertNotIn(secret, private)
 
+    def test_failed_tracker_search_warns_clears_on_retry_and_does_not_block_writes(self):
+        """A failed search tells the agent to retry once and continue without blocking writes, while get stays strict."""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:
+            root = Path(tmp)
+            (root / "tracker-read").touch()
+            run.side_effect = [
+                role_tools.subprocess.TimeoutExpired(["agent-box"], role_tools.TRACKER_CALL_TIMEOUT_SECONDS),
+                Mock(returncode=0, stdout='{"id":"1","description":"updated","unchanged":true}', stderr=""),
+                Mock(returncode=0, stdout="[]", stderr=""),
+                Mock(returncode=1, stderr="private get failure"),
+            ]
+            search = {"action": "search", "task": "secret-query", "include_done": True}
+            update = {"action": "update", "task": "1", "revision": "rev", "text": "updated"}
+            get_call = {"action": "get", "task": "2"}
+            failed_search, write_reply, retry_search, failed_get, blocked_write = self.scoped_sync_calls(root, [
+                ("tracker", search),
+                ("tracker", update),
+                ("tracker", search),
+                ("tracker", get_call),
+                ("tracker", update),
+            ])
+            self.assertFalse(failed_search.get("isError", False))
+            self.assertFalse((root / "tool-failed").exists())
+            self.assertEqual(failed_search["content"][0]["text"],
+                             role_tools.DIAGNOSTIC_MESSAGES["tracker_search_failed"])
+            self.assertEqual(run.call_args_list[0].kwargs["timeout"], role_tools.TRACKER_CALL_TIMEOUT_SECONDS)
+            # The write succeeded despite the unresolved search marker.
+            self.assertIn('"unchanged":true', write_reply["content"][0]["text"])
+            # The retry cleared the search marker.
+            self.assertEqual(retry_search["content"][0]["text"], "[]")
+            self.assertFalse(list(root.glob("pending-search-*")))
+            # A failed get still leaves pending-read-* and blocks subsequent writes.
+            self.assertEqual(failed_get["content"][0]["text"], role_tools.DIAGNOSTIC_MESSAGES["tracker_read_failed"])
+            self.assertEqual(blocked_write["content"][0]["text"],
+                             role_tools.DIAGNOSTIC_MESSAGES["pending_read_blocked_write"])
+            self.assertTrue(list(root.glob("pending-read-*")))
+            diagnostics = role_tools.read_diagnostics(root)
+            self.assertEqual([(row["code"], row["action"]) for row in diagnostics],
+                             [("tracker_search_failed", "search"), ("tracker_read_failed", "get")])
+            self.assertNotIn("secret-query", (root / "tool-diagnostics.jsonl").read_text())
+
     def test_scope_refusals_hide_protected_and_malformed_paths_and_report_move_destination(self):
         """Denied operations reveal only a safe checkout-relative path or a fixed marker."""
         with tempfile.TemporaryDirectory() as tmp:

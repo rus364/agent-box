@@ -1,10 +1,14 @@
 """GitHub Projects read as the portable contract: lifecycle, relations, references and errors."""
+import gzip
 import io
 import json
 import os
+import re
+import threading
 import unittest
 from pathlib import Path
 import urllib.error
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from agent_box.config import Config
@@ -362,6 +366,249 @@ class SearchTests(unittest.TestCase):
         with self.assertRaisesRegex(TrackerError, "no subprojects"):
             GitHubAdapter("https://api.github.com", "t", Binding("github", "https://api.github.com", "octo/2", True))
 
+    def test_history_search_scans_rest_pages_skips_prs_and_preserves_board_order(self):
+        """Non-empty history searches use REST with creation order, skip PRs/off-board items and keep board order."""
+        # Deliberately put board order [5, 2, 4] different from REST creation order [1, 2, 3, 4, 5].
+        issues = [
+            issue(5, status="Ready", title="Alpha WIDGET"),
+            issue(2, status="Done", state="CLOSED", body="mentions widget in body"),
+            issue(4, status="In progress", title="Widget four", body=None),
+            issue(1, status="Backlog", title="Unrelated"),
+            issue(3, title="Widget off board"),
+            issue(6, repo="other/lib", status="Ready", title="Widget foreign"),
+        ]
+        tracker, client = adapter(issues, rest_pulls=[{"title": "Widget PR", "body": "widget"}])
+        real_request = client.request
+        injected_dup = False
+
+        def paged_with_dup(method, url, body=None, *, write=False):
+            nonlocal injected_dup
+            rows = real_request(method, url, body=body, write=write)
+            page_num = parse_qs(urlsplit(url).query)["page"][0]
+            if not injected_dup and page_num == "2" and rows:
+                injected_dup = True
+                # Simulate a duplicate row across pages; deduplication by number must prevent double hits.
+                return [{"number": 2, "node_id": f"N-{REPO}-2", "title": "Issue 2",
+                         "body": "mentions widget in body"}, *rows]
+            return rows
+
+        with patch.object(api, "REST_ISSUES_PAGE_SIZE", 2), patch.object(client, "request", side_effect=paged_with_dup):
+            found = tracker.search("octo/2", "WiDgEt")
+        self.assertEqual([task.id for task in found], ["5", "2", "4"])
+        self.assertEqual([task.state for task in found], ["Ready", "Done", "In progress"])
+        self.assertEqual([task.description for task in found], ["", "mentions widget in body", ""])
+        self.assertTrue(len(client.rest_requests) >= 3)
+        for method, path, query in client.rest_requests:
+            self.assertEqual((method, path), ("GET", "/repositories/101/issues"))
+            self.assertEqual((query["state"], query["sort"], query["direction"]), ("all", "created", "asc"))
+        ops = [name for name, _ in client.operations]
+        self.assertNotIn("Items", ops)
+        self.assertIn("RepositoryId", ops)
+        self.assertIn("BoardIssueIds", ops)
+        hydrated = [ids for name, vars in client.operations if name == "IssuesByIds" for ids in vars["ids"]]
+        self.assertEqual(hydrated, [f"N-{REPO}-5", f"N-{REPO}-2", f"N-{REPO}-4"])
+
+    def test_history_search_with_no_matches_makes_no_graphql_issue_read(self):
+        """Board IDs load alongside REST, while zero REST or board matches must still skip IssuesByIds hydration."""
+        tracker, client = adapter([issue(1, status="Ready", title="Alpha"), issue(2, title="Offboard needle")])
+        self.assertEqual(tracker.search("octo/2", "missing-term"), [])
+        self.assertIn("BoardIssueIds", [name for name, _ in client.operations])
+        self.assertNotIn("IssuesByIds", [name for name, _ in client.operations])
+        client.operations.clear()
+        self.assertEqual(tracker.search("octo/2", "Offboard needle"), [])
+        self.assertIn("BoardIssueIds", [name for name, _ in client.operations])
+        self.assertNotIn("IssuesByIds", [name for name, _ in client.operations])
+
+    def test_history_search_uses_rest_bodies_and_omits_body_from_hydration(self):
+        """Hydration omits body to avoid re-downloading uncompressed GraphQL text; results keep exact REST bodies."""
+        self.assertIsNone(re.search(r"\bbody\b", api.QUERIES["IssuesByIds"]))
+        issues = [
+            issue(1, status="Ready", title="GraphQL title one", body="Exact REST body\nwith newline"),
+            issue(2, status="Done", state="CLOSED", title="Null body Needle", body=None),
+        ]
+        tracker, client = adapter(issues)
+        real_request = client.request
+
+        def rest_with_distinct_title(method, url, body=None, *, write=False):
+            rows = real_request(method, url, body=body, write=write)
+            for row in rows:
+                if row["number"] == 1:
+                    row["title"] = "Stale REST title"
+                    row["body"] = "Exact REST body\nwith newline and needle"
+            return rows
+
+        with patch.object(client, "request", side_effect=rest_with_distinct_title):
+            found = tracker.search("octo/2", "needle")
+        self.assertEqual([(t.id, t.title, t.description) for t in found], [
+            ("1", "GraphQL title one", "Exact REST body\nwith newline and needle"),
+            ("2", "Null body Needle", ""),
+        ])
+
+    def test_history_search_reads_overflow_pages_when_last_planned_page_is_full(self):
+        """Issues created after RepositoryId reports counts must not disappear when the last planned page is full."""
+        issues = [issue(n, status="Ready", title=f"Needle {n}") for n in range(1, 8)]
+        tracker, client = adapter(issues)
+
+        def stale_count(owner, name):
+            return {"repository": {"id": f"R-{owner}/{name}", "databaseId": client.repo_id,
+                                   "nameWithOwner": f"{owner}/{name}",
+                                   "issues": {"totalCount": 2}, "pullRequests": {"totalCount": 0}}}
+
+        with patch.object(api, "REST_ISSUES_PAGE_SIZE", 2), \
+                patch.object(client, "op_RepositoryId", side_effect=stale_count):
+            found = tracker.search("octo/2", "Needle")
+        self.assertEqual([t.number for t in found], [1, 2, 3, 4, 5, 6, 7])
+        requested_pages = sorted(int(query["page"]) for _, _, query in client.rest_requests)
+        self.assertEqual(requested_pages, [1, 2, 3, 4])
+
+    def test_history_search_fails_with_original_error_and_cancels_queued_pages(self):
+        """A failing page must fail the whole search with its APIError category and stop queued pages from running."""
+        issues = [issue(n, status="Ready", title=f"Needle {n}") for n in range(1, 7)]
+        tracker, client = adapter(issues)
+        real_request = client.request
+        real_board = client.op_BoardIssueIds
+        failed = threading.Event()
+
+        def hold_board(project, query, after):
+            failed.wait(timeout=5)
+            return real_board(project, query, after)
+
+        def fail_first_page(method, url, body=None, *, write=False):
+            page_num = parse_qs(urlsplit(url).query)["page"][0]
+            if page_num == "1":
+                failed.set()
+                raise api.APIError(403, "API rate limit exceeded", rate_limited=True)
+            return real_request(method, url, body=body, write=write)
+
+        with patch.object(api, "REST_ISSUES_PAGE_SIZE", 1), \
+                patch.object(api, "SEARCH_CONCURRENCY", 2), \
+                patch.object(client, "op_BoardIssueIds", side_effect=hold_board), \
+                patch.object(client, "request", side_effect=fail_first_page), \
+                self.assertRaises(api.APIError) as raised:
+            tracker.search("octo/2", "Needle")
+        self.assertEqual((raised.exception.category, raised.exception.retryable), ("transport", True))
+        self.assertLess(len(client.rest_requests), len(issues) - 1)
+        self.assertNotIn("6", [q["page"] for _, _, q in client.rest_requests])
+
+        # A non-retryable auth failure on a hydration batch must also keep its category and cancel queued batches.
+        tracker2, client2 = adapter(issues)
+        real_graphql = client2.graphql
+        hydrated_batches = []
+        batch_lock = threading.Lock()
+        batch_failed = threading.Event()
+
+        def fail_hydration(query, variables=None, **options):
+            if "IssuesByIds" in query:
+                ids = variables["ids"]
+                with batch_lock:
+                    first = not hydrated_batches
+                    hydrated_batches.append(ids)
+                if first:
+                    batch_failed.set()
+                    raise api.APIError(401, "Bad credentials")
+                batch_failed.wait(timeout=5)
+            return real_graphql(query, variables, **options)
+
+        with patch.object(api, "NODES_BATCH_SIZE", 1), \
+                patch.object(api, "SEARCH_CONCURRENCY", 2), \
+                patch.object(client2, "graphql", side_effect=fail_hydration), \
+                self.assertRaises(api.APIError) as auth_raised:
+            tracker2.search("octo/2", "Needle")
+        self.assertEqual((auth_raised.exception.category, auth_raised.exception.retryable), ("authentication", False))
+        self.assertLess(len(hydrated_batches), len(issues))
+
+    def test_history_search_keeps_order_and_deduplication_when_pages_finish_out_of_order(self):
+        """Concurrent REST pages finishing out of order must still deduplicate in page order and keep board order."""
+        # Board order [5, 1, 3, 4] differs from REST creation order [1, 2, 3, 4, 5].
+        issues = [
+            issue(5, status="Ready", title="Needle five", body="body 5"),
+            issue(1, status="Ready", title="Needle one", body="body from page 1"),
+            issue(3, status="Ready", title="Needle three", body="body 3"),
+            issue(4, status="Ready", title="Needle four", body="body 4"),
+            issue(2, status="Backlog", title="Other"),
+        ]
+        tracker, client = adapter(issues)
+        real_request = client.request
+        page3_done = threading.Event()
+        page2_done = threading.Event()
+
+        def reversed_pages(method, url, body=None, *, write=False):
+            rows = real_request(method, url, body=body, write=write)
+            page_num = parse_qs(urlsplit(url).query)["page"][0]
+            if page_num == "3":
+                page3_done.set()
+                return rows
+            if page_num == "2":
+                page3_done.wait(timeout=5)
+                dup = {"number": 1, "node_id": f"N-{REPO}-1", "title": "Needle one",
+                       "body": "stale duplicate from page 2"}
+                page2_done.set()
+                return [dup, *rows]
+            if page_num == "1":
+                page2_done.wait(timeout=5)
+            return rows
+
+        with patch.object(api, "REST_ISSUES_PAGE_SIZE", 2), \
+                patch.object(client, "request", side_effect=reversed_pages):
+            found = tracker.search("octo/2", "Needle")
+        self.assertEqual([(t.id, t.description) for t in found], [
+            ("5", "body 5"),
+            ("1", "body from page 1"),
+            ("3", "body 3"),
+            ("4", "body 4"),
+        ])
+
+    def test_history_search_handles_deleted_node_and_rejects_access_error(self):
+        """A deleted node in nodes(ids) is skipped as absent, while an access error still fails the search."""
+        tracker, client = adapter([issue(1, status="Ready", title="Needle one"),
+                                   issue(2, status="Ready", title="Needle two")])
+        original = client.graphql
+
+        def deleted_second(query, variables=None, **options):
+            if "IssuesByIds" in query:
+                data = original(query, variables, **options)
+                data["nodes"][1] = None
+                if partial_error := options.get("partial_error"):
+                    partial_error(api.APIError(200, "IssuesByIds: Could not resolve", kind="NOT_FOUND"))
+                return data
+            return original(query, variables, **options)
+
+        with patch.object(client, "graphql", side_effect=deleted_second):
+            self.assertEqual([t.id for t in tracker.search("octo/2", "Needle")], ["1"])
+
+        def forbidden_node(query, variables=None, **options):
+            if "IssuesByIds" in query:
+                if partial_error := options.get("partial_error"):
+                    partial_error(api.APIError(200, "IssuesByIds: Resource not accessible", kind="FORBIDDEN"))
+                return {"nodes": [None, None]}
+            return original(query, variables, **options)
+
+        with patch.object(client, "graphql", side_effect=forbidden_node), \
+                self.assertRaises(api.APIError) as raised:
+            tracker.search("octo/2", "Needle")
+        self.assertEqual(raised.exception.category, "authentication")
+
+    def test_history_search_batches_nodes_and_supports_renamed_and_enterprise_repos(self):
+        """Large match sets batch nodes(ids) queries, and numeric repo IDs work for renames and GHES."""
+        issues = [issue(n, status="Ready", title=f"Needle {n}") for n in range(1, 6)]
+        tracker, client = adapter(issues, repo_id=777, canonical_repo="octo/app")
+        tracker._repository = "octo/renamed-old"
+        client.url = "https://ghe.example/api/v3"
+        with patch.object(api, "NODES_BATCH_SIZE", 2):
+            found = tracker.search("octo/2", "Needle")
+        self.assertEqual([t.number for t in found], [1, 2, 3, 4, 5])
+        batches = [vars["ids"] for op, vars in client.operations if op == "IssuesByIds"]
+        self.assertCountEqual([len(batch) for batch in batches], [2, 2, 1])
+        self.assertEqual(client.rest_requests[0][1], "/api/v3/repositories/777/issues")
+
+    def test_empty_history_search_keeps_board_graphql_path(self):
+        """An empty history query matches everything, so keeping the direct board read avoids double work."""
+        tracker, client = adapter([issue(1, status="Ready"), issue(2, status="Done", state="CLOSED")])
+        found = tracker.search("octo/2", "")
+        self.assertEqual([t.id for t in found], ["1", "2"])
+        self.assertIn("Items", [name for name, _ in client.operations])
+        self.assertEqual(client.rest_requests, [])
+
 
 class TransportTests(unittest.TestCase):
     def client(self, outcome):
@@ -428,6 +675,53 @@ class TransportTests(unittest.TestCase):
                          ("https://ghe.example/api/v3", "https://ghe.example/api/graphql", "ghe.example"))
         with self.assertRaises(TrackerError):
             api.endpoints("https://ghe.example")
+
+    def test_gzip_responses_and_http_error_bodies_are_decoded(self):
+        """REST replies and compressed HTTP errors must decode cleanly when Content-Encoding is gzip."""
+        seen_headers = []
+
+        def opener(request, timeout):
+            seen_headers.append(dict(request.header_items()))
+            if "error" in request.full_url:
+                compressed = gzip.compress(json.dumps({"message": "API rate limit exceeded"}).encode())
+                raise urllib.error.HTTPError(request.full_url, 403, "Forbidden",
+                                             {"Content-Encoding": "gzip"}, io.BytesIO(compressed))
+            payload = json.dumps({"data": {"viewer": {"login": "octocat"}}}).encode()
+            compressed = "plain" not in request.full_url
+            body = io.BytesIO(gzip.compress(payload) if compressed else payload)
+            body.status = 200
+            body.headers = {"Content-Encoding": "gzip"} if compressed else {}
+            return body
+
+        client = api.GitHubClient(api.DEFAULT_API, "t", opener=opener)
+        self.assertEqual(client.graphql("query Viewer { viewer { login } }"), {"viewer": {"login": "octocat"}})
+        self.assertEqual(seen_headers[0].get("Accept-encoding"), "gzip")
+        self.assertEqual(client.request("GET", "https://api.github.com/plain"),
+                         {"data": {"viewer": {"login": "octocat"}}})
+        with self.assertRaises(api.APIError) as raised:
+            client.request("GET", "https://api.github.com/error")
+        self.assertEqual((raised.exception.category, raised.exception.retryable), ("transport", True))
+        self.assertIn("rate limit", str(raised.exception).lower())
+
+    def test_damaged_gzip_reports_invalid_response_and_preserves_write_unknown_outcome(self):
+        """A truncated or corrupt compressed body must fail as invalid JSON and keep writes unknown-outcome."""
+        corrupt_samples = (b"not-a-gzip-stream", gzip.compress(b'{"data":{"ok":true}}')[:-4])
+        for sample in corrupt_samples:
+            def opener(request, timeout, raw=sample):
+                body = io.BytesIO(raw)
+                body.status = 200
+                body.headers = {"Content-Encoding": "gzip"}
+                return body
+
+            client = api.GitHubClient(api.DEFAULT_API, "t", opener=opener)
+            with self.subTest(sample=len(sample), kind="read"), self.assertRaises(api.APIError) as read_err:
+                client.graphql("query Viewer {}")
+            self.assertEqual(read_err.exception.category, "provider")
+            self.assertIn("invalid JSON response", str(read_err.exception))
+            with self.subTest(sample=len(sample), kind="write"), self.assertRaises(api.APIError) as write_err:
+                client.graphql("mutation CreateIssue {}")
+            self.assertEqual((write_err.exception.category, write_err.exception.retryable), ("unknown-outcome", False))
+            self.assertIn("invalid JSON response", str(write_err.exception))
 
 
 class CommandTests(unittest.TestCase):

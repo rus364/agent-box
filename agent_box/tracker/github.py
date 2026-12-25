@@ -1,6 +1,7 @@
 """GitHub Projects translates a project board and its issues; the core owns workflow decisions."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
 import re
@@ -73,6 +74,7 @@ class GitHubAdapter:
         # Fields and options are read once per process, never persisted: an option
         # ID kept in the repository would outlive the option it names.
         self._projects = {}
+        self._repo_info = None
         self.sleep = time.sleep
 
     def repository(self):
@@ -516,19 +518,45 @@ class GitHubAdapter:
                 raise TrackerError(f"No issue {repository}#{number}", "not-found") from None
             raise
 
+    def repository_info(self):
+        if self._repo_info is None:
+            self._repo_info = api.repository_id(self.client, self.repository())
+        return self._repo_info
+
     def search(self, project, query="", recursive=False, *, open_only=False):
         """This repository's issues on the board; a substring of title or body narrows them.
 
         GitHub's own filter only matches words, so the substring is applied here;
-        the open filter runs on the server, where it saves reading every closed issue.
+        open and empty-query searches read the board via GraphQL, while non-empty
+        history searches scan gzip-compressed REST issues alongside board IDs and
+        hydrate only matching board items without re-fetching bodies.
         """
         resolved = self.project(self.subtree(project, recursive)[0])
         needle = query.casefold()
-        raws = api.project_issues(self.client, resolved["node"], "is:open" if open_only else "")
-        tasks = [self.normalize(raw, resolved) for raw in raws
-                 if raw["repository"].casefold() == self.repository().casefold()
-                 and (needle in raw["title"].casefold() or needle in raw["body"].casefold())]
-        return [task for task in tasks if not open_only or task.state != "Done"]
+        if open_only or not query:
+            raws = api.project_issues(self.client, resolved["node"], "is:open" if open_only else "")
+            tasks = [self.normalize(raw, resolved) for raw in raws
+                     if raw["repository"].casefold() == self.repository().casefold()
+                     and (needle in raw["title"].casefold() or needle in raw["body"].casefold())]
+            return [task for task in tasks if not open_only or task.state != "Done"]
+        repo = self.repository_info()
+        repo_names = {self.repository().casefold(), repo["name"].casefold()}
+        with ThreadPoolExecutor(max_workers=api.SEARCH_CONCURRENCY) as pool:
+            matched, board_entries = api.scan_issues_and_board(
+                self.client, repo["database_id"], repo["total_items"], resolved["node"], needle, executor=pool)
+            ordered_ids = list(dict.fromkeys(
+                node_id for node_id, repo_name in board_entries
+                if repo_name.casefold() in repo_names and node_id in matched
+            ))
+            if not ordered_ids:
+                return []
+            raws = api.issues_by_ids(self.client, ordered_ids, matched, executor=pool)
+        by_id = {
+            raw["id"]: raw for raw in raws
+            if raw["repository"].casefold() in repo_names
+            and any(item["project"] == resolved["node"] for item in raw["items"])
+        }
+        return [self.normalize(by_id[node_id], resolved) for node_id in ordered_ids if node_id in by_id]
 
     def comments(self, task_id):
         repository, number = self.issue_ref(task_id)
