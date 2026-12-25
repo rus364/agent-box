@@ -773,6 +773,26 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual(self.review_brief.read_text(), source)
 
+    def test_early_size_check_assumes_the_managed_limit_line_only_for_a_known_managed_route(self):
+        """A native brief keeps its summary route, and a hopeless managed one never advances vendor rotation."""
+        self.run_as("codex")
+        self.review_brief.write_text("x")
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief))
+        native = self.run_workflow(*args)
+        self.assertEqual(native["launch"], "native")
+        required = len(delivered_bytes(native["input"])) - 1
+        self.review_brief.write_text("Long supplemental notes. " * 40)
+        self.config.workflow.text_max_bytes = required + 400
+        with patch.object(workflow, "run", return_value="Scope: verify the documented boundary.") as run:
+            native = self.run_workflow(*args)
+        self.assertEqual(native["launch"], "native")
+        self.assertEqual([call.args[1] for call in run.call_args_list], ["scout"])
+        self.config.workflow.text_max_bytes = required + 10
+        with patch.object(workflow, "candidates", wraps=workflow.candidates) as selected, \
+                self.assertRaisesRegex(AgentBoxError, "worker mandatory assignment"):
+            self.run_workflow(*args, "--managed")
+        selected.assert_not_called()
+
     def test_scoped_native_review_reads_the_same_protected_text_as_its_round(self):
         """A writable checkout must never contain the assignment pages that decide review acceptance."""
         from agent_box import workflow_state

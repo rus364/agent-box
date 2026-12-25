@@ -1540,6 +1540,22 @@ class DelegateCommandTests(WorkflowCase):
             self.delegate("scout", "--managed")
             self.assertNotIn("Run time limit:", run.call_args.args[3])
 
+    def test_a_brief_that_fills_a_native_assignment_is_not_cut_for_the_managed_limit_line(self):
+        """Only a managed prompt states the run limit, so a native one keeps those bytes for the brief."""
+        from test_text_delivery import delivered_bytes
+        self.config.workflow.scout.models = []
+        with routing_session("claude"), patch.object(workflow, "run", return_value=ANSWER) as run:
+            self.review_brief.write_text("x")
+            room = self.config.workflow.text_max_bytes - len(delivered_bytes(self.delegate("worker")["input"]))
+            self.review_brief.write_text("x" * (room + 1))
+            handoff = self.delegate("worker")
+            self.assertEqual(handoff["launch"], "native")
+            self.assertEqual(len(delivered_bytes(handoff["input"])), self.config.workflow.text_max_bytes)
+            self.review_brief.write_text("x" * (room + 2))
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
+                self.delegate("worker")
+        run.assert_not_called()
+
     def test_validate_and_worker_timeouts_name_setting_and_location(self):
         """Timeout errors tell the coordinator how long ran, which setting to change and what stayed."""
         self.config.workflow.timeout_seconds = 120

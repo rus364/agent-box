@@ -2396,8 +2396,9 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 if scoped and exc.before_work and (failed.exists() or (private / "tool-called").exists()):
                     exc.stage = "execution"
                 if (reviewer or freehand) and scoped and failed.exists():
-                    # Cancellation also stops fallback and tells the caller to abandon the round.
-                    if exc.category == "interrupted":
+                    # Cancellation also stops fallback and tells the caller to abandon the round. A worker
+                    # timeout never falls back after work, and its limit and kept edits must stay visible.
+                    if exc.category == "interrupted" or role == "worker" and exc.category == "timeout":
                         exc.reason = "denied"
                     else:
                         exc.category = "denied"
