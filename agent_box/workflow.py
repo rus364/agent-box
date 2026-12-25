@@ -4754,15 +4754,14 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
                               budget=config.workflow.text_max_bytes - len(known.encode("utf-8")))
     except AgentBoxError:
-        # The stated cut must suffice for every model selection can use, including its scope instructions.
+        # The stated cut must suffice after the real selection, repeated here without spending its turn.
         if not native:
-            available = available_providers()
-            models = [item for item in models if item["provider"] in available] or models
-            chain = {**models[0], "fallbacks": models[1:]}
+            chain = select(config.workflow, args.role, tier, available=available_providers(), model_source=model_source,
+                           balance=lambda role, tier, weights: next(iter(weights)))
             fixed = managed_prompt(config.workflow, chain, args.role, root, fixed, assignment={"writes": writes}) or fixed
             refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
                                   budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8"))
-                                  - prompt_overhead(models))
+                                  - prompt_overhead([chain, *chain["fallbacks"]]))
         raise
     text_delivery.prepare(config)
     if native and args.model is None:
