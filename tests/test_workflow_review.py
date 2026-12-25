@@ -3289,6 +3289,21 @@ class FinalReviewTests(WorkflowCase):
         self.assertTrue(inspected["final_review"]["chosen_by_user"])
         self.assertEqual(self.config.workflow.review.final_reviewer, self.final)
 
+    def test_final_with_final_review_off_is_an_ordinary_named_round(self):
+        """With no final stage there is nothing to complete early, and a failure must not offer final-stage choices."""
+        self.config.workflow.review.final_review = False
+        with (routing_session("claude"), patch.object(workflow, "run") as run,
+              patch.object(workflow, "preflight",
+                           side_effect=workflow.ProviderFailure("Sign in again", "authentication", stage="preflight"))):
+            with self.assertRaisesRegex(AgentBoxError, "claude:m:high cannot run.*Sign in again.*Fix:"):
+                self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
+        run.assert_not_called()
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
+        self.assertEqual((result["verdict"], result["model_choice"]["final"]), ("PASS", False))
+        self.assertEqual(self.run_workflow("inspect", "1")["review"]["independent_verdict"], "PASS")
+
     def test_the_configured_final_reviewer_runs_without_any_other_reviewer_model(self):
         """An opening round by a named model needs no reviewer list, and neither does the final stage after it."""
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(

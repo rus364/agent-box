@@ -706,6 +706,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     if model is not None:
         try:
             selected = workflow.candidates(config, "sync", tier, final_reviewer=models[0], model_choice=True)
+            # A model that cannot start must not replace the last sync record.
+            workflow.preflight(selected)
         except AgentBoxError as exc:
             raise AgentBoxError(f"--model {model} cannot run: {exc}. Fix: correct its CLI, sign-in, API key or the "
                                 "model spec, then rerun; no sync started and no other model ran") from None

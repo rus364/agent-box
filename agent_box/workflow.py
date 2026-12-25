@@ -4012,7 +4012,7 @@ def parser():
             mode.add_argument("--managed", action="store_true", help="Run the selected candidate and fallbacks managed, without a native handoff")
             mode.add_argument("--result", metavar="FILE", help="Record the native agent's unchanged Markdown answer")
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
-            cmd.add_argument("--model", metavar="SPEC",
+            cmd.add_argument("--model", metavar=SPEC,
                              help="Run one managed sync with only this model, overriding session pins and task tiers; "
                                   "no fallback, balancing, reserve check or config change")
             mode.add_argument("--reconcile", metavar="FILE", help="After the sync agent stops and tasks are checked, "
@@ -4070,7 +4070,7 @@ def parser():
             mode.add_argument("--managed", action="store_true",
                               help="Run configured local reviewer candidates as managed CLIs, bypassing native and cloud review")
             mode.add_argument("--result", metavar="FILE", help="Record the pending native answer from Claude Code or Codex")
-            cmd.add_argument("--model", metavar="SPEC",
+            cmd.add_argument("--model", metavar=SPEC,
                              help="Run one managed round with only this model, at any stage, overriding session pins "
                                   "and task tiers; no fallback, balancing, reserve check or config change. "
                                   "With --result, the model that ran the native reviewer")
@@ -5129,7 +5129,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
     # A named model at the final stage, or with --final anywhere, answers as the final reviewer.
     at_final_stage = bool(final and final["stage"] != "initial")
-    final_choice = chosen is not None and (args.final or at_final_stage)
+    final_choice = chosen is not None and bool(final) and (args.final or at_final_stage)
     final_reviewer = chosen if final_choice else (final["reviewer"] if at_final_stage else None)
     if args.round is not None:
         previous, pending_input = pending_native_round(root, binding, task, args.round)

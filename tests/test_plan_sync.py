@@ -295,6 +295,13 @@ class PlanSyncTests(WorkflowCase):
                 self.run_workflow("sync", "1", "--model", "claude:chosen:high")
         run.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
+        # A CLI that is installed but signed out is no different: the last record stays as it was.
+        with routing_session("codex"), patch.object(workflow, "run") as run, patch.object(
+                workflow, "preflight", side_effect=ProviderFailure("Sign in again", "authentication", stage="preflight")):
+            with self.assertRaisesRegex(AgentBoxError, "cannot run.*Sign in again.*Fix:"):
+                self.run_workflow("sync", "1", "--model", "claude:chosen:high")
+        run.assert_not_called()
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
     def test_named_model_sync_refuses_native_result_and_reconcile(self):
         """A named sync model runs managed only; native, result and reconcile describe another route."""
