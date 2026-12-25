@@ -1062,7 +1062,8 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             accepted = {"verdict": output["report"]["verdict"], **{key: output[key] for key in (
                                 "route", "failures") if key in output},
                                 **({"configured_native": True} if descriptor.get("native") else {}),
-                                **({"chosen_by_user": True} if descriptor.get("final_model_choice") else {}),
+                                **({"chosen_by_user": True} if descriptor.get("model_choice") else {}),
+                                **({"final_choice": True} if descriptor.get("final_choice") else {}),
                                 "result": record["receipt"]["id"], "round": record["round"],
                                 **({"focused": descriptor["focused"]} if "focused" in descriptor else {})}
                             progress = review_progress(config.workflow.review, saved, descriptor, accepted)
@@ -1180,9 +1181,12 @@ def review_result_summary(task, config, state, record, value, path, root, *, ada
         result["provider_tool_issues"] = issues
     if entries := output.get("diagnostics", {}).get("tool_diagnostics"):
         result["tool_diagnostics"] = entries
+    if chosen := descriptor.get("model_choice"):
+        result["model_choice"] = {"chosen_by_user": True, "reviewer": chosen,
+                                  "final": bool(descriptor.get("final_choice"))}
     if final := descriptor.get("final_reviewer"):
         result["final_review"] = {"candidate_at_launch": final, "round_stage": round_stage(descriptor, output["route"])}
-        if chosen := descriptor.get("final_model_choice"):
+        if descriptor.get("final_choice"):
             result["final_review"].update(chosen_by_user=True, chosen_reviewer=chosen)
     if current_final and record["status"] == "applied":
         result.setdefault("final_review", {}).update(current_final)
@@ -1274,8 +1278,8 @@ def same_reviewer(candidate, route, *, configured_native=False):
 
 
 def round_stage(descriptor, route):
-    chosen = descriptor.get("final_model_choice")
-    matched = (isinstance(chosen, dict) and same_reviewer(chosen, route)
+    chosen = descriptor.get("model_choice")
+    matched = (descriptor.get("final_choice") and isinstance(chosen, dict) and same_reviewer(chosen, route)
                or same_reviewer(descriptor["final_reviewer"], route, configured_native=bool(descriptor.get("native"))))
     return "final" if matched else "initial"
 
@@ -1300,7 +1304,7 @@ def final_review_status(review, saved):
     verdict = saved.get("review", {})
     carried = saved.get("carried", {})
     passed = verdict.get("verdict") == "PASS"
-    chosen = verdict.get("chosen_by_user") is True
+    chosen = verdict.get("chosen_by_user") is True and verdict.get("final_choice") is True
     matched = chosen or same_reviewer(final, verdict.get("route", {}),
                                       configured_native=verdict.get("configured_native") is True)
     if passed and matched or carried.get("round"):
@@ -1314,7 +1318,7 @@ def final_review_status(review, saved):
     status = {"reviewer": final, "stage": stage or "initial", "started": bool(stage)}
     if chosen and verdict.get("route"):
         status.update(chosen_by_user=True, chosen_reviewer=verdict["route"])
-    elif carried.get("chosen_by_user") and carried.get("chosen_reviewer"):
+    elif carried.get("chosen_by_user") and carried.get("final_choice") and carried.get("chosen_reviewer"):
         status.update(chosen_by_user=True, chosen_reviewer=carried["chosen_reviewer"])
     return status
 
@@ -1488,15 +1492,17 @@ def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, pr
         if report["verdict"] == "PASS":
             if descriptor["base_head"] == fork:
                 return {"delta_review": delta}
-            chosen = descriptor.get("final_model_choice")
+            chosen = descriptor.get("model_choice")
+            final_choice = descriptor.get("final_choice") and isinstance(chosen, dict)
             if review.final_review and not (
-                isinstance(chosen, dict) and same_reviewer(chosen, output["route"])
+                final_choice and same_reviewer(chosen, output["route"])
                 or same_reviewer(review.final_reviewer, output["route"],
                                  configured_native=bool(descriptor.get("native")))
             ):
                 return {"carry_reason": "The configured final reviewer has not passed this work"}
             if isinstance(chosen, dict):
-                origin.update(chosen_by_user=True, chosen_reviewer=output["route"])
+                origin.update(chosen_by_user=True, chosen_reviewer=output["route"],
+                              **({"final_choice": True} if final_choice else {}))
             return compare_review(root, review, descriptor, head, fork, origin, prepare=prepare)
         if report["verdict"] != "NEEDS_WORK" or not report["findings"] or not report.get("text"):
             return unavailable("Previous review was inconclusive")
@@ -2474,7 +2480,13 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
                   human_accepted=human_accepted(saved), delta=delta)
     if accepted:
         review["outcome"] = f"accepted by the delta threshold of round {delta['round']}; not a PASS"
+    if (verdict := saved.get("review", {})).get("chosen_by_user"):
+        review["model_choice"] = {"chosen_by_user": True, "reviewer": verdict.get("route", {}),
+                                  "final": verdict.get("final_choice") is True}
     if carried := saved.get("carried"):
+        if carried.get("chosen_by_user"):
+            review["model_choice"] = {"chosen_by_user": True, "reviewer": carried.get("chosen_reviewer", {}),
+                                      "final": carried.get("final_choice") is True}
         review.update(required=False, carried=carried, outcome=carry_outcome(carried))
     blockers = review_blockers(config.workflow.review, tasks, files, lines, saved, integrated=integrated)
     if final:
@@ -2531,14 +2543,18 @@ def delegation_identity(root, binding):
             "binding": review_binding(binding)}
 
 
-def review_descriptor(identity, task, fingerprint, round_id, final_review=None, *, chosen_final=None):
+def review_descriptor(identity, task, fingerprint, round_id, final_review=None, *, model_choice=None, final_choice=False):
     """What a saved review result belongs to; kept with the round's input, never passed through an agent.
 
     The route that answered is recorded with the answer, since only the run knows it.
+    ``model_choice`` is the model the user named for this round; ``final_choice``
+    says that round is the final one, so its PASS completes the review.
     """
+    choice = ({"model_choice": model_choice, **({"final_choice": True} if final_choice else {})}
+              if model_choice is not None else {})
     return {**identity, "task": task.id, "scope": fingerprint, "delegation": round_id,
             **({"final_reviewer": final_review["reviewer"], "review_stage": final_review["stage"]} if final_review else {}),
-            **({"final_model_choice": chosen_final} if chosen_final is not None else {})}
+            **choice}
 
 
 AUTHOR_FORM = ("--author VENDOR... naming every vendor that wrote the reviewed code (codex, claude, mcode, agy, freehand or an "
@@ -2607,7 +2623,7 @@ def review_retry_flags(args):
     return flags
 
 
-def ordinary_review_command(task_id, args, *, managed=False, native=False, final_model=None):
+def ordinary_review_command(task_id, args, *, managed=False, native=False, model=None):
     parts = ["agent-box", "workflow", "review", task_id]
     if native:
         parts.append("--native")
@@ -2617,8 +2633,10 @@ def ordinary_review_command(task_id, args, *, managed=False, native=False, final
             parts.extend(["--project-native", *pair])
     elif managed:
         parts.append("--managed")
-    if final_model is not None:
-        parts.extend(["--final-model", final_model])
+    if model is not None:
+        parts.extend(["--model", model])
+        if args.final:
+            parts.append("--final")
     parts.extend(review_retry_flags(args))
     return shlex.join(parts)
 
@@ -2691,9 +2709,9 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
     reason_text = _short_reason(reason or category)
     if reset_iso:
         reason_text = f"{reason_text}; resets at {reset_iso} (in {reset_in})"
-    rerun_cmd = ordinary_review_command(task.id, args, managed=managed and args.final_model is None,
-                                        native=native, final_model=args.final_model)
-    choice_base = ordinary_review_command(task.id, args)
+    named = args.model if args.result is None else None
+    rerun_cmd = ordinary_review_command(task.id, args, managed=managed and named is None,
+                                        native=native, model=named)
     approve_cmd = f"agent-box workflow approve {shlex.quote(task.id)} --reason TEXT"
     first_pass_route, first_pass_native = _first_pass_reviewer(root, binding, task, saved)
     _, configured_models = config.workflow.models_for("reviewer", tier, authors)
@@ -2744,10 +2762,10 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
                                        "reason": _short_reason(exc)})
             continue
         offered.append({"model": label, "first_pass": is_first_pass,
-                        "command": f"{choice_base} --final-model {shlex.quote(label)}"})
+                        "command": ordinary_review_command(task.id, args, model=label)})
 
     # Findings of the final reviewer itself can open the stage without any earlier PASS.
-    kept = "The first reviewer's PASS is kept" if first_pass_route else "The task stays at the final stage"
+    kept = "The first reviewer's PASS is kept" if first_pass_route else "The review stage is unchanged"
     lines = [
         f"Final reviewer {failed_spec} could not run ({reason_text}). "
         f"{kept} and no attempt was spent{suffix}.",
@@ -2790,16 +2808,16 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
 
 
 def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None, model_source=None,
-               final_choice=False):
+               model_choice=False):
     """Consume one launch choice, with ordered fallbacks bound to their APIs."""
     if model_source is not None:
         _, models = model_source
     else:
         models = ([final_reviewer] if final_reviewer is not None else config.workflow.models_for(role, tier, authors)[1])
-    # Named APIs, Freehand's ChatGPT plan and explicit --final-model runs need no usage adapter lookup.
+    # Named APIs, Freehand's ChatGPT plan and explicit --model runs need no usage adapter lookup.
     subscribed = ({spec["provider"] for spec in models
                    if not spec.get("api_provider") and spec["provider"] in USAGE_PROVIDERS}
-                  if not final_choice else set())
+                  if not model_choice else set())
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
     from .external_launch import check_model_effort
     available = available_providers()
@@ -2808,12 +2826,12 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailab
                         model_source=model_source, available=available,
                         **({"unavailable_reviewer": unavailable_reviewer} if unavailable_reviewer is not None else {}),
                         **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}),
-                        **({"final_choice": True} if final_choice else {}))
+                        **({"model_choice": True} if model_choice else {}))
     except AgentBoxError as exc:
         if final_reviewer is not None:
             if final_reviewer["provider"] not in available:
                 raise _FinalReviewerSelectionFailure(str(exc), "unavailable", usage, available) from None
-            if not final_choice and reserve_excluded(
+            if not model_choice and reserve_excluded(
                 final_reviewer, usage.get(final_reviewer["provider"], {}), config.workflow.reserve_percent
             ):
                 raise _FinalReviewerSelectionFailure(str(exc), "quota", usage, available) from None
@@ -3964,7 +3982,7 @@ def parser():
                       "New cloud requests post task descriptions, any brief and dismissal reasons to the GitHub PR. "
                       "Polling may post one format repair request to Claude. "
                       "--native writes the input for a native reviewer, --result records its answer, "
-                      "and --final-model runs one managed final-stage round with a model chosen by the user.",
+                      "and --model SPEC runs one managed round with a model the user named, at any stage.",
             "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
             "review-dismiss": "Record the coordinator's reason for dismissing one finding of the latest applied round",
             "validate": f"Run the project validation command in the clean task branch checkout: {VALIDATE_FORM}",
@@ -3994,6 +4012,9 @@ def parser():
             mode.add_argument("--managed", action="store_true", help="Run the selected candidate and fallbacks managed, without a native handoff")
             mode.add_argument("--result", metavar="FILE", help="Record the native agent's unchanged Markdown answer")
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
+            cmd.add_argument("--model", metavar="SPEC",
+                             help="Run one managed sync with only this model, overriding session pins and task tiers; "
+                                  "no fallback, balancing, reserve check or config change")
             mode.add_argument("--reconcile", metavar="FILE", help="After the sync agent stops and tasks are checked, "
                               "record recovery evidence with one standalone Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED "
                               "line. Managed recovery may use a scout only for an oversized FILE. The earlier report stays saved.")
@@ -4049,16 +4070,18 @@ def parser():
             mode.add_argument("--managed", action="store_true",
                               help="Run configured local reviewer candidates as managed CLIs, bypassing native and cloud review")
             mode.add_argument("--result", metavar="FILE", help="Record the pending native answer from Claude Code or Codex")
-            cmd.add_argument("--final-model", metavar=SPEC,
-                             help="Run one managed final-stage round with this model chosen by the user; "
-                                  "no fallback, no balancing or reserve check, no config change. Only valid at stage=final")
+            cmd.add_argument("--model", metavar="SPEC",
+                             help="Run one managed round with only this model, at any stage, overriding session pins "
+                                  "and task tiers; no fallback, balancing, reserve check or config change. "
+                                  "With --result, the model that ran the native reviewer")
+            cmd.add_argument("--final", action="store_true",
+                             help="With --model SPEC, make this round the final one: its PASS completes the review")
             cmd.add_argument("--round", help="With --result, default to the pending native round. With --managed, "
                              "skip that round's unavailable native reviewer and run its fallbacks")
             cmd.add_argument("--project-native", action="append", nargs=2, metavar=("MODEL", "EFFORT"), default=[],
                              help="Allow a model and effort pair verified for the project Codex spawn tool; repeatable")
             cmd.add_argument("--provider", choices=("codex", "claude"),
                              help=SESSION_PROVIDER_HELP + ". With --result, name the provider that ran")
-            cmd.add_argument("--model", help="Model that ran the native reviewer")
             cmd.add_argument("--effort", help="Effort of the native reviewer, when known")
         if name == "pr":
             cmd.add_argument("--title", required=True)
@@ -5061,18 +5084,18 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
 
 def review(args, root, binding, adapter, config, task, parent, tasks, base, fingerprint, identity):
     """Route a required review to a managed CLI, a native reviewer or the pull request."""
-    if args.model or args.effort:
-        raise AgentBoxError("--model and --effort describe a native answer; pass them with --result")
-    if args.final_model is not None and (args.native or args.result is not None or args.round is not None):
-        raise AgentBoxError("--final-model cannot be combined with --native, --result or --round")
+    named = args.model if args.result is None else None
+    if named is not None and (args.native or args.round is not None or args.effort or args.provider):
+        raise AgentBoxError("--model SPEC runs one managed round and cannot be combined with --native, --round, "
+                            "--effort or --provider; with --result it names the native reviewer that ran")
+    if args.final and named is None:
+        raise AgentBoxError("--final needs a round started with --model SPEC")
+    if args.effort and args.result is None:
+        raise AgentBoxError("--effort describes a native answer; pass it with --result")
     if args.round is not None and not args.managed:
         raise AgentBoxError("--round identifies a native round with --result or a fallback with --managed")
-    chosen_final = parse_spec("--final-model", args.final_model)[0] if args.final_model is not None else None
-    managed = args.managed or chosen_final is not None
-
-    def refuse_final_model(reason):
-        raise AgentBoxError(f"--final-model is only valid at the final stage ({reason}); "
-                            f"run {ordinary_review_command(task.id, args)}")
+    chosen = parse_spec("--model", named)[0] if named is not None else None
+    managed = args.managed or chosen is not None
 
     files, lines = diff_stats(root, base, config.workflow.review)
     settings = config.workflow.review
@@ -5083,13 +5106,9 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         changes = ({} if args.whole_diff or args.round is not None
                    else review_changes(root, config, task, tasks, saved, prepare=True))
         if carried := changes.get("carried"):
-            if chosen_final is not None:
-                refuse_final_model("acceptance is carried")
             return {"task": task.id, "scope": fingerprint, "carried": carried, "outcome": carry_outcome(carried),
                     "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
         if delta_accepted(changes):
-            if chosen_final is not None:
-                refuse_final_model("Final review is off")
             delta = changes["delta_review"]
             saved["delta_head"] = saved["head"]
             save_evidence(root, task, saved)
@@ -5100,8 +5119,6 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     full_review_reason = ({key: changes[key] for key in ("carry_reason", "receipt_loss") if key in changes}
                           if not changes.get("focus") else {})
     final = final_review_status(settings, saved)
-    if chosen_final is not None and (not final or final["stage"] != "final"):
-        refuse_final_model("Final review is off" if not final else f"current stage is {final['stage']}")
     if final and final["stage"] == "complete" and not args.whole_diff:
         outcome = ("This scope already has a final reviewer PASS (chosen by the user); no round started"
                    if final.get("chosen_by_user") else
@@ -5110,7 +5127,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 "outcome": outcome,
                 **full_review_reason,
                 "review_budget": read_review_budget(root, binding, task, settings.max_rounds)}
-    final_reviewer = chosen_final or (final["reviewer"] if final and final["stage"] != "initial" else None)
+    # A named model at the final stage, or with --final anywhere, answers as the final reviewer.
+    at_final_stage = bool(final and final["stage"] != "initial")
+    final_choice = chosen is not None and (args.final or at_final_stage)
+    final_reviewer = chosen if final_choice else (final["reviewer"] if at_final_stage else None)
     if args.round is not None:
         previous, pending_input = pending_native_round(root, binding, task, args.round)
         native = previous.get("native")
@@ -5327,21 +5347,20 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
             result["local_command"] = shlex.join(command)
         return result
     path, models = config.workflow.models_for("reviewer", tier)
-    if not models and not final_reviewer:
+    if not models and chosen is None and not final_reviewer:
         if (session := session_provider()) in SCOPED_PROVIDERS:
             cli = MANAGED_SESSION_LABELS[session]
             raise AgentBoxError(f"Configure a managed reviewer in {path} for {cli} sessions")
         retry = shlex.join(["workflow", "review", task.id, "--native", *retry_options])
         raise AgentBoxError(f"No reviewer candidates in {path}; configure them, or review natively with {retry}")
     authors = author_vendors(config, getattr(args, "author", None))
-    if not final_reviewer and authors_missing(config, authors):
+    if chosen is None and not final_reviewer and authors_missing(config, authors):
         retry = shlex.join(["workflow", "review", task.id, *(["--managed"] if args.managed else []), *retry_options])
         raise AgentBoxError(f"workflow.review.other_vendor_first orders reviewers by the code's authors; "
                             f"rerun {retry} {AUTHOR_FORM}")
     require_review_budget(task, read_review_budget(root, binding, task, limit))
-    selection = {"final_reviewer": final_reviewer} if final_reviewer else {}
-    if chosen_final is not None:
-        selection["final_choice"] = True
+    selection = ({"final_reviewer": chosen, "model_choice": True} if chosen is not None else
+                 {"final_reviewer": final_reviewer} if final_reviewer else {})
     if args.round is not None:
         unavailable = next((model for model in models if same_reviewer(model, native)), None)
         if not unavailable:
@@ -5350,8 +5369,17 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     from .runtime import agent_proxy_environment
     output = None
     manifest_sha256 = None
-    descriptor = review_descriptor(identity, task, fingerprint, round_id, final, chosen_final=chosen_final)
+    descriptor = review_descriptor(identity, task, fingerprint, round_id, final,
+                                   model_choice=chosen, final_choice=final_choice)
     package_path = delegation_input_path(root, descriptor)
+
+    def unavailable_choice(reason):
+        """A model named for an opening round that cannot run: name the reason and the fix, start nothing else."""
+        fix = {"unavailable": "install its CLI where this session runs",
+               "quota": "wait for its usage window to reset"}.get(
+                   getattr(reason, "category", None), "correct its CLI, sign-in, API key or the model spec")
+        return AgentBoxError(f"--model {model_spec(chosen)} cannot run: {reason}. Fix: {fix}, then rerun with the "
+                             "same --model or name another model; no round started and no other model ran")
 
     def unavailable_final(category, reason, failures, *, usage=None, available=None, suffix=""):
         return final_reviewer_unavailable_error(
@@ -5365,6 +5393,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         try:
             selected = candidates(config, "reviewer", tier, authors=authors or (), **selection)
         except _FinalReviewerSelectionFailure as exc:
+            if final_reviewer is None:
+                raise unavailable_choice(exc) from None
             raise unavailable_final(
                 exc.category, str(exc),
                 [{"provider": final_reviewer["provider"],
@@ -5372,6 +5402,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                   "model": final_reviewer["model"], "category": exc.category, "stage": "preflight",
                   "reason": str(exc)}],
                 usage=exc.usage, available=exc.available) from None
+        except AgentBoxError as exc:
+            if chosen is not None and final_reviewer is None:
+                raise unavailable_choice(exc) from None
+            raise
         if not managed:
             route = (final_execution(config, task, final_reviewer) if final_reviewer else
                      launch_native_route(config, "reviewer", tier, task.id, selected, authors))
@@ -5386,6 +5420,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         except ProviderFailures as exc:
             item = exc.failures[0]
             raise unavailable_final(item["category"], item.get("reason") or exc.message, exc.failures) from None
+        except AgentBoxError as exc:
+            if chosen is not None and final_reviewer is None:
+                raise unavailable_choice(exc) from None
+            raise
         round_evidence()
         return selected, None, failures
 
@@ -5886,12 +5924,12 @@ def _task_command(args, root, binding, config, adapter, task):
         from .plan_sync import run as sync
         return sync(root, binding, adapter, config, task, args.event,
                     native=args.native, managed=args.managed, result_file=args.result, reconcile_file=args.reconcile,
-                    provider=args.provider)
+                    provider=args.provider, model=args.model)
     if args.command == "review" and args.result is not None:
         if args.whole_diff:
             raise AgentBoxError("--whole-diff selects the review scope at launch, not with --result")
-        if args.final_model is not None:
-            raise AgentBoxError("--final-model cannot be combined with --native, --result or --round")
+        if args.final:
+            raise AgentBoxError("--final needs a round started with --model SPEC")
         # Recording needs no clean scope: application reports a dirty tree or wrong branch as blocked.
         return native_result(args, root, binding, adapter, config, task)
     if args.command == "review-budget":

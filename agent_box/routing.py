@@ -36,7 +36,7 @@ def eligible_weights(config, models):
 
 
 def select(config, role, tier, usage=None, *, now=None, available=None, authors=(), balance=balance_vendor,
-           final_reviewer=None, unavailable_reviewer=None, model_source=None, final_choice=False):
+           final_reviewer=None, unavailable_reviewer=None, model_source=None, model_choice=False):
     """Choose a usable opener, retaining list order for all remaining fallbacks.
 
     Static vendor weights describe subscriptions, independently of how many
@@ -46,7 +46,9 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     balancing. Pins bypass balancing, and reviewer authors stay last as
     ``models_for`` describes. ``model_source`` carries the configured path and
     candidates when the launch narrows the list. Only launch selection consumes a turn;
-    ``balance`` may supply an in-memory allocator for tests.
+    ``balance`` may supply an in-memory allocator for tests. ``model_choice``
+    is a model the user named for this one launch: it bypasses pins, tiers,
+    reserve and balancing and has no fallback.
     """
     errors = config.validate()
     if errors:
@@ -58,9 +60,9 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
     elif final_reviewer is None:
         path, models = config.models_for(role, tier, authors)
     else:
-        path = "--final-model" if final_choice else "workflow.review.final_reviewer"
+        path = "--model" if model_choice else "workflow.review.final_reviewer"
         models = [final_reviewer]
-    pinned = final_choice or (final_reviewer is None and role in config.pins)
+    pinned = model_choice or (final_reviewer is None and role in config.pins)
     now = time.time() if now is None else now
     usage = usage or {}
     available = set(AGENT_PROVIDERS if available is None else available)
@@ -87,7 +89,7 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
         allowed = usable
     if not allowed:
         raise AgentBoxError(f"No {role} candidate configured in {path}")
-    reason = ("Selected for this final round by --final-model" if final_choice
+    reason = ("Selected for this round by --model" if model_choice
               else f"Pinned for this session by --{role}" if pinned
               else "First available candidate")
     if final_reviewer is None and unavailable_reviewer is None and not pinned and config.balance.mode == "weighted":

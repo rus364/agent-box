@@ -256,6 +256,53 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual((result["status"], result["backend"]), ("UNCHANGED", "managed"))
         self.assertEqual(run.call_count, 1)
 
+    def test_named_model_sync_runs_only_that_model_and_saves_nothing(self):
+        """--model runs one managed sync on exactly that model, past reserve, without changing configuration."""
+        models = [candidate("codex", "gpt-sync", "high"), candidate("claude", "other", "high")]
+        self.config.workflow.sync.models = models
+        pins = dict(self.config.workflow.pins)
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        with routing_session("codex"), patch.object(workflow, "usage_snapshot", return_value=exhausted), \
+                patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
+            result = self.run_workflow("sync", "1", "--model", "claude:chosen:high")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual((result["route"]["model"], result["backend"], result["status"]),
+                         ("chosen", "managed", "UNCHANGED"))
+        self.assertTrue(result["chosen_by_user"])
+        self.assertEqual(self.config.workflow.sync.models, models)
+        self.assertEqual(self.config.workflow.pins, pins)
+
+    def test_named_model_sync_failure_starts_no_other_model(self):
+        """A named sync model that fails is never replaced by a configured one."""
+        models = [candidate("codex", "gpt-sync", "high"), candidate("claude", "other", "high")]
+        self.config.workflow.sync.models = models
+        with routing_session("codex"), \
+                patch.object(workflow, "run", side_effect=ProviderFailure("429 quota exceeded", "quota")) as run:
+            with self.assertRaises(AgentBoxError):
+                self.run_workflow("sync", "1", "--model", "claude:chosen:high")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0]["model"], "chosen")
+        self.assertEqual(self.config.workflow.sync.models, models)
+
+    def test_named_model_sync_that_cannot_run_starts_nothing(self):
+        """An unusable named sync model reports the reason and the fix before any tracker access."""
+        def which_for(name, path=None):
+            return None if "claude" in name else name
+
+        with routing_session("codex"), patch.object(workflow.shutil, "which", side_effect=which_for), \
+                patch.object(workflow, "run") as run:
+            with self.assertRaisesRegex(AgentBoxError, "cannot run.*Fix:"):
+                self.run_workflow("sync", "1", "--model", "claude:chosen:high")
+        run.assert_not_called()
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
+
+    def test_named_model_sync_refuses_native_result_and_reconcile(self):
+        """A named sync model runs managed only; native, result and reconcile describe another route."""
+        for flags in (["--native"], ["--result", str(self.report)], ["--reconcile", str(self.report)]):
+            with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
+                self.run_workflow("sync", "1", "--model", "claude:chosen:high", *flags)
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
+
     def test_balanced_sync_refuses_explicit_native_without_a_pending_record_or_turn(self):
         """Explicit native must name the selecting command before it can reserve a sync run."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1, "claude": 1})

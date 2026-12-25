@@ -934,7 +934,7 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
         self.adapter.set_state.assert_called_once_with(self.parent, "Done")
 
     def test_github_landing_accepts_user_chosen_final_pass_for_the_exact_scope(self):
-        """A PASS from a user-chosen --final-model unblocks GitHub landing without mutating final_reviewer."""
+        """A PASS from a final round the user chose unblocks GitHub landing without mutating final_reviewer."""
         from agent_box.errors import AgentBoxError
         from workflow_fixtures import candidate
 
@@ -946,7 +946,7 @@ print(json.dumps({"result": "Sync: UNCHANGED"}))
         workflow.save_evidence(self.root, self.parent, {
             **self.saved,
             "validation": {"command": ["true"], "exit": 0},
-            "review": {"verdict": "PASS", "route": other, "chosen_by_user": True},
+            "review": {"verdict": "PASS", "route": other, "chosen_by_user": True, "final_choice": True},
         })
         self.assertEqual(self.run_land()["state"], "Done")
         self.assertEqual(settings.final_reviewer, final)

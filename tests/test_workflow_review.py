@@ -971,7 +971,7 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertFalse(handoff.parent.exists())
         with self.assertRaisesRegex(AgentBoxError, "No native review round is pending"):
             self.native_result()
-        with self.assertRaisesRegex(AgentBoxError, "pass them with --result"):
+        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
             self.run_workflow("review", "1", "--native", "--model", "m")
 
     def test_provider_without_native_does_not_redirect_a_managed_review(self):
@@ -3030,7 +3030,7 @@ class FinalReviewTests(WorkflowCase):
         self.assertEqual(info["choices"]["approve"], "agent-box workflow approve 1 --reason TEXT")
         self.assertEqual([item["model"] for item in info["choices"]["models"]], ["claude:m:high"])
         self.assertTrue(info["choices"]["models"][0]["first_pass"])
-        self.assertIn("--final-model claude:m:high", info["choices"]["models"][0]["command"])
+        self.assertIn("--model claude:m:high", info["choices"]["models"][0]["command"])
         self.assertIn("--author codex", info["choices"]["models"][0]["command"])
         self.assertEqual([item["model"] for item in info["choices"]["unavailable_models"]], ["claude:needs-login:medium"])
         self.assertNotIn("command", info["choices"]["unavailable_models"][0])
@@ -3153,7 +3153,7 @@ class FinalReviewTests(WorkflowCase):
         self.assertEqual(info["category"], "provider-error")
         self.assertEqual([(item["model"], item["first_pass"]) for item in info["choices"]["models"]],
                          [("claude:m:high", False)])
-        self.assertIn("stays at the final stage", caught.exception.message)
+        self.assertIn("The review stage is unchanged", caught.exception.message)
         self.assertNotIn("PASS is kept", caught.exception.message)
 
     def test_final_reviewer_unavailable_does_not_open_for_invalid_answer(self):
@@ -3192,8 +3192,8 @@ class FinalReviewTests(WorkflowCase):
         self.assertIn("reset_at", info)
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["used"], 1)
 
-    def test_final_model_pass_completes_final_stage_and_records_user_choice(self):
-        """A user-chosen final model bypasses reserve, completes and carries, and retires on head move."""
+    def test_named_model_pass_completes_final_stage_and_records_user_choice(self):
+        """A model named at the final stage bypasses reserve, completes and carries, and retires on head move."""
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())):
             self.run_workflow("review", "1", "--managed")
@@ -3201,17 +3201,19 @@ class FinalReviewTests(WorkflowCase):
         with (routing_session("claude"),
               patch.object(workflow, "usage_snapshot", return_value=exhausted),
               patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run):
-            passed = self.run_workflow("review", "1", "--final-model", "claude:m:high")
+            passed = self.run_workflow("review", "1", "--model", "claude:m:high")
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.args[0]["model"], "m")
         self.assertEqual(self.config.workflow.review.final_reviewer, self.final)
         self.assertEqual(passed["final_review"]["stage"], "complete")
         self.assertTrue(passed["final_review"]["chosen_by_user"])
         self.assertEqual(passed["final_review"]["chosen_reviewer"]["model"], "m")
+        self.assertTrue(passed["model_choice"]["final"])
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertFalse(inspected["required"])
         self.assertTrue(inspected["final_review"]["chosen_by_user"])
         self.assertEqual(inspected["final_review"]["chosen_reviewer"]["model"], "m")
+        self.assertTrue(inspected["model_choice"]["chosen_by_user"])
         history = self.run_workflow("review-result", "1", f"--round={passed['round']}")
         self.assertTrue(history["final_review"]["chosen_by_user"])
         self.assertEqual(history["final_review"]["chosen_reviewer"]["model"], "m")
@@ -3234,15 +3236,15 @@ class FinalReviewTests(WorkflowCase):
         self.assertEqual(after["final_review"]["reviewer"], self.final)
         self.assertNotIn("chosen_by_user", after["final_review"])
 
-    def test_final_model_needs_work_keeps_final_stage_with_configured_reviewer_next(self):
-        """A user-chosen final model applies to one round only; ordinary retry uses the configured model."""
+    def test_named_model_needs_work_keeps_final_stage_with_configured_reviewer_next(self):
+        """A model named at the final stage applies to one round only; ordinary retry uses the configured model."""
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())):
             self.run_workflow("review", "1", "--managed")
         findings = answer("Verdict: NEEDS_WORK\n- [HIGH] work.py:1 — Needs fix\n")
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: findings)):
-            result = self.run_workflow("review", "1", "--final-model", "claude:m:high")
+            result = self.run_workflow("review", "1", "--model", "claude:m:high")
         self.assertEqual(result["final_review"]["stage"], "final")
         self.assertTrue(result["final_review"]["chosen_by_user"])
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
@@ -3252,26 +3254,109 @@ class FinalReviewTests(WorkflowCase):
         self.assertEqual(completed["final_review"]["stage"], "complete")
         self.assertNotIn("chosen_by_user", completed["final_review"])
 
-    def test_final_model_refused_outside_final_stage_and_with_conflicting_flags(self):
-        """--final-model is accepted only at stage=final and never mixed with native/result/round flags."""
-        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
-            self.run_workflow("review", "1", "--final-model", "claude:m:high", "--native")
-        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
-            self.run_workflow("review", "1", "--final-model", "claude:m:high", "--result", str(self.report))
-        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
-            self.run_workflow("review", "1", "--final-model", "claude:m:high", "--round", "r1")
-        with self.assertRaisesRegex(AgentBoxError, "current stage is initial.*agent-box workflow review 1"):
-            self.run_workflow("review", "1", "--final-model", "claude:m:high")
-        self.config.workflow.review.final_review = False
-        with self.assertRaisesRegex(AgentBoxError, "Final review is off.*agent-box workflow review 1"):
-            self.run_workflow("review", "1", "--final-model", "claude:m:high")
-        self.config.workflow.review.final_review = True
+    def test_named_model_at_the_initial_stage_advances_to_the_final_stage(self):
+        """A model the user named runs once at the opening stage; its PASS advances exactly like a configured one."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            result = self.run_workflow("review", "1", "--model", "claude:m:high")
+            self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]),
+                             ("initial", "final"))
+            self.assertEqual((result["model_choice"]["chosen_by_user"], result["model_choice"]["final"],
+                              result["model_choice"]["reviewer"]["model"]), (True, False, "m"))
+            history = self.run_workflow("review-result", "1", f"--round={result['round']}")
+            self.assertTrue(history["model_choice"]["chosen_by_user"])
+            inspected = self.run_workflow("inspect", "1")["review"]
+            self.assertEqual(inspected["final_review"]["stage"], "final")
+            self.assertTrue(inspected["model_choice"]["chosen_by_user"])
+            self.assertNotIn("chosen_by_user", inspected["final_review"])
+            completed = self.run_workflow("review", "1", "--managed")
+        self.assertEqual([call.args[0]["model"] for call in run.call_args_list], ["m", self.final["model"]])
+        self.assertEqual(completed["final_review"]["stage"], "complete")
+        self.assertNotIn("model_choice", completed)
+
+    def test_named_model_with_final_completes_the_review_without_an_earlier_pass(self):
+        """--final makes the named round the final one, so one PASS completes the review from the opening stage."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]), ("final", "complete"))
+        self.assertTrue(result["final_review"]["chosen_by_user"])
+        self.assertTrue(result["model_choice"]["final"])
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertFalse(inspected["required"])
+        self.assertEqual(inspected["final_review"]["stage"], "complete")
+        self.assertTrue(inspected["final_review"]["chosen_by_user"])
+        self.assertEqual(self.config.workflow.review.final_reviewer, self.final)
+
+    def test_the_configured_final_reviewer_runs_without_any_other_reviewer_model(self):
+        """An opening round by a named model needs no reviewer list, and neither does the final stage after it."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            with patch.object(self.config.workflow, "models_for", return_value=("workflow.review.models", [])):
+                self.run_workflow("review", "1", "--model", "claude:m:high")
+                completed = self.run_workflow("review", "1", "--managed")
+        self.assertEqual(run.call_args.args[0]["model"], self.final["model"])
+        self.assertEqual(completed["final_review"]["stage"], "complete")
+
+    def test_named_model_needs_work_at_the_initial_stage_leaves_the_configured_route_next(self):
+        """A named opening round that finds work leaves the next round on the configured reviewer."""
+        findings = answer("Verdict: NEEDS_WORK\n- [HIGH] work.py:1 — Needs fix\n")
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: findings)):
+            result = self.run_workflow("review", "1", "--model", "claude:m:high")
+        self.assertEqual((result["verdict"], result["final_review"]["stage"]), ("NEEDS_WORK", "initial"))
+        self.assertTrue(result["model_choice"]["chosen_by_user"])
+        self.fix()
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())) as run:
+            second = self.run_workflow("review", "1", "--managed")
+        self.assertEqual(run.call_args.args[0]["model"], "m")
+        self.assertNotIn("model_choice", second)
+
+    def test_named_model_that_cannot_run_at_the_initial_stage_starts_nothing_else(self):
+        """An unusable named model reports the reason and the fix before work; no other model runs in its place."""
+        def which_for(name, path=None):
+            return None if "codex" in name else name
+
+        with (routing_session("claude"), patch.object(workflow.shutil, "which", side_effect=which_for),
+              patch.object(workflow, "run") as run):
+            with self.assertRaisesRegex(AgentBoxError, "cannot run.*Fix: install its CLI"):
+                self.run_workflow("review", "1", "--model", "codex:chosen-final-model:high")
+        run.assert_not_called()
+        inspected = self.run_workflow("inspect", "1")["review"]
+        self.assertEqual(inspected["budget"]["used"], 0)
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
+        self.assertEqual(inspected["final_review"]["stage"], "initial")
+
+    def test_named_model_leaves_configuration_pins_and_tiers_unchanged(self):
+        """One launch with a named model never edits the configuration, session pins or task tiers."""
+        settings = self.config.workflow.review
+        before = copy.deepcopy((settings.models, settings.final_reviewer, settings.tiers,
+                                self.config.workflow.pins, settings.final_review))
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--model", "claude:m:high")
+            self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
+        self.assertEqual((settings.models, settings.final_reviewer, settings.tiers,
+                          self.config.workflow.pins, settings.final_review), before)
+
+    def test_named_model_refuses_flags_that_describe_another_route(self):
+        """A named model runs one managed round; native, round, effort and provider flags describe another route."""
+        for flags in (["--native"], ["--round", "r1"], ["--effort", "high"], ["--provider", "claude"]):
+            with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
+                self.run_workflow("review", "1", "--model", "claude:m:high", *flags)
+        with self.assertRaisesRegex(AgentBoxError, "--effort describes a native answer"):
+            self.run_workflow("review", "1", "--effort", "high")
+        with self.assertRaisesRegex(AgentBoxError, "--final needs a round started with --model SPEC"):
+            self.run_workflow("review", "1", "--final")
+        with self.assertRaisesRegex(AgentBoxError, "--final needs a round started with --model SPEC"):
+            self.run_workflow("review", "1", "--result", str(self.report), "--final")
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())):
             self.run_workflow("review", "1", "--managed")
-            self.run_workflow("review", "1", "--final-model", "claude:m:high")
-        with self.assertRaisesRegex(AgentBoxError, "current stage is complete.*agent-box workflow review 1"):
-            self.run_workflow("review", "1", "--final-model", "claude:m:high")
+            self.run_workflow("review", "1", "--model", "claude:m:high")
+        self.assertIn("no round started", self.run_workflow("review", "1", "--model", "claude:m:high")["outcome"])
 
     def test_final_reviewer_cli_json_outputs_structured_choices(self):
         """The CLI error output carries final_reviewer_unavailable alongside error and failures."""
