@@ -960,6 +960,37 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
                 self.assertFalse(list(root.glob("pending-read-*")))
                 self.assertEqual(role_tools.read_diagnostics(root), [])
 
+    def test_an_update_left_by_an_earlier_agent_is_journaled_once_after_a_reread(self):
+        """The next agent has no receipt of that update; without a grant its missing comment was lost for good."""
+        from agent_box.tracker.core import Task
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adapter = Mock()
+            adapter.get.side_effect = lambda ident: Task(ident, "p", "title", description="saved", revision="r")
+            adapter.subtree.return_value = ["p"]
+            adapter.comment.return_value = {"id": 7}
+            settings = dict(launcher=["agent-box"], environment={}, failed=str(root / "failed"),
+                            assignment={"parent": "", "source": "1", "unjournaled": ["2"]})
+
+            def call(action, task):
+                return role_tools.tracker(root, settings, dict(action=action, task=task, text="note", canonical_id=True))
+
+            with patch.object(role_tools.subprocess, "run", side_effect=self.tracker_cli(adapter)):
+                call("get", "1")
+                for task in ("2", "3"):
+                    with self.assertRaises(role_tools.TrackerCheck):
+                        call("comment", task)
+                call("get", "2")
+                self.assertEqual(json.loads(call("comment", "2"))["id"], 7)
+                # The run wrote something, so its report must say UPDATED.
+                self.assertTrue((root / "tracker-verified").exists())
+                call("get", "2")
+                with self.assertRaises(role_tools.TrackerCheck):
+                    call("comment", "2")
+            adapter.comment.assert_called_once()
+            self.assertEqual(role_tools.sync_evidence(root, str), {"confirmed_updates": [{"task": "2", "comment": "7"}]})
+
     def test_zero_exit_without_a_comment_id_retains_the_journal_and_blocks_replay(self):
         """A missing receipt cannot clear a verified update, even if the tracker exits successfully."""
         with tempfile.TemporaryDirectory() as tmp, patch.object(role_tools.subprocess, "run") as run:

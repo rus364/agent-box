@@ -853,6 +853,9 @@ def tracker(root, config, args, work_fds=()):
     def obligation(task_id):
         return failed.with_name("journal-" + hashlib.sha256(task_id.encode()).hexdigest())
 
+    def reread(task_id):
+        return failed.with_name("reread-" + hashlib.sha256(task_id.encode()).hexdigest())
+
     action, task = args.get("action"), args.get("task")
     if action == "get" and isinstance(task, str) and not args.get("canonical_id"):
         # A successful retry with the same reference must clear its failed read.
@@ -889,7 +892,11 @@ def tracker(root, config, args, work_fds=()):
                 raise TrackerCheck("missing_revision")
         if source:
             # Only the tracker can tell whether a different spelling names a pending update.
+            # An update left by an earlier run may be journaled once, after this run has read the task.
             journals = {}
+            for ident in config["assignment"].get("unjournaled", ()) if action == "comment" else ():
+                with contextlib.suppress(OSError, ValueError):
+                    journals[ident] = _read_receipt(reread(ident))
             for path in failed.parent.glob("journal-*"):
                 receipt = _read_receipt(path)
                 journals[receipt["task"]] = receipt["digest"] if receipt["verified"] else None
@@ -1038,6 +1045,9 @@ def tracker(root, config, args, work_fds=()):
                     if not update["verified"]:
                         atomic_write_json(journal, {**update, "verified": True}, 0o600)
                         failed.with_name("tracker-verified").touch()
+                elif (canonical in config["assignment"].get("unjournaled", ())
+                      and not (reread(canonical).exists() and _read_receipt(reread(canonical)) is None)):
+                    atomic_write_json(reread(canonical), hashlib.sha256(found["description"].encode()).hexdigest(), 0o600)
                 if canonical == source:
                     failed.with_name("tracker-read").touch()
             if args.get("comments"):
@@ -1072,7 +1082,12 @@ def tracker(root, config, args, work_fds=()):
             # The marker's spaces keep it distinct from IDs eligible for display.
             receipt_id = comment if DISPLAY_COMMENT_ID.fullmatch(comment) else "(opaque comment ID)"
             atomic_write_json(failed.with_name("confirmed-" + key), {"task": task, "comment": receipt_id}, 0o600)
-            obligation(task).unlink(missing_ok=True)
+            if obligation(task).exists():
+                obligation(task).unlink()
+            else:
+                failed.with_name("tracker-verified").touch()
+            if reread(task).exists():
+                atomic_write_json(reread(task), None, 0o600)
         # The journal is retired after the comment lands. Keep both operation keys
         # until the launcher can compare the provider's failed calls.
         with open_private_file(attempted, append=True) as stream:

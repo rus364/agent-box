@@ -346,18 +346,20 @@ def describe(root, task, scope, config):
               "execution": execution(config, "sync", config.workflow.effective_tier(task.tier), task.id,
                                      event=event if due else "manual"),
               "command": f"agent-box workflow sync {task.id}", "last_result": prior or None}
+    # A model the user named has no substitute, so the next run names it too.
+    rerun = shlex.join(["agent-box", "workflow", "sync", task.id, "--event", event,
+                        *(["--model", prior["model_choice"]] if prior.get("model_choice") else [])])
     if due:
-        result["next_step"] = (f"Run plan sync through ab-sync: agent-box workflow sync {task.id} "
-                               f"--event {event}; do this before starting affected work")
+        result["next_step"] = f"Run plan sync through ab-sync: {rerun}; do this before starting affected work"
     elif prior.get("status") in ("RUNNING", "ERROR", "BLOCKED"):
         decision_first = "Settle the reported decision, then run" if prior["status"] == "BLOCKED" else "Run"
-        result["next_step"] = (f"{decision_first} agent-box workflow sync {task.id} --event {event}. The next agent continues from "
+        result["next_step"] = (f"{decision_first} {rerun}. The next agent continues from "
                                "the recorded writes. If you finished the work yourself, record it with "
                                f"agent-box workflow sync {task.id} --reconcile FILE")
     elif prior.get("status") == "NATIVE":
         result["next_step"] = (f"Record the native sync agent's answer with agent-box workflow sync {task.id} --result FILE. "
                                "If it did not start or stopped without an answer, run "
-                               f"agent-box workflow sync {task.id} --event {event} --managed")
+                               f"{rerun} --managed")
     return result
 
 
@@ -787,12 +789,14 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             selected = startable or selected
     result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
               "backend": "native" if route else "managed",
-              **({"chosen_by_user": True} if model is not None else {}),
+              **({"chosen_by_user": True, "model_choice": model} if model is not None else {}),
               **({"failures": skipped} if skipped else {}),
               **({"previous_writes": previous_writes} if previous_writes else {}),
               **({"previous_run": previous_run} if previous_run else {})}
     assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
                   "scope": scope, "pinned_head": head}
+    if pending := workflow.unjournaled_updates(previous_writes):
+        assignment["unjournaled"] = pending
     if route:
         ensure_description_lock(root, task.id)
     else:

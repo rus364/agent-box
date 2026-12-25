@@ -761,8 +761,8 @@ Speed must be `inherit`.
 Install Freehand outside the checkout for managed workers. Each MCP call
 can import Python modules from the script directory. If a worker's write
 grant covers the executable, its symlink target, the script directory or
-the installation prefix, preflight stops with a configuration error.
-No fallback runs. This check does not apply to scouts, reviewers or Plan sync.
+the installation prefix, preflight skips Freehand with a configuration error
+and the next candidate runs. This check does not apply to scouts, reviewers or Plan sync.
 
 - **ChatGPT plan.** Sign in with `agent-box --host freehand login` or
   `agent-box freehand login`. In a box, start with `freehand` or
@@ -835,7 +835,8 @@ Because Freehand 0.1.6 exposes only `bash` behind its `pre_bash` gate and
 receipt-checked `scope` MCP server, an ungranted Freehand worker uses scoped
 file tools for the whole checkout (`./`) while other candidates in the same
 list keep ordinary tools.
-Ambiguous activity, invalid evidence and malformed streams stop the chain.
+Ambiguous activity, invalid evidence and malformed streams fail the run. The
+next candidate continues unless the worker already left edits.
 Cancellation stops Bash, MCP and tracker descendants and closes the broker.
 
 ### Delegation approvals

@@ -2956,7 +2956,18 @@ def previous_writes_note(writes):
             + json.dumps(writes, ensure_ascii=False)
             + "\nconfirmed_updates are saved and journaled: do not repeat them. outstanding_updates may lack their "
               "journal comment. unconfirmed_write may or may not have landed. Reread those tasks with their comments "
-              "before writing, then make only the missing changes.\n")
+              "before writing, then make only the missing changes and comments. Report Sync: UPDATED only if you wrote "
+              "something in this run.\n")
+
+
+def unjournaled_updates(writes):
+    """Tasks whose saved description still needs its journal comment after these runs, in order."""
+    tasks = {}
+    for entry in writes:
+        for item in entry.get("confirmed_updates", ()):
+            tasks.pop(item["task"], None)
+        tasks.update(dict.fromkeys(item["task"] for item in entry.get("outstanding_updates", ())))
+    return list(tasks)
 
 
 def write_evidence(category, evidence):
@@ -2978,7 +2989,8 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
     managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     candidates = [selected, *selected["fallbacks"]]
     failures, previous_writes = [], []
-    rejected, note = 0, ""
+    unjournaled = (assignment or {}).get("unjournaled", ())
+    rejected, note, left_edits = 0, "", ""
     # Only a successor needs to know what a worker changed.
     before = current = checkout_state(root) if role == "worker" and len(candidates) > 1 else None
     for index, candidate in enumerate(candidates, 1):
@@ -3018,6 +3030,9 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 failures[-1]["stage"] = exc.stage
             if role == "sync" and not exc.before_work and not exc.sync_read_only:
                 previous_writes.append(write_evidence(exc.category, exc.diagnostic))
+                if assignment:
+                    earlier = {"outstanding_updates": [{"task": ident} for ident in unjournaled]}
+                    assignment = {**assignment, "unjournaled": unjournaled_updates([earlier, *previous_writes])}
                 note = previous_writes_note(previous_writes)
                 if on_sync_checkpoint:
                     on_sync_checkpoint({"previous_writes": list(previous_writes)})
@@ -3040,21 +3055,22 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                 kept = after is None or after != current
                 current = after
                 cut_off = exc.category in PROVIDER_UNAVAILABLE | {"provider-error"}
-                if last or exc.category == "timeout" or kept and not cut_off:
+                if last or exc.time_limit or kept and not cut_off:
                     raise failure(f"Managed worker failed ({exc.category}): {exc} Any edits it made are kept in the checkout. "
                                   "Check them, then continue with a new worker or finish yourself", failures) from None
                 if kept:
                     note = successor_note(exc.category, before, after)
+                    left_edits = ". Edits of an earlier worker are kept in the checkout; check them before you continue"
             if not exc.before_work and exc.category not in PROVIDER_UNAVAILABLE:
                 rejected += 1
                 if rejected == REJECTED_ANSWER_LIMIT and index < len(candidates):
                     raise failure(f"{REJECTED_ANSWER_LIMIT} {role} runs ended without a usable answer; "
-                                  "read the failures before starting more models", failures) from None
+                                  f"read the failures before starting more models{left_edits}", failures) from None
     if role == "sync" and previous_writes:
         raise ProviderFailures("The sync agent may have written tasks", failures)
     if role == "sync":
         raise NoSyncProvider("No available plan sync provider", failures)
-    raise ProviderFailures("No provider produced a valid answer", failures)
+    raise ProviderFailures(f"No provider produced a valid answer{left_edits}", failures)
 
 
 def startable_route(selected, native_route=lambda candidate: None, *, check=True):

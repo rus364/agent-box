@@ -1370,7 +1370,9 @@ class DelegateCommandTests(WorkflowCase):
                     return ANSWER
                 if edits:
                     changed.write_text("unfinished = True\n")
-                raise provider_runner.ProviderFailure(message, category, stage="execution")
+                failure = provider_runner.ProviderFailure(message, category, stage="execution")
+                failure.time_limit = category == "timeout"
+                raise failure
 
             with self.subTest(category=category, edits=edits), patch.object(workflow, "run", side_effect=provider) as run:
                 if stops:
@@ -1383,6 +1385,29 @@ class DelegateCommandTests(WorkflowCase):
                     self.assertEqual(self.delegate("worker", "--managed")["route"]["model"], "worker-fallback")
                     self.assertNotIn("previous worker", run.call_args.args[3])
             changed.unlink(missing_ok=True)
+
+    def test_a_providers_own_request_timeout_does_not_count_as_the_worker_time_limit(self):
+        """An upstream 408 says nothing about the size of the assignment, so another model continues."""
+        self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
+        late = provider_runner.ProviderFailure("upstream error: 408", "timeout")
+        with patch.object(workflow, "run", side_effect=[late, ANSWER]):
+            self.assertEqual(self.delegate("worker", "--managed")["route"]["model"], "worker-fallback")
+
+    def test_an_exhausted_list_still_mentions_the_edits_an_earlier_worker_left(self):
+        """The last failure is about the provider, but the checkout is no longer as the coordinator left it."""
+        def provider(route, *args, **kwargs):
+            if route["model"].startswith("absent"):
+                raise provider_runner.ProviderFailure("missing CLI", "unavailable", stage="launch")
+            with (self.root / "change.py").open("a") as stream:
+                stream.write("more = True\n")
+            raise provider_runner.ProviderFailure("cut off", "provider-error")
+
+        first = list(self.config.workflow.worker.models)
+        for names in (("absent",), ("two", "three", "four")):
+            self.config.workflow.worker.models = first + [candidate("codex", name, "high") for name in names]
+            with self.subTest(names=names), patch.object(workflow, "run", side_effect=provider), \
+                    self.assertRaisesRegex(workflow.ProviderFailures, "Edits of an earlier worker are kept in the checkout"):
+                self.delegate("worker", "--managed")
 
     def test_a_pick_that_cannot_start_passes_to_the_sessions_own_subagent(self):
         """A signed-out opener must not turn the next model, which this session can run itself, into a second process."""

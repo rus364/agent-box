@@ -1470,6 +1470,33 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(run.call_count, 2)
         self.assertEqual(result["route"]["model"], "two")
 
+    def test_the_next_agent_may_journal_updates_that_earlier_agents_left(self):
+        """Only tasks whose comment is still missing are granted, across launches and within one."""
+        writes = [{"stopped": "ERROR", "outstanding_updates": [{"task": "2"}, {"task": "3"}]},
+                  {"stopped": "quota", "confirmed_updates": [{"task": "2", "comment": "71"}]}]
+        self.assertEqual(workflow.unjournaled_updates(writes), ["3"])
+        self.assertEqual(workflow.unjournaled_updates([{
+            "confirmed_updates": [{"task": "2", "comment": "71"}], "outstanding_updates": [{"task": "2"}]}]), ["2"])
+        plan_sync.save(self.root, self.task, self.sync_scope, {
+            "status": "ERROR", "backend": "managed", "event": "plan", "head": workflow.gw.head_sha(self.root),
+            "outstanding_updates": writes[0]["outstanding_updates"]})
+        self.config.workflow.sync.models.append(candidate("codex", "second", "high"))
+        late = ProviderFailure("cut off", "quota")
+        late.diagnostic = {"confirmed_updates": [{"task": "2", "comment": "71"}],
+                           "outstanding_updates": [{"task": "4", "stage": "updated"}]}
+        with patch.object(workflow, "run", side_effect=[late, "Sync: UPDATED"]) as run:
+            self.run_workflow("sync", "1", "--managed")
+        self.assertEqual([call.args[0]["assignment"]["unjournaled"] for call in run.call_args_list],
+                         [["2", "3"], ["3", "4"]])
+
+    def test_inspect_repeats_the_model_the_user_named(self):
+        """A named model has no substitute, so the suggested command may not switch to the configured list."""
+        named = "codex:sync:high"
+        with patch.object(workflow, "run", side_effect=ProviderFailure("cut off", "quota")), \
+                patch.object(workflow, "preflight"), self.assertRaises(AgentBoxError):
+            self.run_workflow("sync", "1", "--managed", "--model", named)
+        self.assertIn(f"workflow sync 1 --event manual --model {named}", self.run_workflow("inspect", "1")["next_step"])
+
     def test_launched_minimax_configuration_error_leaves_sync_required(self):
         """A CLI settings error before any events wrote nothing, so correcting the settings is enough."""
         from agent_box import config, mcode_launch

@@ -336,7 +336,8 @@ can retract the first attempt. Each completed write adds a digest of the action
 and destination to `tracker-attempted`. A failed call matching a completed
 write, or one that cannot be distinguished from it, prevents acceptance.
 A pending write blocks another dispatch in the same turn. Confirmed and
-outstanding writes go to the next agent, in this launch or a later one. An
+outstanding writes go to the next agent, in this launch or a later one. That
+agent may journal an outstanding update once it has reread the task. An
 unconfirmed write ends the launch, since its tracker child can still run while
 this launch holds the task lock. A later run gets that lock only after the
 child exits.
