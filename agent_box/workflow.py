@@ -2531,6 +2531,16 @@ def authors_missing(config, authors):
             and "reviewer" not in config.workflow.pins)
 
 
+def available_providers():
+    from .agy_launch import binary_name as agy_binary
+    from .external_launch import builtin_environment
+    from .freehand_launch import binary_name as freehand_binary
+    search = coordinator_path(builtin_environment(os.environ))
+    binaries = {"agy": agy_binary(), "freehand": freehand_binary()}
+    return {p for p in AGENT_PROVIDERS
+            if shutil.which(binaries.get(p, mcode.managed_binary(p)), path=search)}
+
+
 def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailable_reviewer=None, model_source=None):
     """Consume one launch choice, with ordered fallbacks bound to their APIs."""
     if model_source is not None:
@@ -2541,14 +2551,9 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailab
     subscribed = {spec["provider"] for spec in models
                   if not spec.get("api_provider") and spec["provider"] in USAGE_PROVIDERS}
     usage = {p: usage_snapshot(p, no_cache=True) for p in sorted(subscribed)}
-    from .external_launch import builtin_environment, check_model_effort
-    from .agy_launch import binary_name as agy_binary
-    from .freehand_launch import binary_name as freehand_binary
-    search = coordinator_path(builtin_environment(os.environ))
-    binaries = {"agy": agy_binary(), "freehand": freehand_binary()}
+    from .external_launch import check_model_effort
     result = select(config.workflow, role, tier, usage, authors=authors, balance=balance_vendor, model_source=model_source,
-                    available=[p for p in AGENT_PROVIDERS
-                               if shutil.which(binaries.get(p, mcode.managed_binary(p)), path=search)],
+                    available=available_providers(),
                     **({"unavailable_reviewer": unavailable_reviewer} if unavailable_reviewer is not None else {}),
                     **({"final_reviewer": final_reviewer} if final_reviewer is not None else {}))
     for candidate in [result, *result["fallbacks"]]:
@@ -4509,9 +4514,15 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
                               budget=config.workflow.text_max_bytes - len(known.encode("utf-8")))
     except AgentBoxError:
-        # The stated cut must also suffice for a managed route.
-        refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
-                              budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
+        # The stated cut must suffice for every model selection can use, including its scope instructions.
+        if not native:
+            available = available_providers()
+            models = [item for item in models if item["provider"] in available] or models
+            chain = {**models[0], "fallbacks": models[1:]}
+            fixed = managed_prompt(config.workflow, chain, args.role, root, fixed, assignment={"writes": writes}) or fixed
+            refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
+                                  budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8"))
+                                  - prompt_overhead(models))
         raise
     text_delivery.prepare(config)
     if native and args.model is None:
