@@ -50,7 +50,7 @@ Every bound project needs exactly these five states on its board:
 
 | State | Meaning |
 | --- | --- |
-| Backlog | Requirements or scheduling are not ready |
+| Backlog | Requirements or scheduling are not ready. Starting the task moves it to In progress |
 | Ready | Specified; dependencies and ownership are checked before starting |
 | In progress | Claimed by the token's user and being worked on |
 | In review | The parent's work is accepted locally; landing is pending |
@@ -150,15 +150,16 @@ For unlinked decisions, search by a relevant term with `--include-done`.
 
 ## Failures and retries
 
-There are no automatic retries. Every error carries a `category` and a
-`retryable` hint about the failed request.
+A read that fails on the connection or with HTTP 502, 503 or 504 is repeated up
+to twice. A write is sent once, because a lost reply does not show whether it was applied. Every error
+carries a `category` and a `retryable` hint about the failed request.
 
-- `transport` on a read: retry the read.
+- `transport` on a read: the repeats failed too. Check the connection.
 - `unknown-outcome`: a write may have been applied. Reread the task (or
   `comments ID`) before writing again; after an uncertain `create`, search by
   title with `--include-done` instead of creating a second task.
-- `conflict`: the task changed since it was read, for example a checklist
-  revision that moved because someone commented. Read again, then write.
+- `conflict`: what you read has changed, for example a checklist item was
+  added or reworded. Read again, then write.
 
 If `create` returns an error naming a newly created task, inspect that ID
 and finish the missing steps, including any requested tier. Do not create it

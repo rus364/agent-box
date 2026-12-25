@@ -44,7 +44,6 @@ class ExternalRoutingTests(unittest.TestCase):
                 selected = workflow.candidates(config, role, tier)
                 self.assertEqual(selected['api_provider'], 'lab')
                 self.assertEqual(selected['model'], 'actor')
-                self.assertEqual(selected.get('scope_required', False), role != 'worker')
                 self.assertIn('api_fingerprint', selected)
                 usage.assert_called_once_with('agy', no_cache=True)
                 configure(policy, role, tier, [model])

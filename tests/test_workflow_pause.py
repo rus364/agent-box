@@ -390,14 +390,15 @@ class PauseTests(WorkflowCase):
             self.run_workflow('resume', '1')
         self.assertEqual(gw.current_branch(self.root), 'main')
 
-    def test_backlog_resume_requires_the_users_ready_decision(self):
-        """Resume may not undo a deliberate deferral or silently unblock a task."""
+    def test_backlog_resume_starts_the_task_and_says_so(self):
+        """Naming the task is the decision to continue it, so a separate move to Ready added nothing."""
         self.task.state = 'Backlog'
-        self.stop('--no-push')
-        with self.assertRaisesRegex(AgentBoxError, 'Ask the user'):
-            self.run_workflow('resume', '1')
-        self.assertEqual(self.task.state, 'Backlog')
-        self.adapter.set_state.assert_not_called()
+        self.assertIn('ask them first', self.stop('--no-push')['next'])
+        self.adapter.update.side_effect = lambda task, fields: task
+        result = self.run_workflow('resume', '1')
+        self.assertEqual(self.task.state, 'In progress')
+        self.assertEqual(gw.current_branch(self.root), self.branch)
+        self.assertIn('Task 1 was started from Backlog', result['warnings'])
 
     def test_child_checkpoint_preserves_both_child_and_parent_refs(self):
         """A child checkpoint needs its parent's name as well as the objects in child history."""

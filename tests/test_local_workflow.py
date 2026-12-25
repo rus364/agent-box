@@ -1246,7 +1246,7 @@ class LocalPushTests(LandingCase):
             self.dispatch(["land", "7", "merge"])
         for message in (" ".join(before["blockers"]), str(refused.exception),
                         self.dispatch(["inspect", "7"])["next_step"]):
-            for detail in ("merge main", "workflow inspect 7", "validate", "reported review requirement"):
+            for detail in ("merges main first", "workflow inspect 7", "workflow validate 7 -- ", "review requirement"):
                 self.assertIn(detail, message)
         gw.git(self.root, "merge", "--no-edit", "main")
         for command in (["inspect", "7"], ["land", "7", "inspect"]):

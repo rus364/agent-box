@@ -381,7 +381,25 @@ def _preview_status(result):
     return {"status": "unavailable"}
 
 
-def base_change(root, branch, base, head, base_head, task_id, *, advisory=False, worktree=None, fetched_base=False):
+def merge_base(root, change):
+    """Merge the exact previewed base commit into the exact previewed task head."""
+    if current_branch(root) != change["branch"] or head_sha(root) != change["head"]:
+        raise AgentBoxError("The task branch moved while its base was checked; retry the command")
+    # Git honors --no-overwrite-ignore only for fast-forwards; a real merge replaces ignored files silently.
+    check_switch_files(root, change["base_head"], change["base"])
+    message = f"Merge branch '{change['base']}' into {change['branch']}"
+    try:
+        git(root, "merge", "--no-ff", "--no-autostash", "-m", message, change["base_head"], timeout=300)
+    except AgentBoxError as exc:
+        # A rejecting hook leaves the staged merge behind; the caller required a clean checkout, so nothing else is lost.
+        if (git_dir(root) / "MERGE_HEAD").exists():
+            git(root, "merge", "--abort")
+        raise AgentBoxError(f"Could not merge {change['base']} into {change['branch']}; the branch is unchanged. {exc}") from None
+    return {"base": change["base"], "base_head": change["base_head"], "head": head_sha(root)}
+
+
+def base_change(root, branch, base, head, base_head, task_id, *, advisory=False, worktree=None, fetched_base=False,
+                command=None):
     """Use the branch's actual integration target, with no fetch or ref updates."""
     if not head or not base_head or _is_ancestor(root, base_head, head):
         return None
@@ -410,9 +428,15 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
         message += "Check the pull request's mergeability and branch protection. If you integrate the base, run " + recheck
     elif fetched_base:
         message += "Check live origin and reconcile the local base before reviewing the parent. Run " + recheck
+    elif status == "clean":
+        validate = f"agent-box workflow validate {task_id} -- {shlex.join(command) if command else 'COMMAND ARGS'}"
+        message += (f"Run {validate}. It merges {base} first. " if worktree is not None else
+                    f"From a clean {branch}, merge {base}, then run {validate}. ")
+        message += f"Then follow the review requirement from agent-box workflow inspect {task_id}"
+        message += " and retry."
     elif worktree is not None:
         message += (f"Merge {base} in the task worktree at {worktree} and handle conflicts via ab-work step 2. Run "
-                    + recheck + f" Then retry agent-box workflow finish {task_id}.")
+                    + recheck + " Then retry.")
     else:
         message += f"From a clean {branch}, merge {base} and handle conflicts via ab-work step 2. Run " + recheck
     return {**change, "status": "diverged", "preview": preview, "message": message}
@@ -595,6 +619,19 @@ def worktree_changes(root, *, include_untracked=True):
     # Preserve readable UTF-8 and XY columns even beside opaque path bytes.
     output = output.decode("utf-8", "backslashreplace")
     return output.removesuffix("\n").split("\n") if output else []
+
+
+def changed_files(root):
+    """Exact names of changed and untracked files; the readable report quotes some of them."""
+    entries = iter(_worktree_read(root, [], "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                                  "--ignore-submodules=none").split(b"\0"))
+    names = []
+    for entry in entries:
+        if entry:
+            names.append(os.fsdecode(entry[3:]))
+            if set(b"RC") & set(entry[:2]):
+                next(entries, None)  # The source of a rename or copy follows as its own field.
+    return names
 
 
 def change_sample(changes):
@@ -1108,8 +1145,8 @@ def check_branch_start(root, branch, *, resume, existing_only=False, verified_he
     return local, remote
 
 
-def check_switch_files(root, target):
-    """Name files, ignored ones included, that git switch would refuse to overwrite, before anything is claimed."""
+def check_switch_files(root, target, source="the task branch"):
+    """Name files, ignored ones included, that taking the target's files would overwrite, before anything changes."""
     def names(*args):
         return [os.fsdecode(name) for name in git(root, *args, raw=True).split(b"\0") if name]
 
@@ -1129,7 +1166,7 @@ def check_switch_files(root, target):
                 blocked.update(names("ls-files", "--others", "-z", "--", f":(literal){name}")[:1])
     if blocked:
         shown = ", ".join(map(ascii, sorted(blocked)[:5])) + (f" and {len(blocked) - 5} more" if len(blocked) > 5 else "")
-        raise AgentBoxError(f"Files in this checkout would be overwritten by the task branch: {shown}. "
+        raise AgentBoxError(f"Files in this checkout would be overwritten by {source}: {shown}. "
                             "Move them away and retry")
 
 

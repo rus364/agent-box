@@ -18,7 +18,7 @@ import urllib.request
 from urllib.parse import urlencode, urlsplit
 import zlib
 
-from .core import TrackerError
+from .core import TrackerError, retry_read
 
 DEFAULT_API = "https://api.github.com"
 REST_ISSUES_PAGE_SIZE = 100
@@ -254,11 +254,13 @@ class GitHubClient:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
-        try:
+
+        def send():
             with self.opener(request, timeout=self.timeout) as response:
-                payload = response.read()
-                status = getattr(response, "status", 200)
-                response_headers = getattr(response, "headers", None)
+                return response.read(), getattr(response, "status", 200), getattr(response, "headers", None)
+
+        try:
+            payload, status, response_headers = retry_read(send, write=write, timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             try:
                 raw_bytes = exc.read()
