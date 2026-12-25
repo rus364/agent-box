@@ -331,6 +331,47 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                                              [{"category": "operation_failed", "tool": tool}])
                         self.assertFalse((root / "other").exists())
 
+    def test_ordinary_worker_timeout_preserves_denied_child_tools(self):
+        """A denied delegation must stay visible when a later command hangs until the limit."""
+        from agent_box import agy_launch, config, mcode_launch, provider_runner as runner, workflow
+        from test_agy_workflow import ROUTE
+        from test_mcode_workflow import events, stream
+
+        def managed(route, role, api_config, private, env, root, read_paths, **kwargs):
+            return [provider], env, root, {"modelId": "fixture"} if provider == "mcode" else model, None, None
+
+        def launch(command, **kwargs):
+            if provider == "mcode":
+                rows = events({"modelId": "fixture"}, "report")
+                item = dict(id="child", type="tool_call", toolCall=dict(name="task", arguments={"prompt": "private"}, status=1))
+                written = [*rows[:3], dict(rows[3], item=item)]
+            else:
+                step = dict(conversation_id="turn", step_type="tool", tool_name="invoke_subagent", state="ERROR", step_index=1)
+                written = [dict(event="init", conversation_id="turn", init=dict(cwd=str(kwargs["cwd"]), model=model)),
+                           dict(event="step_update", step_update=step)]
+            kwargs["stdout"].buffer.write(stream(written))
+            kwargs["stdout"].flush()
+            process = unittest.mock.Mock(returncode=None)
+            process.communicate.side_effect = runner.subprocess.TimeoutExpired(provider, 1)
+            return process
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(config, "effective_config", return_value=config.Config()),
+              patch.object(runner, "WORKFLOW_STATE", Path(tmp) / "state"),
+              patch.object(agy_launch, "managed", side_effect=managed),
+              patch.object(mcode_launch, "managed", side_effect=managed),
+              patch.object(runner.subprocess, "Popen", side_effect=launch)):
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for provider, model, tool in (("mcode", "minimax/MiniMax-M3", "task"), ("agy", ROUTE["model"], "invoke_subagent")):
+                with self.subTest(provider=provider), self.assertRaises(workflow.ProviderFailures) as caught:
+                    workflow.execute(config.Config().workflow, dict(provider=provider, model=model, effort="default", fallbacks=[]),
+                                     "worker", root, "brief")
+                public = workflow.diagnostic_path(caught.exception.failures[0])
+                self.assertEqual(public["category"], "timeout")
+                self.assertIn({"category": "out_of_scope", "tool": tool}, public["provider_tool_issues"])
+                self.assertNotIn("private", json.dumps(public["provider_tool_issues"]))
+
     def test_scoped_worker_timeout_preserves_safe_provider_tool_issues(self):
         """An interrupted exchange can contain tool evidence without a usable worker report."""
         from agent_box import agy_launch, config, mcode_launch, provider_runner as runner, role_tools, workflow

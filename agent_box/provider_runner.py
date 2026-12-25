@@ -1872,13 +1872,14 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             issues = {}
             with contextlib.suppress(ProviderFailure):
                 if mini:
-                    final_message(stream, 1, expected, allowed, issues, diagnostics_only=True)
+                    final_message(stream, 1, expected, allowed, issues, diagnostics_only=True, ordinary=not scoped)
                 else:
-                    final_message(stream, 1, "", expected, cwd, allowed, issues, diagnostics_only=True)
+                    final_message(stream, 1, "", expected, cwd, allowed, issues, diagnostics_only=True,
+                                  **({"ordinary": not scoped} if antigravity else {}))
             return issues.get("provider_tool_issues", [])
 
         recovery = None
-        stream_diagnostics = scoped and private_profile
+        stream_diagnostics = private_profile
         with capture("stdout") as stdout, capture("stderr") as stderr:
             counters = None
             parsed = False
@@ -2142,7 +2143,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
-                if scoped and not parsed:
+                if (scoped or stream_diagnostics) and not parsed:
                     # A timeout or interruption can leave tool events without a validated response.
                     issues = saved_issues
                     with contextlib.suppress(OSError, UnicodeError):
