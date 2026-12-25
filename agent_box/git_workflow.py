@@ -431,10 +431,10 @@ def base_change(root, branch, base, head, base_head, task_id, *, advisory=False,
         message += (f"Run {validate}. It merges {base} first. " if worktree is not None else
                     f"From a clean {branch}, merge {base}, then run {validate}. ")
         message += f"Then follow the review requirement from agent-box workflow inspect {task_id}"
-        message += f" and retry agent-box workflow finish {task_id}." if worktree is not None else "."
+        message += " and retry."
     elif worktree is not None:
         message += (f"Merge {base} in the task worktree at {worktree} and handle conflicts via ab-work step 2. Run "
-                    + recheck + f" Then retry agent-box workflow finish {task_id}.")
+                    + recheck + " Then retry.")
     else:
         message += f"From a clean {branch}, merge {base} and handle conflicts via ab-work step 2. Run " + recheck
     return {**change, "status": "diverged", "preview": preview, "message": message}

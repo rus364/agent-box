@@ -1856,6 +1856,11 @@ def review_base(root, config, task, parent, info, base, *, writing_for=None):
     return recovered, approved
 
 
+def managed_checkout_of(root, branch):
+    """The checkout validation may merge into: this one, if agent-box created it for the branch."""
+    return root if managed_storage_key(root) is not None and gw.current_branch(root) == branch else None
+
+
 def last_validation(root, task):
     return read_evidence(root, task).get("validation", {}).get("command")
 
@@ -1893,7 +1898,7 @@ def task_base_change(root, config, task, parent, info, current, *, prefer_fetche
     fetched_base = prefer_fetched_base and not advisory and base_ref == f"refs/remotes/origin/{base}"
     return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
                           base_head, task.id, advisory=advisory, fetched_base=fetched_base,
-                          worktree=root if managed_storage_key(root) is not None else None,
+                          worktree=managed_checkout_of(root, branch),
                           command=last_validation(root, task))
 
 
