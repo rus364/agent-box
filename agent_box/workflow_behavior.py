@@ -54,7 +54,7 @@ COORDINATOR_MODELS = (
 COORDINATOR_REVIEW = (
     "Route review fixes and merge conflicts through ab-work step 2. "
     "Keep LOW notes on PASS as optional observations. Treat an omitted line number as an unknown location. "
-    "Zero or multiple verdict lines get one free format repair. Send a native repair to the same reviewer and "
+    "An answer unclear only in the form of its verdict or findings gets one free format repair. Send a native repair to the same reviewer and "
     "submit its reply unchanged. With --result the sole pending native round is the default, including staged review. "
     "On quota, timeout or unavailability use the next configured reviewer immediately, except at the final stage: "
     "when the final reviewer cannot run, never switch or approve for the user; present the reported choices "

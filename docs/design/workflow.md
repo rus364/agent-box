@@ -900,7 +900,7 @@ records the verdict without provider usage or reviewer wall time.
 - **Claude's answer**: a `claude[bot]` comment ending in `Reviewed-Commit`,
   `Reviewed-Base` and one `Verdict:` line, findings in the reviewer form.
   Progress checklist lines are not findings. Missing base evidence fails
-  the answer. Zero or multiple verdict lines trigger one follow-up referencing
+  the answer. An ambiguous verdict or finding triggers one follow-up referencing
   the original answer and both commits. The reservation prevents duplicate
   posts while the comment is absent from the listing. Retry only if `gh`
   could not start or GitHub refused the post with HTTP 4xx. Other failures
