@@ -901,10 +901,79 @@ print(json.dumps(dict(id='1', description=target.read_bytes().decode('utf-8') if
         selected = dict(candidate("mcode", "minimax/MiniMax-M3", "default"), fallbacks=[])
         with patch.object(workflow, "run", return_value="ok") as run:
             with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED"):
-                workflow.execute(policy, selected, "worker", ".", "x" * 500)
+                workflow.execute(policy, selected, "worker", ".", "x" * 500, assignment={"writes": ["."]})
             run.assert_not_called()
-            workflow.execute(policy, selected, "worker", ".", "short")
+            workflow.execute(policy, selected, "worker", ".", "short", assignment={"writes": ["."]})
             self.assertIn("mcp__scope__save_file", run.call_args.args[3])
+            workflow.execute(policy, selected, "worker", ".", "short")
+            self.assertEqual(run.call_args.args[3], "short")
+
+    def test_ordinary_worker_runs_full_in_checkout_with_user_env_and_denies_delegation(self):
+        """Without --write-path, mcode workers run ordinary tools in the checkout with MINIMAX_DATA_DIR isolated."""
+        from agent_box import mcode
+        conf = config.Config()
+        conf.agents.external_apis = connection("openai-completions")
+        route = dict(candidate("mcode", "org/model", "high"), api_provider="fixture")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            private = base / "private"
+            private.mkdir()
+            real_home = str(base / "home")
+            env_in = {"PATH": str(base) + os.pathsep + os.defpath, "HOME": real_home,
+                      "XDG_CONFIG_HOME": str(base / "xdg"), "MISE_DATA_DIR": str(base / "mise"),
+                      "GIT_AUTHOR_NAME": "Test Author", "OPENAI_API_KEY": "ambient-secret",
+                      "MINIMAX_DATA_DIR": str(base / "old-profile")}
+            with patch.object(mcode, "managed_binary", return_value=str(base / "mcode")), \
+                 patch.object(mcode_launch, "host_binary", return_value=str(base / "mcode")):
+                redactions = set()
+                command, env, cwd, expected, allowed, failed = mcode_launch.managed(
+                    route, "worker", conf, private, env_in, repo, (), redactions=redactions)
+            self.assertEqual(cwd, repo)
+            self.assertIsNone(allowed)
+            self.assertIsNone(failed)
+            self.assertEqual(command[command.index("--cwd") + 1], str(repo))
+            self.assertEqual(command[command.index("--permission") + 1], "full")
+            self.assertEqual(env["HOME"], real_home)
+            self.assertEqual(env["MINIMAX_DATA_DIR"], str(private / "profile"))
+            self.assertEqual(env["XDG_CONFIG_HOME"], str(base / "xdg"))
+            self.assertEqual(env["MISE_DATA_DIR"], str(base / "mise"))
+            self.assertEqual(env["GIT_AUTHOR_NAME"], "Test Author")
+            self.assertNotIn("OPENAI_API_KEY", env)
+            self.assertIn("private-test-key", redactions)
+            self.assertEqual(json.loads((private / "profile/mcp.json").read_text()), {"mcpServers": {}})
+            denied = {entry["tool_name"] for entry in json.loads((private / "profile/permission.json").read_text())["deny"]}
+            for allowed_tool in ("read", "write", "edit", "bash", "grep", "glob"):
+                self.assertNotIn(allowed_tool, denied)
+            for blocked in ("task", "task_append", "web_fetch", "web_search", "mcp_invoke", "tool_search", "skill"):
+                self.assertIn(blocked, denied)
+
+    def test_ordinary_worker_stream_allows_command_recovery_and_denies_delegation_or_mcp(self):
+        """Ordinary MiniMax workers recover from failing commands while still blocking child tasks and MCP."""
+        model = {"modelId": "fixture"}
+        rows = events(model, "Done")
+        seed = rows[3]
+        for idx, (tool, status) in enumerate((("bash", 3), ("edit", 2))):
+            call = dict(id=f"t{idx}", type="tool_call", toolCall=dict(name=tool, status=1))
+            rows.insert(3 + idx * 2, dict(seed, item=call))
+            rows.insert(4 + idx * 2, dict(seed, type="item.completed", item=dict(call, toolCall=dict(name=tool, status=status))))
+        for index, row in enumerate(rows, 1):
+            row["sequence"] = index
+        meta = {}
+        self.assertEqual(mcode_result.final_message(io.BytesIO(stream(rows)), 0, model, None, meta, ordinary=True), b"Done")
+        self.assertEqual(meta["usage"]["total_tokens"], 16)
+        self.assertIn({"category": "operation_failed"}, meta["provider_tool_issues"])
+        for forbidden, status in (("task", 2), ("mcp_invoke", 2), ("mcp__other__tool", 2), ("web_fetch", 2)):
+            bad = events(model, "Done")
+            item = dict(id="bad", type="tool_call", toolCall=dict(name=forbidden, status=status))
+            bad[3:3] = [dict(bad[3], item=item), dict(bad[4], item=item)]
+            for index, row in enumerate(bad, 1):
+                row["sequence"] = index
+            with self.subTest(forbidden=forbidden), self.assertRaises(provider_runner.ProviderFailure) as caught:
+                mcode_result.final_message(io.BytesIO(stream(bad)), 0, model, None, {}, ordinary=True)
+            self.assertEqual(caught.exception.category, "denied")
+            self.assertFalse(caught.exception.before_work)
 
     def test_discovery_retains_other_cli_efforts_without_disabling_minimax(self):
         """A mixed catalog can publish Codex-only defaults on unused models."""
@@ -1899,24 +1968,29 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                         self.assertEqual(run.call_count, 1)
 
     def test_mixed_routes_keep_the_review_timeout_exception_specific_to_reviewers(self):
-        """A denied page read or an ambiguous worker failure cannot be replayed through another provider."""
+        """A denied page read or dirty/granted worker failure stops; an ungranted worker may fall back on clean quota/unavailable."""
         mini = candidate("mcode", "minimax/MiniMax-M3", "default")
         other = candidate("claude", "backup", "high")
-        for role, category, assignment, backup in (
-                ("scout", "denied", {"pages_only": True}, mini),
-                ("scout", "denied", {"pages_only": True}, other),
-                ("scout", "invalid-report", {}, mini),
-                ("worker", "quota", {}, mini),
-                ("reviewer", "timeout", {}, mini)):
+        for role, category, assignment, backup, clean, fallback_on_exec in (
+                ("scout", "denied", {"pages_only": True}, mini, True, False),
+                ("scout", "denied", {"pages_only": True}, other, True, False),
+                ("scout", "invalid-report", {}, mini, True, False),
+                ("worker", "quota", {}, mini, True, True),
+                ("worker", "unavailable", {}, mini, True, True),
+                ("worker", "quota", {}, mini, False, False),
+                ("worker", "unavailable", {}, mini, False, False),
+                ("worker", "quota", {"writes": ["docs/"]}, mini, True, False),
+                ("reviewer", "timeout", {}, mini, True, True)):
             route = dict(candidate("codex", "opener", "high"), fallbacks=[backup])
             for stage in ("execution", "initial-rejection"):
                 failure = provider_runner.ProviderFailure("failed", category if stage == "execution" else "quota",
                                                            stage=stage)
-                with self.subTest(role=role, backup=backup, stage=stage), \
-                        patch.object(workflow.gw, "_worktree_clean", return_value=True), \
+                with self.subTest(role=role, backup=backup, category=category, clean=clean,
+                                  assignment=assignment, stage=stage), \
+                        patch.object(workflow.gw, "_worktree_clean", return_value=clean), \
                         patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
                     args = (config.Config().workflow, route, role, ".", "go", ["."])
-                    if stage == "execution" and role != "reviewer":
+                    if stage == "execution" and not fallback_on_exec:
                         with self.assertRaises(workflow.ProviderFailures):
                             workflow.execute(*args, assignment=assignment)
                         run.assert_called_once()
@@ -2004,7 +2078,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             self.assertEqual(error.exception.category, "configuration")
 
     def test_native_account_billing_and_role_grants_are_isolated(self):
-        """One managed worker must never load project servers or mutate a live database."""
+        """Granted roles stay scoped outside the checkout; ordinary workers run inside it with child/MCP tools denied."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "source"
@@ -2019,11 +2093,13 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                                AGENT_BOX_NOTIFY_TOKEN="bot", AGENT_BOX_NOTIFY_CHAT_ID="id",
                                NODE_PATH="/project", LD_PRELOAD="unsafe", BASH_ENV="/project/script",
                                NODE_EXTRA_CA_CERTS="/trust/roots")
+                route = candidate("mcode", "minimax/MiniMax-M3", "default")
+                if role == "worker":
+                    route = dict(route, scope_required=True, assignment={"writes": ["docs/"]})
                 with patch.object(mcode_account, "configured_environment", return_value=account), \
                         patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"):
                     cmd, env, cwd, expected, allowed, _ = mcode_launch.managed(
-                        candidate("mcode", "minimax/MiniMax-M3", "default"), role, config.Config(),
-                        private, account, source, [])
+                        route, role, config.Config(), private, account, source, [])
                 self.assertFalse(cwd.is_relative_to(source))
                 self.assertFalse({"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "BASH_ENV",
                                   "AGENT_BOX_NOTIFY_TOKEN", "AGENT_BOX_NOTIFY_CHAT_ID"} & env.keys())
@@ -2039,6 +2115,38 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertNotIn("stub-key", str(cmd))
                 self.assertEqual(env[external_launch.API_ENV], "stub-key")
                 self.assertNotIn("stub-key", (Path(env["MINIMAX_DATA_DIR"]) / "config.yaml").read_text())
+            # Ordinary worker mode runs in the checkout with full file/command tools and denied delegation/MCP.
+            ordinary_private = root / "worker-ordinary"
+            ordinary_private.mkdir()
+            (source / "config.yaml").write_text('minimaxModelSource: minimax_api_key\nminimax_api:\n  apiKey: ${KEY}\n')
+            account = dict(MINIMAX_DATA_DIR=str(source), KEY="stub-key", NODE_OPTIONS="--require=./project",
+                           MAVIS_REGION="cn",
+                           AGENT_BOX_NOTIFY_TOKEN="bot", AGENT_BOX_NOTIFY_CHAT_ID="id",
+                           NODE_PATH="/project", LD_PRELOAD="unsafe", BASH_ENV="/project/script",
+                           NODE_EXTRA_CA_CERTS="/trust/roots")
+            with patch.object(mcode_account, "configured_environment", return_value=account), \
+                    patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"):
+                cmd, env, cwd, expected, allowed, _ = mcode_launch.managed(
+                    candidate("mcode", "minimax/MiniMax-M3", "default"), "worker", config.Config(),
+                    ordinary_private, account, source, [])
+            self.assertEqual(cwd, source)
+            self.assertIsNone(allowed)
+            self.assertIn("--permission", cmd)
+            self.assertEqual(cmd[cmd.index("--permission") + 1], "full")
+            self.assertEqual(cmd[cmd.index("--cwd") + 1], str(source))
+            self.assertFalse({"NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "BASH_ENV",
+                              "AGENT_BOX_NOTIFY_TOKEN", "AGENT_BOX_NOTIFY_CHAT_ID"} & env.keys())
+            self.assertEqual(env["NODE_EXTRA_CA_CERTS"], "/trust/roots")
+            self.assertEqual(env["MAVIS_REGION"], "cn")
+            self.assertEqual(expected["providerKind"], "minimax-api-key")
+            policy = json.loads((Path(env["MINIMAX_DATA_DIR"]) / "permission.json").read_text())
+            denied_tools = {entry["tool_name"] for entry in policy["deny"]}
+            self.assertEqual(denied_tools, set(mcode_launch.ORDINARY_DENIED_BUILTINS))
+            self.assertFalse({"read", "write", "edit", "bash", "grep", "glob"} & denied_tools)
+            self.assertEqual(json.loads((Path(env["MINIMAX_DATA_DIR"]) / "mcp.json").read_text()), {"mcpServers": {}})
+            self.assertNotIn("stub-key", str(cmd))
+            self.assertEqual(env[external_launch.API_ENV], "stub-key")
+            self.assertNotIn("stub-key", (Path(env["MINIMAX_DATA_DIR"]) / "config.yaml").read_text())
             self.assertEqual([p.name for p in source.iterdir()], ["config.yaml"])
 
     def test_managed_minimax_preserves_allowed_transport_through_private_launch(self):
@@ -3749,18 +3857,22 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
                     self.assertEqual((env["GIT_DIR"], env["GIT_WORK_TREE"]), (str(git), str(self.root)))
 
     def test_delegate_requires_worker_grants_and_history_survives_integration(self):
-        """The managed candidate receives concrete paths and a reviewer can see an earlier patch."""
+        """Invalid grants stop before summary; ordinary and granted modes both work and history survives."""
         self.config.agents.external_apis = connection()
         args = ["delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed",
                 "--model", "mcode@fixture:org/model:high"]
         with routing_session("codex"), patch.object(workflow, "run", return_value="done") as run:
             with patch("agent_box.text_summary.compact", side_effect=AssertionError("summary reached")):
-                for suffix in ([], ["--write-path", "../other"], ["--write-path", ".agent-box.json"]):
+                for suffix in (["--write-path", "../other"], ["--write-path", ".agent-box.json"]):
                     with self.assertRaisesRegex(AgentBoxError, "write-path"):
                         self.run_workflow(*args, *suffix)
             run.assert_not_called()
+            self.run_workflow(*args)
+            self.assertNotIn("scope_required", run.call_args.args[0])
+            self.assertNotIn("mcp__scope__save_file", run.call_args.args[3])
             (self.root / "docs").mkdir(exist_ok=True)
             self.run_workflow(*args, "--write-path", "docs", "--write-path", "README.md")
+            self.assertTrue(run.call_args.args[0]["scope_required"])
             self.assertEqual(run.call_args.args[0]["assignment"]["writes"], ["docs/", "README.md"])
         (self.root / "old").write_text("original patch\n")
         workflow.gw.git(self.root, "add", "old")

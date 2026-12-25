@@ -1,7 +1,10 @@
-"""Start a managed Antigravity turn with only its assigned MCP tools."""
+"""Start a managed Antigravity turn with scoped MCP tools or ordinary worker tools."""
 import contextlib
 import json
 import os
+from pathlib import Path
+import re
+import shutil
 import subprocess
 
 from . import agy, paths
@@ -10,6 +13,43 @@ from .atomicio import read_owned_file as _read_file
 from .errors import AgentBoxError
 from .provider_runner import ProviderFailure, role_binary
 from .workflow_state import open_directory
+
+
+# Delegation helpers and network/MCP tools stay denied for ordinary workers.
+ORDINARY_DENIED_TOOLS = ("invoke_subagent", "swarm", "run_workflow", "read_url", "execute_url")
+
+
+def _link_home_entries(private, home):
+    """Mirror top-level entries from the real home while keeping .gemini private.
+
+    Antigravity resolves ~/.gemini from HOME with no verified override env var,
+    so ordinary workers keep a private HOME and reuse normal dotfiles and tool
+    caches through symlinks instead of a hand-maintained env list.
+    """
+    skip = paths.CONTAINER_AGY_ROOT.name
+    try:
+        with os.scandir(home) as entries:
+            items = list(entries)
+    except OSError:
+        return
+    for entry in items:
+        dst = private / entry.name
+        if entry.name == skip or os.path.lexists(dst):
+            continue
+        with contextlib.suppress(FileExistsError):
+            os.symlink(entry.path, dst)
+
+
+def _shell_environment(private):
+    """agy runs commands with umask 0, so their new files would be writable by every user."""
+    bash = shutil.which("bash", path=os.defpath)
+    if bash is None:
+        return {}
+    mask = re.search(r"^Umask:\s*([0-7]+)$", Path("/proc/self/status").read_text(), re.M)[1]
+    startup = private / ".agent-box-shell"
+    # Only the first shell needs it. Its children inherit the mask.
+    atomic_write_bytes(startup, f"unset BASH_ENV\numask {mask}\n".encode(), 0o600)
+    return {"SHELL": bash, "BASH_ENV": str(startup)}
 
 
 def binary_name():
@@ -22,8 +62,9 @@ def _probe(command, env, cwd):
                           capture_output=True, timeout=15)
 
 
-def role_environment(private, original, config, *, bundled, external=False):
-    from .external_launch import tracker_transport
+def role_environment(private, original, config, *, bundled, external=False, ordinary=False):
+    from .external_launch import auth_name, tracker_transport
+    from .provider_runner import managed_environment
     from .runtime import COMMON_TRANSPORT_ENV
 
     executable = str(agy.INSTALL_ROOT / "agy") if bundled else "agy"
@@ -31,14 +72,28 @@ def role_environment(private, original, config, *, bundled, external=False):
         agy.check_local_image_mounts()
         if not external and not (getattr(config, "_agy_state_mounted", False) is True and agy.state_mounted()):
             raise ProviderFailure(agy.STATE_UNAVAILABLE, "unavailable", stage="preflight")
-    cwd = private / "work"
+    cwd = private / (".agent-box-probe" if ordinary else "work")
     cwd.mkdir(mode=0o700)
-    env = paths.anchor_ca_paths({
-        key: value for key, value in original.items()
-        if key in COMMON_TRANSPORT_ENV or (tracker_transport(key) and key != "REQUEST_METHOD")
-    })
-    env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
-               PATH=os.defpath, LANG="C.UTF-8", AGY_CLI_DISABLE_AUTO_UPDATE="1")
+    if ordinary:
+        _link_home_entries(private, paths.HOST_HOME)
+        source = managed_environment(original)
+        env = {
+            key: value for key, value in source.items()
+            if key not in ("REQUEST_METHOD", "DBUS_SESSION_BUS_ADDRESS")
+            and not auth_name(key, include_agy=True)
+            and not key.startswith(("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "ANTIGRAVITY_", "AGENT_BOX_MCODE_"))
+        }
+        env["PATH"] = paths.coordinator_path(original)
+        env.setdefault("LANG", "C.UTF-8")
+        env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
+                   AGY_CLI_DISABLE_AUTO_UPDATE="1", **_shell_environment(private))
+    else:
+        env = paths.anchor_ca_paths({
+            key: value for key, value in original.items()
+            if key in COMMON_TRANSPORT_ENV or (tracker_transport(key) and key != "REQUEST_METHOD")
+        })
+        env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
+                   PATH=os.defpath, LANG="C.UTF-8", AGY_CLI_DISABLE_AUTO_UPDATE="1")
     if bundled:
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     minimum = ".".join(map(str, agy.MIN_VERSION))
@@ -125,14 +180,22 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
     from .external_config import model_default_effort, model_settings
     from .external_launch import connection
 
+    ordinary = not role_tools.uses_scope(route, role)
     bundled = agy.in_managed_workspace()
     name = route.get("api_provider")
-    binary, env, cwd = role_environment(private, original, config, bundled=bundled, external=bool(name))
+    binary, env, probe_cwd = role_environment(private, original, config, bundled=bundled,
+                                              external=bool(name), ordinary=ordinary)
     profile = private / paths.CONTAINER_AGY_ROOT.name
     profile.mkdir(mode=0o700)
-    settings = {"permissions": {"allow": ["mcp(scope/*)"],
-                                "deny": ["command(*)", "read_file(*)", "write_file(*)",
-                                         "read_url(*)", "execute_url(*)"]}}
+    if ordinary:
+        settings = {"permissions": {
+            "allow": ["command(*)", "read_file(*)", "write_file(*)"],
+            "deny": [f"{tool}(*)" for tool in ORDINARY_DENIED_TOOLS] + ["mcp(*)"],
+        }}
+    else:
+        settings = {"permissions": {"allow": ["mcp(scope/*)"],
+                                    "deny": ["command(*)", "read_file(*)", "write_file(*)",
+                                             "read_url(*)", "execute_url(*)"]}}
     model, effort = route["model"], route["effort"]
     if name:
         spec, endpoint = connection(config, name, "agy")
@@ -156,15 +219,24 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
         # Account files are optional on keyring-backed installations. Check
         # the isolated CLI itself before it can open an interactive sign-in.
         try:
-            login = _probe([binary, "login", "--status"], env, cwd)
+            login = _probe([binary, "login", "--status"], env, probe_cwd)
         except (OSError, subprocess.SubprocessError):
             raise ProviderFailure("Cannot check Antigravity Google sign-in", "unavailable", stage="preflight") from None
         if login.returncode:
             raise ProviderFailure("Sign in to Antigravity CLI with agy login", "authentication", stage="preflight")
 
+    config_dir = paths.agy_config_dir(profile)
+    if ordinary:
+        config_dir.mkdir(mode=0o700, parents=True)
+        atomic_write_json(paths.agy_mcp_path(profile), {"mcpServers": {}}, 0o600)
+        command = [binary, "--input-format", "stream-json", "--output-format", "stream-json",
+                   "--disable-slash-commands", "--model", model]
+        if effort not in (None, "default"):
+            command.extend(["--effort", effort])
+        return command, env, Path(root), model, None, None
+
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config)
     server.pop("type")
-    config_dir = paths.agy_config_dir(profile)
     agents = config_dir / "agents"
     agents.mkdir(mode=0o700, parents=True)
     atomic_write_json(paths.agy_mcp_path(profile), {"mcpServers": {"scope": server}}, 0o600)
@@ -183,4 +255,4 @@ def managed(route, role, config, private, original, root, read_paths, *, redacti
                "--disable-slash-commands", "--model", model, "--agent", "scope"]
     if effort not in (None, "default"):
         command.extend(["--effort", effort])
-    return command, env, cwd, model, {tool["name"] for tool in tools}, failed
+    return command, env, probe_cwd, model, {tool["name"] for tool in tools}, failed

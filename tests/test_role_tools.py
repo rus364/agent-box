@@ -14,6 +14,20 @@ from workflow_fixtures import repository
 
 
 class RecordedSourceTests(unittest.TestCase):
+    def test_uses_scope_follows_worker_grants_and_keeps_other_roles_scoped(self):
+        """Only granted workers and Freehand stay scoped for workers; other roles stay scoped for SCOPED_PROVIDERS."""
+        for provider in ("codex", "claude", "agy", "mcode"):
+            self.assertFalse(role_tools.uses_scope({"provider": provider}, "worker"))
+            self.assertFalse(role_tools.uses_scope({"provider": provider}, "worker", {"writes": []}))
+            self.assertTrue(role_tools.uses_scope({"provider": provider}, "worker", {"writes": ["src/"]}))
+            self.assertTrue(role_tools.uses_scope({"provider": provider, "scope_required": True}, "worker"))
+        self.assertTrue(role_tools.uses_scope({"provider": "freehand"}, "worker"))
+        for provider in ("agy", "mcode", "freehand"):
+            for role in ("scout", "reviewer", "sync"):
+                self.assertTrue(role_tools.uses_scope({"provider": provider}, role))
+        self.assertTrue(role_tools.uses_scope({"provider": "claude"}, "sync"))
+        self.assertTrue(role_tools.uses_scope({"provider": "codex"}, "reviewer", {"required_reads": {}}))
+        self.assertFalse(role_tools.uses_scope({"provider": "codex"}, "reviewer"))
     @staticmethod
     def calls(root, failed, role, calls, **assignment):
         config = dict(role=role, root=str(root), paths=[], failed=str(failed), protected=[], assignment=assignment)

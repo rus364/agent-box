@@ -49,23 +49,26 @@ selected by `AGENT_BOX_WORKFLOW_STATE`.
 
 **Assigned worker, scout, reviewer or sync.** All `agy` candidates run in a
 separate managed CLI process in both modes. Agent-box installs no native
-Antigravity workflow profiles. It renders a private `scope` profile for each
-run, starts in a private working directory, and exposes only the assignment's
-file, evidence or tracker tools. A worker needs `--write-path` grants and holds
-the checkout's exclusive managed-worker lock. A scout or reviewer has read
-tools. Sync may update descriptions and add journal comments through the
-bounded tracker tools. Shell, general file writes and child delegation are
-unavailable. A CLI permission refusal leaves a complete answer usable.
-An unauthorized tool step or unconfirmed write still invalidates the answer. For
-billing, model IDs, effort and fallback rules, see
+Antigravity workflow profiles. Without `--write-path`, an `agy` worker runs in
+the task checkout with ordinary file and command tools, the user's tool
+environment, and no `scope` agent; delegation helpers, web tools and MCP tools
+stay denied, and it holds the checkout's exclusive managed-worker lock. With
+`--write-path`, or for a scout, reviewer or sync, agent-box renders a private
+`scope` profile for each run, starts in a private working directory, and
+exposes only the assignment's file, evidence or tracker tools. A scout or
+reviewer has read tools. Sync may update descriptions and add journal comments
+through the bounded tracker tools. Shell, general file writes and child
+delegation are unavailable to scoped roles. A CLI permission refusal leaves a
+complete answer usable. An unauthorized tool step or unconfirmed write still
+invalidates the answer. For billing, model IDs, effort and fallback rules, see
 [managed Antigravity roles](workflow.md#managed-antigravity-roles).
 
-To include `agy` in worker selection, pass `--write-path PATH` for each
-assigned file or subtree. All candidates and fallbacks then use the same
+Pass `--write-path PATH` only to restrict a worker to specific files or
+subtrees. All candidates and fallbacks then use the same
 [worker grants](workflow.md#roles) and cannot run project commands. Without
-grants, selection skips `agy`, including on managed retries, and Codex and
-Claude can still run natively. Scout, reviewer and sync lists containing
-`agy` always run managed.
+grants, `agy` stays in the configured worker order and runs managed with
+ordinary tools; Codex and Claude can still run natively. Scout, reviewer and
+sync lists containing `agy` always run managed.
 
 ### Why workflow roles use managed execution
 
@@ -160,8 +163,8 @@ names identify checks to run. The four-CLI runs below predate this integration.
 | [Pick a subscription or named API](external-providers.md#workflow) | Built-in account or `claude@NAME` | Built-in account or `codex@NAME` | Token Plan, native API key or `mcode@NAME` | Google OAuth, explicit Gemini key or `agy@NAME` for Chat Completions via Gateway or an explicit Gemini endpoint | Both · `freehand:MODEL` uses the ChatGPT plan through a loopback broker. `freehand@NAME:MODEL` uses the named key. `test_freehand_workflow`. | Live host Google OAuth scout and live Gateway scouts through OpenRouter and OpenCode Go. Loopback named routes and `test_agy_workflow` cover distinct Gemini billing, missing key and selected model. Metered billing attribution remains unverified. |
 | [Pick model, effort and speed](workflow.md#models-and-routing) | Catalog, manual ID, supported effort/speed | Catalog, manual ID, supported effort/speed | Bundled suggestions, model effort, `inherit` speed | `agy models` groups a model's listed levels; choose `default` or one of them. Every level stays available when the catalog does not tell the model's levels. Saved IDs that encode a level use `default`. `inherit` speed. | Both · enter a plan model ID or choose a connection model. Set a supported effort and `inherit` speed. `test_freehand_workflow`, `test_config_menu`. | `test_model_catalog`, `test_launch_options` and the real single pin/pair probe above. Managed aliases and Orchestrator are excluded. A catalog listing alone supplies no runtime or billing evidence. |
 | [Route by tier, pins, reserve or vendor weight](workflow.md#models-and-routing) | Built-in/vendor reserve and weighted routing | Same | Token Plan windows. API billing has no reserve. | Gemini/third-party OAuth pools. API-key routes have no subscription reserve. Set the `agy` or named vendor weight. | Both · tiers, pins and weights use `freehand` or the connection vendor. No quota reserve. `test_freehand_workflow`, shared `test_routing`. | `test_routing`, `test_launch_options`, `test_agy_usage` and `test_agy_workflow` cover precedence, pool selection, eligible weights and scoped fallback. Live exhaustion and weighted scheduling remain unverified. |
-| [Delegate implementation or research](workflow.md#roles) | Eligible native profile or managed | Same | Managed worker and eligible [native scout](minimax.md#native-scout) or managed scout | Managed worker and scout, with `--write-path` for each worker grant | Both · managed worker with `--write-path` grants or read-only scout. `test_freehand_workflow`. | Both directions below. Real Antigravity scout on a host account and scoped fixture checks. Native Antigravity role delivery remains unverified. |
-| [Keep one writer and enforce role scope](workflow.md#roles) | Coordinator serializes native writers. Managed workers hold the work lock. | Same | Scoped managed workers hold the lock. Scouts are read-only. | Scoped managed workers hold the work lock. Scoped reviewer and sync project reads use recorded commits. Plan sync uses its own lock and scoped tracker tools. | Both · managed locks and a private `pre_bash` hook restrict tools to the assigned MCP scope. Denials fail the run. `test_freehand_workflow`. | Cross-session exclusion requires the same resolved checkout path and underlying `WORKFLOW_STATE`. Native issuance checks availability only. An active native worker is invisible to a second workflow session. `test_agy_workflow` and `test_workflow_delegate` cover denied writes, managed overlap and fallback scope. A real CLI rejected a child attempt with a fixture response and exit zero. |
+| [Delegate implementation or research](workflow.md#roles) | Eligible native profile or managed | Same | Managed worker (ordinary tools by default; `--write-path` restricts) and eligible [native scout](minimax.md#native-scout) or managed scout | Managed worker (ordinary tools by default; `--write-path` restricts) and managed scout | Both · managed worker (whole-checkout scoped tools by default; `--write-path` restricts) or read-only scout. `test_freehand_workflow`. | Both directions below. Real Antigravity scout on a host account and scoped fixture checks. Native Antigravity role delivery remains unverified. |
+| [Keep one writer and enforce role scope](workflow.md#roles) | Coordinator serializes native writers. Managed workers hold the work lock. | Same | Managed workers hold the lock. Scouts are read-only. | Managed workers hold the lock. Scoped reviewer and sync project reads use recorded commits. Plan sync uses its own lock and scoped tracker tools. | Both · managed locks and a private `pre_bash` hook restrict tools to the assigned MCP scope. Denials fail the run. `test_freehand_workflow`. | Cross-session exclusion requires the same resolved checkout path and underlying `WORKFLOW_STATE`. Native issuance checks availability only. An active native worker is invisible to a second workflow session. `test_agy_workflow` and `test_workflow_delegate` cover denied writes, managed overlap and fallback scope. A real CLI rejected a child attempt with a fixture response and exit zero. |
 | [Get a fresh independent review](workflow.md#review) | Eligible fresh native or separate managed reviewer | Same, with automatic memories disabled for owned reviewer profiles | Configured managed reviewer | Assigned `agy` reviewers run managed. An Antigravity coordinator uses a configured managed reviewer for local review. | Both · a fresh managed reviewer gets read-only tools. The runner checks evidence delivery against tool receipts. `test_freehand_workflow`. | Real binaries consumed review evidence and produced fixture-driven `PASS` in both modes below. `test_agy_workflow` and `test_workflow_review` cover denied/incomplete results and review acceptance. Live Antigravity model judgment remains unverified. |
 | [Require staged final review](workflow.md#final-reviewer) | Ordinary PASS advances to the configured final reviewer unless already given by that reviewer | Same | Same, with a managed final reviewer when selected | Same, with a separate managed Antigravity final reviewer when selected | Both · a managed Freehand candidate can serve as the final reviewer. Shared `test_workflow_review`. | Regression tests cover the second verdict, stale head and fork rejection, local guarded merge and PR fork verification. The mixed-provider fixture below checks one managed review per run. A two-stage run using each real CLI remains unverified. |
 | [Use GitHub cloud review](workflow.md#cloud-review-in-the-pull-request) | `@claude review` or configured `@codex review` | Same | Same cloud reviewer choices | Same cloud reviewer choices. Use `workflow review TASK --managed` to request configured local review for the PR. | Both · `workflow review` can request the configured Claude or Codex bot on a PR. Shared `test_github_workflow`. | `test_github_workflow` covers cloud review. The PR evidence below used local managed reviewers and a simulated forge. The cloud bot choices are Claude and Codex. Live cloud verdicts remain unverified in these runs. |

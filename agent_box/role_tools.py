@@ -389,9 +389,11 @@ def server(route, role, private, root, read_paths, *, config=None, protected_pat
 def uses_scope(route, role, assignment=None):
     from .routing import SCOPED_PROVIDERS
     assignment = route.get("assignment", assignment)
-    return (route.get("scope_required") or route["provider"] in SCOPED_PROVIDERS or role == "sync"
+    if role == "worker":
+        return bool(route.get("scope_required") or (assignment or {}).get("writes")
+                    or route["provider"] == "freehand")
+    return (bool(route.get("scope_required")) or route["provider"] in SCOPED_PROVIDERS or role == "sync"
             or role == "reviewer" and "required_reads" in (assignment or {})
-            or role == "worker" and bool((assignment or {}).get("writes"))
             or role == "scout" and (assignment or {}).get("pages_only") is True)
 
 

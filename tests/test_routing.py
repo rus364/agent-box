@@ -123,23 +123,31 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual([entry["model"] for entry in [route, *route["fallbacks"]]],
                                  [model for model in models if model not in excluded] + ["gpt-5.5"])
 
-    def test_agy_scope_survives_availability_and_reserve_filtering(self):
-        """The assigned file grants survive when only candidates from other vendors can run."""
+    def test_agy_scope_follows_grants_for_workers_and_stays_list_wide_for_other_roles(self):
+        """Worker tool mode follows --write-path grants; non-worker lists keep scope across filtering."""
         config = WorkflowConfig(use_tiers=True, balance=BalanceConfig(mode="weighted", weights={"agy": 3, "codex": 1}))
         config.worker.models = [candidate("claude", "opus")]
         config.worker.tiers["2"] = [candidate("codex", "fixture"), candidate("agy", "gemini-pro-test")]
         balance = Mock(return_value="agy")
         result = routing.select(config, "worker", 2, balance=balance)
-        self.assertEqual((result["provider"], result["tier"], result["scope_required"]), ("agy", 2, True))
+        self.assertEqual((result["provider"], result["tier"]), ("agy", 2))
+        self.assertNotIn("scope_required", result)
         balance.assert_called_once_with("worker", 2, {"codex": 1, "agy": 3})
         exhausted = {"agy": {"windows": [{"models": [], "remaining": 0, "reset_at": 2000}]}}
         for filters in ({"available": ["codex"]}, {"usage": exhausted, "now": 1000}):
-            with self.subTest(filters=filters):
+            with self.subTest(role="worker", filters=filters):
                 result = routing.select(config, "worker", 2, **filters)
+                self.assertEqual((result["provider"], result["fallbacks"]), ("codex", []))
+                self.assertNotIn("scope_required", result)
+        config.review.models = [candidate("codex", "fixture"), candidate("agy", "gemini-pro-test")]
+        for filters in ({"available": ["codex"]}, {"usage": exhausted, "now": 1000}):
+            with self.subTest(role="reviewer", filters=filters):
+                result = routing.select(config, "reviewer", None, **filters)
                 self.assertEqual((result["provider"], result["scope_required"], result["fallbacks"]), ("codex", True, []))
         config.pins["worker"] = config.worker.tiers["2"][1:]
         result = routing.select(config, "worker", 2, usage=exhausted, now=1000)
-        self.assertEqual((result["provider"], result["scope_required"]), ("agy", True))
+        self.assertEqual(result["provider"], "agy")
+        self.assertNotIn("scope_required", result)
 
     def test_zero_reserve_preserves_the_exhaustion_rule(self):
         """Zero permits any positive remainder and excludes exhaustion only until its reset."""
