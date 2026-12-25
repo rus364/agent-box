@@ -27,12 +27,13 @@ The coordinator owns Git, tracker lifecycle and landing. Use
 `workflow delegate` for assigned work and follow the
 [single-writer rules](workflow.md#roles). When routing says `self`, the
 coordinator implements the change. You can run the coordinating session on
-Orchestrator: its planner and executor share one conversation. Do not start
-`/swarm`, subagents or `run_workflow` to change files or review a tracked task.
-The checkout lock does not cover them, so they can edit the same files as an
-assigned worker. They may read and research. The `ab-work` skill tells the
-coordinator the same. A native planner or sibling verdict has no standing in
-`workflow review`. A review uses a fresh assigned agent or a configured
+Orchestrator: its planner and executor share one conversation. Subagents,
+`/swarm` and `run_workflow` are handy for reading and research. For changes
+and reviews of a tracked task, `workflow delegate` and `workflow review` work
+better: agent-box does not see what the native helpers edit, and their verdicts
+do not count in `workflow review`. If you do let a helper edit, make sure no
+other worker writes in that checkout until it finishes. The `ab-work` skill
+gives the coordinator the same advice. A review uses a fresh assigned agent or a configured
 GitHub cloud reviewer, with acceptance tied to the reviewed head.
 
 When another coordinator issues a native worker handoff, it checks that the
