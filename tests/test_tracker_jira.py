@@ -113,7 +113,12 @@ class JiraContractTests(unittest.TestCase):
         """A successful claim confirms the actor and state; comments invalidate stale checklist reads."""
         for cloud, user in ((False, "alice"), (True, "cloud-alice")):
             tracker, fixture = adapter(cloud)
-            task, started = claim(tracker, "TEST-1")
+            with patch.object(fixture, "request", wraps=fixture.request) as request:
+                task, started = claim(tracker, "TEST-1")
+                self.assertEqual(tracker.identity()["id"], user)
+            # Who asks and which project it is cannot change under one command.
+            asked = [call.args[1] for call in request.call_args_list if call.args[0] == "GET"]
+            self.assertEqual((asked.count("/myself"), asked.count("/project/TEST")), (1, 1), asked)
             self.assertTrue(started)
             self.assertEqual((task.state, task.assignees), ("In progress", [user]))
             text = set_checkboxes(task.description, [1], True)

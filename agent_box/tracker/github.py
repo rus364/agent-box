@@ -74,6 +74,7 @@ class GitHubAdapter:
         # Fields and options are read once per process, never persisted: an option
         # ID kept in the repository would outlive the option it names.
         self._projects = {}
+        self._identity = None
         self._repo_info = None
         self.sleep = time.sleep
 
@@ -114,7 +115,7 @@ class GitHubAdapter:
         return self._projects[key.casefold()]
 
     def projects(self):
-        owners = [api.viewer(self.client)["login"]]
+        owners = [self.identity()["id"]]
         if self.binding:
             owners.append(self.project_key(self.binding.project).split("/")[0])
         found = {}
@@ -302,8 +303,11 @@ class GitHubAdapter:
         return {**after, "applied": True}
 
     def identity(self):
-        login = api.viewer(self.client)["login"]
-        return {"id": login, "username": login}
+        # An adapter serves one command, and its token does not change hands meanwhile.
+        if self._identity is None:
+            login = api.viewer(self.client)["login"]
+            self._identity = {"id": login, "username": login}
+        return self._identity
 
     def task_id(self, reference):
         """The canonical ID of an issue: its number here, owner/name#number elsewhere."""

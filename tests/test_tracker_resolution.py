@@ -62,6 +62,19 @@ class ResolutionTests(unittest.TestCase):
                 self.assertEqual(self.get(reference)['id'], expected)
         self.assertEqual(self.client.writes, [])
 
+    def test_a_command_asks_for_the_user_and_the_projects_once(self):
+        """The answers cannot change under one command, so repeating the requests only cost time."""
+        with patch.object(self.client, 'get', return_value={'id': 7}) as get:
+            self.assertEqual([self.adapter.identity()['id'] for _ in range(2)], [7, 7])
+        get.assert_called_once_with('/user')
+        # Task ID 21 is also the visible number of another task, so the scope is needed twice.
+        with patch.object(self.adapter, 'projects', wraps=self.adapter.projects) as projects, \
+                patch.object(self.adapter, 'project', wraps=self.adapter.project) as project, \
+                self.assertRaisesRegex(TrackerError, 'Ambiguous task reference 21'):
+            self.get('21')
+        projects.assert_called_once_with()
+        project.assert_not_called()
+
     def test_journal_rechecks_the_canonical_vikunja_task_before_posting(self):
         """An edit to ID 21 should prompt a check and the journal must stay off visible #21."""
         previous = self.adapter.get("21")

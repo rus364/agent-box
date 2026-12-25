@@ -25,6 +25,7 @@ class VikunjaAdapter:
         # ID in the repository would outlive the column it names.
         self._boards = {}
         self._scope = None
+        self._identity = None
 
     def projects_in_scope(self):
         """A recursive binding governs the root project and every project under it.
@@ -135,10 +136,15 @@ class VikunjaAdapter:
 
     def subtree(self, project, recursive=False):
         """The project and, when asked, everything under it, as string IDs."""
+        if not recursive:
+            return [str(self.project(project)["id"])]
         projects = self.projects()
-        root = self.project(project)
-        found = api.descendants(projects, root["id"]) if recursive else {int(root["id"])}
-        return [str(ident) for ident in sorted(found)]
+        if str(project).isdigit():
+            # The list usually holds the root already; one it leaves out is asked for by itself.
+            root = next((p for p in projects if int(p["id"]) == int(project)), None) or self.project(project)
+        else:
+            root = api.ProjectIndex(projects).resolve(str(project))
+        return [str(ident) for ident in sorted(api.descendants(projects, root["id"]))]
 
     def lifecycle_report(self, projects=None):
         """Per-project diagnostics, returned for rendering.
@@ -158,7 +164,10 @@ class VikunjaAdapter:
         return report
 
     def identity(self):
-        return self.client.get("/user")
+        # An adapter serves one command, and its token does not change hands meanwhile.
+        if self._identity is None:
+            self._identity = self.client.get("/user")
+        return self._identity
 
     def projects(self):
         return [{**p, "parent": str(p.get("parent_project_id") or "")}
@@ -330,7 +339,7 @@ class VikunjaAdapter:
         return match[1]
 
     def resolve(self, reference, project, recursive=False, *, title=False, canonical=False, evidence=False,
-                preserve_collisions=False):
+                preserve_collisions=False, _scope=None):
         """User references resolve once; internal reads keep their canonical IDs.
 
         With ``canonical`` (``tracker get``) a bare number may also be a canonical
@@ -351,10 +360,11 @@ class VikunjaAdapter:
             # direct links outside the binding. Do not pick a winner here.
             def collides(visible_ids):
                 return (by_id is not None and by_id.id not in visible_ids
-                        and (preserve_collisions or by_id.project in self.subtree(project, recursive)))
+                        and (preserve_collisions or by_id.project in scope))
 
             try:
-                by_number = self.resolve(text, project, recursive, evidence=evidence)
+                scope = set(self.subtree(project, recursive))
+                by_number = self.resolve(text, project, recursive, evidence=evidence, _scope=scope)
             except AmbiguousReference as exc:
                 if collides(exc.ids):
                     raise AmbiguousReference(f"{exc}. Canonical ID {text} also exists", *exc.ids, by_id.id) from exc
@@ -371,7 +381,7 @@ class VikunjaAdapter:
                 f"Pass \"#{text}\" for the visible number or a task URL", by_id.id, by_number.id)
         if not text:
             raise TrackerError("Pass a visible task number, exact title or task URL")
-        scope = set(self.subtree(project, recursive))
+        scope = _scope if _scope is not None else set(self.subtree(project, recursive))
         if not title and text.startswith(("http://", "https://")):
             task = read(self.task_url_id(text))
             if task.project not in scope:

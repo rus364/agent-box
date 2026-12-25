@@ -22,18 +22,25 @@ class JiraAdapter:
         self.binding = binding
         self.server = (binding.server if binding else self.client.url).rstrip("/")
         self._boards = {}
+        self._projects = {}
+        self._identity = None
 
     def identity(self):
-        raw = self.client.request("GET", "/myself")
-        user = raw["accountId"] if self.client.cloud else raw["name"]
-        return {"id": user, "username": raw.get("name") or raw.get("emailAddress") or user}
+        # An adapter serves one command, and its token does not change hands meanwhile.
+        if self._identity is None:
+            raw = self.client.request("GET", "/myself")
+            user = raw["accountId"] if self.client.cloud else raw["name"]
+            self._identity = {"id": user, "username": raw.get("name") or raw.get("emailAddress") or user}
+        return self._identity
 
     def project(self, reference):
         text = str(reference).strip()
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*|[0-9]+", text):
             raise TrackerError("Name a Jira project by its key or numeric project ID")
-        raw = self.client.request("GET", "/project/" + quote(text, safe=""))
-        return {**raw, "id": raw["key"], "title": raw["name"], "parent": ""}
+        if text not in self._projects:
+            raw = self.client.request("GET", "/project/" + quote(text, safe=""))
+            self._projects[text] = {**raw, "id": raw["key"], "title": raw["name"], "parent": ""}
+        return self._projects[text]
 
     def projects(self):
         rows = (self.client.pages("/project/search", "values") if self.client.cloud

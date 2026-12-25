@@ -79,7 +79,8 @@ def parse_mount_arg(raw: str) -> MountSpec:
 
 
 def _is_within(inner: Path, outer: Path) -> bool:
-    return inner == outer or outer in inner.parents
+    # A launch compares every pair of mounts; ``in inner.parents`` builds a Path for every ancestor.
+    return inner.root == outer.root and inner.parts[:len(outer.parts)] == outer.parts
 
 
 def bind_mount_argument(source, destination, read_only):

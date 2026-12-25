@@ -134,6 +134,9 @@ class LifecycleWriteTests(unittest.TestCase):
         tracker, client = writable([issue(1, status="Ready")])
         task, started = claim(tracker, "1")
         self.assertEqual((task.assignees, task.state, started), (["octocat"], "In progress", True))
+        # The token's user cannot change under one command.
+        tracker.identity()
+        self.assertEqual([name for name, _ in client.operations].count("Viewer"), 1)
 
 
 class BoundaryTests(unittest.TestCase):
