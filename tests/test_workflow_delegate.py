@@ -43,6 +43,8 @@ class DelegateCommandTests(WorkflowCase):
         usage = patch.object(workflow, "usage_snapshot", return_value={})
         usage.start()
         self.addCleanup(usage.stop)
+        # Routing is tested here. Missing logins on the fixture host have their own tests.
+        self.enterContext(patch.object(workflow, "candidate_preflight_issues", return_value=[]))
 
     def delegate(self, role, *flags, brief=None):
         return self.run_workflow("delegate", "1", "--role", role, "--brief", str(brief or self.review_brief), *flags)
