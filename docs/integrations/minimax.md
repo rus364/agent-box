@@ -24,7 +24,11 @@ terminal launches. For a named profile set
 `MINIMAX_PROFILE`. An explicit `MINIMAX_DATA_DIR` takes precedence.
 In a nested Bash launch, `--profile child` overrides a restored parent
 directory. Pass a directory explicitly on the new launch to keep that
-override. A named workspace profile requires mounted MiniMax state.
+override. Every new box mounts private workspace state at each host native
+profile path (`~/.minimax`, `~/.minimax-NAME`) with only the host's `auth/`
+directory bind-mounted read-write inside it; databases, sessions and settings
+stay separate per workspace, while valid `preferences/mcode-region.json`
+files sync at launch when absent or unchanged from the last copy.
 Both the check and `usage mcode` apply saved `box.env.set` assignments.
 Use `AGENT_BOX_ENV_MINIMAX_DATA_DIR` to override a saved directory for one check.
 For a workspace profile, run the check inside the corresponding box shell.
@@ -122,7 +126,7 @@ evidence says otherwise. Open checks still need evidence before claiming parity.
 | Sign in and return later | Native Claude home | Native Codex home | Device login, `--region global`, `--profile NAME` | Local TLS device authorization and revocation. Checked profile separation and persistence. Verified a Global Token Plan on the host. Live device login, other regions and box billing remain open. |
 | Run a batch task | `-p` | `exec` | `exec --output-format json` | Checked piped output, exit codes, ACP and stdio app-server. Managed stream fixtures cover denied tools, model changes, incomplete turns, exit failures and authentication, quota and model errors. Live host arithmetic passed. Provider failures used synthetic responses. |
 | Bypass permissions in a box | `agents.claude.bypass_permissions` (`--dangerously-skip-permissions`) | `agents.codex.bypass_permissions` (`--dangerously-bypass-approvals-and-sandbox`) | Set `permissionMode: bypassPermissions` in the private workspace profile or use `/permission full` in the TUI. For `mcode exec`, pass `--permission full`. | Accepted for 0.8.8, which has no interactive CLI bypass flag. Tests cover profile isolation from host `~/.minimax` and headless flag passthrough. Real `mcode` 0.8.8 PTY TUI confirmed `permissionMode: bypassPermissions` opens in `Full access` (vs default `Auto`) and `/permission` opens the mode selector. [MiniMax permission modes](https://code.minimax.io/docs/cli/workflows.md#permissions-and-execution). |
-| Share a workspace | Join compatible box | Join compatible box | Start with `mcode` or `--mcode-state` | Verified compatible joins and rejection of changed mounts or network policy. Existing boxes cannot gain a missing profile mount. |
+| Share a workspace | Join compatible box | Join compatible box | Every new box mounts the profiles | Verified compatible joins and rejection of changed mounts or network policy. Existing boxes cannot gain a missing profile mount. |
 | Select credentials and proxy | Explicit grants | Explicit grants | Explicit grants by name | Synthetic keys and changed, cleared and inherited proxies checked in direct and tmux launches. Live cloud, k3s and registry operations remain open. |
 | Load [skills](skills.md) and instructions | Skill links, CLAUDE.md | Shared tree, AGENTS.md | Shared tree, temporary links for custom roots, AGENTS.md | Real requests contained the fixture skill and project guidance, including a relocated skills directory with Claude links disabled. |
 | [Set up a project](../configuration.md#set-up-a-project-with-an-agent) | Ask in the session | Same | Same | Shared skill discovery was checked with a fixture. Live setup conversations remain unverified. |
@@ -268,10 +272,8 @@ Run `agent-box usage mcode` to let MiniMax Code renew an expired file login.
 Use `mcode login` if sign-in is required. Managed runs never copy the
 refresh token. Only Token Plan contributes subscription reserve windows.
 [Named connections](external-providers.md#launch) use their own endpoint and key.
-If a built-in MiniMax role or fallback can run in a box, pass
-`--mcode-state` at the first launch when the coordinator is another CLI
-or MiniMax on a named connection. Neither mounts built-in profiles by
-default. A running box without the mount needs a stop and relaunch.
+Every new box mounts the built-in profiles with the host login, whichever CLI
+coordinates. An older box without the mount needs a stop and relaunch.
 
 A fresh profile isolates each role from live sessions and from your own MCP
 servers and hooks. MiniMax Code does not start MCP servers or hooks found in

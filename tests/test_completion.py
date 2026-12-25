@@ -52,7 +52,8 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(offered & completion.HIDDEN, set())
         self.assertIn("completion", offered)
         self.assertEqual(words("--host ag")[1], ["agy"])
-        self.assertEqual(words("--agy-st")[1], ["--agy-state"])
+        self.assertEqual(words("--agy-st")[1], [])
+        self.assertEqual(words("--mcode-st")[1], [])
         self.assertEqual(words("--host free")[1], ["freehand"])
         self.assertEqual(words("--freehand-st")[1], ["--freehand-state"])
 

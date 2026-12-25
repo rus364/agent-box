@@ -12,8 +12,11 @@ configuration dataclasses in `agent_box/config.py`; there is no separate JSON
 template.
 
 The global `agents.default` setting accepts `claude`, `codex`, `mcode`, `agy` or `freehand`.
-Use `--agy-state` when creating a box with another agent or shell that will
-also run Antigravity. See [workspace sign-in and persistence](usage.md#antigravity-cli).
+Every new box automatically forwards host MiniMax (`auth/` only) and
+Antigravity (synced OAuth token file only) logins while keeping databases,
+sessions and settings per workspace. See
+[MiniMax Code](usage.md#minimax-code) and
+[Antigravity CLI](usage.md#antigravity-cli).
 The [capability matrix](integrations/antigravity.md#capability-matrix)
 lists the integrations available to each CLI in both modes.
 

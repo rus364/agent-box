@@ -150,9 +150,17 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
     agy_root = paths.CONTAINER_AGY_ROOT
     managed_agy = any(Path(destination) == agy_root and (source is None or Path(source) != agy_root)
                       for destination, (source, _) in binds.items())
-    managed = {paths.CONTAINER_MCODE_ROOT: "MiniMax profile",
+    managed = {paths.RUNNING_MCODE_ROOT: "MiniMax profile",
                paths.CONTAINER_LAUNCH_ENV: "launch environment",
                agy_root: "Antigravity CLI state"}
+    managed_mcode_profiles = {}
+    for destination, (source, _) in binds.items():
+        target = Path(destination)
+        profile = paths.mcode_profile_name(target)
+        if (profile is not None and target == paths.mcode_profile_home(profile)
+                and (source is None or Path(source) != target)):
+            managed_mcode_profiles[target] = profile
+    managed_mcode_auth = {target / "auth": profile for target, profile in managed_mcode_profiles.items()}
     event_target = paths.CONTAINER_NOTIFY_EVENTS
     resolved_entries = []
     for destination, (source, read_only) in binds.items():
@@ -161,6 +169,10 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
             raise MountError(f"mount {target} overlaps private container IPC")
         if managed_agy and target != agy_root and (_is_within(target, agy_root) or _is_within(agy_root, target)):
             raise MountError(f"mount {target} overlaps managed Antigravity CLI state")
+        for mcode_target in managed_mcode_profiles:
+            if (target != mcode_target and target != mcode_target / "auth"
+                    and (_is_within(target, mcode_target) or _is_within(mcode_target, target))):
+                raise MountError(f"mount {target} overlaps managed MiniMax profile")
         if target != event_target and (_is_within(event_target, target) or _is_within(target, event_target)):
             raise MountError(f"mount {target} overlaps notification IPC")
         if target == event_target and not source:
@@ -168,6 +180,10 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
         if not source:
             if target == agy_root:
                 raise MountError("invalid managed Antigravity CLI state mount")
+            if target in managed_mcode_profiles:
+                raise MountError("invalid managed MiniMax profile mount")
+            if target in managed_mcode_auth:
+                raise MountError("invalid managed MiniMax auth mount")
             continue
         original = Path(source)
         try:
@@ -188,6 +204,25 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
                 raise MountError(f"invalid managed {managed[target]} mount")
             private = paths.workspace_mount_boundary(target)
             allowed = (private, private.resolve())
+        elif target in managed_mcode_profiles and (
+            original != target or _is_within(source, paths.HOST_PRIVATE_STATE_ROOT)
+        ):
+            profile = managed_mcode_profiles[target]
+            if read_only or not paths.is_workspace_mcode_profile(original, source, profile):
+                raise MountError("invalid managed MiniMax profile mount")
+            private = paths.HOST_PRIVATE_STATE_ROOT
+            allowed = (private, private.resolve())
+        elif target in managed_mcode_auth:
+            from . import mcode
+            expected = mcode.auth_source(managed_mcode_auth[target])
+            if expected is None:
+                raise MountError("invalid managed MiniMax auth mount")
+            try:
+                expected_resolved = expected.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise MountError(f"invalid managed MiniMax auth mount: {exc}") from exc
+            if read_only or source != expected_resolved:
+                raise MountError("invalid managed MiniMax auth mount")
         if target == event_target:
             if (not read_only or original != notify_workspace_source
                     or not paths.is_workspace_private_root(original, source, event_target)):

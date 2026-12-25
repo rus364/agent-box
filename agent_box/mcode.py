@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from . import image_build
 from .errors import AgentBoxError
-from .paths import CONTAINER_MCODE_ROOT, expand_user
+from .paths import expand_user
 
 MIN_VERSION = (0, 8, 8)
 IMAGE_VERSION = "0.8.9"
@@ -28,8 +28,30 @@ def model_error(model, effort):
 
 BINARY = "/usr/local/bin/mcode"
 BROKER = "__MAVIS_MCODE_TOOLS_BROKER_ENDPOINT"
-STATE_UNAVAILABLE = ("This box has no MiniMax profiles. Save active sessions, run agent-box stop on the host, "
-                     "then create the box with agent-box mcode or agent-box --mcode-state shell.")
+STATE_UNAVAILABLE = ("This box has no forwarded MiniMax profiles. Save active sessions, run agent-box stop on the host, "
+                     "and relaunch to recreate the box.")
+
+
+def auth_unavailable_error(profile="default"):
+    """Explain when the profile is mounted without its host auth/ directory."""
+    return (f"MiniMax profile {profile!r} is mounted in this box without its host auth/ directory "
+            "(it may be dangling, not a directory, or a protected symlink target on the host). "
+            "Fix the host auth/ path and check the host launch warning.")
+
+
+def profile_unavailable_error(profile="default"):
+    """Name the missing profile when a box was created before a named profile existed."""
+    if profile == "default":
+        return STATE_UNAVAILABLE
+    return (f"This box does not mount MiniMax profile {profile!r}. Save active sessions, then on the host run "
+            f"agent-box stop and agent-box mcode --profile {profile} to create a box with it.")
+
+
+def profile_mount_error(profile="default", mountinfo=Path("/proc/self/mountinfo")):
+    """Distinguish an old box from a profile whose host auth/ directory was omitted."""
+    if auth_unmounted(profile, mountinfo):
+        return auth_unavailable_error(profile)
+    return profile_unavailable_error(profile)
 
 COMMANDS = frozenset({
     "acp", "app", "app-server", "exec", "init", "login", "logout",
@@ -182,15 +204,215 @@ def check_local_image_mounts(mountinfo=Path("/proc/self/mountinfo")):
     check_image_mounts(destinations)
 
 
-def profiles_mounted():
-    """Linux bind mounts may share the parent filesystem's device number."""
-    target = os.fsencode(CONTAINER_MCODE_ROOT)
+def _mount_destinations_rw(mountinfo=Path("/proc/self/mountinfo")):
+    """Return rw bind destinations from mountinfo, unescaping octal sequences."""
     try:
-        with open("/proc/self/mountinfo", "rb") as mounts:
-            return any(len(parts) > 5 and parts[4] == target and b"rw" in parts[5].split(b",")
-                       for parts in map(bytes.split, mounts))
+        entries = mountinfo.read_bytes().split(b"\n")
     except OSError as exc:
         raise AgentBoxError(f"Cannot verify the MiniMax profile mount: {exc}") from exc
+    result = set()
+    for entry in entries:
+        fields = entry.split(b" ", 6)
+        if len(fields) > 5 and b"rw" in fields[5].split(b","):
+            path = re.sub(rb"\\([0-3][0-7]{2})", lambda match: bytes([int(match[1], 8)]), fields[4])
+            result.add(os.fsdecode(path))
+    return result
+
+
+def profile_mounted(profile="default", mountinfo=Path("/proc/self/mountinfo")):
+    """Require both the private profile dir and the host auth bind mount to be rw."""
+    from . import paths
+    home = paths.mcode_profile_home(profile)
+    mounted = _mount_destinations_rw(mountinfo)
+    return str(home) in mounted and str(home / "auth") in mounted
+
+
+def auth_unmounted(profile="default", mountinfo=Path("/proc/self/mountinfo")):
+    """True when the private profile dir is mounted rw without its host auth/ bind."""
+    from . import paths
+    home = paths.mcode_profile_home(profile)
+    try:
+        mounted = _mount_destinations_rw(mountinfo)
+    except AgentBoxError:
+        return False
+    return str(home) in mounted and str(home / "auth") not in mounted
+
+
+def profiles_mounted():
+    """Linux bind mounts may share the parent filesystem's device number."""
+    return profile_mounted("default")
+
+
+def forwarded_profiles(extra_profiles=()):
+    """Return the default profile, every existing named native MiniMax profile, and any requested ones."""
+    from . import paths
+    profiles = ["default"]
+    seen = {"default"}
+    if paths.MCODE_PROFILES_HOME.is_dir():
+        for name in sorted(set(paths.mcode_profile_names())):
+            if name in seen:
+                continue
+            try:
+                check_profile(name)
+            except AgentBoxError:
+                continue
+            home = paths.mcode_profile_home(name)
+            try:
+                if home.is_dir() and home.resolve(strict=True).is_dir():
+                    profiles.append(name)
+                    seen.add(name)
+            except (OSError, RuntimeError):
+                continue
+    for name in extra_profiles:
+        if not name or name in seen:
+            continue
+        check_profile(name)
+        profiles.append(name)
+        seen.add(name)
+    return profiles
+
+
+def auth_source_status(profile, *, protected_sources=(), reserved_destinations=(), protected_writable_sources=()):
+    """Return ``(path, None)`` for a safe host auth/ directory, or ``(None, reason)``.
+
+    A user-owned symlinked auth/ directory is resolved and checked against the
+    same mount boundaries as other binds so dotfiles setups keep working.
+    """
+    from . import mounts, paths
+    home = paths.mcode_profile_home(profile)
+    try:
+        resolved_home = home.resolve(strict=True) if home.is_symlink() else home
+    except FileNotFoundError:
+        return None, "profile symlink target does not exist"
+    except (OSError, RuntimeError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        return None, f"cannot resolve profile directory ({detail})"
+    if resolved_home.exists() and not resolved_home.is_dir():
+        return None, "profile path is not a directory"
+    try:
+        if resolved_home.exists() and resolved_home.stat().st_uid != os.getuid():
+            return None, "profile directory is not owned by the current user"
+    except OSError as exc:
+        return None, f"cannot inspect profile directory ({exc.strerror or exc})"
+    auth = resolved_home / "auth"
+    try:
+        if auth.is_symlink():
+            try:
+                resolved_auth = auth.resolve(strict=True)
+            except FileNotFoundError:
+                return None, "symlink target does not exist"
+            except (OSError, RuntimeError) as exc:
+                detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                return None, f"cannot resolve symlink ({detail})"
+            if not resolved_auth.is_dir():
+                return None, "symlink target is not a directory"
+            if resolved_auth.stat().st_uid != os.getuid():
+                return None, "symlink target is not owned by the current user"
+            resolved_profile = resolved_home.resolve()
+            if resolved_auth == resolved_profile or resolved_profile in resolved_auth.parents:
+                return None, "symlink target overlaps the host MiniMax profile directory"
+            source = resolved_auth
+        else:
+            if auth.exists():
+                if not auth.is_dir():
+                    return None, "path is not a directory"
+                if auth.stat().st_uid != os.getuid():
+                    return None, "path is not owned by the current user"
+            source = auth
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return None, f"cannot inspect path ({detail})"
+    if protected_sources or reserved_destinations or protected_writable_sources:
+        try:
+            mounts.check_mount_boundaries(
+                {home / "auth": (source, False)},
+                protected_sources=protected_sources,
+                reserved_destinations=reserved_destinations,
+                protected_writable_sources=protected_writable_sources,
+            )
+        except mounts.MountError as exc:
+            return None, str(exc)
+    return source, None
+
+
+def auth_source(profile):
+    """Return the host auth/ directory for a profile, or None if unsafe to bind."""
+    return auth_source_status(profile)[0]
+
+
+REGION_SYNC_MARKER = ".agent-box-region-sync.json"
+
+
+def _valid_region_preferences(raw):
+    import json
+    try:
+        prefs = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+    return (isinstance(prefs, dict)
+            and type(prefs.get("version")) is int and prefs["version"] == 1
+            and isinstance(prefs.get("regions"), dict)
+            and prefs["regions"].get("prod") in ("en", "cn"))
+
+
+def sync_region_preferences(mcode_root, extra_profiles=()):
+    """Copy validated host region preferences without overwriting a box-local choice."""
+    import hashlib
+    import json
+    from . import paths
+    from .atomicio import read_owned_file, write_owned_file
+    from .workflow_state import open_directory
+
+    root = Path(mcode_root)
+    for profile in forwarded_profiles(extra_profiles=extra_profiles):
+        home = paths.mcode_profile_home(profile)
+        try:
+            resolved_home = home.resolve(strict=True) if home.is_symlink() else home
+        except (OSError, RuntimeError):
+            continue
+        prefs_dir = resolved_home / "preferences"
+        try:
+            with open_directory(prefs_dir) as dir_fd:
+                host_raw = read_owned_file(dir_fd, "mcode-region.json")
+        except (OSError, ValueError, AgentBoxError):
+            continue
+        if host_raw is None or not _valid_region_preferences(host_raw):
+            continue
+        host_digest = hashlib.sha256(host_raw).hexdigest()
+        marker_bytes = (json.dumps({"sha256": host_digest}, indent=2) + "\n").encode("utf-8")
+        try:
+            if not root.exists():
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open_directory(root) as root_fd:
+                try:
+                    os.mkdir(profile, 0o700, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+                with open_directory(profile, parent=root_fd) as profile_fd:
+                    try:
+                        os.mkdir("preferences", 0o700, dir_fd=profile_fd)
+                    except FileExistsError:
+                        pass
+                    with open_directory("preferences", parent=profile_fd) as dest_fd:
+                        box_raw = read_owned_file(dest_fd, "mcode-region.json")
+                        marker_raw = read_owned_file(dest_fd, REGION_SYNC_MARKER)
+                        if box_raw is None:
+                            write_owned_file(dest_fd, "mcode-region.json", host_raw, 0o600)
+                            write_owned_file(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
+                            continue
+                        box_digest = hashlib.sha256(box_raw).hexdigest()
+                        if box_digest == host_digest:
+                            continue
+                        try:
+                            parsed = json.loads(marker_raw) if marker_raw is not None else None
+                            recorded = parsed.get("sha256") if isinstance(parsed, dict) else None
+                        except (ValueError, UnicodeError, RecursionError):
+                            recorded = None
+                        if recorded == box_digest:
+                            write_owned_file(dest_fd, "mcode-region.json", host_raw, 0o600)
+                            write_owned_file(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
+        except (OSError, ValueError, AgentBoxError):
+            continue
 
 
 def interactive(args, *, batch=False):
@@ -237,7 +459,7 @@ def selects_native_profile(environment, call):
     return call.profile is not None and environment.get("__MAVIS_RUNTIME_MANAGED") == "1"
 
 
-def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
+def workspace_environment(args, environment, *, cwd=None, explicit=None):
     """Use the workspace's state unless the user explicitly forwards a root."""
     call = invocation(args)
     if call.data_dir:
@@ -257,13 +479,16 @@ def workspace_environment(root, args, environment, *, cwd=None, explicit=None):
     profile = call.profile
     if profile is None:
         if inherited and environment.get(DATA_ENV) == inherited and "MINIMAX_PROFILE" not in explicit:
-            profile = Path(inherited).name
-            if inherited != str(root / profile):
+            from . import paths
+            profile = paths.mcode_profile_name(Path(inherited))
+            if not profile or inherited != str(paths.mcode_profile_home(profile)):
                 raise ProfileError("Invalid inherited MiniMax Code profile directory")
         else:
             profile = environment.get("MINIMAX_PROFILE") or "default"
     check_profile(profile)
-    return {DATA_ENV: str(root / profile), PROFILE_DIR_ENV: str(root / profile)}
+    from . import paths
+    target = paths.mcode_profile_home(profile)
+    return {DATA_ENV: str(target), PROFILE_DIR_ENV: str(target)}
 
 
 def recovery_arguments(args):

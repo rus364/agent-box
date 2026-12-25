@@ -1696,9 +1696,9 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         route = candidate("mcode", "minimax/MiniMax-M4", "default")
         with patch.object(runtime, "inside_box", return_value=True), patch.dict(os.environ, {}, clear=True), \
                 patch.object(runtime, "KEEPER_PATH", Path(__file__)), patch.object(mcode, "check_image"), \
-                patch.object(mcode, "profiles_mounted", return_value=False), tempfile.TemporaryDirectory() as tmp:
+                patch.object(mcode, "profile_mounted", return_value=False), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with self.assertRaisesRegex(provider_runner.ProviderFailure, "--mcode-state") as missing:
+            with self.assertRaisesRegex(provider_runner.ProviderFailure, "forwarded MiniMax profiles") as missing:
                 mcode_launch.managed(route, "scout", config.Config(), root, {}, root, [])
             self.assertTrue(missing.exception.before_work)
             self.assertEqual(missing.exception.category, "unavailable")

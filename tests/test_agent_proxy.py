@@ -26,13 +26,19 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.config = Config()
         self.config.agents.proxy = self.proxy
         self.root = Path(self._state_tmp.name)
-        # The fixture project contains the fixture state; keep Freehand's home
-        # outside it so the Freehand overlap refusal does not preempt these checks.
-        freehand_home = tempfile.TemporaryDirectory()
-        self.addCleanup(freehand_home.cleanup)
-        patcher = mock.patch.object(paths, "FREEHAND_HOME", Path(freehand_home.name) / ".freehand")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # The fixture project contains the fixture state; keep host CLI homes
+        # outside it so their overlap refusals do not preempt these checks.
+        external_home = tempfile.TemporaryDirectory()
+        self.addCleanup(external_home.cleanup)
+        external = Path(external_home.name)
+        for attr, value in (
+            ("FREEHAND_HOME", external / ".freehand"),
+            ("CONTAINER_AGY_ROOT", external / ".gemini"),
+            ("MCODE_PROFILES_HOME", external),
+        ):
+            patcher = mock.patch.object(paths, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.workspace = Workspace(self.root, self.root)
         shared = Config()
         shared._box_policy = None
@@ -278,7 +284,9 @@ class AgentProxyTests(IsolatedRuntimeTest):
     def test_workspace_and_nested_agents_forward_the_selected_proxy_by_name(self):
         """An inherited proxy is complete even when the snapshot has no proxy settings."""
         profiles = runtime.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
-        self.existing.binds[runtime.CONTAINER_MCODE_ROOT] = (profiles, False)
+        default_home = paths.mcode_profile_home("default")
+        self.existing.binds[default_home] = (profiles / "default", False)
+        self.existing.binds[default_home / "auth"] = (default_home / "auth", False)
         agy_state = paths.agy_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
         self.existing.binds[paths.CONTAINER_AGY_ROOT] = (agy_state, False)
         self.config.box.env.set.update({'HTTPS_PROXY': 'http://old:80', 'NO_PROXY': '*'})

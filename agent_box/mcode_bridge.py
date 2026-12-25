@@ -587,7 +587,7 @@ def selected_directory(args=(), *, environment=None):
     if directory.is_symlink():
         try:
             if (runtime.inside_box() and runtime.KEEPER_PATH.is_file()
-                    and directory.parent.resolve(strict=True).is_relative_to(paths.CONTAINER_MCODE_ROOT)):
+                    and paths.mcode_profile_name(directory) is not None):
                 return directory
             return directory.resolve(strict=True)
         except (OSError, RuntimeError) as exc:

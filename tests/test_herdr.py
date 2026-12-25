@@ -448,6 +448,22 @@ class HerdrTests(unittest.TestCase):
         for call in calls.call_args_list:
             self.assertFalse({"CONTAINER_HOST", "CONTAINER_CONNECTION"}.intersection(call.kwargs["env"]))
 
+    def test_a_running_box_with_the_earlier_minimax_mount_stays_attachable_and_blocks_nobody(self):
+        """An upgrade must not strand a live session or stop tracked launches in other projects."""
+        # The fixture's Desktop directory contains the default private root, unlike a real home.
+        private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(paths, "HOST_PRIVATE_STATE_ROOT", private))
+        source = private / ("a" * 64) / "mcode" / ("b" * 16)
+        source.mkdir(parents=True)
+        box = {"Mounts": [{"Type": "bind", "Source": str(source),
+                           "Destination": "/var/lib/agent-box/mcode", "RW": True}]}
+        runtime.protect_container_mounts(box)
+        inspected = subprocess.CompletedProcess([], 0, json.dumps([box]))
+        with (mock.patch.object(runtime, "managed_container_names", side_effect=(["old-box"], [])),
+              mock.patch.object(runtime.subprocess, "run", return_value=inspected),
+              runtime.private_host_state() as mounts):
+            self.assertEqual(mounts, box["Mounts"])
+
     def test_box_admission_protects_future_core_sockets_and_allows_sibling_projects(self):
         """A missing Core directory can appear under an already-admitted parent bind."""
         parent = self.root / "desktop runtime"
@@ -1957,25 +1973,26 @@ class HerdrTests(unittest.TestCase):
         publish = self.enterContext(mock.patch.object(herdr, "publish", return_value=True))
         route = herdr.route_identity({}, ())
         accepted = f"podman: warning\nready 42/123 {route}\n".encode()
-        for key, message, ready, explicit in (("a" * 32, b"podman: refused exec\n", False, False),
-                                              ("b" * 32, accepted, True, False),
-                                              ("c" * 32, accepted, True, True)):
+        for key, message, ready in (("a" * 32, b"podman: refused exec\n", False),
+                                    ("b" * 32, accepted, True)):
             observe.reset_mock()
             publish.reset_mock()
-            options = LaunchOptions(mcode_state=explicit)
+            options = LaunchOptions()
             profiles = paths.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(workspace))
-            box.return_value["Mounts"] = [{"Type": "bind", "Source": str(profiles), "RW": True,
-                                           "Destination": str(paths.CONTAINER_MCODE_ROOT)}] if ready else []
+            default_home = paths.mcode_profile_home("default")
+            box.return_value["Mounts"] = (
+                [{"Type": "bind", "Source": str(profiles / "default"), "RW": True, "Destination": str(default_home)},
+                 {"Type": "bind", "Source": str(default_home / "auth"), "RW": True, "Destination": str(default_home / "auth")}]
+                if ready else []
+            )
             stream = mock.Mock()
             gate = SimpleNamespace(stdin=stream, stderr=BytesIO(message))
-            with (mock.patch.object(herdr.subprocess, "Popen", return_value=gate),
-                  mock.patch.object(paths, "mcode_state_root", wraps=paths.mcode_state_root) as profile_path):
+            with mock.patch.object(herdr.subprocess, "Popen", return_value=gate):
                 self.assertIs(herdr.start_record(key, "codex", workspace, admitted, options, [], "",
                                                  created_ms=123, spec=spec), gate)
-            if not ready:
-                profile_path.assert_not_called()
             data = json.loads((herdr.private_root() / key).read_bytes())
-            self.assertIs(data["mcode_state"], ready)
+            self.assertNotIn("mcode_state", data)
+            self.assertNotIn("agy_state", data)
             self.assertTrue(data["cold"])
             self.assertEqual(data["policy"], herdr.policy(requested))
             joined = runtime.apply_box_policy(Config(), creation)
@@ -2482,10 +2499,10 @@ class HerdrTests(unittest.TestCase):
         host = herdr.direct_notice("mcode", True, environment=env)
         self.assertIn(shlex.join(["agent-box", "--host", "--env", f"MINIMAX_DATA_DIR={account}",
                                   "mcode", "--session"]), host)
-        private = {mcode.DATA_ENV: "/private/work", mcode.PROFILE_DIR_ENV: "/private/work"}
+        work_home = str(paths.mcode_profile_home("work"))
+        private = {mcode.DATA_ENV: work_home, mcode.PROFILE_DIR_ENV: work_home}
         notice = herdr.direct_notice("mcode", False, environment=private)
         self.assertIn("mcode --profile work --session", notice)
-        self.assertNotIn("/private", notice)
         unsafe = herdr.direct_notice("mcode", False, environment={mcode.DATA_ENV: "/x\nnext"})
         self.assertNotIn("next", unsafe)
         self.assertIn("original MiniMax account", unsafe)
@@ -2831,7 +2848,7 @@ class HerdrTests(unittest.TestCase):
             record = dict(agent="mcode", host=host, workspace_arg=False, workspace=workspace_id,
                           cwd=str(self.root), root=str(self.root), extra_mounts=False, api_provider="",
                           location=[location.st_dev, location.st_ino], box_shape=[None, None],
-                          mcode_profile="research", mcode_state=not host, terminal="t1", socket="/core/socket",
+                          mcode_profile="research", terminal="t1", socket="/core/socket",
                           created_ms=123, container=None if host else "box", policy=herdr.policy(config), cold=True)
             receipt = herdr.private_root() / key
             receipt.write_text(json.dumps(record))
@@ -2889,7 +2906,7 @@ class HerdrTests(unittest.TestCase):
         receipt.write_text(json.dumps(dict(agent="codex", host=False, workspace_arg=False, workspace=workspace_id,
                                            cwd=str(self.root), root=str(self.root), extra_mounts=False, api_provider="",
                                            location=[location.st_dev, location.st_ino], box_shape=[None, None],
-                                           recovery_config_hash="stable", mcode_state=True,
+                                           recovery_config_hash="stable",
                                            terminal="t1", socket="/core/socket", created_ms=123, container="original",
                                            policy=herdr.policy(cfg), cold=True)))
         receipt.chmod(0o600)
@@ -2905,7 +2922,6 @@ class HerdrTests(unittest.TestCase):
                         herdr.restore(key)
                     self.assertEqual(result.exception.code, 0)
                     self.assertEqual(launch.call_args.args[0], ["codex", "resume", conversation])
-                    self.assertTrue(launch.call_args.args[2].mcode_state)
                 else:
                     with self.assertRaisesRegex(AgentBoxError, "could not verify the live pane"):
                         herdr.restore(key)

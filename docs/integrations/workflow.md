@@ -683,9 +683,9 @@ own agent and permissions, so `--mode` is unavailable.
 Both named routes use a private profile. They require the CLI and a named
 key, and skip Google sign-in and native account credentials.
 
-For either built-in billing mode in a box, start it with `agy` or pass
-`--agy-state` before another agent. Save active sessions and stop the box
-before relaunching if the mount is absent.
+Every new box mounts the workspace's Antigravity state and receives the host
+login, whichever agent starts it. For an older box without the mount, save
+active sessions, run `agent-box stop` and relaunch.
 
 Without `--write-path`, a managed Antigravity worker runs in the task
 checkout with `command(*)`, `read_file(*)` and `write_file(*)` allowed, no

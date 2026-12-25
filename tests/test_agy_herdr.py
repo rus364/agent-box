@@ -215,7 +215,7 @@ class AgyHerdrTests(unittest.TestCase):
             self.enterContext(mock.patch(f"sys.{stream}.isatty", return_value=True))
         config = Config()
         config.host.herdr_desktop = True
-        options = LaunchOptions(agy_state=True)
+        options = LaunchOptions()
         spec = SimpleNamespace(name="box", base_config_hash="base", extra_mounts_hash=runtime.explicit_mounts_hash([]),
                                recovery_config_hash="recovery")
         source = paths.agy_state_root(state, runtime.workspace_identity(workspace))
@@ -244,18 +244,18 @@ class AgyHerdrTests(unittest.TestCase):
         ephemeral = "c" * 32
         herdr.start_record(ephemeral, "agy", workspace, config, options, ["-c"], "", created_ms=23, spec=spec)
         record = herdr.read_receipt(herdr.private_root() / ephemeral)
-        self.assertFalse(record["agy_state"])
+        self.assertNotIn("agy_state", record)
+        self.assertNotIn("mcode_state", record)
         self.assertFalse(record["cold"])
 
         admitted["Mounts"] = [{"Type": "bind", "RW": True, "Destination": str(self.home), "Source": str(source)}]
         herdr.start_record(key, "agy", workspace, config, options, ["-c"], "", created_ms=23, spec=spec)
         record = herdr.read_receipt(herdr.private_root() / key)
-        self.assertTrue(record["agy_state"])
+        self.assertNotIn("agy_state", record)
         self.assertTrue(record["cold"])
 
         def replace(args, package, restored_options):
             self.assertEqual(args, ["agy", "--conversation", CONVERSATION])
-            self.assertTrue(restored_options.agy_state)
             with (mock.patch.object(herdr, "native_policy", return_value="c" * 64),
                   self.assertRaisesRegex(HerdrStateUnavailable, "native provider settings changed")):
                 herdr.start_record("e" * 32, "agy", workspace, config, restored_options,

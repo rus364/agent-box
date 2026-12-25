@@ -442,6 +442,7 @@ class PersonalHostLaunchTests(IsolatedRuntimeTest):
                         ("workspace_container_spec", Mock(binds={})),
                     ):
                         stack.enter_context(patch.object(runtime, name, return_value=value))
+                    stack.enter_context(patch.object(runtime, "replace", side_effect=lambda spec, **_: spec))
                     for name in ("sync_managed_skills", "claude_skill_links", "prepare_network",
                                  "prepare_k3s"):
                         stack.enter_context(patch.object(runtime, name))

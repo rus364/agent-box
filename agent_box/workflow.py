@@ -38,7 +38,7 @@ from .agent_profiles import (PROFILE_SUFFIXES, PROJECT_REVIEWER_PROFILE, PROJECT
                              UNPINNED_DELEGATE_PROFILES, UNPINNED_TIER)
 from .atomicio import atomic_write_bytes, atomic_write_file, atomic_write_text
 from . import migrations
-from .config import AGENT_PROVIDERS, REVIEW_DISMISS, effective_config, effective_config_source, vendor, vendor_names
+from .config import AGENT_PROVIDERS, REVIEW_DISMISS, candidate_label, effective_config, effective_config_source, vendor, vendor_names
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
@@ -2354,6 +2354,24 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
     result["plan_sync"] = describe(root, task, tracker_scope(root, binding, adapter), config)
     from .external_config import model_warnings
     result["warnings"] = model_warnings(config)
+    preflight_issues = candidate_preflight_issues(config)
+    for issue in preflight_issues:
+        result["warnings"].append(f"Workflow candidate {issue['candidate']} cannot run here: {issue['reason']}")
+    if preflight_issues:
+        by_spec = {issue["candidate"]: issue["reason"] for issue in preflight_issues}
+        for role_name, route in result["execution"].items():
+            if not isinstance(route, dict) or route.get("mode") != "delegate":
+                continue
+            _, configured = config.workflow.models_for(
+                role_name, config.workflow.effective_tier(task.tier) if role_name == "worker" else None,
+                authors if role_name == "reviewer" else (),
+            )
+            existing_skipped = list(route.get("skipped_candidates", ()))
+            seen_labels = {item["candidate"] for item in existing_skipped}
+            extra = [{"candidate": label, "reason": by_spec[label]}
+                     for spec in configured if (label := candidate_label(spec)) in by_spec and label not in seen_labels]
+            if extra:
+                route["skipped_candidates"] = existing_skipped + extra
     if config.workflow.worktrees and task.children:
         result["parallel"] = parallel_work(root, binding, config, adapter, task.id, tasks)
     if task.id == parent.id and task.state != "Done" and (advice := parallel_advice(config)):
@@ -4199,6 +4217,167 @@ def balance_changes_opener(settings, path, models):
         return False
     weights = eligible_weights(settings, models)
     return len(weights) > 1 or bool(weights) and vendor(models[0]) not in weights
+
+
+def _workspace_mcode_file(mcode_state_root, profile, *names):
+    """Read a file from the private workspace profile without following links the box may have made."""
+    from .atomicio import read_owned_file
+
+    with contextlib.ExitStack() as opened:
+        directory = opened.enter_context(open_directory(Path(mcode_state_root)))
+        for name in (profile, *names[:-1]):
+            try:
+                directory = opened.enter_context(open_directory(name, parent=directory))
+            except FileNotFoundError:
+                return None
+        return read_owned_file(directory, names[-1])
+
+
+def _check_mcode_login(directory, env):
+    from . import mcode_account
+    from .atomicio import read_shared_file
+
+    raw, _ = read_shared_file(directory / "config.yaml")
+    if not mcode_account.billing_key(raw or b"", env):
+        mcode_account.login(directory, env, allow_expired=True)
+
+
+def _check_workspace_mcode_login(config, mcode_state_root):
+    """Judge what the box will see: its own settings and region with the shared host ``auth/``."""
+    from . import mcode, mcode_account, paths, runtime
+    from .launch_options import LaunchOptions
+
+    # A directory or key exported on the host reaches the box only when it is forwarded.
+    env = runtime.forwarded_user_values(config, os.environ) | config.box.env.set
+    selected = mcode.workspace_environment([], env, explicit=runtime.mcode_explicit_env(config, LaunchOptions()))
+    env |= selected
+    if mcode.PROFILE_DIR_ENV not in selected:
+        # A custom account directory is mounted at the same path.
+        return _check_mcode_login(Path(selected[mcode.DATA_ENV]), env)
+    profile = paths.mcode_profile_name(Path(selected[mcode.PROFILE_DIR_ENV]))
+    if mcode_account.billing_key(_workspace_mcode_file(mcode_state_root, profile, "config.yaml") or b"", env):
+        return
+    if runtime._mcode_auth_source(profile)[0] is None:
+        raise mcode_account.MissingProfiles(mcode.auth_unavailable_error(profile))
+    raw = _workspace_mcode_file(mcode_state_root, profile, "preferences", "mcode-region.json")
+    if not env.get("MAVIS_REGION") and raw is not None and mcode._valid_region_preferences(raw):
+        env = {**env, "MAVIS_REGION": json.loads(raw)["regions"]["prod"]}
+    mcode_account.login(paths.mcode_profile_home(profile), env, allow_expired=True)
+
+
+def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None):
+    """Return configured workflow candidates that cannot run here, with reason and fix.
+
+    Reuses ``provider_runner.check_settings`` and local login checks without
+    running slow CLI probes (such as ``agy login --status``), so box launch and
+    ``workflow inspect`` report the same blockers quickly.
+    """
+    from . import agy, mcode_account, paths, runtime
+    from .atomicio import read_owned_file
+    from .external_launch import builtin_environment
+    from .provider_runner import ProviderFailure, check_settings
+
+    if not config.workflow.enabled:
+        return []
+    issues = []
+    seen = set()
+    entries = list(config.workflow.candidates())
+    resolved_agy_status = None
+    for path, spec in entries:
+        label = candidate_label(spec)
+        if label in seen:
+            continue
+        seen.add(label)
+        provider = spec.get("provider")
+        reason = fix = None
+        try:
+            check_settings(spec)
+        except ProviderFailure as exc:
+            reason = str(exc)
+            fix = f"Update {path} in agent-box config."
+        if reason is None and not spec.get("api_provider"):
+            if provider == "mcode":
+                try:
+                    if mcode_state_root is not None:
+                        _check_workspace_mcode_login(config, mcode_state_root)
+                    else:
+                        env = mcode_account.configured_environment(config)
+                        _check_mcode_login(mcode_account.profile_directory(env), env)
+                except mcode_account.MissingProfiles as exc:
+                    reason = str(exc)
+                    fix = ""
+                except (AgentBoxError, OSError, ValueError):
+                    reason = "No MiniMax login or API key is configured."
+                    fix = "Run mcode login on the host (or inside the box), or configure a MiniMax API key."
+            elif provider == "agy":
+                if resolved_agy_status is None:
+                    agy_mounted = getattr(config, "_agy_state_mounted", None)
+                    if agy_mounted is False:
+                        resolved_agy_status = "unmounted"
+                    elif agy.in_managed_workspace():
+                        try:
+                            mounted = agy.state_mounted()
+                        except AgentBoxError:
+                            mounted = False
+                        if not mounted:
+                            resolved_agy_status = "unmounted"
+                if resolved_agy_status is None:
+                    root = Path(agy_state_root) if agy_state_root is not None else paths.CONTAINER_AGY_ROOT
+                    settings_raw = token_raw = None
+                    try:
+                        settings_path = paths.agy_settings_path(root)
+                        with open_directory(settings_path.parent) as dir_fd:
+                            settings_raw = read_owned_file(dir_fd, settings_path.name)
+                            token_raw = read_owned_file(dir_fd, paths.agy_oauth_paths(root)[0].name)
+                    except (OSError, ValueError, AgentBoxError):
+                        pass
+                    settings_doc = {}
+                    if settings_raw:
+                        with contextlib.suppress(ValueError, UnicodeError, RecursionError):
+                            parsed = json.loads(settings_raw)
+                            if isinstance(parsed, dict):
+                                settings_doc = parsed
+                    # Key billing ignores the OAuth login, whatever its sync reported.
+                    if settings_doc.get("modelProvider") == "gemini":
+                        # A host launch checks for the box, which gets the key only when it is forwarded.
+                        in_box = agy_state_root is not None or agy.in_managed_workspace()
+                        resolved_agy_status = "ok" if agy.native_api_key(config, os.environ, bundled=in_box) else "api-key"
+                    elif agy_login_status is not None:
+                        resolved_agy_status = agy_login_status
+                    elif token_raw and agy.parse_login(token_raw) is not None:
+                        resolved_agy_status = "ok"
+                    elif not runtime.inside_box():
+                        _, resolved_agy_status = agy.read_host_login(timeout=agy.LOGIN_LOOKUP_TIMEOUT)
+                    else:
+                        resolved_agy_status = "missing"
+                status = resolved_agy_status
+                if status == "unmounted":
+                    reason = agy.STATE_UNAVAILABLE
+                    fix = ""
+                elif status == "locked":
+                    reason = "The host keyring is locked, so Antigravity login could not be forwarded."
+                    fix = "Unlock the keyring and relaunch, or run agy login inside the box."
+                elif status == "api-key":
+                    reason = agy.API_KEY_REQUIRED
+                    fix = "Forward GEMINI_API_KEY by name with --env GEMINI_API_KEY."
+                elif status != "ok":
+                    reason = "No Antigravity login is available."
+                    fix = "Run agy login on the host (or inside the box), or switch to Gemini API-key billing."
+            elif provider in ("codex", "claude") and runtime.inside_box():
+                if not shutil.which(provider, path=paths.coordinator_path(builtin_environment(os.environ))):
+                    reason = f"Cannot find {provider} CLI."
+                    fix = f"Install {provider} or rebuild the workspace image with agent-box build."
+        if reason is not None:
+            issues.append({"candidate": label, "provider": provider, "reason": f"{reason} {fix}".strip()})
+    return issues
+
+
+def candidate_warnings(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None):
+    """Format ``candidate_preflight_issues`` as launch warning lines."""
+    return [f"Workflow candidate {item['candidate']} cannot run here: {item['reason']}"
+            for item in candidate_preflight_issues(config, agy_login_status=agy_login_status,
+                                                   agy_state_root=agy_state_root,
+                                                   mcode_state_root=mcode_state_root)]
 
 
 def delegate_command(task_id, role, brief, *, model=None, managed=False, output="reference"):
