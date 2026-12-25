@@ -147,7 +147,7 @@ while existing managed worktrees remain usable.
   only a hint. The read delivers no data or evidence credit, so a completed
   report, verdict or sync outcome stands. A CLI permission refusal can also appear in the diagnostics of a
   complete answer. Unauthorized tools or commits,
-  damaged evidence, unresolved tracker reads, unexpected Git or I/O errors
+  damaged evidence, unresolved task or comment reads, unexpected Git or I/O errors
   and out-of-scope or unconfirmed writes still prevent acceptance.
   Reviewers can report INCONCLUSIVE when they cannot read required evidence.
 - A scoped worker records a pending file operation before entering the file

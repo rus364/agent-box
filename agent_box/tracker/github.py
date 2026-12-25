@@ -540,20 +540,20 @@ class GitHubAdapter:
                      and (needle in raw["title"].casefold() or needle in raw["body"].casefold())]
             return [task for task in tasks if not open_only or task.state != "Done"]
         repo = self.repository_info()
-        repo_names = {self.repository().casefold(), repo["name"].casefold()}
+        bound_name = self.repository().casefold()
         with ThreadPoolExecutor(max_workers=api.SEARCH_CONCURRENCY) as pool:
             matched, board_entries = api.scan_issues_and_board(
                 self.client, repo["database_id"], repo["total_items"], resolved["node"], needle, executor=pool)
             ordered_ids = list(dict.fromkeys(
                 node_id for node_id, repo_name in board_entries
-                if repo_name.casefold() in repo_names and node_id in matched
+                if repo_name.casefold() == bound_name and node_id in matched
             ))
             if not ordered_ids:
                 return []
             raws = api.issues_by_ids(self.client, ordered_ids, matched, executor=pool)
         by_id = {
             raw["id"]: raw for raw in raws
-            if raw["repository"].casefold() in repo_names
+            if raw["repository"].casefold() == bound_name
             and any(item["project"] == resolved["node"] for item in raw["items"])
         }
         return [self.normalize(by_id[node_id], resolved) for node_id in ordered_ids if node_id in by_id]

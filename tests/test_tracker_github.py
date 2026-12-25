@@ -588,11 +588,10 @@ class SearchTests(unittest.TestCase):
             tracker.search("octo/2", "Needle")
         self.assertEqual(raised.exception.category, "authentication")
 
-    def test_history_search_batches_nodes_and_supports_renamed_and_enterprise_repos(self):
-        """Large match sets batch nodes(ids) queries, and numeric repo IDs work for renames and GHES."""
+    def test_history_search_batches_nodes_on_an_enterprise_address(self):
+        """Large match sets batch nodes(ids) queries, and REST pages keep the enterprise API prefix."""
         issues = [issue(n, status="Ready", title=f"Needle {n}") for n in range(1, 6)]
-        tracker, client = adapter(issues, repo_id=777, canonical_repo="octo/app")
-        tracker._repository = "octo/renamed-old"
+        tracker, client = adapter(issues, repo_id=777)
         client.url = "https://ghe.example/api/v3"
         with patch.object(api, "NODES_BATCH_SIZE", 2):
             found = tracker.search("octo/2", "Needle")
@@ -600,6 +599,13 @@ class SearchTests(unittest.TestCase):
         batches = [vars["ids"] for op, vars in client.operations if op == "IssuesByIds"]
         self.assertCountEqual([len(batch) for batch in batches], [2, 2, 1])
         self.assertEqual(client.rest_requests[0][1], "/api/v3/repositories/777/issues")
+
+    def test_history_and_open_search_agree_in_a_renamed_repository(self):
+        """Issues found under the new name could not be written through a binding to the old one."""
+        tracker, _ = adapter([issue(1, status="Ready", title="Needle")], canonical_repo="octo/app")
+        tracker._repository = "octo/renamed-old"
+        self.assertEqual(tracker.search("octo/2", "Needle"), [])
+        self.assertEqual(tracker.search("octo/2", "Needle", open_only=True), [])
 
     def test_empty_history_search_keeps_board_graphql_path(self):
         """An empty history query matches everything, so keeping the direct board read avoids double work."""
@@ -648,6 +654,15 @@ class TransportTests(unittest.TestCase):
         self.assertIn("Cannot read duplicateOf", str(errors[0]))
         with self.assertRaisesRegex(api.APIError, "Cannot read duplicateOf"):
             client.graphql(api.QUERIES["ContextHierarchy"])
+
+    def test_partial_graphql_errors_are_reported_once_each(self):
+        """One refusal repeated per linked issue would only pad the context an agent reads."""
+        forbidden = {"type": "FORBIDDEN", "message": "Resource not accessible"}
+        outcome = {"data": {"repository": {"issue": {"parent": None}}},
+                   "errors": [forbidden, {"type": "NOT_FOUND", "message": "Could not resolve"}, forbidden]}
+        errors = []
+        self.client(outcome).graphql(api.QUERIES["ContextHierarchy"], partial_error=errors.append)
+        self.assertEqual([error.category for error in errors], ["authentication", "not-found"])
 
     def test_unreadable_success_of_a_mutation_is_an_unknown_outcome(self):
         """A create whose reply cannot be read may exist; a retry would duplicate it."""

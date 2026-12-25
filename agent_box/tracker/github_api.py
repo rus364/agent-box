@@ -126,7 +126,7 @@ QUERIES = {
 }""",
     "RepositoryId": """query RepositoryId($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
-    id databaseId nameWithOwner
+    id databaseId
     issues { totalCount }
     pullRequests { totalCount }
   }
@@ -317,13 +317,12 @@ class GitHubClient:
                     (data.get("repository") or {}).get("issue") or data.get("node")
                     or isinstance(data.get("nodes"), list)):
                 raise error
-            for item in errors:
-                if isinstance(item, dict):
-                    item_kind = item.get("type")
-                    partial_error(APIError(200, f"{name}: {self.redact(item.get('message') or 'request refused')}",
-                                           kind=item_kind, rate_limited=item_kind == "RATE_LIMITED"))
-                else:
-                    partial_error(error)
+            # Several inaccessible nodes repeat one refusal; report each distinct refusal once.
+            for item_kind, message in dict.fromkeys(
+                    (item.get("type"), item.get("message") or "request refused") if isinstance(item, dict)
+                    else (kind, first.get("message") or "request refused") for item in errors):
+                partial_error(APIError(200, f"{name}: {self.redact(message)}",
+                                       kind=item_kind, rate_limited=item_kind == "RATE_LIMITED"))
         if not isinstance(reply, dict) or not isinstance(reply.get("data"), dict):
             raise APIError(200, "GraphQL reply carries no data", write=write)
         return reply["data"]
@@ -513,20 +512,19 @@ def project_issues(client, project_node, query=""):
 
 
 def repository_id(client, repository):
-    """Numeric repository ID, canonical name and total item count; GraphQL follows renames without REST redirects."""
+    """Numeric repository ID and total item count; REST by ID needs no redirect after a rename."""
     owner, name = repository.split("/", 1)
     found = client.graphql(QUERIES["RepositoryId"], {"owner": owner, "name": name})["repository"]
     if not found:
         raise APIError(404, f"repository {repository} not found", kind="NOT_FOUND")
     database_id = found.get("databaseId")
-    canonical = found.get("nameWithOwner")
-    if type(database_id) is not int or database_id <= 0 or not isinstance(canonical, str) or not canonical:
+    if type(database_id) is not int or database_id <= 0:
         raise APIError(200, f"repository {repository} returned no numeric ID")
     issues_count = (found.get("issues") or {}).get("totalCount")
     prs_count = (found.get("pullRequests") or {}).get("totalCount")
     total_items = (issues_count if type(issues_count) is int and issues_count >= 0 else 0) + (
         prs_count if type(prs_count) is int and prs_count >= 0 else 0)
-    return {"id": found["id"], "database_id": database_id, "name": canonical, "total_items": total_items}
+    return {"id": found["id"], "database_id": database_id, "total_items": total_items}
 
 
 def _cancel_all(cancelled, pending):
