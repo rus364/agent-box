@@ -442,6 +442,22 @@ class MiniMaxTests(unittest.TestCase):
                              [("tracker_search_failed", "search"), ("tracker_read_failed", "get")])
             self.assertNotIn("secret-query", (root / "tool-diagnostics.jsonl").read_text())
 
+    def test_freehand_tracker_calls_end_before_its_fixed_client_limit(self):
+        """Freehand's own 120-second cutoff leaves no receipt, which would reject the whole sync report."""
+        for freehand, limit in ((True, role_tools.FREEHAND_TRACKER_CALL_TIMEOUT_SECONDS),
+                                (False, role_tools.TRACKER_CALL_TIMEOUT_SECONDS)):
+            for action in ("search", "get", "comments"):
+                with (self.subTest(freehand=freehand, action=action), tempfile.TemporaryDirectory() as tmp,
+                      patch.object(role_tools.subprocess, "run", return_value=Mock(
+                          returncode=0, stdout="[]" if action != "get" else '{"id":"1"}')) as run):
+                    root = Path(tmp)
+                    settings = {"role": "sync", "failed": str(root / "tool-failed"), "freehand": freehand,
+                                "assignment": {"parent": "", "source": "1"}, "environment": {},
+                                "launcher": ["agent-box"]}
+                    role_tools.tracker(root, settings, {"action": action, "task": "1"})
+                    self.assertEqual(run.call_args.kwargs["timeout"], limit)
+        self.assertLess(role_tools.FREEHAND_TRACKER_CALL_TIMEOUT_SECONDS, 120)
+
     def test_scope_refusals_hide_protected_and_malformed_paths_and_report_move_destination(self):
         """Denied operations reveal only a safe checkout-relative path or a fixed marker."""
         with tempfile.TemporaryDirectory() as tmp:
