@@ -254,7 +254,7 @@ elif action == "conflict":
 elif action == "incomplete":
     emit("tool_start", name="bash", args={"command": "freehand mcp tools scope"})
 elif action == "activity":
-    emit("text_delta", delta="partial response")
+    emit("text", delta="partial response")
 elif action == "wrong-model":
     model = "other"
 

@@ -158,10 +158,10 @@ class AnswerRecoveryExtractorTests(unittest.TestCase):
             dict(event="step_update", step_update=dict(step_type="agent_response", text_delta="two")),
         ]))
         self.assertEqual(answer_recovery.recover("agy", agy_partial), ("part two", False))
-        # freehand: result done; before that, accumulated text_delta.
+        # freehand: result done; before that, accumulated text events.
         fh_ok = io.BytesIO(junk + _jsonl(_freehand_rows(REPORT, Path("/tmp"))))
         self.assertEqual(answer_recovery.recover("freehand", fh_ok), (REPORT, True))
-        fh_partial = io.BytesIO(_jsonl([dict(type="text", delta="fh "), dict(type="text_delta", delta="part")]))
+        fh_partial = io.BytesIO(_jsonl([dict(type="text", delta="fh "), dict(type="text", delta="part")]))
         self.assertEqual(answer_recovery.recover("freehand", fh_partial), ("fh part", False))
 
     def test_extractor_respects_response_limit_and_never_raises(self):
