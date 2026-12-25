@@ -742,6 +742,22 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(self.run_workflow(*args)["response"], "Done")
         run.assert_called_once()
 
+    def test_an_uninstalled_fallback_does_not_hide_the_usable_brief_cut(self):
+        """Selection skips a missing CLI, so its longer instructions must not decide the hint."""
+        self.config.workflow.scout.models = []
+        self.review_brief.write_text("x")
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
+        with patch.object(workflow, "run", return_value="Done") as run:
+            self.run_workflow(*args)
+            self.config.workflow.text_max_bytes = len(run.call_args.args[3].encode()) - 1 + 200
+            run.reset_mock()
+            self.config.workflow.worker.models.append(candidate("freehand", "absent", "high"))
+            self.review_brief.write_text("x" * 500)
+            with (patch.object(workflow, "available_providers", return_value={"codex", "claude"}),
+                  self.assertRaisesRegex(AgentBoxError, "cut at least 300 UTF-8 bytes")):
+                self.run_workflow(*args)
+            run.assert_not_called()
+
     def test_no_brief_cut_when_required_text_leaves_zero_bytes(self):
         """A worker needs a nonempty brief, so deleting the whole brief cannot fix this limit."""
         self.config.workflow.scout.models = []
