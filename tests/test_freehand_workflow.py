@@ -198,8 +198,11 @@ elif action == "edit":
     bash("""freehand mcp call scope edit_file - <<'END'
 {"entry":"ok.txt","old":"before","new":"it's $HOME & `pwd`"}
 END""")
-elif action in ("write", "outside") or action.startswith("blocked "):
-    call("save_file", entry="outside.txt" if action == "outside" else "ok.txt", text="saved")
+elif action in ("write", "outside", "outside-stall") or action.startswith("blocked "):
+    call("save_file", entry="outside.txt" if action.startswith("outside") else "ok.txt", text="saved")
+    if action == "outside-stall":
+        import time
+        time.sleep(30)
     if action.startswith("blocked "):
         assert bash(f"touch {action.split(' ', 1)[1]}").startswith("bash: blocked by hook:")
 elif action == "replace-cli":
@@ -962,6 +965,21 @@ print('{"id": "5", "description": "current"}')
         route = dict(ROUTE, assignment=dict(parent="", source="5"))
         with patch.object(runtime, "helper", return_value=[sys.executable, str(tracker)]):
             self.assertEqual(self.launch("sync", "sync", route=route), "Sync: UNCHANGED")
+
+    def test_worker_timeout_after_a_refused_write_keeps_the_limit_details_without_fallback(self):
+        """The coordinator needs the limit, its setting and the kept edits even when a write was refused earlier."""
+        policy = self.settings.workflow
+        policy.timeout_seconds = 4
+        with (patch.object(workflow, "run", wraps=provider_runner.run) as launch,
+              self.assertRaises(workflow.ProviderFailures) as caught):
+            workflow.execute(policy, dict(self.route, fallbacks=[FALLBACK]), "worker", self.repo, "outside-stall",
+                             assignment=self.route["assignment"])
+        launch.assert_called_once()
+        for token in ("workflow.timeout_seconds", "kept in the checkout"):
+            self.assertIn(token, caught.exception.message)
+        failure, = caught.exception.failures
+        self.assertEqual((failure["category"], failure["reason"]), ("timeout", "denied"))
+        self.assertEqual(failure["tool_diagnostics"][0]["code"], "path_outside_scope")
 
     def test_timeout_reaps_bash_mcp_and_detached_tracker_before_the_lock_is_released(self):
         """A sleeping tracker in a separate session cannot perform a delayed action after cancellation."""
