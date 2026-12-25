@@ -70,6 +70,7 @@ Reviewed-Base: {base}
 Verdict: PASS|NEEDS_WORK|INCONCLUSIVE
 
 PASS may include only advisory LOW notes. NEEDS_WORK requires at least one finding.
+Begin a line about a resolved earlier finding with - Resolved: and never with its severity.
 Give a positive line number when known. Write exactly one Verdict line and no
 example verdicts anywhere in the answer.{context}{brief}
 
@@ -502,7 +503,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
         if whole_diff and descriptor.get("focused"):
             raise AgentBoxError("A focused cloud review is pending. Use --whole-diff with --native or --managed")
         round_id = descriptor["delegation"]
-        report, url, note = None, None, None
+        report, url, note, original = None, None, None, ""
         repair_started = None
         if request is not None:
             asked = moment(request["created_at"])
@@ -518,6 +519,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                 answered = next(moment(item["created_at"]) for item in comments if item.get("html_url") == url)
                 follow_up = find_request((item for item in comments if moment(item["created_at"]) >= answered), [repair])
                 if follow_up is not None:
+                    original = f" (original answer: {url})"
                     asked = moment(follow_up["created_at"])
                     report, url, note = read_answer(root, repo, number, provider, comments, head, base_head, asked)
                 else:
@@ -560,7 +562,7 @@ def _round(root, binding, adapter, config, task, parent, tasks, fingerprint, ide
                                              rejected_cloud_answer=url)
             reason = note.reason if isinstance(note, ProviderFailure) else note
             raise AgentBoxError(
-                f"{provider} published no verdict for {head[:12]} in {url}; {reason}. "
+                f"{provider} published no verdict for {head[:12]} in {url}{original}; {reason}. "
                 f"The round ended as failure {failures} of {REVIEW_FAILURE_LIMIT} without spending an attempt. "
                 f"Check workflow inspect {task.id} before another round")
         waited = datetime.datetime.now(datetime.timezone.utc).timestamp() - (repair_started or asked.timestamp())

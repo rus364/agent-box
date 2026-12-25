@@ -45,8 +45,8 @@ from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
 from .launch_options import SPEC, parse_spec
 from .paths import MANAGED_WORKTREES, WORKFLOW_STATE, coordinator_path
-from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, REVIEW_REPAIR, SEVERITIES, ProviderFailure, ReportFormatError, cancellable,
-                              format_limit, preflight, require_sync_coordinator, review_report, run, save_private)
+from .provider_runner import (CLAUDE_NATIVE_OVERRIDE_ENV, SEVERITIES, ProviderFailure, ReportFormatError, cancellable,
+                              format_limit, preflight, require_sync_coordinator, review_report, run, save_last_answer, save_private)
 from .repo_binding import Binding, command_root, git_dir, repository_root, server_identity
 from .review_navigation import (
     NAV_CHECKSUMS, NAV_DIR, NAV_PAGE_PATTERN, build_review_navigation, ledger_contains_page, ledger_page_matches,
@@ -566,6 +566,12 @@ def read_review_state(root, binding, task):
                 or not value.get("pending")
                 or value.get("pending_backend") not in ("native", "cloud")):
             raise ValueError("invalid pending review repair")
+        if "native_repair" in value and (
+                "pending_repair" not in value or value["pending_backend"] != "native"
+                or not isinstance(value["native_repair"], dict)
+                or value["native_repair"].keys() != {"request", "answer"}
+                or any(not isinstance(part, str) or not part for part in value["native_repair"].values())):
+            raise ValueError("invalid native review repair")
         if "pending_input" in value and (
                 not value.get("pending") or value.get("pending_backend") not in ("native", "managed")
                 or not valid_review_input_binding(value["pending_input"])):
@@ -712,6 +718,7 @@ def start_review(root, binding, task, limit, round_id, fingerprint, backend, *, 
                          failures=budget["failures"])
             state.pop("abandoned_round", None)
             state.pop("pending_repair", None)
+            state.pop("native_repair", None)
             state.pop("pending_input", None)
             if pending_input is not None:
                 state["pending_input"] = {key: pending_input[key] for key in ("directory", "manifest_sha256")}
@@ -740,12 +747,19 @@ def unanswered_review_state(root, binding, task, round_id):
     return state
 
 
-def reserve_review_repair(root, binding, task, round_id):
-    """Polling or resubmitting a bad answer must never buy a second repair."""
+def reserve_review_repair(root, binding, task, round_id, *, request=None, answer=None):
+    """Polling or resubmitting a bad answer must never buy a second repair.
+
+    A native answer lives only in the coordinator's file, which the restatement may
+    overwrite, so the original is archived with the request it received.
+    """
     with review_update_lock(root, task):
         state = unanswered_review_state(root, binding, task, round_id)
         if state.get("pending_repair"):
             return False
+        if answer is not None:
+            state["native_repair"] = {"request": request,
+                                      "answer": save_last_answer(answer, checkout_key=checkout_storage_key(root))}
         state["pending_repair"] = int(time.time())
         save_review_state(root, binding, task, state)
         return True
@@ -763,7 +777,7 @@ def end_unanswered_review(root, binding, task, round_id, *, invalid_answer, reje
         if abandoned:
             state["abandoned_round"] = round_id
         if abandoned or state["pending_backend"] != "managed":
-            for key in ("pending", "pending_backend", "pending_input", "pending_repair", "pending_scope"):
+            for key in ("pending", "pending_backend", "pending_input", "pending_repair", "native_repair", "pending_scope"):
                 state.pop(key, None)
         save_review_state(root, binding, task, state)
         return state.get("failures", 0)
@@ -1084,6 +1098,7 @@ def review_result(root, binding, adapter, task, config, round_id=None, *, reconc
                             state.pop("pending_backend", None)
                             state.pop("pending_input", None)
                             state.pop("pending_repair", None)
+                            state.pop("native_repair", None)
                             state.pop("pending_scope", None)
             except (AgentBoxError, OSError, ValueError) as exc:
                 # Error text can include tracker/provider payloads; retain only its type publicly.
@@ -2361,7 +2376,10 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
             "round": review_state["pending"], "backend": backend,
             "status": "awaiting --result" if backend == "native" else "awaiting the pull request answer"}
         if review_state.get("pending_repair"):
-            review["pending_round"]["repair"] = REVIEW_REPAIR if backend == "native" else "requested"
+            repair = review_state.get("native_repair")
+            review["pending_round"]["repair"] = repair["request"] if repair else "requested"
+            if repair:
+                review["pending_round"]["original_answer"] = str(private_path(repair["answer"]))
     result = {"task": task.id, **info, **starts, "task_branch": expected, "current_branch": branch,
               "head": head, "scope": None, "configuration": configuration_summary(config, root),
               "session_provider": session_provider(),
@@ -5580,15 +5598,18 @@ def native_result(args, root, binding, adapter, config, task):
     except ProviderFailure as exc:
         if input_error is not None:
             raise input_error from None
-        if isinstance(exc, ReportFormatError) and reserve_review_repair(root, binding, task, round_id):
+        if isinstance(exc, ReportFormatError) and reserve_review_repair(
+                root, binding, task, round_id, request=exc.repair, answer=text):
             return {"task": task.id, "round": round_id, "repair": exc.repair,
                     "next": "Send repair once to the same native reviewer and resubmit its unchanged reply "
                             "with the original result_command",
                     "review_budget": read_review_budget(root, binding, task, config.workflow.review.max_rounds)}
+        repair = read_review_state(root, binding, task).get("native_repair")
+        original = f"Original answer: {private_path(repair['answer'])}. " if repair else ""
         failures = end_unanswered_review(root, binding, task, round_id, invalid_answer=True)
         with contextlib.suppress(AgentBoxError, OSError):
             cleanup_delegation_input(root, descriptor)
-        raise AgentBoxError(f"{exc}; the round ended as failure {failures} of "
+        raise AgentBoxError(f"{exc}. {original}The round ended as failure {failures} of "
                             f"{REVIEW_FAILURE_LIMIT} in a row without spending an attempt. Rerun the reviewer "
                             f"via agent-box workflow inspect {task.id}") from None
     if input_error is not None and report["verdict"] != "INCONCLUSIVE":

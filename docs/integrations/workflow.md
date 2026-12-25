@@ -1090,11 +1090,12 @@ Review launches follow the shared [delegation approval rule](#delegation-approva
   the task.
 - **Format repair.** An answer rejected only for the form of its verdict or
   findings gets one short request, naming the problem, for a restatement. The
-  restated answer passes the same strict check. For native review, send the returned `repair` to the
-  same reviewer session and resubmit its reply unchanged using the original
-  `result_command`. Managed reviewers get the answer and format rules in a
+  restated answer passes the same strict check. For native review, send the
+  returned `repair` to the same reviewer session and resubmit its reply
+  unchanged using the original `result_command`. Managed reviewers get the answer and format rules in a
   fresh request to the same candidate. A still-invalid answer can fall back
-  to another candidate. The repair spends no attempt.
+  to another candidate. The repair spends no attempt. If it fails, the error
+  names the original answer.
 - **Budget.** `workflow.review.max_rounds` (default 3) counts received
   verdicts per task. Only rounds ending with a bad answer count toward the
   two-failure stop. This includes a managed PASS or NEEDS_WORK without

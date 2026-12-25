@@ -1154,10 +1154,15 @@ class ReviewWorkflowTests(WorkflowCase):
         for count, text in ((1, "Looks fine to me.\n"), (2, "Verdict: PASS\n- **HIGH: gap.** Fixed.\n")):
             opened = self.native_round()
             repair = self.native_result(text)
-            self.assertIn("repair", repair)
+            pending = self.run_workflow("inspect", "1")["review"]["pending_round"]
+            self.assertEqual(pending["repair"], repair["repair"])
+            original = Path(pending["original_answer"])
             self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, count - 1))
-            with self.assertRaisesRegex(AgentBoxError, f"ended as failure {count} of 2.*workflow inspect 1"):
-                self.native_result(text)
+            # The coordinator may reuse one answer file, so the paid review is read back from its archive.
+            with self.assertRaisesRegex(AgentBoxError, f"{original}.*ended as failure {count} of 2.*workflow inspect 1"):
+                self.native_result("Still unclear")
+            self.assertEqual(original.read_text(), text)
+            self.assertNotIn("native_repair", workflow.read_review_state(self.root, BINDING, self.task))
             self.assertFalse(self.delegation_input(opened).exists())
             with self.assertRaisesRegex(AgentBoxError, "No native review round is pending"):
                 self.native_result()

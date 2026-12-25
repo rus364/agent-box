@@ -190,6 +190,15 @@ class CloudReviewTests(LandingCase):
         self.review()
         self.assertIn("Working language: Français. New or changed code comments", self.published())
 
+    def test_every_reviewer_learns_how_to_list_a_resolved_finding(self):
+        """A resolved finding under its old severity reads as open and costs the round its answer."""
+        from agent_box.delegation import REPORT_FORMAT
+        from agent_box.provider_runner import REVIEW_REPAIR, review_report
+        self.review()
+        for text in (self.published(), REPORT_FORMAT, REVIEW_REPAIR):
+            self.assertIn("- Resolved:", text)
+        self.assertEqual(review_report("Verdict: PASS\n- Resolved: a.py:51 — the limit is checked")["verdict"], "PASS")
+
     def test_cloud_requests_receive_reviewer_guidance_and_use_project_language_for_both_bots(self):
         """Cloud and local review share role instructions; the project still controls engineering language."""
         from agent_box import project_config
@@ -680,11 +689,13 @@ class CloudReviewTests(LandingCase):
         self.comments.append(self.request_comment())
         ambiguous = CLAUDE_PASS + "\n\nVerdict: NEEDS_WORK"
         self.answer(ambiguous, created=when(40))
+        original = self.comments[-1]["html_url"]
         self.review()
         self.comments.append({**self.request_comment(created=when(20)), "body": self.published()})
         self.answer(ambiguous)
-        with self.assertRaisesRegex(AgentBoxError, "more than one Verdict line"):
+        with self.assertRaisesRegex(AgentBoxError, "more than one Verdict line") as caught:
             self.review()
+        self.assertIn(f"original answer: {original})", str(caught.exception))
 
     def test_an_ambiguous_cloud_restatement_fails_once_without_an_attempt(self):
         """The second malformed answer ends the paid question instead of posting another follow-up."""
