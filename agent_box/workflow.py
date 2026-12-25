@@ -4495,18 +4495,24 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         assignment_scope = f"\n{action} `{checkout}`.\n"
     if writes:
         assignment_scope += f"\nAssigned writable files or subtrees: {json.dumps(writes)}\n"
-    # Only managed workers have a run limit, and the route may still turn out native.
+    # Only managed workers have a run limit. Until the route is known, assume the shorter native text.
     limit = config.workflow.timeout_seconds if args.role == "worker" and not native else None
     native_fixed, fixed = (
         delegate_prompt(args.role, task, "", guidance, config.workflow.languages().engineering,
                         timeout_seconds=seconds) + assignment_scope for seconds in (None, limit))
+    known = fixed if args.managed or writes else native_fixed
     from . import text_delivery
-    text_delivery.check_size(len(native_fixed.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
+    text_delivery.check_size(len(known.encode("utf-8")), config.workflow, f"{args.role} mandatory assignment")
     from .text_summary import compact, refuse_unsummarizable
-    # A brief no summary can shorten must not spend a balance turn. The stated cut covers either route.
-    if len((native_fixed + brief).encode("utf-8")) > config.workflow.text_max_bytes:
+    # A brief no summary can shorten must not spend a balance turn.
+    try:
+        refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
+                              budget=config.workflow.text_max_bytes - len(known.encode("utf-8")))
+    except AgentBoxError:
+        # The stated cut must also suffice for a managed route.
         refuse_unsummarizable(brief, config, label="assignment notes", suggest_cut=True,
                               budget=config.workflow.text_max_bytes - len(fixed.encode("utf-8")))
+        raise
     text_delivery.prepare(config)
     if native and args.model is None:
         route = launch_route(config, args.role, tier, task.id, provider=args.provider, brief=args.brief)
