@@ -650,8 +650,7 @@ class DeltaReviewTests(WorkflowCase):
     def test_standalone_severity_cannot_authorize_the_reviewed_head(self):
         """A contradictory PASS leaves acceptance outstanding even before any follow-up commit."""
         self.native_round()
-        with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
-            self.native_result("Verdict: PASS\n- **Severity:** HIGH\n  change.py:51 — wrong account selected")
+        self.check_refused("Verdict: PASS\n- **Severity:** HIGH\n  change.py:51 — wrong account selected")
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertEqual((inspected["required"], inspected["independent_verdict"], self.budget_used()), (True, None, 0))
 
@@ -687,10 +686,16 @@ class DeltaReviewTests(WorkflowCase):
         """An apparent LOW followed by a HIGH field cannot qualify for incremental acceptance."""
         self.check_hidden_finding("- [LOW] **Severity: HIGH** change.py:12 — wrong account selected")
 
+    def check_refused(self, text):
+        """The reviewer may restate the answer once; repeating it ends the round, and neither records a verdict."""
+        self.assertIn("malformed finding", self.native_result(text)["repair"])
+        self.assertIsNone(self.run_workflow("inspect", "1")["review"]["independent_verdict"])
+        with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
+            self.native_result(text)
+
     def check_hidden_finding(self, finding, separator="\n"):
         self.native_round()
-        with self.assertRaisesRegex(AgentBoxError, "malformed finding"):
-            self.native_result("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo" + separator + finding)
+        self.check_refused("Verdict: NEEDS_WORK\n- [LOW] change.py:1 — typo" + separator + finding)
         self.commit("change.py", 1, "fix typo")
         inspected = self.run_workflow("inspect", "1")["review"]
         self.assertEqual((inspected["required"], inspected["delta"], self.budget_used()), (True, None, 0))
