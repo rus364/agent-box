@@ -278,7 +278,7 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
         raise ProviderFailure("Freehand reported a denied or incomplete operation. Inspect effects", "denied",
                               reason=tool_failure_reason(metadata))
     if usage["model_calls"] != calls or usage["tool_calls"] != tools:
-        invalid("stream", "Freehand usage does not match the event stream")
+        invalid("stream", "Freehand usage does not match the event stream", event=result)
     if exit_code or status != "done":
         if exit_code in (129, 130, 137, 143):
             raise ProviderFailure("Freehand was interrupted", "interrupted")

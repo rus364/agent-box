@@ -159,6 +159,9 @@ class AntigravityResultTests(unittest.TestCase):
                                       ("reviewer", [malformed, dict(malformed, state="ERROR")], True),
                                       ("reviewer", [start, dict(start, state="DONE")], False),
                                       ("reviewer", [start], False),
+                                      # A refusal must not close or replace another call that is still open.
+                                      ("reviewer", [start, dict(start, tool_name="run_command", state="ERROR")], False),
+                                      ("reviewer", [start, dict(start, tool_name="run_command"), dict(start, state="ERROR")], False),
                                       ("reviewer", [dict(start, step_type="subagent", state="ERROR")], False),
                                       ("sync", [start, dict(start, state="ERROR")], False)):
             with self.subTest(role=role, steps=[step["state"] for step in steps], accepted=accepted):

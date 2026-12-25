@@ -456,6 +456,26 @@ class RunnerRecoveryMatrixTests(unittest.TestCase):
                 self.assertTrue(diag.get("warnings"))
                 self.assertIn("category=timeout", diag["warnings"][0])
 
+    def test_an_answer_recovered_at_the_limit_keeps_every_stream_warning(self):
+        """The coordinator needs the same warnings whether the answer came in time or at the limit."""
+        for provider in PROVIDERS:
+            for case, expected in (("unknown", "Ignored unknown stream events"), ("tool_refusal", "tool_issues=")):
+                if (provider, case) == ("codex", "tool_refusal"):
+                    continue  # Ordinary Codex workers record no tool refusals at any time.
+                with self.subTest(provider=provider, case=case):
+                    result, diag, exc, _ = self._run_case(provider, "worker", case, timeout=True)
+                    self.assertIsNone(exc)
+                    self.assertEqual(result, REPORT)
+                    self.assertIn(expected, " ".join(diag["warnings"]))
+
+    def test_later_work_or_a_failed_turn_cancels_an_earlier_success(self):
+        """Text from before the last failure or activity must not pass as the finished answer."""
+        later = _claude_rows(REPORT) + [dict(type="assistant", message=dict(content=[dict(type="text", text="more")]))]
+        failed = [dict(row, type="turn.failed") if row["type"] == "turn.completed" else row for row in _mcode_rows(REPORT)]
+        for provider, rows in (("claude", later), ("mcode", failed)):
+            with self.subTest(provider=provider):
+                self.assertFalse(answer_recovery.recover(provider, io.BytesIO(_jsonl(rows))).succeeded)
+
     def test_partial_text_on_timeout_and_interrupt_saves_redacted_last_answer_path(self):
         """Without terminal success, timeout and interrupt fail and record redacted last_answer_path."""
         secret = "sk-test-secret-123456"

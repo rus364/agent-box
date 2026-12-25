@@ -208,6 +208,7 @@ class MiniMaxTests(unittest.TestCase):
                     with self.assertRaises(provider_runner.ProviderFailure):
                         mcode_result.final_message(data, 0, model, {"mcp__scope__inspect_path"}, metadata)
                 self.assertEqual(metadata["provider_tool_issues"][0]["category"], "out_of_scope")
+                self.assertEqual({"category": "operation_incomplete"} in metadata["provider_tool_issues"], status is None)
 
     def test_successful_sync_envelope_does_not_erase_safe_failed_tool_evidence(self):
         """Exit zero still preserves a denial, using tool identifiers without recording tool arguments."""

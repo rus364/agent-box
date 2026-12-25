@@ -62,6 +62,8 @@ def _codex(stream, events, line_limit, response_limit):
 def _claude_event(event, last_text, succeeded):
     kind = event.get("type")
     if kind == "assistant":
+        # Work after a result means the answer was not the last word.
+        succeeded = False
         message = event.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if isinstance(content, list):
@@ -102,10 +104,13 @@ def _claude(stream, events, line_limit, response_limit):
 
 def _mcode(stream, events, line_limit, response_limit):
     last_text = None
-    succeeded = False
+    succeeded = turn_failed = False
     for event in events(stream, line_limit):
         kind = event.get("type")
-        if kind == "item.completed":
+        if kind in ("turn.completed", "turn.failed"):
+            turn_failed = kind == "turn.failed"
+        elif kind == "item.completed":
+            succeeded = False
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 content = item.get("content")
@@ -117,7 +122,7 @@ def _mcode(stream, events, line_limit, response_limit):
                 output = result.get("output")
                 if isinstance(output, str) and output.strip():
                     last_text = output
-                succeeded = (result.get("status") == "succeeded"
+                succeeded = (not turn_failed and result.get("status") == "succeeded"
                              and isinstance(output, str) and bool(output.strip()))
             else:
                 succeeded = False

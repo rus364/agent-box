@@ -421,12 +421,12 @@ class ProviderFailure(AgentBoxError):
         return self.stage in ("preflight", "launch", "initial-rejection")
 
 
-_SAFE_KEY = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_SAFE_KEY = re.compile(r"[A-Za-z0-9_.:/-]{1,64}")
 _MAX_SHAPE_KEYS = 32
 
 
 def _safe_label(value):
-    if isinstance(value, str) and _SAFE_KEY.match(value):
+    if isinstance(value, str) and _SAFE_KEY.fullmatch(value):
         return value
     return f"<{type(value).__name__}>" if value is not None else None
 
@@ -434,7 +434,7 @@ def _safe_label(value):
 def _safe_keys(mapping):
     if not isinstance(mapping, dict):
         return []
-    keys = sorted(key for key in mapping if isinstance(key, str) and _SAFE_KEY.match(key))
+    keys = sorted(key for key in mapping if isinstance(key, str) and _SAFE_KEY.fullmatch(key))
     result = keys[:_MAX_SHAPE_KEYS]
     if len(keys) > _MAX_SHAPE_KEYS:
         result.append(f"...(+{len(keys) - _MAX_SHAPE_KEYS})")
@@ -2242,6 +2242,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 else:
                     final_message(stream, 1, "", expected, cwd, allowed, issues, diagnostics_only=True,
                                   **({"ordinary": not scoped} if antigravity else {}))
+            if unknown := issues.get("unknown_events"):
+                metadata["unknown_events"] = unknown
             return issues.get("provider_tool_issues", [])
 
         recovery = None
@@ -2526,7 +2528,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         exc.stage = "execution"
                 stdout.flush()
                 stderr.flush()
-                if (scoped or stream_diagnostics) and not parsed:
+                if (scoped or stream_diagnostics or role == "worker") and not parsed:
                     # A timeout or interruption can leave tool events without a validated response.
                     issues = saved_issues
                     with contextlib.suppress(OSError, UnicodeError):
@@ -2540,7 +2542,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                 metadata["unknown_events"] = unknown
                         elif route["provider"] == "claude" and not checkpoint_report:
                             if claude_stream and size <= CAPTURE_LIMIT:
-                                result_line = claude_stream_result(stdout.buffer)
+                                result_line = claude_stream_result(stdout.buffer, metadata=metadata)
                                 if result_line and len(result_line) <= RESPONSE_LIMIT:
                                     _claude_envelope(result_line.decode("utf-8"), metadata, scope_tools)
                             elif not claude_stream and size <= RESPONSE_LIMIT:

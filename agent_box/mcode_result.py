@@ -153,6 +153,7 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                 if not ordinary and not read_only:
                     denial = denial or "MiniMax did not complete a role operation"
             elif item_type == "tool_call":
+                note_tool_issue(metadata, "operation_incomplete", name)
                 denial = denial or "MiniMax did not complete a call outside the role"
     if not diagnostics_only and denial and (stream_error or result is None):
         raise ProviderFailure(denial, "denied", reason=tool_failure_reason(metadata))
