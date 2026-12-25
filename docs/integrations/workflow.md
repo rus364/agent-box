@@ -398,8 +398,7 @@ earns no reading credit. The completed answer includes the refusal under
 also include `provider_tool_issues` when the CLI refused a call before dispatch.
 Unauthorized tools, refused or uncertain file writes and failed integrity
 checks still prevent acceptance. Worker failures include bounded tool names
-and refusal codes under `tool_diagnostics` when available. Check the working
-tree and reconcile any effects before retrying.
+and refusal codes under `tool_diagnostics` when available.
 
 Managed workers and `workflow validate` share `workflow.timeout_seconds`
 (default `3600` seconds, 60 minutes; allowed range 30–86400), configured under
@@ -422,8 +421,7 @@ update breaks one of these ways, the run continues without the notice:
 When a managed worker hits the limit, agent-box stops its process group, keeps any
 file changes in the checkout, and returns a timeout error naming the elapsed
 limit, `workflow.timeout_seconds` and `agent-box config > Workflow > Delegation`.
-Continue from a partial report, or after reconciling kept edits from a timeout,
-with a fresh follow-up assignment.
+Check the kept edits, then continue with a fresh follow-up assignment.
 
 Use one coordinator per checkout. Use separate worktrees for parallel
 coordinators ([#159](https://github.com/rus364/agent-box/issues/159)).
@@ -461,29 +459,23 @@ or use `--reviewer mcode@lab:org/model:high` with an enabled external API.
 MiniMax, Antigravity and Freehand coordinators need a configured managed reviewer.
 
 - **With balancing off, the first available candidate runs**; the rest are fallbacks, used only
-  when a CLI or model is unavailable, subscription usage reaches the reserve,
-  or an allowed managed-run failure occurs. Every managed role tries the next
-  candidate when its CLI shows the provider rejected the first request before
-  the agent could act, for example on an expired login or an exhausted quota.
-  Pre-existing edits allow a retry when the provider rejected the worker
-  before work. After possible work, an unscoped worker can switch on
-  unavailability, model unavailability or quota failure with a clean tree.
-  With [Freehand](#managed-freehand-roles) in the effective list, every role
-  needs evidence of unavailability or rejection before work to switch.
-  Scoped workers and scouts also require this evidence, including scouts
-  summarizing supplied pages. On lists without Freehand, reviewer fallback
-  can also follow quota, timeout, unavailability or an invalid verdict,
-  subject to scope and evidence checks.
-  Stopping a managed run ends its provider group and stops fallback. An
-  interrupted review is abandoned without charging either counter.
-  On lists without Freehand, [Plan sync](#plan-sync) can switch after a
-  verified read-only failure. Permission and evidence checks still apply to
-  every candidate. CLI, reserve and version filtering preserve the effective
-  list's retry rules. Managed candidates share the assigned scope across
-  fallbacks. Workers retain the same write paths and exclusive worker lock.
-  Reviewers retain the evidence directory and recorded head. Ambiguous
-  effects stop the chain. Inspect the attempt's diagnostics and reconcile any
-  changes before launching again.
+  when a CLI or model is unavailable, subscription usage reaches the reserve
+  or a managed run fails.
+- **A failed managed run continues on the next candidate** in the same launch,
+  for every role and every CLI in the list. Each candidate keeps the original
+  assignment, scope, write paths and evidence.
+  A worker that takes over after edits is told which files or commits are there
+  and continues from them. A sync agent gets the recorded tracker writes.
+  The answer lists the failed attempts under `failures`. The launch stops early
+  only when another model could not safely help:
+  - You or the coordinator cancelled it. An interrupted review charges neither counter.
+  - A worker used its whole time limit. The assignment is too large for one run.
+  - A worker left edits together with an unusable answer or a denied operation.
+    Its edits stay in the checkout for the coordinator to check.
+  - Three candidates ran to the end without a usable answer. The assignment is
+    the likely cause.
+  - The last tracker write of a sync agent is unconfirmed and can still be running.
+    Rerun the sync: a new run waits for it and rereads the task.
 - **Usage reserve.** Global `workflow.reserve_percent` accepts whole numbers from
   0 through 99 and defaults to 5. Skip a subscription candidate when any
   applicable shared or model-specific window has that percentage or less
@@ -559,8 +551,9 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   `agy` or `freehand` and still run its Claude or Codex pick as the session's
   subagent. The same holds for a session pin and a one-launch `--model`. A pick
   runs managed when its CLI differs from the session's, no current profile runs
-  its exact model and effort, or a limit above applies. In a list with
-  Freehand, a native reviewer that has already started has no `fallback_command`.
+  its exact model and effort, or a limit above applies. When the opener cannot
+  start, the first candidate that can start decides, so its native profile is
+  used too. The handoff lists skipped candidates under `failures`.
 - **An empty list means "do it yourself"** for workers and scouts: the
   coordinator does the work in its own session. `workflow.worker.delegate` or
   `workflow.scout.delegate` off does the same while keeping the saved models;
@@ -837,9 +830,7 @@ compound commands first; the delegate diagnostics count it as
 `refused_commands`. A command Freehand itself declines to run, such as one
 with an invalid timeout, is ignored. A refused command that names another MCP
 server or a tool outside the role fails the run even at exit zero.
-A refused path read alone leaves a diagnostic and no reading credit. If
-Freehand is in the effective list, switching
-candidates requires confirmed unavailability or rejection before work.
+A refused path read alone leaves a diagnostic and no reading credit.
 Because Freehand 0.1.6 exposes only `bash` behind its `pre_bash` gate and
 receipt-checked `scope` MCP server, an ungranted Freehand worker uses scoped
 file tools for the whole checkout (`./`) while other candidates in the same
@@ -1296,8 +1287,8 @@ reply and first reread both failed to show the submitted description
 such as submitting a stale revision, permits a corrected write
 after rereading that task. If the reread confirms the intended change is
 already present and no write was dispatched, report `Sync: UNCHANGED`.
-An uncertain write requires reconciliation.
-Reread affected tasks and comments before reconciliation.
+An uncertain write stops the launch. The next run is told about it and rereads
+the affected task before writing.
 For every managed sync route the tracker CLI checks the assigned checkout,
 tracker binding and, for GitHub, the repository owning local issue numbers.
 Plan sync records use the same scope and tracker URL normalization as
@@ -1353,14 +1344,19 @@ If the launcher is killed while a provider or tracker child is active,
 A missing receipt still leaves the write outcome uncertain and the run stays
 `RUNNING`. The family's task lock covers managed runs, native issuance,
 result submission and reconciliation for that task. Managed provider and
-tracker children retain it after launcher loss. A pending receipt guards
-against a rerun after the lock is released. Automatic requests take a short
+tracker children retain it after launcher loss, so a new run cannot overlap
+them. Once the lock is free, rerunning the sync continues from the recorded
+writes: the new agent learns which updates are saved and journaled, which
+lack a journal comment and which are unconfirmed. Automatic requests take a short
 record lock and queue behind a pending run of the same task. A queued after
 request is cleared only by a run whose recorded commit includes the queued
 commit. A queued before or plan request reflects task text, so the next run
 that starts after it fulfills it, while reconciling an earlier run never does.
-Stop or await the sync agent and reread affected tasks before
-`workflow sync TASK --reconcile FILE`.
+A native sync agent holds no lock, so a plain rerun is refused while its
+answer is pending. Submit the answer with `--result FILE`. If the agent did not
+start or stopped without an answer, run the handoff's `managed_retry`.
+To close a stopped run without another agent, check the affected tasks
+yourself and run `workflow sync TASK --reconcile FILE`.
 Reconciliation retains diagnostics and any saved final report, including an
 available final capture from a lost launcher. Routes with launcher-supplied
 credentials keep raw captures anonymous, so their report recovery requires a
@@ -1906,14 +1902,14 @@ Workflow commands continue from what is recorded and refuse rather than
 guess, so most can simply be rerun. The exception is a delegated worker,
 which records nothing.
 
-- **A delegated worker failed or was interrupted:** it may already have
-  changed files. Inspect the working tree, keep or revert its changes, and
-  only then delegate again with a brief that describes the current state.
+- **A delegated worker failed or was interrupted:** the launch already tried
+  the models that could continue. Inspect the working tree, keep or revert the
+  changes left there, then delegate again with a brief that describes the
+  current state.
 - **Workflow says a task or target branch is held:** wait for the named
   operation and any managed child still running after its launcher exited.
   Leave the lock file in place. Once it is free, inspect Git and the tracker
-  before retrying. If Plan sync is pending, use the original native result
-  or reconcile verified tracker changes before starting another run.
+  before retrying.
 - **A command stopped halfway** (network, tracker, a killed process): run the
   same command again. `finish`, `pr`, `land merge` and `land cleanup` check
   the existing integration, publication, PR or Done state and continue with
@@ -1932,10 +1928,11 @@ which records nothing.
   round and the private result file. An oversized managed report can invoke
   a scout if its summary is missing or exceeds the current limit. Follow the
   [delegation approval rule](#delegation-approvals).
-- **Plan sync ended BLOCKED or ERROR:** it may have written part of its
-  changes. Reread the affected tasks, then record what you verified with
-  `workflow sync TASK --reconcile REPORT`, or resolve the decision with
-  `ab-interview`. For managed runs, a scout may summarize the saved report
+- **Plan sync ended with ERROR or stopped halfway:** run the same command
+  again. The next agent continues from the recorded tracker writes. For
+  BLOCKED, resolve the decision with `ab-interview` first. If you finished the
+  work yourself, record it with `workflow sync TASK --reconcile REPORT`.
+  For managed runs, a scout may summarize the saved report
   or `REPORT` to fit the delivery budget.
 - **A new clone or another machine has no recorded acceptance:** on the task
   branch follow `workflow inspect` to run validation and any required local

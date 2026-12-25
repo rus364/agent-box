@@ -78,9 +78,8 @@ class PlanSyncTests(WorkflowCase):
         prior = {"event": "manual", "status": "ERROR", "report": "Check the write"}
         plan_sync.save(self.root, self.task, self.sync_scope, prior)
         alias = replace(BINDING, server=BINDING.server.upper() + "//")
-        with patch.object(workflow, "execute") as execute, self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-            plan_sync.run(self.root, alias, self.adapter, self.config, self.task, managed=True)
-        execute.assert_not_called()
+        self.assertEqual(plan_sync.describe(self.root, self.task, plan_sync.tracker_scope(self.root, alias, self.adapter),
+                                            self.config)["last_result"]["status"], "ERROR")
         self.report.write_text("Checked the original tracker.\nSync: UPDATED\n")
         plan_sync.run(self.root, alias, self.adapter, self.config, self.task, reconcile_file=self.report)
         result = plan_sync.last_result(self.root, self.task, self.sync_scope)
@@ -223,8 +222,8 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual((result["route"]["model"], result["backend"], result["status"]), ("gpt-later", "managed", "UNCHANGED"))
         run.assert_called_once()
 
-    def test_managed_retry_records_a_sole_weighted_sync_after_required_reconciliation(self):
-        """A failed native spawn can run managed only after recovery, preserving the original automatic event."""
+    def test_managed_retry_runs_a_sole_weighted_sync_after_a_failed_spawn(self):
+        """The printed retry keeps the balanced pick and the original automatic event."""
         self.config.workflow.balance = BalanceConfig("weighted", {"codex": 1})
         self.config.workflow.sync.models = [candidate("claude", "opener", "high"), candidate("codex", "weighted", "high")]
         install_profiles(self.config)
@@ -235,13 +234,8 @@ class PlanSyncTests(WorkflowCase):
             opened = self.run_workflow(*command)
             self.assertEqual(opened["launch"], "native")
             self.assertIn("--event plan", opened["route"]["managed"])
-            with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-                self.run_workflow(*command, "--managed")
             run.assert_not_called()
-            self.report.write_text("Spawn failed before work; no sync agent started or tracker writes occurred.\nSync: REQUIRED\n")
-            recovered = self.run_workflow("sync", "1", "--reconcile", str(self.report))
-            self.assertEqual((recovered["status"], recovered["event"]), ("REQUIRED", "plan"))
-            result = self.run_workflow(*command, "--managed")
+            result = self.run_workflow(*opened["managed_retry"].split()[2:])
         self.assertEqual(result["route"]["model"], "weighted")
         self.assertEqual((result["status"], result["event"], result["backend"]), ("UNCHANGED", "plan", "managed"))
         saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
@@ -650,17 +644,70 @@ class PlanSyncTests(WorkflowCase):
                 self.assertNotIn("record_error", recovered)
                 execute.assert_not_called()
 
-    def test_pending_sync_cannot_be_overwritten_without_verified_recovery(self):
-        """A manual retry must not silently discard possible tracker writes from either backend."""
-        for status in ("BLOCKED", "ERROR", "NATIVE", "RUNNING"):
-            prior = {"status": status, "head": workflow.gw.head_sha(self.root), "event": "plan"}
-            plan_sync.save(self.root, self.task, self.sync_scope, prior)
-            for flags in ([], ["--native"]):
-                with self.subTest(status=status, flags=flags), patch.object(workflow, "execute") as execute:
-                    with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-                        self.run_workflow("sync", "1", *flags)
-                    self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
-                    execute.assert_not_called()
+    def test_a_native_sync_that_may_still_write_blocks_another_run(self):
+        """No lock shows whether a session subagent is still running, so a second writer has to wait for its answer."""
+        prior = {"status": "NATIVE", "head": workflow.gw.head_sha(self.root), "event": "plan"}
+        plan_sync.save(self.root, self.task, self.sync_scope, prior)
+        for flags in ([], ["--native"]):
+            with self.subTest(flags=flags), patch.object(workflow, "execute") as execute:
+                with self.assertRaisesRegex(AgentBoxError, "--result FILE.*run agent-box workflow sync 1 --managed"):
+                    self.run_workflow("sync", "1", *flags)
+                self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), prior)
+                execute.assert_not_called()
+        self.assertIn("--managed", self.run_workflow("inspect", "1")["next_step"])
+        with patch.object(workflow, "run", return_value="Sync: UPDATED") as run:
+            self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UPDATED")
+        self.assertIn('"stopped": "NATIVE"', run.call_args.args[3])
+
+    def test_a_native_handoff_names_a_retry_that_keeps_the_event_and_model(self):
+        """A subagent that does not start must not cost a written recovery report or change the user's model."""
+        self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]
+        install_profiles(self.config)
+        self.run_as("codex")
+        for flags in ([], ["--model", "codex:gpt-sync:high"], ["--event", "plan"]):
+            with self.subTest(flags=flags):
+                self.config.workflow.sync.policy, self.config.workflow.sync.events = "always", ["plan"]
+                handoff = self.run_workflow("sync", "1", "--native", *flags)
+                self.assertEqual(handoff["launch"], "native")
+                retry = handoff["managed_retry"].split()
+                self.assertEqual(retry, ["agent-box", "workflow", "sync", "1", *flags, "--managed", "--output", "reference"])
+                with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
+                    self.assertEqual(self.run_workflow(*retry[2:])["status"], "UNCHANGED")
+
+    def test_a_wrong_session_provider_is_not_reported_as_a_broken_model(self):
+        """Only the flag has to change, so the message must not send anyone to check sign-in and keys."""
+        self.run_as("codex")
+        with self.assertRaisesRegex(AgentBoxError, "^--provider claude differs from this codex session$"):
+            self.run_workflow("sync", "1", "--native", "--provider", "claude", "--model", "codex:sync:high")
+
+    def test_a_rerun_continues_from_the_writes_of_every_stopped_run(self):
+        """The next agent must know what is saved, once, however many runs stopped before it."""
+        saved = {"confirmed_updates": [{"task": "2", "comment": "71"}],
+                 "outstanding_updates": [{"task": "3", "stage": "updated"}]}
+        for status in ("RUNNING", "ERROR", "BLOCKED"):
+            with self.subTest(status=status):
+                prior = {"status": status, "backend": "managed", "event": "plan", "report": "Partial answer",
+                         "head": workflow.gw.head_sha(self.root), **saved}
+                plan_sync.save(self.root, self.task, self.sync_scope, prior)
+                self.assertIn("agent-box workflow sync 1 --event plan", self.run_workflow("inspect", "1")["next_step"])
+                late = ProviderFailure("cut off", "quota")
+                late.diagnostic = {"unconfirmed_write": {"task": "4", "action": "update"}}
+                with patch.object(workflow, "run", side_effect=late) as run, self.assertRaises(AgentBoxError):
+                    self.run_workflow("sync", "1", "--managed")
+                sent = run.call_args.args[3].split("Recorded writes: ", 1)[1].splitlines()[0]
+                self.assertEqual(json.loads(sent), [{"stopped": status, **saved}])
+                record = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                self.assertEqual(record["previous_run"]["report"], "Partial answer")
+                with patch.object(workflow, "run", return_value="Sync: UPDATED") as run:
+                    result = self.run_workflow("sync", "1", "--managed")
+                prompt = run.call_args.args[3]
+                for text in ('"comment": "71"', '"stage": "updated"', '"action": "update"'):
+                    self.assertEqual(prompt.count(text), 1, text)
+                self.assertEqual(result["status"], "UPDATED")
+                self.assertNotIn("previous_run", result)
+                with patch.object(workflow, "run", return_value="Sync: UNCHANGED") as run:
+                    self.run_workflow("sync", "1", "--managed")
+                self.assertNotIn("Recorded writes", run.call_args.args[3])
 
     def test_reconciliation_can_require_a_fresh_run_after_interrupted_executor_stops(self):
         """Recovery may verify partial writes without claiming synchronization is complete."""
@@ -939,7 +986,7 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(scheduled["status"], "ERROR")
         queued = scheduled.pop("queued")
         self.assertEqual(plan_sync.describe(self.root, self.task, self.sync_scope, self.config)["last_result"], scheduled)
-        self.assertIn("Reconcile", self.run_workflow("inspect", "1")["next_step"])
+        self.assertIn("--reconcile FILE", self.run_workflow("inspect", "1")["next_step"])
         # The request survives the pending run and appears once that run is resolved.
         plan_sync.save(self.root, self.task, self.sync_scope, {"event": "plan", "status": "UPDATED"})
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), queued)
@@ -1320,7 +1367,7 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
 
     def test_missing_proxy_handoff_is_retryable_before_any_provider_launch(self):
-        """A shared setup failure cannot leave tracker writes or justify trying a backup."""
+        """A shared setup failure stops every candidate before launch and cannot leave tracker writes."""
         from agent_box import config, external_launch
         self.config.workflow.sync.models.append(candidate("claude", "fallback", "high"))
         selected = workflow.candidates(self.config, "sync", None)
@@ -1334,8 +1381,8 @@ class PlanSyncTests(WorkflowCase):
                 os.environ.pop(config.AGENT_PROXY_ACTIVE, None)
                 self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_not_called()
-            failure, = caught.exception.failures
-            self.assertEqual((failure["category"], failure["stage"]), ("configuration", "preflight"))
+            self.assertEqual([(failure["category"], failure["stage"]) for failure in caught.exception.failures],
+                             [("configuration", "preflight")] * 2)
             saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
             self.assertEqual(saved["status"], "REQUIRED")
             self.assertNotIn(missing, str(saved))
@@ -1355,10 +1402,23 @@ class PlanSyncTests(WorkflowCase):
         with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
             self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
 
-    def test_provider_failure_after_dispatch_does_not_repeat_possible_tracker_writes(self):
+    def test_provider_failure_after_dispatch_tells_the_next_model_what_was_written(self):
+        """Another model finishes the sync; only a tracker write that may still be running stops the list."""
         selected = {**candidate("codex", "one", "high"), "fallbacks": [candidate("claude", "two", "high")]}
-        with patch.object(workflow, "run", side_effect=ProviderFailure("quota after edit", "quota")) as run:
-            with self.assertRaisesRegex(AgentBoxError, "may have written"):
+        late = ProviderFailure("quota after edit", "quota")
+        late.diagnostic = {"confirmed_updates": [{"task": "2", "comment": "71"}]}
+        checkpoint = Mock()
+        with patch.object(workflow, "run", side_effect=[late, "Sync: UPDATED"]) as run:
+            result = workflow.execute(self.config.workflow, selected, "sync", self.root, "brief",
+                                      on_sync_checkpoint=checkpoint)
+        self.assertEqual(result["route"]["model"], "two")
+        self.assertNotIn("Recorded writes", run.call_args_list[0].args[3])
+        self.assertIn('"comment": "71"', run.call_args_list[1].args[3])
+        checkpoint.assert_called_once_with({"previous_writes": [
+            {"stopped": "quota", "confirmed_updates": [{"task": "2", "comment": "71"}]}]})
+        late.diagnostic = {"unconfirmed_write": {"task": "2", "action": "update"}}
+        with patch.object(workflow, "run", side_effect=late) as run:
+            with self.assertRaisesRegex(AgentBoxError, "may have written.*may still be running"):
                 workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
         self.assertEqual(run.call_count, 1)
         with patch.object(workflow, "run", side_effect=[ProviderFailure("missing CLI", "unavailable", stage="launch"),
@@ -1367,12 +1427,11 @@ class PlanSyncTests(WorkflowCase):
         self.assertEqual(run.call_count, 2)
         self.assertEqual(result["route"]["model"], "two")
 
-    def test_launched_minimax_configuration_error_stops_sync_without_a_replay_guard(self):
-        """A CLI settings error before any events needs correction even when a backup is available."""
+    def test_launched_minimax_configuration_error_leaves_sync_required(self):
+        """A CLI settings error before any events wrote nothing, so correcting the settings is enough."""
         from agent_box import config, mcode_launch
 
-        selected = dict(candidate("mcode", "minimax/MiniMax-M3", "default"),
-                        fallbacks=[candidate("codex", "backup", "high")])
+        selected = dict(candidate("mcode", "minimax/MiniMax-M3", "default"), fallbacks=[])
 
         def managed(route, role, api_config, private, env, *args, **kwargs):
             return ["mcode"], env, private, {}, set(), private / "tool-failed"
@@ -1385,7 +1444,7 @@ class PlanSyncTests(WorkflowCase):
                 with self.subTest(code=code):
                     runner.Popen.reset_mock()
                     runner.Popen.return_value = Mock(returncode=code)
-                    with self.assertRaisesRegex(workflow.NoSyncProvider, "Correct the candidate settings") as caught:
+                    with self.assertRaisesRegex(workflow.NoSyncProvider, "No available plan sync provider") as caught:
                         self.run_workflow("sync", "1", "--managed")
                     runner.Popen.assert_called_once()
                     failure, = caught.exception.failures
@@ -1393,14 +1452,15 @@ class PlanSyncTests(WorkflowCase):
                     self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
 
     def test_rejected_opener_then_invalid_backup_can_retry_after_configuration_repair(self):
-        """A preflight refusal stops routing without inventing tracker writes to reconcile."""
+        """An unusable backup does not end the list, and no launch means no tracker writes to continue from."""
         self.config.workflow.sync.models += [candidate("claude", "two", "high"), candidate("codex", "three", "high")]
         failures = [ProviderFailure("Initial quota rejection", "quota", stage="initial-rejection"),
-                    ProviderFailure("Unsupported setting", "unsupported", stage="preflight")]
+                    ProviderFailure("Unsupported setting", "unsupported", stage="preflight"),
+                    ProviderFailure("Missing CLI", "unavailable", stage="preflight")]
         with patch.object(workflow, "run", side_effect=failures) as run:
-            with self.assertRaisesRegex(AgentBoxError, "Managed sync failed before work started.*Correct the candidate settings"):
+            with self.assertRaisesRegex(AgentBoxError, "No available plan sync provider"):
                 self.run_workflow("sync", "1", "--managed")
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
         self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope)["status"], "REQUIRED")
         with patch.object(workflow, "run", return_value="Sync: UNCHANGED"):
             self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UNCHANGED")
@@ -1481,8 +1541,6 @@ class PlanSyncTests(WorkflowCase):
                 inspected = self.run_workflow("inspect", "1")
                 self.assertEqual(inspected["plan_sync"]["last_result"]["report"], report)
                 self.assertIn("--reconcile FILE", inspected["next_step"])
-                with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-                    self.run_workflow("sync", "1")
                 self.report.write_text(recovery)
                 result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                 self.assertEqual(result["status"], "UPDATED")
@@ -1898,21 +1956,12 @@ sys.exit(fixture["exit_code"])
                 for tool, arguments in (("history", {}), ("tracker", {"action": "get"}), ("tracker", {"action": "update"})):
                     with self.subTest(provider=provider, tool=tool, arguments=arguments, tail=truncated_tail):
                         dispatch.reset_mock()
-                        if arguments.get("action") == "update":
-                            with self.assertRaises(workflow.ProviderFailures) as caught:
-                                workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
-                            dispatch.assert_called_once()
-                            failure, = caught.exception.failures
-                            self.assertEqual(failure["category"], "denied")
-                            self.assertEqual(failure["provider_tool_issues"],
-                                             [{"category": "operation_incomplete", "tool": tool}])
-                        else:
-                            result = workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
-                            self.assertEqual(result["route"]["model"], "backup")
-                            failure, = result["failures"]
-                            self.assertEqual(failure["provider_tool_issues"],
-                                             [{"category": "operation_incomplete", "tool": tool}])
-                            self.assertNotEqual(failure["category"], "denied")
+                        result = workflow.execute(self.config.workflow, selected, "sync", self.root, "brief")
+                        self.assertEqual(result["route"]["model"], "backup")
+                        failure, = result["failures"]
+                        self.assertEqual(failure["provider_tool_issues"],
+                                         [{"category": "operation_incomplete", "tool": tool}])
+                        self.assertEqual(failure["category"] == "denied", arguments.get("action") == "update")
 
     def test_finished_sync_keeps_an_outside_read_diagnostic_without_reconciliation(self):
         """Refused file and tracker probes cannot invalidate a completed audit with no writes."""
@@ -2031,7 +2080,6 @@ sys.exit(fixture["exit_code"])
             with (self.subTest(case=name),
                   self.claude_sync_fixture(base, operations, "Sync: UPDATED", result_fields=envelope,
                                            exit_code=exit_code, denied=(4,) if scoped_failure else ()) as launches):
-                self.config.workflow.sync.models.append(candidate("codex", "backup", "high"))
                 with self.assertRaisesRegex(AgentBoxError, "writes may have completed") as caught:
                     self.run_workflow("sync", "1", "--managed")
                 saved = plan_sync.last_result(self.root, self.task, self.sync_scope)
@@ -2044,8 +2092,6 @@ sys.exit(fixture["exit_code"])
                 for hidden in ("secret-tool-name", "secret-tool-argument", "secret-action", body, journal):
                     self.assertNotIn(hidden, str(caught.exception))
                     self.assertNotIn(hidden, repr(saved))
-                with self.assertRaisesRegex(AgentBoxError, "reconcile"):
-                    self.run_workflow("sync", "1", "--managed")
                 self.assertEqual((base / "description").read_text(), body)
                 self.assertEqual((base / "journal").read_text(), journal)
                 self.report.write_text("Confirmed description and journal after rereading.\nSync: UPDATED\n")
@@ -2400,8 +2446,10 @@ sys.exit(fixture["exit_code"])
         scope = plan_sync.tracker_scope(linked, self.binding, self.adapter)
         self.assertEqual(scope, self.sync_scope)
         self.assertEqual(plan_sync.last_result(linked, self.task, scope)["status"], "BLOCKED")
-        with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-            run_linked("sync", "1", "--managed")
+        with patch.object(workflow, "execute", return_value={"report": "Sync: UPDATED", "route": {},
+                                                             "diagnostics": {"usage": None}}) as started:
+            self.assertEqual(run_linked("sync", "1", "--managed")["status"], "UPDATED")
+        self.assertIn('"stopped": "BLOCKED"', started.call_args.args[4])
 
     def test_pinned_instruction_imports_cannot_fall_back_to_checkout_files(self):
         """A live regular file cannot satisfy a missing or symlinked import in the recorded tree."""
@@ -2584,9 +2632,6 @@ sys.exit(fixture["exit_code"])
         self.assertEqual(pending["status"], "ERROR")
         self.assertEqual(pending["recovery"], recovery)
         self.assertTrue(all(path.is_dir() for path in directories.values()))
-        with self.assertRaisesRegex(AgentBoxError, "--reconcile"):
-            self.run_workflow("sync", "1", "--managed")
-
         result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
         self.assertEqual(result["status"], "UNCHANGED")
         self.assertNotIn("recovery", result)
@@ -2726,8 +2771,6 @@ sys.exit(fixture["exit_code"])
             runner.Popen.side_effect = launch
             with self.assertRaises(KeyboardInterrupt):
                 self.run_workflow("sync", "1", "--managed")
-            with self.assertRaisesRegex(AgentBoxError, "reconcile"):
-                self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()
         result = plan_sync.last_result(self.root, self.task, self.sync_scope)
         self.assertEqual(result["status"], "RUNNING")
@@ -2845,8 +2888,7 @@ sys.exit(fixture["exit_code"])
             issues.append({"category": "operation_incomplete", "tool": "history"})
             for interruption in ("timeout", "interrupted", "launcher-lost"):
                 scope = {}
-                selected = dict(candidate(provider, model, "default"),
-                                fallbacks=[candidate("codex", "backup", "high")])
+                selected = dict(candidate(provider, model, "default"), fallbacks=[])
                 with (self.subTest(provider=provider, interruption=interruption),
                       patch.object(config, "effective_config", return_value=self.config),
                       patch.object(workflow, "candidates", return_value=selected),
@@ -2879,8 +2921,6 @@ sys.exit(fixture["exit_code"])
                         capture = Path(recovery["capture_dir"])
                         self.assertTrue(private.is_dir())
                         self.assertTrue(capture.is_dir())
-                    with self.assertRaisesRegex(AgentBoxError, "reconcile"):
-                        self.run_workflow("sync", "1", "--managed")
                     self.report.write_text("Verified the saved description and its single journal entry.\nSync: UPDATED\n")
                     result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
                     self.assertEqual(result["provider_tool_issues"], issues)
@@ -2922,7 +2962,7 @@ sys.exit(fixture["exit_code"])
             process.communicate.side_effect = subprocess.TimeoutExpired("fixture", 1)
             return process
 
-        self.config.workflow.sync.models = [candidate("claude", "haiku", "default"), candidate("codex", "other", "high")]
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
         with patch.object(config, "effective_config", return_value=self.config), \
                 patch.object(provider_runner, "subprocess", wraps=subprocess) as runner:
             runner.Popen.side_effect = launch
@@ -2990,7 +3030,7 @@ sys.exit(fixture["exit_code"])
             kwargs["stdout"].write(json.dumps({"result": report}))
             return Mock(returncode=0)
 
-        self.config.workflow.sync.models = [candidate("claude", "haiku", "default"), candidate("codex", "backup", "high")]
+        self.config.workflow.sync.models = [candidate("claude", "haiku", "default")]
         with (patch.dict(os.environ, ANTHROPIC_API_KEY=secret),
               patch.object(config, "effective_config", return_value=self.config),
               patch.object(provider_runner, "subprocess", wraps=subprocess) as runner):
@@ -3003,8 +3043,6 @@ sys.exit(fixture["exit_code"])
             self.assertEqual(saved["outstanding_updates"], [{"task": "2", "stage": "verified"}])
             self.assertNotIn(secret, json.dumps(saved))
             self.assertNotIn("Task 2 changed", str(caught.exception))
-            with self.assertRaisesRegex(AgentBoxError, "reconcile"):
-                self.run_workflow("sync", "1", "--managed")
             self.report.write_text("Task 2 checked and comment confirmed.\nSync: UPDATED")
             result = self.run_workflow("sync", "1", "--reconcile", str(self.report))
             self.assertEqual(result["report"], saved["report"])
@@ -3091,8 +3129,6 @@ sys.exit(fixture["exit_code"])
             self.assertEqual(result["report"], report.replace(secret, "<redacted credential>"))
             self.assertEqual(result["outstanding_updates"], [{"task": "2", "stage": "updated"}])
             self.assertEqual(plan_sync.last_result(self.root, self.task, self.sync_scope), result)
-            with self.assertRaisesRegex(AgentBoxError, "reconcile"):
-                self.run_workflow("sync", "1", "--managed")
             runner.Popen.assert_called_once()
 
     def test_unchanged_requires_rereading_a_refused_write_and_no_previous_dispatch(self):

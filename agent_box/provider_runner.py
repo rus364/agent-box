@@ -1960,7 +1960,7 @@ def run(route, role, root, prompt, *, timeout=3600, read_paths=(), diagnostics=N
         try:
             return turn(result.prompt, result)
         except ProviderFailure as exc:
-            if (route.get("prework_only") or route["provider"] == "freehand") and exc.before_work:
+            if exc.before_work:
                 # A failed format repair cannot erase the first turn.
                 exc.stage = exc.diagnostic["stage"] = "execution"
             raise

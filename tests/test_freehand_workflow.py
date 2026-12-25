@@ -368,7 +368,6 @@ class FreehandManagedTests(unittest.TestCase):
             plan = workflow.candidates(self.settings, "scout", None)
         usage.assert_not_called()
         self.assertNotIn("api_provider", plan)
-        self.assertTrue(plan["scope_required"] and plan["prework_only"])
         self.assertEqual(plan["effort"], "high")
         policy.pins.clear()
         for role, tier in (("worker", 1), ("scout", None), ("reviewer", 2), ("sync", 3)):
@@ -379,8 +378,6 @@ class FreehandManagedTests(unittest.TestCase):
             with self.subTest(role=role), patch.object(workflow, "usage_snapshot") as usage:
                 selected = workflow.candidates(self.settings, role, tier)
                 usage.assert_not_called()
-                self.assertEqual(bool(selected.get("scope_required")), role != "worker")
-                self.assertTrue(selected["prework_only"])
                 self.assertEqual(selected["api_provider"], "team-a")
                 self.assertIn("api_fingerprint", selected)
         saved = self.settings.to_dict()
@@ -473,10 +470,9 @@ class FreehandManagedTests(unittest.TestCase):
     def test_missing_plan_falls_back_to_named_billing_with_the_original_scope(self):
         """Both routing and review preflight keep the same grants when the plan is signed out."""
         selected = dict(PLAN, fallbacks=[ROUTE])
-        candidate, failures = workflow.managed_review_route(selected)
+        candidate, _, failures = workflow.startable_route(selected)
         self.assertEqual(failures[0]["category"], "authentication")
         self.assertEqual(candidate["api_provider"], "team-a")
-        self.assertTrue(candidate["scope_required"] and candidate["prework_only"])
         result = workflow.execute(self.settings.workflow, selected, "worker", self.repo, "write",
                                   assignment=self.route["assignment"])
         self.assertEqual(result["route"]["api_provider"], "team-a")
@@ -484,7 +480,7 @@ class FreehandManagedTests(unittest.TestCase):
         self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
         self.assertFalse((self.base / "port").exists())
 
-    def test_logout_or_account_switch_after_a_tool_stops_fallback(self):
+    def test_logout_or_account_switch_after_a_tool_keeps_its_own_failure(self):
         """A failed refresh cannot turn completed work into an initial request rejection or change accounts."""
         for action in ("logout", "switch"):
             self.sign_in()
@@ -492,7 +488,7 @@ class FreehandManagedTests(unittest.TestCase):
             marker.touch()
             with (self.subTest(action=action), patch.object(workflow, "run", wraps=provider_runner.run) as launch,
                   self.assertRaises(workflow.ProviderFailures) as caught):
-                workflow.execute(self.settings.workflow, dict(PLAN, fallbacks=[ROUTE]), "scout", self.repo, action)
+                workflow.execute(self.settings.workflow, dict(PLAN, fallbacks=[]), "scout", self.repo, action)
             marker.unlink()
             self.assertEqual(launch.call_count, 1)
             failure, = caught.exception.failures
@@ -751,7 +747,7 @@ print(pathlib.Path(__file__).parent / "freehand")
                 with self.subTest(grant=grant), self.assertRaises(workflow.ProviderFailures) as caught:
                     workflow.execute(self.settings.workflow, selected, "worker", self.repo, "write",
                                      assignment={"writes": [grant]})
-                failure, = caught.exception.failures
+                failure, _ = caught.exception.failures
                 self.assertEqual(failure["category"], "configuration")
                 self.assertEqual(failure["stage"], "preflight")
                 self.assertIn("install Freehand outside the checkout", failure["reason"])
@@ -861,17 +857,14 @@ print(pathlib.Path(__file__).parent / "freehand")
                 self.launch("scout", action)
             self.assertFalse(caught.exception.before_work)
 
-    def test_mixed_routes_in_both_orders_keep_the_grant_and_require_initial_rejection(self):
-        """A provider change cannot expand worker scope or retry an active reviewer or sync turn."""
+    def test_mixed_routes_in_both_orders_keep_the_grant(self):
+        """A provider change cannot expand worker scope; only a worker that used its whole time stops the list."""
         policy = self.settings.workflow
         for first, second in ((ROUTE, FALLBACK), (FALLBACK, ROUTE)):
             policy.worker.models = [first, second]
             selected = routing.select(policy, "worker", None)
-            self.assertNotIn("scope_required", selected)
-            self.assertTrue(selected["prework_only"])
 
             def run(candidate, *args, **kwargs):
-                self.assertTrue(candidate["scope_required"])
                 self.assertEqual(candidate["assignment"], {"writes": ["ok.txt"]})
                 if candidate["provider"] == "freehand":
                     self.assertEqual(candidate["api_provider"], "team-a")
@@ -889,8 +882,6 @@ print(pathlib.Path(__file__).parent / "freehand")
                 self.assertEqual(launch.call_count, 2)
 
             def run_ungranted(candidate, *args, **kwargs):
-                self.assertTrue(candidate["prework_only"])
-                self.assertNotIn("scope_required", candidate)
                 if candidate["provider"] == "freehand":
                     self.assertEqual(candidate["assignment"], {"writes": ["./"]})
                     self.assertIn("mcp__scope__save_file", args[2])
@@ -908,28 +899,27 @@ print(pathlib.Path(__file__).parent / "freehand")
                 self.assertEqual(result["route"]["provider"], second["provider"])
                 self.assertEqual(result["failures"][0]["category"], "quota")
                 self.assertEqual(launch.call_count, 2)
-        def run_only_freehand(candidate, *args, **kwargs):
-            self.assertEqual(candidate["provider"], "freehand", "ambiguous work attempted a fallback")
-            return provider_runner.run(candidate, *args, **kwargs)
+        def run_freehand_first(candidate, *args, **kwargs):
+            return (provider_runner.run(candidate, *args, **kwargs) if candidate["provider"] == "freehand"
+                    else "Checked.\nSync: UNCHANGED")
 
-        for role in ("worker", "scout", "reviewer", "sync"):
-            selected = dict(ROUTE, fallbacks=[FALLBACK])
+        selected = dict(ROUTE, fallbacks=[FALLBACK])
+        for role in ("scout", "reviewer", "sync"):
             for failure in ("late", "malformed", "reject-cost", "reject-turn", "reject-extra-call"):
                 with self.subTest(role=role, failure=failure), patch.object(
-                        workflow, "run", side_effect=run_only_freehand) as launch:
-                    if failure == "malformed" and role in ("worker", "scout"):
-                        result = workflow.execute(policy, selected, role, self.repo, failure,
-                                                  assignment=self.route["assignment"])
+                        workflow, "run", side_effect=run_freehand_first) as launch:
+                    result = workflow.execute(policy, selected, role, self.repo, failure,
+                                              assignment=self.route["assignment"])
+                    if failure == "malformed" and role == "scout":
                         self.assertTrue(result["diagnostics"]["warnings"])
+                        self.assertEqual(launch.call_count, 1)
                     else:
-                        with self.assertRaises(workflow.ProviderFailures):
-                            workflow.execute(policy, selected, role, self.repo, failure,
-                                             assignment=self.route["assignment"])
-                self.assertEqual(launch.call_count, 1)
-            with (patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "timeout")) as launch,
-                  self.assertRaises(workflow.ProviderFailures)):
-                workflow.execute(policy, dict(FALLBACK, fallbacks=[ROUTE]), role, self.repo, "after work")
-            self.assertEqual(launch.call_count, 1)
+                        self.assertEqual(result["failures"][0]["stage"], "stream" if failure == "malformed" else "execution")
+                        self.assertEqual(launch.call_count, 2)
+        with (patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "timeout")) as launch,
+              self.assertRaisesRegex(workflow.ProviderFailures, "kept in the checkout")):
+            workflow.execute(policy, selected, "worker", self.repo, "after work")
+        self.assertEqual(launch.call_count, 1)
 
     def test_reviewer_must_receive_the_actual_page_in_a_fresh_read_only_session(self):
         """A transcript edit, truncated Bash reply or prior home cannot establish a verdict; a refused write is kept."""

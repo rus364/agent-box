@@ -242,7 +242,7 @@ def native_result(result):
 
 def checked_result(result, config):
     """Inspection can verify saved deliveries without writing pages or launching a scout."""
-    internal = ("displaced", "reconciled_attempt", "checkout_head")
+    internal = ("displaced", "reconciled_attempt", "checkout_head", "previous_run")
     if result and any(key in result for key in internal):
         result = {key: value for key, value in result.items() if key not in internal}
     if not result or native_result(result):
@@ -349,10 +349,15 @@ def describe(root, task, scope, config):
     if due:
         result["next_step"] = (f"Run plan sync through ab-sync: agent-box workflow sync {task.id} "
                                f"--event {event}; do this before starting affected work")
-    elif prior.get("status") in PENDING:
-        result["next_step"] = (f"Reconcile plan sync through ab-sync: stop or await the sync agent, reread live tasks, "
-                               f"then agent-box workflow sync {task.id} --reconcile FILE; "
-                               "use --result FILE for a completed native answer")
+    elif prior.get("status") in ("RUNNING", "ERROR", "BLOCKED"):
+        decision_first = "Settle the reported decision, then run" if prior["status"] == "BLOCKED" else "Run"
+        result["next_step"] = (f"{decision_first} agent-box workflow sync {task.id} --event {event}. The next agent continues from "
+                               "the recorded writes. If you finished the work yourself, record it with "
+                               f"agent-box workflow sync {task.id} --reconcile FILE")
+    elif prior.get("status") == "NATIVE":
+        result["next_step"] = (f"Record the native sync agent's answer with agent-box workflow sync {task.id} --result FILE. "
+                               "If it did not start or stopped without an answer, run "
+                               f"agent-box workflow sync {task.id} --event {event} --managed")
     return result
 
 
@@ -546,8 +551,8 @@ def complete(root, task, scope, config, result, report):
     try:
         result["status"] = outcome(report)
     except AgentBoxError as exc:
-        reason = (f"{exc}; original report retained. Inspect the report and reread affected tasks, "
-                  f"then workflow sync {task.id} --reconcile FILE; do not restart the sync agent")
+        reason = (f"{exc}; original report retained. If it shows finished work, check the affected tasks and run "
+                  f"workflow sync {task.id} --reconcile FILE; otherwise rerun the sync")
         result.update(status="ERROR", reason=reason)
         save(root, task, scope, result)
         raise AgentBoxError(reason) from None
@@ -699,16 +704,41 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
     from . import text_delivery
     text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     text_delivery.prepare(config)
+    managed_command = shlex.join(["agent-box", "workflow", "sync", task.id, *(["--event", event] if event != "manual" else []),
+                                  *(["--model", model] if model is not None else []), "--managed", "--output", "reference"])
     # Only task lock holders write pending records, so this check stays valid.
-    prior = last_result(root, task, scope)
+    prior = _saved_result(root, task, scope)
+    previous_writes, previous_run, recovery = [], None, None
+    if prior and prior.get("status") not in ("UPDATED", "UNCHANGED"):
+        previous_writes = list(prior.get("previous_writes", ()))
     if prior and prior.get("status") in PENDING:
-        raise AgentBoxError(f"Plan sync {prior['status']}; stop or await the sync agent and inspect live tasks, "
-                            f"then workflow sync {task.id} --reconcile FILE before retrying")
+        if "record_error" in prior:
+            raise AgentBoxError(f"The plan sync record of this task is damaged: {prior['record_error']}. Check the affected "
+                                f"tasks, then run agent-box workflow sync {task.id} --reconcile FILE")
+        if prior["status"] == "NATIVE" and not managed:
+            # Nothing shows whether a session subagent still runs, so only the caller can say that it does not.
+            raise AgentBoxError("The native sync agent of this task may still be writing. Record its answer with "
+                                f"agent-box workflow sync {task.id} --result FILE. If it did not start or stopped without "
+                                f"an answer, run {managed_command}")
+        # The task lock proves that an earlier managed run and its children ended.
+        if isinstance(recovery := prior.get("recovery"), dict):
+            from .provider_runner import recovered_sync_report
+            for key, value in recovered_sync_report(recovery).items():
+                prior.setdefault(key, value)
+        latest = workflow.write_evidence(prior["status"], prior)
+        known = {key: value for key, value in (previous_writes[-1] if previous_writes else {}).items() if key != "stopped"}
+        if not previous_writes or any(latest.get(key) != known.get(key) for key in workflow.WRITE_EVIDENCE):
+            previous_writes.append(latest)
+        previous_run = {key: prior[key] for key in ("status", "event", "head", "reason", "report", "failures", "reconciliation")
+                        if key in prior}
+    if previous_writes:
+        prompt += workflow.previous_writes_note(previous_writes)
+        text_delivery.check_size(len(prompt.encode("utf-8")), config.workflow, "sync assignment")
     # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
+    route, skipped = None, []
     if model is not None:
-        managed_command = shlex.join(["agent-box", "workflow", "sync", task.id,
-                                      *(["--event", event] if event != "manual" else []),
-                                      "--model", model, "--managed", "--output", "reference"])
+        if native and provider:
+            workflow.native_session_provider(provider)
         try:
             selected = workflow.candidates(config, "sync", tier, final_reviewer=models[0], model_choice=True)
             route = None if managed else workflow.model_native_route(
@@ -727,10 +757,17 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         workflow.require_native_reserve(config.workflow, route, models[0])
     else:
         selected = workflow.candidates(config, "sync", tier)
-        route = None if managed else workflow.launch_native_route(config, "sync", tier, task.id, selected, event=event)
+        if not managed:
+            startable, route, skipped = workflow.startable_route(
+                selected, lambda candidate: workflow.launch_native_route(
+                    config, "sync", tier, task.id, candidate, event=event), check=False)
+            selected = startable or selected
     result = {"task": task.id, "event": event, "head": head, "status": "RUNNING",
               "backend": "native" if route else "managed",
-              **({"chosen_by_user": True} if model is not None else {})}
+              **({"chosen_by_user": True} if model is not None else {}),
+              **({"failures": skipped} if skipped else {}),
+              **({"previous_writes": previous_writes} if previous_writes else {}),
+              **({"previous_run": previous_run} if previous_run else {})}
     assignment = {"parent": parent.id if settings.scope == "parent" else "", "source": task.id,
                   "scope": scope, "pinned_head": head}
     if route:
@@ -754,8 +791,13 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                 result["checkout_head"] = checkout_head
         displaced = {}
         queued_replacement = None
+        if prior and prior["status"] in PENDING:
+            # The stopped run may have taken over a request; keep that one if this run cannot start.
+            displaced.update({"prior": prior, **prior.pop("displaced", {})})
+            if prior.get("event", "manual") != "manual":
+                prior = {"status": "REQUIRED", **{key: prior[key] for key in ("task", "event", "head") if key in prior}}
         if prior and prior["status"] == "REQUIRED":
-            displaced["prior"] = prior
+            displaced.setdefault("prior", prior)
             # A subsequent queued request may already supersede the main receipt.
             if not _covers_request(root, head, prior) and (
                     not queued or covers_queued or not _can_replace_request(root, _request_head(queued), prior)):
@@ -770,11 +812,15 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             _save_queued_request(root, task, scope, queued_replacement)
         elif covers_queued:
             clear_queued(root, task, scope)
+    if recovery:
+        from .provider_runner import cleanup_sync_recovery
+        cleanup_sync_recovery(recovery)
     if route:
         from .delegation import bootstrap
         return {**checked_result(result, config), "launch": "native", "profile": next(iter(route["native"].values())),
                 "message": bootstrap("sync", artifact), "input": artifact,
-                "result_command": f"agent-box workflow sync {task.id} --result FILE"}
+                "result_command": f"agent-box workflow sync {task.id} --result FILE",
+                "managed_retry": managed_command}
 
     def checkpoint(evidence):
         # Save write IDs before parsing, then the redacted answer before
@@ -784,6 +830,8 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             # inherit a previous attempt's answer or unresolved read.
             for key in ("report", *SYNC_EVIDENCE):
                 result.pop(key, None)
+        if "previous_writes" in evidence:
+            evidence = {"previous_writes": previous_writes + evidence["previous_writes"]}
         result.update(evidence)
         save(root, task, scope, result)
 
@@ -805,7 +853,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                 result[key] = evidence
         result.pop("recovery", None)
         if output.get("failures"):
-            result["failures"] = output["failures"]
+            result["failures"] = skipped + output["failures"]
         complete(root, task, scope, config, result, report)
     except (AgentBoxError, OSError) as exc:
         if isinstance(exc, workflow.ProviderFailures) and exc.failures:
@@ -816,7 +864,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         if isinstance(exc, workflow.NoSyncProvider):
             result.update(status="REQUIRED", reason=exc.message)
             if exc.failures:
-                result["failures"] = exc.failures
+                result["failures"] = skipped + exc.failures
             if any(item["category"] == "interrupted" for item in exc.failures):
                 # Keep a last capture, but cancellation also rules out a paid summary.
                 _save_required(root, task, scope, result)
@@ -833,7 +881,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
         save(root, task, scope, result)
         raise AgentBoxError(
             f"Plan sync failed: {exc}. Tracker writes may have completed. Run agent-box workflow inspect {task.id} and read plan_sync.last_result. "
-            "Reread the affected descriptions and journals before reconciling with "
+            "Rerun the same command to continue from the recorded writes, or check the affected tasks yourself and run "
             f"agent-box workflow sync {task.id} --reconcile FILE."
         ) from None
     return checked_result(result, config)

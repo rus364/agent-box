@@ -665,18 +665,17 @@ class ReviewWorkflowTests(WorkflowCase):
         result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "claude", "--model", "opus")
         self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("PASS", "applied"))
 
-    def test_a_started_native_reviewer_offers_no_fallback_in_a_freehand_list(self):
-        """Freehand lists switch models only before work starts; that case is managed_retry's."""
+    def test_a_started_native_reviewer_offers_the_next_candidate_of_any_cli(self):
+        """A reviewer only reads, so its replacement may be managed on every CLI."""
         opener = candidate("claude", "opus", "high")
-        for other, offered in ((candidate("freehand", "role-model", "high"), False),
-                               (candidate("agy", "gemini-helium", "high"), True)):
+        for other in (candidate("freehand", "role-model", "high"), candidate("agy", "gemini-helium", "high")):
             self.config.workflow.review.models = [opener, other]
             install_profiles(self.config)
             with self.subTest(other=other["provider"]), routing_session("claude"):
                 opened = self.run_workflow("review", "1")
                 self.assertEqual(opened["launch"], "native")
                 self.assertIn("managed_retry", opened)
-                self.assertEqual("fallback_command" in opened, offered)
+                self.assertIn("fallback_command", opened)
 
     def test_claude_overrides_and_safe_mode_keep_the_reviewer_pick_managed(self):
         """A native descriptor needs an available profile that runs the exact reviewer model and effort."""
@@ -2293,8 +2292,8 @@ class ReviewWorkflowTests(WorkflowCase):
         with self.assertRaisesRegex(AgentBoxError, "abandoned"):
             self.run_workflow("review-result", "1")
 
-    def test_skipping_required_reading_counts_once_without_a_fallback(self):
-        """A verdict without its evidence is an invalid answer, even when it looks well formed."""
+    def test_skipping_required_reading_counts_once_per_round(self):
+        """A verdict without its evidence is an invalid answer; the round fails once however many models skipped it."""
         selected = selected_route(None, "reviewer", 1)
         selected["fallbacks"] = [candidate("codex", "other", "high")]
         failure = provider_runner.ProviderFailure("missing pages", "invalid-report", stage="evidence")
@@ -2305,7 +2304,7 @@ class ReviewWorkflowTests(WorkflowCase):
                     self.run_workflow("review", "1", "--managed")
             with self.assertRaisesRegex(AgentBoxError, "review-budget"):
                 self.run_workflow("review", "1", "--managed")
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 4)
         self.assertEqual((self.budget()["used"], self.budget()["failures"]), (0, 2))
 
     def test_provider_fallbacks_run_within_one_round(self):

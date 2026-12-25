@@ -112,10 +112,5 @@ def select(config, role, tier, usage=None, *, now=None, available=None, authors=
         return {"provider": spec["provider"], "model": spec["model"], "effort": spec["effort"],
                 **({"api_provider": spec["api_provider"]} if spec.get("api_provider") else {}),
                 "speed": spec.get("speed", "inherit"), "tier": tier}
-    # For non-worker roles, removing a candidate for availability, reserve or
-    # preflight must not relax the list's scope policy. Worker tool mode
-    # follows explicit --write-path grants, not the candidates in the list.
     return {**entry(allowed[0]), "role": role, "reason": f"{reason}; models from {path}",
-            **({"scope_required": True} if role != "worker" and any(spec["provider"] in SCOPED_PROVIDERS for spec in models) else {}),
-            **({"prework_only": True} if any(spec["provider"] == "freehand" for spec in models) else {}),
             "fallbacks": [entry(spec) for spec in allowed[1:]]}

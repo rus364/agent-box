@@ -548,7 +548,6 @@ class DelegateCommandTests(WorkflowCase):
                     self.assertNotIn("skipped_candidates", result)
                     selected = run.call_args.args[0]
                     self.assertEqual([item["provider"] for item in selected["fallbacks"]], [backup["provider"]])
-                    self.assertNotIn("scope_required", selected)
                     run.reset_mock()
 
     def test_inspected_worker_command_keeps_all_candidates_in_order_and_rotation(self):
@@ -586,8 +585,6 @@ class DelegateCommandTests(WorkflowCase):
                     self.assertEqual(stdout.getvalue(), ANSWER + "\n")
                     self.assertNotIn("skipped_candidates", result)
                     selected = run.call_args.args[0]
-                    self.assertNotIn("scope_required", selected)
-                    self.assertTrue(selected["prework_only"])
                     if not weighted:
                         self.assertEqual(result["route"]["provider"], "codex")
                         self.assertEqual([item["provider"] for item in selected["fallbacks"]],
@@ -617,7 +614,7 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual((result["route"]["provider"], stdout.getvalue()), ("agy", ANSWER + "\n"))
         self.assertEqual([call.args[0]["provider"] for call in run.call_args_list], ["mcode", "agy"])
         for call in run.call_args_list:
-            self.assertNotIn("scope_required", call.args[0])
+            self.assertNotIn("assignment", call.args[0])
         with patch.object(workflow, "run", return_value=ANSWER) as run:
             freehand_result = self.delegate("worker", "--model", "freehand:role-model:high")
         self.assertEqual((freehand_result["route"]["provider"], freehand_result["response"]), ("freehand", ANSWER))
@@ -709,7 +706,6 @@ class DelegateCommandTests(WorkflowCase):
                 attempts = [call.args[0] for call in run.call_args_list]
                 self.assertEqual([item["provider"] for item in attempts], ["claude", provider])
                 for item in attempts:
-                    self.assertTrue(item["scope_required"])
                     self.assertEqual(item["assignment"], {"writes": ["change.py"]})
 
     def test_explicit_worker_grants_remain_after_reserve_removes_the_scoped_opener(self):
@@ -723,7 +719,6 @@ class DelegateCommandTests(WorkflowCase):
             self.assertEqual(self.delegate("worker", "--write-path", "change.py")["response"], ANSWER)
             selected = run.call_args.args[0]
             self.assertEqual((selected["provider"], selected["fallbacks"]), ("claude", []))
-            self.assertTrue(selected["scope_required"])
             self.assertEqual(selected["assignment"], {"writes": ["change.py"]})
 
     def test_managed_only_candidates_elsewhere_in_the_list_do_not_block_the_native_pick(self):
@@ -791,7 +786,7 @@ class DelegateCommandTests(WorkflowCase):
             selected = run.call_args.args[0]
             self.assertEqual((selected["provider"], selected["model"], selected["effort"]),
                              ("agy", "claude-sonnet-5-5-low", "default"))
-            self.assertTrue(selected["scope_required"])
+            self.assertIn("mcp__scope__inspect_path", run.call_args.args[3])
 
     def test_claude_overrides_keep_the_worker_pick_managed(self):
         """An inherited model or effort setting defeats exact native routing, even if its value matches the pick."""
@@ -881,7 +876,7 @@ class DelegateCommandTests(WorkflowCase):
             spec = candidate("codex", "external-small", "high")
             self.config.workflow.role(role).models = [spec, {**spec, "api_provider": "deepseek"}]
             install_profiles(self.config)
-            with self.subTest(role=role), routing_session("codex"), \
+            with self.subTest(role=role), routing_session("codex"), patch.object(workflow, "preflight"), \
                     patch.object(workflow, "run", return_value=ANSWER) as run:
                 result = self.delegate(role)
             self.assertEqual(result["route"]["api_provider"], "deepseek")
@@ -1098,8 +1093,8 @@ class DelegateCommandTests(WorkflowCase):
             kwargs["stdout"].write(json.dumps(payload) + "\n")
             return unittest.mock.Mock(pid=None, returncode=0)
 
-        selected = dict(candidate("claude", "fixture", "high"), scope_required=True, fallbacks=[])
-        for role, flags in (("worker", ["--write-path", "change.py"]), ("scout", [])):
+        selected = dict(candidate("claude", "fixture", "high"), fallbacks=[])
+        for role, flags in (("worker", ["--write-path", "change.py"]),):
             with (self.subTest(role=role), patch.object(config, "effective_config", return_value=self.config),
                   patch.object(workflow, "candidates", return_value=selected),
                   patch.object(provider_runner, "_claude_stream_communicate",
@@ -1250,40 +1245,62 @@ class DelegateCommandTests(WorkflowCase):
         self.assertEqual((result["route"]["model"], result["response"]), ("worker-fallback", ANSWER))
         self.assertEqual(result["failures"][0]["category"], "quota")
 
-    def test_worker_quota_failure_with_edits_stops_without_running_a_fallback(self):
-        """Even a quota error can follow partial edits; another worker must not restart over those files."""
-        self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
-        changed = self.root / "change.py"
-
-        def provider(*args, **kwargs):
-            changed.write_text("unfinished = True\n")
-            raise provider_runner.ProviderFailure("Quota exhausted", "quota", stage="execution")
-
-        with patch.object(workflow, "run", side_effect=provider) as run, \
-             self.assertRaisesRegex(workflow.ProviderFailures, "Worker left changes before failure") as caught:
-            self.delegate("worker", "--managed")
-        run.assert_called_once()
-        self.assertEqual(changed.read_text(), "unfinished = True\n")
-        self.assertEqual(caught.exception.failures[0]["category"], "quota")
-
-    def test_worker_failure_with_an_opaque_path_preserves_the_reason_and_stops_fallback(self):
-        """An undecodable name is still a possible partial edit, including next to valid Unicode."""
-        self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
+    def test_a_cut_off_worker_hands_its_edits_to_the_next_candidate(self):
+        """Quota or an outage says nothing about the edits, so the next worker continues from them, granted or not."""
+        self.config.workflow.worker.models += [candidate("freehand", "role-model", "high"),
+                                               candidate("codex", "worker-fallback", "high")]
         changed = self.root / os.fsdecode(b"partial-\xff")
+        for category in ("quota", "unavailable", "authentication", "provider-error"):
+            for flags in ((), ("--write-path", ".")):
+                def provider(route, role, root, prompt, **kwargs):
+                    if route["model"] == "worker-fallback":
+                        return ANSWER
+                    changed.write_text(changed.read_text() + "more" if changed.exists() else "unfinished")
+                    raise provider_runner.ProviderFailure("Stopped", category, stage="execution")
 
-        def provider(*args, **kwargs):
-            changed.write_text("unfinished")
-            raise provider_runner.ProviderFailure("Quota exhausted", "quota")
+                with self.subTest(category=category, flags=flags), \
+                        patch.object(workflow, "run", side_effect=provider) as run:
+                    result = self.delegate("worker", "--managed", *flags)
+                self.assertEqual(result["route"]["model"], "worker-fallback")
+                self.assertEqual([item["category"] for item in result["failures"]], [category] * 2)
+                first, second = (call.args[3] for call in run.call_args_list[:2])
+                self.assertNotIn("previous worker", first)
+                self.assertIn(f"stopped before finishing ({category})", second)
+                self.assertIn(r"?? partial-\xff", second)
+                grants = {json.dumps(call.args[0].get("assignment", {}).get("writes")) for call in run.call_args_list}
+                self.assertEqual(len(grants), 1 if flags else 2)
+                self.assertTrue(changed.exists())
+                changed.unlink()
 
-        with patch.object(workflow, "run", side_effect=provider) as run, \
-                self.assertRaisesRegex(workflow.ProviderFailures, "Worker left changes") as caught:
-            self.delegate("worker", "--managed")
-        run.assert_called_once()
-        self.assertEqual(caught.exception.failures[0]["category"], "quota")
-        (self.root / "名前").touch()
-        changes = workflow.gw.worktree_changes(self.root)
-        self.assertIn(r"?? partial-\xff", changes)
-        self.assertIn("?? 名前", changes)
+    def test_a_broken_assignment_does_not_pay_for_the_whole_list(self):
+        """Three unusable answers point at the assignment; outages in between say nothing about it."""
+        self.config.workflow.scout.models = [candidate("codex", f"scout-{number}", "high") for number in range(6)]
+        failures = [provider_runner.ProviderFailure("Stopped", category, stage="execution")
+                    for category in ("invalid-report", "quota", "invalid-report", "provider-error")]
+        with patch.object(workflow, "run", side_effect=failures) as run, \
+                self.assertRaisesRegex(workflow.ProviderFailures, "3 scout runs ended without a usable answer"):
+            self.delegate("scout", "--managed")
+        self.assertEqual(run.call_count, 4)
+
+    def test_a_worker_commit_counts_as_work_left_behind(self):
+        """A clean tree is no proof of an untouched checkout when the worker broke its contract and committed."""
+        self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
+        for category in ("quota", "invalid-report"):
+            def provider(route, *args, **kwargs):
+                if route["model"] == "worker-fallback":
+                    return ANSWER
+                gw.git(self.root, "commit", "--allow-empty", "-m", "Worker commit")
+                raise provider_runner.ProviderFailure("Stopped", category, stage="execution")
+
+            before = gw.head_sha(self.root)
+            with self.subTest(category=category), patch.object(workflow, "run", side_effect=provider) as run:
+                if category == "quota":
+                    self.delegate("worker", "--managed")
+                    self.assertIn(f"moved from commit {before}", run.call_args.args[3])
+                else:
+                    with self.assertRaisesRegex(workflow.ProviderFailures, "kept in the checkout"):
+                        self.delegate("worker", "--managed")
+                    run.assert_called_once()
 
     def test_initial_rejection_does_not_attribute_existing_edits_to_the_worker(self):
         """The same working tree is valid for the backup if the opener never acted."""
@@ -1305,27 +1322,51 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertEqual([call.args[1] for call in run.call_args_list], [role, role])
                 self.assertEqual(result["route"]["model"], "two")
 
-    def test_clean_workers_still_stop_on_failures_other_than_quota_or_unavailability(self):
-        """A clean tree alone does not authorize retrying authentication, settings or execution errors."""
+    def test_a_worker_stops_only_where_the_coordinator_must_decide(self):
+        """A used-up time limit, a cancellation, or edits without a usable answer need a look before more work."""
         self.config.workflow.worker.models.append(candidate("codex", "worker-fallback", "high"))
-        for category in ("authentication", "timeout", "provider-error", "unsupported", "invalid-report", "interrupted"):
+        changed = self.root / "change.py"
+        for category, edits, stops in (("timeout", False, True), ("timeout", True, True),
+                                       ("interrupted", False, True), ("invalid-report", True, True),
+                                       ("denied", True, True), ("invalid-report", False, False),
+                                       ("denied", False, False), ("unsupported", False, False)):
             message = provider_runner.timeout_error_message(60) if category == "timeout" else "Worker failed"
-            failure = provider_runner.ProviderFailure(message, category, stage="execution")
-            with self.subTest(category=category), patch.object(workflow, "run", side_effect=failure) as run, \
-                 self.assertRaisesRegex(workflow.ProviderFailures, r"(?i)reconcile files and task progress") as caught:
-                self.delegate("worker", "--managed")
-            run.assert_called_once()
-            self.assertTrue(gw._worktree_clean(self.root))
-            if category == "timeout":
-                self.assertIn(message, caught.exception.message)
-            if category == "interrupted":
-                self.assertIn("interrupted by a signal", caught.exception.message)
-        self.config.workflow.worker.models.append(candidate("freehand", "role-model", "high"))
-        failure = provider_runner.ProviderFailure("Worker failed", "quota", stage="execution")
-        with patch.object(workflow, "run", side_effect=failure) as run, \
-             self.assertRaisesRegex(workflow.ProviderFailures, "without a confirmed pre-work rejection"):
-            self.delegate("worker", "--managed")
-        run.assert_called_once()
+
+            def provider(route, *args, **kwargs):
+                if route["model"] == "worker-fallback":
+                    return ANSWER
+                if edits:
+                    changed.write_text("unfinished = True\n")
+                raise provider_runner.ProviderFailure(message, category, stage="execution")
+
+            with self.subTest(category=category, edits=edits), patch.object(workflow, "run", side_effect=provider) as run:
+                if stops:
+                    with self.assertRaises(workflow.ProviderFailures) as caught:
+                        self.delegate("worker", "--managed")
+                    run.assert_called_once()
+                    self.assertIn("interrupted by a signal" if category == "interrupted" else message,
+                                  caught.exception.message)
+                else:
+                    self.assertEqual(self.delegate("worker", "--managed")["route"]["model"], "worker-fallback")
+                    self.assertNotIn("previous worker", run.call_args.args[3])
+            changed.unlink(missing_ok=True)
+
+    def test_a_pick_that_cannot_start_passes_to_the_sessions_own_subagent(self):
+        """A signed-out opener must not turn the next model, which this session can run itself, into a second process."""
+        opener, own = candidate("agy", "claude-sonnet-5-5-low", "default"), candidate("codex", "own", "high")
+        broken = provider_runner.ProviderFailure("Sign in to Antigravity", "authentication", stage="preflight")
+        for role in ("worker", "scout"):
+            self.config.workflow.role(role).models = [opener, own]
+            install_profiles(self.config)
+            with self.subTest(role=role), routing_session("codex"), \
+                    patch.object(workflow, "preflight", side_effect=broken) as check, \
+                    patch.object(workflow, "run", return_value=ANSWER) as run:
+                handoff = self.delegate(role)
+                self.assertEqual((handoff["launch"], handoff["route"]["model"]), ("native", "own"))
+                self.assertEqual([item["category"] for item in handoff["failures"]], ["authentication"])
+                run.assert_not_called()
+                check.assert_called_once()
+                self.assertEqual(self.delegate(role, "--managed")["response"], ANSWER)
 
     def test_refusal_before_launch_still_names_its_reason_and_diagnostic(self):
         """Settings refused before a process starts still name why and where the private diagnostic is."""
@@ -1601,7 +1642,7 @@ class DelegateCommandTests(WorkflowCase):
         for label, extra in (
                 ("unscoped", []),
                 ("scoped", ["--write-path", "change.py"]),
-                ("prework_only", ["--model", "freehand:role-model:high", "--write-path", "change.py"])):
+                ("freehand", ["--model", "freehand:role-model:high", "--write-path", "change.py"])):
             with self.subTest(label=label), patch.object(workflow, "run", side_effect=timeout), \
                     self.assertRaises(workflow.ProviderFailures) as caught:
                 self.delegate("worker", "--managed", *extra)
@@ -1769,11 +1810,10 @@ class DelegateContractTests(unittest.TestCase):
             with self.subTest(role=role):
                 self.assertNotIn("pgrep", delegation.profile_instructions(role))
 
-    def test_coordinator_skills_cover_freehand_grants_and_fallback(self):
-        """Workers omit grants for ordinary tools except Freehand, and Freehand review fallback needs proof of no work."""
+    def test_coordinator_skill_covers_freehand_grants(self):
+        """Workers omit grants for ordinary tools except Freehand."""
         skills = Path(workflow.__file__).parent / "skills"
         work = (skills / "ab-work/SKILL.md").read_text()
-        review = (skills / "ab-review/SKILL.md").read_text()
         worker_rule = work.partition("For worker assignments")[2].partition("Write the compact English brief")[0]
         self.assertIn("omit `--write-path` for ordinary file and command tools on every candidate except Freehand", worker_rule)
         self.assertIn("which runs with scoped file tools for the whole checkout", worker_rule)
@@ -1782,8 +1822,6 @@ class DelegateContractTests(unittest.TestCase):
         self.assertIn("run `managed_retry` as printed", work)
         for token in ("spawn_options", "reasoning_effort", "managed_retry"):
             self.assertIn(token, work)
-        fallback_rule = review.partition("Lists with Freehand")[2].partition(". ")[0]
-        self.assertIn("only on confirmed unavailability or rejection before work", fallback_rule)
 
     def test_no_execution_backend_carries_a_private_tracker_restriction(self):
         """Symmetry is the point: an env-gated guard would apply to one path only."""

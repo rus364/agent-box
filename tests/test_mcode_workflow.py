@@ -1719,7 +1719,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                                         f'echo {version}\nexit {code}\n')
                         tool.chmod(0o700)
                     with patch.dict(os.environ, env, clear=True):
-                        selected, failures = workflow.managed_review_route(review)
+                        selected, _, failures = workflow.startable_route(review)
                     if problem:
                         self.assertEqual(selected["provider"], "codex")
                         with self.assertRaises(provider_runner.ProviderFailure) as caught:
@@ -2037,59 +2037,10 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
             self.assertEqual([p.name for p in (root / "docs/renamed").iterdir()], ["other"])
             self.assertEqual((root / "docs/renamed/other").read_text(), "concurrent")
 
-    def test_only_reviewers_can_switch_after_unavailability_during_scoped_execution(self):
-        """Read-only review can continue without relaxing retry rules for other roles."""
-        selected = candidate("mcode", "minimax/MiniMax-M3", "default")
-        selected["fallbacks"] = [candidate("claude", "other", "high")]
-        for role in ("worker", "scout", "reviewer", "sync"):
-            # Grants are what scope a worker; without them it follows the clean-checkout rule below.
-            assignment = {"writes": ["docs/"]} if role == "worker" else {}
-            for stage in ("launch", "execution"):
-                failure = provider_runner.ProviderFailure("failed", "unavailable", stage=stage)
-                with self.subTest(role=role, stage=stage), patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
-                    if stage == "launch" or role == "reviewer":
-                        self.assertEqual(workflow.execute(config.Config().workflow, selected, role, ".", "go",
-                                                          assignment=assignment)["report"], "ok")
-                    else:
-                        with self.assertRaises(workflow.ProviderFailures):
-                            workflow.execute(config.Config().workflow, selected, role, ".", "go", assignment=assignment)
-                        self.assertEqual(run.call_count, 1)
-
-    def test_mixed_routes_keep_the_review_timeout_exception_specific_to_reviewers(self):
-        """A denied page read or dirty/granted worker failure stops; an ungranted worker may fall back on clean quota/unavailable."""
-        mini = candidate("mcode", "minimax/MiniMax-M3", "default")
-        other = candidate("claude", "backup", "high")
-        for role, category, assignment, backup, clean, fallback_on_exec in (
-                ("scout", "denied", {"pages_only": True}, mini, True, False),
-                ("scout", "denied", {"pages_only": True}, other, True, False),
-                ("scout", "invalid-report", {}, mini, True, False),
-                ("worker", "quota", {}, mini, True, True),
-                ("worker", "unavailable", {}, mini, True, True),
-                ("worker", "quota", {}, mini, False, False),
-                ("worker", "unavailable", {}, mini, False, False),
-                ("worker", "quota", {"writes": ["docs/"]}, mini, True, False),
-                ("reviewer", "timeout", {}, mini, True, True)):
-            route = dict(candidate("codex", "opener", "high"), fallbacks=[backup])
-            for stage in ("execution", "initial-rejection"):
-                failure = provider_runner.ProviderFailure("failed", category if stage == "execution" else "quota",
-                                                           stage=stage)
-                with self.subTest(role=role, backup=backup, category=category, clean=clean,
-                                  assignment=assignment, stage=stage), \
-                        patch.object(workflow.gw, "_worktree_clean", return_value=clean), \
-                        patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
-                    args = (config.Config().workflow, route, role, ".", "go", ["."])
-                    if stage == "execution" and not fallback_on_exec:
-                        with self.assertRaises(workflow.ProviderFailures):
-                            workflow.execute(*args, assignment=assignment)
-                        run.assert_called_once()
-                    else:
-                        result = workflow.execute(*args, assignment=assignment)
-                        self.assertEqual(result["route"]["provider"], backup["provider"])
-
-    def test_disposable_profile_write_failure_cannot_select_an_authentication_fallback(self):
+    def test_disposable_profile_write_failure_is_not_reported_as_an_account_problem(self):
         """A full scratch volume cannot be repaired by changing accounts."""
         selected = candidate("mcode", "minimax/MiniMax-M3", "default")
-        selected["fallbacks"] = [candidate("claude", "backup", "high")]
+        selected["fallbacks"] = []
         with tempfile.TemporaryDirectory() as tmp, patch.object(config, "effective_config", return_value=config.Config()), \
                 patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"), \
                 patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
@@ -2103,8 +2054,8 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         failure, = failed.exception.failures
         self.assertEqual((failure["stage"], failure["category"]), ("preflight", "configuration"))
 
-    def test_invalid_profile_stops_mixed_routing_before_any_provider_launch(self):
-        """Selection mistakes belong to the coordinator and cannot authorize a different provider."""
+    def test_invalid_profile_stops_minimax_before_launch(self):
+        """The failure names the setting to correct without exposing its value."""
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MINIMAX_PROFILE": "bad/profile"}, clear=True), \
                 patch.object(config, "effective_config", return_value=config.Config()), \
                 patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"), \
@@ -2112,7 +2063,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 patch.object(provider_runner.subprocess, "Popen", side_effect=OSError) as launch:
             for coordinator in ("codex", "claude"):
                 selected = candidate("mcode", "minimax/MiniMax-M3", "default")
-                selected["fallbacks"] = [candidate(coordinator, "backup", "high")]
+                selected["fallbacks"] = []
                 with routing_session(coordinator), self.assertRaises(workflow.NoSyncProvider) as failed:
                     workflow.execute(config.Config().workflow, selected, "sync", Path(tmp), "sync")
                 failure, = failed.exception.failures
@@ -2121,10 +2072,10 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                 self.assertNotIn("bad/profile", str(failure))
             launch.assert_not_called()
 
-    def test_unsupported_billing_cannot_authorize_a_different_provider(self):
+    def test_unsupported_billing_stops_minimax_before_launch(self):
         """An ambiguous key mapping requires a configuration correction without exposing the inputs."""
         selected = candidate("mcode", "minimax/MiniMax-M3", "default")
-        selected["fallbacks"] = [candidate("claude", "backup", "high")]
+        selected["fallbacks"] = []
         with tempfile.TemporaryDirectory() as tmp, patch.object(config, "effective_config", return_value=config.Config()), \
                 patch.object(provider_runner, "WORKFLOW_STATE", Path(tmp) / "state"), \
                 patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"), \
@@ -2183,7 +2134,7 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
                                NODE_EXTRA_CA_CERTS="/trust/roots")
                 route = candidate("mcode", "minimax/MiniMax-M3", "default")
                 if role == "worker":
-                    route = dict(route, scope_required=True, assignment={"writes": ["docs/"]})
+                    route = dict(route, assignment={"writes": ["docs/"]})
                 with patch.object(mcode_account, "configured_environment", return_value=account), \
                         patch.object(mcode_launch, "host_binary", return_value="/fixture/mcode"):
                     cmd, env, cwd, expected, allowed, _ = mcode_launch.managed(
@@ -3956,11 +3907,10 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
                         self.run_workflow(*args, *suffix)
             run.assert_not_called()
             self.run_workflow(*args)
-            self.assertNotIn("scope_required", run.call_args.args[0])
+            self.assertNotIn("assignment", run.call_args.args[0])
             self.assertNotIn("mcp__scope__save_file", run.call_args.args[3])
             (self.root / "docs").mkdir(exist_ok=True)
             self.run_workflow(*args, "--write-path", "docs", "--write-path", "README.md")
-            self.assertTrue(run.call_args.args[0]["scope_required"])
             self.assertEqual(run.call_args.args[0]["assignment"]["writes"], ["docs/", "README.md"])
         (self.root / "old").write_text("original patch\n")
         workflow.gw.git(self.root, "add", "old")
@@ -3994,7 +3944,8 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
                 args = ["delegate", "1", "--role", role, "--brief", str(self.review_brief), "--managed"]
                 if role == "worker":
                     args.extend(["--write-path", "docs"])
-                with patch.object(workflow, "run", return_value="done") as run:
+                unavailable = provider_runner.ProviderFailure("quota", "quota", stage="preflight")
+                with patch.object(workflow, "run", side_effect=[unavailable, "done"]) as run:
                     self.run_workflow(*args)
                     scoped = run.call_args.args[3]
                     self.assertIn("mcp__scope__inspect_path", scoped)
@@ -4021,7 +3972,7 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
         def launch(command, **kwargs):
             self.assertFalse(Path(kwargs["cwd"]).is_relative_to(self.root))
             self.assertNotIn("--add-dir", command)
-            report = "Verdict: PASS" if role == "reviewer" else "Checked."
+            report = "Verdict: PASS"
             if provider == "codex":
                 self.assertIn("shell_tool", command)
                 self.assertIn("memories", command)
@@ -4051,19 +4002,16 @@ print(json.dumps([config.load_config().tracker.enabled, launch_options.session_o
               patch.object(provider_runner.subprocess, "Popen", side_effect=launch)):
             for provider in ("codex", "claude"):
                 other = candidate(provider, "fixture", "high")
-                for role in ("reviewer", "scout"):
-                    grant = {"review_head": head} if role == "reviewer" else {}
-                    evidence = [package] if role == "reviewer" else []
-                    for first, second in ((mini, other), (other, mini)):
-                        with self.subTest(provider=provider, role=role, first=first["provider"]):
-                            selected = dict(first, fallbacks=[second])
-                            result = workflow.execute(self.config.workflow, selected, role, self.root,
-                                                      "check", evidence, assignment=grant)
-                            self.assertEqual(result["route"]["provider"], provider)
+                role, evidence = "reviewer", [package]
+                grant = {"review_head": head, "required_reads": None}
+                for first, second in ((mini, other), (other, mini)):
+                    with self.subTest(provider=provider, first=first["provider"]):
+                        selected = dict(first, fallbacks=[second])
+                        result = workflow.execute(self.config.workflow, selected, role, self.root,
+                                                  "check", evidence, assignment=grant)
+                        self.assertEqual(result["route"]["provider"], provider)
                 # Removing MiniMax from the configuration must not remove
                 # the required reading from a managed review.
-                role = "reviewer"
-                evidence = [package]
                 grant = {"review_head": head, "required_reads": {"pages": ["0" * 64], "changes": False}}
                 with self.assertRaisesRegex(workflow.ProviderFailures, "required pages"):
                     workflow.execute(self.config.workflow, dict(other, fallbacks=[]), role, self.root,
