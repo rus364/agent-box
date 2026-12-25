@@ -117,7 +117,8 @@ def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, 
     if (result.get("error") or result.get("finished_reason") in ("error", "print_timeout")
             or any(line.startswith("AGY_ERROR: ") for line in stderr.splitlines())
             or type(result.get("num_turns")) is not int or result["num_turns"] != 1):
-        invalid("envelope", "inconsistent Antigravity terminal status")
+        invalid("envelope", "inconsistent Antigravity terminal status",
+                event={"event": "result", "result": result}, nested=result)
     structured = result.get("structured_output")
     if structured is not None and response in ("", None):
         try:
@@ -252,15 +253,16 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                     arguments = step["tool_info"]["parameters"]["Arguments"] if scoped else None
                     signature = (name, read_only_call(name, arguments))
                     if not scoped:
-                        note_tool_issue(metadata, "out_of_scope", name if name is not None else step.get("tool_name"))
+                        note_tool_issue(metadata, "out_of_scope", name or step.get("tool_name"))
                         # Permissions refuse every tool but the scope server's. A read-only role
                         # may try one and go on, so only a completed or open call spoils its answer.
                         if (metadata.get("role") in ("reviewer", "scout") and step_type == "tool" and type(index) is int
                                 and step.get("tool_name") not in ORDINARY_DENIED_TOOLS and state in ("ACTIVE", "ERROR")):
-                            if state == "ACTIVE":
-                                active_tools[index] = (name, False)
-                            else:
-                                active_tools.pop(index, None)
+                            known = (active_tools.setdefault(index, (name, False)) if state == "ACTIVE"
+                                     else active_tools.pop(index, (name, False)))
+                            if known != (name, False):
+                                note_tool_issue(metadata, "operation_incomplete", known[0])
+                                denial = True
                         else:
                             denial = True
                     elif state == "ERROR":
