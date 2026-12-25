@@ -2,6 +2,7 @@
 import json
 import re
 
+from .agy_launch import ORDINARY_DENIED_TOOLS
 from .provider_runner import (
     HTTP_REJECTIONS, RESPONSE_LIMIT, REVIEWER_HTTP, ProviderFailure, invalid, json_events, note_tool_issue,
     response_metadata, unverified_denials, unverified_write,
@@ -66,11 +67,19 @@ def _zero_usage(usage):
         type(count) is int and count == 0 for count in usage.values())
 
 
-def _note_permission_denials(result, metadata, allowed):
+def _note_permission_denials(result, metadata, allowed, *, ordinary=False):
     denials = result.get("permission_denials")
     if not isinstance(denials, list):
         if denials:
             note_tool_issue(metadata, "permission_denied")
+        return
+    if ordinary:
+        for entry in denials[:20]:
+            name = entry.get("tool_name") if isinstance(entry, dict) else None
+            blocked = isinstance(name, str) and (
+                name in ORDINARY_DENIED_TOOLS or name.startswith("mcp__") or name == "call_mcp_tool"
+            )
+            note_tool_issue(metadata, "out_of_scope" if blocked else "permission_denied", name)
         return
     scoped = DIAGNOSTIC_TOOLS if allowed is None else {name.removeprefix("mcp__scope__") for name in allowed}
     for entry in denials[:20]:
@@ -80,7 +89,8 @@ def _note_permission_denials(result, metadata, allowed):
         note_tool_issue(metadata, category, name)
 
 
-def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, denial=False, on_denied_report=None):
+def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, denial=False, on_denied_report=None,
+            ordinary=False):
     status = result.get("status")
     usage = result.get("usage")
     metadata.update(response_source=source, **response_metadata({"usage": {
@@ -90,7 +100,8 @@ def _accept(result, exit_code, stderr, metadata, *, source, initial_turns=None, 
     if denial or unverified_denials(result.get("permission_denials")):
         if on_denied_report and not exit_code and status == "SUCCESS" and isinstance(response, str):
             on_denied_report(response)
-        raise ProviderFailure("Antigravity reported a scoped tool failure; inspect effects", "denied")
+        label = "tool failure" if ordinary else "scoped tool failure"
+        raise ProviderFailure(f"Antigravity reported a {label}; inspect effects", "denied")
     if exit_code or status != "SUCCESS":
         category, recognized = _failure(result, stderr, result.get("num_turns"))
         if (category == "provider-error" and metadata.get("role") == "reviewer"
@@ -152,11 +163,12 @@ def _scoped_tool(step, allowed):
 
 
 def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, on_denied_report=None,
-                  diagnostics_only=False, write_possible=unverified_write):
-    """Bind one terminal result to the assigned agent, model and private directory."""
+                  diagnostics_only=False, write_possible=unverified_write, ordinary=False):
+    """Bind one terminal result to the assigned model, directory and optional scope agent."""
     conversation = result = None
     activity = user_done = initial_error = failed_step = response_done = denial = False
     active_tools = {}
+    unrecovered_error = False
     active_responses = set()
     try:
         for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
@@ -167,15 +179,18 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                 conversation = event.get("conversation_id")
                 init = event.get("init")
                 if (not isinstance(conversation, str) or not conversation or not isinstance(init, dict)
-                        or init.get("model") != model or init.get("cwd") != str(cwd) or init.get("agent") != "scope"):
-                    invalid("stream", "Antigravity did not start the assigned model, directory and scope agent")
+                        or init.get("model") != model or init.get("cwd") != str(cwd)
+                        or (not ordinary and init.get("agent") != "scope")):
+                    reason = ("Antigravity did not start the assigned model and directory" if ordinary else
+                              "Antigravity did not start the assigned model, directory and scope agent")
+                    invalid("stream", reason)
             elif kind == "result":
                 result = event.get("result")
                 if not isinstance(result, dict) or result.get("conversation_id") != (conversation or ""):
                     invalid("stream", "Antigravity result has the wrong conversation")
                 if conversation is None and result.get("status") == "SUCCESS":
                     invalid("stream", "Antigravity success has no matching initialization")
-                _note_permission_denials(result, metadata, allowed)
+                _note_permission_denials(result, metadata, allowed, ordinary=ordinary)
             elif kind == "step_update" and conversation:
                 step = event.get("step_update")
                 if not isinstance(step, dict) or step.get("conversation_id") != conversation:
@@ -183,17 +198,18 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                 step_type, state = step.get("step_type"), step.get("state")
                 if step_type == "user_input" and not (user_done or activity or failed_step) and state == "DONE":
                     user_done = True
-                elif step_type == "error_message" and state == "DONE":
+                elif step_type == "error_message":
                     # agy can retry a rejected request inside one turn. A bare
                     # pre-output error step can precede a completed response.
-                    if (user_done and not activity and type(step.get("step_index")) is int
+                    if (state == "DONE" and user_done and not activity and type(step.get("step_index")) is int
                             and not (step.get("text_delta") or step.get("thinking_delta"))
                             and ("usage" not in step or _zero_usage(step["usage"]))
                             and step.keys() <= {"conversation_id", "step_index", "step_type", "state",
                                                 "duration_seconds", "text_delta", "thinking_delta", "usage"}):
                         initial_error = True
                     else:
-                        failed_step = True
+                        # A later completed response shows that agy recovered.
+                        unrecovered_error = True
                 elif step_type == "agent_response":
                     activity = True
                     index = step.get("step_index")
@@ -204,9 +220,32 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                     else:
                         active_responses.discard(index)
                         response_done = True
+                        unrecovered_error = False
                 elif step_type in ("tool", "subagent"):
                     activity = True
                     index = step.get("step_index")
+                    if ordinary:
+                        name = step.get("tool_name")
+                        if (step_type == "subagent" or name in ORDINARY_DENIED_TOOLS
+                                or (isinstance(name, str) and name.startswith("mcp__")) or name == "call_mcp_tool"):
+                            note_tool_issue(metadata, "out_of_scope", name)
+                            denial = True
+                        elif type(index) is not int or state not in ("ACTIVE", "DONE", "ERROR"):
+                            note_tool_issue(metadata, "operation_incomplete", name)
+                            denial = True
+                        elif state == "ERROR":
+                            # An ordinary worker may hit a failing command (e.g. tests)
+                            # and recover in the same turn. Record without denying.
+                            note_tool_issue(metadata, "operation_failed", name)
+                            active_tools.pop(index, None)
+                        elif state == "ACTIVE":
+                            if active_tools.setdefault(index, (name, False)) != (name, False):
+                                note_tool_issue(metadata, "operation_incomplete", name)
+                                denial = True
+                        elif active_tools.pop(index, None) != (name, False):
+                            note_tool_issue(metadata, "operation_incomplete", name)
+                            denial = True
+                        continue
                     name, scoped = (_scoped_tool(step, allowed) if step_type == "tool"
                                     else (step.get("tool_name"), False))
                     arguments = step["tool_info"]["parameters"]["Arguments"] if scoped else None
@@ -236,11 +275,10 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                         if not matched:
                             note_tool_issue(metadata, "operation_incomplete", name)
                             denial = True
-                elif step_type == "system_message" and "tool_name" not in step and "tool_info" not in step:
-                    # PreInvocation hooks inject informational steps without tool metadata.
-                    continue
-                else:
+                elif step_type == "user_input" or not isinstance(step_type, str) or step.keys() & {"tool_name", "tool_info"}:
                     invalid("stream", "unrecognized Antigravity step")
+                # Other steps only inform, such as system_message. Rejecting them
+                # would discard a finished report when agy adds a new kind.
             else:
                 invalid("stream", "unrecognized Antigravity event")
     finally:
@@ -251,11 +289,12 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
         return
     if result is None:
         if denial:
-            raise ProviderFailure("Antigravity reported a scoped tool failure; inspect effects", "denied")
+            label = "tool failure" if ordinary else "scoped tool failure"
+            raise ProviderFailure(f"Antigravity reported a {label}; inspect effects", "denied")
         invalid("stream", "missing Antigravity terminal result")
     if not denial and result.get("status") == "SUCCESS" and (
-            active_tools or active_responses or not user_done or not response_done or failed_step):
+            active_tools or active_responses or not user_done or not response_done or failed_step or unrecovered_error):
         invalid("stream", "incomplete or failed Antigravity turn")
-    initial_turns = 0 if conversation is None else 1 if initial_error and not (activity or failed_step) else None
+    initial_turns = 0 if conversation is None else 1 if initial_error and not (activity or failed_step or unrecovered_error) else None
     return _accept(result, exit_code, stderr, metadata, source="stdout.result.response", initial_turns=initial_turns,
-                   denial=denial, on_denied_report=on_denied_report).encode("utf-8")
+                   denial=denial, on_denied_report=on_denied_report, ordinary=ordinary).encode("utf-8")

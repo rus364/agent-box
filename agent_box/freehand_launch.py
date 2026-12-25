@@ -111,6 +111,11 @@ def runtime_paths(root, binary, role):
 
 
 def managed(route, role, config, private, original, root, read_paths, *, redactions, stack):
+    # Freehand 0.1.6 exposes only bash behind its pre_bash gate and receipt-checked
+    # scope MCP server, so an ungranted worker gets scoped tools for the whole checkout.
+    if role == "worker" and not route.get("assignment", {}).get("writes"):
+        route = dict(route, assignment={**route.get("assignment", {}), "writes": ["./"]})
+
     def check_path(entry, target):
         # Each MCP call can import from the script directory. The prefix,
         # directory and script can each be a separate symlink.

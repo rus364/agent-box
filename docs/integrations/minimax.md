@@ -273,22 +273,28 @@ If a built-in MiniMax role or fallback can run in a box, pass
 or MiniMax on a named connection. Neither mounts built-in profiles by
 default. A running box without the mount needs a stop and relaunch.
 
-A fresh profile and working directory isolate each role from live sessions,
-project MCP servers and project hooks. MiniMax uses the supplied scope tools
-to read project text and review evidence. Reviewers and sync can list commits
-and inspect patches. A reviewer can pass `entry` to `history` to read a
-file at the recorded review head even if the checkout changes.
+A fresh profile isolates each role from live sessions and from your own MCP
+servers and hooks. MiniMax Code does not start MCP servers or hooks found in
+the project, and MCP calls stay denied. Without `--write-path`, a managed MiniMax worker runs
+`mcode exec --cwd CHECKOUT --permission full` with ordinary file and command
+tools, keeps the user's real `HOME` and tool/Git environment, and isolates
+only its profile via `MINIMAX_DATA_DIR`. Child agents, skills, web, MCP,
+advisor and goal tools stay denied. With `--write-path`, or for scouts,
+reviewers and sync, the role starts in a private working directory and uses
+the supplied scope tools to read project text and review evidence. Reviewers
+and sync can list commits and inspect patches. A reviewer can pass `entry` to
+`history` to read a file at the recorded review head even if the checkout
+changes.
 Source reads preserve line endings. A reviewer that encounters invalid UTF-8
 or lacks permission to traverse or read an assigned path must explain the
 limitation and return `INCONCLUSIVE`.
-Only workers can edit, save, move or remove regular files. Prefer
-`edit_file(entry, old, new)` for small changes with one exact match.
-`save_file` cannot replace a non-empty file with empty text.
-A managed MiniMax worker needs `--write-path PATH` for each assigned file
-or subtree relative to the checkout. Without grants, MiniMax worker
-candidates are skipped before selection, including on a
-[managed retry](workflow.md#models-and-routing). Codex and Claude retain
-their usual tools and native routing. End a new directory with `/`. Other
+For scoped workers, only the granted paths can be edited, saved, moved or
+removed as regular files. Prefer `edit_file(entry, old, new)` for small
+changes with one exact match. `save_file` cannot replace a non-empty file
+with empty text. Pass `--write-path PATH` only to restrict a worker to
+specific files or subtrees; without grants, MiniMax stays in the configured
+worker order and runs with ordinary tools, while Codex and Claude can still
+run natively. End a new directory with `/`. Other
 new paths grant one file. Both sides of a move need permission. The tools verify
 parent locations before and after reversible renames. If another writer
 prevents rollback, inspect both paths and any `.agent-box-move-*`,
@@ -321,7 +327,7 @@ Only sync can use the tracker tool for reads, revision-checked description
 updates and journal comments. Writes require an open task in the bound
 project and, for parent scope, the assigned tree. Its text goes directly to tracker stdin. The
 coordinator runs validation and owns Git changes. Shell commands, native
-edits, child tasks and other tools are unavailable to these roles.
+edits, child tasks and other tools are unavailable to scoped roles.
 
 The runner checks the process exit, stream identity, tool calls, selected
 model, terminal turn and answer before accepting Markdown. Reviewers must

@@ -12,6 +12,12 @@ DENIED_BUILTINS = tuple((
     "advisor read write edit bash grep glob todowrite skill web_fetch web_search task task_append task_query "
     "task_output task_stop website_deploy update_goal get_goal tool_search mcp_invoke"
 ).split())
+# Ordinary workers run file and command tools directly; child delegation,
+# skills, web, MCP, advisor and goal tools stay denied.
+ORDINARY_DENIED_BUILTINS = tuple((
+    "advisor skill web_fetch web_search task task_append task_query "
+    "task_output task_stop website_deploy update_goal get_goal tool_search mcp_invoke"
+).split())
 
 
 def arguments(args):
@@ -112,6 +118,7 @@ def builtin(profile, config, env, model, redactions):
     if region:
         env["MAVIS_REGION"] = region
     if key:
+        redactions.add(key)
         expected.update(providerKind="minimax-api-key", protocol="anthropic-messages")
         settings.update(minimaxModelSource="minimax_api_key", minimax_api={"apiKey": "${" + API_ENV + "}"})
         env[API_ENV] = key
@@ -180,10 +187,10 @@ def host_binary(private, env, original):
     raise ProviderFailure(message, "unavailable", stage="preflight")
 
 
-def role_environment(private, env):
+def role_environment(private, env, *, ordinary=False):
     """Use the same isolated binary check at admission and again immediately before dispatch."""
     from .external_launch import auth_name
-    from .paths import coordinator_path
+    from .paths import HOST_HOME, coordinator_path
     from .provider_runner import ProviderFailure, managed_environment
 
     binary = mcode.managed_binary("mcode")
@@ -197,26 +204,37 @@ def role_environment(private, env):
     env = managed_environment(env)
     original = {k: v for k, v in env.items() if k in ("HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                                                         "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
-    env = {k: v for k, v in env.items() if not auth_name(k, include_agy=True)
-           and not k.startswith(("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "XDG_", "AGENT_BOX_MCODE_",
-                                 "PYTHON", "GIT_"))}
-    env.update(HOME=str(private), TMPDIR=str(private), TEMP=str(private), TMP=str(private),
+    # Ordinary workers keep the user's tool/git environment and real HOME while
+    # MINIMAX_DATA_DIR isolates the CLI's own profile, auth and session store.
+    stripped = ("MCODE_", "MINIMAX_", "MAVIS_", "__MAVIS_", "AGENT_BOX_MCODE_")
+    if not ordinary:
+        stripped += ("XDG_", "PYTHON", "GIT_")
+    env = {k: v for k, v in env.items() if not auth_name(k, include_agy=True) and not k.startswith(stripped)}
+    env.update(TMPDIR=str(private), TEMP=str(private), TMP=str(private),
                MINIMAX_DATA_DIR=str(profile), MAVIS_MCP_TOOL_SEARCH_ENABLED="0",
                MCODE_OFFLINE="1", PATH=coordinator_path(env))
+    if ordinary:
+        env.setdefault("HOME", str(HOST_HOME))
+    else:
+        env["HOME"] = str(private)
     if binary != mcode.BINARY:
         resolver = original.copy()
-        if data := env.pop("MISE_DATA_DIR", None):
+        if data := env.get("MISE_DATA_DIR"):
             resolver["MISE_DATA_DIR"] = data
+        if not ordinary:
+            env.pop("MISE_DATA_DIR", None)
         binary = host_binary(private, env, resolver)
     return binary, profile, env
 
 
 def managed(route, role, config, private, env, root, read_paths, *, redactions=None):
+    from pathlib import Path
     from . import role_tools
     from .external_config import model_default_effort, model_settings
     from .external_launch import API_ENV, connection
 
-    binary, profile, env = role_environment(private, env)
+    ordinary = not role_tools.uses_scope(route, role)
+    binary, profile, env = role_environment(private, env, ordinary=ordinary)
     model = route["model"]
     effort = route["effort"]
     if route.get("api_provider"):
@@ -225,10 +243,25 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
         if effort == "default":
             effort = model_default_effort(endpoint, settings, "mcode", model)
         env[API_ENV] = spec.api_key
+        if redactions is not None:
+            redactions.add(spec.api_key)
         target, expected = external(profile, endpoint, model, settings, effort, API_ENV)
     else:
         target, expected = builtin(profile, config, env, model, redactions if redactions is not None else set())
-    # Project MCP servers load even with a fresh HOME. Keep cwd outside the checkout.
+    write_time_notice_hook("mcode", role, profile, private, root)
+    if ordinary:
+        cwd = Path(root)
+        atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
+            dict(tool_name=name, matcher=dict(kind="tool")) for name in ORDINARY_DENIED_BUILTINS]), 0o600)
+        # Checked with MiniMax Code 0.9.2: exec starts neither project MCP servers
+        # nor project hooks from --cwd, so clearing the profile's own list is enough.
+        atomic_write_json(profile / "mcp.json", {"mcpServers": {}}, 0o600)
+        command = [binary, "exec", "--cwd", str(cwd), "--model", target, "--advisor", "off",
+                   "--permission", "full", "--no-ptc", "--input", "-", "--output-format", "stream-json"]
+        if effort and effort != "default":
+            command.extend(["--effort", effort])
+        return command, env, cwd, expected, None, None
+    # Scoped roles must reach project files only through the scope server. Keep cwd outside the checkout.
     cwd = private / "work"
     cwd.mkdir(mode=0o700)
     atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
@@ -236,7 +269,6 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
     server, failed = role_tools.server(route, role, private, root, read_paths, config=config)
     server["enabled"] = True
     atomic_write_json(profile / "mcp.json", {"mcpServers": {"scope": server}}, 0o600)
-    write_time_notice_hook("mcode", role, profile, private, root)
     allowed = role_tools.names(role)
     command = [binary, "exec", "--model", target, "--advisor", "off", "--permission", "smart",
                "--no-ptc", "--input", "-", "--output-format", "stream-json"]

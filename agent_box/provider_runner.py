@@ -1245,8 +1245,7 @@ def check_settings(route):
         if route["effort"] not in (agy.EXTERNAL_EFFORTS if external else agy.EFFORTS):
             raise ProviderFailure("Unsupported Antigravity effort", "unsupported")
         if route.get("mode") not in (None, "default"):
-            raise ProviderFailure("Managed Antigravity requires the scoped agent and does not support --mode",
-                                  "unsupported")
+            raise ProviderFailure("Managed Antigravity does not support --mode", "unsupported")
     from .speed import configuration_error
     error = configuration_error(route["provider"], route)
     if error:
@@ -2025,8 +2024,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 except AgentBoxError as exc:
                     raise ProviderFailure(str(exc), 'unsupported') from None
                 # API setup can hold credentials. Keep it in process-local temporary storage.
-            if scoped or key and route.get("api_provider"):
-                # Do not start a scoped CLI in a caller-selected project.
+            if scoped or private_profile or key and route.get("api_provider"):
+                # Do not start a scoped or private-profile CLI in a caller-selected project.
                 private = Path(temporary.enter_context(private_api_temp({} if scoped else env, root)))
             if scoped and work_fds:
                 listener = temporary.enter_context(role_tools.work_socket(private, listen=True))
@@ -2091,7 +2090,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 ]
             if not private_profile:
                 env = managed_environment(env)
-            if not (antigravity or freehand):
+            if not (freehand or (antigravity and scoped)):
                 env.update(ORIGINAL_OBJECTS)
             for name in PRIVATE_ENV:
                 env.pop(name, None)
@@ -2274,12 +2273,14 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                 if mini:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, expected, allowed, metadata,
-                                           on_denied_report=checkpoint_report, write_possible=write_possible)
+                                           on_denied_report=checkpoint_report, write_possible=write_possible,
+                                           ordinary=not scoped)
                 elif antigravity or freehand:
                     parsed = True
                     output = final_message(stdout.buffer, process.returncode, error, expected, cwd, allowed,
                                            metadata, on_denied_report=checkpoint_report,
-                                           **({"write_possible": write_possible} if antigravity else {}))
+                                           **({"write_possible": write_possible, "ordinary": not scoped}
+                                              if antigravity else {}))
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
                     output = codex_final_message(stdout.buffer)

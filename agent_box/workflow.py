@@ -38,7 +38,7 @@ from .agent_profiles import (PROFILE_SUFFIXES, PROJECT_REVIEWER_PROFILE, PROJECT
                              UNPINNED_DELEGATE_PROFILES, UNPINNED_TIER)
 from .atomicio import atomic_write_bytes, atomic_write_file, atomic_write_text
 from . import migrations
-from .config import AGENT_PROVIDERS, REVIEW_DISMISS, candidate_label, effective_config, effective_config_source, vendor, vendor_names
+from .config import AGENT_PROVIDERS, REVIEW_DISMISS, effective_config, effective_config_source, vendor, vendor_names
 from .delegation import bootstrap, delegate_prompt, render_handoff, review_language
 from .errors import AgentBoxError
 from . import git_workflow as gw, mcode
@@ -2592,7 +2592,10 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
     for candidate in candidates:
         if uses_scope(candidate, role, assignment):
             base = read_paths[0] if pages_only else root
-            scoped = role_prompt(role, base, prompt, assignment)
+            effective = dict(assignment or {})
+            if role == "worker" and candidate["provider"] == "freehand" and not effective.get("writes"):
+                effective["writes"] = ["./"]
+            scoped = role_prompt(role, base, prompt, effective)
             check_size(len(scoped.encode("utf-8")) + prompt_overhead(candidates),
                        config, f"{candidate['provider']} {role} assignment")
             return scoped
@@ -2600,13 +2603,17 @@ def managed_prompt(config, selected, role, root, prompt, read_paths=(), assignme
 
 def execute(config, selected, role, root, prompt, read_paths=(), on_completed=None, streams=None, *, assignment=None,
             on_sync_checkpoint=None, work_fds=()):
+    from .role_tools import role_prompt, uses_scope
     scoped_prompt = managed_prompt(config, selected, role, root, prompt, read_paths, assignment)
     failures = []
     candidates = [selected, *selected["fallbacks"]]
     prework_only = selected.get("prework_only") or any(c["provider"] == "freehand" for c in candidates)
+    worker_granted = role == "worker" and bool((assignment or {}).get("writes"))
     # Requiring evidence delivery does not change the retry policy for
-    # read-only reviews on an ordinary Codex / Claude list.
-    strict = (scoped_prompt is not None if role != "reviewer" else
+    # read-only reviews on an ordinary Codex / Claude list. Worker tool mode
+    # follows explicit grants, so only granted workers are strictly scoped.
+    strict = (worker_granted if role == "worker" else
+              scoped_prompt is not None if role != "reviewer" else
               any(c.get("scope_required") or c["provider"] in SCOPED_PROVIDERS for c in candidates))
     for candidate in candidates:
         try:
@@ -2614,12 +2621,24 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             def completed(report):
                 return {"route": {k: candidate[k] for k in ("provider", "api_provider", "api_fingerprint", "model", "effort", "tier", "speed") if k in candidate},
                         "report": report, "failures": list(failures), "diagnostics": dict(diagnostics)}
+            candidate_scoped = uses_scope(candidate, role, assignment) or (role != "worker" and scoped_prompt is not None)
+            candidate_assignment = dict(assignment or {})
+            if role == "worker" and candidate["provider"] == "freehand" and not candidate_assignment.get("writes"):
+                candidate_assignment["writes"] = ["./"]
             # The same grant applies before and after every provider switch.
-            if scoped_prompt is not None:
-                candidate = dict(candidate, scope_required=True, assignment=assignment or {})
+            if candidate_scoped:
+                candidate = dict(candidate, assignment=candidate_assignment)
+                if role != "worker" or worker_granted:
+                    candidate["scope_required"] = True
                 if prework_only:
                     candidate["prework_only"] = True
-            delivery = scoped_prompt if scoped_prompt is not None else prompt
+                base = read_paths[0] if (assignment or {}).get("pages_only") else root
+                delivery = (role_prompt(role, base, prompt, candidate_assignment)
+                            if role == "worker" and not worker_granted else scoped_prompt)
+            else:
+                if prework_only:
+                    candidate = dict(candidate, prework_only=True)
+                delivery = prompt
             report = run(candidate, role, root, delivery, timeout=config.timeout_seconds,
                          read_paths=read_paths, diagnostics=diagnostics, streams=streams,
                          **({"work_fds": work_fds} if work_fds else {}),
@@ -2679,7 +2698,9 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
                                        "pre-work rejection; no provider fallback", failures) from None
             if role == "reviewer" and exc.category != "authentication":
                 raise ProviderFailures(settings_error or "Reviewer failure does not permit provider fallback", failures) from None
-            # A worker may have edited files before an error; never restart it blindly.
+            # An ungranted worker (including agy and mcode) may fall back on
+            # unavailable/model-unavailable/quota only while the tree is clean.
+            # Dirty trees and other failures stop so edits are reconciled first.
             if (role == "worker" and exc.category not in ("unavailable", "model-unavailable", "quota")
                     and not (before_work and exc.category == "authentication")):
                 if exc.category == "timeout":
@@ -3718,9 +3739,10 @@ def parser():
         if name == "delegate":
             cmd.add_argument("--role", choices=("worker", "scout"), required=True)
             cmd.add_argument("--write-path", action="append", metavar="PATH",
-                             help="Grant a file or directory to workers. Forces managed file tools and disables "
-                                  "command execution for every candidate. MiniMax, Antigravity and Freehand are "
-                                  "skipped without grants. End new directories with /. Repeat or use . for project-wide work.")
+                             help="Restrict workers to these project-relative files or directories. Forces managed "
+                                  "file tools and disables command execution for every candidate. Omit for ordinary "
+                                  "file and command tools (Freehand stays on scoped file tools for the whole checkout). "
+                                  "End new directories with /. Repeat or use . for project-wide writes.")
             cmd.add_argument("--model", metavar=SPEC,
                              help="Use only this model for one launch, overriding session pins and task tiers; native only when an installed profile of this session's CLI can run it; never saved")
             mode = cmd.add_mutually_exclusive_group()
@@ -4174,22 +4196,6 @@ def balance_changes_opener(settings, path, models):
     return len(weights) > 1 or bool(weights) and vendor(models[0]) not in weights
 
 
-WORKER_GRANT_HELP = "Supply --write-path PATH for each file or subtree assigned to a scoped worker"
-
-
-def grantless_candidates(role, models):
-    """Filter before selecting so scope and balance both follow the runnable worker list."""
-    if role != "worker":
-        return models, []
-    eligible, skipped = [], []
-    for spec in models:
-        if spec["provider"] in SCOPED_PROVIDERS:
-            skipped.append({"candidate": candidate_label(spec), "reason": "Requires --write-path PATH"})
-        else:
-            eligible.append(spec)
-    return eligible, skipped
-
-
 def delegate_command(task_id, role, brief, *, model=None, managed=False, output="reference"):
     return shlex.join(["agent-box", "workflow", "delegate", task_id, "--role", role, "--brief", brief,
                        *(["--model", model] if model is not None else []), *(["--managed"] if managed else []),
@@ -4252,11 +4258,6 @@ def launch_route(config, role, tier, task_id, authors=None, *, provider=None, br
             return {"mode": "authors-required", "models": path,
                     "next": f"Rerun agent-box workflow inspect {task_id} {AUTHOR_FORM}"}
         named = " --author " + (" ".join(authors) or "unknown")
-    models, skipped = grantless_candidates(role, models)
-    if skipped and not models:
-        return {"mode": "delegate", "models": path, "native": {}, "for_this_session": "managed",
-                "native_limitation": WORKER_GRANT_HELP, "skipped_candidates": skipped,
-                "managed": delegate_command(task_id, role, brief or "FILE") + " --write-path PATH"}
     first, native = models[0], {}
     balanced = balance_changes_opener(config.workflow, path, models)
     list_limitation = native_list_limitation(role, models)
@@ -4274,7 +4275,6 @@ def launch_route(config, role, tier, task_id, authors=None, *, provider=None, br
                            and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
     session_route = "balanced" if launch_decides else "native" if provider in native else "managed"
     return {"mode": "delegate", "models": path, "native": native,
-            **({"skipped_candidates": skipped} if skipped else {}),
             **({"project_spawn_options": project_options} if project_options else {}),
             **({"balanced": True} if balanced else {}),
             **({"native_limitation": limitation} if limitation else {}),
@@ -4462,26 +4462,11 @@ def _delegate(args, root, slots, adapter, config, task):
     if args.model is not None:
         path, models = "--model", parse_spec("--model", args.model)
     managed = delegate_command(args.task, args.role, args.brief, model=args.model, managed=True, output=args.output)
-    models, skipped = (models, []) if writes else grantless_candidates(args.role, models)
-    skipped_reason = (f"Skipped {', '.join(item['candidate'] for item in skipped)} because they require --write-path PATH."
-                      if skipped else "")
-    if skipped and not models:
-        raise AgentBoxError(f"{WORKER_GRANT_HELP}. {skipped_reason}\n{managed} --write-path PATH")
-    try:
-        return _launch_delegate(args, root, slots, config, task, tier=tier, model_source=(path, models),
-                                brief=brief, writes=writes, managed=managed, skipped=skipped)
-    except (AgentBoxError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        if skipped_reason:
-            if isinstance(exc, AgentBoxError):
-                exc.args = (f"{exc}\n{skipped_reason}",)
-                if isinstance(exc, ProviderFailures):
-                    exc.message += f"\n{skipped_reason}"
-            else:
-                exc.add_note(skipped_reason)
-        raise
+    return _launch_delegate(args, root, slots, config, task, tier=tier, model_source=(path, models),
+                            brief=brief, writes=writes, managed=managed)
 
 
-def _launch_delegate(args, root, slots, config, task, *, tier, model_source, brief, writes, managed, skipped):
+def _launch_delegate(args, root, slots, config, task, *, tier, model_source, brief, writes, managed):
     _, models = model_source
     native = args.native and not writes
     if args.role == "scout":
@@ -4524,7 +4509,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         selected = models[0]
         require_native_reserve(config.workflow, route, selected)
     elif args.model is None:
-        selected = candidates(config, args.role, tier, **({"model_source": model_source} if skipped else {}))
+        selected = candidates(config, args.role, tier)
         route = None if args.managed or writes else launch_native_route(
             config, args.role, tier, task.id, selected, brief=args.brief)
     assignment = {"writes": writes}
@@ -4609,7 +4594,6 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
     diagnostics = output["diagnostics"]
     return {"response": text_delivery.message(artifact) if artifact else report,
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
-            **({"skipped_candidates": skipped} if skipped else {}),
             "failures": [diagnostic_path(item) for item in output["failures"]],
             "usage": diagnostics["usage"], "response_path": response_path,
             **{key: diagnostics[key] for key in ("provider_tool_issues", "tool_diagnostics") if diagnostics.get(key)},
