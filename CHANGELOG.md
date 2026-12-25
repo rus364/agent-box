@@ -1,5 +1,11 @@
 # Release notes
 
+## Unreleased
+
+- A Telegram reply is sent even if the session draws the pasted text late, for
+  example on a busy computer. The bot now waits up to 4 seconds before it asks
+  you to check the editor.
+
 ## 0.6.2
 
 - **Send Telegram replies during a turn.** Text goes straight to the session

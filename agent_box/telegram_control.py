@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from html import escape, unescape
+from itertools import count
 from pathlib import Path
 import re
 import secrets
@@ -347,11 +348,15 @@ def capture(entry, *, fields_to_match=_FORMATS):
 
 EDITOR_READS = 5
 EDITOR_PAUSE = 0.05
-SUBMIT_TIMEOUT = 1.5
+# A busy computer can delay a CLI's redraw well past a second.
+REDRAW_TIMEOUT = 4
 
 
-def editor_frames(entry):
-    for attempt in range(EDITOR_READS):
+def editor_frames(entry, timeout=0):
+    deadline = time.monotonic() + timeout
+    for attempt in count():
+        if attempt >= EDITOR_READS and time.monotonic() >= deadline:
+            return
         if attempt:
             time.sleep(EDITOR_PAUSE)
         screen, raw = capture(entry, fields_to_match=_EDITOR_FIELDS)
@@ -1474,7 +1479,7 @@ class Bot:
         if pasted != b"sent\n":
             return UNSENT_DRAFT
 
-        for screen, raw in editor_frames(entry):
+        for screen, raw in editor_frames(entry, REDRAW_TIMEOUT):
             if not same_pane(screen) or not screen.accepts_text:
                 break
             if not pasted_draft(agent, screen, raw, value):
@@ -1488,12 +1493,12 @@ class Bot:
                     break
                 sent = _tmux(entry.origin, args)
             if sent == b"changed\n":
-                break
+                continue  # The guard withheld Enter, so check the redrawn editor again.
             if sent != b"sent\n":
                 return UNCONFIRMED
             # A CLI that is still starting can ignore Enter. Never press it twice.
             # Only an empty editor proves the send: a dialog can hide the draft.
-            deadline = time.monotonic() + SUBMIT_TIMEOUT
+            deadline = time.monotonic() + REDRAW_TIMEOUT
             while input_refusal(agent, screen, raw, value):
                 if time.monotonic() >= deadline or self.service.stopped.wait(EDITOR_PAUSE):
                     return UNSENT_DRAFT if pasted_draft(agent, screen, raw, value) else UNCONFIRMED
