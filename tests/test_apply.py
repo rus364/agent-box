@@ -1759,6 +1759,39 @@ class ApplyConfigTests(unittest.TestCase):
             hooks = json.loads((runtime.CODEX_HOME / "hooks.json").read_bytes())
             self.assertEqual(hooks["hooks"]["Stop"], [codex_settings.NOTIFY_HOOK])
 
+    def test_a_save_that_raced_a_running_cli_is_applied_again(self):
+        """Claude and Codex save their settings while running; asking the user to repeat the command helps nobody."""
+        busy = SharedFileConflict("settings changed while saving")
+        with (mock.patch.object(runtime, "_apply_config", side_effect=[busy, ["applied"]]) as apply,
+              mock.patch.object(runtime, "warn") as warn, mock.patch("time.sleep")):
+            self.assertEqual(runtime.apply_config(Config()), ["applied"])
+        self.assertEqual(apply.call_count, 2)
+        self.assertIn("trying again", warn.call_args.args[0])
+        with (mock.patch.object(runtime, "_apply_config", side_effect=busy) as apply,
+              mock.patch.object(runtime, "warn"), mock.patch("time.sleep"),
+              self.assertRaisesRegex(SharedFileConflict, "changed while saving")):
+            runtime.apply_config(Config())
+        self.assertEqual(apply.call_count, 3)
+        # A customized profile is not a race: repeating would only slow every launch until it is fixed.
+        with (mock.patch.object(runtime, "_apply_config", side_effect=ProfileRefreshError("kept")) as apply,
+              self.assertRaises(ProfileRefreshError)):
+            runtime.apply_config(Config())
+        self.assertEqual(apply.call_count, 1)
+
+    def test_broken_codex_config_does_not_block_other_launches(self):
+        """A Claude launch has no use for the Codex file, so its repair is deferred and retried, not demanded."""
+        saved = self._enabled()
+        config_module.save_config(saved)
+        path = runtime.CODEX_HOME / "config.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text("model = [\n")
+        with (mock.patch.object(upgrades, "in_session", return_value=False),
+              contextlib.redirect_stderr(io.StringIO()) as log):
+            upgrades.before_launch()
+        self.assertIn("Codex configuration refresh pending", log.getvalue())
+        self.assertFalse(upgrades.APPLIED_PACKAGE.exists())
+        self.assertEqual(path.read_text(), "model = [\n")
+
     def test_ordinary_package_refresh_completes_with_an_unchanged_claude_settings_link(self):
         """A user-owned link requires no write when its target already matches the host settings."""
         saved = Config()
@@ -1777,7 +1810,10 @@ class ApplyConfigTests(unittest.TestCase):
             self.assertTrue(upgrades.APPLIED_PACKAGE.exists())
             with mock.patch.object(runtime, "apply_config", side_effect=AssertionError("reapplied unchanged package")):
                 self.assertEqual(upgrades.reconcile(), [])
-            self.assertTrue(upgrades.reconcile(force=True))
+            with mock.patch.object(runtime, "apply_config", wraps=runtime.apply_config) as forced:
+                # Forced application runs again and, with nothing to change, reports nothing.
+                self.assertEqual(upgrades.reconcile(force=True), [])
+            forced.assert_called_once()
         self.assertEqual(link.lstat().st_ino, link_stat.st_ino)
         self.assertEqual(link.readlink(), target)
         self.assertEqual(target.stat().st_ino, stat.st_ino)
@@ -1828,6 +1864,11 @@ class ApplyConfigTests(unittest.TestCase):
         report = " ".join(runtime.apply_config(self._enabled()))
         self.assertIn("ab-tracker", report)
         self.assertIn(str(self.claude / "settings.json"), report)
+
+    def test_a_repeated_apply_reports_no_change(self):
+        """Naming untouched files and skills as applied hides the run that really changed something."""
+        runtime.apply_config(self._enabled())
+        self.assertEqual(runtime.apply_config(self._enabled()), [])
 
     def test_project_menu_inherits_main_but_saves_only_in_the_task_worktree(self):
         """Starting with an empty draft would detach the task from its tracker on save."""
@@ -2060,7 +2101,7 @@ class ApplyConfigTests(unittest.TestCase):
              contextlib.redirect_stdout(output):
             cli.config_apply()
         self.assertTrue((self.shared / "ab-tracker/SKILL.md").is_file())
-        self.assertIn("skills installed", output.getvalue())
+        self.assertIn("skills updated", output.getvalue())
         self.assertNotIn("rendered session configuration", output.getvalue())
 
     def test_apply_is_the_only_config_verb_that_writes(self):

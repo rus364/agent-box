@@ -213,7 +213,7 @@ class RetainedVolumeTests(K3sRuntimeTest):
                                                                 cluster_start=prepared)
                         runtime.confirm_k3s(spec)
                         podman.container["started"] = network + attempt
-                        with self.assertRaisesRegex(AgentBoxError, "run the command again"):
+                        with self.assertRaises(runtime.LaunchRaced):
                             runtime.confirm_k3s(spec)
                         self.assertFalse(prepared.rollback)
                 k3s.stop(podman.owner, config.box.k3s, self.state)

@@ -1403,6 +1403,21 @@ with registrations(Path(sys.argv[1]), (), launch={}):
             runtime.nested_podman_workspaces.assert_not_called()
             self.assertTrue(self.credentials.exists())
 
+    def test_broken_codex_config_is_reported_after_everything_else_is_cleaned(self):
+        """One unreadable user file must not leave every other integration installed."""
+        import contextlib
+        import io
+        self._installed_state()
+        path = runtime.CODEX_HOME / "config.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("model = [\n")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self._uninstall(), 1)
+        self.assertIn("Cannot parse Codex config", output.getvalue())
+        self.assertEqual(path.read_text(), "model = [\n")
+        self.assertFalse((self.shared / "ab-tracker").exists())
+        self.assertFalse(self.notify_credentials.exists())
+
     def test_uninstall_stops_writing_shared_files_after_a_concurrent_save(self):
         """Uninstall must preserve the editor's bytes and leave the other shared files untouched."""
         from contextlib import redirect_stdout

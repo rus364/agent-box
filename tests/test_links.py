@@ -83,11 +83,13 @@ class LinkRequestTests(unittest.TestCase):
         self.assertIsNone(links.callback_target("https://example.invalid/docs"))
 
     def test_failed_broker_does_not_claim_to_prepare_the_callback(self):
-        """An unavailable server route cannot be reported as a successful opener."""
+        """An unavailable server route cannot be reported as a successful opener, but the URL stays usable."""
+        url = oauth()
         with mock.patch.dict(os.environ, {links.SOCKET_ENV: "/missing/link.sock"}), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(links.open_link(oauth()), 1)
+            self.assertEqual(links.open_link(url), 1)
         self.assertIn("no callback route prepared", err.getvalue())
+        self.assertIn(url, err.getvalue())
 
     def test_remote_commands_keep_aliases_ports_and_ipv6_destinations(self):
         """The workstation and server loopbacks are distinct; SSH config owns jump hosts."""

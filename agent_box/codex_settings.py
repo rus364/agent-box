@@ -3,7 +3,7 @@ import tomllib
 from pathlib import Path
 
 from .atomicio import read_shared_file, write_shared_text
-from .errors import AgentBoxError
+from .errors import CodexRefreshError
 
 NOTIFY_EVENTS = ("UserPromptSubmit", "Stop")
 PERMISSION_EVENT = "PermissionRequest"
@@ -29,16 +29,16 @@ def retire_notify(path: Path) -> list[str]:
     try:
         original, info = read_shared_file(path, preserve_special=True)
     except OSError as exc:
-        raise AgentBoxError(f"Cannot read Codex config {path}; fix file access and retry "
-                            "the launch or agent-box config apply") from exc
+        raise CodexRefreshError(f"Cannot read Codex config {path}; fix file access and retry "
+                                "the launch or agent-box config apply") from exc
     if original is None:
         return [f"warning: preserved non-regular Codex config: {path}"] if info is not None else []
     try:
         source = original.decode("utf-8")
         data = tomllib.loads(source)
     except (UnicodeError, ValueError):
-        raise AgentBoxError(f"Cannot parse Codex config {path}; file preserved; repair its TOML "
-                            "and retry the launch or agent-box config apply") from None
+        raise CodexRefreshError(f"Cannot parse Codex config {path}; file preserved; repair its TOML "
+                                "and retry the launch or agent-box config apply") from None
     if not source.startswith(NOTIFY_BLOCK):
         if "notify" in data or NOTIFY_MARKER in source:
             return [f"warning: preserved custom Codex notify in {path}; review it separately from the turn hooks"]
@@ -46,6 +46,6 @@ def retire_notify(path: Path) -> list[str]:
     try:
         write_shared_text(path, source[len(NOTIFY_BLOCK):], original, info)
     except OSError as exc:
-        raise AgentBoxError(f"Cannot update Codex notify in {path}; fix file access and retry "
-                            "the launch or agent-box config apply") from exc
+        raise CodexRefreshError(f"Cannot update Codex notify in {path}; fix file access and retry "
+                                "the launch or agent-box config apply") from exc
     return [f"removed agent-box notify in {path}"]

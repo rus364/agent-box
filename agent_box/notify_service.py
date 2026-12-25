@@ -226,10 +226,17 @@ def prepare_workspace_event_directory(directory):
     # The launcher holds the workspace transition lock. Retire old requests
     # before reusing the bind, even if the service hasn't observed the exit yet.
     try:
-        if not _control(paths.HOST_LOCK_ROOT, ["retire-workspace", str(directory)]):
-            raise AgentBoxError("host notification service could not retire the previous workspace box")
+        failure = not _control(paths.HOST_LOCK_ROOT, ["retire-workspace", str(directory)])
     except (FileNotFoundError, ConnectionRefusedError):
-        pass
+        failure = False
+    except OSError:
+        failure = True
+    if failure:
+        # Notifications are optional. The service drops the old grants once it sees that box gone.
+        from .runtime import warn
+
+        warn("host notification service did not retire the previous workspace box; "
+             "notifications may be missing until it does")
     event_socket.unlink(missing_ok=True)
 
 

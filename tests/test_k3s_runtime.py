@@ -17,6 +17,7 @@ from unittest import mock
 from agent_box import cli, paths, runtime
 from agent_box.config import Config
 from agent_box.errors import AgentBoxError
+from agent_box.launch_options import LaunchOptions
 from agent_box.workspace import Workspace
 from test_k3s import FakePodman
 from test_runtime import IsolatedRuntimeTest
@@ -213,7 +214,7 @@ class PrepareTests(K3sRuntimeTest):
         with mock.patch.object(runtime, "workspace_transition_lock", return_value=nullcontext()), \
              mock.patch.object(runtime, "inspect_workspace_container", return_value={"State": {"Status": "running"}}), \
              mock.patch.object(runtime.k3s, "ensure") as ensure, \
-             self.assertRaisesRegex(AgentBoxError, "appeared.*again"):
+             self.assertRaisesRegex(runtime.LaunchRaced, "appeared"):
             runtime.prepare_k3s(k3s_config(), self.workspace, runtime.workspace_runtime_state(self.workspace))
         ensure.assert_not_called()
 
@@ -256,6 +257,25 @@ class PrepareTests(K3sRuntimeTest):
                 self.assertTrue(sidecar["ensure"].call_args.args[1].persistent_data)
 
 
+class NestedHostLaunchTests(K3sRuntimeTest):
+    def test_saved_k3s_is_skipped_in_an_unmanaged_container_unless_asked_for(self):
+        """A saved switch is not a request about this container; an explicit --k3s is."""
+        missing = Path(self._state_tmp.name) / "no-keeper"
+        for options, warned in ((LaunchOptions(host=True), True),
+                                (LaunchOptions(host=True, overrides={"k3s": True}), False)):
+            config = k3s_config()
+            with (self.subTest(warned=warned), mock.patch.object(runtime, "inside_box", return_value=True),
+                  mock.patch.object(runtime, "KEEPER_PATH", missing),
+                  mock.patch.object(runtime, "launch_config", return_value=config),
+                  mock.patch.object(runtime, "resolved_workspace", return_value=self.workspace),
+                  mock.patch.object(runtime.shutil, "which", return_value=None),
+                  mock.patch.object(runtime, "warn") as warn):
+                with self.assertRaisesRegex(AgentBoxError, "not found on PATH" if warned else "Drop --k3s"):
+                    runtime.host_main("claude", [], options)
+            self.assertEqual(config.box.k3s.enabled, not warned)
+            self.assertEqual(any("starting without it" in str(call) for call in warn.call_args_list), warned)
+
+
 class CreationCheckTests(K3sRuntimeTest):
     """An ``agent-box stop`` between preparing the sidecar and creating the box
     must not leave a box forwarding to a cluster that is gone."""
@@ -276,11 +296,11 @@ class CreationCheckTests(K3sRuntimeTest):
         config = k3s_config()
         for network in ("host", config.box.network.mode):
             config.box.network.mode = network
-            with self.subTest(network=network), self.assertRaisesRegex(AgentBoxError, "run the command again"):
+            with self.subTest(network=network), self.assertRaises(runtime.LaunchRaced):
                 self.confirm(config=config, changed=True)
             for instance in (("cluster", "earlier"), ("other", "now")):
                 with (self.subTest(network=network, instance=instance),
-                      self.assertRaisesRegex(AgentBoxError, "run the command again")):
+                      self.assertRaises(runtime.LaunchRaced)):
                     self.confirm(config=config, start=runtime.k3s.PreparedCluster(instance, False, True))
             self.confirm(config=config, start=runtime.k3s.PreparedCluster(("cluster", "now"), False, True))
 
@@ -294,7 +314,7 @@ class CreationCheckTests(K3sRuntimeTest):
 
     def test_a_stopped_removed_or_recreated_cluster_refuses_the_box(self):
         for status, port in (("exited", 41234), (None, 41234), ("running", 41235)):
-            with self.subTest(status=status, port=port), self.assertRaisesRegex(AgentBoxError, "run the command again"):
+            with self.subTest(status=status, port=port), self.assertRaises(runtime.LaunchRaced):
                 self.confirm(status=status, port=port)
 
     def test_a_switched_off_cluster_asks_podman_nothing(self):

@@ -541,6 +541,20 @@ class AttachAndStopTests(unittest.TestCase):
         self.assertIn("-d", argv[argv.index("attach-session"):])
         self.assertEqual(argv[-1], "claude-9")
 
+    def test_attach_survives_a_link_broker_that_cannot_restart(self):
+        """A live session must stay reachable when only the browser convenience is broken."""
+        with mock.patch.object(runtime, "inside_box", return_value=False), \
+             mock.patch.object(runtime, "inspect_workspace_container", return_value={"Id": self.name, "State": {"Status": "running"}}), \
+             mock.patch.object(runtime, "tmux_sessions", return_value=["claude-9"]), \
+             mock.patch.object(runtime, "cleanup_workspace_container_if_idle"), \
+             mock.patch.object(runtime.links, "reattach", side_effect=ValueError("broker state")), \
+             mock.patch.object(herdr, "terminal", return_value=False), \
+             mock.patch.object(runtime, "warn") as warn, \
+             mock.patch.object(runtime.clipboard, "launcher") as launcher:
+            launcher.return_value.__enter__.return_value.return_value = mock.Mock(wait=mock.Mock(return_value=0))
+            self.assertEqual(runtime.attach_main([]), 0)
+        self.assertIn("link forwarding is unavailable", warn.call_args.args[0])
+
     def test_attach_refuses_when_no_box_is_running(self):
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=None):
             with self.assertRaises(AgentBoxError):

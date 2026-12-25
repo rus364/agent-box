@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomicio import atomic_write_json, read_json
-from .errors import AgentBoxError
+from .errors import AgentBoxError, SharedFileConflict, retried
 from .paths import CLAUDE_HOME, CODEX_HOME, XDG_CACHE_HOME, env_path
 from . import agy, mcode_account, paths, usage_auth, usage_display
 from .usage_display import COLOR_OFF as COLOR_OFF, colorize as colorize
@@ -767,7 +767,7 @@ def _agy_display(payload, *, allow_refresh=True, report=None):
     return _agy_segments(windows, time.time())
 
 
-def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
+def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False, lookups=2):
     from .runtime import (
         PROVIDER_API_KEY_ENV, provider_transport_environment, runtime_config_base,
         strip_unforwarded_agy_credentials,
@@ -849,7 +849,10 @@ def _agy_snapshot(no_cache, allow_refresh, *, cache_only=False):
             raise AgentBoxError(login_check_failed)
         if identity != _agy_file_identity() or after != status:
             discard_cached_quota()
-            raise AgentBoxError("Antigravity login changed during usage lookup. Retry the command")
+            # Its quota belongs to neither account: ask again for the one signed in now.
+            if lookups > 1:
+                return _agy_snapshot(True, allow_refresh, lookups=lookups - 1)
+            raise AgentBoxError("Antigravity login changed during usage lookup")
         data = json.loads(result.stdout)
         now = time.time()
         observations = list(_agy_quota_observations(data, now))
@@ -1027,8 +1030,12 @@ def usage_snapshot(provider, no_cache=False, *, allow_refresh=None, _transport_r
             raw, _ = mcode_account.read_shared_file(directory / "config.yaml")
             if mcode_account.billing_key(raw or b"", environment):
                 raise AgentBoxError("API-key billing has no Token Plan quota")
-            login = mcode_account.login(directory, environment, allow_refresh=allow_refresh,
-                                         allow_expired=_cache_only)
+            # mcode publishes a renewal in two files; a read between them is worth repeating,
+            # except on a status redraw, which must not wait.
+            login = retried(lambda: mcode_account.login(directory, environment, allow_refresh=allow_refresh,
+                                                        allow_expired=_cache_only),
+                            SharedFileConflict, delays=() if _cache_only else (0.2, 1.0),
+                            lasting=mcode_account.RenewalConflict)
         except (OSError, AgentBoxError, ValueError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, AgentBoxError) else "cannot read billing source"
             return {"provider": provider, "fresh": False, "source": "unavailable", "observed_at": 0,

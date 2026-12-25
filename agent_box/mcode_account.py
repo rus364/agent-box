@@ -117,6 +117,10 @@ def selected_region(directory, environment):
         raise UnsupportedBillingFormat("Check MAVIS_REGION or the MiniMax profile region (en or cn)") from None
 
 
+class RenewalConflict(SharedFileConflict):
+    """A renewal that did not end on the asking account: a repeated read would quietly answer for another."""
+
+
 def login(directory, environment, *, allow_refresh=False, allow_expired=False):
     """The native credential key includes the absolute path as seen by the CLI.
 
@@ -201,9 +205,12 @@ def login(directory, environment, *, allow_refresh=False, allow_expired=False):
         raise AgentBoxError("MiniMax login renewal exceeded 10 seconds. Allow at least 15 seconds for the usage command.") from None
     except (OSError, subprocess.SubprocessError):
         raise AgentBoxError("Cannot start mcode for login renewal. Check the executable and its interpreter.") from None
-    renewed = login(directory, environment)
+    try:
+        renewed = login(directory, environment)
+    except SharedFileConflict as exc:
+        raise RenewalConflict(str(exc)) from None
     if renewed.identity != identity:
-        raise SharedFileConflict("MiniMax account changed during renewal. Retry usage.")
+        raise RenewalConflict("MiniMax account changed during renewal. Retry usage.")
     return renewed
 
 

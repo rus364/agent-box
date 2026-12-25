@@ -200,14 +200,38 @@ class AgyUsageTests(unittest.TestCase):
         with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
 
+        accounts = iter(range(3))
+
+        def switch(*args, **kwargs):
+            self.token.write_text(f"account {next(accounts)}")
+            return self.quota_result()
+
+        with mock.patch.object(usage.subprocess, "run", side_effect=switch) as run:
+            snapshot = usage.usage_snapshot("agy")
+        self.assertEqual(run.call_count, 2)
+        self.assertFalse(snapshot["fresh"])
+        self.assertIn("login changed", snapshot["error"])
+        self.assertEqual(snapshot["windows"], [])
+
+        def switch_once(*args, **kwargs):
+            self.token.write_text("settled account")
+            return self.quota_result()
+
+        # One switch during a lookup is answered by looking up the new login.
+        with mock.patch.object(usage.subprocess, "run", side_effect=switch_once) as run:
+            self.assertTrue(usage.usage_snapshot("agy", no_cache=True)["fresh"])
+        self.assertEqual(run.call_count, 2)
+
         def logout(*args, **kwargs):
+            if not self.token.exists():
+                return subprocess.CompletedProcess([], 1, "", "Sign in first.")
             self.token.unlink()
             return self.quota_result()
 
         with mock.patch.object(usage.subprocess, "run", side_effect=logout):
-            snapshot = usage.usage_snapshot("agy")
+            snapshot = usage.usage_snapshot("agy", no_cache=True)
         self.assertFalse(snapshot["fresh"])
-        self.assertIn("login changed", snapshot["error"])
+        self.assertIn("Sign in", snapshot["error"])
         self.assertEqual(snapshot["windows"], [])
         with mock.patch.object(usage.subprocess, "run", side_effect=AssertionError("redraw queried provider")):
             self.assertEqual(usage.usage_snapshot("agy", allow_refresh=False)["windows"], [])
@@ -266,7 +290,8 @@ class AgyUsageTests(unittest.TestCase):
         self.token.unlink()
         first, second = self.native_account("first"), self.native_account("second")
         signed_out = subprocess.CompletedProcess([], 1, "", "Sign in first.")
-        for event, responses in (("switch", [first, self.quota_result(), second]), ("logout", [first, signed_out])):
+        switching = [first, self.quota_result(), second, second, self.quota_result(), first]
+        for event, responses in (("switch", switching), ("logout", [first, signed_out])):
             with self.subTest(event=event):
                 with mock.patch.object(subprocess, "run", side_effect=[first, self.quota_result(), first]):
                     self.assertTrue(usage.usage_snapshot("agy")["fresh"])

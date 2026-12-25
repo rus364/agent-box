@@ -359,6 +359,27 @@ class UsageFormattingTests(unittest.TestCase):
         self.assertIsNone(usage.parse_epoch("not-a-date"))
 
 
+class MiniMaxLoginTests(unittest.TestCase):
+    def test_a_renewal_in_progress_is_waited_for_except_on_a_redraw(self):
+        """mcode writes its renewal in two files; a redraw keeps its cache instead of sleeping."""
+        from pathlib import Path
+        from agent_box import mcode_account, runtime
+        from agent_box.config import Config
+        from agent_box.errors import SharedFileConflict
+
+        for cache_only, calls in ((False, 2), (True, 1)):
+            outcomes = [SharedFileConflict("MiniMax login is refreshing"), AgentBoxError("signed out")]
+            with (self.subTest(cache_only=cache_only), mock.patch("time.sleep"),
+                  mock.patch.object(runtime, "runtime_config_base", return_value=Config()),
+                  mock.patch.object(mcode_account, "configured_environment", return_value={}),
+                  mock.patch.object(mcode_account, "profile_directory", return_value=Path("/nonexistent")),
+                  mock.patch.object(mcode_account, "read_shared_file", return_value=(None, None)),
+                  mock.patch.object(mcode_account, "login", side_effect=outcomes) as login):
+                snapshot = usage.usage_snapshot("mcode", _cache_only=cache_only)
+            self.assertEqual(login.call_count, calls)
+            self.assertIn("signed out" if calls == 2 else "refreshing", snapshot["error"])
+
+
 class UsageCommandTests(unittest.TestCase):
     """Named command refreshes must be bounded, cached and independent of layout."""
 

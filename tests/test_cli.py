@@ -150,6 +150,35 @@ class LaunchOptionDispatchTests(unittest.TestCase):
                 die.assert_not_called()
                 self.assertEqual(box.call_args.args[0], argv)
 
+    def test_every_command_answers_help_without_doing_anything(self):
+        """`doctor --help` started a box and `build --help` was refused; asking must be safe."""
+        from agent_box import cli, host_podman, notify, project_config, runtime, upgrades
+        from agent_box.completion import COMMANDS, HIDDEN
+        from agent_box.config import LAUNCH_AGENTS
+
+        own_parser = {"tracker", "workflow", "text", "links", "completion", "help", *LAUNCH_AGENTS}
+        self.assertEqual(COMMANDS.keys() | (HIDDEN - {"-h", "--help"}), cli.COMMAND_HELP.keys() | own_parser)
+        for command in cli.COMMAND_HELP:
+            for flag in ("--help", "-h"):
+                with (self.subTest(command=command, flag=flag),
+                      unittest.mock.patch("sys.argv", ["agent-box", "--host", command, flag]),
+                      unittest.mock.patch.object(project_config, "load", side_effect=AssertionError("loaded")),
+                      unittest.mock.patch.object(runtime, "runtime_main", side_effect=AssertionError("launched")),
+                      unittest.mock.patch.object(runtime, "host_main", side_effect=AssertionError("launched")),
+                      unittest.mock.patch.object(runtime, "stop_main", side_effect=AssertionError("stopped")),
+                      unittest.mock.patch.object(runtime, "build_image", side_effect=AssertionError("built")),
+                      unittest.mock.patch.object(runtime, "uninstall_main", side_effect=AssertionError("removed")),
+                      unittest.mock.patch.object(upgrades, "before_launch", side_effect=AssertionError("applied")),
+                      unittest.mock.patch.object(notify, "telegram_send", side_effect=AssertionError("sent")),
+                      unittest.mock.patch.object(host_podman, "require", side_effect=AssertionError("podman")),
+                      contextlib.redirect_stdout(io.StringIO()) as output):
+                    cli.main()
+                self.assertIn("Usage: agent-box", output.getvalue())
+        for argv in (["claude", "--help"], ["codex", "-h"], ["shell", "-c", "true", "-h"],
+                     ["ext", "lab", "claude", "--help"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(cli.command_help(argv), "")
+
     def test_options_that_cannot_apply_are_refused_instead_of_ignored(self):
         for argv, message in ((["--host", "--mount", "/x", "claude"], "--mount needs a container"),
                               (["--host", "--network=host"], "--network needs a container"),

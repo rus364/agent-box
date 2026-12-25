@@ -168,18 +168,28 @@ def reconcile_native_daemon(codex_home: Path) -> list[str]:
     if executable is None:
         return []
     try:
-        process = subprocess.Popen([executable, "app-server", "daemon", "disable-remote-control"],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True,
-                                   env={**host_k3s.probe_environment(), "CODEX_HOME": str(codex_home)})
-        try:
-            returncode = process.wait(timeout=10)
-        finally:
-            stop(process, group=True)
+        # A file, not a pipe: a daemon that inherited it could hold a pipe open.
+        with tempfile.TemporaryFile() as output:
+            process = subprocess.Popen([executable, "app-server", "daemon", "disable-remote-control"],
+                                       stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                                       start_new_session=True,
+                                       env={**host_k3s.probe_environment(), "CODEX_HOME": str(codex_home)})
+            try:
+                returncode = process.wait(timeout=10)
+            finally:
+                stop(process, group=True)
+            output.seek(0)
+            reply = output.read(65536)
     except (OSError, subprocess.TimeoutExpired):
         pass
     else:
         if returncode == 0:
+            try:
+                status = json.loads(reply).get("status")
+            except (ValueError, AttributeError):
+                status = None
+            if status == "alreadyDisabled":
+                return []
             return ["disabled native Codex daemon Remote Control "
                     "(re-enable outside agent-box with: codex app-server daemon enable-remote-control)"]
     return ["warning: could not disable native Codex daemon Remote Control. "

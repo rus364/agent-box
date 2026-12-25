@@ -47,11 +47,12 @@ from .config import EXTERNAL_ENDPOINTS, AGENT_PROXY_ACTIVE, AGENT_PROXY_FILE, AG
 from .config import AgentProxyConfig, K3sConfig, environment_overrides
 from .config import ENV_PREFIX, IMPLEMENTED_TRACKERS, TOOL_SKILLS, WORKFLOW_SKILLS, Config, apply_box_policy, load_config, effective_config, session_account
 from . import image_build, migrations, networking
-from .errors import (AgentBoxError, AgyRefreshError, FreehandRefreshError, HerdrApplyError, HerdrStateUnavailable,
-                     ProfileRefreshError, SharedFileConflict, WorkspaceAppeared)
+from .errors import (AgentBoxError, AgyRefreshError, CodexRefreshError, FreehandRefreshError, HerdrApplyError,
+                     HerdrStateUnavailable,
+                     ProfileRefreshError, SharedFileConflict, LaunchRaced, retried)
 from .external_config import has_toml_spelling, toml_string
 from .identity import HostIdentity, detect_host_identity
-from .launch_options import LaunchOptions
+from .launch_options import LaunchOptions, ineffective
 from .mounts import (
     MountError, MountSpec, RecoveryOverlap, check_mount_boundaries, inspected_bind_mounts, plan_mounts,
     verify_mounted_object,
@@ -352,8 +353,6 @@ def ensure_refresh_token() -> None:
 
 #: Label the image carries, naming the optional tool groups it was built with.
 IMAGE_TOOLS_LABEL = "io.agent-box.tools"
-#: Labels recording the subordinate ID ranges the image's nested Podman delegates.
-IMAGE_ID_RANGE_LABELS = {"uid": "io.agent-box.podman-uid-ranges", "gid": "io.agent-box.podman-gid-ranges"}
 
 
 def tool_build_args(config: Config) -> list[str]:
@@ -488,35 +487,6 @@ def nested_podman_build_args(config: Config, identity: HostIdentity) -> list[str
         return []
     return [arg for kind, ranges in nested_podman_ranges(identity).items()
             for arg in ("--build-arg", f"PODMAN_{kind.upper()}_RANGES={json.dumps(ranges, separators=(',', ':'))}")]
-
-
-def nested_podman_drift(config: Config) -> list[str]:
-    """An image whose nested Podman delegates ranges this Podman no longer has.
-
-    The image writes its builder's ranges into /etc/subuid and /etc/subgid,
-    and Podman in the box can map only what the box itself was given: an
-    image built on another host, a level up, or before the host's subordinate
-    IDs changed creates a box whose Podman fails on newuidmap. Reported like
-    tool drift and never rebuilt here. An unlabelled image is unknown, and one
-    built without the group is tool drift's to report.
-    """
-    if not config.box.tools.groups["podman"]:
-        return []
-    try:
-        built = {kind: [tuple(item) for item in json.loads(image_label(label) or "null") or []]
-                 for kind, label in IMAGE_ID_RANGE_LABELS.items()}
-    except (ValueError, TypeError):
-        return []
-    if not all(built.values()):
-        return []
-    try:
-        current = nested_podman_ranges(detect_host_identity())
-    except AgentBoxError:
-        return []  # Creating the box reports this Podman's own problem.
-    if built == current:
-        return []
-    return ["the image's nested Podman was built for other subordinate ID ranges than this Podman "
-            "can delegate, so Podman in the box cannot start -- run 'agent-box build'"]
 
 
 def nested_podman_volume(workspace_id: str) -> str:
@@ -661,24 +631,6 @@ def image_tool_drift(config: Config) -> tuple[list[str], list[str]]:
     return ([g for g in wanted if g not in built], [g for g in built if g not in wanted])
 
 
-def image_exists() -> bool:
-    """Return a definite image-exists answer without hiding storage failures."""
-    command = ["podman", "image", "exists", IMAGE]
-    try:
-        result = subprocess.run(command, text=True, capture_output=True)
-    except OSError as exc:
-        raise AgentBoxError(f"could not determine image state: {' '.join(command)} failed: {exc}") from exc
-    if result.returncode == 0:
-        return True
-    if result.returncode == 1:
-        return False
-    detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic from podman"
-    raise AgentBoxError(
-        f"could not determine image state: {' '.join(command)} "
-        f"failed with exit {result.returncode}: {detail}"
-    )
-
-
 #: Marks a skill directory as one agent-box installed and therefore owns.
 #: Its ``digest`` is the fingerprint of the shipped copy that produced it, so
 #: an install can tell "already current" from "shipped copy changed" without
@@ -723,8 +675,8 @@ def managed_skill_digest(target: Path) -> str | None:
     return digest if isinstance(digest, str) else None
 
 
-def install_managed_skill(name: str, directory: Path | None = None) -> None:
-    """Install or refresh one shipped skill in the shared agent tree.
+def install_managed_skill(name: str, directory: Path | None = None) -> bool:
+    """Install or refresh one shipped skill in the shared agent tree; whether it changed.
 
     agent-box installs the skills its integrations need rather than waiting
     for the user to produce them: an integration that can be switched on but
@@ -741,7 +693,7 @@ def install_managed_skill(name: str, directory: Path | None = None) -> None:
     source = shipped_skill(name)
     if source is None:
         warn(f"no skill named '{name}' ships with agent-box")
-        return
+        return False
     target = (directory or AGENT_SKILLS_DIR) / name
     digest = skill_tree_digest(source)
     recorded = None
@@ -749,9 +701,9 @@ def install_managed_skill(name: str, directory: Path | None = None) -> None:
         recorded = managed_skill_digest(target)
         if recorded is None or target.is_symlink() or skill_tree_digest(target) != recorded:
             warn(f"skill '{name}' already exists and is not managed by agent-box; keeping {target}")
-            return
+            return False
         if recorded == digest:
-            return
+            return False
     target.parent.mkdir(parents=True, exist_ok=True)
     # Publish only a complete, marked tree. A failed copy must not leave an
     # unmarked target that the next upgrade would mistake for user content.
@@ -765,20 +717,23 @@ def install_managed_skill(name: str, directory: Path | None = None) -> None:
             if (recorded is None or target.is_symlink()
                     or managed_skill_digest(target) != recorded or skill_tree_digest(target) != recorded):
                 warn(f"skill '{name}' changed during installation; keeping {target}")
-                return
+                return False
             # Retire the whole old tree before cleanup: a partial rmtree must
             # never leave an unrecognizable installed skill behind on retry.
             os.replace(target, Path(staging) / "retired")
         os.replace(prepared, target)
+    return True
 
 
-def remove_managed_skill(name: str, directory: Path | None = None) -> None:
-    """Remove a skill agent-box installed; never one the user owns."""
+def remove_managed_skill(name: str, directory: Path | None = None) -> bool:
+    """Remove a skill agent-box installed; never one the user owns. Whether it went."""
     target = (directory or AGENT_SKILLS_DIR) / name
     recorded = managed_skill_digest(target)
     if recorded is not None and not target.is_symlink() and skill_tree_digest(target) == recorded:
         with tempfile.TemporaryDirectory(prefix=".agent-box-retired-", dir=target.parent) as retired:
             os.replace(target, Path(retired) / name)
+        return True
+    return False
 
 
 def managed_skills(config: Config) -> set[str]:
@@ -796,22 +751,24 @@ def managed_skills(config: Config) -> set[str]:
     return wanted
 
 
-def sync_managed_skills(config: Config | None, directory: Path | None = None, *, remove=True) -> None:
+def sync_managed_skills(config: Config | None, directory: Path | None = None, *, remove=True) -> list[str]:
     """Bring one skill tree in line with what the configuration enables; None retires every owned skill.
 
     ``remove`` names the unwanted skills that may go; True means all of them.
+    Returns the names installed, refreshed or removed.
     """
     directory = directory or AGENT_SKILLS_DIR
     wanted = managed_skills(config) if config is not None else set()
-    for name in sorted(wanted):
-        install_managed_skill(name, directory)
+    changed = [name for name in sorted(wanted) if install_managed_skill(name, directory)]
     if remove and directory.is_dir():
         for target in sorted(directory.iterdir()):
             if target.name not in wanted and (remove is True or target.name in remove) and not target.is_symlink():
-                remove_managed_skill(target.name, directory)
+                if remove_managed_skill(target.name, directory):
+                    changed.append(target.name)
+    return changed
 
 
-def claude_skill_links(config: Config) -> None:
+def claude_skill_links(config: Config) -> bool:
     """Mirror the shared skill tree into Claude's own skills directory.
 
     Claude reads ``~/.claude/skills`` while Codex reads ``~/.agents/skills``
@@ -824,8 +781,10 @@ def claude_skill_links(config: Config) -> None:
     left alone with a warning: it is the user's, and a shared skill is not
     worth overwriting a real directory for. Turning the switch off removes
     only the links agent-box created, leaving anything else untouched.
+    Returns whether any link was added or removed.
     """
     source, target_root = AGENT_SKILLS_DIR, CLAUDE_HOME / "skills"
+    changed = False
 
     def points_into_tree(link: Path) -> bool:
         return link.is_symlink() and os.readlink(link).startswith(str(source) + os.sep)
@@ -835,9 +794,10 @@ def claude_skill_links(config: Config) -> None:
             for link in target_root.iterdir():
                 if points_into_tree(link):
                     link.unlink(missing_ok=True)
-        return
+                    changed = True
+        return changed
     if not source.is_dir():
-        return
+        return changed
     target_root.mkdir(parents=True, exist_ok=True)
     for skill in source.iterdir():
         if not (skill / "SKILL.md").is_file():
@@ -854,9 +814,12 @@ def claude_skill_links(config: Config) -> None:
             warn(f"Claude skill '{skill.name}' already exists; keeping {target}")
         else:
             target.symlink_to(skill)
+            changed = True
     for link in target_root.iterdir():
         if points_into_tree(link) and not link.exists():
             link.unlink(missing_ok=True)
+            changed = True
+    return changed
 
 
 def seed_state_dir(target: Path, *sources: Path, exclude: tuple[Path, ...] = ()) -> None:
@@ -1119,9 +1082,16 @@ def prepare_container_lifetime_state(
         runtime_state.gh,
         *((HOST_HOME / ".config/gh",) if config.credentials.github.config else ()),
     )
+    source, rendered = None, None
     if config.credentials.gitlab.config:
         source = glab_config_dir()
-        rendered = glab_config.snapshot_config(source / "config.yml")
+        try:
+            rendered = glab_config.snapshot_config(source / "config.yml")
+        except AgentBoxError as exc:
+            # A locked keyring or an unreadable file costs the box its glab login, not its launch.
+            warn(f"{exc}; glab configuration not forwarded to this box")
+            source = None
+    if source:
         # The original may contain rotating OAuth refresh tokens. Never publish
         # that file even briefly; only the access-token snapshot reaches the mount.
         seed_state_dir(runtime_state.glab, source, exclude=(source / "config.yml",))
@@ -1431,10 +1401,14 @@ def launch_config(options=None, *, box_policy=None):
     """Saved settings, then the project and its owner's choices, then this launch's flags."""
     from . import launch_options, personal_config
     options = options or launch_options.LaunchOptions()
+    session = bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
+    if session and options.overrides.get("notify"):
+        # Ignored entirely, so it cannot lift a project's silence for the sessions below this one.
+        options = replace(options, overrides={k: v for k, v in options.overrides.items() if k != "notify"})
     base = runtime_config_base()
     overrides = {**getattr(base, "_launch", {}), **options.overrides}
     config = effective_config(base)
-    if os.environ.get("AGENT_BOX_RUNTIME_CONFIG") and not inside_box():
+    if session and not inside_box():
         # The snapshot omits host settings, but this launch still runs on the owner's desktop.
         config.host.personal_browser = personal_config.saved_browser()
     if "notify" in options.overrides:
@@ -1464,11 +1438,7 @@ def launch_config(options=None, *, box_policy=None):
         launch_options.apply(config._project_base, {"workflow": overrides["workflow"]})
     if "tracker" in options.overrides:
         launch_options.bind_tracker_account(config, overrides["tracker"])
-    if options.overrides.get("notify"):
-        if os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
-            raise AgentBoxError("--notify applies to launches from the host; a session cannot turn notifications on")
-        if not config.host.notifications.usable:
-            raise AgentBoxError("--notify needs Telegram notifications enabled and set up in agent-box config")
+    if options.overrides.get("notify") and config.host.notifications.usable:
         # Clear inherited suppression in the same environment used by hooks,
         # panes and observers. Keep an explicit --env opt-out on this launch.
         off = notify_module.NOTIFY_OFF_ENV
@@ -2369,7 +2339,7 @@ def prepare_k3s(config: Config, workspace: Workspace, runtime_state: WorkspaceRu
             # Only the creation path calls this: a box found now won the
             # race and owns its cluster policy, even when its hash matches.
             if not workspace_box_recreatable(box):
-                raise WorkspaceAppeared("a workspace box appeared while this launch was starting; run the command again")
+                raise LaunchRaced("a workspace box appeared while this launch was starting")
             # Recreation will reject unreadable policy. Do so before touching
             # the sidecar and repeat under the later box creation lock.
             last_box_config(runtime_state, config, require_readable=True)
@@ -2513,13 +2483,12 @@ def confirm_k3s(spec: WorkspaceContainerSpec) -> None:
     if not config.box.k3s.enabled:
         return
     if spec.cluster_start and not spec.cluster_start.still_pending(spec.workspace_id):
-        raise AgentBoxError("another launch took over the k3s cluster; run the command again")
+        raise LaunchRaced("another launch took over the k3s cluster")
     running = k3s.matches_running(spec.workspace_id, config.box.k3s, k3s_state_dir(spec.runtime_state),
                                   Path(spec.workspace_path), spec.cluster_start)
     expected = network_arguments(config, int(k3s.api_port(spec.workspace_id))) if running else []
     if not running or any(arg not in spec.create_argv for arg in expected):
-        raise AgentBoxError("the k3s cluster was stopped or recreated while this launch was starting; "
-                            "run the command again")
+        raise LaunchRaced("the k3s cluster was stopped or recreated while this launch was starting")
     k3s.confirm_retention(spec.workspace_id, config.box.k3s)
 
 
@@ -3148,8 +3117,15 @@ def workspace_box_recreatable(box):
 def require_workspace_launchable(box):
     if not workspace_box_recreatable(box):
         state = box.get("State", {}).get("Status")
-        if state != "running":
-            raise AgentBoxError(f"workspace box is {state or 'in an unknown state'}; resume it or wait before retrying")
+        if state == "running":
+            return
+        # A box being torn down is gone a moment later.
+        if state in {"stopping", "removing"}:
+            raise LaunchRaced(f"workspace box is {state}")
+        # Pausing is someone's deliberate act: unpausing would resume their sessions.
+        if state == "paused":
+            raise AgentBoxError(f"workspace box is paused; run 'podman unpause {box.get('Name', 'NAME')}' and retry")
+        raise AgentBoxError(f"workspace box is {state or 'in an unknown state'}; resume it or wait before retrying")
 
 
 def workspace_box_policy(spec: WorkspaceContainerSpec) -> dict:
@@ -3246,9 +3222,15 @@ def existing_workspace_spec(workspace: Workspace, options: LaunchOptions, packag
             desired = networking.identity(desired_network)
             running = networking.identity(shared.box.network)
             authorized = networking.identity(authorized_network)
-            if shared.box.k3s.enabled and sorted(networking.ports(saved.box.k3s.ports)) != sorted(networking.ports(shared.box.k3s.ports)):
-                raise AgentBoxError("requested k3s published ports differ from the running workspace; "
-                                    "end it with agent-box stop and rerun")
+            if shared.box.k3s.enabled:
+                published, wanted = (set(networking.ports(item.box.k3s.ports)) for item in (shared, saved))
+                # Like box ports: only access the settings no longer allow stops the join.
+                if any(not ipaddress.ip_address(port.address).is_loopback for port in published - wanted):
+                    raise AgentBoxError("the running workspace publishes k3s ports the settings no longer allow; "
+                                        "end it with agent-box stop and rerun")
+                if published != wanted:
+                    warn("the running workspace keeps its k3s published ports; "
+                         "agent-box stop applies the saved ones on the next launch")
         except ValueError as exc:
             raise AgentBoxError(f"invalid workspace network policy: {exc}") from None
         if options.network is None and running[0] == "host" and authorized[0] != "host":
@@ -3469,7 +3451,7 @@ def _container_mounts_match(container: dict, spec: WorkspaceContainerSpec) -> bo
 def _confirm_creation_policy(container: dict, spec: WorkspaceContainerSpec) -> None:
     """Equal mounts cannot authorize refreshing another launch's credential selection."""
     if container.get("Config", {}).get("Labels", {}).get(WORKSPACE_CONTAINER_POLICY_LABEL) != spec.policy_id:
-        raise WorkspaceAppeared("a workspace box appeared while this launch was starting; run the command again")
+        raise LaunchRaced("a workspace box appeared while this launch was starting")
 
 
 def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
@@ -3485,7 +3467,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         if (current is None or current.get("Id") != spec.admitted_id
                 or current.get("State", {}).get("Status") != "running"
                 or not _container_belongs_to_workspace(current, spec.workspace_id)):
-            raise AgentBoxError("the workspace box ended or changed while this launch was starting; run the command again")
+            raise LaunchRaced("the workspace box ended or changed while this launch was starting")
         return
     previous = None
     if current is None or current.get("State", {}).get("Status") != "running":
@@ -3505,7 +3487,8 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
         elif not _container_matches(current, spec):
             state = str(current.get("State", {}).get("Status", "unknown"))
             if state == "running":
-                raise AgentBoxError(
+                # The lookup saw no running box: a fresh attempt joins this one or names the conflict.
+                raise LaunchRaced(
                     "workspace container is already running with incompatible container-level configuration"
                 )
             remove_workspace_container_then_confirm_absent(spec.name)
@@ -3515,7 +3498,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             # Omitting --mount means join an existing box, even if it was
             # originally created with extra paths. Explicit mounts are exact.
             if state == "running" and spec.mounts_explicit:
-                raise AgentBoxError("workspace container is already running with different mount configuration")
+                raise LaunchRaced("workspace container is already running with different mount configuration")
             if state == "running":
                 _confirm_creation_policy(current, spec)
                 return
@@ -3573,7 +3556,7 @@ def ensure_workspace_container(spec: WorkspaceContainerSpec) -> None:
             winner = inspect_workspace_container(spec.name)
             if winner is None or not _container_matches(winner, spec):
                 detail = created.stderr.strip() or "podman could not create workspace container"
-                raise AgentBoxError(detail)
+                raise (AgentBoxError if winner is None else LaunchRaced)(detail)
             _confirm_creation_policy(winner, spec)
             running = winner.get("State", {}).get("Status") == "running"
             if running or spec.check_mcode or spec.check_agy:
@@ -4009,21 +3992,23 @@ def _wait_for_exiting_keeper(name: str, current: dict) -> dict | None:
     keeper = container_has_keeper(name)
     if keeper is True:
         return current
-    if keeper is None:
-        raise AgentBoxError("could not determine workspace keeper state")
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         time.sleep(0.02)
         current = inspect_workspace_container(name)
         if current is None or current.get("State", {}).get("Status") != "running":
             return current
-        if container_has_keeper(name) is True:
+        # ``podman top`` also fails on a box that exits between the two questions.
+        keeper = container_has_keeper(name)
+        if keeper is True:
             return current
+    if keeper is None:
+        raise AgentBoxError("could not determine workspace keeper state")
     # Never admit an exec to a box whose keeper has already gone away.  Podman
     # normally removes this state immediately; if it does not, failing is safer
     # than allowing a side-effecting provider command to start in a box that is
     # in the middle of disappearing.
-    raise AgentBoxError("workspace container is shutting down; retry the command")
+    raise LaunchRaced("workspace container is shutting down")
 
 
 def container_has_workloads(name: str) -> bool | None:
@@ -4045,6 +4030,11 @@ def cleanup_workspace_container_if_idle(name: str, runtime_state: WorkspaceRunti
         stop_workspace_browser(runtime_state.root.name)
     retire_workspace_launch_files(runtime_state)
     return True
+
+
+def warn_links(exc) -> None:
+    """Link forwarding is a convenience: without its broker a box still starts and shows each URL."""
+    warn(f"host link forwarding is unavailable: {exc}; links opened in the box are only displayed")
 
 
 def launch_in_workspace_container(
@@ -4125,30 +4115,28 @@ def launch_in_workspace_container(
                 admitted = inspect_workspace_container(spec.name)
                 require_workspace_launchable(admitted)
                 if workspace_box_recreatable(admitted) or not admitted.get("Id"):
-                    raise AgentBoxError("workspace box disappeared before session access")
+                    raise LaunchRaced("workspace box disappeared before session access")
                 if not _container_belongs_to_workspace(admitted, spec.workspace_id) or (
                         spec.admitted_id and admitted["Id"] != spec.admitted_id):
-                    raise AgentBoxError("workspace box changed before session access")
+                    raise LaunchRaced("workspace box changed before session access")
                 _confirm_creation_policy(admitted, spec)
                 target = admitted["Id"]
                 if spec.freehand_state is True:
                     freehand.verify_container(admitted)
             if spec.admitted_id and spec.creation_config.box.k3s.enabled:
                 if joined_cluster_endpoint(spec.workspace_id) != spec.joined_cluster:
-                    raise AgentBoxError("the k3s sidecar changed during workspace join; stop the box and relaunch")
+                    raise LaunchRaced("the k3s sidecar changed during workspace join")
             if not spec.admitted_id or spec.creation_config.box.k3s.enabled:
                 host_k3s.record_box(spec.creation_config, spec.runtime_state.root)
-            if spec.admitted_id and spec.creation_config.box.links.enabled:
+            if spec.creation_config.box.links.enabled:
                 try:
-                    links.reattach(spec.runtime_state.root.name, spec.name)
+                    if spec.admitted_id:
+                        links.reattach(spec.runtime_state.root.name, spec.name)
+                    else:
+                        links.ensure(spec.runtime_state.root.name, spec.name, spec.creation_config.box.links,
+                                     host_network=spec.creation_config.box.network.mode == "host")
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    raise AgentBoxError(str(exc)) from exc
-            elif not spec.admitted_id and spec.creation_config.box.links.enabled:
-                try:
-                    links.ensure(spec.runtime_state.root.name, spec.name, spec.creation_config.box.links,
-                                 host_network=spec.creation_config.box.network.mode == "host")
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    raise AgentBoxError(str(exc)) from exc
+                    warn_links(exc)
             # Only now does the box match this launch: a launch refused for
             # mounting differently must not rewrite a running box's logins.
             for problem in [*registries.sync(spec.creation_config, spec.runtime_state.root.name),
@@ -4162,7 +4150,7 @@ def launch_in_workspace_container(
                 require_workspace_launchable(admitted)
                 if (not admitted or not admitted.get("Id") or not _container_belongs_to_workspace(admitted, spec.workspace_id)
                         or spec.admitted_id and admitted["Id"] != spec.admitted_id):
-                    raise AgentBoxError("workspace box changed before notification registration")
+                    raise LaunchRaced("workspace box changed before notification registration")
                 target = admitted["Id"]
                 event_destination = paths.CONTAINER_NOTIFY_EVENTS
                 source = spec.runtime_state.notify_events
@@ -4241,9 +4229,8 @@ def check_codex_remote_notifications(agent, rest, config, env):
     if host_interactive_invocation(agent, rest) and any(
         arg.partition("=")[0] == "--remote" for arg in codex_launch_tokens(rest)
     ):
-        raise AgentBoxError("Codex --remote runs Stop hooks in the existing server's environment. "
-                            "Remove the notification overrides (--notify, --no-notify, or AGENT_BOX_NOTIFY_OFF) "
-                            "or omit --remote.")
+        warn("Codex --remote runs Stop hooks in the existing server's environment; this launch's notification "
+             "choice (--notify, --no-notify or AGENT_BOX_NOTIFY_OFF) does not reach it")
 
 
 def codex_notification_session(config, rest, env, *, granted):
@@ -4645,15 +4632,19 @@ def separate_agent_proxy():
 def runtime_main(args: list[str], script_dir: Path, options: LaunchOptions | None = None,
                  *, api_provider: str = "", before_launch=None) -> None:
     with separate_agent_proxy() as inherited_proxy:
-        try:
-            _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
-                          before_launch=before_launch)
-        except HerdrStateUnavailable as exc:
-            if herdr.recovering():
-                raise
-            warn(f"{exc}; starting an ordinary tmux session")
-            _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
-                          desktop_recovery=False)
+        def attempt():
+            try:
+                _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
+                              before_launch=before_launch)
+            except HerdrStateUnavailable as exc:
+                if herdr.recovering():
+                    raise
+                warn(f"{exc}; starting an ordinary tmux session")
+                _runtime_main(args, script_dir, options, api_provider=api_provider, inherited_proxy=inherited_proxy,
+                              desktop_recovery=False)
+
+        # A lost race is raised before any provider starts, so the launch can simply start over.
+        retried(attempt, LaunchRaced, warn)
 
 
 def freehand_arguments(config, connection, call, rest, cwd, *, container=False):
@@ -4720,7 +4711,8 @@ def _runtime_main(
         if mcode.PROFILE_DIR_ENV in data:
             requested_mcode_profile = paths.mcode_profile_name(Path(data[mcode.PROFILE_DIR_ENV]))
     if options.freehand_state and agent not in {"freehand", "shell"}:
-        raise AgentBoxError("--freehand-state applies only to freehand or shell")
+        warn("--freehand-state ignored: it applies only to freehand or shell")
+        options = replace(options, freehand_state=False)
     freehand_call = freehand.check_command(rest) if agent == "freehand" else None
     requested_freehand = options.freehand_state or bool(freehand_call and not freehand_call.info)
     if requested_freehand and inside_box() and KEEPER_PATH.is_file():
@@ -4890,8 +4882,9 @@ def _runtime_main(
                 mcode_auth_warnings.append(
                     f"MiniMax profile {profile!r} auth directory {auth_path} was not forwarded: {auth_reason}"
                 )
-    for problem in (audio_warnings(config) + nested + k3s_warnings(config) + tool_warnings(config)
-                    + model_warnings(config) + mcode_auth_warnings):
+    session = bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
+    for problem in (ineffective(config, options.overrides, session=session) + audio_warnings(config) + nested
+                    + k3s_warnings(config) + tool_warnings(config) + model_warnings(config) + mcode_auth_warnings):
         warn(problem)
 
     desktop_created = desktop_launch(config, agent, rest) if desktop_recovery else None
@@ -5288,6 +5281,11 @@ def choose_session(sessions: list[str], wanted: str | None, *, location: str = "
 def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=True, container_id=None,
                 recovery_scope=None) -> int:
     """``agent-box attach [session]``: take back a session from a dead terminal."""
+    return retried(lambda: _attach(args, workspace_root, observe_desktop, container_id, recovery_scope),
+                   LaunchRaced, warn)
+
+
+def _attach(args, workspace_root, observe_desktop, container_id, recovery_scope) -> int:
     if len(args) > 1:
         raise AgentBoxError("usage: agent-box attach [session]")
     host_podman.require()
@@ -5313,7 +5311,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             current = inspect_workspace_container(workspace_name)
             require_workspace_launchable(current)
             if workspace_box_recreatable(current) or current.get("Id") != name:
-                raise AgentBoxError("workspace box changed before attachment")
+                raise LaunchRaced("workspace box changed before attachment")
             require_workspace_state(current)
             protect_container_mounts(current)
             available = tmux_sessions(name, desktop=desktop_session(args[0])) if args else tmux_sessions(name, on_partial=warn)
@@ -5334,7 +5332,7 @@ def attach_main(args: list[str], workspace_root: str = "", *, observe_desktop=Tr
             try:
                 links.reattach(workspace_runtime_state(workspace).root.name, workspace_name)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                raise AgentBoxError(str(exc)) from exc
+                warn_links(exc)
             # The box is holding a live tmux server, so unlike a first launch
             # there is no idle window here for the keeper to shut down.
             argv = exec_argv(name, workspace, command, [])
@@ -5442,7 +5440,11 @@ def stop_main(args: list[str], workspace_root: str = "") -> int:
             browser_errors.append(str(exc))
         for error in dict.fromkeys(browser_errors):
             warn(f"workspace browser cleanup failed: {error}. Retry agent-box stop")
-        links.stop(runtime_state.root.name)
+        try:
+            links.stop(runtime_state.root.name)
+        except (OSError, ValueError) as exc:
+            # The broker watches its box and ends itself; cluster and data cleanup must still run.
+            warn(str(exc))
         if foreign_recovery:
             raise AgentBoxError(f"Stopped the selected profile. {remaining_recovery}. "
                                 "Then retry this stop to finish shared resource cleanup")
@@ -5884,6 +5886,10 @@ def _allow_host_apply(saved_host=False):
     return not inside_box() and (saved_host or not os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
 
 
+#: Shorter than a launch's pauses: an editor's save takes a moment.
+APPLY_RACE_DELAYS = (0.2, 1.0)
+
+
 def apply_config(config: Config, **options) -> list[str]:
     """Make the host match the configuration; see :func:`_apply_config`.
 
@@ -5892,7 +5898,12 @@ def apply_config(config: Config, **options) -> list[str]:
     """
     grant_report: list[str] = []
     try:
-        return _apply_config(config, grant_report, **options)
+        # A CLI saving its own settings meanwhile is routine, and every step here can be repeated.
+        # Native profile errors include edits only the owner can resolve, and are deferred anyway.
+        # A MiniMax registration rolls itself back and leaves the next step to its observer.
+        delays = () if options.get("mcode_session") is not None else APPLY_RACE_DELAYS
+        return retried(lambda: _apply_config(config, grant_report, **options), SharedFileConflict, warn,
+                       delays=delays, lasting=ProfileRefreshError)
     except AgentBoxError as exc:
         message = str(exc)
         if missing := [line for line in grant_report if line not in message]:
@@ -5996,7 +6007,7 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
     profiles = {}
     saved = getattr(config, "_project_base", config)
     include_freehand = False
-    freehand_error = None
+    freehand_error = codex_error = None
     if not session:
         if not inside_box():
             # Freehand has one shared profile, so a host session can apply
@@ -6006,10 +6017,14 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
                 _delegation_grants(saved.workflow.delegation_grant, grant_report, include_freehand=include_freehand)
             except FreehandRefreshError as exc:
                 freehand_error = exc
-            report.extend(grant_report)
+            # A retried apply collects into the same list; say each grant warning once.
+            report.extend(dict.fromkeys(grant_report))
         NOTIFY_CREDENTIALS.unlink(missing_ok=True)
         from . import codex_settings
-        report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
+        try:
+            report.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
+        except CodexRefreshError as exc:
+            codex_error = exc
         if config.agents.codex.remote_control:
             from . import remote_control
             report.extend(remote_control.reconcile_native_daemon(CODEX_HOME))
@@ -6025,19 +6040,15 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
         shared, problems = enabled_anywhere(saved)
         report.extend(problems)
         retire = not problems
-    wanted = managed_skills(shared)
     # A session, or a host with an unreadable file, cannot say that no other project needs a skill or profile.
     # Except for the tool skills the owner turned off: no project's settings can turn them back on.
     removable = retire or (TOOL_SKILLS if not session and not saved.host.tool_skills else ())
-    sync_managed_skills(shared, remove=removable)
-    report.append(
-        f"skills installed in {AGENT_SKILLS_DIR}: {', '.join(sorted(wanted))}")
+    if changed := sync_managed_skills(shared, remove=removable):
+        report.append(f"skills updated in {AGENT_SKILLS_DIR}: {', '.join(changed)}")
 
     if not session:
-        claude_skill_links(config)
-        report.append(
-            f"shared skills linked into {CLAUDE_HOME / 'skills'}: "
-            f"{'yes' if config.host.claude_skill_links else 'no'}")
+        if claude_skill_links(config):
+            report.append(f"shared skill links updated in {CLAUDE_HOME / 'skills'}")
 
         if apply_host:
             profiles = agy_box_apply_targets(agy_errors)
@@ -6061,14 +6072,17 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
         except FreehandRefreshError as exc:
             freehand_error = exc
     from . import agent_profiles
+    deferred = [error for error in (codex_error, freehand_error) if error is not None]
     try:
         report.extend(agent_profiles.sync(shared, CODEX_HOME, CLAUDE_HOME, retire=retire))
     except ProfileRefreshError as exc:
-        if freehand_error is None:
+        if not deferred:
             raise
-        raise ProfileRefreshError(f"{exc}\n{freehand_error.pending}") from exc
-    if freehand_error is not None:
-        raise freehand_error
+        raise ProfileRefreshError("\n".join([str(exc), *(error.pending for error in deferred)])) from exc
+    if len(deferred) > 1:
+        raise CodexRefreshError("\n".join([str(codex_error), freehand_error.pending]))
+    if deferred:
+        raise deferred[0]
     check_agy_errors()
     for root, profile in profiles.items():
         if profile is not None:
@@ -6080,6 +6094,14 @@ def _apply_config(config: Config, grant_report: list[str], *, session=False, sav
                 break
     check_agy_errors()
     return report
+
+
+def _file_bytes(path: Path) -> bytes | None:
+    """For telling a change from a no-op: None when there is nothing readable."""
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
 
 
 def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=False, saved_host=False, agy_errors=None,
@@ -6112,6 +6134,7 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                     claude_settings.reconcile_hook_entries(settings, {}, [], shared=True, herdr_desktop=enabled, report=report)
             else:
                 statusline = claude_settings.statusline_intent(config.agents.claude.statusline.enabled)
+                before = _file_bytes(settings)
                 claude_settings.reconcile_claude_settings(
                     settings, notifications=config.host.notifications.enabled, statusline=statusline,
                     telegram_control=bool(config.host.notifications.control_user),
@@ -6127,8 +6150,11 @@ def apply_desktop_settings(config, *, first_use=False, app_dir=None, hooks_only=
                 raise AgentBoxError(f"Herdr Desktop: preserved {settings} ({exc})") from exc
         else:
             if not (first_use or hooks_only):
-                report.append(f"reconciled {settings}"
-                              + ("" if statusline is not None else " (status line left untouched)"))
+                if _file_bytes(settings) != before:
+                    report.append(f"reconciled {settings}"
+                                  + ("" if statusline is not None else " (status line left untouched)"))
+                elif statusline is None:
+                    report.append(f"status line left untouched in {settings}")
         if manage:
             agy_mount_errors = []
             if _allow_host_apply(saved_host):
@@ -6417,7 +6443,10 @@ def _uninstall(purge: bool, assume_yes: bool, done: list[str]) -> int:
     profile_errors.extend(mcode_bridge.cleanup_profiles(STATE_ROOT, preserved=done))
     profile_errors.extend(agy_bridge.cleanup(paths.CONTAINER_AGY_ROOT, report=done))
     profile_errors.extend(agy_bridge.cleanup_workspace_states(STATE_ROOT, report=done))
-    done.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
+    try:
+        done.extend(codex_settings.retire_notify(CODEX_HOME / "config.toml"))
+    except CodexRefreshError as exc:
+        profile_errors.append(str(exc))
 
     disabled = Config()
     if include_freehand:
@@ -6570,8 +6599,10 @@ def host_launch_environment():
 def host_main(agent: str | None, rest: list[str], options: LaunchOptions | None = None,
               *, api_provider: str = "", before_launch=None) -> int:
     with separate_agent_proxy() as inherited_proxy, host_launch_environment() as env:
-        return _host_main(agent, rest, options, api_provider=api_provider, inherited_proxy=inherited_proxy, env=env,
-                          before_launch=before_launch)
+        # Each attempt writes into its own copy of the launch environment.
+        return retried(lambda: _host_main(agent, rest, options, api_provider=api_provider,
+                                          inherited_proxy=inherited_proxy, env=dict(env), before_launch=before_launch),
+                       LaunchRaced, warn)
 
 
 def _host_main(
@@ -6588,7 +6619,8 @@ def _host_main(
     workspace = resolved_workspace(options.workspace)
     config = launch_config(options)
     from .external_config import model_warnings
-    for problem in model_warnings(config):
+    session = bool(os.environ.get("AGENT_BOX_RUNTIME_CONFIG"))
+    for problem in ineffective(config, options.overrides, session=session) + model_warnings(config):
         warn(problem)
     agent = agent or config.agents.default
     check_codex_remote_notifications(agent, rest, config, env)
@@ -6608,8 +6640,11 @@ def _host_main(
             host_k3s.apply(config, options, {"k3s": policy})
         elif "k3s" in options.overrides:
             raise AgentBoxError("cannot verify the explicit k3s choice without the workspace policy; relaunch the box")
-    elif nested and options.overrides.get("k3s", config.box.k3s.enabled):
-        raise AgentBoxError("k3s requires the Podman host or a managed workspace. Use --no-k3s in this container")
+    elif nested and options.overrides.get("k3s"):
+        raise AgentBoxError("k3s requires the Podman host or a managed workspace. Drop --k3s in this container")
+    elif nested and "k3s" not in options.overrides and config.box.k3s.enabled:
+        warn("k3s requires the Podman host or a managed workspace; starting without it in this container")
+        config.box.k3s.enabled = False
     if bundled_mcode:
         mcode.check_bundled_command(rest)
         mcode.check_image()

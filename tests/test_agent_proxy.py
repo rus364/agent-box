@@ -470,8 +470,7 @@ class AgentProxyTests(IsolatedRuntimeTest):
         self.assertEqual(len(set(retired)), 2)
 
     def test_workspace_admission_failure_never_publishes_pane_credentials(self):
-        """A failed broker reattach leaves the running box without a new secret file."""
-        self.config.box.links.enabled = True
+        """A failed admission step leaves the running box without a new secret file."""
         spec = mock.Mock(admitted_id='running', creation_config=self.config, setup_agy=False, requires_agy_profile=False)
         spec.name = 'box'
         spec.runtime_state.root = self.root
@@ -480,18 +479,18 @@ class AgentProxyTests(IsolatedRuntimeTest):
 
         def busy(*args):
             self.assertFalse(path.exists())
-            raise OSError('broker busy')
+            raise OSError('sync failed')
 
         with (mock.patch.object(runtime, 'workspace_transition_lock', return_value=nullcontext()),
               mock.patch.object(runtime.host_k3s, 'verify'),
               mock.patch.object(runtime.host_k3s, 'record_box'),
               mock.patch.object(runtime, 'ensure_workspace_container'),
-              mock.patch.object(runtime.links, 'reattach', side_effect=busy),
+              mock.patch.object(runtime.registries, 'sync', side_effect=busy),
               mock.patch.object(runtime, 'cleanup_workspace_container_if_idle', return_value=False),
               mock.patch.object(runtime, 'release_k3s'),
               mock.patch.object(runtime, 'release_nested_podman'),
               mock.patch.object(runtime.subprocess, 'Popen') as spawn,
-              self.assertRaisesRegex(AgentBoxError, 'broker busy')):
+              self.assertRaisesRegex(OSError, 'sync failed')):
             runtime.launch_in_workspace_container(spec, self.workspace, ['tmux'], [],
                                                   pane_env=(path, session, self.proxy.environment()))
         spawn.assert_not_called()

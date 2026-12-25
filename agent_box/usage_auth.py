@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .atomicio import atomic_write_json, read_json
-from .errors import AgentBoxError
+from .errors import AgentBoxError, retried
 
 CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -40,18 +40,22 @@ def expired(oauth: dict) -> bool:
     return type(expiry) in (int, float) and math.isfinite(expiry) and expiry <= time.time() * 1000
 
 
+class CredentialsBusy(AgentBoxError):
+    """Another process holds a Claude credential lock."""
+
+
 @contextmanager
 def credential_lock(path: Path, lifetime: float):
     """Use Claude's mkdir locks; never steal a lock from a running CLI.
 
     Claude Code 2.1.267 uses .oauth_refresh.lock (60s stale) and
-    .storage-write.lock (15s stale). Fail on contention instead of polling;
+    .storage-write.lock (15s stale). The caller retries contention a few times;
     check ownership and the lease before persisting or removing a directory.
     """
     try:
         path.mkdir(mode=0o700)
     except FileExistsError:
-        raise AgentBoxError("Claude credentials busy; another process may be updating them") from None
+        raise CredentialsBusy("Claude credentials busy; another process may be updating them") from None
     identity = path.stat()
     started = time.monotonic()
 
@@ -74,6 +78,15 @@ def credential_lock(path: Path, lifetime: float):
 
 
 def refresh(path: Path, previous: dict, request, *, force: bool = False) -> dict:
+    """Renew the OAuth entry, waiting briefly for a CLI that is renewing it now.
+
+    Only a lock found taken is retried: nothing has been requested yet, and
+    the next attempt returns the token the other process saved.
+    """
+    return retried(lambda: _refresh(path, previous, request, force), CredentialsBusy)
+
+
+def _refresh(path: Path, previous: dict, request, force: bool) -> dict:
     """Re-read under Claude's locks and replace only the unchanged OAuth entry."""
     try:
         if path.is_symlink():

@@ -237,6 +237,30 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(AgentBoxError, "expected host"):
                 runtime.existing_workspace_spec(self.workspace, LaunchOptions(network="host"))
 
+    def test_changed_k3s_ports_join_the_running_box_unless_it_exposes_more(self):
+        """A saved port edit can wait for the next box; an exposure the owner withdrew cannot be joined."""
+        for published, refused in (("8080:80", False), ("0.0.0.0:8080:80", True)):
+            config = runtime.Config()
+            config.box.k3s.enabled = True
+            config.box.k3s.ports = [published]
+            with self.subTest(published=published), \
+                 mock.patch.object(runtime.k3s, "api_port", return_value=41234):
+                container, _ = self._live_box(config)
+                saved = runtime.Config()
+                saved.box.k3s.enabled = True
+                with mock.patch.object(runtime, "inspect_workspace_container", return_value=container), \
+                     mock.patch.object(runtime, "runtime_config_base", return_value=saved), \
+                     mock.patch.object(project_config, "load", return_value={}), \
+                     mock.patch.object(runtime, "joined_cluster_endpoint", return_value=None), \
+                     mock.patch.object(runtime.networking, "inspection_problem", return_value=None), \
+                     mock.patch.object(runtime, "warn") as warn:
+                    if refused:
+                        with self.assertRaisesRegex(AgentBoxError, "no longer allow"):
+                            runtime.existing_workspace_spec(self.workspace, LaunchOptions())
+                    else:
+                        self.assertIsNotNone(runtime.existing_workspace_spec(self.workspace, LaunchOptions()))
+                        self.assertIn("keeps its k3s published ports", warn.call_args.args[0])
+
     def test_join_refuses_unrequested_lan_publications_and_host_forwards(self):
         """Only an omitted loopback publication can be inherited without fresh authorization."""
         for setting, mapping, flag in (("ports", "0.0.0.0:8080:80", "--publish"),
@@ -489,7 +513,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
                  mock.patch.object(runtime, "inspect_workspace_container", return_value=replacement), \
                  mock.patch.object(runtime.registries, "sync") as sync, \
                  mock.patch.object(runtime.subprocess, "Popen") as process, \
-                 self.assertRaisesRegex(AgentBoxError, "ended or changed.*again"):
+                 self.assertRaisesRegex(runtime.LaunchRaced, "ended or changed"):
                 runtime.launch_in_workspace_container(spec, self.workspace, ["bash"], [])
             sync.assert_not_called()
             process.assert_not_called()
@@ -515,7 +539,7 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
              mock.patch.object(runtime, "container_has_workloads", return_value=True), \
              mock.patch.object(runtime, "cleanup_workspace_container_if_idle"), \
              mock.patch.object(runtime, "release_k3s"), \
-             self.assertRaisesRegex(AgentBoxError, "appeared.*again"):
+             self.assertRaisesRegex(runtime.LaunchRaced, "appeared"):
             runtime.launch_in_workspace_container(spec, self.workspace, ["bash"], [])
         registry.assert_not_called()
         kube.assert_not_called()
@@ -798,6 +822,18 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
         self.assertFalse((state.git / "old-box").exists())
         self.assertFalse((state.gh / "old-box").exists())
         self.assertFalse((state.glab / "old-box").exists())
+
+    def test_uncopyable_glab_login_is_left_out_of_the_box(self):
+        """A locked keyring must cost the glab login only, and never publish the raw file."""
+        config = runtime.Config()
+        config.credentials.gitlab.config = True
+        state = self.spec.runtime_state
+        with mock.patch.object(runtime.glab_config, "snapshot_config",
+                               side_effect=runtime.AgentBoxError("keyring is locked")), \
+             mock.patch.object(runtime, "warn") as warn:
+            runtime.prepare_container_lifetime_state(config, runtime_state=state)
+        self.assertEqual(list(state.glab.iterdir()), [])
+        self.assertIn("glab configuration not forwarded", warn.call_args.args[0])
 
     def test_running_workspace_is_reused_without_create_or_start(self):
         with mock.patch.object(runtime, "inspect_workspace_container", return_value=self._container()), \
@@ -1179,6 +1215,35 @@ class WorkspaceContainerLifecycleTests(unittest.TestCase):
             self.assertEqual(runtime.launch_in_workspace_container(self.spec, self.workspace, ["bash"], []), 0)
         self.assertEqual(workloads.call_count, 2)
         popen.assert_called_once()
+
+    def test_missing_link_broker_does_not_stop_the_launch(self):
+        """Link forwarding is a convenience; the box and its agent are not."""
+        self.spec.creation_config.box.links.enabled = True
+        process = mock.Mock()
+        process.poll.side_effect = [None, None]
+        process.wait.return_value = 0
+        with mock.patch.object(runtime, "workspace_transition_lock", side_effect=lambda _workspace: nullcontext()), \
+             mock.patch.object(runtime, "ensure_workspace_container"), \
+             mock.patch.object(runtime.subprocess, "Popen", return_value=process), \
+             mock.patch.object(runtime, "container_has_workloads", side_effect=[False, True]), \
+             mock.patch.object(runtime.links, "ensure", side_effect=OSError("port in use")), \
+             mock.patch.object(runtime, "warn") as warn, \
+             mock.patch.object(runtime, "cleanup_workspace_container_if_idle"):
+            self.assertEqual(runtime.launch_in_workspace_container(self.spec, self.workspace, ["bash"], []), 0)
+        self.assertTrue(any("link forwarding is unavailable" in str(call) for call in warn.call_args_list))
+
+    def test_a_lost_launch_race_starts_over_and_reports_a_persistent_one(self):
+        """The user would only run the same command again, but a race that never clears must surface."""
+        lost = runtime.LaunchRaced("a workspace box appeared")
+        for outcomes, calls in (([lost, None], 2), ([lost] * 3, 3)):
+            with (self.subTest(calls=calls), mock.patch.object(runtime, "warn"), mock.patch("time.sleep"),
+                  mock.patch.object(runtime, "_runtime_main", side_effect=outcomes) as launch):
+                if calls == 3:
+                    with self.assertRaisesRegex(AgentBoxError, "a workspace box appeared"):
+                        runtime.runtime_main([], self.script_dir)
+                else:
+                    runtime.runtime_main([], self.script_dir)
+                self.assertEqual(launch.call_count, calls)
 
     def test_exec_rc_125_is_not_retried_after_admission(self):
         process = mock.Mock()

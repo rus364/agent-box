@@ -238,11 +238,6 @@ def auth_unmounted(profile="default", mountinfo=Path("/proc/self/mountinfo")):
     return str(home) in mounted and str(home / "auth") not in mounted
 
 
-def profiles_mounted():
-    """Linux bind mounts may share the parent filesystem's device number."""
-    return profile_mounted("default")
-
-
 def forwarded_profiles(extra_profiles=()):
     """Return the default profile, every existing named native MiniMax profile, and any requested ones."""
     from . import paths

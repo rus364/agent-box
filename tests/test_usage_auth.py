@@ -261,6 +261,17 @@ class UsageAuthTests(unittest.TestCase):
         http.assert_not_called()
         self.assertTrue(path.is_dir())
 
+    def test_a_briefly_held_refresh_lock_is_waited_for(self):
+        """A sibling renewal takes moments; failing on it would show a stale quota for no reason."""
+        self.expire()
+        path = self.root / '.oauth_refresh.lock'
+        path.mkdir()
+        with mock.patch('time.sleep', side_effect=lambda _: path.rmdir()), \
+             mock.patch.object(usage, 'refresh_request', return_value=self.renewal) as request:
+            renewed = usage_auth.refresh(self.auth, self.oauth, usage.refresh_request)
+        self.assertEqual(renewed['accessToken'], self.renewal['access_token'])
+        request.assert_called_once()
+
     def test_contended_storage_lock_never_overwrites_credentials(self):
         """Do not rotate a token when its replacement cannot be saved under the write lock."""
         self.expire()

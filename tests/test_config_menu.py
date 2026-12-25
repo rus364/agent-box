@@ -731,6 +731,14 @@ class ConfigMenuTests(unittest.TestCase):
         self.assertEqual(standalone.config.usage["order"], ["mcode", "claude", "group:Team", command, "agy"])
         self.assertEqual(standalone.config.usage["commands"], moved.config.usage["commands"])
 
+        # A grouped script switched to multiple values leaves its group by itself and says so.
+        rotating, screen = self.edit(moved.config, [
+            *enter, *pick(2), *pick(0), *pick(5), curses.KEY_DOWN, "\n", "\x1b", "\x1b", *save,
+        ])
+        self.assertIn("Left group Team", "\n".join(screen.drawn))
+        self.assertEqual(rotating.config.usage["groups"], {"Team": ["codex", "agy-third-party"]})
+        self.assertEqual(rotating.config.usage["commands"][command]["output"], "multi")
+
         dissolve = [*enter, *pick(2), curses.KEY_END, "\n"]
         kept, screen = self.edit(moved.config, [*dissolve, "\n", "\x1b", *save])
         self.assertIn("Dissolve Team?", "\n".join(screen.drawn))

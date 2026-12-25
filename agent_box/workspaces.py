@@ -199,7 +199,10 @@ def remove(item: Entry, podman: bool = True, *, only_vanished: bool = False) -> 
             runtime.stop_host_sessions(sessions, previously_stopped=stopped)
             if not shutil.which("tmux"):
                 left.append(f"{sessions} (its host sessions may still run: tmux not found to stop them)")
-        links.stop(item.id)
+        try:
+            links.stop(item.id)
+        except (OSError, ValueError) as exc:
+            runtime.warn(str(exc))  # The broker ends itself once its box is gone.
         if podman:
             k3s.remove(item.id, root / "k3s", data=True)
             runtime.remove_nested_podman_volume(item.id)
@@ -280,7 +283,15 @@ def main(args: list[str]) -> int:
         return 1
     status = 0
     for item in chosen:
-        left = remove(item, podman, only_vanished=command == "prune")
+        try:
+            left = remove(item, podman, only_vanished=command == "prune")
+        except AgentBoxError as exc:
+            # One workspace in use must not keep the others from being removed.
+            if len(chosen) == 1:
+                raise
+            status = 1
+            print(f"agent-box: kept workspace {item.id}: {exc}", file=sys.stderr)
+            continue
         if left is None:
             print(f"agent-box: kept workspace {item.id}: {item.path} exists again", file=sys.stderr)
         elif left:

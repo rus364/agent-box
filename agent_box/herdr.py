@@ -22,7 +22,7 @@ import unicodedata
 from pathlib import Path
 
 from .atomicio import atomic_write_json, parse_shared_json, read_shared_file, write_shared_json
-from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict, WorkspaceAppeared
+from .errors import AgentBoxError, HerdrApplyError, HerdrStateUnavailable, SharedFileConflict
 from . import agy, mcode, paths
 from .mounts import shielded_read_only
 from .sessions import DESKTOP_RECOVERY_AGENTS, SESSION_MARKERS, desktop_session, discard_status, exit_status, recorder_active, request_pane_stop
@@ -1782,12 +1782,12 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
         container = admitted.get("Id")
         if not container:
             raise AgentBoxError("Herdr launch: workspace container disappeared")
+        # Desktop restore is optional: the caller starts an ordinary tmux session instead.
         if admitted.get("HostConfig", {}).get("IpcMode") not in {"private", "shareable"}:
-            raise AgentBoxError("Herdr Desktop requires a private container IPC namespace")
+            raise HerdrStateUnavailable("Herdr Desktop requires a private container IPC namespace")
         package = box_runtime_package(admitted)
         if package is None:
-            raise AgentBoxError("Herdr Desktop requires an unchanged, read-only workspace launcher. Remove the "
-                                "conflicting mount or use --no-tmux as the first option and resume manually.")
+            raise HerdrStateUnavailable("Herdr Desktop requires an unchanged, read-only workspace launcher")
     directory = private_root()
     identity = identity_path(agent, key)
     created_identity = created_receipt = False
@@ -2673,9 +2673,6 @@ def _restore_record(key, allow_cold, attachment):
         try:
             if options.host:
                 return runtime.host_main(agent, resume_args, options)
-            try:
-                runtime.runtime_main([agent, *resume_args], paths.PACKAGE_ROOT, options)
-            except WorkspaceAppeared:
-                runtime.runtime_main([agent, *resume_args], paths.PACKAGE_ROOT, options)
+            runtime.runtime_main([agent, *resume_args], paths.PACKAGE_ROOT, options)
         finally:
             _replacing.reset(previous)

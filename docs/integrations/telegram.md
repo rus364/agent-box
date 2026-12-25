@@ -61,9 +61,9 @@ Local launches without confirmed isolation and external API launches can send
 outbound notices only.
 
 When you pass Codex's `--remote` to connect to an existing server, that server
-runs the turn hooks with its own environment. Agent-box rejects the connection
-if you pass `--notify` or opt out of notifications for that launch. To connect,
-clear the launch overrides and manage notifications on the server.
+runs the turn hooks with its own environment. `--notify` and a notification
+opt-out for that launch do not reach it, and agent-box warns about this. Manage
+notifications on the server.
 
 Saving or running `agent-box config apply` registers Claude hooks in
 `~/.claude/settings.json` and Codex hooks in `~/.codex/hooks.json`.

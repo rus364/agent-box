@@ -178,8 +178,10 @@ class SessionPrecedenceTests(IsolatedLaunchTest):
         self.assertEqual((baseline.workflow.review.policy, baseline.workflow.auto_push), ("auto", True))
 
     def test_notify_on_needs_configured_notifications_and_leaves_them_on(self):
-        with self.assertRaisesRegex(AgentBoxError, "--notify needs"):
-            self.launch(Config(), {"notify": True})
+        unusable, _ = self.launch(Config(), {"notify": True})
+        self.assertFalse(unusable.host.notifications.usable)
+        [line] = launch_options.ineffective(unusable, {"notify": True})
+        self.assertIn("set up Telegram notifications", line)
         config = Config()
         config.host.notifications.enabled, config.host.notifications.telegram_token, config.host.notifications.telegram_chat_id = True, "t", "c"
         launched, _ = self.launch(config, {"notify": True})
@@ -239,12 +241,14 @@ class SessionPrecedenceTests(IsolatedLaunchTest):
         self.assertEqual(launched.tracker.provider, "vikunja")
         self.assertEqual(launched.tracker.connection().token, "session-secret")
 
-    def test_notify_inside_a_session_is_refused_for_what_it_is(self):
+    def test_notify_inside_a_session_is_ignored_for_what_it_is(self):
         """A snapshot carries no notification settings, so the host-side reason would be false there."""
         _, snapshot = self.launch(workflow_config(), {})
-        with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}), \
-             self.assertRaisesRegex(AgentBoxError, "a session cannot turn notifications on"):
-            runtime.launch_config(LaunchOptions(overrides={"notify": True}))
+        with patch.dict(os.environ, {"AGENT_BOX_RUNTIME_CONFIG": str(snapshot)}):
+            nested = runtime.launch_config(LaunchOptions(overrides={"notify": True}))
+        self.assertNotIn("notify", nested._launch)
+        [line] = launch_options.ineffective(nested, {"notify": True}, session=True)
+        self.assertIn("a session cannot turn notifications on", line)
 
     def test_config_show_names_the_session_options(self):
         _, snapshot = self.launch(workflow_config(), {"worker": "codex:gpt-5.5:high", "push": False})
@@ -254,6 +258,17 @@ class SessionPrecedenceTests(IsolatedLaunchTest):
              contextlib.redirect_stdout(io.StringIO()) as output:
             cli.config_show()
         self.assertIn("Session options: --no-push --worker codex:gpt-5.5:high", output.getvalue())
+
+    def test_a_repeated_option_is_refused_only_when_the_values_differ(self):
+        """A wrapper or alias may repeat a flag; only two different answers leave no choice."""
+        options, rest = launch_options.parse(
+            ["--network", "host", "--network=host", "--no-push", "--no-push", "--no-publish", "--no-publish", "claude"])
+        self.assertEqual((options.network, options.overrides, options.publish, rest),
+                         ("host", {"push": False}, [], ["claude"]))
+        for argv in (["--network", "host", "--network", "default"], ["--push", "--no-push"],
+                     ["--publish", "1:1", "--no-publish"], ["--no-publish", "--publish", "1:1"]):
+            with self.subTest(argv=argv), self.assertRaises(AgentBoxError):
+                launch_options.parse(argv)
 
     def test_options_that_need_a_disabled_integration_are_refused(self):
         for config, overrides, message in (

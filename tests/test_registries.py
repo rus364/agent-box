@@ -409,9 +409,13 @@ class SessionSwitchTests(unittest.TestCase):
             self.assertEqual(config.credentials.registries.hosts, ["cr.yandex"])
 
     def test_turning_forwarding_on_with_nothing_chosen_says_what_is_missing(self):
-        with self.assertRaisesRegex(launch_options.AgentBoxError, "nothing to forward"):
-            launch_options.apply(registry_config(enabled=False), {"registries": True})
-        launch_options.apply(registry_config(), {"registries": False})
+        """The launch still does what was asked for, so the empty selection is named instead of refused."""
+        config = registry_config(enabled=False)
+        config.credentials.registries.hosts = []
+        launch_options.apply(config, {"registries": True})
+        [line] = launch_options.ineffective(config, {"registries": True})
+        self.assertIn("--registries has nothing to forward", line)
+        self.assertEqual(launch_options.ineffective(registry_config(), {"registries": False}), [])
 
 
 if __name__ == "__main__":

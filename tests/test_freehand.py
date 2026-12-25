@@ -560,8 +560,10 @@ class FreehandLaunchTests(IsolatedRuntimeTest):
             self.assertEqual(joined.args[2], [freehand.BINARY, "--resume", "exact-session"])
             with self.assertRaisesRegex(AgentBoxError, "Freehand home.*agent-box stop"):
                 self.plan(["claude"])
-        with self.assertRaisesRegex(AgentBoxError, "--freehand-state"):
-            self.plan(["claude"], options)
+        with mock.patch.object(runtime, "warn") as warn:
+            ignored = self.plan(["claude"], options).args[0]
+        self.assertNotIn(self.home, ignored.binds)
+        self.assertTrue(any("--freehand-state ignored" in str(call) for call in warn.call_args_list))
 
     def test_reused_box_must_still_see_the_same_directory_as_the_host(self):
         """A matching Podman source name alone cannot prove that the account is current."""

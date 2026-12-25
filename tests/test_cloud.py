@@ -237,9 +237,12 @@ class SessionSwitchTests(unittest.TestCase):
             self.assertEqual(config.credentials.cloud.yc, ["gb"])
 
     def test_turning_forwarding_on_with_nothing_chosen_says_what_is_missing(self):
-        with self.assertRaisesRegex(launch_options.AgentBoxError, "--cloud-profiles has nothing to forward"):
-            launch_options.apply(cloud_config(enabled=False), {"cloud-profiles": True})
-        launch_options.apply(cloud_config(), {"cloud-profiles": False})
+        """The launch still does what was asked for, so the empty selection is named instead of refused."""
+        config = cloud_config(enabled=False)
+        launch_options.apply(config, {"cloud-profiles": True})
+        [line] = launch_options.ineffective(config, {"cloud-profiles": True})
+        self.assertIn("--cloud-profiles has nothing to forward", line)
+        self.assertEqual(launch_options.ineffective(cloud_config(), {"cloud-profiles": False}), [])
 
 
 if __name__ == "__main__":

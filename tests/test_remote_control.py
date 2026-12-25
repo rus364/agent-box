@@ -477,7 +477,7 @@ class NativeCodexDaemonTests(unittest.TestCase):
             report = runtime.apply_config(config)
             which.assert_called_once_with('codex')
             popen.assert_called_once_with([executable, 'app-server', 'daemon', 'disable-remote-control'],
-                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          stdin=subprocess.DEVNULL, stdout=mock.ANY, stderr=subprocess.DEVNULL,
                                           start_new_session=True, env={'CODEX_HOME': str(home)})
             process.wait.assert_called_once_with(timeout=10)
             stop.assert_called_once_with(process, group=True)
@@ -504,6 +504,18 @@ class NativeCodexDaemonTests(unittest.TestCase):
              mock.patch.object(rc.subprocess, 'Popen') as popen:
             self.assertEqual(rc.reconcile_native_daemon(Path('/test/codex')), [])
             popen.assert_not_called()
+
+    def test_an_already_disabled_daemon_is_not_reported_as_a_change(self):
+        """Every apply asks again; repeating the notice would say something happened when nothing did."""
+        for reply, lines in ((b'{"status":"alreadyDisabled","remoteControlEnabled":false}', 0),
+                             (b'{"status":"disabled","remoteControlEnabled":false}', 1), (b"", 1)):
+            def start(*args, **options):
+                options["stdout"].write(reply)
+                return mock.Mock(wait=mock.Mock(return_value=0))
+
+            with (self.subTest(reply=reply), mock.patch.object(rc.shutil, 'which', return_value='/test/codex'),
+                  mock.patch.object(rc.subprocess, 'Popen', side_effect=start), mock.patch.object(rc, 'stop')):
+                self.assertEqual(len(rc.reconcile_native_daemon(Path('/test/codex'))), lines)
 
     def test_daemon_failure_produces_a_static_warning(self):
         """CLI failures must leave apply usable without exposing raw diagnostics."""

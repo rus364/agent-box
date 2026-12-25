@@ -766,3 +766,16 @@ notify_service.run(paths.HOST_LOCK_ROOT)
             notify_service.prepare_workspace_event_directory(directory)
             self.assertEqual(list(directory.iterdir()), [])
         control.assert_not_called()
+
+    def test_unretired_previous_box_does_not_block_the_next_launch(self):
+        """Notifications are optional, so a service that cannot drop old grants costs a warning only."""
+        for outcome in ({"return_value": False}, {"side_effect": TimeoutError}):
+            with (self.subTest(outcome=outcome), TemporaryDirectory(prefix="ab-notify-") as tmp,
+                  mock.patch.object(notify_service, "_control", **outcome),
+                  mock.patch.object(runtime, "warn") as warn):
+                directory = Path(tmp) / "events"
+                directory.mkdir(mode=0o700)
+                (directory / notify_service.SOCKET_NAME).write_text("")
+                notify_service.prepare_workspace_event_directory(directory)
+                self.assertEqual(list(directory.iterdir()), [])
+                self.assertIn("did not retire", warn.call_args.args[0])

@@ -1265,7 +1265,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         with (mock.patch.object(runtime, "launch_config", self.real_launch_config),
               mock.patch("agent_box.project_config.load", return_value={}),
               mock.patch.object(runtime, "inside_box", return_value=True),
-              mock.patch.object(mcode, "check_image"), mock.patch.object(mcode, "profiles_mounted", return_value=True),
+              mock.patch.object(mcode, "check_image"),
               mock.patch.object(runtime, "tmux_enabled", return_value=False),
               mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):

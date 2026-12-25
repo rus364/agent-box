@@ -1,9 +1,35 @@
+import time
+
+
 class AgentBoxError(RuntimeError):
     """A user-facing error; the CLI prints its message and exits(1)."""
 
 
-class WorkspaceAppeared(AgentBoxError):
-    """Another launcher created the box before this invocation admitted its provider."""
+class LaunchRaced(AgentBoxError):
+    """Another command changed the workspace before this one started anything in it; starting over is safe."""
+
+
+#: The pauses before the second and third attempt at an action that lost a harmless race.
+RACE_DELAYS = (0.5, 2.0)
+
+
+def retried(action, races, report=None, delays=RACE_DELAYS, lasting=()):
+    """Run ``action`` again when it lost a harmless race; the last loss is raised with its cause.
+
+    ``action`` must be safe to repeat after it raises ``races``. A loss whose
+    message may be the only one naming a preserved copy needs ``report``.
+    ``lasting`` names subclasses of ``races`` that repeating cannot clear.
+    """
+    for delay in delays:
+        try:
+            return action()
+        except races as exc:
+            if isinstance(exc, lasting):
+                raise
+            if report:
+                report(f"{exc}; trying again")
+            time.sleep(delay)
+    return action()
 
 
 class HerdrApplyError(AgentBoxError):
@@ -20,6 +46,14 @@ class FreehandRefreshError(AgentBoxError):
     @property
     def pending(self):
         return f"Freehand configuration refresh pending. {self}. Resolve the problem and run agent-box config apply"
+
+
+class CodexRefreshError(AgentBoxError):
+    """A Codex config problem can defer refresh without blocking other agents."""
+
+    @property
+    def pending(self):
+        return f"Codex configuration refresh pending. {self}"
 
 
 class HerdrStateUnavailable(AgentBoxError):

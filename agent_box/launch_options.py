@@ -76,7 +76,7 @@ OPTIONS = (
     Option("personal-browser", ACCESS, "Connect to the desktop browser through its Playwright extension", form="pair"),
     Option("personal-browser-profile", ACCESS, "Desktop browser profiles for this launch, such as chrome:Default,Profile 2, all or last (last used); does not enable access", "PROFILES"),
     Option("browser", ACCESS, "Do not start the agent browser MCP server", form="negated"),
-    Option("remote-control", ACCESS, "Claude, Codex and Antigravity Remote Control. The --no- form also keeps Claude off Telegram", form="pair"),
+    Option("remote-control", ACCESS, "Claude, Codex and Antigravity Remote Control; with it on, Telegram cannot send text to Claude or Antigravity", form="pair"),
     Option("notify", ACCESS, "Telegram notifications; turning them on needs them set up in agent-box config",
            form="pair"),
 )
@@ -186,7 +186,8 @@ def parse(argv: list[str]) -> tuple[LaunchOptions, list[str]]:
             attr = "publish" if option.name == "publish" else "host_ports"
             previous = getattr(options, attr)
             clear = not positive
-            if previous is not None and (clear or previous == []):
+            # Repeating --no-NAME says the same thing; only clearing and adding contradict.
+            if previous is not None and clear != (previous == []):
                 raise AgentBoxError(f"{flag} conflicts with an earlier network list option")
             if clear:
                 setattr(options, attr, [])
@@ -198,8 +199,8 @@ def parse(argv: list[str]) -> tuple[LaunchOptions, list[str]]:
                     raise AgentBoxError(f"{flag}: {exc}") from None
                 setattr(options, attr, [*(previous or []), value])
         elif option.name == "network":
-            if options.network is not None:
-                raise AgentBoxError("--network is given twice")
+            if options.network not in (None, value):
+                raise AgentBoxError("--network is given twice with different values")
             options.network = value
         elif option.name == "mount":
             options.mounts.append(value)
@@ -211,8 +212,8 @@ def parse(argv: list[str]) -> tuple[LaunchOptions, list[str]]:
         elif not option.session:
             setattr(options, option.name.replace("-", "_"), value)
         else:
-            if option.name in options.overrides:
-                raise AgentBoxError(f"{flag} is given twice")
+            if options.overrides.get(option.name, value) != value:
+                raise AgentBoxError(f"{flag} is given twice with different values")
             options.overrides[option.name] = value
     return options, argv[index:]
 
@@ -281,16 +282,6 @@ def apply(config, overrides):
     if tracker_keys and not config.tracker.enabled:
         # A session may point the tracker elsewhere, never open a gate the saved configuration keeps closed.
         raise AgentBoxError(f"--{tracker_keys[0]} needs the tracker; enable it in agent-box config")
-    chosen = config.credentials.registries
-    if overrides.get("registries") and not (chosen.hosts or chosen.helm_repositories):
-        raise AgentBoxError("--registries has nothing to forward; choose registry hosts or Helm repositories "
-                            "in agent-box config (Credentials > Container registries)")
-    if overrides.get("kubeconfigs") and not config.credentials.kubernetes.files:
-        raise AgentBoxError("--kubeconfigs has nothing to forward; choose kubeconfig files "
-                            "in agent-box config (Credentials > Kubernetes configs)")
-    if overrides.get("cloud-profiles") and not config.credentials.cloud.active:
-        raise AgentBoxError("--cloud-profiles has nothing to forward; choose cloud profiles "
-                            "in agent-box config (Credentials > Cloud CLI profiles)")
     for role, models in workflow.pins.items():
         api = models[0]["api_provider"]
         if api and not (api in config.agents.external_apis and config.agents.external_apis[api].enabled):
@@ -300,6 +291,28 @@ def apply(config, overrides):
         raise AgentBoxError(errors[0])
     config._launch = dict(overrides)
     return config
+
+
+def ineffective(config, overrides, *, session=False):
+    """Flags accepted for this launch that change nothing; the launch goes on without them."""
+    lines = []
+    chosen = config.credentials.registries
+    if overrides.get("registries") and not (chosen.hosts or chosen.helm_repositories):
+        lines.append("--registries has nothing to forward; choose registry hosts or Helm repositories "
+                     "in agent-box config (Credentials > Container registries)")
+    if overrides.get("kubeconfigs") and not config.credentials.kubernetes.files:
+        lines.append("--kubeconfigs has nothing to forward; choose kubeconfig files "
+                     "in agent-box config (Credentials > Kubernetes configs)")
+    if overrides.get("cloud-profiles") and not config.credentials.cloud.active:
+        lines.append("--cloud-profiles has nothing to forward; choose cloud profiles "
+                     "in agent-box config (Credentials > Cloud CLI profiles)")
+    if overrides.get("notify"):
+        if session:
+            lines.append("--notify ignored: it applies to launches from the host; "
+                         "a session cannot turn notifications on")
+        elif not config.host.notifications.usable:
+            lines.append("--notify ignored: enable and set up Telegram notifications in agent-box config")
+    return lines
 
 
 def bind_tracker_account(config, url, environ=None):

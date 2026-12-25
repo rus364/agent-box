@@ -476,8 +476,8 @@ cannot open or signal a handle, `--host stop` keeps the session registered.
 End that session and retry `agent-box --host stop` to finish cleanup.
 
 Inside a managed workspace, `--host` uses that box's cluster policy. In an
-ordinary Podman container, use `--no-k3s` to run the installed CLI without
-a managed cluster.
+ordinary Podman container, the installed CLI starts without a managed cluster
+and says so; an explicit `--k3s` is refused there.
 
 Run Claude Code, Codex, MiniMax Code or Antigravity CLI in a Herdr Desktop terminal for automatic live status
 and conversation recovery in either mode. See [Herdr Desktop](integrations/herdr.md).
@@ -662,8 +662,8 @@ report failures on stderr even when a value remains visible.
 #### Multiple values from one script
 
 **One line** displays the first nonempty line. Choose **Multiple values** to
-give the script its own rotating block. A one-line script in a group must
-become **Standalone** before switching output modes. Print
+give the script its own rotating block; a grouped script leaves its group and
+becomes **Standalone**. Print
 `agent-box-usage-v1` on its own line, followed by a JSON array.
 
 ```text

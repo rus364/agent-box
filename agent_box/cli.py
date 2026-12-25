@@ -145,15 +145,73 @@ def statusline_command(args: list[str]) -> None:
     print(statusline_module.render(sys.stdin.read()))
 
 
+USAGE_HELP = ("Usage: agent-box usage [codex|claude|mcode|agy|all] [--no-cache] [--json]\n"
+              "       agent-box usage --panel\n"
+              "Bare usage and --panel each advance their own rotation. Use all to see every value.")
+
+#: Commands without a parser of their own; tracker, workflow, text, links and completion print their own help.
+COMMAND_HELP = {
+    "usage": USAGE_HELP,
+    "statusline": "Usage: agent-box statusline\nRender the agent status line from the JSON payload on stdin.",
+    "notify": "Usage: agent-box notify test\nSend a test Telegram notification.\n"
+              "notify claude|codex|agy|freehand are entry points for notification hooks.",
+    "config": "Usage: agent-box config [--project | --personal | show | describe [PATH] | check [mcode|agy] | apply]\n"
+              "       agent-box config set --project|--personal|--global [--dry-run] PATH=JSON... [--reset PATH]...\n"
+              "       agent-box config proposal [apply | discard]\n"
+              "Without arguments: interactive setup. See agent-box help for each form.",
+    "selftest": "Usage: agent-box selftest\nFast checks without Podman.",
+    "version": "Usage: agent-box version\nPrint the package version.",
+    "build": "Usage: agent-box build\nBuild the workspace image.",
+    "update": "Usage: agent-box update\nRebuild the workspace image with refreshed tools.",
+    "rebuild": "Usage: agent-box rebuild\nPull the base image and rebuild with refreshed tools.",
+    "uninstall": "Usage: agent-box uninstall [--purge] [--yes]\nRemove agent-box integrations and every box.\n"
+                 "--purge also deletes config, state and listed Podman volumes; --yes skips its confirmation.",
+    "workspaces": "Usage: agent-box workspaces [rm ID|PATH... | prune | revoke-recovery ID] [--yes]\n"
+                  "List or delete every project's box, k3s cluster, nested Podman data and state on this host.",
+    "attach": "Usage: agent-box [--host] [--workspace PATH] attach [SESSION]\n"
+              "Reattach to a detached session; detach with C-\\ d.",
+    "stop": "Usage: agent-box [--host] [--workspace PATH] stop [--cluster-data] [--podman-data]\n"
+            "Remove the box and its sessions and stop its k3s cluster; with --host, this project's host sessions.\n"
+            "--cluster-data also deletes the cluster's data, --podman-data the nested Podman data.",
+    "ext": f"Usage: agent-box [--host] ext API [{'|'.join(EXTERNAL_AGENTS)}] [AGENT ARGS...]\n"
+           "Start an agent against an enabled external API provider.",
+    "shell": "Usage: agent-box [OPTIONS] shell [BASH ARGS...]\nOpen a shell in this workspace's box.\n"
+             "Bash's own help: agent-box shell -c 'bash --help'.",
+    "doctor": "Usage: agent-box [OPTIONS] doctor\nCheck this workspace's box and its integrations.",
+}
+
+
+def command_help(argv: list[str]) -> str:
+    """The help to print instead of running: empty unless ``argv`` asks an agent-box command for it.
+
+    Agent arguments pass through by design, so ``claude --help`` stays the
+    agent's. A shell takes bash's arguments, but nobody starts a box to read
+    bash's usage, so a lone help flag after it is ours.
+    """
+    from . import launch_options
+    try:
+        _, args = launch_options.parse(argv)
+    except AgentBoxError:
+        return ""
+    if not args or args[0] not in COMMAND_HELP:
+        return ""
+    name, rest = args[0], args[1:]
+    if name == "shell":
+        asked = rest in (["--help"], ["-h"])
+    else:
+        # ext and notify carry another program's arguments after their first words.
+        rest = rest[:1] if name == "ext" else rest[:2] if name == "notify" else rest
+        asked = bool({"--help", "-h"}.intersection(rest))
+    return COMMAND_HELP[name] if asked else ""
+
+
 def usage_command(args: list[str]) -> None:
     """How much of each subscription is left. Session state lives in
     `agent-box statusline`, which is the only caller Claude Code's payload
     reaches; this command answers from the cache or OAuth and takes no input.
     """
     if args in (["--help"], ["-h"]):
-        print("Usage: agent-box usage [codex|claude|mcode|agy|all] [--no-cache] [--json]\n"
-              "       agent-box usage --panel\n"
-              "Bare usage and --panel each advance their own rotation. Use all to see every value.")
+        print(USAGE_HELP)
         return
     if "--panel" in args:
         if args != ["--panel"]:
@@ -1030,7 +1088,8 @@ def config_apply() -> None:
               "Host-only integrations are untouched")
     elif os.environ.get("AGENT_BOX_RUNTIME_CONFIG"):
         print("agent-box: apply Antigravity settings from a host terminal outside the rendered session")
-    for line in (runtime.apply_config(config, session=True) if session else upgrades.reconcile(force=True)):
+    report = runtime.apply_config(config, session=True) if session else upgrades.reconcile(force=True)
+    for line in report or ["configuration applied; nothing changed"]:
         print(f"agent-box: {line}")
     from .external_config import model_warnings
     for problem in (runtime.tracker_warnings(config) + runtime.audio_warnings(config)
@@ -1158,6 +1217,10 @@ def version_command(args: list[str]) -> None:
 
 @herdr.host_publisher
 def main() -> None:
+    # Before configuration loads: help must work in a broken project and never start anything.
+    if text := command_help(sys.argv[1:]):
+        print(text)
+        return
     # Any other leading option reaches the default agent, so "-v" would start a box to
     # ask that agent, and Codex refuses it.
     if sys.argv[1:2] in (["version"], ["--version"], ["-v"], ["-V"]):

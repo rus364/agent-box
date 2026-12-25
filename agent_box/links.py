@@ -192,7 +192,8 @@ def open_link(url: str) -> int:
                 raise ValueError(result.get("error", "host link broker refused the request"))
             lines = result.get("lines", [])
         except (OSError, ValueError) as exc:
-            report(f"xdg-open: host link connection failed ({exc}); no callback route prepared")
+            report(f"xdg-open: host link connection failed ({exc}); no callback route prepared\n"
+                   f"Open in your browser:\n{url}")
             return 1
     else:
         if target:
@@ -554,7 +555,7 @@ def ensure(workspace_id: str, container: str, config, *, host_network: bool = Fa
             except (ConnectionRefusedError, FileNotFoundError):
                 pass
             else:
-                raise ValueError("host link broker is busy or belongs to another box; retry or run agent-box stop")
+                raise ValueError("host link broker is busy or belongs to another box")
     path.unlink(missing_ok=True)
     process = subprocess.Popen(
         [sys.executable, "-m", "agent_box.links", "serve", str(path), container,
@@ -572,7 +573,7 @@ def ensure(workspace_id: str, container: str, config, *, host_network: bool = Fa
         time.sleep(0.05)
     process.terminate()
     process.wait(timeout=3)
-    raise ValueError("host link broker could not start; launch without --links to display URLs only")
+    raise ValueError("host link broker could not start")
 
 
 def reattach(workspace_id: str, container: str) -> None:

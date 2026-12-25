@@ -1,4 +1,5 @@
 """agent-box workspaces: listing what each project keeps, and removing it."""
+import contextlib
 import io
 import json
 import tempfile
@@ -193,6 +194,14 @@ class RemovalTests(WorkspacesTestCase):
         self.assertTrue(scope.is_file())
         self.assertFalse(self.removed.mock_calls)
         self.assertTrue(runtime.workspace_state_root(self.box).is_dir())
+
+    def test_a_workspace_that_cannot_be_removed_does_not_keep_the_others(self):
+        """Prune would otherwise stop at the first busy workspace and leave the rest until it is free."""
+        with mock.patch.object(workspaces, "remove", side_effect=[AgentBoxError("in use"), []]) as remove, \
+             contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(workspaces.main(["prune", "--yes"]), 1)
+        self.assertEqual(remove.call_count, 2)
+        self.assertIn("kept workspace", err.getvalue())
 
     def test_rm_of_something_agent_box_does_not_keep_is_refused(self):
         with self.assertRaisesRegex(AgentBoxError, "keeps nothing"):

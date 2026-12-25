@@ -2048,6 +2048,25 @@ class HerdrTests(unittest.TestCase):
         self.assertFalse((herdr.private_root() / key).exists())
         self.assertFalse(herdr.identity_path("codex", key).exists())
 
+    def test_box_desktop_cannot_restore_is_reported_as_optional(self):
+        """An error the launch cannot fall back from would block the agent over its Desktop restore."""
+        from types import SimpleNamespace
+        from agent_box.launch_options import LaunchOptions
+        self.enterContext(mock.patch.object(paths, "STATE_ROOT", self.root))
+        self.enterContext(mock.patch.object(herdr, "box_creation_policy", return_value={
+            "format_version": runtime.migrations.BOX_POLICY.version, "workflow_mount": False,
+        }))
+        workspace = SimpleNamespace(cwd=self.root, host_root=self.root)
+        for ipc, package, reason in (("host", self.root, "private container IPC"),
+                                     ("private", None, "read-only workspace launcher")):
+            with (self.subTest(reason=reason),
+                  mock.patch.object(herdr, "box_runtime_package", return_value=package),
+                  mock.patch.object(runtime, "inspect_workspace_container",
+                                    return_value={"Id": "original", "HostConfig": {"IpcMode": ipc}}),
+                  self.assertRaisesRegex(herdr.HerdrStateUnavailable, reason)):
+                herdr.start_record("a" * 32, "codex", workspace, Config(), LaunchOptions(), [], "",
+                                   created_ms=123, spec=SimpleNamespace(name="box"))
+
     def test_external_panes_keep_live_receipts_without_reading_native_accounts(self):
         """Both routes must keep attach available without probing the provider's saved native login."""
         from types import SimpleNamespace

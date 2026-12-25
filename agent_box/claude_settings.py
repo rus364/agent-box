@@ -226,16 +226,6 @@ def reconcile_hook_entries(
     return changed
 
 
-def install_hook_entries(settings_path: Path, entries: list[tuple[str, dict[str, Any]]]) -> bool:
-    """Install managed entries, without rewriting an already-correct file."""
-    return reconcile_hook_entries(settings_path, {}, entries)
-
-
-def remove_hook_commands(settings_path: Path, owned: dict[str, tuple[str, ...]]) -> bool:
-    """Remove managed handlers, without rewriting an unchanged file."""
-    return reconcile_hook_entries(settings_path, owned, [])
-
-
 #: The status-line command agent-box installs and, symmetrically, is the only
 #: one it will ever remove.
 STATUSLINE_COMMAND = "agent-box statusline"

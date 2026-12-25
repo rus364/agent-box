@@ -22,7 +22,7 @@ import uuid
 from . import k3s, migrations, pidfd, runtime_bundle
 from .atomicio import atomic_write_json
 from .config import Config
-from .errors import AgentBoxError
+from .errors import AgentBoxError, LaunchRaced
 from .paths import PACKAGE_ROOT, host_admission_lock
 from .sessions import shell_status
 from .workspace import Workspace
@@ -218,7 +218,7 @@ def verify(config, root):
         return
     expected = Config.from_dict({"box": data["box"]})
     if _runtime_mismatch(root, data) or config.box.k3s.to_dict() != expected.box.k3s.to_dict():
-        raise AgentBoxError("project cluster policy changed during startup; retry the launch")
+        raise LaunchRaced("project cluster policy changed during startup")
     if config.box.k3s.enabled and not k3s.matches_running(root.name, config.box.k3s, root / "k3s", Path(data["project"])):
         raise AgentBoxError("shared k3s is unavailable or incompatible; stop project sessions and relaunch")
 

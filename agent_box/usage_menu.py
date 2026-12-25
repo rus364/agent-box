@@ -128,7 +128,8 @@ def edit_layout(data, choose, input_value, check):
                     value = output_prompt(row.get("output", OUTPUT_LINE))
                     if value == OUTPUT_MULTIPLE:
                         if group:
-                            raise AgentBoxError("Choose Standalone in Rotation group before selecting multiple values")
+                            layout.regroup(key, "")
+                            notice = f"Left group {group}: multiple values rotate on their own."
                         row["output"] = value
                     elif value == OUTPUT_LINE:
                         row.pop("output", None)
