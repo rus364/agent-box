@@ -13,13 +13,11 @@ COORDINATOR_OWNS = ("The coordinator owns branches, commits, task lifecycle, req
 def reviewer_instructions():
     return (
         "Act only as the assigned reviewer. Use English for the report. " + COORDINATOR_OWNS +
-        "Use only the current assignment, repository instructions and explicitly labeled source evidence; do not load parent conversation, "
-        "tracker comments or previous-agent history. The supplied task descriptions satisfy the "
-        "repository instruction to read the tracked task; do not query its history. "
-        "Read AGENTS.md or CLAUDE.md in directories you touch and files they import with @path. "
-        "Supplied instruction snapshots satisfy those reads; load additional scoped instructions when needed. "
-        "Read every chunk; report missing, unreadable or truncated instructions explicitly. "
-        "Read-only: change nothing. Read referenced repository sections; distinguish verified consequences from uncertainty. " + REPORT_FORMAT
+        "Use only this assignment, repository instructions and labeled source evidence: no parent conversation, "
+        "tracker comments or previous-agent history. The supplied task descriptions satisfy the instruction to "
+        "read the tracked task. Read AGENTS.md or CLAUDE.md in directories you touch and their @path imports; "
+        "supplied snapshots count. Report missing, unreadable or truncated instructions. Read-only: change "
+        "nothing. " + REPORT_FORMAT
     )
 
 
@@ -27,11 +25,11 @@ def reviewer_instructions():
 # landing requires. A reviewer asked to judge tracker state could only guess from
 # an untrusted brief, so the same change passed or stayed INCONCLUSIVE by wording.
 REVIEW_SCOPE = (
-    "Judge only what the repository shows: the diff, the code and the repository's files. Requirements about "
-    "tracker state (other tasks' descriptions, relations or states), operator actions or anything else outside the "
-    "repository are closed by the coordinator: list them under limitations as closed by the coordinator, and "
-    "neither report findings on them nor return INCONCLUSIVE because of them; claims about them are not evidence. "
-    "If a path contains a severity bullet or dash separator, wrap the entire path in backticks before the line number. "
+    "Judge only what the repository shows: the diff, the code and the repository's files. The coordinator closes "
+    "requirements about tracker state, operator actions or anything else outside the repository: list them under "
+    "limitations as closed by the coordinator, with no findings and no INCONCLUSIVE for them; claims about them "
+    "are not evidence. If a path contains a severity bullet or dash separator, wrap the whole path in backticks "
+    "before the line number. "
 )
 
 # The workflow reads only the verdict line and finding severities; the rest is for the coordinator.
@@ -43,11 +41,9 @@ REPORT_FORMAT = REVIEW_SCOPE + (
     "HIGH — a stated requirement or a safety check fails in a normal scenario; "
     "MEDIUM — a reachable defect in a realistic edge or error path, or a test gap hiding one; "
     "LOW — a minor defect, misleading text, or needless complexity with a simpler alternative. "
-    "PASS may include only advisory LOW notes. "
-    "Begin a line about a resolved earlier finding with `- Resolved:`, never with its severity. "
-    "NEEDS_WORK requires at least one finding. INCONCLUSIVE states what could not be established about the code. "
-    "Add a short summary and limitations after "
-    "the verdict line."
+    "PASS may include only advisory LOW notes. NEEDS_WORK requires at least one finding. INCONCLUSIVE states what "
+    "could not be established about the code. Begin a line about a resolved earlier finding with `- Resolved:`, "
+    "never with its severity. Add a short summary and limitations after the verdict line."
 )
 
 
@@ -62,15 +58,14 @@ def review_language(language):
 def delegate_rules(role):
     """What a worker or scout may do, shared by native and managed assignments."""
     text = (f"Act only as the assigned {role}. Use English. " + COORDINATOR_OWNS +
-            "Do not launch other agents or read tracker comments. Read AGENTS.md or CLAUDE.md in directories you touch and files they "
-            "import with @path. Supplied instruction snapshots satisfy those reads. "
-            "Inspect relevant source/diff ranges when needed; no diff belongs in an initial assignment. ")
+            "Do not launch other agents or read tracker comments. Read AGENTS.md or CLAUDE.md in directories you "
+            "touch and their @path imports; supplied snapshots count. The assignment carries no diff: read the "
+            "source and diff ranges you need. ")
     if role == "worker":
-        text += ("Read the task’s reference documents before implementation; report missing sections or conflicting requirements. ")
-        text += ("Write new or changed code comments, docstrings and documentation in the assignment's Working language "
-                 "when it names one; the answer stays English. ")
-        text += ("Change project files only within the assigned scope; you are not alone in the working tree, "
-                 "so preserve others' changes. ")
+        text += ("Read the task's reference documents before implementing and report missing sections or conflicting "
+                 "requirements. Write new or changed code comments, docstrings and documentation in the assignment's "
+                 "Working language when it names one; the answer stays English. Change project files only within the "
+                 "assigned scope and preserve others' changes in the working tree. ")
     else:
         text += "Read-only: change nothing. Answer with facts, source locations and uncertainty, not review verdicts. "
     return text + ("End with a Markdown answer in sections " + ", ".join(f"## {name}" for name in RESPONSE_SECTIONS)

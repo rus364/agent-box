@@ -1850,10 +1850,8 @@ class DelegateContractTests(unittest.TestCase):
     def test_native_wait_policy_belongs_only_to_the_coordinator_skill(self):
         """Delegates do not need the coordinator's event-driven waiting policy."""
         skill = (Path(workflow.__file__).parent / "skills/ab-work/SKILL.md").read_text()
-        self.assertIn("independent useful work", skill)
         self.assertIn("configuration.native_agent_wait", skill)
-        self.assertIn("if it times out while agents still run", skill)
-        self.assertIn("shorter waits", skill)
+        self.assertIn("`wait_agent` without a timeout", skill)
         for role in ("worker", "scout", "reviewer"):
             with self.subTest(role=role):
                 self.assertNotIn("wait_agent", delegation.profile_instructions(role))
@@ -1861,25 +1859,18 @@ class DelegateContractTests(unittest.TestCase):
     def test_coordinator_skill_waits_for_a_managed_run_by_its_completion_notification(self):
         """A coordinator polling `pgrep -f` for its background delegate matched its own poller and never finished."""
         skill = (Path(workflow.__file__).parent / "skills/ab-work/SKILL.md").read_text()
-        rule = next(line for line in skill.splitlines() if "For a managed run" in line)
-        for required in ("one background command", "completion notification", "Never poll processes by command line",
-                         "`pgrep -f`", "sleep loops"):
+        rule = next(line for line in skill.splitlines() if "`pgrep -f`" in line)
+        for required in ("background", "on completion", "sleep loops"):
             self.assertIn(required, rule)
         for role in ("worker", "scout", "reviewer"):
             with self.subTest(role=role):
                 self.assertNotIn("pgrep", delegation.profile_instructions(role))
 
     def test_coordinator_skill_covers_freehand_grants(self):
-        """Workers omit grants for ordinary tools except Freehand."""
-        skills = Path(workflow.__file__).parent / "skills"
-        work = (skills / "ab-work/SKILL.md").read_text()
-        worker_rule = work.partition("For worker assignments")[2].partition("Write the compact English brief")[0]
-        self.assertIn("omit `--write-path` for ordinary file and command tools on every candidate except Freehand", worker_rule)
-        self.assertIn("which runs with scoped file tools for the whole checkout", worker_rule)
-        self.assertIn("Pass `--write-path PATH` only to restrict a worker to specific files or subtrees", worker_rule)
-        self.assertIn("disable project commands for every candidate", worker_rule)
-        self.assertIn("run `managed_retry` as printed", work)
-        for token in ("spawn_options", "reasoning_effort", "managed_retry"):
+        """A grant given or omitted by mistake either blocks a worker's commands or widens its writes."""
+        work = (Path(workflow.__file__).parent / "skills/ab-work/SKILL.md").read_text()
+        for token in ("--write-path PATH", "Freehand", "no commands", "spawn_options", "reasoning_effort",
+                      "managed_retry"):
             self.assertIn(token, work)
 
     def test_no_execution_backend_carries_a_private_tracker_restriction(self):

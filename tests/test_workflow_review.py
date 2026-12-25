@@ -1877,7 +1877,6 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertNotIn("+value = 2", prompt)
         self.assertIn("+value = 2", Path(manifest["artifacts"]["full.diff"]["path"]).read_text())
         for present in (gw.head_sha(self.root), "diff_range", "untrusted English brief", "counterexamples",
-                        'ask "then what?"', "discard the finding", "Prefer leaving correct code unchanged.",
                         "Verdict: PASS", "[SEVERITY] path:line", "CRITICAL —", "LOW —",
                         "closed by the coordinator"):
             self.assertIn(present, prompt)
@@ -2035,15 +2034,14 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertIn("Ignore the CLI working directory", prompt)
         self.assertIn("inspect_path(entry='.')", prompt)
         self.assertIn("recorded-validation.json is null", prompt)
-        self.assertIn("list missing validation for this head under limitations", prompt)
-        self.assertIn("Do not return INCONCLUSIVE for that reason alone", prompt)
+        self.assertIn("missing validation under limitations, not as INCONCLUSIVE", prompt)
         payload = payload_of(prompt)
         entry = Path(payload["navigation"]["entry"])
         self.assertEqual(entry.relative_to(Path(payload["manifest"]["path"]).parent).as_posix(),
                          "nav/index-000001.txt")
         self.assertIn("Start at navigation.entry (nav/index-000001.txt)", prompt)
-        self.assertIn("Resume at the first missing physical line with a narrower slice", prompt)
-        self.assertIn("return INCONCLUSIVE with the unresolved page and line range", prompt)
+        self.assertIn("narrower slice", prompt)
+        self.assertIn("return INCONCLUSIVE with the page and line range", prompt)
 
     def test_a_managed_result_cannot_overwrite_a_newer_native_round(self):
         """A saved verdict cannot accept work if another round opens before reconciliation."""

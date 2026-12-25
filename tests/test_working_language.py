@@ -221,7 +221,7 @@ class GeneratedPromptTests(WorkflowCase):
     def test_the_assignment_carries_the_rule_for_the_projects_working_language(self):
         """Shared profiles must not pin a language that conflicts with another project's assignment."""
         sync = self.sync_prompt()
-        self.assertIn("Write in task language, or wholly in an assignment's Working language.", sync)
+        self.assertIn("wholly in an assignment's Working language", sync)
         worker = self.worker_prompt()
         self.assertIn("documentation in the assignment's Working language when it names one", worker)
 
@@ -321,12 +321,12 @@ class ShippedRuleTests(unittest.TestCase):
     def test_skills_and_the_block_name_where_the_value_is_reported(self):
         """A global skill cannot hold a per-repository word, so it must say which command reports it."""
         tracker = (SKILLS / "ab-tracker/SKILL.md").read_text()
-        self.assertIn("`agent-box tracker status` reads account, binding, lifecycle and `language`", tracker)
+        self.assertIn("`tracker status`", tracker)
+        self.assertIn("`language`", tracker)
         self.assertIn("agent-box tracker status", AGENT_RULES)
         for name in ("ab-pr", "ab-work", "ab-land"):
             with self.subTest(name=name):
-                self.assertIn("`configuration.engineering_language` that `workflow inspect` reports",
-                              (SKILLS / name / "SKILL.md").read_text())
+                self.assertIn("configuration.engineering_language", (SKILLS / name / "SKILL.md").read_text())
         for name in ("ab-plan", "ab-interview", "ab-normalize", "ab-work", "ab-review"):
             with self.subTest(name=name):
                 self.assertIn("tracker language", (SKILLS / name / "SKILL.md").read_text())

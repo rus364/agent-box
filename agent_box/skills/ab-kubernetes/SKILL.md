@@ -5,19 +5,18 @@ description: Work with Kubernetes and Helm from agent-box, including the project
 
 # ab-kubernetes
 
-## Know which cluster you are on
+## Which cluster
 
-Before the first command that changes anything, and again after switching kubeconfig or context, run `kubectl config current-context` and `kubectl cluster-info` with the same `--kubeconfig` and `--context` as that command: without them you check the default cluster, not the one you are about to change.
+Before the first change and after switching kubeconfig or context, run `kubectl config current-context` and `kubectl cluster-info` with the same `--kubeconfig` and `--context` as the change, else you check the default cluster.
 
-- agent-box sets `KUBECONFIG` to one file with the context `agent-box` when the project has its own k3s cluster. You are its admin: deploy, experiment and break things freely. Its data survives restarts by default, so ask before you delete namespaces or volumes that you did not create.
-- Any other context is a real cluster, forwarded from the owner's `~/.kube`. Read freely. Change it only when the user asked for that change on that cluster, and name the cluster in your report.
-- Forwarded files are never merged. Pass `--kubeconfig ~/.kube/NAME`, plus `--context NAME` when the file has several. In a box every managed kubeconfig is read-only, so `kubectl config use-context` and `set-context` fail; pass `--context` and `-n` instead.
-- No `kubectl` or `helm` in the box: the tool group `kubernetes` is off, which k3s does not turn on. Ask the user to enable `box.tools.kubernetes` and rebuild the image.
-- No cluster and the task needs one: ask the user to turn on `box.k3s.enabled` for the project or launch with `--k3s`. Do not start k3s, kind or minikube yourself.
+- Context `agent-box` (in `KUBECONFIG`) is the project's own k3s: you are admin, experiment freely, but its data persists, so ask before deleting namespaces or volumes you did not create.
+- Any other context is a real cluster from the owner's `~/.kube`: read freely, change only what the user asked for on that cluster and name it in your report.
+- Files are not merged: pass `--kubeconfig ~/.kube/NAME` and `--context`. Box kubeconfigs are read-only, so `use-context` fails; pass `--context` and `-n`.
+- No `kubectl` or `helm`: ask the user to enable `box.tools.kubernetes` and rebuild (k3s does not). No cluster: ask for `box.k3s.enabled` or `--k3s`; do not start k3s, kind or minikube.
 
-## Get a locally built image into the project cluster
+## Local images in the project cluster
 
-The cluster has its own image store and does not see Podman's. Do not push to a public registry for this. Load the image through a privileged pod in the project cluster, never in another one. Its node is named `agent-box-k3s-ID`; the script stops on any other cluster, then ask the user. This needs Podman (tool group `podman`):
+The cluster does not see Podman's images. Do not push to a public registry; load through a privileged pod, only in the project cluster (node `agent-box-k3s-ID`; the script stops elsewhere, then ask). Needs Podman:
 
 ```bash
 (
@@ -43,18 +42,18 @@ podman save localhost/app:dev | k -n kube-system exec -i image-loader -- chroot 
 )
 ```
 
-- Use the full name `localhost/app:dev` in manifests, with a tag other than `latest`: `latest` or no tag makes Kubernetes pull and fail with `ErrImagePull`. Otherwise set `imagePullPolicy: IfNotPresent`.
-- After rebuilding under the same tag, load it again and run `kubectl rollout restart`. Delete the loader pod when done.
+- Use `localhost/app:dev` in manifests with a tag other than `latest` (else it pulls and fails), or `imagePullPolicy: IfNotPresent`.
+- After a rebuild, load again and `kubectl rollout restart`. Delete the loader pod when done.
 
 ## Reach a service
 
-Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background and stop it afterwards. Pods cannot reach ports of the box, and the box cannot reach pod or service addresses directly. Traefik and metrics-server are off by default, so an Ingress or `kubectl top` needs `box.k3s.traefik` or `box.k3s.metrics_server`.
+Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background, then stop it. Pods cannot reach box ports, and the box cannot reach pod or service addresses. Ingress needs `box.k3s.traefik`; `kubectl top` needs `box.k3s.metrics_server`.
 
 ## Change and check
 
 - Preview with `kubectl diff -f FILE` or `kubectl apply --dry-run=server -f FILE`. Client dry-run misses admission and schema errors.
-- Wait for the result instead of sleeping: `kubectl rollout status deploy/NAME --timeout=120s`, `kubectl wait --for=condition=Ready pod -l app=NAME --timeout=120s`. An `apply` that succeeded proves only that the API accepted it.
-- Selectors of Deployments and most StatefulSet fields are immutable. Ask before deleting and recreating a workload with data.
+- Wait, do not sleep: `kubectl rollout status deploy/NAME --timeout=120s`, `kubectl wait --for=condition=Ready pod -l app=NAME --timeout=120s`. A successful apply only means the API accepted it.
+- Deployment selectors and most StatefulSet fields are immutable; ask before recreating a workload with data.
 - Check `kubectl auth can-i VERB RESOURCE -n NS` before blaming a manifest for `Forbidden`.
 
 ## Find why a pod fails
@@ -66,13 +65,13 @@ Run `kubectl port-forward svc/NAME LOCAL:PORT` in the background and stop it aft
 
 ## Helm
 
-Check `helm version --short` first: version 4 changed flags.
+Check `helm version --short`: version 4 changed flags.
 
 - Render before installing: `helm lint CHART` and `helm template NAME CHART -f values.yaml`.
 - Use `helm upgrade --install NAME CHART -n NS --create-namespace --rollback-on-failure --timeout 5m`. Helm 3 calls that flag `--atomic`.
-- `--reuse-values` ignores new chart defaults; prefer passing the full values file, or `--reset-then-reuse-values`.
-- Helm never upgrades or deletes CRDs from a chart's `crds/` directory.
-- A release stuck in `pending-upgrade`: check `helm history NAME`, then `helm rollback NAME REVISION`.
+- `--reuse-values` ignores new chart defaults: pass full values or `--reset-then-reuse-values`.
+- Helm never upgrades or deletes `crds/`.
+- Stuck `pending-upgrade`: `helm history NAME`, `helm rollback NAME REVISION`.
 - Dry runs print Secrets. Add `--hide-secret` before showing the output.
 
 Never print Secret values, kubeconfig contents or tokens into the conversation.
