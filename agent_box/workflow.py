@@ -54,7 +54,7 @@ from .review_navigation import (
 )
 from .routing import SCOPED_PROVIDERS, applicable_windows, eligible_weights, reserve_excluded, select
 from .sessions import SESSION_MARKERS
-from .tracker.core import (TrackerError, check_claim, check_transition, claim, checkboxes, root_task,
+from .tracker.core import (START_STATES, TrackerError, check_claim, claim, checkboxes, root_task, start_path,
                            completion_reasons, blocking_reasons, ready_tasks)
 from .tracker.registry import make_adapter
 from .usage import PROVIDERS as USAGE_PROVIDERS, compact_time, finite, usage_snapshot
@@ -1856,6 +1856,15 @@ def review_base(root, config, task, parent, info, base, *, writing_for=None):
     return recovered, approved
 
 
+def managed_checkout_of(root, branch):
+    """The checkout validation may merge into: this one, if agent-box created it for the branch."""
+    return root if managed_storage_key(root) is not None and gw.current_branch(root) == branch else None
+
+
+def last_validation(root, task):
+    return read_evidence(root, task).get("validation", {}).get("command")
+
+
 def task_base_blocks(config, task, parent):
     return task.id != parent.id or config.workflow.merge_mode == "local"
 
@@ -1888,7 +1897,9 @@ def task_base_change(root, config, task, parent, info, current, *, prefer_fetche
         base_head = gw.git(root, "rev-parse", base_ref)
     fetched_base = prefer_fetched_base and not advisory and base_ref == f"refs/remotes/origin/{base}"
     return gw.base_change(root, branch, base, gw.git(root, "rev-parse", task_ref),
-                          base_head, task.id, advisory=advisory, fetched_base=fetched_base)
+                          base_head, task.id, advisory=advisory, fetched_base=fetched_base,
+                          worktree=managed_checkout_of(root, branch),
+                          command=last_validation(root, task))
 
 
 def report_parent_base_change(result, root, config, parent, info):
@@ -1911,6 +1922,20 @@ def report_parent_base_change(result, root, config, parent, info):
 def require_task_branch(root, actual, expected):
     if actual != expected:
         raise AgentBoxError(f"Validation and review need a clean task checkout. {gw.task_branch_hint(root, expected)}")
+
+
+def merge_moved_base(root, config, task, parent, info, current):
+    """Bring a cleanly mergeable base into a managed task checkout, so validation covers the code that will land."""
+    if managed_storage_key(root) is None or not task_base_blocks(config, task, parent):
+        return None
+    change = task_base_change(root, config, task, parent, info, current)
+    if not change or change.get("preview", {}).get("status") != "clean":
+        return None
+    with lock(root, "work", operation="validate", work_task=task.id):
+        gw.require_clean(root)
+        merged = gw.merge_base(root, change)
+    return (f"Merged {merged['base']} at {merged['base_head'][:12]} into {change['branch']} before validation. "
+            f"Check the review requirement with agent-box workflow inspect {task.id}")
 
 
 def require_current_task_base(root, config, task, parent, info, current):
@@ -1936,6 +1961,12 @@ def isolates_start(root, task, config):
     main, worktrees = gw.worktree_inventory(root)
     branch = worktrees.get(root)
     return gw.is_managed_worktree(main, root, branch) and not branch.startswith(gw.branch_prefix(task.id))
+
+
+def leaves_dirty_checkout(root, task, config):
+    """Begin beside someone's uncommitted edits uses a new worktree instead of refusing."""
+    return (config.workflow.worktrees and not (gw.current_branch(root) or "").startswith(gw.branch_prefix(task.id))
+            and bool(gw.worktree_changes(root, include_untracked=False)))
 
 
 def fresh_claim(task, branch, saved):
@@ -2111,7 +2142,7 @@ def inspect(root, binding, adapter, task, config, authors=None):
             result["worktree"] = worktree_status(path, ownership, task.id)
             if ownership == "managed" and gw.worktree_missing(path):
                 # Resume needs the assignment that a Ready task may not have yet.
-                restart = task.state == "Ready" and not (len(task.assignees) == 1 and task.assignees == parent.assignees)
+                restart = task.state in START_STATES and not (len(task.assignees) == 1 and task.assignees == parent.assignees)
                 result["next_step"] = result["worktree"]["continue"] = missing_worktree_hint(
                     task.id, path=path, done=task.state == "Done", parent=not task.parent, restart=restart)
                 return result
@@ -2124,11 +2155,8 @@ def inspect(root, binding, adapter, task, config, authors=None):
         if ("Done" in (task.state, parent.state) or result["resume_blocker"]
                 or "next_step" in result["plan_sync"]):
             return result
-        if result["task_branch"] and "Backlog" in (task.state, parent.state):
-            deferred = task if task.state == "Backlog" else parent
-            result["next_step"] = (f"Ask the user before returning task {deferred.id} to Ready, "
-                                   f"then run agent-box workflow inspect {task.id}")
-        elif result["task_branch"] and task.state == "Ready":
+        deferred = next((item.id for item in (task, parent) if item.state == "Backlog"), None)
+        if result["task_branch"] and (deferred or task.state == "Ready"):
             owned = len(task.assignees) == 1 and task.assignees == parent.assignees
             command = (f"resume {task.id}" if owned and result["branch"] else f"begin {task.id} --resume")
             if path is not None and path != root and ownership == "user-owned":
@@ -2137,7 +2165,8 @@ def inspect(root, binding, adapter, task, config, authors=None):
                 if ownership == "managed" and not owned:
                     command += " --worktree"
                 command = f"agent-box workflow {command}"
-            result["next_step"] = f"Check ownership and existing work before running {command}"
+            asking = f"Task {deferred} is in Backlog: if the user deferred it, ask them first. " if deferred else ""
+            result["next_step"] = f"{asking}Check ownership and existing work before running {command}"
         # A detached checkout needs its branch back before any other work.
         elif result["task_branch"] and result["current_branch"] and (
                 pending := [item.id for item in tasks if item.id != task.id and item.state != "Done"]):
@@ -2439,7 +2468,7 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
         elif branch_problem:
             next_step = branch_problem
         elif (changes if info["branch"] and expected
-              else not isolates_start(root, task, config) and any(not line.startswith("?? ") for line in changes)):
+              else not isolates_start(root, task, config) and not leaves_dirty_checkout(root, task, config) and any(not line.startswith("?? ") for line in changes)):
             # Begin carries untracked files into a new branch and leaves a sibling's managed
             # checkout untouched; only tracked edits in a checkout it would switch block a start.
             if expected == branch and expected and (recovery or review.get("pending_round")):
@@ -2453,9 +2482,10 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
                 next_step = f"Commit intended changes or preserve unrelated work outside the working tree, then rerun agent-box workflow inspect {task.id}"
         elif not info["branch"] or not expected:
             if "Backlog" in (task.state, parent.state):
-                next_step = f"Use ab-plan or ab-interview to prepare any Backlog task or parent and mark it Ready before agent-box workflow begin {task.id}"
-            elif (task.id != parent.id and parent.state == "In review"
-                  or task.state in ("In progress", "In review") and not fresh_claim(task, expected, saved)):
+                next_step = f"If a Backlog task or parent lacks requirements, prepare it with ab-plan or ab-interview. Then run agent-box workflow begin {task.id}"
+            elif task.state == "In progress" and parent.state != "In review" and not fresh_claim(task, expected, saved):
+                next_step = f"Check that no other session works on this task, then run agent-box workflow begin {task.id}"
+            elif "In review" in (task.state, parent.state):
                 next_step = f"Inspect existing work and ownership before deliberate recovery with agent-box workflow begin {task.id} --resume"
             else:
                 next_step = f"Run agent-box workflow begin {task.id}; readiness and ownership checks still apply"
@@ -3863,12 +3893,26 @@ def begin(root, adapter, task, resume, *, verified_heads=None, config=None, rese
                     gw.verify_task_worktree(root, path, name)
                     if name == task_branch:
                         gw.require_clean(path)
-        return _begin(root, adapter, task, parent, info, current, branch, resume, config, paths,
-                      preserve_checkout=preserve_checkout, verified_heads=verified_heads or {})
+        # Without a branch there is no work to continue, and a new one would hide that it is lost.
+        continued = (not resume and task.state == "In progress" and task.assignees == [str(adapter.identity()["id"])]
+                     and bool(current["branch"] if is_child else existing))
+        if continued and not worktree and (gw.current_branch(root) or "").startswith(gw.branch_prefix(task.id)):
+            # New files here can be another session's unfinished work, which only --resume claims.
+            if changes := gw.worktree_changes(root):
+                raise AgentBoxError(f"{gw.dirty_tree_reason(changes, include_untracked=True)}. If this work is yours, run "
+                                    f"agent-box workflow begin {shlex.quote(task.id)} --resume")
+        starting = [item.id for item in ((parent, task) if is_child else (task,)) if item.state == "Backlog"]
+        result = _begin(root, adapter, task, parent, info, current, branch, resume or continued, config, paths,
+                        preserve_checkout=preserve_checkout, verified_heads=verified_heads or {}, reopen_parent=resume)
+        if continued:
+            result["warnings"].append(f"Task {task.id} was already In progress and assigned to you, so its existing work "
+                                      "continues. If another session still works on it, leave it to that session")
+        result["warnings"] += [f"Task {ident} was started from Backlog" for ident in starting]
+        return result
 
 
 def _begin(root, adapter, task, parent, info, current, branch, resume, config, paths, *,
-           preserve_checkout, verified_heads):
+           preserve_checkout, verified_heads, reopen_parent):
     base, existing = info["base"], info["branch"]
     is_child = task.id != parent.id
     task_branch = (current["branch"] or gw.branch_name(task)) if is_child else branch
@@ -3886,8 +3930,8 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, config, p
     if is_child:
         check_claim(task, str(adapter.identity()["id"]), adapter.get, resume,
                     resume_command="workflow begin", allow_claimed=claimed)
-        if task.state in ("Ready", "In review"):
-            check_transition(adapter, task, "In progress")
+        if task.state in (*START_STATES, "In review"):
+            start_path(adapter, task)
         if task_branch == branch:
             raise AgentBoxError("Subtask branch cannot be the parent branch")
         if current["branch"]:
@@ -3915,13 +3959,15 @@ def _begin(root, adapter, task, parent, info, current, branch, resume, config, p
         if gw.worktree_missing(path):
             gw.recover_missing_worktree(root, path, name,
                                         session_container=getattr(config, "_session_container", False))
-    if parent.state == "Ready" or parent.id == task.id or parent.state == "In review" and resume:
+    if parent.state in START_STATES or parent.id == task.id or parent.state == "In review" and reopen_parent:
         parent, _ = claim(adapter, parent.id, resume, resume_command="workflow begin",
                           allow_claimed=claimed and not is_child)
     else:
         user = str(adapter.identity()["id"])
         if parent.state != "In progress" or parent.assignees != [user]:
-            raise AgentBoxError("Parent must be In progress and assigned to the current user")
+            raise AgentBoxError("Parent must be In progress and assigned to the current user"
+                                + (f". To reopen it from In review, run agent-box workflow begin {shlex.quote(task.id)} --resume"
+                                   if parent.state == "In review" and parent.assignees == [user] else ""))
     warnings = [advisory] if advisory else []
     prepare_source = None
     if config is not None and config.workflow.enabled and config.workflow.merge_mode == "github":
@@ -4253,8 +4299,6 @@ def _landing(args, root, config, adapter, *, binding=None):
             held_checkout, busy = None, exc
         task = adapter.get(args.task)
         if task.id != args.task:
-            if args.command == "pr":
-                raise AgentBoxError(f"Rerun with the canonical task ID {task.id!r}")
             raise _TaskAlias(task, binding)
         if task.state != "Done" and may_cleanup:
             if busy:
@@ -4393,7 +4437,8 @@ def finish_child(root, config, adapter, task, parent, info, branch, tasks):
     base_head = gw.local_branch_head(root, base)
     integrated = gw._is_ancestor(root, head, base_head)
     if not integrated:
-        change = gw.base_change(root, branch, base, head, base_head, task.id, worktree=root if managed else None)
+        change = gw.base_change(root, branch, base, head, base_head, task.id, worktree=root if managed else None,
+                                command=last_validation(root, task))
         if change:
             message = change["message"]
             if managed:
@@ -5731,6 +5776,8 @@ def _start(args, root, binding, config, adapter, task):
         for ident in task_ids:
             locks.enter_context(task_lock(root, ident, operation, holder_task=task.id))
         worktree = args.worktree or args.command == "begin" and isolates_start(root, task, config)
+        moved = not worktree and args.command == "begin" and leaves_dirty_checkout(root, task, config)
+        worktree = worktree or moved
         if args.command == "resume" and not worktree:
             try:
                 root = task_checkout(root, task)
@@ -5757,6 +5804,8 @@ def _start(args, root, binding, config, adapter, task):
             else:
                 result = begin(root, adapter, task, args.resume, config=config, reserved_parent=parent.id,
                                worktree=worktree)
+                if moved:
+                    result["warnings"].append(f"{root} has uncommitted changes, so the task started in its own worktree")
             result["configuration"] = configuration_summary(config, root)
             if advice := parallel_advice(config):
                 result["parallel"] = advice
@@ -6056,6 +6105,16 @@ def _task_command(args, root, binding, config, adapter, task):
     branch = current.get("branch") or info["branch"]
     identity = delegation_identity(root, binding)
     require_task_branch(root, identity["branch"], branch)
+    if args.command == "validate" and args.arguments and (
+            merged := merge_moved_base(root, config, task, parent, info, current)):
+        print(merged, file=sys.stderr)
+        try:
+            result = _task_command(args, root, binding, config, adapter, task)
+        except (AgentBoxError, OSError) as exc:
+            # The branch has the merge commit whatever the tests say.
+            exc.add_note(merged)
+            raise
+        return {**result, "warnings": [merged, *result.get("warnings", ())]}
     require_current_task_base(root, config, task, parent, info, current)
     tasks = tree(adapter, task)
     base, _ = review_base(root, config, task, parent, info, base, writing_for=tasks)
@@ -6177,7 +6236,8 @@ def main(argv):
         print(json.dumps(payload, ensure_ascii=False))
         return 2
     except TrackerError as exc:
-        print(json.dumps({"error": str(exc), "category": exc.category, "retryable": exc.retryable}))
+        print(json.dumps({"error": "\n".join([str(exc), *getattr(exc, "__notes__", ())]), "category": exc.category,
+                          "retryable": exc.retryable}))
         return 2
     except (AgentBoxError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({"error": "\n".join([str(exc), *getattr(exc, "__notes__", ())])}))

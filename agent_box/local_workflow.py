@@ -56,7 +56,7 @@ def operate(args, root, config, adapter, task, *, before_cleanup=None):
 
 
 def _operate(args, root, config, adapter, task, *, before_cleanup=None):
-    from .workflow import (acceptance_reasons, configuration_summary, review_changes, diff_stats,
+    from .workflow import (acceptance_reasons, configuration_summary, last_validation, managed_checkout_of, review_changes, diff_stats,
                            evidence, integrated_local_evidence, read_evidence,
                            review_reasons, resolve, scope_fingerprint)
 
@@ -86,7 +86,8 @@ def _operate(args, root, config, adapter, task, *, before_cleanup=None):
         raise AgentBoxError(f"{gw.task_branch_hint(root, branch)} before completing the merged parent")
     # The local tip decides whether the ref can advance. Publication without
     # that update stays bound to the fork that was actually reviewed.
-    change = gw.base_change(root, branch, base, task_head, base_head, task.id)
+    change = gw.base_change(root, branch, base, task_head, base_head, task.id, worktree=managed_checkout_of(root, branch),
+                            command=last_validation(root, task))
     diverged = change is not None and change["status"] == "diverged"
     saved = read_evidence(root, task)
     recorded_fork = saved.get("base_head")

@@ -50,12 +50,13 @@ off by default. A project can override it with `workflow.worktrees`.
 Use `agent-box workflow begin TASK --worktree` or
 `agent-box workflow resume TASK --worktree` from any checkout in the Git
 family or one of its subdirectories. Plain `begin` uses the current checkout.
-From another task's managed worktree with worktrees enabled, it defaults to
-`--worktree`. A detached or rebranched managed checkout stays reserved.
+With worktrees enabled, it defaults to `--worktree` when the current checkout
+is another task's managed worktree or has uncommitted tracked changes. A detached or rebranched managed checkout stays reserved.
 If a child's parent branch is checked out elsewhere, plain `begin` starts the
 child from the parent ref and switches directly to the child branch.
 In an ordinary checkout Git carries unrelated untracked files across the
-switch. Tracked changes and files Git would overwrite still block it.
+switch. Files Git would overwrite still block it, and so do tracked changes
+when worktrees are off.
 
 Run `validate`, `approve`, `review` (including `--result`), `review-result`,
 `review-budget`, `sync`, `delegate`, `finish`, `pr` and `land` from any checkout
@@ -259,15 +260,15 @@ mode, conflicts with the local default are reported first. The subtask’s
 integration target and acceptance checks use its parent branch.
 
 Inspect a parent with open subtasks to see which to finish first. To start
-a new Ready child while its parent is In review, check ownership and use
-`agent-box workflow begin CHILD --resume` to reopen the parent. For existing
-work, follow the resume guidance. Ask the user before moving a deferred
-task from Backlog to Ready.
+a new child while its parent is In review, check ownership and use
+`agent-box workflow begin CHILD --resume` to reopen the parent.
 
-After `tracker claim TASK`, use ordinary `workflow begin TASK` if the task
-is In progress, assigned only to you and has no branch or workflow evidence.
-For interrupted work, check ownership and existing work before using
-`workflow begin TASK --resume`.
+`workflow begin TASK` starts a Backlog or Ready task and says when it came
+from Backlog. Agents ask you before starting a task you deferred. It also
+continues a task that is In progress and assigned only to you, with a warning
+that another session may still be working on it. An active command on the task
+or uncommitted edits in its checkout stop it. A task In review needs
+`--resume`.
 
 If a task's recorded root differs from its tracker root and its branch lacks
 the selected parent's tip, both resume commands stop before claiming or switching.
@@ -940,10 +941,11 @@ SKIPPED, INCONCLUSIVE and provider errors are not PASS.
 
 ### Base moves and fixes
 
-Merge the base in the task worktree. Use the parent branch for a subtask and
-the current default branch for a parent task. Handle conflicts via
-[ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work).
-Run `agent-box workflow inspect TASK` and validate the resulting head.
+Run `workflow validate` again. In a managed worktree it merges a conflict-free
+base first: the parent branch for a subtask, and with local landing the default
+branch for a parent task. In GitHub mode the pull request decides whether a
+parent needs its base. In your own checkout, or on conflicts, merge the base yourself via
+[ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work), then validate.
 When the tree matches Git's clean merge and neither side changed the same
 file, `review.carried` identifies the original round or user approval.
 This includes threshold acceptance. No new round or attempt is needed.
@@ -1374,7 +1376,7 @@ agent-box workflow sync TASK --event plan     # as the policy decides
 
 `workflow.merge_mode` chooses how the parent reaches the base branch. With
 managed worktrees, `finish`, `pr` and `land` find the task checkout from
-anywhere in the Git family. `finish`, `land`, `sync` and Plan sync writes
+anywhere in the Git family. `finish`, `pr`, `land`, `sync` and Plan sync writes
 resolve provider ID aliases and report `resolved_from` and `canonical_id`.
 `land inspect` and `land merge` can also route to
 a user-owned checkout holding the unique checked-out branch in the task's namespace.
@@ -1450,11 +1452,14 @@ Local landing inspection lists divergence as a blocker for the local
 fast-forward even when publication alone might still succeed.
 A diverged base can have a clean integration preview or conflicts reported by
 path. The preview can be unavailable when Git reports external attributes,
-custom merge settings, or missing objects. Merge the current base in the
-task worktree and follow [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work)
-for conflicts. Use the parent branch as the base if a sibling's finish blocks
-your subtask. Inspect again, validate the new scope and follow the
-[review decision](#base-moves-and-fixes) before retrying finish or land. Check
+custom merge settings, or missing objects. When the preview is clean,
+`workflow validate` merges the base into a clean managed worktree, names the
+merge in its result and validates the merged code. For a subtask the base is
+its parent branch; a parent task in GitHub mode is left alone. Commits reach your own checkout only when you merge them
+there. For conflicts or an unavailable preview, merge the base in the task
+worktree and follow [ab-work step 2](../../agent_box/skills/ab-work/SKILL.md#ab-work).
+After validation follow the [review decision](#base-moves-and-fixes) before
+retrying finish or land. Check
 the parent against its own base when you return to it.
 
 Parent resume, return from a child, and both parent inspect commands warn
@@ -1891,8 +1896,8 @@ tracking refs, unknown or strictly ahead remote heads, and foreign ownership.
 The verified live head takes precedence over a stale tracking tip for that branch.
 If untracked files block a plain resume, preserve them or use
 `workflow resume TASK --worktree` with worktrees enabled and the task branch free.
-Resume claims the task through the normal begin path. A task deliberately
-deferred to Backlog first needs your decision to return it to Ready. Read
+Resume claims the task through the normal begin path. Agents ask you before
+resuming a task you deferred to Backlog. Read
 its journal and run `workflow inspect` afterwards. Follow the reported
 validation and review requirements. Handle any returned plan sync request.
 

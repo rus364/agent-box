@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import server_identity
-from .core import TrackerError
+from .core import TrackerError, retry_read
 
 API_PREFIX = "/api/v2"
 DEFAULT_STATE_DIR = WORKFLOW_STATE / "imports/vikunja"
@@ -133,11 +133,14 @@ class VikunjaClient:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             request_headers.setdefault("Content-Type", "application/json")
         request = urllib.request.Request(url, data=data, method=method, headers=request_headers)
-        try:
+
+        def send():
             with self.opener(request, timeout=self.timeout) as response:
                 self.revisions[path.split("?")[0]] = getattr(response, "headers", {}).get("ETag", "")
-                payload = response.read()
-                status = getattr(response, "status", 200)
+                return response.read(), getattr(response, "status", 200)
+
+        try:
+            payload, status = retry_read(send, write=method.upper() not in ("GET", "HEAD"), timeout=self.timeout)
         except urllib.error.HTTPError as exc:
             try:
                 raw = exc.read().decode("utf-8", "replace")
