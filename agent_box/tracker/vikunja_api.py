@@ -21,6 +21,7 @@ from pathlib import Path
 from ..paths import WORKFLOW_STATE
 from ..repo_binding import server_identity
 from .core import TrackerError
+from .transport import build_opener
 
 API_PREFIX = "/api/v2"
 DEFAULT_STATE_DIR = WORKFLOW_STATE / "imports/vikunja"
@@ -115,7 +116,7 @@ class VikunjaClient:
         self.token = token
         self.per_page = per_page
         self.timeout = timeout
-        self.opener = opener or urllib.request.build_opener(NoRedirect()).open
+        self.opener = opener or build_opener(NoRedirect())
         self.revisions = {}
 
     def request(self, method, path, body=None, headers=None):

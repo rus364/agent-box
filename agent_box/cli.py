@@ -179,8 +179,7 @@ def usage_command(args: list[str]) -> None:
         if provider == "all":
             layout = usage_module.configured_usage_layout()
             providers = tuple(p for p in providers if layout.provider_enabled(p))
-        snapshots = [usage_module.usage_snapshot(p, no_cache="--no-cache" in rest, allow_refresh=True)
-                     for p in providers]
+        snapshots = usage_module.usage_snapshots(providers, no_cache="--no-cache" in rest, allow_refresh=True)
         if "--json" in rest:
             print(json.dumps(snapshots if provider == "all" else snapshots[0], indent=2))
         else:

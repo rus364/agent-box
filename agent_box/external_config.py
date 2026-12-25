@@ -1,7 +1,9 @@
 """Named API connections; CLI identity and credentials have different owners."""
 import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 import json
+import marshal
+import pickle
 import posixpath
 import re
 from urllib.parse import unquote, urlsplit
@@ -19,6 +21,9 @@ API_EFFORTS = {'freehand': ('default', *FREEHAND_EFFORTS),
 CODEX_OWNED_CONFIG = {'model', 'model_provider', 'model_providers', 'model_catalog_json',
                       'forced_login_method', 'cli_auth_credentials_store', 'chatgpt_base_url',
                       'profiles', 'profile'}
+
+
+_SURROGATE = re.compile('[\ud800-\udfff]')
 
 
 def toml_string(value: str) -> str:
@@ -56,7 +61,8 @@ def has_toml_spelling(value: str) -> bool:
     TOML document cannot hold one -- and no TOML string can spell it: writing
     it would put invalid UTF-8 in the argv Codex parses.
     """
-    return not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    # Every model ID, name and option passes here, and ASCII text cannot hold a surrogate.
+    return value.isascii() or not _SURROGATE.search(value)
 
 
 def unspelled_path(value, where):
@@ -148,14 +154,25 @@ SHARED_DEFAULTS = dict(effort='default', supported_efforts=[], context_window=0,
                        max_output_tokens=0, input_modalities=['text'])
 
 
+def plain_copy(value):
+    """An independent copy of configuration data.
+
+    Model lists run to hundreds of entries, and deepcopy of them took longer than the rest of a command.
+    """
+    try:
+        return marshal.loads(marshal.dumps(value, 2))
+    except ValueError:
+        return copy.deepcopy(value)  # Schema trees hold types, which marshal cannot carry.
+
+
 def model_defaults():
     """Keep API metadata shared and client tuning separate."""
-    return copy.deepcopy(dict(display_name='', **SHARED_DEFAULTS, **CLI_MODEL_DEFAULTS))
+    return plain_copy(dict(display_name='', **SHARED_DEFAULTS, **CLI_MODEL_DEFAULTS))
 
 
 def external_model_entry():
     """Null fields follow discovery or the connection; even text-only can be an explicit override."""
-    return dict.fromkeys(('display_name', *SHARED_DEFAULTS)) | copy.deepcopy(CLI_MODEL_DEFAULTS) | {'discovered': {}}
+    return dict.fromkeys(('display_name', *SHARED_DEFAULTS)) | plain_copy(CLI_MODEL_DEFAULTS) | {'discovered': {}}
 
 
 def effective_model(entry, defaults):
@@ -406,18 +423,23 @@ class ExternalProvider:
     claude: Endpoint = field(default_factory=Endpoint)
     mcode: MCodeEndpoint = field(default_factory=MCodeEndpoint)
     agy: Endpoint = field(default_factory=Endpoint)
-    model_defaults: dict = field(default_factory=lambda: copy.deepcopy(SHARED_DEFAULTS))
+    model_defaults: dict = field(default_factory=lambda: plain_copy(SHARED_DEFAULTS))
 
     @property
     def agy_gateway(self):
         return agy.gateway_base(self.agy.url, self.mcode.url, self.mcode.api_format)
 
     def to_dict(self):
-        data = asdict(self)
+        """The saved form: the per-CLI ``models`` and ``fallback`` views are derived on parse."""
+        data = {item.name: getattr(self, item.name) for item in fields(self)}
         for cli in CLI_MODEL_DEFAULTS:
-            del data[cli]['models']
-            del data[cli]['fallback']
-        return data
+            data[cli] = {item.name: getattr(data[cli], item.name) for item in fields(data[cli])
+                         if item.name not in ('models', 'fallback')}
+        return plain_copy(data)
+
+    def __deepcopy__(self, memo):
+        # The same copy as the default, several times faster for a connection with hundreds of models.
+        return pickle.loads(pickle.dumps(self, pickle.HIGHEST_PROTOCOL))
 
 
 def http_endpoint(url):
@@ -457,9 +479,36 @@ def agy_endpoint_base(url):
     return base
 
 
+#: Parsed connections by the exact input that produced them. One command builds its configuration
+#: several times from the same hundreds of models. The values are pickled, not objects, so that each
+#: caller gets its own and no edit reaches another configuration.
+_PARSED: dict[bytes, bytes] = {}
+
+
+def _input_key(data):
+    # marshal format 2 spells values and types alone; later formats also record object identity.
+    try:
+        return marshal.dumps(data, 2)
+    except ValueError:
+        return None  # Not plain data, which the parser itself will report.
+
+
 def parse_connections(data):
     if data is None:
         return {}
+    key = _input_key(data)
+    parsed = _PARSED.get(key) if key is not None else None
+    if parsed is not None:
+        return pickle.loads(parsed)
+    result = _parse_connections(data)
+    # Layering hands a parsed configuration back in its written form, which parses to the same result.
+    for known in (key, _input_key({name: spec.to_dict() for name, spec in result.items()})):
+        if known is not None:
+            _PARSED[known] = pickle.dumps(result, pickle.HIGHEST_PROTOCOL)
+    return result
+
+
+def _parse_connections(data):
     def invalid(path):
         raise AgentBoxError(f"Invalid external provider configuration: {path}")
     if not isinstance(data, dict):

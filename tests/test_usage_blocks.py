@@ -5,6 +5,8 @@ import itertools
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +26,41 @@ class UsageBlockTests(unittest.TestCase):
                 self.assertEqual(usage.usage_segments(), [])
                 snapshot.assert_not_called()
                 custom.assert_not_called()
+
+    def test_live_reads_run_together_and_keep_the_display_order(self):
+        """Serial reads added every provider's latency; the order of arrival must not reorder the output."""
+        together = threading.Barrier(2, timeout=10)
+
+        def claude(*, report):
+            together.wait()
+            time.sleep(0.05)
+            report("claude: last to arrive")
+            return "first"
+
+        def codex(*, report):
+            report("codex: first to arrive")
+            together.wait()
+            return "second"
+
+        messages = []
+        config = Config(usage={'enabled': ['claude', 'codex']})
+        with mock.patch('agent_box.config.effective_config', return_value=config), \
+                mock.patch.object(usage, 'claude_usage', claude), mock.patch.object(usage, 'codex_usage', codex):
+            blocks = usage.collect_usage_blocks(report=messages.append)
+        self.assertEqual([segment.text for block in blocks for segment in block.members.values()], ["first", "second"])
+        self.assertEqual(messages, ["claude: last to arrive", "codex: first to arrive"])
+
+    def test_snapshots_are_read_together_and_returned_as_asked(self):
+        """`usage --json` waited on each subscription service in turn."""
+        together = threading.Barrier(2, timeout=10)
+
+        def snapshot(provider, **options):
+            together.wait()
+            return {"provider": provider, **options}
+
+        with mock.patch.object(usage, 'usage_snapshot', snapshot):
+            found = usage.usage_snapshots(("codex", "claude"), no_cache=True)
+        self.assertEqual(found, [{"provider": "codex", "no_cache": True}, {"provider": "claude", "no_cache": True}])
 
     def test_each_switch_gates_collection_in_both_displays(self):
         """All combinations keep enabled blocks and never touch disabled sources."""

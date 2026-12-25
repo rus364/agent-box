@@ -1,5 +1,6 @@
 """External connections must be explicit, private and independent across CLIs."""
 import contextlib
+import copy
 import io
 from pathlib import Path
 import tempfile
@@ -8,9 +9,10 @@ import unittest
 from unittest.mock import patch
 
 from agent_box import cli, config_menu, external_launch, project_config
-from agent_box.config import AGENT_PROVIDERS, Config, load_config, save_config
+from agent_box import external_config as connections
+from agent_box.config import AGENT_PROVIDERS, Config, effective_config, load_config, save_config
 from agent_box.errors import AgentBoxError
-from agent_box.external_config import codex_options, toml_string, validate_connections
+from agent_box.external_config import codex_options, parse_connections, toml_string, validate_connections
 from agent_box.sessions import SESSION_ENV
 import test_config_menu as menu_tests
 
@@ -26,6 +28,73 @@ def agy_config():
         'enabled': True, 'api_key': 'private-agy-key', 'models': {'actor': {'effort': 'low'}},
         'agy': {'url': 'https://api.example/gateway', 'default_model': 'actor'},
     }}}})
+
+
+def layered_connections():
+    """Settings whose parsed form differs from the written one: defaults, discovery and per-CLI views."""
+    return {'lab': {'enabled': True, 'api_key': 'private-api-key', 'model_defaults': {'max_output_tokens': 5},
+                    'models': {
+                        'vendor/one': {'effort': 'high', 'supported_efforts': ['low', 'high'], 'context_window': 1000},
+                        'two': {'discovered': {'supported_efforts': ['low', 'high'], 'reasoning_required': True}},
+                        'three': {'claude': {'env': {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}},
+                                  'codex': {'metadata': {'nested': [1, {'value': 2}]}}},
+                        'four': {'discovered': {'effort': 'max', 'supported_efforts': ['max']}}},
+                    'codex': {'url': 'https://api.example/v1', 'default_model': 'vendor/one',
+                              'config': {'model_reasoning_effort': 'low'}},
+                    'claude': {'url': 'https://api.example'},
+                    'mcode': {'url': 'https://api.example/v1', 'api_format': 'openai-responses'}}}
+
+
+class ConnectionReuseTests(unittest.TestCase):
+    def setUp(self):
+        cache = patch.dict(connections._PARSED, clear=True)
+        cache.start()
+        self.addCleanup(cache.stop)
+
+    def test_one_command_parses_equal_connections_once(self):
+        """A command builds its configuration several times; parsing hundreds of models each time dominated it."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'config.json'
+            save_config(external_config(), path)
+            connections._PARSED.clear()
+            with patch.object(connections, '_parse_connections', wraps=connections._parse_connections) as parse:
+                saved = load_config(path)
+                for _ in range(3):
+                    effective_config(saved)
+                load_config(path)
+        # A project file has no connections; its empty section is a separate, trivial input.
+        self.assertEqual(sum(1 for call in parse.call_args_list if call.args[0]), 1)
+
+    def test_changing_one_configuration_leaves_every_other_unchanged(self):
+        """Callers edit what they loaded, so a shared object would carry one command's edit into another."""
+        data = layered_connections()
+        expected = parse_connections(data)['lab']
+        for change in (parse_connections(data)['lab'], copy.deepcopy(parse_connections(data)['lab'])):
+            change.enabled, change.api_key = False, 'other'
+            change.models['vendor/one']['supported_efforts'].append('max')
+            change.models['three']['codex']['metadata']['nested'].clear()
+            change.codex.models['vendor/one']['env']['ADDED'] = '1'
+            change.codex.config['model_reasoning_effort'] = 'high'
+        written = expected.to_dict()
+        written['models'].clear()
+        written['codex']['config'].clear()
+        self.assertEqual(parse_connections(data)['lab'], expected)
+        self.assertEqual(expected.codex.config, {'model_reasoning_effort': 'low'})
+        self.assertIn('vendor/one', expected.models)
+
+    def test_a_written_configuration_parses_to_the_same_connections(self):
+        """The cache answers for the written form, so parsing it again must not give anything else."""
+        parsed = parse_connections(layered_connections())
+        written = {name: spec.to_dict() for name, spec in parsed.items()}
+        connections._PARSED.clear()
+        self.assertEqual(parse_connections(written), parsed)
+
+    def test_a_refusal_is_repeated_for_the_same_input(self):
+        """A failed parse must not leave anything that lets the next one through."""
+        data = {'lab': {'api_key': 'k', 'codex': {'url': 'not a url'}}}
+        for _ in range(2):
+            with self.assertRaisesRegex(AgentBoxError, r'agents\.external_apis\.lab\.codex\.url'):
+                parse_connections(data)
 
 
 class ExternalTomlRenderingTests(unittest.TestCase):

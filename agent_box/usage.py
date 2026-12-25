@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -270,15 +271,37 @@ def configured_usage_layout():
         return Layout({})
 
 
+def _read_sources(reads, report, *, concurrently):
+    """Each read's result; their diagnostics follow in display order, not in order of arrival."""
+    messages = [[] for _ in reads]
+
+    def run(read, found):
+        return read(found.append if report is not None else None)
+
+    if concurrently and len(reads) > 1:
+        with ThreadPoolExecutor(max_workers=len(reads)) as pool:
+            results = list(pool.map(run, reads, messages))
+    else:
+        results = [run(read, found) for read, found in zip(reads, messages)]
+    for found in messages:
+        for message in found:
+            report(message)
+    return results
+
+
+def usage_snapshots(providers, **options):
+    """Each provider's snapshot in the given order, read at the same time."""
+    if len(providers) < 2:
+        return [usage_snapshot(provider, **options) for provider in providers]
+    with ThreadPoolExecutor(max_workers=len(providers)) as pool:
+        return list(pool.map(lambda provider: usage_snapshot(provider, **options), providers))
+
+
 def collect_usage_blocks(payload=None, *, report=None):
     """Apply one layout to explicit reads and cache-only redraws."""
     layout = configured_usage_layout()
-    values = {}
-    for provider, collect in (
-        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage),
-    ):
-        if not layout.enabled(provider):
-            continue
+
+    def subscription(provider, collect, report):
         options = {"report": report} if report is not None else {}
         try:
             if payload is None:
@@ -290,21 +313,28 @@ def collect_usage_blocks(payload=None, *, report=None):
             if report is not None:
                 report(f"{provider}: Cannot read subscription usage. Check agent-box usage {provider} --json.")
             text = PLACEHOLDER_USAGE
-        values[provider] = Segment(text, layout.color(provider))
+        return {provider: Segment(text, layout.color(provider))}
 
-    pools = [key for key in POOLS if layout.enabled(key)]
-    if pools:
+    def antigravity(report):
         try:
             observed = _agy_display(payload, allow_refresh=payload is None, report=report)
         except Exception:
             if report is not None:
                 report("agy: Cannot read subscription usage. Check agent-box usage agy --json.")
             observed = {}
-        for key in pools:
-            segment = observed.get(key)
-            values[key] = Segment(segment.text if segment else PLACEHOLDER_USAGE, layout.color(key), POOLS[key])
+        return {key: Segment(observed[key].text if observed.get(key) else PLACEHOLDER_USAGE,
+                             layout.color(key), POOLS[key]) for key in pools}
 
-    commands = _command_blocks(layout, report=report, redraw=payload is not None)
+    reads = [partial(subscription, provider, collect) for provider, collect in (
+        ("claude", claude_usage), ("codex", codex_usage), ("mcode", mcode_usage),
+    ) if layout.enabled(provider)]
+    pools = [key for key in POOLS if layout.enabled(key)]
+    if pools:
+        reads.append(antigravity)
+    reads.append(lambda report: _command_blocks(layout, report=report, redraw=payload is not None))
+    # A redraw only reads caches; an explicit command waits on a separate service for each source.
+    *found, commands = _read_sources(reads, report, concurrently=payload is None)
+    values = {key: segment for group in found for key, segment in group.items()}
     values.update({key: block.members[key] for key, block in commands.items() if not block.rotates})
     blocks = []
     for key in layout.rows():

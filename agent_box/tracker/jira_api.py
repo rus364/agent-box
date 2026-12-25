@@ -9,6 +9,7 @@ import urllib.request
 from urllib.parse import urlencode, urlsplit
 
 from .core import TrackerError
+from .transport import build_opener
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -27,7 +28,7 @@ class JiraClient:
         self.auth = ("Basic " + base64.b64encode(f"{username}:{token}".encode()).decode()
                      if username else "Bearer " + token)
         self.timeout = timeout
-        self.opener = opener or urllib.request.build_opener(NoRedirect()).open
+        self.opener = opener or build_opener(NoRedirect())
         self._cloud = None
 
     def redact(self, value):
