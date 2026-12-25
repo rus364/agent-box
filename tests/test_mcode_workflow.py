@@ -1957,14 +1957,17 @@ print(provider_runner.run(route, "worker", Path(sys.argv[1]), "\n".join(paths)))
         selected = candidate("mcode", "minimax/MiniMax-M3", "default")
         selected["fallbacks"] = [candidate("claude", "other", "high")]
         for role in ("worker", "scout", "reviewer", "sync"):
+            # Grants are what scope a worker; without them it follows the clean-checkout rule below.
+            assignment = {"writes": ["docs/"]} if role == "worker" else {}
             for stage in ("launch", "execution"):
                 failure = provider_runner.ProviderFailure("failed", "unavailable", stage=stage)
                 with self.subTest(role=role, stage=stage), patch.object(workflow, "run", side_effect=[failure, "ok"]) as run:
                     if stage == "launch" or role == "reviewer":
-                        self.assertEqual(workflow.execute(config.Config().workflow, selected, role, ".", "go")["report"], "ok")
+                        self.assertEqual(workflow.execute(config.Config().workflow, selected, role, ".", "go",
+                                                          assignment=assignment)["report"], "ok")
                     else:
                         with self.assertRaises(workflow.ProviderFailures):
-                            workflow.execute(config.Config().workflow, selected, role, ".", "go")
+                            workflow.execute(config.Config().workflow, selected, role, ".", "go", assignment=assignment)
                         self.assertEqual(run.call_count, 1)
 
     def test_mixed_routes_keep_the_review_timeout_exception_specific_to_reviewers(self):

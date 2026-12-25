@@ -198,10 +198,10 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                 step_type, state = step.get("step_type"), step.get("state")
                 if step_type == "user_input" and not (user_done or activity or failed_step) and state == "DONE":
                     user_done = True
-                elif step_type == "error_message" and state == "DONE":
+                elif step_type == "error_message":
                     # agy can retry a rejected request inside one turn. A bare
                     # pre-output error step can precede a completed response.
-                    if (user_done and not activity and type(step.get("step_index")) is int
+                    if (state == "DONE" and user_done and not activity and type(step.get("step_index")) is int
                             and not (step.get("text_delta") or step.get("thinking_delta"))
                             and ("usage" not in step or _zero_usage(step["usage"]))
                             and step.keys() <= {"conversation_id", "step_index", "step_type", "state",

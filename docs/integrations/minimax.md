@@ -273,8 +273,9 @@ If a built-in MiniMax role or fallback can run in a box, pass
 or MiniMax on a named connection. Neither mounts built-in profiles by
 default. A running box without the mount needs a stop and relaunch.
 
-A fresh profile isolates each role from live sessions, project MCP servers
-and project hooks. Without `--write-path`, a managed MiniMax worker runs
+A fresh profile isolates each role from live sessions and from your own MCP
+servers and hooks. MiniMax Code does not start MCP servers or hooks found in
+the project, and MCP calls stay denied. Without `--write-path`, a managed MiniMax worker runs
 `mcode exec --cwd CHECKOUT --permission full` with ordinary file and command
 tools, keeps the user's real `HOME` and tool/Git environment, and isolates
 only its profile via `MINIMAX_DATA_DIR`. Child agents, skills, web, MCP,

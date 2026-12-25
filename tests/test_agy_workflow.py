@@ -67,6 +67,7 @@ class AntigravityResultTests(unittest.TestCase):
             ("partial text before recovery", [dict(early_error, text_delta="partial"), active, done]),
             ("error after response activity", [active, early_error, done]),
             ("error after tool activity", [tool, tool_done, early_error, active, done]),
+            ("error step without a final state", [dict(early_error, state="ERROR"), active, done]),
             ("unknown informational step", [dict(step_type="system_message", state="DONE", step_index=1),
                                             dict(step_type="future_info", state="DONE"), active, done]),
         ):
@@ -75,6 +76,7 @@ class AntigravityResultTests(unittest.TestCase):
         for label, steps in (
             ("no response", [early_error]),
             ("error after last response", [active, done, early_error]),
+            ("open error after last response", [active, done, dict(early_error, state="ACTIVE")]),
             ("incomplete response", [early_error, active]),
             ("wrong completion index", [early_error, active, dict(done, step_index=3)]),
             ("response error", [early_error, dict(active, state="ERROR"), done]),

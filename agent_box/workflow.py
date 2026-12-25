@@ -2608,7 +2608,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
     failures = []
     candidates = [selected, *selected["fallbacks"]]
     prework_only = selected.get("prework_only") or any(c["provider"] == "freehand" for c in candidates)
-    worker_granted = role == "worker" and bool((assignment or {}).get("writes") or selected.get("scope_required"))
+    worker_granted = role == "worker" and bool((assignment or {}).get("writes"))
     # Requiring evidence delivery does not change the retry policy for
     # read-only reviews on an ordinary Codex / Claude list. Worker tool mode
     # follows explicit grants, so only granted workers are strictly scoped.

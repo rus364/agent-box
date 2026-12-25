@@ -251,14 +251,15 @@ def managed(route, role, config, private, env, root, read_paths, *, redactions=N
         cwd = Path(root)
         atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
             dict(tool_name=name, matcher=dict(kind="tool")) for name in ORDINARY_DENIED_BUILTINS]), 0o600)
-        # Keep project MCP servers disabled even though the worker runs in the checkout.
+        # Checked with MiniMax Code 0.9.2: exec starts neither project MCP servers
+        # nor project hooks from --cwd, so clearing the profile's own list is enough.
         atomic_write_json(profile / "mcp.json", {"mcpServers": {}}, 0o600)
         command = [binary, "exec", "--cwd", str(cwd), "--model", target, "--advisor", "off",
                    "--permission", "full", "--no-ptc", "--input", "-", "--output-format", "stream-json"]
         if effort and effort != "default":
             command.extend(["--effort", effort])
         return command, env, cwd, expected, None, None
-    # Project MCP servers load even with a fresh HOME. Keep cwd outside the checkout.
+    # Scoped roles must reach project files only through the scope server. Keep cwd outside the checkout.
     cwd = private / "work"
     cwd.mkdir(mode=0o700)
     atomic_write_json(profile / "permission.json", dict(version=2, allow=[], ask=[], deny=[
