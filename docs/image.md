@@ -65,7 +65,7 @@ agent-box rebuild    # pull the base image and rebuild without layer cache
 ```
 
 - `update` refreshes Codex, Claude, Antigravity CLI, Node.js 22 and npm, mise,
-  uv, Bun and the enabled Kubernetes tools.
+  uv, Bun and the enabled Kubernetes, AWS and Yandex Cloud tools.
 - Ubuntu packages, including security fixes, are refreshed only by `rebuild`.
 - APT and npm downloads are cached outside the image (`agent-box-apt`,
   `agent-box-npm`) and survive `rebuild`.

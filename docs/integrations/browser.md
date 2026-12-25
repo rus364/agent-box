@@ -25,8 +25,8 @@ temporary entry to the profile's MCP file while a session runs and removes only 
 launch, `config apply`, uninstall or the next enabled launch cleans it up;
 `agent-box config check agy` reports conflicts. Close editors on the registry
 first. For Freehand enable the browser globally, run `agent-box config apply` on
-the host and check with `agent-box freehand mcp tools agent_box_browser` (ask the
-agent to run it from its Bash tool). Each new Freehand MCP process starts a fresh
+the host and check with `agent-box [--host] freehand mcp tools agent_box_browser`, or
+ask Freehand to run `freehand mcp tools agent_box_browser` from its Bash tool. Each new Freehand MCP process starts a fresh
 profile, so cookies do not survive between calls.
 
 ## What it can reach

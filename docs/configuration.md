@@ -121,7 +121,7 @@ terminal):
 - `agents.agy.remote_control` asks for native Remote Control where eligible.
 - `agents.agy.bypass_permissions` adds `--dangerously-skip-permissions` in boxes.
 - `agents.agy.statusline` adds `agent-box statusline` to a free native slot; `/statusline`
-  toggles it and reapplying restores it.
+  toggles it, and applying again keeps that choice.
 - `agents.agy.workflow_permissions` adds the workflow and tracker commands, routine Git
   commands and the workflow state directory to Antigravity's allow list, so
   its sandbox can work in an opted-in checkout. In a linked worktree it also adds
@@ -179,7 +179,7 @@ is 5; see [model routing](integrations/workflow.md#models-and-routing).
 | `AGENT_BOX_CONFIG_DIR` | Instead of `~/.config/agent-box` |
 | `AGENT_BOX_STATE_DIR` | Instead of `~/.local/share/agent-box` |
 | `AGENT_BOX_AGENTS_DIR` | Instead of `~/.agents` for skills, see [shared skills](integrations/skills.md) |
-| `AGENT_BOX_STATUSLINE=0` | Leave Claude's status line alone when applying |
+| `AGENT_BOX_STATUSLINE=0` | Leave the Claude and Antigravity status lines alone when applying |
 | `AGENT_BOX_ENV_<NAME>` | Set `<NAME>` in the session, see [extra environment variables](usage.md#extra-environment-variables) |
 
 Choices for one launch are [session options](usage.md#session-options).
