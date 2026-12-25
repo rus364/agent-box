@@ -497,7 +497,8 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
 - **Native handoff at launch.** The plain managed command (`workflow delegate`,
   `workflow review` or `workflow sync` without `--native` or `--managed`)
   selects after reserve filtering and any balancing. When
-  the session's CLI can run the selected built-in candidate on a verified profile with inherited speed, it returns a
+  the session's CLI can run the selected built-in candidate on a verified
+  profile with inherited speed, it returns a
   `launch: native` [handoff](#text-delivery) with `profile`, `message` and
   `result_command`, plus `task_call` for a MiniMax scout. A reserve fallback
   can qualify even after inspection reported `managed`. Use the plain
