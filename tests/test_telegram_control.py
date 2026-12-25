@@ -427,6 +427,20 @@ class TelegramControlTests(unittest.TestCase):
         self.assertEqual(offsets, [(0, 0), (0, 4), (0, 0)])
         handle.assert_not_called()
 
+    def test_commands_from_a_group_list_carry_the_bot_name(self):
+        """Telegram appends the name when the owner picks a listed command in a group."""
+        with (mock.patch.object(self.bot, "show_usage") as usage, mock.patch.object(self.bot, "show_menu") as menu,
+              mock.patch.object(control, "paste_text") as paste):
+            for command, _ in self.bot.COMMANDS:
+                self.handle(f"/{command}@fixture_bot")
+            self.handle("/status@fixture_bot")
+        usage.assert_called_once()
+        menu.assert_called_once()
+        paste.assert_not_called()
+        texts = [body["text"] for body in self.requests("sendMessage")]
+        self.assertEqual(texts[0], control.HELP)
+        self.assertIn("Unknown command", texts[1])
+
     def test_commands_explain_the_missing_step_without_injecting_text(self):
         """Reserved commands must never be sent to the selected pane."""
         with mock.patch.object(control, "capture") as capture, mock.patch.object(control, "paste_text") as send:

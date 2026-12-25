@@ -864,6 +864,8 @@ class Bot:
             return
         self.last_message_id = message_id
         command, _, arg = value.strip().partition(" ")
+        # A group's command list sends "/usage@bot_name".
+        command = command.partition("@")[0]
         if command == "/help" and not arg:
             self.say(HELP)
             return
