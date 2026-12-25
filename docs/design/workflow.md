@@ -168,8 +168,8 @@ while existing managed worktrees remain usable.
   that restart tool servers or close inherited descriptors. A new server
   cannot acquire the grant after the launcher exits. Tracker updates and
   comments hold the locks until their subprocess exits.
-  When a failed worker could have
-  edited files, the [model routing rules](#model-routing) require a clean tree before retrying.
+  The [model routing rules](#model-routing) decide which failed workers hand
+  their edits to the next candidate.
 - `workflow.worker.delegate` and `workflow.scout.delegate` (on by default)
   switch a role to `self` without emptying its list, which was the only switch
   and discarded the saved candidates. Off does not stop workers from taking
@@ -390,7 +390,8 @@ verify the affected tracker text and record recovery with `--reconcile`.
 - Managed sync continues on the next candidate after any failure except a
   cancellation, three unusable answers or an unconfirmed tracker write. After
   possible writes the next agent gets the recorded updates. The stopped run is
-  kept in the record as `previous_writes` and `previous_run`, so repeated
+  kept in the record as `previous_writes` and `previous_run`. If the new run
+  cannot start, the stopped record is restored with `last_attempt`, so repeated
   failures lose nothing. When Codex
   completed its turn, the answer counts and an unfinished read stays a diagnostic.
   Exhaustion without possible writes leaves the original event and commit

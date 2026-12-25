@@ -659,6 +659,49 @@ class PlanSyncTests(WorkflowCase):
             self.assertEqual(self.run_workflow("sync", "1", "--managed")["status"], "UPDATED")
         self.assertIn('"stopped": "NATIVE"', run.call_args.args[3])
 
+    def test_a_rerun_that_cannot_start_keeps_the_stopped_run(self):
+        """An outage between two runs must not turn recorded writes into an ordinary request that anything may replace."""
+        self.config.workflow.sync.policy, self.config.workflow.sync.events = "always", ["plan", "after"]
+        head = workflow.gw.head_sha(self.root)
+        request = {"status": "REQUIRED", "task": "1", "event": "after", "head": head}
+        saved = {"confirmed_updates": [{"task": "2", "comment": "71"}]}
+        for event, displaced in (("plan", {}), ("manual", {"displaced": {"prior": request}})):
+            prior = {"status": "ERROR", "backend": "managed", "task": "1", "event": event, "head": head,
+                     "reason": "lost", **saved, **displaced}
+            for failure in (ProviderFailure("Limit", "quota", stage="preflight"), KeyboardInterrupt()):
+                with self.subTest(event=event, failure=type(failure).__name__):
+                    plan_sync.clear_queued(self.root, self.task, self.sync_scope)
+                    plan_sync.save(self.root, self.task, self.sync_scope, prior)
+                    with patch.object(workflow, "run", side_effect=failure), \
+                            self.assertRaises((workflow.NoSyncProvider, KeyboardInterrupt)):
+                        self.run_workflow("sync", "1", "--managed", "--event", "after")
+                    record = plan_sync.last_result(self.root, self.task, self.sync_scope)
+                    self.assertTrue(record.pop("last_attempt")["reason"])
+                    self.assertEqual(record, prior)
+                    self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
+                    plan_sync.schedule(self.root, self.binding, self.adapter, self.config, self.task, "after", head=head)
+                    with patch.object(workflow, "run", return_value="Sync: UPDATED") as run:
+                        self.run_workflow("sync", "1", "--managed")
+                    self.assertIn('"comment": "71"', run.call_args.args[3])
+
+    def test_a_rerun_reads_the_commit_of_the_request_the_stopped_run_served(self):
+        """After a squash merge the source is outside the base history; reading HEAD would leave the request open."""
+        self.config.workflow.sync.policy, self.config.workflow.sync.events = "auto", ["after"]
+        self.config.workflow.sync.paths = ["never/*"]
+        gw = workflow.gw
+        base = gw.current_branch(self.root)
+        gw.git(self.root, "switch", "-c", "source")
+        gw.git(self.root, "commit", "--allow-empty", "-m", "Source")
+        source = gw.head_sha(self.root)
+        gw.git(self.root, "switch", base)
+        plan_sync.save(self.root, self.task, self.sync_scope,
+                       {"status": "ERROR", "backend": "managed", "task": "1", "event": "after", "head": source})
+        with patch.object(workflow, "run", return_value="Sync: UPDATED") as run:
+            result = self.run_workflow("sync", "1", "--managed", "--event", "after")
+        self.assertEqual((result["status"], result["head"]), ("UPDATED", source))
+        self.assertIn(f"Recorded commit: {source}", run.call_args.args[3])
+        self.assertIsNone(plan_sync.queued_request(self.root, self.task, self.sync_scope))
+
     def test_a_native_handoff_names_a_retry_that_keeps_the_event_and_model(self):
         """A subagent that does not start must not cost a written recovery report or change the user's model."""
         self.config.workflow.sync.models = [candidate("codex", "gpt-sync", "high")]

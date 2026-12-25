@@ -1272,6 +1272,39 @@ class DelegateCommandTests(WorkflowCase):
                 self.assertTrue(changed.exists())
                 changed.unlink()
 
+    def test_edits_already_handed_over_do_not_stop_a_later_worker(self):
+        """Only the worker that failed decides; the edits before it belong to the assignment by then."""
+        self.config.workflow.worker.models += [candidate("codex", "second", "high"), candidate("codex", "third", "high")]
+        partial = self.root / "partial work.py"
+
+        def provider(route, *args, **kwargs):
+            if route["model"] == "third":
+                return ANSWER
+            if route["model"] == "second":
+                raise provider_runner.ProviderFailure("No answer", "invalid-report", stage="execution")
+            partial.write_text("unfinished")
+            raise provider_runner.ProviderFailure("Limit", "quota", stage="execution")
+
+        with patch.object(workflow, "run", side_effect=provider) as run:
+            self.assertEqual(self.delegate("worker", "--managed")["route"]["model"], "third")
+        self.assertIn("partial work.py", run.call_args.args[3])
+
+    def test_checkout_state_sees_another_edit_to_a_changed_file(self):
+        """Git quotes some names and joins renames, so its readable lines cannot locate those files."""
+        spaced, renamed = self.root / "a file.py", self.root / "new name.py"
+        spaced.write_text("one")
+        (self.root / "old.py").write_text("value = 1\n" * 20)
+        gw.git(self.root, "add", ".")
+        gw.git(self.root, "commit", "-m", "Files")
+        spaced.write_text("two")
+        gw.git(self.root, "mv", "old.py", "new name.py")
+        for path in (spaced, renamed):
+            before = workflow.checkout_state(self.root)
+            path.write_text(path.read_text() + "more")
+            with self.subTest(path=path.name):
+                self.assertNotEqual(workflow.checkout_state(self.root), before)
+        self.assertEqual(workflow.checkout_state(self.root), workflow.checkout_state(self.root))
+
     def test_a_broken_assignment_does_not_pay_for_the_whole_list(self):
         """Three unusable answers point at the assignment; outages in between say nothing about it."""
         self.config.workflow.scout.models = [candidate("codex", f"scout-{number}", "high") for number in range(6)]

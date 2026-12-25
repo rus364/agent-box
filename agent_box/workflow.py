@@ -2923,14 +2923,14 @@ def checkout_state(root):
 
     ``None`` means unknown, which never equals a known state.
     """
-    changes = {}
+    files = {}
     try:
-        for line in gw.worktree_changes(root):
+        for name in gw.changed_files(root):
             info = None
             with contextlib.suppress(OSError):
-                info = os.lstat(Path(root) / line[3:])
-            changes[line] = info and (info.st_mtime_ns, info.st_size)
-        return gw.head_sha(root), changes
+                info = os.lstat(Path(root) / name)
+            files[name] = info and (info.st_mtime_ns, info.st_size)
+        return gw.head_sha(root), gw.worktree_changes(root), files
     except (AgentBoxError, OSError, subprocess.SubprocessError):
         return None
 
@@ -2946,7 +2946,7 @@ def successor_note(category, before, after):
         note += f" The checkout moved from commit {before[0]} to {after[0]}."
     if after[1]:
         note += (" These uncommitted changes are in the checkout. Some may predate that worker: "
-                 f"{gw.change_sample(list(after[1]))}")
+                 f"{gw.change_sample(after[1])}")
     return note + "\n"
 
 
@@ -2980,7 +2980,7 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
     failures, previous_writes = [], []
     rejected, note = 0, ""
     # Only a successor needs to know what a worker changed.
-    before = checkout_state(root) if role == "worker" and len(candidates) > 1 else None
+    before = current = checkout_state(root) if role == "worker" and len(candidates) > 1 else None
     for index, candidate in enumerate(candidates, 1):
         try:
             diagnostics = {"usage": None}
@@ -3036,7 +3036,9 @@ def execute(config, selected, role, root, prompt, read_paths=(), on_completed=No
             if role == "worker" and not exc.before_work:
                 last = index == len(candidates)
                 after = None if last else checkout_state(root)
-                kept = after is None or after != before
+                # Edits of an earlier worker are already handed over; only this one's can need a check.
+                kept = after is None or after != current
+                current = after
                 cut_off = exc.category in PROVIDER_UNAVAILABLE | {"provider-error"}
                 if last or exc.category == "timeout" or kept and not cut_off:
                     raise failure(f"Managed worker failed ({exc.category}): {exc} Any edits it made are kept in the checkout. "

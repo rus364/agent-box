@@ -390,9 +390,18 @@ def _retires_queued(root, head, queued):
     return bool(queued) and queued.get("event") == "after" and _covers_request(root, head, queued)
 
 
+def _outstanding_request(record):
+    """The request a record still owes: its own, or the one a stopped run took over."""
+    if not record or record.get("status") not in PENDING:
+        return record if record and record.get("status") == "REQUIRED" else None
+    if record.get("event", "manual") != "manual":
+        return {"status": "REQUIRED", **{key: record[key] for key in ("task", "event", "head") if key in record}}
+    return _outstanding_request(record.get("displaced", {}).get("prior"))
+
+
 def _required_request(event, prior, queued):
     if event != "manual":
-        return next((request for request in (queued, prior)
+        return next((request for request in (queued, _outstanding_request(prior))
                      if request and request.get("status") == "REQUIRED" and request.get("event") == event), None)
     return None
 
@@ -487,8 +496,19 @@ def _save_required(root, task, scope, result):
 
     prior = displaced.get("prior")
     restore_queued = displaced.get("queued")
+    stopped = displaced.get("stopped")
     with sync_record_lock(root, task.id):
         queued = queued_request(root, task, scope)
+        if stopped and "reconciliation" not in delivered:
+            # Nothing ran, so the stopped run and its recorded writes stay the current state.
+            if not queued or queued == displaced.get("parked"):
+                if restore_queued:
+                    _save_queued_request(root, task, scope, restore_queued)
+                else:
+                    clear_queued(root, task, scope)
+            attempt = {key: delivered[key] for key in ("reason", "failures") if key in delivered}
+            save(root, task, scope, {**stopped, "last_attempt": attempt})
+            return
         # A newer request can arrive after startup. The prior may also have
         # been parked in the queue by this run and can go back to the main receipt.
         if restore_queued and (not queued or queued == prior
@@ -679,12 +699,11 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
               f"References: {str(settings.references).lower()}\n")
     # Writers may continue during the run, so every project read uses this commit.
     checkout_head = head = workflow.gw.head_sha(root)
-    if not prior or prior.get("status") not in PENDING:
-        if ((required_head := _request_head(request)) and not _covers_request(root, head, request)
-                and workflow.gw._has_commit(root, required_head)):
-            # Integration may remove the task checkout and leave a squash source outside the base history.
-            head = required_head
-        _require_request_head(root, head, event, request)
+    if ((required_head := _request_head(request)) and not _covers_request(root, head, request)
+            and workflow.gw._has_commit(root, required_head)):
+        # Integration may remove the task checkout and leave a squash source outside the base history.
+        head = required_head
+    _require_request_head(root, head, event, request)
     if head is None:
         raise AgentBoxError("Plan sync reads project files at a commit; create the first commit before running it")
     prompt += (f"Recorded commit: {head}. Read project files at this commit (for example `git show {head}:PATH`); "
@@ -708,7 +727,7 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                                   *(["--model", model] if model is not None else []), "--managed", "--output", "reference"])
     # Only task lock holders write pending records, so this check stays valid.
     prior = _saved_result(root, task, scope)
-    previous_writes, previous_run, recovery = [], None, None
+    previous_writes, previous_run, recovery, stopped = [], None, None, None
     if prior and prior.get("status") not in ("UPDATED", "UNCHANGED"):
         previous_writes = list(prior.get("previous_writes", ()))
     if prior and prior.get("status") in PENDING:
@@ -725,6 +744,10 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
             from .provider_runner import recovered_sync_report
             for key, value in recovered_sync_report(recovery).items():
                 prior.setdefault(key, value)
+        stopped = {key: value for key, value in prior.items() if key not in ("recovery", "last_attempt")}
+        if "displaced" in stopped:
+            # That run did start, so what stopped before it lives on only in previous_writes.
+            stopped["displaced"] = {key: value for key, value in stopped["displaced"].items() if key != "stopped"}
         latest = workflow.write_evidence(prior["status"], prior)
         known = {key: value for key, value in (previous_writes[-1] if previous_writes else {}).items() if key != "stopped"}
         if not previous_writes or any(latest.get(key) != known.get(key) for key in workflow.WRITE_EVIDENCE):
@@ -791,17 +814,14 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                 result["checkout_head"] = checkout_head
         displaced = {}
         queued_replacement = None
-        if prior and prior["status"] in PENDING:
-            # The stopped run may have taken over a request; keep that one if this run cannot start.
-            displaced.update({"prior": prior, **prior.pop("displaced", {})})
-            if prior.get("event", "manual") != "manual":
-                prior = {"status": "REQUIRED", **{key: prior[key] for key in ("task", "event", "head") if key in prior}}
-        if prior and prior["status"] == "REQUIRED":
-            displaced.setdefault("prior", prior)
+        if stopped:
+            displaced["stopped"] = stopped
+        if prior := _outstanding_request(prior):
+            displaced["prior"] = prior
             # A subsequent queued request may already supersede the main receipt.
             if not _covers_request(root, head, prior) and (
                     not queued or covers_queued or not _can_replace_request(root, _request_head(queued), prior)):
-                queued_replacement = prior
+                queued_replacement = displaced["parked"] = prior
         if queued and (covers_queued or queued_replacement):
             displaced["queued"] = queued
         if displaced:
