@@ -30,8 +30,8 @@ coordinator implements the change. You can run the coordinating session on
 Orchestrator: its planner and executor share one conversation. Subagents,
 `/swarm` and `run_workflow` are handy for reading and research. For changes
 and reviews of a tracked task, `workflow delegate` and `workflow review` work
-better: agent-box does not see what the native helpers edit, and their verdicts
-do not count in `workflow review`. If you do let a helper edit, make sure no
+better: the checkout lock does not cover native helpers, so one can write while
+an assigned worker does, and their verdicts do not count in `workflow review`. If you do let a helper edit, make sure no
 other worker writes in that checkout until it finishes. The `ab-work` skill
 gives the coordinator the same advice. A review uses a fresh assigned agent or a configured
 GitHub cloud reviewer, with acceptance tied to the reviewed head.
