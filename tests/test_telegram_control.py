@@ -1487,7 +1487,7 @@ class TelegramControlTests(unittest.TestCase):
         for last_moment in (False, True):
             with self.subTest(last_moment=last_moment):
                 draft = self.draft_frame("follow-up", CLAUDE_BUSY)
-                frames = [(screen, CLAUDE_BUSY)] * 2 + [(draft_screen, draft if last_moment else CODEX_DIALOG)]
+                frames = [(screen, CLAUDE_BUSY)] * 2 + [(draft_screen, draft)] * last_moment + [(draft_screen, CODEX_DIALOG)]
                 results = [b"", b"sent\n", b""] + ([b"changed\n"] if last_moment else [])
                 with (mock.patch.object(control, "capture", side_effect=frames),
                       mock.patch.object(control, "_tmux", side_effect=results) as tmux):
@@ -1520,11 +1520,27 @@ class TelegramControlTests(unittest.TestCase):
                 frames += [(screen, draft), (screen, CLAUDE_BUSY)] if delivered else [(screen, draft)] * (control.EDITOR_READS - 2)
                 results = [b"", b"sent\n", b""] + ([b"sent\n"] if delivered else [])
                 with (mock.patch.object(control, "capture", side_effect=frames),
+                      mock.patch.object(control, "REDRAW_TIMEOUT", 4 if delivered else 0),
                       mock.patch.object(control, "_tmux", side_effect=results) as tmux):
                     self.handle(value)
                 self.assertEqual(tmux.call_count, len(results))
                 self.assertEqual(self.requests("sendMessage")[-1]["text"],
                                  "Delivered." if delivered else control.UNSENT_DRAFT)
+
+    def test_a_slow_redraw_does_not_leave_the_reply_unsent(self):
+        """A busy computer draws the paste late or moves the cursor before Enter. Neither needs the owner's help."""
+        self.bot.selected = self.one
+        screen = self.screen(cursor_y="2")
+        draft = self.draft_frame("follow-up", CLAUDE_EDITOR)
+        late = [(screen, CLAUDE_EDITOR)] * (control.EDITOR_READS * 3)
+        for name, frames, enters in (("late paste", [*late, (screen, draft)], [b"sent\n"]),
+                                     ("moved cursor", [(screen, draft)] * 2, [b"changed\n", b"sent\n"])):
+            frames = [(screen, CLAUDE_EDITOR)] * 2 + frames + [(screen, CLAUDE_EDITOR)]
+            with (self.subTest(name), mock.patch.object(control, "capture", side_effect=frames),
+                  mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b"", *enters]) as tmux):
+                self.handle("follow-up")
+                self.assertEqual(sum("send-keys" in str(call) for call in tmux.call_args_list), len(enters))
+                self.assertEqual(self.requests("sendMessage")[-1]["text"], "Delivered.")
 
     def test_an_ignored_enter_is_reported_instead_of_repeated(self):
         """Only an empty editor proves the send. A false "Delivered" hides the text, a second Enter may approve."""
@@ -1537,7 +1553,7 @@ class TelegramControlTests(unittest.TestCase):
             frames = iter([(screen, CLAUDE_EDITOR)] * 2 + [(screen, draft)])
             with (self.subTest(after=after),
                   mock.patch.object(control, "capture", side_effect=lambda *_a, **_k: next(frames, (screen, after))),
-                  mock.patch.object(control, "SUBMIT_TIMEOUT", 0.1),
+                  mock.patch.object(control, "REDRAW_TIMEOUT", 0.1),
                   mock.patch.object(control, "_tmux", side_effect=[b"", b"sent\n", b"", b"sent\n"]) as tmux):
                 self.handle("follow-up")
                 self.assertEqual(sum("send-keys" in str(call) for call in tmux.call_args_list), 1)

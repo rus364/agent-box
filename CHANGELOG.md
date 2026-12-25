@@ -2,12 +2,13 @@
 
 ## Unreleased
 
-- **Automatic Telegram command list.** When session control connects, the bot
-  replaces its chat's command list with `/menu`, `/usage` and `/help`, removing
-  foreign or retired entries. Nothing needs to be run.
+- **The bot's command list updates itself.** When session control connects, the
+  bot sets its chat's list to `/menu`, `/usage` and `/help` and removes entries
+  left by other tools. `agent-box notify menu` is gone. Without session control,
+  agent-box leaves the list alone.
   [Telegram session control](docs/integrations/telegram.md#session-control)
-- `agent-box notify menu` is gone. Without session control, agent-box leaves the
-  bot's list alone.
+- A Telegram reply is sent even if the session draws the pasted text up to
+  4 seconds late, for example on a busy computer.
 
 ## 0.6.2
 
