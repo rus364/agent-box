@@ -1,277 +1,128 @@
 # k3s cluster
 
-Off by default. When enabled, every project gets its own Kubernetes cluster:
-a single-node [k3s](https://k3s.io) in a sidecar container next to the
-workspace box, in your rootless Podman. The agent uses it with `kubectl` and
-`helm` from the box as it would any cluster: it can deploy, test and tear down
-without a cluster of yours in reach.
-
-```text
-workspace box (unprivileged)             k3s sidecar (rootless Podman)
-  kubectl ── 127.0.0.1:PORT ── pasta ──► host 127.0.0.1:PORT ──► API :6443
-  KUBECONFIG (read-only)                  own network, own volume
-```
-
-No root on the host and no extra privilege for the box. The sidecar is
-privileged only inside its own user namespace, which is as far as rootless
-Podman reaches.
+Off by default. Each enabled project gets its own single-node
+[k3s](https://k3s.io) cluster in a rootless Podman sidecar next to the box. The
+agent uses `kubectl` and `helm` to deploy, test and tear down without reaching any
+cluster of yours. The box gets no extra privilege; nothing needs root on the host.
 
 ## Enabling it
 
-In `agent-box config`, open **Workspace box → k3s cluster** and turn on `enabled`
-(`box.k3s.enabled`). `kubectl` and `helm` come from the `kubernetes` tool
-group, which is on by default; agent-box warns when the cluster is on and that
-group is off.
-
-Keep the global switch off when only some projects need a cluster. For one
-launch, with or without a project configuration file:
+Turn on **Workspace box → k3s cluster → enabled** (`box.k3s.enabled`), globally or
+for one project:
 
 ```bash
-agent-box --k3s codex
-agent-box --no-k3s codex
+agent-box config set --project box.k3s.enabled=true
+agent-box --k3s codex        # or --no-k3s: one launch, saves nothing
+agent-box build              # optional: fetch the k3s image (about 250 MB) first
 ```
 
-These flags do not save settings. A running box keeps its cluster choice;
-an opposite explicit flag requires `agent-box stop` before relaunching.
-Both flags also work with `--host`. Host and container joins inherit the
-active project choice, including when it is disabled; an explicit conflicting
-flag requires stopping the project sessions and relaunching. Nested boxes still withhold k3s and
-report why, including when `--k3s` was explicit.
+The first launch starts the cluster and waits for a Ready node. In the box the
+kubeconfig is read-only at `~/.kube/k3s.yaml`, selected by `KUBECONFIG`, with
+context `agent-box`; a host `k3s.yaml` you forward conflicts with it, rename it or
+disable k3s. `kubectl` and `helm` come from the `kubernetes` image group (on by
+default).
 
-On the host, MiniMax Code's `acp` and foreground `app-server` sessions
-use the managed kubeconfig while keeping their protocol streams direct.
-Login, proxy and daemon management commands do not reserve a cluster.
+The same setting applies to `--host`, which then needs local rootless Podman and
+`kubectl` (and `helm` if used). Host and box share the cluster; agent-box sets
+`KUBECONFIG` for the agent only and leaves your shell and `~/.kube/config` alone.
+A failed cluster stops the launch rather than falling back to another context.
+Host sessions are not a credential sandbox. Over SSH the API listens on the host
+running agent-box.
 
-```bash
-agent-box build     # optional: fetches the k3s image (about 250 MB) ahead of time
-agent-box claude
-```
-
-The first launch starts the cluster and waits for a Ready node, about ten
-seconds once the image is present. Inside the box the generated kubeconfig is
-read-only at `~/.kube/k3s.yaml`, selected through `KUBECONFIG`, and the context
-is named `agent-box`. Forwarded host files keep their names, including
-`~/.kube/config`. A selected host `k3s.yaml` conflicts with the generated file;
-rename it or disable k3s before launching:
-
-```bash
-kubectl get nodes
-helm install ...
-```
-
-A project can switch it on for itself in `.agent-box.json`:
-
-Use **Project settings → Workspace box → k3s cluster** in `agent-box config`,
-or `agent-box config set --project box.k3s.enabled=true`. The file can also
-include the other cluster settings:
+The first active session sets the project's choice and later sessions follow it.
+An opposite explicit flag needs `agent-box stop` (and end host sessions). After a
+package update, stop older host sessions that share k3s before starting a new one.
+Boxes started inside a box get no cluster.
 
 ```json
 {"box": {"k3s": {"enabled": true, "traefik": true, "ports": ["8080:80"], "manifests": "deploy/k3s"}}}
 ```
 
-`agent-box --host` uses the same `box.k3s.enabled` setting and cluster recipe.
-With k3s enabled it starts or reuses the project's rootless-Podman sidecar,
-waits for a Ready node and checks `/readyz` from the host before starting the
-agent. Install `kubectl` on the host; install `helm` there if your work needs it.
-Failure stops the launch instead of falling back to another Kubernetes context.
-
-Both modes use the existing managed kubeconfig under
-`~/.local/share/agent-box/runtime/workspaces/<id>/k3s/kubeconfig` (mode `0600`).
-The host agent receives its path through its own `KUBECONFIG` environment;
-there is no per-session copy or merge with your kubeconfig. Your shell's
-variable and `~/.kube/config` stay unchanged. Disabled host sessions retain
-ordinary host Kubernetes access; host mode is not a credential sandbox.
-
-The first active session chooses the project policy. Later host/container
-sessions inherit it even if saved enablement changes. A host-only project
-created without k3s cannot gain it through another session's flag. End all
-sessions before changing that choice. After a package update, a host session
-joins older sessions that share no cluster. Older sessions that share k3s, or
-whose exit would stop it, must be stopped and relaunched first.
-
-Native support requires local Linux/rootless Podman. Remote Podman and nested
-host-k3s launches are refused. Over SSH, the API loopback belongs to the Linux
-host executing agent-box, not your workstation; no tunnel or LAN publication
-is added.
-
-A box started inside a workspace box, through the `podman` tool group, gets
-no cluster either: k3s cannot start in nested Podman. The launch says so,
-`agent-box doctor` there reports `none in a nested box`, and `agent-box build`
-there does not fetch the k3s image. The outer box keeps its own cluster.
-
 ## Settings
 
-Settings live under **Workspace box → k3s cluster** (`box.k3s`), except the
-port editor under **Workspace box → Network**. All may be set per project;
-project port publications are restricted to loopback.
+**Workspace box → k3s cluster** (`box.k3s`); ports are edited under
+**Workspace box → Network**. All may be set per project.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `enabled` | off | Run the shared cluster and select its kubeconfig in both launch modes |
-| `lifetime` | `persistent` | `persistent`: runs until `agent-box stop`, so deployments survive between sessions. `box`: stops after the box and last host session end |
-| `persistent_data` | on | Off creates disposable data, deleted on stop. A retained volume blocks this choice |
-| `traefik` | off | k3s's ingress controller |
-| `servicelb` | on | Addresses for LoadBalancer services, Traefik's included |
-| `metrics_server` | off | `kubectl top` and HorizontalPodAutoscalers |
-| `local_storage` | on | The `local-path` StorageClass for PVCs |
+| `enabled` | off | Run the cluster and select its kubeconfig |
+| `lifetime` | `persistent` | `persistent`: runs until `agent-box stop`. `box`: stops after the box and last host session end |
+| `persistent_data` | on | Off makes disposable data, deleted on stop |
+| `traefik` | off | Ingress controller |
+| `servicelb` | on | Addresses for LoadBalancer services |
+| `metrics_server` | off | `kubectl top` and autoscaling |
+| `local_storage` | on | `local-path` StorageClass |
 | `network_policy` | on | NetworkPolicy enforcement |
-| `cpus`, `memory` | no limit | Limits for the whole sidecar, such as `2` and `4g` |
-| `ports` | none | `[IP:]HOST:CONTAINER[/tcp|udp]`; defaults to host `127.0.0.1` and TCP |
-| `manifests` | none | A project directory k3s applies itself (YAML and `HelmChart`), mounted read-only |
-| `registry_mirrors` | none | `{"docker.io": ["https://mirror.example"]}` rendered into k3s's `registries.yaml` |
-| `extra_args` | none | Extra `k3s server` flags, such as `["--cluster-cidr=10.60.0.0/16"]` |
-| `version` | pinned | A `rancher/k3s` tag such as `v1.33.5-k3s1`; empty is the release agent-box pins by digest |
-| `ready_timeout` | 180 | Seconds a launch waits for a Ready node |
+| `cpus`, `memory` | no limit | Sidecar limits, such as `2` and `4g` |
+| `ports` | none | `[IP:]HOST:CONTAINER[/tcp\|udp]`, default loopback TCP; other addresses only in global or personal settings |
+| `manifests` | none | Project directory of YAML and `HelmChart` applied at start and on change, mounted read-only; may not leave the project |
+| `registry_mirrors` | none | `{"docker.io": ["https://mirror.example"]}`, without credentials |
+| `extra_args` | none | Extra `k3s server` flags |
+| `version` | pinned | A `rancher/k3s` tag such as `v1.33.5-k3s1` |
+| `ready_timeout` | 180 | Seconds to wait for a Ready node |
 
-Changing anything but `lifetime`, `persistent_data` and `ready_timeout`
-recreates the sidecar container on the same data volume. A recreated sidecar
-publishes a new API port, so the box is recreated with it. While the box is
-running, a launch with changed settings refuses instead: run `agent-box stop`
-first. When replacing a sidecar, agent-box checks the host and obtains
-the requested image before removing the running container. A failed host
-check or image pull leaves that container running.
-
-**Opening the cluster from your browser.** With `traefik` on and
-`"ports": ["8080:80"]`, an Ingress answers at `http://127.0.0.1:8080`. Ports
-default to host loopback. Explicit non-loopback binds are available only in
-global settings. See [workspace networking](../networking.md). From inside the box use
-`kubectl port-forward` as with any cluster.
-
-**Bootstrapping a project.** `manifests` names a directory of the project, such
-as `deploy/k3s`. k3s applies its YAML and `HelmChart` resources at start and
-again whenever a file changes. A path that leaves the project, directly or
-through a symlink, is refused.
-
-**Choosing a version.** k3s cannot downgrade existing data. Before moving to an
-older `version`, delete the cluster with `agent-box stop --cluster-data`.
-
-There is no choice of CNI: the cluster uses k3s's flannel and kube-proxy.
-Cilium needs BPF privileges in the host's own user namespace, which no rootless
-container can hold.
+Changing anything except `lifetime`, `persistent_data` and `ready_timeout`
+recreates the sidecar on the same data, and the box with it: a running box refuses
+the launch until `agent-box stop`. With only `ports` changed it accepts the launch
+and keeps its ports, unless it publishes a non-loopback port you removed. A failed check or image pull leaves the old
+sidecar running. To open an Ingress from your browser use `traefik` with
+`"ports": ["8080:80"]` at `http://127.0.0.1:8080`, or `kubectl port-forward` in the
+box. k3s cannot downgrade data: run `agent-box stop --cluster-data` before an
+older `version`. The CNI is k3s's flannel; Cilium cannot run rootless.
 
 ## Lifetime and data
 
-Host and workspace sessions share the same volume. A new launch with
-`persistent_data: false` refuses to reuse retained data, including a volume
-whose disposable status cannot be verified. Keep `persistent_data: true`
-to use that data. An existing disposable volume becomes persistent when
-a host reservation succeeds or a box is created with retention enabled.
-The cluster's lifetime and retention take effect together. A failed admission
-leaves the previous policy in force, even if the launcher has already saved
-new box settings. A later settings change cannot undo retention.
-
-To start over, first save any data you need and end the project's sessions.
-**`agent-box stop --cluster-data` permanently deletes the cluster and its data.**
-This also removes the managed kubeconfig and cluster state directory.
-If unexpected files prevent directory removal, inspect them and retry.
-With no cluster or data left, the command reports that nothing was found.
-The next launch can create a fresh disposable volume.
-
-Before a box is created, a failed start of a box-lifetime cluster rolls
-back only the new sidecar start and any new disposable storage. If another
-session takes over that start, the original launch must retry and cannot
-undo the new session's policy, even after that session exits. Once the
-box is created, its recorded policy applies when it ends, even if the CLI
-fails to start. A persistent-lifetime cluster can outlive a failed host
-readiness check. Both stop commands use its recorded storage policy.
+The data is the volume `agent-box-k3s-<workspace id>`, shared by host and box
+sessions. **`agent-box stop --cluster-data` permanently deletes the cluster and its
+data** and its kubeconfig; if unexpected files block removal, inspect them and
+retry. Once data was kept, a later `persistent_data: false`
+refuses to reuse it.
 
 | Event | Cluster | Data |
 | --- | --- | --- |
-| The box ends (`lifetime: persistent`) | keeps running | kept |
-| Last box/host consumer ends (`lifetime: box`) | stopped by agent-box | kept unless `persistent_data` is off |
-| A host session detaches | keeps running | kept |
-| `agent-box --host stop` | stops after host sessions end, unless a box still uses it | follows creation-time retention policy |
+| Box ends, `lifetime: persistent` | keeps running | kept |
+| Last consumer ends, `lifetime: box` | stopped | kept unless `persistent_data` is off |
+| `agent-box --host stop` | stops when host sessions end, unless a box uses it | creation-time policy |
 | `agent-box stop` | stopped | kept, unless `persistent_data` is off |
 | `agent-box stop --cluster-data` | removed | deleted |
 | `agent-box workspaces rm` / `prune` | removed | deleted after you confirm |
 | `enabled` turned off | stopped when the next box is created | kept |
 | `agent-box uninstall` | removed | kept |
-| `agent-box uninstall --purge` | removed | listed by volume name and deleted after confirmation or with `--yes` |
+| `agent-box uninstall --purge` | removed | listed and deleted after confirmation or `--yes` |
 
-Ordinary `agent-box stop` refuses before changing anything while native host
-sessions remain. End them with `agent-box --host stop` first. Workspace removal,
-prune and uninstall likewise refuse to remove resources beneath tracked host
-sessions. An exit of one session never stops a cluster used by another.
-
-The same project has one Podman cluster across `AGENT_BOX_STATE_DIR`
-profiles. Both lifetimes use the profile that admitted the cluster until
-it stops through agent-box. The owner is recorded on disk, so a reboot or
-an unexpected sidecar exit cannot release the volume to another profile.
-Before switching profiles, end the sessions and run `agent-box stop` from
-the original profile. Its storage policy applies on stop.
-If stopping is interrupted before the ownership change is published, retry
-`agent-box stop` from that profile even if the sidecar has already exited.
-
-With `lifetime: box`, a box that ends on its own (its last detached session
-finished) is noticed at the next agent-box command for the project. An abruptly killed host runner is likewise recovered by the next project
-command; its surviving agent still counts as a consumer. Until
-then the idle cluster uses about 500 MB of memory and a few percent of a core.
-
-The data lives in the Podman volume `agent-box-k3s-<workspace id>`; the
-container and network carry the same name. `agent-box workspaces` lists every
-project's cluster with its data size and directory, and `agent-box workspaces
-rm` deletes a cluster together with the rest of what that project keeps.
+`agent-box stop`, workspace removal and uninstall refuse while host sessions are
+running: end them with `agent-box --host stop`. One project has one cluster across
+state directories: end sessions and `agent-box stop` from the profile that started
+it before switching. If a stop is interrupted, retry it from that profile. A box
+that ends on its own, or a killed host runner, is noticed at the next agent-box
+command for the project; an idle cluster uses about 500 MB until then.
 
 ## Trust boundary
 
 > [!IMPORTANT]
-> The agent is cluster-admin in its cluster. A privileged pod, a `hostPath: /`
-> volume, `hostPID` or `hostNetwork` all land in the **sidecar**: its
-> filesystem, its processes, its network. Your home directory is not mounted.
-> The sidecar has its own `/tmp`; workspace extra mounts are not inherited.
-> Root in a pod is root in the sidecar's user namespace, which maps to your
-> own user on the host.
+> The agent is cluster-admin. Privileged pods, `hostPath: /`, `hostPID` and
+> `hostNetwork` land in the **sidecar**, not on your host: your home and extra
+> mounts are not there. Root in a pod is root in the sidecar's user namespace,
+> which maps to your own user.
 
-What the cluster adds over the box alone:
+Pods have the same outbound network as the box, and a privileged pod has a wider
+kernel surface than the box, comparable to the `podman` group. The kubeconfig holds
+the admin certificate, kept with mode 0600 in
+`~/.local/share/agent-box/runtime/workspaces/<id>/k3s/` and mounted read-only.
 
-- Pods have the same outbound network as the box.
-- A privileged pod has a wider kernel surface than the unprivileged box,
-  comparable to the `podman` tool group.
-- Registry mirrors carry no credentials: a URL with a user or password is refused.
-- The kubeconfig holds the cluster's admin client certificate. agent-box
-  renders it under
-  `~/.local/share/agent-box/runtime/workspaces/<id>/k3s/` with mode `0600` and
-  mounts that directory read-only into the box.
+## Requirements and troubleshooting
 
-## Requirements
+cgroup v2 with `cpu`, `cpuset`, `io`, `memory` and `pids` delegated to your user
+(the first launch names a missing one; on systemd add a `user@.service` drop-in
+with `Delegate=cpu cpuset io memory pids` and log in again), rootless Podman with
+pasta (5 or later), amd64 or arm64.
 
-- cgroup v2 with the `cpu`, `cpuset`, `io`, `memory` and `pids` controllers
-  delegated to your user, because the kubelet creates cgroups for its pods.
-  agent-box reads what Podman reports and does not depend on the init system;
-  the first launch names any controller that is missing. On a systemd host,
-  delegate them with a drop-in for `user@.service` containing
-  `Delegate=cpu cpuset io memory pids`, then log in again.
-- Rootless Podman with pasta networking (Podman 5 and later).
-- amd64 or arm64.
+`agent-box doctor` checks the cluster from the box (`k3s cluster: OK ...` or
+`disabled`).
 
-## Checking it
-
-```bash
-agent-box doctor
-```
-
-The check runs inside the box through the same kubeconfig an agent uses:
-
-```text
-k3s cluster:         OK (agent-box-k3s-0123456789abcdef   Ready   control-plane   2d   v1.36.4+k3s1)
-```
-
-Disabled is a normal state:
-
-```text
-k3s cluster:         disabled (turn on box.k3s in 'agent-box config')
-```
-
-## Troubleshooting
-
-**The launch says the cluster was not ready in time.** The message ends with
-the sidecar's log. A slow first start, such as images still being pulled for
-Traefik, can need a larger `ready_timeout`.
-
-**`kubectl` says the connection was refused.** The sidecar was recreated or
-stopped after the box started. End the box with `agent-box stop` and launch
-again; the new box forwards the current port.
-
-**A name is taken.** agent-box never touches a container, network or volume
-named `agent-box-k3s-…` that it did not create for the project. Rename or
-remove that object yourself.
+- **Not ready in time.** The message ends with the sidecar log; a slow first
+  start, such as pulling Traefik, may need a larger `ready_timeout`.
+- **`kubectl` connection refused.** The sidecar was recreated or stopped after the
+  box started: `agent-box stop` and relaunch.
+- **A name is taken.** agent-box never touches an `agent-box-k3s-…` container,
+  network or volume it did not create; rename or remove it.
