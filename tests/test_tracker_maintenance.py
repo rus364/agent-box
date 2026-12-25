@@ -199,12 +199,13 @@ class MaintenanceTests(unittest.TestCase):
         self.client.tasks[5]['description'] = '## Abnahme\n- [ ] erste Prüfung\n- [ ] zweite Prüfung\n- [ ] dritte Prüfung\n'
         self.client.revisions['/tasks/5'] = 'rev-1'
         listing = self.run_cli('checklist', '5')
-        self.assertEqual(listing['revision'], 'rev-1')
         self.assertEqual([item['index'] for item in listing['items']], [1, 2, 3])
-        updated = self.run_cli('check', '5', '1', '3', '--revision', 'rev-1')
+        # A comment or another field moves the task revision, but not the numbered items.
+        self.client.revisions['/tasks/5'] = 'rev-2'
+        updated = self.run_cli('check', '5', '1', '3', '--revision', listing['revision'])
         self.assertEqual([item['checked'] for item in checkboxes(updated.description)], [True, False, True])
         self.assertEqual([path for path, _ in self.client.writes], ['/tasks/5'])
-        undone = self.run_cli('check', '5', '1', '--revision', 'rev-1', '--undo')
+        undone = self.run_cli('check', '5', '1', '--revision', listing['revision'], '--undo')
         self.assertEqual([item['checked'] for item in checkboxes(undone.description)], [False, False, True])
 
     def test_a_checklist_read_before_someone_else_edited_it_changes_nothing(self):
@@ -220,7 +221,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_an_edit_needs_a_revision_the_provider_actually_returned(self):
         """Without an ETag the comparison would pass on two empty strings and prove nothing."""
         self.client.tasks[5]["description"] = "- [ ] erste Prüfung\n"
-        with self.assertRaisesRegex(TrackerError, "no revision"):
+        with self.assertRaisesRegex(TrackerError, "reread tracker checklist"):
             self.run_cli("check", "5", "1", "--revision", "")
         self.assertEqual(self.client.writes, [])
 
