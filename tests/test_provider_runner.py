@@ -1951,6 +1951,13 @@ print(json.dumps(dict(type="turn.completed")))
             failure = self.fail_response(data, code=1, route={**self.route, "provider": "codex"}, result=b"")
         self.assertEqual(failure.category, "unavailable")
 
+    def test_an_unknown_event_after_a_failed_codex_turn_keeps_its_category(self):
+        """A trailing event the parser skips must not turn an outage into an unexplained failure."""
+        failed = {"type": "turn.failed", "error": {"message": "unexpected status 503 Service Unavailable"}}
+        expected = self.r.codex_usage(io.BytesIO(json.dumps(failed).encode()))["terminal_failure"]
+        data = b"\n".join(json.dumps(event).encode() for event in (failed, {"type": "future_ping"}))
+        self.assertEqual(self.r.codex_usage(io.BytesIO(data))["terminal_failure"], expected)
+
     def test_an_out_of_scope_call_is_open_only_while_no_end_is_reported(self):
         """A completed or failed out-of-scope call is closed; only a start without an end stays incomplete."""
         item = {"type": "mcp_tool_call", "id": "1", "server": "other", "tool": "read", "arguments": {"entry": "private"}}
@@ -1992,7 +1999,9 @@ print(json.dumps(dict(type="turn.completed")))
             return b"\n".join(json.dumps(event).encode() for event in events)
 
         completed = [{"type": "turn.completed", "usage": {}}]
+        trailing = [*completed, {"type": "future_ping"}]
         for tool, last, category in (("history", completed, None), ("inspect_path", completed, None),
+                                     ("history", trailing, None), ("edit_file", trailing, "denied"),
                                      ("history", [], "invalid-report"), ("edit_file", completed, "denied")):
             with self.subTest(tool=tool, last=last):
                 data = stream(tool, last)

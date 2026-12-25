@@ -533,7 +533,7 @@ class RunnerRecoveryMatrixTests(unittest.TestCase):
     def test_an_answer_recovered_at_the_limit_keeps_every_stream_warning(self):
         """The coordinator needs the same warnings whether the answer came in time or at the limit."""
         for provider in PROVIDERS:
-            for case, expected in (("unknown", "Ignored unknown stream events"), ("tool_refusal", "tool_issues=")):
+            for case, expected in (("unknown", "Skipped stream events"), ("tool_refusal", "tool_issues=")):
                 if (provider, case) == ("codex", "tool_refusal"):
                     continue  # Ordinary Codex workers record no tool refusals at any time.
                 with self.subTest(provider=provider, case=case):
