@@ -478,12 +478,12 @@ class MiniMaxUsageTests(unittest.TestCase):
         """A missing mount cannot select a native host login in a home workspace."""
         with mock.patch("agent_box.runtime.inside_box", return_value=True), \
                 mock.patch("agent_box.runtime.KEEPER_PATH", Path(__file__)), \
-                mock.patch("agent_box.mcode.profiles_mounted", return_value=False) as mounted, \
-                mock.patch.object(paths, "CONTAINER_MCODE_ROOT", self.root / "box"):
+                mock.patch("agent_box.mcode.profile_mounted", return_value=False) as mounted, \
+                mock.patch.object(paths, "MCODE_PROFILES_HOME", self.root / "box"):
             self.assertFalse(usage.usage_snapshot("mcode")["fresh"])
             self.http.assert_not_called()
             mounted.return_value = True
-            self.login(self.root / "box/work", region="cn")
+            self.login(self.root / "box/.minimax-work", region="cn")
             self.assertTrue(usage.usage_snapshot("mcode")["fresh"])
             self.assertTrue(self.http.call_args.args[0].startswith("https://www.minimaxi.com/"))
 

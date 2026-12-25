@@ -61,6 +61,8 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.enterContext(mock.patch.object(runtime.host_k3s, "kept_api_port", return_value=None))
         self.enterContext(mock.patch.object(runtime.k3s, "check_host"))
         self.enterContext(mock.patch.object(runtime, "KEEPER_PATH", runtime.PACKAGE_ROOT / "keeper.sh"))
+        self.real_profile_mounted = mcode.profile_mounted
+        self.enterContext(mock.patch.object(mcode, "profile_mounted", return_value=True))
         self.real_launch = runtime.launch_in_workspace_container
         self.launch = self.enterContext(mock.patch.object(runtime, "launch_in_workspace_container", return_value=3))
 
@@ -86,22 +88,17 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertIn("MCODE_PROVIDER_API_KEY", flags)
         self.assertNotIn("private-key", str(flags))
         self.assertIsNone(self.launch.call_args.kwargs.get("pane_env"))
-        self.assertEqual(env["MINIMAX_DATA_DIR"], str(runtime.CONTAINER_MCODE_ROOT / "work"))
+        self.assertEqual(env["MINIMAX_DATA_DIR"], str(paths.mcode_profile_home("work")))
 
-    def test_unrequested_minimax_directory_cannot_block_unrelated_boxes(self):
-        """Only a launch requesting the private account mount needs a usable directory."""
+    def test_redirected_minimax_directory_blocks_box_creation(self):
+        """Because MiniMax state is always mounted, a redirected directory blocks new boxes."""
         directory = paths.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
         directory.parent.mkdir(parents=True, exist_ok=True)
         directory.symlink_to(self.workspace.cwd, target_is_directory=True)
-        for args in (["claude", "--help"], ["codex", "--version"], ["shell"], ["doctor"],
-                     ["mcode", "--version"], ["mcode", "provider", "list"]):
-            settings = {mcode.DATA_ENV: "/custom"} if "provider" in args else {}
-            with self.subTest(args=args), mock.patch.dict(self.config.box.env.set, settings):
-                with self.assertRaises(SystemExit) as status:
+        for args in (["shell"], ["mcode", "login"]):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(AgentBoxError, "cannot verify workspace mcode"):
                     runtime.runtime_main(args, runtime.PACKAGE_ROOT)
-                self.assertEqual(status.exception.code, 3)
-        with self.assertRaisesRegex(AgentBoxError, "cannot verify workspace mcode"):
-            runtime.runtime_main(["mcode", "login"], runtime.PACKAGE_ROOT)
 
     def test_detached_server_cannot_outlive_the_guard_in_either_mode(self):
         """A flag value or positional separator must not hide a daemon action."""
@@ -147,17 +144,16 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         reserve.assert_not_called()
         probe.assert_not_called()
 
-    def test_herdr_accepts_a_new_publication_only_with_the_same_profile_mount(self):
+    def test_herdr_accepts_a_new_publication_with_forwarded_profiles(self):
         """A fresh keeper changes its publication ID even when all access choices match."""
         from agent_box import herdr
 
-        def create(shared):
+        def create():
             config = Config()
-            config._mcode_state = shared
             return runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, config)
 
-        original = create(True)
-        replacement = create(True)
+        original = create()
+        replacement = create()
         self.assertNotEqual(original.policy_id, replacement.policy_id)
         original.creation_config._box_policy = runtime.workspace_box_policy(original)
         original = replace(original, admitted_id="first")
@@ -169,17 +165,16 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         })
         try:
             herdr.validate_shape(replacement)
-            with self.assertRaisesRegex(AgentBoxError, "box settings differ"):
-                herdr.validate_shape(create(False))
         finally:
             herdr._replacing.reset(token)
 
-    def test_profiles_are_admitted_per_box_and_never_under_the_shared_runtime(self):
-        """A later shell cannot inherit a login merely by reusing the same project."""
+    def test_profiles_are_always_mounted_with_host_auth_only(self):
+        """Every new box gets private workspace MiniMax state with only host auth/ bound inside it."""
         root = runtime.workspace_runtime_state(self.workspace).root
         profiles = runtime.mcode_state_root(runtime.STATE_ROOT, root.name)
         self.assertIn(profiles, runtime.workspace_state_dirs(root.name))
         self.assertFalse(profiles.is_relative_to(root))
+        default_home = paths.mcode_profile_home("default")
 
         def create(*argv, api_provider=""):
             options, args = launch_options.parse(list(argv))
@@ -187,37 +182,28 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 runtime.runtime_main(args, runtime.PACKAGE_ROOT, options, api_provider=api_provider)
             return self.launch.call_args.args[0]
 
-        for args in (("mcode", "login"), (), ("--mcode-state", "shell")):
+        for args in (("mcode", "login"), (), ("shell",), ("claude",), ("codex",)):
             admitted = create(*args)
-            self.assertEqual(admitted.binds[runtime.CONTAINER_MCODE_ROOT], (profiles, False))
-        for args in (("--version",), ("--help",), ("exec", "--help"), ("login", "--help")):
-            self.assertNotIn(runtime.CONTAINER_MCODE_ROOT, create("mcode", *args).binds)
-        for agent in ("shell", "claude", "codex"):
-            other = create(agent)
-            self.assertFalse(any(profiles.is_relative_to(src) for src, _ in other.binds.values() if src))
-            self.assertNotEqual(admitted.base_config_hash, other.base_config_hash)
-        self.config.box.env.set = {mcode.DATA_ENV: "/chosen"}
-        self.assertNotIn(runtime.CONTAINER_MCODE_ROOT, create("mcode").binds)
-        self.config.box.env.set.clear()
+            self.assertEqual(admitted.binds[default_home], (profiles / "default", False))
+            self.assertEqual(admitted.binds[default_home / "auth"], (default_home / "auth", False))
+        parsed, rest = launch_options.parse(["--mcode-state", "shell"])
+        self.assertEqual(parsed, launch_options.LaunchOptions())
+        self.assertEqual(rest, ["--mcode-state", "shell"])
         server = ("app-server", "--data-dir", "/project/account", "--stdio")
-        self.assertNotIn(runtime.CONTAINER_MCODE_ROOT, create("mcode", *server).binds)
+        create("mcode", *server)
         self.assertEqual(self.launch.call_args.args[4][mcode.DATA_ENV], "/project/account")
-        for spec in (other, admitted):
-            spec.creation_config._box_policy = runtime.workspace_box_policy(spec)
-            with mock.patch.object(runtime, "existing_workspace_spec", return_value=spec):
-                checked = replace(spec, check_mcode=True)
-                if spec is other:
-                    self.assertEqual(create("mcode", *server), checked)
-                    with mock.patch("agent_box.external_launch.selected_model"):
-                        self.assertEqual(create("mcode", api_provider="fixture"), checked)
-                        with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
-                            create("--mcode-state", "mcode", api_provider="fixture")
-                    for args in (("--version",), ("--help",), ("exec", "--help"), ("login", "--help")):
-                        self.assertEqual(create("mcode", *args), checked)
-                    with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
-                        create("mcode")
-                else:
-                    self.assertEqual(create("mcode"), checked)
+        old_binds = {dst: src for dst, src in admitted.binds.items()
+                     if dst not in (default_home, default_home / "auth")}
+        old_box = replace(admitted, binds=old_binds)
+        old_box.creation_config._box_policy = runtime.workspace_box_policy(old_box)
+        admitted.creation_config._box_policy = runtime.workspace_box_policy(admitted)
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=old_box):
+            with self.assertRaisesRegex(AgentBoxError, "agent-box stop.*agent-box mcode"):
+                create("mcode")
+            for args in (("--version",), ("--help",), ("exec", "--help"), ("login", "--help")):
+                self.assertEqual(create("mcode", *args), replace(old_box, check_mcode=True))
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=admitted):
+            self.assertEqual(create("mcode"), replace(admitted, check_mcode=True))
 
     def test_workspace_binds_cannot_expose_a_future_profiles_accounts(self):
         """A second state root can appear below a directory a first box already mounts."""
@@ -235,17 +221,18 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                 for path in (first, future, future.parent, future.parent.parent, root):
                     with self.assertRaisesRegex(AgentBoxError, "private host state"):
                         runtime.protect_mounts({path: (path, True)})
-                destination = runtime.CONTAINER_MCODE_ROOT
-                runtime.protect_mounts({destination: (future, False)})
+                destination = paths.mcode_profile_home("default")
+                runtime.protect_mounts({destination: (future / "default", False),
+                                        destination / "auth": (destination / "auth", False)})
                 runtime.protect_container_mounts({"Mounts": [{"Destination": str(destination), "Type": "bind",
-                                                              "Source": str(future), "RW": True}]})
-                for invalid in (future.parent, future / "default", paths.herdr_state_root()):
+                                                              "Source": str(future / "default"), "RW": True}]})
+                for invalid in (future.parent, future, paths.herdr_state_root()):
                     with self.assertRaisesRegex(AgentBoxError, "MiniMax profile mount"):
                         runtime.protect_mounts({destination: (invalid, False)})
                 future.parent.mkdir(parents=True)
                 future.symlink_to(first)
                 with self.assertRaisesRegex(AgentBoxError, "MiniMax profile mount"):
-                    runtime.protect_mounts({destination: (future, False)})
+                    runtime.protect_mounts({destination: (future / "default", False)})
 
     def test_launch_secrets_are_outside_a_siblings_project_bind(self):
         """A project can contain another launcher's state before the second box exists."""
@@ -294,12 +281,12 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                     self.assertTrue(inherited.keys().isdisjoint(child))
 
     def test_nested_box_without_profiles_refuses_implicit_login(self):
-        """A shell-first box may use a custom directory but cannot silently lose a login."""
+        """A box missing forwarded MiniMax mounts may use a custom directory but cannot silently lose a login."""
         with (mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
               mock.patch.dict(os.environ, {"AGENT_BOX_MCODE_ROOT": "/project"}, clear=True),
-              mock.patch.object(mcode, "profiles_mounted", return_value=False),
+              mock.patch.object(mcode, "profile_mounted", return_value=False),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
-            with self.assertRaisesRegex(AgentBoxError, "--mcode-state"):
+            with self.assertRaisesRegex(AgentBoxError, "agent-box stop"):
                 runtime.host_main("mcode", ["login"])
             call.assert_not_called()
             with mock.patch("agent_box.external_launch.selected_model"):
@@ -312,18 +299,31 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
             runtime.host_main("mcode", ["login"])
             self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], "/chosen")
 
-    def test_nested_profile_needs_the_exact_writable_mount(self):
-        """A parent bind, a directory in the image or a stale environment cannot opt in."""
-        target = runtime.CONTAINER_MCODE_ROOT
-        for path, mode, present in ((target, "rw", True), (target, "ro", False),
-                                    (target.parent, "rw", False), (target / "other", "rw", False)):
-            data = f"123 10 1:2 / {path} {mode},relatime - ext4 /dev/example rw\n".encode()
-            with self.subTest(path=path, mode=mode), mock.patch("builtins.open", mock.mock_open(read_data=data)):
-                self.assertEqual(mcode.profiles_mounted(), present)
-        for inherited in ("/project", str(target / "../outside"), str(target / "x/y")):
+    def test_nested_profile_needs_both_profile_and_auth_rw_mounts(self):
+        """A missing auth/ bind, read-only mount, or parent bind cannot pass as a forwarded profile."""
+        home = paths.mcode_profile_home("default")
+        auth = home / "auth"
+        cases = (
+            ((home, "rw"), (auth, "rw"), True),
+            ((home, "rw"), (auth, "ro"), False),
+            ((home, "ro"), (auth, "rw"), False),
+            ((home.parent, "rw"), None, False),
+            ((home, "rw"), None, False),
+        )
+        with mock.patch.object(mcode, "profile_mounted", self.real_profile_mounted):
+            for first, second, present in cases:
+                lines = [f"123 10 1:2 / {first[0]} {first[1]},relatime - ext4 /dev/example rw"]
+                if second is not None:
+                    lines.append(f"124 10 1:2 / {second[0]} {second[1]},relatime - ext4 /dev/example rw")
+                data = ("\n".join(lines) + "\n").encode()
+                with (self.subTest(first=first, second=second), tempfile.NamedTemporaryFile() as mountinfo):
+                    mountinfo.write(data)
+                    mountinfo.flush()
+                    self.assertEqual(mcode.profile_mounted("default", Path(mountinfo.name)), present)
+        for inherited in ("/project", str(home / "../outside"), str(home / "x/y")):
             env = {mcode.PROFILE_DIR_ENV: inherited, mcode.DATA_ENV: inherited}
             with self.subTest(inherited=inherited), self.assertRaises(AgentBoxError):
-                mcode.workspace_environment(target, ["login"], env)
+                mcode.workspace_environment(["login"], env)
 
     def test_workspace_mounts_cannot_replace_the_pinned_runtime(self):
         """A host wrapper reporting the expected version must never replace the image binary."""
@@ -364,7 +364,6 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         cases = [
             (["mcode"], "", {}),
             (["mcode", "--version"], "named", {}),
-            (["--mcode-state", "claude", "--version"], "", {}),
         ]
         model = {"provider": "mcode", "model": "minimax/MiniMax-M4"}
         for role in ("worker", "scout", "review", "sync"):
@@ -430,7 +429,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
     def test_literal_help_is_an_interactive_prompt(self):
         """MiniMax Code 0.8 accepts a help flag, but has no help subcommand."""
         self.assertTrue(mcode.interactive(["help"]))
-        self.assertIn(mcode.PROFILE_DIR_ENV, mcode.workspace_environment(runtime.CONTAINER_MCODE_ROOT, ["help"], {}))
+        self.assertIn(mcode.PROFILE_DIR_ENV, mcode.workspace_environment(["help"], {}))
 
     def test_remote_control_request_reports_local_only_without_changing_minimax(self):
         """A working terminal alone cannot confirm that the phone can drive the session."""
@@ -537,7 +536,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
               self.assertRaises(SystemExit)):
             runtime.runtime_main(["mcode", "--profile", "work"], runtime.PACKAGE_ROOT)
         env = record.call_args.kwargs["route_env"]
-        self.assertEqual(env[mcode.DATA_ENV], str(runtime.CONTAINER_MCODE_ROOT / "work"))
+        self.assertEqual(env[mcode.DATA_ENV], str(paths.mcode_profile_home("work")))
         self.assertEqual(env["SELECTED"], "fixture")
         self.assertEqual(env["HTTPS_PROXY"], proxy["HTTPS_PROXY"])
         self.assertEqual(env["MCODE_PROVIDER_API_KEY"], "private-key")
@@ -704,12 +703,12 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_nested_profile_switch_preserves_only_explicit_roots(self):
         """The parent's generated path must not silently redirect a different account's login."""
-        self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))
-        parent = mcode.workspace_environment(runtime.CONTAINER_MCODE_ROOT, ["--profile=personal"], {})
-        parent.update({"MAVIS_DATA_DIR": str(runtime.CONTAINER_MCODE_ROOT / "personal"),
-                       "__MAVIS_RUNTIME_MANAGED": "1"})
+        personal = paths.mcode_profile_home("personal")
+        work = paths.mcode_profile_home("work")
+        parent = mcode.workspace_environment(["--profile=personal"], {})
+        parent.update({"MAVIS_DATA_DIR": str(personal), "__MAVIS_RUNTIME_MANAGED": "1"})
         for extra, args, expected in [
-                ({}, [], str(runtime.CONTAINER_MCODE_ROOT / "personal")), ({}, ["--profile", "work"], str(runtime.CONTAINER_MCODE_ROOT / "work")),
+                ({}, [], str(personal)), ({}, ["--profile", "work"], str(work)),
                 ({"MAVIS_DATA_DIR": "/custom"}, ["--profile=work"], "/custom"),
                 ({mcode.DATA_ENV: "/my-account"}, ["--profile=work"], "/my-account")]:
             with (self.subTest(expected=expected), mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
@@ -727,8 +726,8 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         """A nested provider command and its observer must agree after Bash strips a custom root."""
         self.enterContext(mock.patch.object(runtime, "inside_box", return_value=True))
         self.enterContext(mock.patch.object(mcode, "check_image"))
-        mounts = self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))
-        child = runtime.CONTAINER_MCODE_ROOT / "child"
+        mounts = self.enterContext(mock.patch.object(mcode, "profile_mounted", return_value=True))
+        child = paths.mcode_profile_home("child")
         args = ["--profile", "child", "provider", "list"]
         source = {mcode.SAVED_DATA: "/mounted/custom", mcode.BROKER: "local", mcode.SAVED_REGION: "cn"}
         with mock.patch.dict(os.environ, source, clear=True), mock.patch.object(runtime.subprocess, "call", return_value=0) as call:
@@ -748,18 +747,19 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         self.assertEqual(runtime.mcode_bridge.mcode_account.profile_directory(env, lookup), expected)
             self.config.box.env.set = {}
             mounts.return_value = False
-            with self.assertRaisesRegex(AgentBoxError, "no MiniMax profiles"):
+            with self.assertRaisesRegex(AgentBoxError, "does not mount MiniMax profile 'child'"):
                 runtime.host_main("mcode", args)
             with self.assertRaisesRegex(AgentBoxError, "Invalid MiniMax"):
                 runtime.host_main("mcode", ["--profile=../outside", "provider", "list"])
 
     def test_explicit_nested_profile_variable_overrides_only_a_generated_root(self):
         """MINIMAX_PROFILE must be able to select an account from the parent pane."""
-        self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))
-        parent = mcode.workspace_environment(runtime.CONTAINER_MCODE_ROOT, ["--profile=personal"], {})
-        parent.update({"MAVIS_DATA_DIR": str(runtime.CONTAINER_MCODE_ROOT / "personal")})
+        personal = paths.mcode_profile_home("personal")
+        work = paths.mcode_profile_home("work")
+        parent = mcode.workspace_environment(["--profile=personal"], {})
+        parent.update({"MAVIS_DATA_DIR": str(personal)})
         self.config.box.env.set = {"MINIMAX_PROFILE": "work"}
-        for source, expected in ((parent, str(runtime.CONTAINER_MCODE_ROOT / "work")), (parent | {mcode.DATA_ENV: "/custom"}, "/custom")):
+        for source, expected in ((parent, str(work)), (parent | {mcode.DATA_ENV: "/custom"}, "/custom")):
             with (self.subTest(expected=expected), mock.patch.object(runtime, "inside_box", return_value=True),
                   mock.patch.object(mcode, "check_image"), mock.patch.dict(os.environ, source, clear=True),
                   mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
@@ -789,8 +789,9 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_explicit_parent_directory_stays_selected_despite_a_new_profile(self):
         """Passing the same path deliberately must override the inherited profile marker."""
-        parent = mcode.workspace_environment(runtime.CONTAINER_MCODE_ROOT, ["--profile=personal"], {})
-        parent.update({"MAVIS_DATA_DIR": str(runtime.CONTAINER_MCODE_ROOT / "personal")})
+        personal = paths.mcode_profile_home("personal")
+        parent = mcode.workspace_environment(["--profile=personal"], {})
+        parent.update({"MAVIS_DATA_DIR": str(personal)})
         for key in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
             for value in (None, parent[key]):
                 options = runtime.LaunchOptions(env=[(key, value)])
@@ -799,7 +800,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                       mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
                     runtime.host_main("mcode", ["--profile=work", "provider", "list"], options)
                     env = call.call_args.kwargs["env"]
-                    self.assertEqual(env[mcode.DATA_ENV], str(runtime.CONTAINER_MCODE_ROOT / "personal"))
+                    self.assertEqual(env[mcode.DATA_ENV], str(personal))
                     self.assertNotIn(mcode.PROFILE_DIR_ENV, env)
 
     def test_directory_aliases_respect_launch_precedence_in_every_mode(self):
@@ -845,7 +846,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         self.assertEqual(self.guarded_argv(self.launch.call_args.args[2]), [mcode.BINARY, *args])
         for empty in (["--profile", ""], ["--profile="]):
             with self.subTest(empty=empty), self.assertRaisesRegex(AgentBoxError, "Invalid MiniMax Code profile"):
-                mcode.workspace_environment(Path("/state"), empty, {})
+                mcode.workspace_environment(empty, {})
 
     def test_invalid_profile_starts_no_workspace_resources(self):
         """A rejected launch has no consumer to release a box-scoped cluster."""
@@ -921,7 +922,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         """A trailing space can distinguish a mounted account from an unrelated sibling."""
         for name in (mcode.DATA_ENV, "MAVIS_DATA_DIR"):
             for value in ("/srv/account ", " relative account ", "/srv/ordinary"):
-                selected = mcode.workspace_environment(Path("/state"), [], {name: value})
+                selected = mcode.workspace_environment([], {name: value})
                 self.assertEqual(Path(selected[mcode.DATA_ENV].strip()), Path.cwd() / value)
 
     def test_host_signal_status_survives_direct_and_supervised_launch(self):
@@ -996,9 +997,10 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
         """Profile names become state directories before the CLI validates them."""
         for name in ("../outside", "/etc", "x/y", ".", "foo..bar", "CON", "a" * 65):
             with self.subTest(name=name), self.assertRaises(AgentBoxError):
-                mcode.workspace_environment(Path("/state"), ["--profile=" + name], {})
-        self.assertEqual(mcode.workspace_environment(Path("/state"), [], {"MINIMAX_PROFILE": "dev"})[mcode.DATA_ENV], "/state/dev")
-        self.assertEqual(mcode.workspace_environment(Path("/state"), [], {"MAVIS_DATA_DIR": "/custom"})[mcode.DATA_ENV], "/custom")
+                mcode.workspace_environment(["--profile=" + name], {})
+        self.assertEqual(mcode.workspace_environment([], {"MINIMAX_PROFILE": "dev"})[mcode.DATA_ENV],
+                         str(paths.mcode_profile_home("dev")))
+        self.assertEqual(mcode.workspace_environment([], {"MAVIS_DATA_DIR": "/custom"})[mcode.DATA_ENV], "/custom")
 
     def test_relative_account_survives_a_nested_working_directory_change(self):
         """The nested process should use the selected directory even from a different cwd."""
@@ -1094,12 +1096,12 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                                  Path("/fresh"))
                 self.assertNotIn(external_launch.API_ENV, explicit)
                 for box in (False, True):
-                    child = runtime.CONTAINER_MCODE_ROOT / "child" if box else paths.mcode_profile_home("child")
+                    child = paths.mcode_profile_home("child")
                     for args, overlay, expected in (([], {}, Path("/parent")), (["--profile=child"], {}, child),
                                                      (["--profile=child"], {alias: "/explicit"}, Path("/explicit"))):
                         with (self.subTest(alias=alias, box=box, args=args, overlay=overlay),
                               mock.patch.object(runtime, "inside_box", return_value=box),
-                              mock.patch.object(mcode, "check_image"), mock.patch.object(mcode, "profiles_mounted", return_value=True),
+                              mock.patch.object(mcode, "check_image"),
                               mock.patch.object(runtime.shutil, "which", return_value="/bin/mcode"),
                               mock.patch.dict(os.environ, env, clear=True),
                               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
@@ -1191,7 +1193,6 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_nested_host_rejects_explicit_k3s_conflicts_in_both_directions(self):
         """A nested --host runs in the admitted box and cannot change its cluster policy."""
-        self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))
         for enabled in (True, False):
             self.config.box.k3s.enabled = enabled
             state = runtime.workspace_runtime_state(self.workspace)
@@ -1221,7 +1222,6 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_nested_resume_and_batch_use_the_box_cluster_without_host_ownership(self):
         """Inside a workspace the existing box owns its sidecar and already has a kubeconfig."""
-        self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))
         self.config.box.k3s.enabled = True
         source = {"KUBECONFIG": "/box/k3s.yaml"}
         for args in (["--profile", "work", "--continue"], ["exec", "prompt"], ["acp"], ["app-server", "--stdio"]):
@@ -1239,14 +1239,13 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
     def test_box_shell_host_launch_reuses_profile_and_rejects_self_update(self):
         """An in-box --host launch must find the same persistent account after a restart."""
-        self.enterContext(mock.patch.object(mcode, "profiles_mounted", return_value=True))
         with (mock.patch.object(runtime, "inside_box", return_value=True), mock.patch.object(mcode, "check_image"),
               mock.patch.object(runtime.shutil, "which", side_effect=lambda name: name),
               mock.patch.dict(os.environ, {"AGENT_BOX_MCODE_ROOT": "/project"}, clear=True),
               mock.patch.object(runtime.subprocess, "call", return_value=0) as call):
             runtime.host_main("mcode", ["--profile", "demo", "provider", "list"])
             self.assertEqual(self.guarded_argv(call.call_args.args[0]), [mcode.BINARY, "--profile", "demo", "provider", "list"])
-            self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], str(runtime.CONTAINER_MCODE_ROOT / "demo"))
+            self.assertEqual(call.call_args.kwargs["env"][mcode.DATA_ENV], str(paths.mcode_profile_home("demo")))
             with self.assertRaisesRegex(AgentBoxError, "agent-box build"):
                 runtime.host_main("mcode", ["update"])
             call.assert_called_once()
@@ -1614,6 +1613,8 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                           shlex.quote(str(runtime.PACKAGE_ROOT.parent)))
                  .replace("mcode.check_local_image_mounts()",
                           f"mcode.check_local_image_mounts(mcode.Path({str(mountinfo)!r}))")
+                 .replace('mcode.profile_mounted("default")',
+                          f'mcode.profile_mounted("default", mcode.Path({str(mountinfo)!r}))')
                  .replace("version, _ = probe_image()", 'mcode.BINARY = "./mcode"\n    version, _ = probe_image()'))
         return subprocess.check_output(["bash", "-c", probe], cwd=directory, text=True,
                                        env={"NODE_OPTIONS": "--require=/missing.cjs"})
@@ -1629,7 +1630,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
                         self.assertIn("0.8.8", report)
                         self.assertIn("agent-box build", report)
                     else:
-                        self.assertEqual(report.split(), ["mcode:", version])
+                        self.assertEqual(report.split()[:2], ["mcode:", version])
 
     def test_doctor_blocks_overlaid_mcode_before_the_version_probe(self):
         """An overlaid runtime can print the expected version and still be unsafe to run."""
@@ -1647,7 +1648,7 @@ class MiniMaxLaunchTests(IsolatedRuntimeTest):
 
             clean = self.doctor_mcode_report(directory, "/project")
             self.assertEqual(called.read_text(), "--version\n")
-            self.assertEqual(clean.split(), ["mcode:", mcode.IMAGE_VERSION])
+            self.assertEqual(clean.split()[:2], ["mcode:", mcode.IMAGE_VERSION])
 
     def test_local_image_probe_is_clean_from_the_first_process(self):
         """A clean inner version command cannot undo a preload in the outer shell."""

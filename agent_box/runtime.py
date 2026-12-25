@@ -70,7 +70,6 @@ from .paths import (
     CONFIG_ROOT,
     CONTAINER_LAUNCHER_ROOT,
     CONTAINER_LAUNCHER,
-    CONTAINER_MCODE_ROOT,
     CONTAINER_LAUNCH_ENV,
     PACKAGE_ROOT,
     HOST_LAUNCHER,
@@ -1011,8 +1010,7 @@ def workspace_state_root(workspace_id: str) -> Path:
 def workspace_private_mounts(workspace_id: str) -> dict[Path, Path]:
     """Per-workspace mounts outside the state tree also need shutdown checks."""
     return {CONTAINER_LAUNCH_ENV: workspace_launch_root(STATE_ROOT, workspace_id),
-             paths.CONTAINER_NOTIFY_EVENTS: paths.workspace_notify_events_root(STATE_ROOT, workspace_id),
-            CONTAINER_MCODE_ROOT: mcode_state_root(STATE_ROOT, workspace_id),
+            paths.CONTAINER_NOTIFY_EVENTS: paths.workspace_notify_events_root(STATE_ROOT, workspace_id),
             paths.CONTAINER_AGY_ROOT: agy_state_root(STATE_ROOT, workspace_id)}
 
 
@@ -1022,7 +1020,8 @@ def workspace_state_dirs(workspace_id: str) -> list[Path]:
             POLICY_RUNTIME_DIR / "workspaces" / workspace_id, registries.runtime_dir(workspace_id),
             kubeconfigs.runtime_dir(workspace_id), cloud.runtime_dir(workspace_id).parent,
             HOST_SESSIONS_ROOT / workspace_id, host_browser_output_root(STATE_ROOT, workspace_id),
-            links.directory(workspace_id), *workspace_private_mounts(workspace_id).values(),
+            links.directory(workspace_id), mcode_state_root(STATE_ROOT, workspace_id),
+            *workspace_private_mounts(workspace_id).values(),
             private_host_launch_root(workspace_id)]
 
 
@@ -1071,14 +1070,27 @@ def prepare_container_lifetime_state(
     disposable argv helper prepares on every run because its box has no
     surviving mounts.
     """
+    has_workspace_state = runtime_state is not None
     runtime_state = runtime_state or legacy_runtime_state()
     ensure_state_dirs()
-    if getattr(config, "_mcode_state", False):
-        mcode_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if has_workspace_state:
+        agy_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
+        mcode_root = mcode_state_root(STATE_ROOT, runtime_state.root.name)
+        mcode_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for profile in mcode.forwarded_profiles():
+            profile_dir = mcode_root / profile
+            profile_dir.mkdir(mode=0o700, exist_ok=True)
+            (profile_dir / "auth").mkdir(mode=0o700, exist_ok=True)
+            auth_src = mcode.auth_source(profile)
+            if auth_src is not None:
+                # Create missing auth/ directories private to the user so a login made
+                # inside the box is shared back to the host on later launches.
+                if not auth_src.parent.exists():
+                    auth_src.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not auth_src.exists():
+                    auth_src.mkdir(mode=0o700, exist_ok=True)
     if getattr(config, "_freehand_state", False):
         freehand.prepare_home()
-    if getattr(config, "_agy_state", False):
-        agy_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
     if config.box.persistent_cache:
         for path in (STATE_ROOT / "cache", XDG_CACHE_HOME / "claude-code", XDG_CACHE_HOME / "claude-cli-nodejs"):
             path.mkdir(parents=True, exist_ok=True)
@@ -1742,7 +1754,7 @@ def mcode_runtime_admitted(config: Config, agent: str | None = None) -> bool:
     """Protect the bundled executable when this session can use MiniMax."""
     agent = config.agents.default if agent is None else agent
     workflow = config.workflow
-    return agent == "mcode" or getattr(config, "_mcode_state", False) or (
+    return agent == "mcode" or (
         workflow.enabled and (workflow.review.final_reviewer.get("provider") == "mcode"
                               or any(spec.get("provider") == "mcode" for _, spec in workflow.candidates()))
     )
@@ -1750,7 +1762,7 @@ def mcode_runtime_admitted(config: Config, agent: str | None = None) -> bool:
 
 def agy_runtime_admitted(config: Config, agent: str | None = None) -> bool:
     selected = config.agents.default if agent is None else agent
-    return selected == "agy" or getattr(config, "_agy_state", False)
+    return selected == "agy"
 
 
 def _inherited_project_file(workspace: Workspace) -> Path | None:
@@ -1925,11 +1937,16 @@ def workspace_binds(
             if target in binds:
                 raise AgentBoxError("A mount overlaps the notification event directory")
             binds[target] = (runtime_state.notify_events, True)
-    if mount_workspace_runtime_state and getattr(config, "_mcode_state", False):
-        if any(dst.is_relative_to(CONTAINER_MCODE_ROOT) or CONTAINER_MCODE_ROOT.is_relative_to(dst) for dst in binds):
-            raise AgentBoxError("A mount overlaps the managed MiniMax profile directory")
-        binds[CONTAINER_MCODE_ROOT] = (mcode_state_root(STATE_ROOT, runtime_state.root.name), False)
-    if mount_workspace_runtime_state and getattr(config, "_agy_state", False):
+    if mount_workspace_runtime_state:
+        mcode_root = mcode_state_root(STATE_ROOT, runtime_state.root.name)
+        for profile in mcode.forwarded_profiles():
+            profile_target = paths.mcode_profile_home(profile)
+            if any(dst.is_relative_to(profile_target) or profile_target.is_relative_to(dst) for dst in binds):
+                raise AgentBoxError(f"A mount overlaps the managed MiniMax profile directory {profile_target}")
+            binds[profile_target] = (mcode_root / profile, False)
+            auth_src = mcode.auth_source(profile)
+            if auth_src is not None:
+                binds[profile_target / "auth"] = (auth_src, False)
         target = paths.CONTAINER_AGY_ROOT
         if any(dst.is_relative_to(target) or target.is_relative_to(dst) for dst in binds):
             raise AgentBoxError("A mount overlaps the managed Antigravity CLI state directory")
@@ -3819,6 +3836,7 @@ def retire_workspace_launch_files(runtime_state: WorkspaceRuntimeState) -> None:
 def workspace_has_box_state(root: Path) -> bool:
     """An empty launch directory can still be mounted between invocations."""
     return (any(path.exists() for path in workspace_private_mounts(root.name).values())
+            or mcode_state_root(STATE_ROOT, root.name).exists()
             or (root / "k3s").exists() or any(root.glob("box-*.json")))
 
 
@@ -3836,6 +3854,17 @@ def uninstall_workspace_mounts():
                 kind = "launch" if target == CONTAINER_LAUNCH_ENV else paths.workspace_private_kind(target)
                 raise AgentBoxError(f"cannot verify workspace {kind} directory: {directory}")
             yield directory, target
+    mcode_root = mcode_state_root(STATE_ROOT, "")
+    try:
+        directories = list(mcode_root.iterdir())
+    except FileNotFoundError:
+        return
+    for directory in directories:
+        if not re.fullmatch(r"[0-9a-f]{16}", directory.name):
+            continue
+        if not paths.is_workspace_mcode_root(directory, directory.resolve()):
+            raise AgentBoxError(f"cannot verify workspace mcode directory: {directory}")
+        yield directory, "mcode"
 
 
 def retire_finished_handoff(path: Path, session: TmuxSession, container: str | None,
@@ -3992,7 +4021,7 @@ def launch_in_workspace_container(
     process_env: dict[str, str] | None = None, *, clipboard_input: bool = False,
     pane_env: tuple[Path, TmuxSession | None, dict[str, str]] | None = None,
     shell_proxy: tuple[Path, dict[str, str]] | None = None, prepare_invocation=None, on_started=None, cancel_start=None,
-    image_probe=None, tty=True, prepare_notifications=None,
+    image_probe=None, tty=True, prepare_notifications=None, sync_logins: bool = False, check_candidates=None,
 ) -> int:
     """Start one exec under the transition lock, then clean up after it exits."""
     process = None
@@ -4030,6 +4059,8 @@ def launch_in_workspace_container(
             # Preserve the provider status or admission error on best-effort cleanup.
             warn(f"could not clean up workspace container: {exc}")
 
+    # Read the host keyring before taking launch locks so a slow bus never holds them.
+    host_agy_login = agy.read_host_login() if sync_logins else None
     # Per-invocation terminal eligibility, never a saved configuration choice.
     with ExitStack() as cleanup, ExitStack() as handoffs, ExitStack() as client:
         with host_k3s.admission_lock(), workspace_transition_lock(workspace):
@@ -4041,6 +4072,16 @@ def launch_in_workspace_container(
             with mount_admission_lock():
                 ensure_workspace_container(spec)
             cleanup.push(finish_launch)
+            if sync_logins:
+                agy_root = agy_state_root(STATE_ROOT, spec.runtime_state.root.name)
+                agy_status = agy.sync_host_login(agy_root, host_login=host_agy_login)
+                mcode.sync_region_preferences(mcode_state_root(STATE_ROOT, spec.runtime_state.root.name))
+                if agy_status == "locked":
+                    warn("The host keyring is locked, so Antigravity login could not be forwarded. "
+                         "Unlock the keyring and relaunch, or run agy login inside the box.")
+                if check_candidates is not None:
+                    for problem in check_candidates(agy_status, agy_root):
+                        warn(problem)
             if spec.setup_agy or spec.requires_agy_profile:
                 for line in prepare_agy_box_profile(spec, reconcile=spec.setup_agy):
                     warn(line)
@@ -4304,7 +4345,8 @@ except AgentBoxError as exc:
 
 try:
     version, _ = probe_image()
-    print(version)
+    mounted = mcode.profile_mounted("default")
+    print(version, "(forwarded login)" if mounted else "(no forwarded login)")
 except AgentBoxError as exc:
     print(exc)
 PY
@@ -4628,7 +4670,7 @@ def _runtime_main(
         from .external_launch import selected_model
         selected_model(config, api_provider, agent, rest)
     runtime_state = workspace_runtime_state(workspace)
-    requested_profiles = options.mcode_state
+    requested_mcode_profile = None
     if agent == "mcode":
         mcode.check_lifetime(rest)
         mcode.check_bundled_command(rest)
@@ -4636,12 +4678,12 @@ def _runtime_main(
         literals = {k: v for k, v in config.box.env.set.items()
                     if k not in herdr.PRIVATE_ENV and k not in notify_module.PRIVATE_KEYS and k not in SESSION_ENV}
         settings = forwarded_user_values(config, os.environ) | literals
-        data = {} if api_provider else mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, settings, cwd=workspace.container_cwd,
+        data = {} if api_provider else mcode.workspace_environment(rest, settings, cwd=workspace.container_cwd,
                                            explicit=mcode_explicit_env(config, options))
         literals.pop("MAVIS_DATA_DIR", None)
         literals.pop("__MAVIS_RUNTIME_MANAGED", None)
-        requested_profiles |= mcode.PROFILE_DIR_ENV in data
-    config._mcode_state = requested_profiles
+        if mcode.PROFILE_DIR_ENV in data:
+            requested_mcode_profile = paths.mcode_profile_name(Path(data[mcode.PROFILE_DIR_ENV]))
     if options.freehand_state and agent not in {"freehand", "shell"}:
         raise AgentBoxError("--freehand-state applies only to freehand or shell")
     freehand_call = freehand.check_command(rest) if agent == "freehand" else None
@@ -4667,29 +4709,64 @@ def _runtime_main(
     agy_call = agy.invocation(rest) if agent == "agy" else None
     if agy_call:
         agy.check_bundled_command(rest)
-    requested_agy = options.agy_state or bool(agy_call and not agy_call.info)
-    config._agy_state = requested_agy
     if existing is not None:
         has_agy_state = (
             paths.CONTAINER_AGY_ROOT in existing.binds
             and existing.binds[paths.CONTAINER_AGY_ROOT] == (agy_state_root(STATE_ROOT, runtime_state.root.name), False)
         )
     else:
-        has_agy_state = requested_agy
+        has_agy_state = True
     config._agy_state_mounted = has_agy_state
     admits_mcode = mcode_runtime_admitted(config, agent)
     admits_agy = agy_runtime_admitted(config, agent)
     if existing is not None:
         if admits_agy:
             agy.check_image_mounts(existing.binds)
-        if requested_agy and not has_agy_state:
-            raise AgentBoxError(agy.STATE_UNAVAILABLE)
         if admits_mcode:
             mcode.check_image_mounts(existing.binds)
-        if requested_profiles:
-            profiles = mcode_state_root(STATE_ROOT, runtime_state.root.name)
-            if existing.binds.get(CONTAINER_MCODE_ROOT) != (profiles, False):
-                raise AgentBoxError(mcode.STATE_UNAVAILABLE)
+        if not information_invocation(agent, rest):
+            def profile_missing(profile):
+                profile_target = paths.mcode_profile_home(profile)
+                auth_src = mcode.auth_source(profile)
+                return (existing.binds.get(profile_target) != (mcode_root / profile, False)
+                        or (auth_src is not None and existing.binds.get(profile_target / "auth") != (auth_src, False)))
+
+            mcode_root = mcode_state_root(STATE_ROOT, runtime_state.root.name)
+            missing_state = []
+            if not has_agy_state:
+                missing_state.append("Antigravity state")
+            default_missing = profile_missing("default")
+            if default_missing:
+                missing_state.append("MiniMax profile default")
+            named_missing = (
+                requested_mcode_profile
+                if (agent == "mcode" and requested_mcode_profile and requested_mcode_profile != "default"
+                    and profile_missing(requested_mcode_profile))
+                else None
+            )
+            if missing_state or named_missing:
+                workspace_arg = str(workspace.host_root) if options.workspace else ""
+                stop = herdr.launcher_command(False, workspace_arg, "stop")
+                relaunch = herdr.launcher_command(False, workspace_arg, agent)
+                required = (
+                    (agent == "agy" and not has_agy_state)
+                    or (agent == "mcode" and requested_mcode_profile == "default" and default_missing)
+                    or named_missing is not None
+                )
+                if missing_state:
+                    details = [*missing_state, *([f"MiniMax profile {named_missing}"] if named_missing else [])]
+                    message = (
+                        f"This box was created before automatic login forwarding ({', '.join(details)} missing). "
+                        f"Save active sessions, run `{stop}`, then relaunch with `{relaunch}`."
+                    )
+                else:
+                    message = (
+                        f"This box does not mount MiniMax profile {named_missing!r}. "
+                        f"Save active sessions, run `{stop}`, then relaunch with `{relaunch}`."
+                    )
+                if required:
+                    raise AgentBoxError(message)
+                warn(message)
     fresh_codex = agent == "codex" and host_interactive_invocation("codex", herdr.codex_storage_args(rest), fresh=True)
     remote = (remote_control_invocation(agent, rest, options, api_provider=api_provider)
               and getattr(config.agents, agent).remote_control)
@@ -4896,8 +4973,9 @@ def _runtime_main(
         # Herdr must compare the original native policy before setup can change it.
         setup_agy = (not herdr.recovering() and has_agy_state
                      and not (agy_call and agy_call.read_only))
-        if not information and (setup_agy or requested_agy):
-            spec = replace(spec, setup_agy=setup_agy, requires_agy_profile=requested_agy,
+        if not information and (setup_agy or (agy_call and not agy_call.info)):
+            spec = replace(spec, setup_agy=setup_agy,
+                           requires_agy_profile=bool(agy_call and not agy_call.info),
                            agy_conversation=bool(agy_call and agy_call.conversation))
         if herdr_terminal:
             herdr.validate_shape(spec)
@@ -5057,6 +5135,13 @@ def _runtime_main(
 
         bridge = not inside_box() and interactive_terminal(agent, rest)
         launch_args = {"clipboard_input": True} if bridge else {}
+        if not inside_box() and not information:
+            launch_args["sync_logins"] = True
+            if config.workflow.enabled:
+                def check_candidates(agy_status, agy_root):
+                    from . import workflow
+                    return workflow.candidate_warnings(config, agy_login_status=agy_status, agy_state_root=agy_root)
+                launch_args["check_candidates"] = check_candidates
         bundled = BUNDLED_AGENTS.get(agent)
         if bundled:
             launch_args["image_probe"] = bundled.check_image
@@ -6557,9 +6642,11 @@ def _host_main(
                 env["KUBECONFIG"] = str(kubeconfigs.CONTAINER_K3S_KUBECONFIG)
         if bundled_mcode:
             explicit = mcode_explicit_env(config, options)
-            data = {} if api_provider else mcode.workspace_environment(CONTAINER_MCODE_ROOT, rest, env, cwd=workspace.cwd, explicit=explicit)
-            if mcode.PROFILE_DIR_ENV in data and not mcode.profiles_mounted():
-                raise AgentBoxError(mcode.STATE_UNAVAILABLE)
+            data = {} if api_provider else mcode.workspace_environment(rest, env, cwd=workspace.cwd, explicit=explicit)
+            if mcode.PROFILE_DIR_ENV in data:
+                profile = paths.mcode_profile_name(Path(data[mcode.PROFILE_DIR_ENV]))
+                if not profile or not mcode.profile_mounted(profile):
+                    raise AgentBoxError(mcode.profile_unavailable_error(profile or "default"))
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.
             for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV):

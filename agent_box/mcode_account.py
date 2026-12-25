@@ -46,9 +46,11 @@ def configured_environment(config=None):
     env = {**builtin_environment(os.environ), **config.box.env.overlay().set}
     explicit = runtime.mcode_explicit_env(config, LaunchOptions())
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
-        data = mcode.workspace_environment(paths.CONTAINER_MCODE_ROOT, [], env, explicit=explicit)
-        if mcode.PROFILE_DIR_ENV in data and not mcode.profiles_mounted():
-            raise MissingProfiles(mcode.STATE_UNAVAILABLE)
+        data = mcode.workspace_environment([], env, explicit=explicit)
+        if mcode.PROFILE_DIR_ENV in data:
+            profile = paths.mcode_profile_name(Path(data[mcode.PROFILE_DIR_ENV]))
+            if not profile or not mcode.profile_mounted(profile):
+                raise MissingProfiles(mcode.profile_unavailable_error(profile or "default"))
     else:
         data = mcode.account_environment(env, Path.cwd(), explicit)
     env.update(data)
@@ -70,9 +72,9 @@ def profile_directory(environment, args=()):
     mcode.check_profile(profile)
     from . import runtime
     if runtime.inside_box() and runtime.KEEPER_PATH.is_file():
-        if not mcode.profiles_mounted():
-            raise MissingProfiles(mcode.STATE_UNAVAILABLE)
-        return paths.CONTAINER_MCODE_ROOT / profile
+        if not mcode.profile_mounted(profile):
+            raise MissingProfiles(mcode.profile_unavailable_error(profile))
+        return paths.mcode_profile_home(profile)
     if environment.get("HOME", str(paths.HOST_HOME)) != str(paths.HOST_HOME):
         raise mcode.ProfileError("MiniMax HOME differs from the account home. Set MINIMAX_DATA_DIR explicitly.")
     return paths.mcode_profile_home(profile)

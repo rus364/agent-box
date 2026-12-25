@@ -755,10 +755,12 @@ class ApplyConfigTests(unittest.TestCase):
         checkout.mkdir(exist_ok=True)
         workspace = Workspace(checkout, checkout)
         config = Config()
-        config._agy_state = agy_mounted
         spec = runtime.workspace_container_spec(workspace, [], runtime.PACKAGE_ROOT, config, kvm=False)
         with mock.patch.object(runtime, "image_tool_groups", return_value=None):
             policy = runtime.workspace_box_policy(spec)
+        # Every new box mounts the state; only a box created earlier lacks it.
+        self.assertIs(policy["agy_mount"], True)
+        policy["agy_mount"] = agy_mounted
         path = runtime.box_policy_path(spec.runtime_state.root)
         path.parent.mkdir(parents=True, exist_ok=True)
         return path, policy

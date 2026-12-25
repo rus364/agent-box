@@ -582,13 +582,14 @@ class WorkflowSessionStorageTests(IsolatedRuntimeTest):
             stack.enter_context(patch.object(runtime, "workspace_container_spec",
                                              return_value=SimpleNamespace(name="fixture", binds={
                                                  root: (root, False), Path("/mounted/workflow"): (Path(temp) / "workflow", False)})))
+            stack.enter_context(patch.object(runtime, "replace", side_effect=lambda spec, **_: spec))
             for name in ("prepare_network", "prepare_k3s", "announce_existing_sessions"):
                 stack.enter_context(patch.object(runtime, name))
             stack.enter_context(patch.object(runtime.host_podman, "require"))
             stack.enter_context(patch.object(runtime, "CONTAINER_WORKFLOW_STATE", Path("/mounted/workflow")))
             stack.enter_context(patch.object(runtime, "running_box_checkout", return_value=(root, root / ".git", root / ".git")))
             calls = []
-            def launch(spec, workspace, command=None, invocation=None, process_env=None, *, pane_env=None, prepare_invocation=None):
+            def launch(spec, workspace, command=None, invocation=None, process_env=None, *, pane_env=None, prepare_invocation=None, **_):
                 if prepare_invocation:
                     command, invocation, _, pane_env = prepare_invocation()
                 calls.append((command, invocation, pane_env))

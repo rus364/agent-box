@@ -12,7 +12,10 @@ Design rules this file exists to enforce:
   authenticated -- ``credentials.github.token`` must be turned on deliberately. Same for
   copying the host's ``~/.config/gh`` (which contains that token on disk).
 * **Defaults are the safe answer.** A fresh install runs the container with no
-  host credentials beyond the agent's own Claude/Codex config directories.
+  host credentials beyond the agents' own logins: Claude/Codex config
+  directories, MiniMax Code's ``auth/`` directory and Antigravity CLI's OAuth
+  token (see ``AgentsConfig``). MiniMax and Antigravity databases, sessions and
+  settings stay private per workspace.
 * **No framework.** Flat dataclasses, one version integer, explicit
   ``to_dict``/``from_dict``. Unknown keys are dropped on save rather than
   round-tripped, so the file always matches the shipped schema.
@@ -1434,6 +1437,14 @@ class AgentProxyConfig:
 
 @dataclass
 class AgyConfig:
+    """Antigravity CLI settings.
+
+    The host's Antigravity OAuth login is forwarded into every new box by
+    default (read from the host token file or an unlocked Secret Service
+    keyring entry with a 2-second timeout and written to private workspace
+    state at mode 0600); see :class:`AgentsConfig`.
+    """
+
     remote_control: bool = False
     bypass_permissions: bool = False
     workflow_permissions: bool = False
@@ -1453,7 +1464,21 @@ class AgyConfig:
 
 @dataclass
 class AgentsConfig:
-    """Which agent starts, how each CLI runs, and which APIs it may reach."""
+    """Which agent starts, how each CLI runs, and which APIs it may reach.
+
+    Host logins for Claude Code, Codex, MiniMax Code and Antigravity CLI are
+    forwarded into every new workspace box by default (user decision,
+    2026-12-25: convenience first, so any box and any configured workflow
+    candidate works without launch flags or a second login). Claude and Codex
+    mount their config directories directly. For MiniMax Code, only each
+    profile's ``auth/`` directory is bind-mounted read-write at its host path
+    (matching the CLI's path-hashed credential key and refresh lock), while
+    databases, sessions and settings stay private per workspace so host and box
+    sessions cannot cancel each other's turns. For Antigravity CLI, the host's
+    OAuth token (from file or an unlocked Secret Service keyring item) is
+    synced into private workspace state (mode 0600) without overwriting a login
+    made inside the box; host settings and conversations stay separate.
+    """
 
     #: The agent a bare ``agent-box`` starts; an explicit agent name wins.
     #: Global only: which TUI to open is the user's habit, not a repository's policy.
@@ -1607,7 +1632,7 @@ class BoxConfig:
 
 @dataclass
 class CredentialsConfig:
-    """Host credentials and identity the box's own tools may use; all opt-in but Git identity."""
+    """Host credentials and identity the box's own tools may use; all opt-in but Git identity and agent logins (see AgentsConfig)."""
 
     git: GitConfig = field(default_factory=GitConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)

@@ -1,5 +1,6 @@
 """Launch conventions for the bundled Antigravity CLI."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -25,7 +26,11 @@ API_KEY_ENV = "GEMINI_API_KEY"
 API_URL_ENV = "GOOGLE_GEMINI_BASE_URL"
 API_KEY_REQUIRED = "Antigravity Gemini API-key billing requires GEMINI_API_KEY; in a workspace forward it by name"
 STATE_UNAVAILABLE = ("This box has no Antigravity CLI state. Save active sessions, run agent-box stop on the host, "
-                     "then create the box with agent-box agy or agent-box --agy-state shell.")
+                     "and relaunch to recreate the box.")
+KEYRING_SERVICE = "gemini"
+KEYRING_USERNAME = "antigravity"
+LOGIN_LOOKUP_TIMEOUT = 2
+LOGIN_SYNC_MARKER = ".agent-box-oauth-sync.json"
 
 COMMANDS = frozenset({
     "acp", "agent", "agents", "changelog", "conversations", "help", "install", "login", "logout",
@@ -347,6 +352,227 @@ def oauth_file_fingerprints(root):
         if contents and contents.strip():
             tokens.append([path.name, hashlib.sha256(contents).hexdigest()])
     return tokens
+
+
+def parse_login(raw):
+    """Validate an Antigravity OAuth payload without ever exposing its contents."""
+    try:
+        doc = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    token = doc.get("token")
+    if not isinstance(token, dict):
+        return None
+    if not any(isinstance(token.get(field), str) and token[field] for field in ("access_token", "refresh_token")):
+        return None
+    return doc
+
+
+def _account_digest(doc):
+    email = doc.get("id_token_email")
+    if isinstance(email, str) and email.strip():
+        return hashlib.sha256(email.strip().casefold().encode("utf-8")).hexdigest()
+    return None
+
+
+def _token_expiry(doc):
+    import datetime
+    import math
+
+    value = doc.get("token", {}).get("expiry")
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def _has_session_bus(environ):
+    if environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return True
+    try:
+        return (paths.HOST_RUNTIME_DIR / "bus").is_socket()
+    except OSError:
+        return False
+
+
+def read_keyring_login(*, timeout=LOGIN_LOOKUP_TIMEOUT, environ=None):
+    """Read the Secret Service login without prompting to unlock or blocking launch.
+
+    Checking Locked via busctl first is mandatory: secret-tool alone can block on
+    a desktop unlock prompt when the item sits in a locked collection.
+    """
+    import time
+
+    env = os.environ if environ is None else environ
+    if not _has_session_bus(env):
+        return None, "unavailable"
+    busctl = shutil.which("busctl")
+    secret_tool = shutil.which("secret-tool")
+    if not busctl or not secret_tool:
+        return None, "unavailable"
+    deadline = time.monotonic() + max(0.0, timeout)
+
+    def remaining():
+        left = deadline - time.monotonic()
+        return left if left > 0 else None
+
+    left = remaining()
+    if left is None:
+        return None, "unavailable"
+    try:
+        search = subprocess.run(
+            [busctl, "--user", "--json=short", "call",
+             "org.freedesktop.secrets", "/org/freedesktop/secrets",
+             "org.freedesktop.Secret.Service", "SearchItems",
+             "a{ss}", "2", "service", KEYRING_SERVICE, "username", KEYRING_USERNAME],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=left,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "unavailable"
+    if search.returncode != 0:
+        return None, "unavailable"
+    try:
+        payload = json.loads(search.stdout)
+        data = payload.get("data") if isinstance(payload, dict) else None
+    except (ValueError, UnicodeError, RecursionError):
+        return None, "unavailable"
+    if not isinstance(data, list) or len(data) != 2 or not all(isinstance(part, list) for part in data):
+        return None, "unavailable"
+    unlocked, locked = data
+    if locked:
+        return None, "locked"
+    if not unlocked:
+        return None, "missing"
+    left = remaining()
+    if left is None:
+        return None, "unavailable"
+    try:
+        lookup = subprocess.run(
+            [secret_tool, "lookup", "service", KEYRING_SERVICE, "username", KEYRING_USERNAME],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=left,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "unavailable"
+    if lookup.returncode != 0 or not lookup.stdout.strip():
+        return None, "unavailable"
+    if parse_login(lookup.stdout) is None:
+        return None, "unavailable"
+    return lookup.stdout, "ok"
+
+
+def read_host_login(*, timeout=LOGIN_LOOKUP_TIMEOUT, environ=None):
+    """Prefer the host token file; fall back to the Secret Service keyring."""
+    from .atomicio import read_owned_file
+    from .workflow_state import open_directory
+
+    host_file = paths.agy_oauth_paths(paths.CONTAINER_AGY_ROOT)[0]
+    file_present = False
+    try:
+        with open_directory(host_file.parent) as dir_fd:
+            raw = read_owned_file(dir_fd, host_file.name)
+            file_present = raw is not None
+    except FileNotFoundError:
+        raw = None
+    except (OSError, ValueError, AgentBoxError):
+        return None, "unavailable"
+    if raw and raw.strip() and parse_login(raw) is not None:
+        return raw, "ok"
+    kr_raw, kr_status = read_keyring_login(timeout=timeout, environ=environ)
+    if kr_raw is not None:
+        return kr_raw, kr_status
+    if file_present and kr_status == "missing":
+        return None, "unavailable"
+    return kr_raw, kr_status
+
+
+def sync_host_login(workspace_root, *, timeout=LOGIN_LOOKUP_TIMEOUT, environ=None, host_login=None):
+    """Sync the host Antigravity OAuth login into private workspace state.
+
+    Never overwrites a login created inside the box, a different account chosen
+    there, or a newer refresh written by the CLI for the account still signed in
+    on the host. Removes
+    an untouched copy only when the host lookup clearly reports it missing.
+    """
+    from .atomicio import atomic_write_bytes, atomic_write_json, read_owned_file
+    from .workflow_state import open_directory
+
+    dest = paths.agy_oauth_paths(Path(workspace_root))[0]
+    marker = dest.with_name(LOGIN_SYNC_MARKER)
+    host_raw, host_status = read_host_login(timeout=timeout, environ=environ) if host_login is None else host_login
+
+    box_raw = None
+    marker_data = None
+    try:
+        with open_directory(dest.parent) as dir_fd:
+            box_raw = read_owned_file(dir_fd, dest.name)
+            marker_raw = read_owned_file(dir_fd, marker.name)
+    except FileNotFoundError:
+        box_raw = None
+        marker_raw = None
+    except (OSError, ValueError, AgentBoxError):
+        return "unavailable"
+    if marker_raw is not None:
+        try:
+            parsed = json.loads(marker_raw)
+        except (ValueError, UnicodeError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            marker_data = parsed
+
+    box_doc = parse_login(box_raw) if box_raw else None
+    if host_raw is None:
+        if (host_status == "missing" and box_raw is not None and marker_data is not None
+                and marker_data.get("sha256") == hashlib.sha256(box_raw).hexdigest()):
+            with contextlib.suppress(FileNotFoundError, OSError, ValueError, AgentBoxError):
+                with open_directory(dest.parent) as dir_fd:
+                    for name in (dest.name, marker.name):
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=dir_fd)
+            return "missing"
+        return "ok" if box_doc is not None else host_status
+
+    host_doc = parse_login(host_raw)
+    if host_doc is None:
+        return "ok" if box_doc is not None else "unavailable"
+    host_digest = hashlib.sha256(host_raw).hexdigest()
+    host_account = _account_digest(host_doc)
+    new_marker = {"sha256": host_digest, **({"account": host_account} if host_account else {})}
+
+    def write_login():
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_bytes(dest, host_raw, 0o600)
+        atomic_write_json(marker, new_marker, 0o600)
+
+    if box_raw is None:
+        write_login()
+        return "ok"
+    box_digest = hashlib.sha256(box_raw).hexdigest()
+    if box_digest == host_digest:
+        return "ok"
+    if marker_data is None:
+        return "ok"
+    if marker_data.get("sha256") == box_digest:
+        write_login()
+        return "ok"
+    marker_account = marker_data.get("account")
+    # A refresh inside the box keeps the forwarded account, so it still follows the host.
+    if marker_account and host_account and box_doc is not None and _account_digest(box_doc) == marker_account:
+        box_expiry = _token_expiry(box_doc)
+        host_expiry = _token_expiry(host_doc)
+        if (host_account == marker_account and box_expiry is not None and host_expiry is not None
+                and box_expiry >= host_expiry):
+            return "ok"
+        write_login()
+    return "ok"
 
 
 #: The login check itself failed. Falsy like None, which means signed out.

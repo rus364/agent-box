@@ -46,6 +46,7 @@ def reload_test_paths():
     profiles_home = paths.MCODE_PROFILES_HOME
     agy_root = paths.CONTAINER_AGY_ROOT
     freehand_home = paths.FREEHAND_HOME
+    runtime_dir = paths.HOST_RUNTIME_DIR
     try:
         return importlib.reload(paths)
     finally:
@@ -54,6 +55,7 @@ def reload_test_paths():
         paths.MCODE_PROFILES_HOME = profiles_home
         paths.CONTAINER_AGY_ROOT = agy_root
         paths.FREEHAND_HOME = freehand_home
+        paths.HOST_RUNTIME_DIR = runtime_dir
 
 
 def isolate_fixed_paths():
@@ -67,6 +69,8 @@ def isolate_fixed_paths():
     paths.MCODE_PROFILES_HOME = directory
     paths.CONTAINER_AGY_ROOT = directory / ".gemini"
     paths.FREEHAND_HOME = directory / ".freehand"
+    # The desktop bus lives here: a fixture launch must never read the real keyring.
+    paths.HOST_RUNTIME_DIR = directory / "run"
     # tmux keeps a socket file per server name after the server exits, and
     # fixture roots give every run new names: keep them out of the real /tmp/tmux-UID.
     sessions.HOST_TMUX_TMPDIR = os.environ.get("TMUX_TMPDIR")

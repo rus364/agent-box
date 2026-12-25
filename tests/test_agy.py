@@ -275,7 +275,10 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 self.assertEqual(command, [agy.BINARY, *args])
                 self.assertEqual(workspace.container_cwd, self.workspace.cwd)
                 self.assertEqual(spec.binds[self.target], (self.state, False))
-                self.assertNotIn(runtime.CONTAINER_MCODE_ROOT, spec.binds)
+                default_home = paths.mcode_profile_home("default")
+                mcode_root = runtime.mcode_state_root(runtime.STATE_ROOT, runtime.workspace_identity(self.workspace))
+                self.assertEqual(spec.binds[default_home], (mcode_root / "default", False))
+                self.assertEqual(spec.binds[default_home / "auth"], (default_home / "auth", False))
                 self.assertFalse(self.launch.call_args.kwargs["tty"])
                 self.assertIs(self.launch.call_args.kwargs["image_probe"], agy.check_image)
 
@@ -321,56 +324,54 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
                 env = {SOCKET_ENV: endpoint, display: "existing-display"}
                 self.assertIs(agy.login_environment(["login"], env), env)
 
-    def test_state_opt_in_and_immutable_box_join(self):
-        """Only creation can grant workspace state and informational launches can join either box."""
-        without, *_ = self.plan_launch(["shell"]).args
-        self.assertNotIn(self.target, without.binds)
-        with mock.patch.object(runtime, "existing_workspace_spec",
-                               return_value=replace(without, creation_config=self.join_policy())):
-            with self.assertRaisesRegex(AgentBoxError, "state.*agent-box stop"):
+    def test_state_always_mounted_and_old_box_rejected(self):
+        """Every new box mounts workspace state and an old box gives stop and relaunch commands."""
+        created, *_ = self.plan_launch(["shell"]).args
+        self.assertEqual(created.binds[self.target], (self.state, False))
+        old_binds = {dst: src for dst, src in created.binds.items() if dst != self.target}
+        old_box = replace(created, binds=old_binds, admitted_id="fixture", creation_config=self.join_policy())
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=old_box):
+            with self.assertRaisesRegex(AgentBoxError, "agent-box stop.*agent-box agy"):
                 runtime.runtime_main(["agy", "login"], runtime.PACKAGE_ROOT)
             self.assertNotIn(self.target, self.plan_launch(["agy", "--version"]).args[0].binds)
-            with self.assertRaisesRegex(AgentBoxError, "state.*agent-box stop"):
-                runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT, LaunchOptions(agy_state=True))
-        options, args = launch_options.parse(["--agy-state", "shell"])
-        with_state = self.plan_launch(args, options).args[0]
-        with mock.patch.object(runtime, "existing_workspace_spec", return_value=replace(with_state, admitted_id="fixture", creation_config=self.join_policy())):
+            with mock.patch.object(runtime, "warn") as warn:
+                self.plan_launch(["shell"])
+                warn.assert_called_once()
+                self.assertRegex(warn.call_args.args[0], "agent-box stop.*agent-box shell")
+        parsed, rest = launch_options.parse(["--agy-state", "shell"])
+        self.assertEqual(parsed, LaunchOptions())
+        self.assertEqual(rest, ["--agy-state", "shell"])
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=replace(created, admitted_id="fixture", creation_config=self.join_policy())):
             joined = self.plan_launch(["agy", "login", "--no-browser"]).args[0]
             self.assertEqual(joined.binds[self.target], (self.state, False))
             self.assertEqual(joined.admitted_id, "fixture")
             self.assertEqual(self.plan_launch(["shell"]).args[0].binds, joined.binds)
 
-    def test_redirected_state_allows_shell_only_launches(self):
-        """A redirected Antigravity state directory blocks its use while shell-only boxes still work."""
+    def test_redirected_state_blocks_launch(self):
+        """A redirected Antigravity state directory blocks new launches and rejects old boxes without it."""
         without = self.plan_launch(["shell"]).args[0]
+        self.launch.reset_mock()
+        old_binds = {dst: src for dst, src in without.binds.items() if dst != self.target}
         self.state.mkdir(parents=True)
         redirected = self.root / "redirected-agy"
         self.state.rename(redirected)
         self.state.symlink_to(redirected, target_is_directory=True)
 
-        existing = replace(without, admitted_id="fixture", creation_config=self.join_policy())
-        for spec, message in (
-            (None, f"cannot verify workspace agy directory: {self.state}"),
-            (existing, agy.STATE_UNAVAILABLE),
-        ):
-            with self.subTest(joining=spec is not None), mock.patch.object(
-                runtime, "existing_workspace_spec", return_value=spec,
-            ):
-                shell = self.plan_launch(["shell"]).args[0]
-                self.assertNotIn(self.target, shell.binds)
-                self.assertEqual(shell.admitted_id, spec.admitted_id if spec is not None else "")
-                self.launch.reset_mock()
-                for argv in (["agy", "login"], ["--agy-state", "shell"]):
-                    with self.subTest(argv=argv):
-                        options, args = launch_options.parse(argv)
-                        with self.assertRaises(AgentBoxError) as error:
-                            runtime.runtime_main(args, runtime.PACKAGE_ROOT, options)
-                        self.assertEqual(str(error.exception), message)
-                        self.launch.assert_not_called()
+        existing = replace(without, binds=old_binds, admitted_id="fixture", creation_config=self.join_policy())
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=None):
+            with self.assertRaisesRegex(AgentBoxError, f"cannot verify workspace agy directory: {self.state}"):
+                runtime.runtime_main(["shell"], runtime.PACKAGE_ROOT)
+            with self.assertRaisesRegex(AgentBoxError, f"cannot verify workspace agy directory: {self.state}"):
+                runtime.runtime_main(["agy", "login"], runtime.PACKAGE_ROOT)
+            self.launch.assert_not_called()
+        with mock.patch.object(runtime, "existing_workspace_spec", return_value=existing):
+            with self.assertRaisesRegex(AgentBoxError, "agent-box stop.*agent-box agy"):
+                runtime.runtime_main(["agy", "login"], runtime.PACKAGE_ROOT)
+            self.launch.assert_not_called()
 
     def test_information_joins_leave_the_mounted_antigravity_profile_alone(self):
         """A query for any agent must not finish a previous session's profile setup."""
-        created = self.plan_launch(["shell"], LaunchOptions(agy_state=True)).args[0]
+        created = self.plan_launch(["shell"]).args[0]
         existing = replace(created, admitted_id="fixture", creation_config=self.join_policy(),
                            setup_agy=False, requires_agy_profile=False)
         with mock.patch.object(runtime, "existing_workspace_spec", return_value=existing):
@@ -384,29 +385,30 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
         """A shell join keeps the box's state grant, while a native account bind grants nothing."""
         self.target.mkdir(parents=True)
         runtime_state = runtime.workspace_runtime_state(self.workspace)
-        for options, bind_source, admitted in (
-            (LaunchOptions(agy_state=True), self.state, True),
-            (LaunchOptions(mounts=[str(self.target)]), self.target, False),
+        created = self.plan_launch(["shell"]).args[0]
+        old_binds = {dst: src for dst, src in created.binds.items() if dst != self.target}
+        native_binds = {**old_binds, self.target: (self.target, False)}
+        for binds, bind_source, admitted in (
+            (created.binds, self.state, True),
+            (native_binds, self.target, False),
         ):
             with self.subTest(admitted=admitted):
-                created = self.plan_launch(["shell"], options).args[0]
-                self.assertEqual(created.binds[self.target], (bind_source, False))
-                existing = replace(created, admitted_id="fixture", creation_config=self.join_policy())
+                existing = replace(created, binds=binds, admitted_id="fixture", creation_config=self.join_policy())
                 with mock.patch.object(runtime, "existing_workspace_spec", return_value=existing):
-                    _, _, _, flags, _ = self.plan_launch(["shell"]).args
-                    path = Path(next(flag.partition("=")[2] for flag in flags
-                                     if flag.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
-                    source, target, read_only = runtime.tracker_mounts(self.config, runtime_state)[0]
-                    self.assertTrue(read_only)
-                    snapshot = source / path.relative_to(target)
-                    self.assertIs(json.loads(snapshot.read_text())["agy_state"], admitted)
+                    if admitted:
+                        _, _, _, flags, _ = self.plan_launch(["shell"]).args
+                        path = Path(next(flag.partition("=")[2] for flag in flags
+                                         if flag.startswith("AGENT_BOX_RUNTIME_CONFIG=")))
+                        source, target, read_only = runtime.tracker_mounts(self.config, runtime_state)[0]
+                        self.assertTrue(read_only)
+                        snapshot = source / path.relative_to(target)
+                        self.assertIs(json.loads(snapshot.read_text())["agy_state"], admitted)
                     _, _, _, flags, _ = self.plan_launch(["doctor"]).args
                     self.assertIn(f"AGENT_BOX_AGY_STATE={int(admitted)}", flags)
 
     def test_state_survives_lifetime_preparation_and_keeps_a_private_mode(self):
         """Preparing a replacement box must reuse the existing login and conversation directory."""
         runtime_state = runtime.workspace_runtime_state(self.workspace)
-        self.config._agy_state = True
         with (mock.patch.object(runtime, "ensure_state_dirs"),
               mock.patch.object(runtime, "seed_git_config"),
               mock.patch.object(runtime, "seed_state_dir")):
@@ -421,7 +423,7 @@ class WorkspaceLaunchTests(IsolatedRuntimeTest):
 
     def test_box_finalizes_once_using_mounted_skills_and_saved_settings(self):
         """A box created by an information command initializes its profile on the first ordinary launch."""
-        initial = self.plan_launch(["agy", "--help"], LaunchOptions(tmux=False, agy_state=True)).args[0]
+        initial = self.plan_launch(["agy", "--help"], LaunchOptions(tmux=False)).args[0]
         self.assertFalse(initial.setup_agy)
         self.assertFalse(initial.agy_conversation)
         self.assertTrue(self.plan_launch(["agy"]).args[0].setup_agy)

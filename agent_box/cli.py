@@ -61,8 +61,9 @@ so an unknown word is refused as a command instead of becoming a prompt. Launch 
 'agent-box config show' inside the session lists them.
 SPEC is {SPEC}, for example claude:opus:high or agy@lab:gemini-test:low.
 Antigravity workflow roles always run managed and need CLI 1.5.30 or newer.
-For built-in agy roles, start the box with agy or --agy-state. Gemini API-key
-billing in a box also needs --env GEMINI_API_KEY.
+Host MiniMax and Antigravity logins are forwarded into every new box while
+keeping databases, sessions and settings per workspace. Gemini API-key billing
+in a box still needs --env GEMINI_API_KEY.
 
 {help_text()}
 

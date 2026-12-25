@@ -337,7 +337,7 @@ def mcode_selection(environment, mounts):
             if binds:
                 selected["mcode_mounts"] = binds
         return selected
-    profile = Path(private).name if private else environment.get("MINIMAX_PROFILE")
+    profile = paths.mcode_profile_name(Path(private)) if private else environment.get("MINIMAX_PROFILE")
     return {"mcode_picker_profile": profile} if profile and profile != "default" else {}
 
 
@@ -1847,15 +1847,12 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                                                                      runtime.workspace_identity(workspace)))
                            for mount in admitted.get("Mounts", []))
 
-            mcode_state = bool(spec) and private_provider_state(paths.CONTAINER_MCODE_ROOT, paths.mcode_state_root)
             agy_state = bool(spec) and private_provider_state(paths.CONTAINER_AGY_ROOT, paths.agy_state_root)
             cold = (same_home and native is not None
                     and not api_provider and (plain or exact or selector)
                     and not getattr(getattr(config.agents, agent, None), "remote_control", False)
                     and (agent != "agy" or options.host or agy_state)
-                    and all(option.name in {"host", "workspace"}
-                            or (mcode_state and option.name == "mcode-state")
-                            or (agy_state and option.name == "agy-state") for option in options.given()))
+                    and all(option.name in {"host", "workspace"} for option in options.given()))
             if cold and agent == "claude" and linked_claude_hooks_missing(registered_home / "settings.json"):
                 cold = False
                 print("agent-box: Herdr live reattachment only: linked Claude settings lack recovery hooks; "
@@ -1872,7 +1869,6 @@ def start_record(key, agent, workspace, config, options, args, api_provider, *, 
                       "effective_policy": effective_policy, "container": container,
                       "admitted_access": admitted_access(config), "shared_policy": policy_digest(creation_policy) if spec else None,
                       "box_shape": [spec.base_config_hash, spec.extra_mounts_hash] if spec else None,
-                      "mcode_state": mcode_state, "agy_state": agy_state,
                       "recovery_config_hash": spec.recovery_config_hash if spec else None,
                       "extra_mounts": bool(spec and spec.extra_mounts_hash != runtime.explicit_mounts_hash([])),
                       "native_policy": native, "route": route, "workflow_dirs": workflow_dirs, "cold": cold, "workspace_arg": options.workspace != ""}
@@ -2484,9 +2480,7 @@ def _restore_record(key, allow_cold, attachment):
             raise AgentBoxError("Herdr recovery belongs to a different terminal")
         agent = record["agent"]
         identity_path(agent, key)
-        options = LaunchOptions(host=record["host"], workspace=record["root"] if record["workspace_arg"] else "",
-                                mcode_state=not record["host"] and record.get("mcode_state") is True,
-                                agy_state=not record["host"] and record.get("agy_state") is True)
+        options = LaunchOptions(host=record["host"], workspace=record["root"] if record["workspace_arg"] else "")
         workspace = runtime.resolved_workspace(options.workspace)
         location = workspace.cwd.stat()
         if (record["cwd"] != str(workspace.cwd) or record["root"] != str(workspace.host_root)

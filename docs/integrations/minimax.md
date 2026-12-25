@@ -24,7 +24,11 @@ terminal launches. For a named profile set
 `MINIMAX_PROFILE`. An explicit `MINIMAX_DATA_DIR` takes precedence.
 In a nested Bash launch, `--profile child` overrides a restored parent
 directory. Pass a directory explicitly on the new launch to keep that
-override. A named workspace profile requires mounted MiniMax state.
+override. Every new box mounts private workspace state at each host native
+profile path (`~/.minimax`, `~/.minimax-NAME`) with only the host's `auth/`
+directory bind-mounted read-write inside it; databases, sessions and settings
+stay separate per workspace, while valid `preferences/mcode-region.json`
+files sync at launch when absent or unchanged from the last copy.
 Both the check and `usage mcode` apply saved `box.env.set` assignments.
 Use `AGENT_BOX_ENV_MINIMAX_DATA_DIR` to override a saved directory for one check.
 For a workspace profile, run the check inside the corresponding box shell.

@@ -355,7 +355,6 @@ def host_browser_output_root(state_root: Path, workspace_id: str) -> Path:
     return state_root / "runtime/host-browser-output" / workspace_id
 
 
-CONTAINER_MCODE_ROOT = Path("/var/lib/agent-box/mcode")
 CONTAINER_AGY_ROOT = HOST_HOME / ".gemini"
 FREEHAND_HOME = HOST_HOME / ".freehand"
 AGY_USAGE_CACHE_DIR = XDG_CACHE_HOME / "agent-box/agy-usage"
@@ -417,6 +416,16 @@ def mcode_profile_home(profile: str) -> Path:
     return MCODE_PROFILES_HOME / (".minimax" if profile == "default" else f".minimax-{profile}")
 
 
+def mcode_profile_name(path: Path) -> str | None:
+    """Recover the profile name from a native MiniMax directory."""
+    if path.parent == MCODE_PROFILES_HOME:
+        if path.name == ".minimax":
+            return "default"
+        if path.name.startswith(".minimax-") and path.name != ".minimax-default":
+            return path.name.removeprefix(".minimax-")
+    return None
+
+
 def native_profile_entry(path, home=None):
     """Recognize a profile's contents even after Git removes the entire directory."""
     home = MCODE_PROFILES_HOME if home is None else Path(home)
@@ -470,7 +479,6 @@ def private_mcode_paths():
     """A project can contain an inactive native profile or the target of a profile link."""
     from . import mcode
     yield HOST_PRIVATE_STATE_ROOT
-    yield CONTAINER_MCODE_ROOT
     if MCODE_PROFILES_HOME.is_dir():
         for home in mcode.native_profile_paths():
             # An alias can become usable during the assignment. Keep both
@@ -537,6 +545,26 @@ def is_workspace_private_root(source: Path, resolved: Path, destination: Path) -
         return False
     relative = source.relative_to(root)
     return (bool(re.fullmatch(r"[0-9a-f]{64}/" + re.escape(workspace_private_kind(destination)) + r"/[0-9a-f]{16}", str(relative)))
+            and _unredirected_private_path(root, source, resolved))
+
+
+def is_workspace_mcode_root(source: Path, resolved: Path) -> bool:
+    """Recognize one workspace's private MiniMax root directory across profiles."""
+    root = HOST_PRIVATE_STATE_ROOT
+    if not source.is_relative_to(root):
+        return False
+    relative = source.relative_to(root)
+    return (bool(re.fullmatch(r"[0-9a-f]{64}/mcode/[0-9a-f]{16}", str(relative)))
+            and _unredirected_private_path(root, source, resolved))
+
+
+def is_workspace_mcode_profile(source: Path, resolved: Path, profile: str) -> bool:
+    """Recognize one workspace's private MiniMax profile dir, excluding redirected paths."""
+    root = HOST_PRIVATE_STATE_ROOT
+    if not source.is_relative_to(root):
+        return False
+    relative = source.relative_to(root)
+    return (bool(re.fullmatch(r"[0-9a-f]{64}/mcode/[0-9a-f]{16}/" + re.escape(profile), str(relative)))
             and _unredirected_private_path(root, source, resolved))
 
 

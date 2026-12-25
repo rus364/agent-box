@@ -2,8 +2,10 @@
 
 Start with [Antigravity sign-in and workspace state](../usage.md#antigravity-cli).
 Use `agent-box agy` in a rootless workspace box or `agent-box --host agy`
-with the installed host CLI. `--host agy` inside a managed box uses the bundled
-binary and requires the Antigravity state mount for conversations.
+with the installed host CLI. Every new box mounts private Antigravity state at
+`~/.gemini` and syncs the host OAuth token from the host file or Secret
+Service keyring (without prompting to unlock). `--host agy` inside a managed
+box uses the bundled binary and that workspace account.
 
 ## Orchestration in Antigravity
 
