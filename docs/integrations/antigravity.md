@@ -12,7 +12,8 @@ binary and requires the Antigravity state mount for conversations.
 to see the account's catalog, `--model ID` to pin a single model, and `/model`
 in a new conversation to choose Orchestrator and its planner/executor pair
 when the account offers it. Both Orchestrator models work in the same
-conversation. Google also exposes separate subagents through `invoke_subagent`
+conversation. Google also exposes separate subagents through `invoke_subagent`,
+groups of workers through `/swarm`, scripted agents through `run_workflow`,
 and custom profiles through `--agent` and `agy agents`. Native conversations
 use the CLI's own settings, history, tools and permission controls.
 [Orchestrator](https://antigravity.google/docs/models#orchestrator),
@@ -25,10 +26,18 @@ with the native sandbox, enable [Antigravity workflow permissions](../configurat
 The coordinator owns Git, tracker lifecycle and landing. Use
 `workflow delegate` for assigned work and follow the
 [single-writer rules](workflow.md#roles). When routing says `self`, the
-coordinator implements the change. Keep native Antigravity child agents out
-of workflow writes and review. A native planner or sibling verdict has no standing in
-`workflow review`. A review uses a fresh assigned agent or a configured
-GitHub cloud reviewer, with acceptance tied to the reviewed head.
+coordinator implements the change.
+
+You can run the coordinating session on Orchestrator: its planner and executor
+share one conversation. Subagents, `/swarm` and `run_workflow` are handy for
+reading and research. For changes and reviews of a tracked task, `workflow
+delegate` and `workflow review` work better: the checkout lock does not cover
+native helpers, so one can write while an assigned worker does, and their
+verdicts do not count in `workflow review`. If you do ask for a helper to
+edit, make sure nothing else, including the coordinator, writes in that
+checkout until it finishes. The `ab-work` skill gives the coordinator the same
+advice. A review uses a fresh assigned agent or a configured GitHub cloud
+reviewer, with acceptance tied to the reviewed head.
 
 When another coordinator issues a native worker handoff, it checks that the
 checkout is available at issuance. Only that coordinator observes the
@@ -69,11 +78,13 @@ Claude can still run natively. Scout, reviewer and sync lists containing
   and produced a single conversation result. A generic Neon, Carbon or Argon
   catalog entry cannot establish the pair. A Gemini API-key fixture rejected
   `gemini-pro-orchestrator-neon`.
-- `agy agents` listed an isolated custom profile. The model selector advertised
-  by the probed `invoke_subagent` tool offered only `inherit`, `flash_lite`,
-  `flash` and `pro`. This leaves exact child model and effort, context and memory
-  isolation, scope enforcement and complete result delivery unverified. The
-  standalone native features remain available. Agent-box uses managed roles
+- `agy agents` listed an isolated custom profile. With `agy` 1.5.30 the
+  `invoke_subagent` tool offered only the `inherit`, `flash_lite`, `flash` and
+  `pro` models. With 1.6.3, a Gemini session on a personal Google account also
+  listed each Gemini model and level and both Orchestrator entries. The child
+  model that actually runs, context and memory isolation, scope enforcement and
+  complete result delivery remain unverified. The standalone native features
+  remain available. Agent-box uses managed roles
   for the workflow contract and rejects Orchestrator pins in role lists.
 - In a managed profile with `excludeDefaultComponents: true` and `tools: []`,
   the CLI initialization listed a broader registry than the actual fixture model
