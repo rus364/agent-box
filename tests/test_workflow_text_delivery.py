@@ -758,6 +758,24 @@ class WorkflowTextDeliveryTests(WorkflowCase):
                 self.run_workflow(*args)
             run.assert_not_called()
 
+    def test_a_scout_cut_covers_scope_that_an_uninstalled_candidate_still_requires(self):
+        """A scoped CLI in the list keeps every scout scoped, so one stated cut must include that text."""
+        self.config.workflow.scout.models.append(candidate("agy", "absent", "high"))
+        # A summary must keep finding lines, so this brief can only be shortened by its author.
+        finding = "- [HIGH] work.py:1 — "
+        source = finding + "x" * 70000
+        self.review_brief.write_text(source)
+        args = ("delegate", "1", "--role", "scout", "--brief", str(self.review_brief), "--managed")
+        with (patch.object(workflow, "available_providers", return_value={"codex", "claude"}),
+              patch.object(workflow, "run", return_value="Done") as run):
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED") as error:
+                self.run_workflow(*args)
+            cut = int(re.search(r"cut at least (\d+) UTF-8 bytes", str(error.exception))[1])
+            self.review_brief.write_text(source[:-cut])
+            self.assertEqual(self.run_workflow(*args)["response"], "Done")
+        run.assert_called_once()
+        self.assertTrue(run.call_args.args[0]["scope_required"])
+
     def test_no_brief_cut_when_required_text_leaves_zero_bytes(self):
         """A worker needs a nonempty brief, so deleting the whole brief cannot fix this limit."""
         self.config.workflow.scout.models = []
