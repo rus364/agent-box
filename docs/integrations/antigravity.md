@@ -69,8 +69,8 @@ Pass `--write-path PATH` only to restrict a worker to specific files or
 subtrees. All candidates and fallbacks then use the same
 [worker grants](workflow.md#roles) and cannot run project commands. Without
 grants, `agy` stays in the configured worker order and runs managed with
-ordinary tools; Codex and Claude can still run natively. Scout, reviewer and
-sync lists containing `agy` always run managed.
+ordinary tools. In a list of any role, Codex and Claude candidates beside `agy` can
+still run as the session's native subagents.
 
 ### Why workflow roles use managed execution
 

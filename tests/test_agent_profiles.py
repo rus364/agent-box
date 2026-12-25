@@ -223,6 +223,28 @@ class AgentProfileTests(unittest.TestCase):
                     path.unlink()
                     target.rename(path)
 
+    def test_a_reordered_list_keeps_the_profile_of_the_same_model(self):
+        """A running session keeps its starting list, so a later reorder must not take away its own subagent."""
+        for provider, suffix in (("codex", ".toml"), ("claude", ".md")):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory) / provider
+                config = Config()
+                config.workflow.enabled = True
+                spec, other = entry(provider, "chosen", "high"), entry("agy", "gemini-helium", "high")
+                config.workflow.review.models = [spec, other]
+                sync(config, Path(directory) / "codex", Path(directory) / "claude")
+
+                def matches(candidate, models):
+                    return agent_profiles.installed_profile_matches(home, provider, "reviewer", None, candidate, models)
+
+                self.assertTrue(matches(spec, [other, other, spec]))
+                for changed in (dict(spec, model="replaced"), dict(spec, effort="low")):
+                    self.assertFalse(matches(changed, [changed, other]))
+                # An edit of the position alone is still an edit agent-box does not own.
+                profile = home / f"agents/ab-reviewer{suffix}"
+                profile.write_text(profile.read_text().replace("candidate 1 of 2", "candidate 2 of 2"))
+                self.assertFalse(matches(spec, [spec, other]))
+
     def test_replaced_profile_directory_cannot_redirect_an_apply_away_from_its_lock(self):
         """A link installed after discovery must not receive a profile or ownership marker."""
         for provider in ("codex", "claude"):

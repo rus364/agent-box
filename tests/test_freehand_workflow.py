@@ -869,7 +869,6 @@ print(pathlib.Path(__file__).parent / "freehand")
             selected = routing.select(policy, "worker", None)
             self.assertNotIn("scope_required", selected)
             self.assertTrue(selected["prework_only"])
-            self.assertIsNotNone(workflow.native_list_limitation("scout", [first, second]))
 
             def run(candidate, *args, **kwargs):
                 self.assertTrue(candidate["scope_required"])

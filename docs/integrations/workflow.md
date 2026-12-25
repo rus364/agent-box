@@ -505,7 +505,9 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   command as shown to keep that choice open. Claude Code Plan sync,
   undetected sessions and sessions launched through `ext` use managed execution.
   Inspection and launch check the installed profile against its ownership
-  digest and current rendering. Without a verified profile the pick runs managed.
+  digest and current rendering, ignoring only the candidate's place in the
+  list: a running session keeps the list it started with, so reordering must
+  not disable its profiles. Without a verified profile the pick runs managed.
 
   For a Codex worker or scout, an exact pinned profile takes priority.
   Otherwise a non-default effort allows the matching unpinned profile.
@@ -551,9 +553,14 @@ MiniMax, Antigravity and Freehand coordinators need a configured managed reviewe
   `for_this_session: balanced` means candidate selection waits until launch.
   Run the command shown in `managed` without `--native`. Every configured
   worker candidate enters the rotation; with `--write-path`, every pick runs
-  managed with the same scoped file tools. Scout, reviewer and sync lists
-  containing `agy` or `freehand` always run managed. These managed lists show
-  `for_this_session: managed` even with `balanced: true`.
+  managed with the same scoped file tools.
+- **The selected candidate decides between native and managed.** Other
+  entries in the list do not matter: a reviewer, scout or sync list can contain
+  `agy` or `freehand` and still run its Claude or Codex pick as the session's
+  subagent. The same holds for a session pin and a one-launch `--model`. A pick
+  runs managed when its CLI differs from the session's, no current profile runs
+  its exact model and effort, or a limit above applies. In a list with
+  Freehand, a native reviewer that has already started has no `fallback_command`.
 - **An empty list means "do it yourself"** for workers and scouts: the
   coordinator does the work in its own session. `workflow.worker.delegate` or
   `workflow.scout.delegate` off does the same while keeping the saved models;
@@ -642,8 +649,8 @@ All four roles take the same option, `PROVIDER[@API]:MODEL[:EFFORT]`:
 | Role | Command |
 | --- | --- |
 | Worker, scout | `workflow delegate TASK --role worker\|scout --brief FILE --model SPEC [--managed]` |
-| Reviewer | `workflow review TASK --model SPEC [--final]` |
-| Plan sync | `workflow sync TASK --model SPEC` |
+| Reviewer | `workflow review TASK --model SPEC [--final] [--managed]` |
+| Plan sync | `workflow sync TASK --model SPEC [--managed]` |
 
 For example, `agent-box workflow delegate TASK --role worker --brief brief.md --model codex:gpt-6.1-sol:high`.
 
@@ -655,22 +662,25 @@ model that cannot run reports the reason and the fix before any work starts,
 and no other model runs in its place. Budget, required evidence, scope checks
 and role limits are those of a configured launch.
 
-Review runs one managed local round with that model at any stage; a cloud
+Every role uses the session's own subagent when its installed profile runs
+exactly the named model: the launch then returns a native handoff, including
+Codex `spawn_options` for an unpinned worker or scout profile. Otherwise the
+model runs managed. `--managed` forces a managed run. `--native` refuses with
+the reason and a command retaining the choice when no profile can run it.
+Oversized-text summaries retain their separate configured scout route.
+
+Review runs one local round with that model at any stage; a cloud
 opening round is not used. At `stage=final`, or with `--final` at any stage,
 that round is the final one and its PASS completes the review. Without
 `--final`, a PASS at the initial stage advances to the final stage exactly
 like a configured reviewer's PASS. Every round run with `--model` records
 `model_choice` with `chosen_by_user` and the model in the review result,
 `workflow review-result` and `workflow inspect`; a final one also records
-`chosen_by_user` and `chosen_reviewer` under `final_review`. `--model` is
-refused with `--native`, `--round`, `--effort` and `--provider`; with
-`--result` it keeps naming the native reviewer that ran. Sync refuses it with
-`--native`, `--result` and `--reconcile` and records `chosen_by_user` in its
-result. A delegate handoff follows the same native rules, including Codex
-`spawn_options` for an unpinned profile; `--managed` forces a managed run, and
-`--native` refuses with a managed command retaining the choice when no profile
-can run it. Oversized-text summaries retain their separate configured scout
-route.
+`chosen_by_user` and `chosen_reviewer` under `final_review`. A native round
+has no `fallback_command`, since no other model may replace the choice.
+`--model` is refused with `--round` and `--effort`; with `--result` it keeps
+naming the native reviewer that ran. Sync refuses it with `--result` and
+`--reconcile` and records `chosen_by_user` in its result.
 
 ### Managed Antigravity roles
 
@@ -1018,7 +1028,7 @@ sign-in, an API connection without a key, a missing or unsupported CLI, an outag
 switches automatically. `workflow review` exits non-zero, keeps the first
 reviewer's PASS, spends no attempt, prints any known quota reset time, and
 includes the same facts under `final_reviewer_unavailable`. It lists three
-choices with exact commands: rerun later with the same flags, run one managed
+choices with exact commands: rerun later with the same flags, run one
 final round with `--model PROVIDER[@API]:MODEL[:EFFORT]`, or accept the
 head manually with `workflow approve TASK --reason TEXT`. The offered models
 come from the task's effective reviewer list (project and tier overrides
@@ -1029,7 +1039,7 @@ replacement model or approve for the user. A model the user named in advance
 for this case counts as their choice. Interruption, invalid answers,
 findings, INCONCLUSIVE and an exhausted review budget do not open this choice.
 
-At `stage=final`, `--model PROVIDER[@API]:MODEL[:EFFORT]` runs one managed
+At `stage=final`, `--model PROVIDER[@API]:MODEL[:EFFORT]` runs one
 final round with no fallback, balancing, reserve check, or configuration
 change; see [Switching models during a session](#switching-models-during-a-session).
 Its PASS completes the final stage for that scope (and carries like the

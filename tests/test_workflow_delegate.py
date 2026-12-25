@@ -262,16 +262,17 @@ class DelegateCommandTests(WorkflowCase):
                     run.assert_called_once()
                     run.reset_mock()
 
-    def test_codex_unpinned_role_cannot_supply_default_effort_or_override_a_session_pin(self):
-        """Omitting effort can inherit the parent's override, and a session pin always requests a managed launch."""
+    def test_codex_unpinned_role_runs_a_session_pin_but_cannot_supply_default_effort(self):
+        """Omitting effort can inherit the parent's override; a pinned model and effort travel as spawn options."""
         for role in ("worker", "scout"):
             self.config.workflow.pins[role] = [candidate("codex", "session", "high")]
             with (self.subTest(role=role), routing_session("codex"),
                   patch.object(workflow, "run", return_value=ANSWER) as run):
-                self.assertEqual(self.delegate(role)["route"]["model"], "session")
+                self.assertEqual(self.delegate(role)["spawn_options"], {"model": "session", "reasoning_effort": "high"})
+                run.assert_not_called()
                 result = self.delegate(role, "--model", "codex:other:default")
                 self.assertEqual((result["route"]["model"], result["route"]["effort"]), ("other", "default"))
-                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_count, 1)
 
     def test_codex_unpinned_profile_must_be_owned_and_current(self):
         """A user edit or a stale role contract can defeat the handoff even when the name matches."""
@@ -725,19 +726,50 @@ class DelegateCommandTests(WorkflowCase):
             self.assertTrue(selected["scope_required"])
             self.assertEqual(selected["assignment"], {"writes": ["change.py"]})
 
-    def test_antigravity_and_freehand_backups_keep_non_worker_lists_managed(self):
-        """Only workers can opt into grants at launch, so other roles retain their list-wide scope checks."""
-        opener = candidate("codex", "first", "high")
+    def test_managed_only_candidates_elsewhere_in_the_list_do_not_block_the_native_pick(self):
+        """Only the model that runs matters: a refused subagent made the coordinator start a copy of its own profile."""
+        pick = candidate("codex", "first", "high")
         with routing_session("codex"):
             for role in ("scout", "reviewer", "sync"):
-                for backup in (candidate("agy", "claude-sonnet-5-5-low", "default"),
-                               candidate("freehand", "role-model", "high")):
-                    with self.subTest(role=role, backup=backup["provider"]):
-                        self.config.workflow.role(role).models = [opener, backup]
+                for other in (candidate("agy", "claude-sonnet-5-5-low", "default"),
+                              candidate("freehand", "role-model", "high")):
+                    with self.subTest(role=role, other=other["provider"]):
+                        self.config.workflow.role(role).models = [pick, other]
+                        install_profiles(self.config)
+                        route = workflow.execution(self.config, role, None, "1", authors=())
+                        self.assertEqual((route["for_this_session"], route["native"]), ("native", {"codex": f"ab-{role}"}))
+                        self.assertNotIn("native_limitation", route)
+                        # Behind it, the pick waits for launch: inspection never skips the preferred opener.
+                        self.config.workflow.role(role).models = [other, pick]
                         install_profiles(self.config)
                         route = workflow.execution(self.config, role, None, "1", authors=())
                         self.assertEqual((route["for_this_session"], route["native"]), ("managed", {}))
-                        self.assertIsNone(workflow.launch_native_route(self.config, role, None, "1", opener, authors=()))
+                        self.assertEqual(route["native_limitation"], f"{other['provider']} requires managed execution")
+                        selected = workflow.launch_native_route(self.config, role, None, "1", pick, authors=())
+                        self.assertEqual((selected["native"], selected["for_this_session"]),
+                                         ({"codex": f"ab-{role}"}, "native"))
+                        self.assertNotIn("native_limitation", selected)
+                        self.assertIsNone(workflow.launch_native_route(self.config, role, None, "1", other, authors=()))
+
+    def test_a_session_pin_runs_on_the_profile_that_has_its_model(self):
+        """A pin and --model name a model the same way, so both can use the session's own subagent."""
+        pin = candidate("codex", "pinned", "high")
+        for role in ("worker", "scout", "reviewer", "sync"):
+            for installed in (True, False):
+                self.config.workflow.role(role).models = [pin if installed else candidate("codex", "saved", "high"),
+                                                          candidate("claude", "other", "high")]
+                self.config.workflow.pins = {role: [pin]}
+                install_profiles(self.config)
+                # Unpinned Codex worker and scout profiles take any model with an explicit effort.
+                native = installed or role in ("worker", "scout")
+                with self.subTest(role=role, installed=installed), routing_session("codex"):
+                    route = workflow.execution(self.config, role, None, "1", authors=())
+                    self.assertEqual(route["for_this_session"], "native" if native else "managed")
+                    self.assertEqual(self.config.workflow.pins, {role: [pin]})
+                with self.subTest(role=role, installed=installed, session="claude"), routing_session("claude"):
+                    self.assertEqual(workflow.execution(self.config, role, None, "1", authors=())["for_this_session"],
+                                     "managed")
+        self.config.workflow.pins = {}
 
     def test_antigravity_scout_pin_requires_managed_execution_and_rejects_orchestrator(self):
         """Workflow pins choose one model, even in an Antigravity coordinator conversation."""

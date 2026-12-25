@@ -649,6 +649,19 @@ class ReviewWorkflowTests(WorkflowCase):
         result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "claude", "--model", "opus")
         self.assertEqual((result["verdict"], result["reconciliation"]["status"]), ("PASS", "applied"))
 
+    def test_a_started_native_reviewer_offers_no_fallback_in_a_freehand_list(self):
+        """Freehand lists switch models only before work starts; that case is managed_retry's."""
+        opener = candidate("claude", "opus", "high")
+        for other, offered in ((candidate("freehand", "role-model", "high"), False),
+                               (candidate("agy", "gemini-helium", "high"), True)):
+            self.config.workflow.review.models = [opener, other]
+            install_profiles(self.config)
+            with self.subTest(other=other["provider"]), routing_session("claude"):
+                opened = self.run_workflow("review", "1")
+                self.assertEqual(opened["launch"], "native")
+                self.assertIn("managed_retry", opened)
+                self.assertEqual("fallback_command" in opened, offered)
+
     def test_claude_overrides_and_safe_mode_keep_the_reviewer_pick_managed(self):
         """A native descriptor needs an available profile that runs the exact reviewer model and effort."""
         opus = candidate("claude", "opus", "high")
@@ -974,8 +987,6 @@ class ReviewWorkflowTests(WorkflowCase):
         self.assertFalse(handoff.parent.exists())
         with self.assertRaisesRegex(AgentBoxError, "No native review round is pending"):
             self.native_result()
-        with self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
-            self.run_workflow("review", "1", "--native", "--model", "m")
 
     def test_provider_without_native_does_not_redirect_a_managed_review(self):
         """Only a native request or answer needs the supplied reviewer CLI."""
@@ -3210,7 +3221,7 @@ class FinalReviewTests(WorkflowCase):
         with (routing_session("claude"),
               patch.object(workflow, "usage_snapshot", return_value=exhausted),
               patch.object(workflow, "run", side_effect=managed_runner(lambda *args, **kwargs: answer())) as run):
-            passed = self.run_workflow("review", "1", "--model", "claude:m:high")
+            passed = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.args[0]["model"], "m")
         self.assertEqual(self.config.workflow.review.final_reviewer, self.final)
@@ -3253,7 +3264,7 @@ class FinalReviewTests(WorkflowCase):
         findings = answer("Verdict: NEEDS_WORK\n- [HIGH] work.py:1 — Needs fix\n")
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: findings)):
-            result = self.run_workflow("review", "1", "--model", "claude:m:high")
+            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")
         self.assertEqual(result["final_review"]["stage"], "final")
         self.assertTrue(result["final_review"]["chosen_by_user"])
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
@@ -3267,7 +3278,7 @@ class FinalReviewTests(WorkflowCase):
         """A model the user named runs once at the opening stage; its PASS advances exactly like a configured one."""
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1", "--model", "claude:m:high")
+            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")
             self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]),
                              ("initial", "final"))
             self.assertEqual((result["model_choice"]["chosen_by_user"], result["model_choice"]["final"],
@@ -3287,7 +3298,7 @@ class FinalReviewTests(WorkflowCase):
         """--final makes the named round the final one, so one PASS completes the review from the opening stage."""
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())) as run:
-            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
+            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed", "--final")
         self.assertEqual(run.call_count, 1)
         self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]), ("final", "complete"))
         self.assertTrue(result["final_review"]["chosen_by_user"])
@@ -3305,11 +3316,11 @@ class FinalReviewTests(WorkflowCase):
               patch.object(workflow, "preflight",
                            side_effect=workflow.ProviderFailure("Sign in again", "authentication", stage="preflight"))):
             with self.assertRaisesRegex(AgentBoxError, "claude:m:high cannot run.*Sign in again.*Fix:"):
-                self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
+                self.run_workflow("review", "1", "--model", "claude:m:high", "--managed", "--final")
         run.assert_not_called()
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())):
-            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--final")
+            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed", "--final")
         self.assertEqual((result["verdict"], result["model_choice"]["final"]), ("PASS", False))
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["independent_verdict"], "PASS")
 
@@ -3318,7 +3329,7 @@ class FinalReviewTests(WorkflowCase):
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())) as run:
             with patch.object(self.config.workflow, "models_for", return_value=("workflow.review.models", [])):
-                self.run_workflow("review", "1", "--model", "claude:m:high")
+                self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")
                 completed = self.run_workflow("review", "1", "--managed")
         self.assertEqual(run.call_args.args[0]["model"], self.final["model"])
         self.assertEqual(completed["final_review"]["stage"], "complete")
@@ -3328,7 +3339,7 @@ class FinalReviewTests(WorkflowCase):
         findings = answer("Verdict: NEEDS_WORK\n- [HIGH] work.py:1 — Needs fix\n")
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: findings)):
-            result = self.run_workflow("review", "1", "--model", "claude:m:high")
+            result = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")
         self.assertEqual((result["verdict"], result["final_review"]["stage"]), ("NEEDS_WORK", "initial"))
         self.assertTrue(result["model_choice"]["chosen_by_user"])
         self.fix()
@@ -3337,6 +3348,67 @@ class FinalReviewTests(WorkflowCase):
             second = self.run_workflow("review", "1", "--managed")
         self.assertEqual(run.call_args.args[0]["model"], "m")
         self.assertNotIn("model_choice", second)
+
+    def test_named_model_reviews_on_the_session_profile_that_runs_it(self):
+        """The user's model on their own subagent keeps every promise of a named round: no fallback, and --final completes."""
+        settings = self.config.workflow.review
+        settings.models = [candidate("agy", "gemini-helium", "high"), candidate("claude", "m", "high"), self.final]
+        install_profiles(self.config)
+        launch = ("review", "1", "--model", "claude:m:high")
+        exhausted = {"windows": [{"remaining": 0, "reset_at": 4102444800}]}
+        with routing_session("claude"), patch.object(workflow, "usage_snapshot", return_value=exhausted), \
+                patch.object(workflow, "cloud_opening_round", return_value=True), \
+                patch.object(workflow, "run", side_effect=managed_runner(lambda *a, **k: answer())) as run:
+            for flags in ((), ("--native",)):
+                for final in ((), ("--final",)):
+                    with self.subTest(flags=flags, final=final):
+                        opened = self.run_workflow(*launch, *flags, *final)
+                        self.assertEqual((opened["launch"], opened["profile"], opened["route"]["models"]),
+                                         ("native", "ab-reviewer", "--model"))
+                        self.assertNotIn("fallback_command", opened)
+                        self.assertEqual(shlex.split(opened["managed_retry"]),
+                                         ["agent-box", "workflow", *launch, *final, "--managed"])
+                        with self.assertRaisesRegex(AgentBoxError, "No native fallback"):
+                            self.run_workflow("review", "1", "--managed", f"--round={opened['round']}")
+            run.assert_not_called()
+            result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "claude", "--model", "m")
+            self.assertEqual((result["model_choice"]["chosen_by_user"], result["model_choice"]["final"]), (True, True))
+            self.assertEqual((result["final_review"]["round_stage"], result["final_review"]["stage"]), ("final", "complete"))
+            self.assertTrue(result["final_review"]["chosen_by_user"])
+            inspected = self.run_workflow("inspect", "1")["review"]
+            self.assertEqual((inspected["required"], inspected["final_review"]["stage"]), (False, "complete"))
+            # The choice also survives a base move, like the PASS of a managed named round.
+            gw.git(self.root, "switch", "main")
+            gw.git(self.root, "commit", "--allow-empty", "-m", "base moved")
+            gw.git(self.root, "switch", "ab/1-task")
+            gw.git(self.root, "merge", "--no-edit", "main")
+            carried = self.run_workflow("inspect", "1")["review"]
+            self.assertEqual((carried["carried"]["round"], carried["final_review"]["stage"]), (result["round"], "complete"))
+            self.fix()
+            managed = self.run_workflow(*launch, "--managed")
+            self.assertEqual(managed["route"]["model"], "m")
+            run.assert_called_once()
+
+    def test_named_native_pass_without_final_only_advances_the_stage(self):
+        """Without --final the user's subagent round opens the review and the configured final reviewer still decides."""
+        install_profiles(self.config)
+        with routing_session("claude"):
+            self.assertEqual(self.run_workflow("review", "1", "--model", "claude:m:high")["launch"], "native")
+            result = self.run_workflow("review", "1", "--result", str(self.report), "--provider", "claude", "--model", "m")
+        self.assertEqual((result["model_choice"]["final"], result["final_review"]["round_stage"],
+                          result["final_review"]["stage"]), (False, "initial", "final"))
+
+    def test_named_model_without_a_matching_profile_refuses_only_explicit_native(self):
+        """A plain launch falls back to a managed run of the same model; --native names that command and the reason."""
+        install_profiles(self.config)
+        for session, spec, reason in (("claude", "claude:other:high", "matches no installed native profile"),
+                                      ("claude", "codex:chosen-final-model:high", "matches no installed native profile"),
+                                      ("claude", "agy:gemini-helium:high", "agy requires managed execution")):
+            with self.subTest(spec=spec), routing_session(session), patch.object(workflow, "run") as run:
+                with self.assertRaisesRegex(AgentBoxError, f"{reason}.*run agent-box workflow review 1 --model {spec} --final$"):
+                    self.run_workflow("review", "1", "--native", "--model", spec, "--final")
+                run.assert_not_called()
+        self.assertNotIn("pending", workflow.read_review_state(self.root, BINDING, self.task))
 
     def test_named_model_that_cannot_run_at_the_initial_stage_starts_nothing_else(self):
         """An unusable named model reports the reason and the fix before work; no other model runs in its place."""
@@ -3366,8 +3438,8 @@ class FinalReviewTests(WorkflowCase):
                           self.config.workflow.pins, settings.final_review), before)
 
     def test_named_model_refuses_flags_that_describe_another_route(self):
-        """A named model runs one managed round; native, round, effort and provider flags describe another route."""
-        for flags in (["--native"], ["--round", "r1"], ["--effort", "high"], ["--provider", "claude"]):
+        """A named model starts a new round; round and effort flags describe one that already ran."""
+        for flags in (["--round", "r1"], ["--effort", "high"]):
             with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
                 self.run_workflow("review", "1", "--model", "claude:m:high", *flags)
         with self.assertRaisesRegex(AgentBoxError, "--effort describes a native answer"):
@@ -3379,8 +3451,8 @@ class FinalReviewTests(WorkflowCase):
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())):
             self.run_workflow("review", "1", "--managed")
-            self.run_workflow("review", "1", "--model", "claude:m:high")
-        self.assertIn("no round started", self.run_workflow("review", "1", "--model", "claude:m:high")["outcome"])
+            self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")
+        self.assertIn("no round started", self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")["outcome"])
 
     def test_final_reviewer_cli_json_outputs_structured_choices(self):
         """The CLI error output carries final_reviewer_unavailable alongside error and failures."""

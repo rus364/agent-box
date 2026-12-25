@@ -42,6 +42,9 @@ UNPINNED_TIER = "unpinned"
 UNPINNED_DELEGATE_PROFILES = {role: profile_name(role, UNPINNED_TIER) for role in ("worker", "scout")}
 
 
+POSITION = re.compile(rb", candidate [0-9]+ of [0-9]+(?=\. )")
+
+
 def describe(provider, role, tier, spec, position=None):
     """What the agent list shows: the pinned candidate and when spawning it is right.
 
@@ -183,7 +186,10 @@ def installed_profile_matches(home, provider, role, tier, spec, models):
         expected = content_for(provider, role, tier, spec, models).encode()
     except (OSError, UnicodeError, SharedFileConflict):
         return False
-    return current == expected and hashlib.sha256(current).hexdigest() in digests
+    # A session keeps the list it started with, while the file follows later edits. The candidate's place in
+    # the list only informs the reader; the pinned model and the role contract decide what the profile runs.
+    return (POSITION.sub(b"", current, count=1) == POSITION.sub(b"", expected, count=1)
+            and hashlib.sha256(current).hexdigest() in digests)
 
 
 def _report_survivors(path, marker, messages):

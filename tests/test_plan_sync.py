@@ -303,9 +303,39 @@ class PlanSyncTests(WorkflowCase):
         run.assert_not_called()
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
 
-    def test_named_model_sync_refuses_native_result_and_reconcile(self):
-        """A named sync model runs managed only; native, result and reconcile describe another route."""
-        for flags in (["--native"], ["--result", str(self.report)], ["--reconcile", str(self.report)]):
+    def test_named_model_sync_uses_the_session_profile_that_runs_it(self):
+        """The named model is the choice; the session's own subagent runs it when its profile is exactly that model."""
+        self.config.workflow.sync.models = [candidate("agy", "gemini-helium", "high"), candidate("codex", "gpt-sync", "high")]
+        install_profiles(self.config)
+        launch = ("sync", "1", "--model", "codex:gpt-sync:high")
+        with routing_session("codex"), patch.object(workflow, "run", return_value="Sync: UNCHANGED\n") as run:
+            for flags in ((), ("--native",)):
+                with self.subTest(flags=flags):
+                    opened = self.run_workflow(*launch, *flags)
+                    self.assertEqual((opened["launch"], opened["profile"], opened["route"]["model"]),
+                                     ("native", "ab-sync", "gpt-sync"))
+                    self.report.write_text("Sync: UNCHANGED\n")
+                    recorded = self.run_workflow("sync", "1", "--result", str(self.report))
+                    self.assertEqual((recorded["status"], recorded["backend"], recorded["chosen_by_user"]),
+                                     ("UNCHANGED", "native", True))
+            run.assert_not_called()
+            self.assertEqual(self.run_workflow(*launch, "--managed")["backend"], "managed")
+            run.assert_called_once()
+
+    def test_named_model_sync_refuses_native_without_a_matching_profile(self):
+        """The refusal keeps the user's model and event in the command to run, and leaves no pending record."""
+        for session, spec, reason in (("codex", "codex:other:high", "matches no installed native profile"),
+                                      ("claude", "claude:chosen:high", "Claude Plan sync requires managed execution")):
+            with self.subTest(spec=spec), routing_session(session), patch.object(workflow, "run") as run:
+                with self.assertRaisesRegex(AgentBoxError, f"{reason}.*run agent-box workflow sync 1 --model {spec} "
+                                                           "--managed --output reference$"):
+                    self.run_workflow("sync", "1", "--native", "--model", spec)
+                run.assert_not_called()
+        self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))
+
+    def test_named_model_sync_refuses_result_and_reconcile(self):
+        """A named model starts a sync; result and reconcile describe one that already ran."""
+        for flags in (["--result", str(self.report)], ["--reconcile", str(self.report)]):
             with self.subTest(flags=flags), self.assertRaisesRegex(AgentBoxError, "cannot be combined"):
                 self.run_workflow("sync", "1", "--model", "claude:chosen:high", *flags)
         self.assertIsNone(plan_sync.last_result(self.root, self.task, self.sync_scope))

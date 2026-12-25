@@ -1294,7 +1294,7 @@ def same_reviewer(candidate, route, *, configured_native=False):
 
 def round_stage(descriptor, route):
     chosen = descriptor.get("model_choice")
-    matched = (descriptor.get("final_choice") and isinstance(chosen, dict) and same_reviewer(chosen, route)
+    matched = (descriptor.get("final_choice") and isinstance(chosen, dict) and same_reviewer(chosen, route, configured_native=bool(descriptor.get("native")))
                or same_reviewer(descriptor["final_reviewer"], route, configured_native=bool(descriptor.get("native"))))
     return "final" if matched else "initial"
 
@@ -1510,7 +1510,7 @@ def review_changes(root, config, task, tasks, saved, *, head=None, fork=None, pr
             chosen = descriptor.get("model_choice")
             final_choice = descriptor.get("final_choice") and isinstance(chosen, dict)
             if review.final_review and not (
-                final_choice and same_reviewer(chosen, output["route"])
+                final_choice and same_reviewer(chosen, output["route"], configured_native=bool(descriptor.get("native")))
                 or same_reviewer(review.final_reviewer, output["route"],
                                  configured_native=bool(descriptor.get("native")))
             ):
@@ -2514,7 +2514,7 @@ def _inspect(root, binding, adapter, task, config, authors, tasks, resolved):
             review["route"] = "explicit human acceptance"
         elif final["stage"] != "initial":
             review["route"] = review_route(config, task, parent, final)
-            result["execution"]["reviewer"] = final_execution(config, task, final["reviewer"])
+            result["execution"]["reviewer"] = reviewer_execution(config, task, final["reviewer"])
     observed_work = final and (final["started"] or review["human_accepted"])
     no_work = (unmoved_child(saved, head, parent.id) if "child_start" in saved else
                saved.get("base_head") == head and task.state not in ("In review", "Done") and not observed_work)
@@ -2728,7 +2728,7 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
     if reset_iso:
         reason_text = f"{reason_text}; resets at {reset_iso} (in {reset_in})"
     named = args.model if args.result is None else None
-    rerun_cmd = ordinary_review_command(task.id, args, managed=managed and named is None,
+    rerun_cmd = ordinary_review_command(task.id, args, managed=managed,
                                         native=native, model=named)
     approve_cmd = f"agent-box workflow approve {shlex.quote(task.id)} --reason TEXT"
     first_pass_route, first_pass_native = _first_pass_reviewer(root, binding, task, saved)
@@ -4000,7 +4000,7 @@ def parser():
                       "New cloud requests post task descriptions, any brief and dismissal reasons to the GitHub PR. "
                       "Polling may post one format repair request to Claude. "
                       "--native writes the input for a native reviewer, --result records its answer, "
-                      "and --model SPEC runs one managed round with a model the user named, at any stage.",
+                      "and --model SPEC runs one round with a model the user named, at any stage.",
             "review-result": "Read a private completed result from any family checkout, or apply it without another attempt",
             "review-dismiss": "Record the coordinator's reason for dismissing one finding of the latest applied round",
             "validate": f"Run the project validation command in the clean task branch checkout: {VALIDATE_FORM}",
@@ -4031,7 +4031,8 @@ def parser():
             mode.add_argument("--result", metavar="FILE", help="Record the native agent's unchanged Markdown answer")
             cmd.add_argument("--provider", choices=("codex", "claude"), help=SESSION_PROVIDER_HELP)
             cmd.add_argument("--model", metavar=SPEC,
-                             help="Run one managed sync with only this model, overriding session pins and task tiers; "
+                             help="Run one sync with only this model, overriding session pins and task tiers; native only when an "
+                                  "installed profile of this session's CLI can run it; "
                                   "no fallback, balancing, reserve check or config change")
             mode.add_argument("--reconcile", metavar="FILE", help="After the sync agent stops and tasks are checked, "
                               "record recovery evidence with one standalone Sync: UPDATED|UNCHANGED|BLOCKED|ERROR|REQUIRED "
@@ -4089,8 +4090,9 @@ def parser():
                               help="Run configured local reviewer candidates as managed CLIs, bypassing native and cloud review")
             mode.add_argument("--result", metavar="FILE", help="Record the pending native answer from Claude Code or Codex")
             cmd.add_argument("--model", metavar=SPEC,
-                             help="Run one managed round with only this model, at any stage, overriding session pins "
-                                  "and task tiers; no fallback, balancing, reserve check or config change. "
+                             help="Run one local round with only this model, at any stage, overriding session pins "
+                                  "and task tiers; native only when an installed profile of this session's CLI can run it; "
+                                  "no fallback, balancing, reserve check or config change. "
                                   "With --result, the model that ran the native reviewer")
             cmd.add_argument("--final", action="store_true",
                              help="With --model SPEC, make this round the final one: its PASS completes the review")
@@ -4455,14 +4457,24 @@ def installed_project_reviewer():
     return installed_profile_matches(runtime.CODEX_HOME, "codex", "reviewer", PROJECT_REVIEWER_TIER, None, None)
 
 
+def without_pin(config, role):
+    saved = copy.copy(config)
+    saved.workflow = copy.copy(config.workflow)
+    saved.workflow.pins = {name: models for name, models in config.workflow.pins.items() if name != role}
+    return saved
+
+
 def native_profile(config, role, tier, candidate, project_reviewer=installed_project_reviewer):
     """Name the installed profile only when it can run this exact candidate."""
     from . import runtime
     from .agent_profiles import installed_profile_matches, profile_candidate, profile_name
     from .speed import configuration_error
+    if role in config.workflow.pins:
+        # A pin names a model. Profiles are rendered from the saved lists, so look there for one that runs it.
+        config = without_pin(config, role)
     path, _ = config.workflow.models_for(role, tier)
     provider = candidate["provider"]
-    if (path.startswith("--") or not config.workflow.enabled or candidate.get("api_provider")
+    if (not config.workflow.enabled or candidate.get("api_provider")
             or configuration_error(provider, candidate)
             or native_candidate_limitation(candidate, role)
             or role in ("reviewer", "sync") and candidate["effort"] == "default"):
@@ -4686,12 +4698,6 @@ def delegate_command(task_id, role, brief, *, model=None, managed=False, output=
                        "--output", output])
 
 
-def native_list_limitation(role, models):
-    if role != "worker" and (managed := {"agy", "freehand"}.intersection(spec["provider"] for spec in models)):
-        return f"Candidate lists containing {' or '.join(sorted(managed))} require managed scope tools"
-    return None
-
-
 def execution(config, role, tier, task_id, authors=None, *, provider=None, brief=None, event="manual"):
     """The configured route, or ``self`` with the worker route left for parallel tasks."""
     path, models = config.workflow.models_for(role, tier, authors or ())
@@ -4710,10 +4716,11 @@ def launch_route(config, role, tier, task_id, authors=None, *, provider=None, br
     An empty reviewer list requires an independent native reviewer; an empty
     worker or scout list means the coordinator's own session does the work. Only the opener's provider can offer a native
     route at inspection. A different provider's profile would skip the preferred
-    candidate. Session pins always run managed. Sync requires its own list.
-    A reviewer order that needs the code's authors is not guessed: without
-    them inspect names the rerun instead of a route. Unless the list always
-    runs managed, weights that can change the opener defer the route to launch.
+    candidate. Only the candidate that runs decides: a managed-only fallback
+    elsewhere in the list takes nothing from a native opener. Sync requires its
+    own list. A reviewer order that needs the code's authors is not guessed:
+    without them inspect names the rerun instead of a route. Weights that can
+    change the opener defer the route to launch.
     Inspection never reads usage or allocation counters, so a route reported
     managed here can still hand a reserve fallback to the session's profile at
     launch (launch_native_route).
@@ -4744,20 +4751,18 @@ def launch_route(config, role, tier, task_id, authors=None, *, provider=None, br
         named = " --author " + (" ".join(authors) or "unknown")
     first, native = models[0], {}
     balanced = balance_changes_opener(config.workflow, path, models)
-    list_limitation = native_list_limitation(role, models)
-    launch_decides = balanced and not list_limitation
-    limitation = list_limitation or (None if launch_decides else native_candidate_limitation(first, role))
+    limitation = None if balanced else native_candidate_limitation(first, role)
     # All project model/effort pairs share one unpinned reviewer profile.
     project_reviewer = cache(installed_project_reviewer)
-    if not balanced and not list_limitation and (profile := native_profile(config, role, tier, first, project_reviewer)):
+    if not balanced and (profile := native_profile(config, role, tier, first, project_reviewer)):
         native[first["provider"]] = profile
     provider = provider or session_provider()
     project_options = []
-    if role == "reviewer" and not list_limitation and path in getattr(config, "_project_review_lists", ()):
+    if role == "reviewer" and (path.startswith("--") or path in getattr(config, "_project_review_lists", ())):
         project_options = [{"model": spec["model"], "reasoning_effort": spec["effort"]} for spec in models
                            if spec["provider"] == "codex"
                            and native_profile(config, role, tier, spec, project_reviewer) == PROJECT_REVIEWER_PROFILE]
-    session_route = "balanced" if launch_decides else "native" if provider in native else "managed"
+    session_route = "balanced" if balanced else "native" if provider in native else "managed"
     return {"mode": "delegate", "models": path, "native": native,
             **({"project_spawn_options": project_options} if project_options else {}),
             **({"balanced": True} if balanced else {}),
@@ -4813,7 +4818,7 @@ def native_provider(route, provider):
     if route["mode"] == "authors-required":
         raise AgentBoxError(f"workflow.review.other_vendor_first orders reviewers by the code's authors; "
                             f"pass {AUTHOR_FORM}")
-    if route.get("balanced") and not route.get("native_limitation"):
+    if route.get("balanced"):
         raise AgentBoxError(f"Weighted vendor choice selects native or managed at launch; run {route['managed']}")
     provider = native_session_provider(provider)
     if provider not in route.get("native", {}):
@@ -4838,9 +4843,6 @@ def launch_native_route(config, role, tier, task_id, selected, authors=None, *, 
     """
     if session_provider() != selected["provider"]:
         return None
-    _, models = config.workflow.models_for(role, tier, authors or ())
-    if native_list_limitation(role, models):
-        return None
     profile = native_profile(config, role, tier, selected)
     if not profile:
         return None
@@ -4852,8 +4854,7 @@ def launch_native_route(config, role, tier, task_id, selected, authors=None, *, 
 def model_native_route(config, role, tier, selected, managed, provider=None):
     """Hand an explicit --model to the session's installed profile when it runs exactly that model.
 
-    Profiles are rendered from the saved lists, so the one-call pin is set
-    aside to find the profile; the choice still bypasses balancing and reserve.
+    The choice still bypasses balancing and reserve.
     Refusing every --model natively made a coordinator launch a managed copy
     of the very model its own subagent profile already runs.
     """
@@ -4862,24 +4863,29 @@ def model_native_route(config, role, tier, selected, managed, provider=None):
         raise AgentBoxError(f"--provider {provider} differs from this {detected} session")
     if (provider or detected) != selected["provider"]:
         return None
-    saved = copy.deepcopy(config)
-    saved.workflow.pins.pop(role, None)
-    profile = native_profile(saved, role, tier, selected)
+    profile = native_profile(config, role, tier, selected)
     if not profile:
         return None
     return {"mode": "delegate", "models": "--model", **selected,
             "native": {selected["provider"]: profile}, "for_this_session": "native", "managed": managed}
 
 
-def final_execution(config, task, candidate, provider=None):
-    command = f"agent-box workflow review {task.id}"
+def native_model_refusal(spec, role, selected, managed):
+    reason = native_candidate_limitation(selected, role)
+    return AgentBoxError(f"--model {spec} matches no installed native profile of this session for the {role}"
+                         + (f" ({reason})" if reason else "") + f"; run {managed}")
+
+
+def reviewer_execution(config, task, candidate, provider=None, *, named=()):
+    """The route of one exact reviewer: the configured final one, or the ``named`` --model arguments."""
+    command = shlex.join(["agent-box", "workflow", "review", task.id, *named])
     tier = config.workflow.effective_tier(task.tier)
     route = model_native_route(config, "reviewer", tier, candidate, command, provider=provider)
     if route is None:
         route = {"mode": "delegate", "native": {}, "for_this_session": "managed", "managed": command}
     elif PROJECT_REVIEWER_PROFILE in route["native"].values():
         route["project_spawn_options"] = [{"model": candidate["model"], "reasoning_effort": candidate["effort"]}]
-    return {**route, "models": "workflow.review.final_reviewer"}
+    return {**route, "models": "--model" if named else "workflow.review.final_reviewer"}
 
 
 def scout_diagnostics(config):
@@ -4968,8 +4974,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
         route = None if args.managed or writes else model_native_route(
             config, args.role, tier, selected, managed, args.provider if native else None)
         if native and not route:
-            raise AgentBoxError(f"--model {args.model} matches no installed native profile of this session "
-                                f"for the {args.role}; run {managed}")
+            raise native_model_refusal(args.model, args.role, selected, managed)
 
     guidance = repository_instructions(root, config.workflow, config=config)
     checkout = str(root) if managed_storage_key(root) is not None else None
@@ -5103,9 +5108,9 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
 def review(args, root, binding, adapter, config, task, parent, tasks, base, fingerprint, identity):
     """Route a required review to a managed CLI, a native reviewer or the pull request."""
     named = args.model if args.result is None else None
-    if named is not None and (args.native or args.round is not None or args.effort or args.provider):
-        raise AgentBoxError("--model SPEC runs one managed round and cannot be combined with --native, --round, "
-                            "--effort or --provider; with --result it names the native reviewer that ran")
+    if named is not None and (args.round is not None or args.effort):
+        raise AgentBoxError("--model SPEC starts a round with that model and cannot be combined with --round or "
+                            "--effort; with --result it names the native reviewer that ran")
     if args.final and named is None:
         raise AgentBoxError("--final needs a round started with --model SPEC")
     if args.effort and args.result is None:
@@ -5113,7 +5118,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     if args.round is not None and not args.managed:
         raise AgentBoxError("--round identifies a native round with --result or a fallback with --managed")
     chosen = parse_spec("--model", named)[0] if named is not None else None
-    managed = args.managed or chosen is not None
+    named_flags = ["--model", named, *(["--final"] if args.final else [])] if chosen is not None else []
+    managed = args.managed
 
     files, lines = diff_stats(root, base, config.workflow.review)
     settings = config.workflow.review
@@ -5152,7 +5158,9 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
     if args.round is not None:
         previous, pending_input = pending_native_round(root, binding, task, args.round)
         native = previous.get("native")
-        if (final_reviewer or not isinstance(native, dict) or previous.get("scope") != fingerprint
+        # A model the user named has no fallback: another one would not be their choice.
+        if (final_reviewer or not isinstance(native, dict) or previous.get("model_choice")
+                or previous.get("scope") != fingerprint
                 or previous.get("head") != saved["head"] or previous.get("base_head") != saved["base_head"]):
             raise AgentBoxError("No native fallback for this stage or scope. Inspect the current review route")
         if not matches_pending_input(previous, pending_input):
@@ -5248,7 +5256,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 saved = round_evidence()
                 require_review_budget(task, read_review_budget(root, binding, task, limit))
                 prepare(config)
-                descriptor = review_descriptor(identity, task, fingerprint, round_id, final)
+                descriptor = review_descriptor(identity, task, fingerprint, round_id, final,
+                                               model_choice=chosen, final_choice=final_choice)
                 prompt, manifest_sha256 = prepare_local_handoff(saved, descriptor)
             else:
                 descriptor, prompt, manifest_sha256 = prepared
@@ -5276,6 +5285,10 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         profile = expected["profile"] if expected else unpinned_profile
         spawn_options = ({"model": expected["model"], "reasoning_effort": expected["effort"]}
                          if expected and expected["profile"] == PROJECT_REVIEWER_PROFILE else None)
+        configured = config.workflow.models_for("reviewer", tier)[1]
+        # Lists with Freehand switch only before work starts, which managed_retry covers.
+        fallback = (expected and not final_reviewer and chosen is None and len(configured) > 1
+                    and not any(model["provider"] == "freehand" for model in configured))
         return {"task": task.id, "round": round_id, "scope": fingerprint, "review_budget": budget,
                 "launch": "native", "route": route,
                 **full_review_reason,
@@ -5284,8 +5297,7 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 "message": bootstrap("reviewer", artifact), "input": artifact,
                 **({"profile": profile} if profile else {}),
                 **({"managed_retry": managed_retry} if expected else {}),
-                **({"fallback_command": f"{managed_retry} --round={round_id}"}
-                   if expected and not final_reviewer and len(config.workflow.models_for("reviewer", tier)[1]) > 1 else {}),
+                **({"fallback_command": f"{managed_retry} --round={round_id}"} if fallback else {}),
                 **({"spawn_options": spawn_options} if spawn_options else {}),
                 "instructions": "Start a new read-only reviewer in fresh context without the parent's history"
                                 + (f" on profile {profile}" if profile else "")
@@ -5302,8 +5314,11 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                                      f"--effort {expected['effort']}" if expected else "--provider PROVIDER --model MODEL")}
     if args.native:
         authors = author_vendors(config, getattr(args, "author", None))
-        route = (final_execution(config, task, final_reviewer, args.provider) if final_reviewer else
+        exact = chosen or final_reviewer
+        route = (reviewer_execution(config, task, exact, args.provider, named=named_flags) if exact else
                  execution(config, "reviewer", tier, task.id, authors, provider=args.provider))
+        if chosen is not None and not route["native"]:
+            raise native_model_refusal(named, "reviewer", chosen, retry_route(route)["managed"])
         if route["mode"] == "native":
             provider = native_session_provider(args.provider)
             if limitation := route.get("native_limitation"):
@@ -5313,11 +5328,12 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
         retry = retry_route(route)
         provider = native_provider(retry, args.provider)
         profile = route["native"][provider]
-        first = final_reviewer or config.workflow.models_for("reviewer", tier, authors or ())[1][0]
+        first = exact or config.workflow.models_for("reviewer", tier, authors or ())[1][0]
         if profile == PROJECT_REVIEWER_PROFILE and (first["model"], first["effort"]) not in supported_spawns:
             raise AgentBoxError("Pass --project-native MODEL EFFORT for the opening candidate only if "
                                 f"the Codex tool supports the pair; otherwise run {retry['managed']} --managed")
-        if final_reviewer is not None:
+        # The user's own choice runs past the reserve.
+        if chosen is None and final_reviewer is not None:
             snap = usage_snapshot(first["provider"], no_cache=True)
             if reserve_excluded(first, snap, config.workflow.reserve_percent):
                 reason = (f"The opening candidate in {retry['models']} is at or below the "
@@ -5329,12 +5345,12 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                       **({"api_provider": first["api_provider"]} if first.get("api_provider") else {}),
                       "model": first["model"], "category": "quota", "stage": "preflight", "reason": reason}],
                     usage={first["provider"]: snap}, managed=False, native=True)
-        else:
+        elif chosen is None:
             require_native_reserve(config.workflow, retry, first)
         expected = {"provider": provider, "model": first["model"], "effort": first["effort"],
                     "profile": profile}
         return open_native(route, expected)
-    if not managed and cloud_opening_round(config, task, parent, final) and base == gw.default_base(root):
+    if not managed and chosen is None and cloud_opening_round(config, task, parent, final) and base == gw.default_base(root):
         prepare(config)
         from .github_review import review as in_pull_request
         retry = shlex.join(["agent-box", "workflow", "review", task.id, *retry_options,
@@ -5425,7 +5441,8 @@ def review(args, root, binding, adapter, config, task, parent, tasks, base, fing
                 raise unavailable_choice(exc) from None
             raise
         if not managed:
-            route = (final_execution(config, task, final_reviewer) if final_reviewer else
+            exact = chosen or final_reviewer
+            route = (reviewer_execution(config, task, exact, named=named_flags) if exact else
                      launch_native_route(config, "reviewer", tier, task.id, selected, authors))
             profile = route["native"].get(selected["provider"]) if route else None
             if profile and (profile != PROJECT_REVIEWER_PROFILE or (selected["model"], selected["effort"]) in supported_spawns):

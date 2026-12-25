@@ -190,17 +190,17 @@ while existing managed worktrees remain usable.
   Each candidate gets the same scoped tools and cannot run project commands,
   even if availability or reserve checks remove the scoped provider.
 - When weights can change the opener, inspection reports `balanced: true`
-  without consuming a turn. Scout, reviewer and sync lists containing
-  `agy` or `freehand` always run managed. For other balanced lists,
+  without consuming a turn. For these lists,
   `for_this_session: balanced` defers the native decision to launch. Run the
   command shown in `managed` without `--native`.
 - The plain `managed` command (no `--native`, no `--managed`) of a delegate,
   review or plan sync selects once after reserve filtering and any balancing.
-  A `launch: native` handoff requires a list that allows native execution and
-  a pick the detected CLI can run with the selected model and effort,
+  The pick alone decides; managed-only candidates elsewhere in the list do not.
+  A `launch: native` handoff requires a pick the detected CLI can run with the selected model and effort,
   inherited speed and built-in API outside an `ext` session. A profile is
   eligible only if the installed file matches both its ownership digest
-  and the current rendering. A Claude pick
+  and the current rendering, apart from the candidate's place in the list,
+  which can change while a session runs. A Claude pick
   stays managed if `CLAUDE_CODE_EFFORT_LEVEL` or `CLAUDE_CODE_SUBAGENT_MODEL`
   is nonempty because either can override the profile. Safe mode hides custom
   profiles, so Claude picks also stay managed in `--safe-mode` sessions
@@ -215,7 +215,8 @@ while existing managed worktrees remain usable.
   native reviewer starts and then becomes unavailable, the coordinator runs `fallback_command`
   (`--managed --round=ROUND`) to skip that candidate. The command checks
   the pending native scope and retains list order after filtering without
-  spending another balancing turn. A pinned final stage has no other candidate.
+  spending another balancing turn. A pinned final stage and a model the user
+  named have no other candidate, and lists with Freehand switch only before work.
   Unknown sessions and `--managed` run managed.
 - With workflow enabled, interactive `agent-box codex` and `--host codex`
   launches derive Codex's native capacity from the effective scout limit:

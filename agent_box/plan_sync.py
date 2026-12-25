@@ -3,6 +3,7 @@ import fnmatch
 import hashlib
 import json
 import re
+import shlex
 from pathlib import Path
 
 from . import migrations
@@ -594,8 +595,8 @@ def tracker_scope(root, binding, adapter):
 
 def run(root, binding, adapter, config, task, event="manual", *, native=False, managed=False, result_file=None,
         reconcile_file=None, provider=None, model=None):
-    if model is not None and (native or result_file is not None or reconcile_file is not None):
-        raise AgentBoxError("--model runs one managed sync and cannot be combined with --native, --result or --reconcile")
+    if model is not None and (result_file is not None or reconcile_file is not None):
+        raise AgentBoxError("--model starts a sync with that model and cannot be combined with --result or --reconcile")
     operation = ("plan sync reconcile" if reconcile_file is not None else
                  "plan sync result" if result_file is not None else "plan sync")
     with task_lock(root, task.id, operation) as sync_fds:
@@ -705,14 +706,21 @@ def _run(root, binding, adapter, config, task, event, sync_fds, *, native, manag
                             f"then workflow sync {task.id} --reconcile FILE before retrying")
     # Selection can probe quotas; keep it outside the record lock that scheduling waits for.
     if model is not None:
+        managed_command = shlex.join(["agent-box", "workflow", "sync", task.id,
+                                      *(["--event", event] if event != "manual" else []),
+                                      "--model", model, "--managed", "--output", "reference"])
         try:
             selected = workflow.candidates(config, "sync", tier, final_reviewer=models[0], model_choice=True)
+            route = None if managed else workflow.model_native_route(
+                config, "sync", tier, selected, managed_command, provider if native else None)
             # A model that cannot start must not replace the last sync record.
-            workflow.preflight(selected)
+            if not native and not route:
+                workflow.preflight(selected)
         except AgentBoxError as exc:
             raise AgentBoxError(f"--model {model} cannot run: {exc}. Fix: correct its CLI, sign-in, API key or the "
                                 "model spec, then rerun; no sync started and no other model ran") from None
-        route = None
+        if native and not route:
+            raise workflow.native_model_refusal(model, "sync", selected, managed_command)
     elif native:
         route = workflow.execution(config, "sync", tier, task.id, event=event)
         workflow.native_provider(route, provider)

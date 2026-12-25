@@ -753,7 +753,7 @@ class ReviewResultTests(unittest.TestCase):
             with patch.object(workflow, "run", return_value=self.response()):
                 self.review()
             with patch.object(workflow, "run", return_value=self.response()):
-                chosen = self.run_workflow("review", "1", "--model", "claude:m:high")
+                chosen = self.run_workflow("review", "1", "--model", "claude:m:high", "--managed")
         self.assertTrue(chosen["final_review"]["chosen_by_user"])
         self.assertEqual(chosen["final_review"]["chosen_reviewer"]["model"], "m")
         self.assertEqual(chosen["final_review"]["stage"], "complete")
