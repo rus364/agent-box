@@ -25,6 +25,14 @@ def _jsonl(rows):
     return "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
 
 
+def _mcode_identity(rows):
+    return {key: rows[0][key] for key in ("schemaVersion", "runId", "sessionId", "turnId")}
+
+
+def _renumbered(rows):
+    return [dict(row, sequence=number) for number, row in enumerate(rows, 1)]
+
+
 def _mcode_rows(text, *, extra_events=(), drop_started=False, tool_refusal=False, error_event=False):
     identity = dict(schemaVersion=1, runId="run", sessionId="session", turnId="turn")
     usage = dict(inputTokens=10, outputTokens=5, totalTokens=15)
@@ -164,6 +172,21 @@ class AnswerRecoveryExtractorTests(unittest.TestCase):
         fh_partial = io.BytesIO(_jsonl([dict(type="text", delta="fh "), dict(type="text", delta="part")]))
         self.assertEqual(answer_recovery.recover("freehand", fh_partial), ("fh part", False))
 
+    def test_explicit_terminal_failures_keep_their_text_without_claiming_success(self):
+        """A failed terminal event must never pass as a finished answer, yet its text is the last answer."""
+        for failure in ({"error": "boom"}, {"finished_reason": "error"}, {"finished_reason": "print_timeout"}):
+            with self.subTest(agy=failure):
+                rows = _agy_rows(REPORT, "/tmp")
+                rows[-1]["result"].update(failure)
+                self.assertEqual(answer_recovery.recover("agy", io.BytesIO(_jsonl(rows))), (REPORT, False))
+        # Freehand's summary of a failed turn is its error message; the agent's own text is the answer.
+        failed = _freehand_rows(REPORT, Path("/tmp"))
+        failed[-1].update(status="error", summary="HTTP 429 quota")
+        failed.insert(-1, dict(type="text", delta="fh answer"))
+        self.assertEqual(answer_recovery.recover("freehand", io.BytesIO(_jsonl(failed))), ("fh answer", False))
+        del failed[-2]
+        self.assertEqual(answer_recovery.recover("freehand", io.BytesIO(_jsonl(failed))), ("HTTP 429 quota", False))
+
     def test_extractor_respects_response_limit_and_never_raises(self):
         """Oversized text is bounded and marked unsuccessful; bad streams never raise."""
         huge = "x" * (runner.RESPONSE_LIMIT + 100)
@@ -263,6 +286,56 @@ class StreamShapeAndUnknownEventTests(unittest.TestCase):
         claude_stream = _claude_rows("done", extra_events=[dict(type="future_ping")])
         self.assertTrue(runner.claude_stream_result(io.BytesIO(_jsonl(claude_stream)), metadata=meta))
         self.assertEqual(meta["unknown_events"], [{"type": "future_ping"}])
+
+    def test_unknown_events_at_the_end_of_a_stream_keep_a_strict_answer(self):
+        """A CLI may append an informational event; a known type, a second result or tool metadata still fails."""
+        # agy: after the terminal result.
+        meta = {}
+        agy_stream = [*_agy_rows("done", "/p", agent="scope"), dict(event="telemetry", payload="ignored")]
+        self.assertEqual(agy_result.final_message(io.BytesIO(_jsonl(agy_stream)), 0, "", AGY_MODEL, "/p",
+                                                  set(), meta), b"done")
+        self.assertEqual(meta["unknown_events"], [{"type": "telemetry"}])
+        for trailing in (dict(event="step_update", step_update=dict(conversation_id="turn", step_type="system_message")),
+                         dict(event="result", result=dict(conversation_id="turn", status="SUCCESS", response="again")),
+                         dict(event="telemetry", tool_name="bash")):
+            with self.subTest(agy=trailing), self.assertRaises(runner.ProviderFailure):
+                agy_result.final_message(io.BytesIO(_jsonl([*_agy_rows("done", "/p", agent="scope"), trailing])),
+                                         0, "", AGY_MODEL, "/p", set(), {})
+        # mcode: between turn.completed and exec.completed, and after the terminal result.
+        base = _mcode_rows("done")
+        ping = dict(_mcode_identity(base), type="telemetry.ping")
+        for rows in (_renumbered([*base[:-1], ping, base[-1]]), _renumbered([*base, ping])):
+            meta = {}
+            self.assertEqual(mcode_result.final_message(io.BytesIO(_jsonl(rows)), 0, MCODE_MODEL, set(), meta), b"done")
+            self.assertEqual(meta["unknown_events"], [{"type": "telemetry.ping"}])
+        for position, trailing in ((-1, dict(type="item.completed", item=dict(id="b", type="agent_message",
+                                                                             content="late"))),
+                                   (-1, dict(type="telemetry.ping", toolCall={"name": "bash"})),
+                                   (len(base), dict(type="exec.completed", result=base[-1]["result"])),
+                                   (len(base), dict(type="telemetry.ping", toolCall={"name": "bash"}))):
+            rows = _renumbered([*base[:position], dict(_mcode_identity(base), **trailing), *base[position:]])
+            with self.subTest(mcode=trailing), self.assertRaises(runner.ProviderFailure):
+                mcode_result.final_message(io.BytesIO(_jsonl(rows)), 0, MCODE_MODEL, set(), {})
+        # The identity and sequence checks still apply to an unknown event after the result.
+        for broken in (dict(ping, runId="other"), dict(ping, sequence=len(base) + 2)):
+            rows = _renumbered([*base, ping])
+            rows[-1] = broken
+            with self.subTest(mcode=broken), self.assertRaises(runner.ProviderFailure):
+                mcode_result.final_message(io.BytesIO(_jsonl(rows)), 0, MCODE_MODEL, set(), {})
+        # freehand: after the terminal result.
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            meta = {}
+            fh_stream = [*_freehand_rows("done", private), dict(type="heartbeat")]
+            self.assertEqual(freehand_result.final_message(
+                io.BytesIO(_jsonl(fh_stream)), 0, "", FREEHAND_MODEL, private / "work", set(), meta), b"done")
+            self.assertEqual(meta["unknown_events"], [{"type": "heartbeat"}])
+            for trailing in (dict(type="text", delta="late"), dict(type="result", status="done", summary="again"),
+                             dict(type="heartbeat", tool_call={"x": 1})):
+                with self.subTest(freehand=trailing), self.assertRaises(runner.ProviderFailure):
+                    freehand_result.final_message(
+                        io.BytesIO(_jsonl([*_freehand_rows("done", private), trailing])),
+                        0, "", FREEHAND_MODEL, private / "work", set(), {})
 
     def test_agy_ordinary_mode_treats_unpaired_or_active_tools_as_diagnostics(self):
         """DONE without ACTIVE and lingering ACTIVE commands warn without denying ordinary workers."""
@@ -432,7 +505,8 @@ class RunnerRecoveryMatrixTests(unittest.TestCase):
                         self.assertIsNone(exc, f"unexpected failure for {provider}/{role}/{case}: {exc}")
                         self.assertEqual(result, REPORT)
                         if case in ("unknown", "tool_refusal") or (
-                                case == "missing_step" and provider in ("mcode", "agy", "freehand")):
+                                case == "missing_step" and provider in ("mcode", "agy", "freehand")) or (
+                                case == "recovered_error" and provider == "agy"):
                             self.assertTrue(diag.get("warnings"), f"missing warning for {provider}/{role}/{case}")
                             self.assertIn("working tree", diag["warnings"][0])
 

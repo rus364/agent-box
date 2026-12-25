@@ -288,9 +288,9 @@ class MiniMaxBridgeTests(unittest.TestCase):
                 self.assertEqual(bridge.check_profile()[0], self.root.resolve())
                 private = self.root / "private"
                 private.mkdir()
-                (private / "work").symlink_to(self.root)
-                with (mock.patch.object(bridge.paths, "CONTAINER_MCODE_ROOT", private),
-                      mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(private / "work")),
+                (private / ".minimax-work").symlink_to(self.root)
+                with (mock.patch.object(bridge.paths, "MCODE_PROFILES_HOME", private),
+                      mock.patch.dict(os.environ, MINIMAX_DATA_DIR=str(private / ".minimax-work")),
                       self.assertRaisesRegex(bridge.AgentBoxError, "regular profile")):
                     bridge.check_profile()
 

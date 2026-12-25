@@ -22,18 +22,24 @@ or the `usermod` line that adds a free subordinate UID/GID range. See
 agent-box mounts the host-backed agent state rather than keeping a second
 credential store.
 
-**MiniMax Code cannot find a login.** Use the same workspace and profile
-you used to sign in. A native host login and a workspace login are separate
-by default. For a built-in MiniMax workflow candidate in a box started by
-another CLI, check that the first launch included `--mcode-state`. See
-[sign-in and profile mounts](usage.md#minimax-code) before relaunching.
+**MiniMax Code cannot find a login.** Sign in with `mcode login` on the host
+or inside the box. Every new box mounts private workspace state at each host
+profile path (`~/.minimax`, `~/.minimax-NAME`) with only the host's `auth/`
+directory bind-mounted read-write inside it. If the box was created before
+automatic login forwarding, save active sessions, run `agent-box stop`, and
+relaunch. If the host launch warns that an `auth/` directory was not forwarded
+(for example a dangling symlink, non-directory, or protected target), fix that
+host path instead of relaunching. See [sign-in and profile mounts](usage.md#minimax-code).
 
 **Antigravity cannot find its account in a box.** Run
-`agent-box agy login --status` in the original workspace. A box started with another agent or shell
-needs `--agy-state` on creation to use built-in Antigravity billing. Save
-active sessions and stop the box before adding the mount. For Gemini API-key
-billing in a box, also explicitly forward `GEMINI_API_KEY` by name. A named
-Gemini endpoint uses its configured connection key. See
+`agent-box agy login --status` in the original workspace. Host launches forward
+the token from `~/.gemini/antigravity-cli/antigravity-oauth-token` or the
+Secret Service keyring without prompting to unlock; if the keyring is locked,
+unlock it and relaunch, or run `agent-box agy login` inside the box. A box
+created before automatic login forwarding lacks `~/.gemini`; save active
+sessions, run `agent-box stop`, and relaunch. For Gemini API-key billing in a
+box, explicitly forward `GEMINI_API_KEY` by name. A named Gemini endpoint uses
+its configured connection key. See
 [sign-in and state](usage.md#antigravity-cli) and
 [managed billing](integrations/workflow.md#managed-antigravity-roles).
 

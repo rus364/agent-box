@@ -10,6 +10,16 @@ from .provider_runner import (
 
 
 _TOOL_KEYS = frozenset(("toolCall", "tool_name", "tool_call", "tool"))
+_EVENTS = frozenset(("exec.started", "session.started", "turn.started", "turn.completed", "turn.failed",
+                     "item.started", "item.updated", "item.completed", "exec.completed"))
+
+
+def _informational(event):
+    """An unknown event without tool metadata cannot change what the turn did."""
+    kind = event.get("type")
+    return (isinstance(kind, str) and bool(kind) and kind not in _EVENTS
+            and not (event.keys() & _TOOL_KEYS
+                     or isinstance(event.get("item"), dict) and event["item"].keys() & _TOOL_KEYS))
 
 
 def _identity(event):
@@ -68,13 +78,22 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                 if not all(isinstance(value, str) and value for value in ids):
                     invalid("stream", "missing MiniMax run identity", event=event)
             if (not _matches(event, ids) or type(event.get("sequence")) is not int
-                    or event["sequence"] != number or result is not None):
+                    or event["sequence"] != number):
                 invalid("stream", "inconsistent MiniMax event sequence", event=event)
             kind = event.get("type")
+            if result is not None:
+                # Only an unknown informational event may follow the terminal result.
+                if not _informational(event):
+                    invalid("stream", "inconsistent MiniMax event sequence", event=event)
+                note_unknown_event(metadata, kind)
+                continue
             if number <= len(prefix):
                 if kind != prefix[number - 1]:
                     invalid("stream", "unexpected MiniMax startup", event=event)
             elif turn is not None:
+                if _informational(event):
+                    note_unknown_event(metadata, kind)
+                    continue
                 result = event.get("result")
                 if (kind != "exec.completed" or not isinstance(result, dict)
                         or result.get("type") != "exec.result" or not _matches(result, ids)):
@@ -147,6 +166,8 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
         for (item_type, name), read_only in active.values():
             if item_type == "tool_call" and name in denied_tools:
                 note_tool_issue(metadata, "out_of_scope", name)
+                # The call never ended, so its refusal is unconfirmed as well as out of scope.
+                note_tool_issue(metadata, "operation_incomplete", name)
                 denial = denial or "MiniMax did not confirm a built-in refusal"
             elif item_type == "tool_call" and (ordinary or isinstance(name, str) and name in allowed_tools):
                 note_tool_issue(metadata, "operation_incomplete", name)

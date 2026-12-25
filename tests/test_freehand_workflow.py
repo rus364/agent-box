@@ -933,7 +933,7 @@ print(pathlib.Path(__file__).parent / "freehand")
             self.assertEqual(launch.call_count, 1)
 
     def test_reviewer_must_receive_the_actual_page_in_a_fresh_read_only_session(self):
-        """A transcript edit, truncated Bash reply, prior home or write attempt cannot establish a verdict."""
+        """A transcript edit, truncated Bash reply or prior home cannot establish a verdict; a refused write is kept."""
         evidence = self.base / "evidence"
         evidence.mkdir()
         pages = list(text_delivery.page_files(evidence, b"evidence text", 4096))
@@ -944,13 +944,19 @@ print(pathlib.Path(__file__).parent / "freehand")
         options = dict(route=route, read_paths=[evidence])
         report = self.launch("reviewer", f"review {page}", **options)
         self.assertEqual(report["verdict"], "PASS")
-        for action in ("forged", "old", f"alter {page}", f"truncate {page}"):
+        for action in ("forged", "old", f"truncate {page}"):
             with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
                 self.launch("reviewer", action, **options)
             self.assertFalse(caught.exception.before_work)
             # A protected read reveals nothing and cannot satisfy required reading.
             self.assertEqual(caught.exception.category, "invalid-report" if action in ("forged", "old") else "denied")
             self.assertEqual(page.read_bytes(), data)
+        # The gate refused the write before it ran, so the page is intact and the verdict stands with the record.
+        diagnostics = {}
+        altered = self.launch("reviewer", f"alter {page}", diagnostics=diagnostics, **options)
+        self.assertEqual(altered["verdict"], "PASS")
+        self.assertEqual(diagnostics["provider_tool_issues"], [{"category": "out_of_scope", "tool": "bash"}])
+        self.assertEqual(page.read_bytes(), data)
 
     def test_every_patch_reply_needs_delivery_after_the_first_patch_receipt(self):
         """The aggregate patch marker cannot establish delivery of a later truncated patch slice."""
@@ -1097,6 +1103,40 @@ for _ in range(500):
                                                                    allowed, metadata), b"answer")
                     self.assertEqual(metadata.get("refused_commands", 0), refused)
 
+    def test_a_hook_refusal_keeps_a_read_only_verdict_but_not_a_sync(self):
+        """Only a refusal the gate itself made and counted lets a reviewer or scout keep its answer."""
+        cwd = self.base / "work"
+        cwd.mkdir(exist_ok=True)
+        path = str(self.base / "profile/sessions/turn")
+        session = dict(type="session", schema=1, id="turn", path=path, resumed=False, version="0.1.6")
+        blocked = "bash: blocked by hook: only the scope forms"
+        usage = dict(input_tokens=1, output_tokens=1, cached_tokens=0, cache_write_tokens=0, tool_calls=1, model_calls=2)
+        for role, gate, output, tolerated in (("reviewer", 1, blocked, True), ("scout", 1, blocked, True),
+                                              ("sync", 1, blocked, False), ("worker", 1, blocked, False),
+                                              ("reviewer", 0, blocked, False),
+                                              ("reviewer", 1, "bash: not blocked", False)):
+            with self.subTest(role=role, gate=gate, output=output):
+                events = [session, dict(type="model_call", turn=1),
+                          dict(type="tool_start", name="bash", args=dict(command="freehand mcp call other read '{}'")),
+                          dict(type="tool_end", name="bash", result=output), dict(type="model_call", turn=2),
+                          dict(type="result", session=path, model=ROUTE["model"], status="done", summary="answer",
+                               usage=usage)]
+                for name in ("tool-called", "tool-refused"):
+                    (self.base / name).unlink(missing_ok=True)
+                (self.base / "tool-called").touch()
+                (self.base / "tool-refused").write_text("1\n" * gate)
+                stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+                metadata = {"role": role}
+                if tolerated:
+                    self.assertEqual(freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd,
+                                                                   {"inspect_path"}, metadata), b"answer")
+                    self.assertEqual(metadata["provider_tool_issues"],
+                                     [{"category": "out_of_scope", "tool": "bash"}])
+                else:
+                    with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                        freehand_result.final_message(stream, 0, "", ROUTE["model"], cwd, {"inspect_path"}, metadata)
+                    self.assertEqual(caught.exception.category, "denied")
+
     def test_credentials_failure_is_retryable_only_with_a_clean_matching_stream(self):
         """An error code alone cannot establish that a request failed before any billable activity."""
         with self.assertRaises(provider_runner.ProviderFailure) as caught:
@@ -1125,6 +1165,7 @@ for _ in range(500):
                        [dict(session, schema=True), result], [dict(session, resumed=True), result],
                        [dict(session, path=str(self.previous)), result], [session, dict(result, session="elsewhere")],
                        [session, dict(result, usage=dict(usage, input_tokens=10))],
+                       [session, dict(type="heartbeat"), result],
                        [session, dict(result, usage=dict(usage, tool_calls=False))]):
             stream = io.BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events))
             with self.subTest(events=events), self.assertRaises(provider_runner.ProviderFailure) as caught:

@@ -31,10 +31,10 @@ agent-box runs agents inside a reusable rootless Podman container while keeping 
 - **Workspace isolation** — only the project root and the mounts you ask for are exposed.
 - **One box per project** — agents and `agent-box shell` can share a compatible container.
 - **Same paths as the host** — `/home/you/code/project` is `/home/you/code/project` inside the box too.
-- **Persistent agent state** — Claude, Codex and Freehand reuse host profiles. MiniMax and Antigravity keep separate workspace profiles.
+- **Persistent agent state** — Claude, Codex and Freehand reuse host profiles. MiniMax and Antigravity use your host login and keep separate conversations and settings per workspace.
 - **Detachable sessions** — sessions run under tmux and survive a closed terminal or a dropped SSH connection.
 - **Herdr Desktop** — Claude Code, Codex CLI, MiniMax Code and Antigravity CLI show when an agent needs input and let you reconnect from [Herdr Desktop](https://github.com/herdrdev/herdr-app) on the host or in Podman. See the [Desktop guide](docs/integrations/herdr.md).
-- **Nothing exposed by accident** — every credential, host directory and optional capability is a switch you turn on.
+- **Nothing exposed by accident** — agent logins from the host work in every box; every other credential, host directory and optional capability is a switch you turn on.
 
 > [!IMPORTANT]
 > A workspace box is one trust boundary. Agents, shells, hooks and
@@ -65,7 +65,7 @@ agent-box config
 The distribution is `agent-box-tool`; the command stays `agent-box`.
 [pipx, public Git and editable installs](docs/installation.md) are also supported.
 
-3. Log in to Claude or Codex on the host. For MiniMax or Antigravity, follow the workspace sign-in steps in the [usage guide](docs/usage.md#starting-agents). For Freehand, enable **Workspace box → Image tools → Freehand CLI**, then run `agent-box freehand login` for ChatGPT sign-in. See [Freehand setup](docs/usage.md#freehand).
+3. Log in to Claude, Codex, MiniMax or Antigravity on the host. New boxes use these logins; you can also [sign in from a box](docs/usage.md#starting-agents). For Freehand, enable **Workspace box → Image tools → Freehand CLI**, then run `agent-box freehand login` for ChatGPT sign-in. See [Freehand setup](docs/usage.md#freehand).
 4. Start a session in your project. The workspace image is built automatically
    the first time, which takes a few minutes once.
 
@@ -118,7 +118,7 @@ flowchart LR
 
     State["~/.claude / ~/.codex"] -. host-backed state .-> Box
     FreehandState["~/.freehand"] -. Freehand launch or explicit grant .-> Box
-    Profiles["MiniMax and Antigravity workspace state"] -. optional mounts .-> Box
+    Profiles["MiniMax and Antigravity host logins\nand workspace state"] -. mounted by default .-> Box
     Project["Project root\nsame absolute path"] -. explicit bind mount .-> Box
 ```
 

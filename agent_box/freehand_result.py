@@ -15,6 +15,8 @@ _HTTP = re.compile(r"^(?:error:\s*)?(?:HTTP(?: error)?|API error|error code|stat
 # Freehand 0.1.6 appends one trailing status line to every tool output, including empty replies.
 _EXIT_STATUS_LINE = re.compile(r"(?:\A|\r?\n)\[exit (\d+), [0-9]+(?:\.[0-9]+)?s\]\r?\n?\Z")
 _KNOWN_ACTIVITY = frozenset(("text", "thinking", "reasoning", "context_edit"))
+_KNOWN_EVENTS = frozenset(("session", "result", "model_call", "tool_start", "tool_end", "error", "fatal",
+                           *_KNOWN_ACTIVITY))
 _TOOL_KEYS = frozenset(("tool_name", "tool_call", "toolCall", "tool"))
 
 
@@ -166,11 +168,19 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
 def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipts, on_denied_report, diagnostics_only):
     session = active = result = turn = None
     calls = tools = refused = not_run = 0
-    activity = False
+    activity = misuse = unconfirmed = False
     try:
         for event in json_events(stream, 6 * RESPONSE_LIMIT + 65536, decode=_event):
             kind = event.get("type")
-            if not isinstance(kind, str) or not kind or result is not None:
+            if result is not None:
+                # Only an unknown informational event may follow the terminal result.
+                if (not isinstance(kind, str) or not kind or kind in _KNOWN_EVENTS or kind.startswith("tool")
+                        or event.keys() & _TOOL_KEYS or ("delta" in event and not isinstance(event["delta"], str))):
+                    invalid("stream", "invalid event or data after Freehand result", event=event)
+                note_unknown_event(metadata, kind)
+                activity = True
+                continue
+            if not isinstance(kind, str) or not kind:
                 invalid("stream", "invalid event or data after Freehand result", event=event)
             if session is None:
                 identifier = event.get("id")
@@ -197,11 +207,13 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                 # Freehand's only tool is bash; anything else is not its stream.
                 if event.get("name") != "bash" or not isinstance(args, dict):
                     invalid("stream", "unexpected Freehand tool", event=event)
+                misuse = False
                 try:
                     active = parse_command(args.get("command"), allowed)
                 except (ValueError, RecursionError):
                     command = args.get("command") if isinstance(args, dict) else None
-                    if _misuse(command, allowed):
+                    misuse = _misuse(command, allowed)
+                    if misuse:
                         note_tool_issue(metadata, "out_of_scope", "bash")
                     # Only the gate's refusal may answer a command outside the grammar.
                     active = REFUSED
@@ -213,12 +225,14 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                     # Freehand rejected the arguments before the hook or the command ran.
                     not_run += 1
                     active = None
+                    unconfirmed |= misuse
                     continue
                 if active is REFUSED:
                     # Models with a shell try shell commands first. The gate
                     # stopped this one before it ran, so it changed nothing.
                     if not output.startswith("bash: blocked by hook:"):
                         note_tool_issue(metadata, "out_of_scope", "bash")
+                        unconfirmed = True
                     refused += 1
                     active = None
                     continue
@@ -249,6 +263,7 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
     finally:
         if active is not None:
             note_tool_issue(metadata, "operation_incomplete", "bash" if active is REFUSED else active[0])
+            unconfirmed |= active is REFUSED and misuse
     if diagnostics_only:
         return
     if result is None or result.get("session") != session or result.get("model") != model:
@@ -273,10 +288,14 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
             or gate_refusals != refused):
         note_tool_issue(metadata, "operation_failed")
     if metadata.get("provider_tool_issues"):
-        if on_denied_report and not exit_code:
-            on_denied_report(summary)
-        raise ProviderFailure("Freehand reported a denied or incomplete operation. Inspect effects", "denied",
-                              reason=tool_failure_reason(metadata))
+        # A read-only role may try a call outside it and go on once the hook refused it.
+        # A refusal the gate did not count adds operation_failed above and stays fatal.
+        if (metadata.get("role") not in ("reviewer", "scout") or unconfirmed
+                or metadata["provider_tool_issues"] != [{"category": "out_of_scope", "tool": "bash"}]):
+            if on_denied_report and not exit_code:
+                on_denied_report(summary)
+            raise ProviderFailure("Freehand reported a denied or incomplete operation. Inspect effects", "denied",
+                                  reason=tool_failure_reason(metadata))
     if usage["model_calls"] != calls or usage["tool_calls"] != tools:
         invalid("stream", "Freehand usage does not match the event stream", event=result)
     if exit_code or status != "done":

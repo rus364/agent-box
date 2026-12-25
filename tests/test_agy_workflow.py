@@ -238,6 +238,31 @@ class AntigravityResultTests(unittest.TestCase):
                 if label == "matched":
                     self.assertEqual(failure.exception.category, category)
 
+    def test_an_unknown_event_rules_out_a_pre_work_restart(self):
+        """A stream the parser cannot fully read proves the CLI ran, so no restart skips the dirty-tree check."""
+        detail = ("agent executor error: generating and executing: Error 429, Message: Test, "
+                  "Status: RESOURCE_EXHAUSTED, Details: []")
+        result = dict(status="ERROR", response="", error=detail, num_turns=1, usage=USAGE, finished_reason="error")
+        diagnostic = "AGY_ERROR: " + json.dumps(dict(error_code=429, status="RESOURCE_EXHAUSTED", code_kind="http",
+                                                       short_error=detail))
+        first_error = dict(state="DONE", step_type="error_message", step_index=1)
+        unknown_step = dict(step_type="future_info", state="DONE", step_index=2)
+        unknown_event = json.dumps(dict(event="telemetry", payload="ignored")).encode() + b"\n"
+        clean = events(steps=[first_error], result=result).getvalue().splitlines(keepends=True)
+        with self.assertRaises(provider_runner.ProviderFailure) as failure:
+            agy_result.final_message(io.BytesIO(b"".join(clean)), 3, diagnostic, ROUTE["model"], "/private/work",
+                                     set(), {})
+        self.assertEqual((failure.exception.category, failure.exception.before_work), ("quota", True))
+        for label, data in (("unknown step after the error",
+                             events(steps=[first_error, unknown_step], result=result).getvalue()),
+                            ("unknown step before the error",
+                             events(steps=[unknown_step, first_error], result=result).getvalue()),
+                            ("unknown event", b"".join([*clean[:2], unknown_event, *clean[2:]])),
+                            ("unknown event after the result", b"".join([*clean, unknown_event]))):
+            with self.subTest(label=label), self.assertRaises(provider_runner.ProviderFailure) as failure:
+                agy_result.final_message(io.BytesIO(data), 3, diagnostic, ROUTE["model"], "/private/work", set(), {})
+            self.assertEqual((failure.exception.category, failure.exception.before_work), ("quota", False))
+
     def test_reviewer_outage_after_activity_keeps_its_category_without_a_restart(self):
         """A read-only reviewer can fall back on a late outage; only a proven first rejection restarts."""
         detail = "agent executor error: generating and executing: Error 504, Message: Test, Status: DEADLINE_EXCEEDED, Details: []"

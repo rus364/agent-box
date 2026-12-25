@@ -44,12 +44,20 @@ and native scouts support MiniMax Code 0.8.8 or newer. A host update requires no
 
 Run `agent-box mcode login --region global --no-browser` and follow the device
 verification instructions in your terminal. Keep the link and code private.
-Use the same `--profile NAME` for login, prompts and resume. Each workspace
-stores its own MiniMax data under `mcode/<workspace>/<profile>` in the
-private host directory for the selected agent-box state profile. The box
-sees only this workspace's directory at `/var/lib/agent-box/mcode`.
-Sessions and sign-in survive `agent-box stop`. Removing
-workspace state also removes these profiles.
+Use the same `--profile NAME` for login, prompts and resume. Every new box
+mounts private workspace state for the default profile (`~/.minimax`) and every
+existing named native profile (`~/.minimax-NAME`) at their host paths, with
+only the host's `auth/` directory bind-mounted read-write inside each profile.
+Because the path matches the host, MiniMax's credential key matches and the CLI's
+own lock coordinates refreshes across host and box without logging either side
+out. Host databases, sessions and settings stay separate per workspace; valid
+`preferences/mcode-region.json` files are copied at launch when absent or
+unchanged from the previous copy. Missing host `auth/` directories are created
+with mode `0700` so a login made inside the box is shared too. Creating a new
+box with `agent-box mcode --profile NAME` also prepares that profile even if it
+does not exist on the host yet. A user-owned symlinked `auth/` directory is
+followed when its target passes mount boundary checks; otherwise the host
+launch warns and omits that bind.
 
 The launcher passes per-session settings through a separate private directory.
 Each box mounts only its own handoffs at `/var/lib/agent-box/launch-env`.
@@ -57,13 +65,9 @@ Keep that path free of project mounts. Host tmux sessions use a separate
 directory that boxes cannot mount. Keep private directories in place. A
 symbolic link to another profile blocks operations that need that directory.
 
-Starting a new box with MiniMax as the selected agent mounts the workspace's
-profiles unless you supply a custom data directory or request help or the
-version. All processes in a box with this mount can read the profiles.
-Other agents start boxes without it by default. Help and version checks
-work in either case. To start with a shell and use MiniMax later, run
-`agent-box --mcode-state shell`. A running box cannot gain the mount.
-Save active sessions and run `agent-box stop` before changing this choice.
+Boxes created before automatic login forwarding lack these mounts. Stop them
+with `agent-box stop` and relaunch to recreate them.
+All processes in a box can read its forwarded logins.
 
 For a shared account, explicitly mount a dedicated directory on a filesystem
 that supports hard links and select it on each launch. Include the mount
@@ -93,7 +97,7 @@ agent-box --mount /path/to/account --env MINIMAX_DATA_DIR=/path/to/account mcode
 ```
 
 On the host, `agent-box --host mcode` uses your installed CLI and its native
-account. From `agent-box --mcode-state shell`, the same command uses the current box's CLI
+account. From `agent-box shell`, the same command uses the current box's CLI
 and workspace profiles. A nested `agent-box --host mcode` keeps its parent
 profile unless you select another with `--profile`. An explicitly supplied
 data directory still takes precedence. Use `--env MCODE_PROVIDER_API_KEY` to forward an
@@ -127,16 +131,22 @@ To resume a conversation, use its ID from `conversations list`. Run both
 commands from the original worktree and account, with `--host` before `agy`
 for a host conversation.
 
-A new box started with `agy` mounts this workspace's private state at
-`~/.gemini`, except for help and version requests. The directory contains
-settings and conversations under `antigravity-cli/` and `config/`, including
-the file-backed token at `antigravity-cli/antigravity-oauth-token`. This state survives
+Every new box mounts this workspace's private Antigravity state at
+`~/.gemini`. The directory contains settings and conversations under
+`antigravity-cli/` and `config/`, including the file-backed token at
+`antigravity-cli/antigravity-oauth-token`. This state survives
 `agent-box stop` and is scoped to the workspace and agent-box state profile.
-Keep all sessions sharing the box within the same trust boundary because
-every process in the box can read that mount. To start with a different agent
-or shell, use `agent-box --agy-state shell` or put `--agy-state` before the
-agent name. To add state after a box was started without it, save active
-sessions, stop the box and relaunch. Help and version work without the mount.
+At each host launch, agent-box reads the host token file or the Secret Service
+keyring (`service=gemini`, `username=antigravity`) with a 2-second timeout.
+It checks `Locked` via `busctl` before calling `secret-tool`, so a missing,
+locked or slow keyring never prompts to unlock or delays launch noticeably.
+The token is written atomically with mode `0600` only when the box file is
+absent, still matches the last synced copy, or holds an older refresh for the
+same account. A login made inside the box or a different account chosen there
+is never overwritten. Keep all sessions sharing the box within the same trust
+boundary because every process in the box can read that mount. Boxes created
+before automatic login forwarding lack this mount; save active sessions, run
+`agent-box stop`, and relaunch.
 
 Under **Agents → Antigravity CLI**, the container bypass setting adds
 `--dangerously-skip-permissions` only when enabled. To grant routine workflow
@@ -277,13 +287,13 @@ dependencies and limits.
 ```bash
 agent-box --reviewer claude:opus:high --review always codex
 agent-box --worker codex:gpt-5.5:high --no-push claude
-agent-box --agy-state --reviewer agy:claude-sonnet-5-5:low codex
+agent-box --reviewer agy:claude-sonnet-5-5:low codex
 agent-box --host --no-tmux codex exec "run the tests"
 ```
 
 | Group | Options |
 | --- | --- |
-| Launch | `--host`, `--workspace PATH`, `--mount PATH[:ro]`, `--env NAME[=VALUE]`, `--no-tmux`, `--no-kvm`, `--mcode-state`, `--agy-state`, `--freehand-state` |
+| Launch | `--host`, `--workspace PATH`, `--mount PATH[:ro]`, `--env NAME[=VALUE]`, `--no-tmux`, `--no-kvm`, `--freehand-state` |
 | Workflow | `--worker SPEC`, `--reviewer SPEC`, `--scout SPEC`, `--sync SPEC`, `--[no-]tiers`, `--review off\|auto\|always`, `--rounds N`, `--merge github\|local`, `--[no-]push`, `--no-workflow` |
 | Tracker | `--tracker URL`, `--project ID` ([details](configuration.md#session-tracker-override)) |
 | Access | `--[no-]gh-token`, `--[no-]gh-config`, `--[no-]glab-config`, `--[no-]git-config`, `--[no-]registries`, `--[no-]kubeconfigs`, `--[no-]cloud-profiles`, `--[no-]k3s`, `--[no-]links`, `--[no-]api-keys`, `--no-browser`, `--[no-]remote-control`, `--[no-]notify` |
@@ -540,7 +550,7 @@ demand, after expiry or HTTP 401 and at most once per call.
 
 MiniMax usage reads the selected profile's unexpired file login. On the host
 it uses the native account. For a workspace account, run the same command
-inside `agent-box --mcode-state shell`. Set `MINIMAX_PROFILE` for a named
+inside `agent-box shell`. Set `MINIMAX_PROFILE` for a named
 profile or `MINIMAX_DATA_DIR` for a custom directory. No extra mount is
 added. The command requests five-hour and weekly plan limits from the
 login region. An unlimited window shows ∞. The cache is separate for each
@@ -556,7 +566,7 @@ or revoked, run `mcode login` in the same profile. Check `fresh` and `error`
 in JSON.
 
 Antigravity usage reads the native Google OAuth subscription through
-`agy usage --json`. Run it in a box with `--agy-state` for that workspace’s
+`agy usage --json`. Run it in a box for that workspace’s
 account. Live usage and its login checks use the same agent proxy settings
 as a regular launch, including a workspace shell’s proxy handoff.
 Plain and JSON output identify Gemini and third-party pools when
