@@ -32,12 +32,26 @@ STATE_UNAVAILABLE = ("This box has no forwarded MiniMax profiles. Save active se
                      "and relaunch to recreate the box.")
 
 
+def auth_unavailable_error(profile="default"):
+    """Explain when the profile is mounted without its host auth/ directory."""
+    return (f"MiniMax profile {profile!r} is mounted in this box without its host auth/ directory "
+            "(it may be dangling, not a directory, or a protected symlink target on the host). "
+            "Fix the host auth/ path and check the host launch warning.")
+
+
 def profile_unavailable_error(profile="default"):
     """Name the missing profile when a box was created before a named profile existed."""
     if profile == "default":
         return STATE_UNAVAILABLE
     return (f"This box does not mount MiniMax profile {profile!r}. Save active sessions, run agent-box stop on the host, "
             "and relaunch to recreate the box with current native profiles.")
+
+
+def profile_mount_error(profile="default", mountinfo=Path("/proc/self/mountinfo")):
+    """Distinguish an old box from a profile whose host auth/ directory was omitted."""
+    if auth_unmounted(profile, mountinfo):
+        return auth_unavailable_error(profile)
+    return profile_unavailable_error(profile)
 
 COMMANDS = frozenset({
     "acp", "app", "app-server", "exec", "init", "login", "logout",
@@ -213,18 +227,30 @@ def profile_mounted(profile="default", mountinfo=Path("/proc/self/mountinfo")):
     return str(home) in mounted and str(home / "auth") in mounted
 
 
+def auth_unmounted(profile="default", mountinfo=Path("/proc/self/mountinfo")):
+    """True when the private profile dir is mounted rw without its host auth/ bind."""
+    from . import paths
+    home = paths.mcode_profile_home(profile)
+    try:
+        mounted = _mount_destinations_rw(mountinfo)
+    except AgentBoxError:
+        return False
+    return str(home) in mounted and str(home / "auth") not in mounted
+
+
 def profiles_mounted():
     """Linux bind mounts may share the parent filesystem's device number."""
     return profile_mounted("default")
 
 
-def forwarded_profiles():
-    """Return the default profile and every existing named native MiniMax profile."""
+def forwarded_profiles(extra_profiles=()):
+    """Return the default profile, every existing named native MiniMax profile, and any requested ones."""
     from . import paths
     profiles = ["default"]
+    seen = {"default"}
     if paths.MCODE_PROFILES_HOME.is_dir():
         for name in sorted(set(paths.mcode_profile_names())):
-            if name == "default":
+            if name in seen:
                 continue
             try:
                 check_profile(name)
@@ -234,30 +260,79 @@ def forwarded_profiles():
             try:
                 if home.is_dir() and home.resolve(strict=True).is_dir():
                     profiles.append(name)
+                    seen.add(name)
             except (OSError, RuntimeError):
                 continue
+    for name in extra_profiles:
+        if not name or name in seen:
+            continue
+        check_profile(name)
+        profiles.append(name)
+        seen.add(name)
     return profiles
+
+
+def auth_source_status(profile, *, protected_sources=(), reserved_destinations=(), protected_writable_sources=()):
+    """Return ``(path, None)`` for a safe host auth/ directory, or ``(None, reason)``.
+
+    A user-owned symlinked auth/ directory is resolved and checked against the
+    same mount boundaries as other binds so dotfiles setups keep working.
+    """
+    from . import mounts, paths
+    home = paths.mcode_profile_home(profile)
+    try:
+        resolved_home = home.resolve(strict=True) if home.is_symlink() else home
+    except FileNotFoundError:
+        return None, "profile symlink target does not exist"
+    except (OSError, RuntimeError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+        return None, f"cannot resolve profile directory ({detail})"
+    if resolved_home.exists() and not resolved_home.is_dir():
+        return None, "profile path is not a directory"
+    auth = resolved_home / "auth"
+    try:
+        if auth.is_symlink():
+            try:
+                resolved_auth = auth.resolve(strict=True)
+            except FileNotFoundError:
+                return None, "symlink target does not exist"
+            except (OSError, RuntimeError) as exc:
+                detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+                return None, f"cannot resolve symlink ({detail})"
+            if not resolved_auth.is_dir():
+                return None, "symlink target is not a directory"
+            if resolved_auth.stat().st_uid != os.getuid():
+                return None, "symlink target is not owned by the current user"
+            resolved_profile = resolved_home.resolve()
+            if resolved_auth == resolved_profile or resolved_profile in resolved_auth.parents:
+                return None, "symlink target overlaps the host MiniMax profile directory"
+            source = resolved_auth
+        else:
+            if auth.exists():
+                if not auth.is_dir():
+                    return None, "path is not a directory"
+                if auth.stat().st_uid != os.getuid():
+                    return None, "path is not owned by the current user"
+            source = auth
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        return None, f"cannot inspect path ({detail})"
+    if protected_sources or reserved_destinations or protected_writable_sources:
+        try:
+            mounts.check_mount_boundaries(
+                {home / "auth": (source, False)},
+                protected_sources=protected_sources,
+                reserved_destinations=reserved_destinations,
+                protected_writable_sources=protected_writable_sources,
+            )
+        except mounts.MountError as exc:
+            return None, str(exc)
+    return source, None
 
 
 def auth_source(profile):
     """Return the host auth/ directory for a profile, or None if unsafe to bind."""
-    from . import paths
-    home = paths.mcode_profile_home(profile)
-    try:
-        resolved_home = home.resolve(strict=True) if home.is_symlink() else home
-    except (OSError, RuntimeError):
-        return None
-    if resolved_home.exists() and not resolved_home.is_dir():
-        return None
-    auth = resolved_home / "auth"
-    try:
-        if auth.is_symlink():
-            return None
-        if auth.exists() and not auth.is_dir():
-            return None
-    except OSError:
-        return None
-    return auth
+    return auth_source_status(profile)[0]
 
 
 REGION_SYNC_MARKER = ".agent-box-region-sync.json"
@@ -275,15 +350,42 @@ def _valid_region_preferences(raw):
             and prefs["regions"].get("prod") in ("en", "cn"))
 
 
-def sync_region_preferences(mcode_root):
+def _write_owned_file_at(dir_fd, name, data, mode=0o600):
+    """Atomically write a file strictly inside an already-opened directory fd."""
+    import contextlib
+    import secrets
+
+    for _ in range(16):
+        tmp_name = f".agent-box.tmp.{secrets.token_hex(8)}"
+        try:
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise OSError("could not allocate temporary file")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        raise
+
+
+def sync_region_preferences(mcode_root, extra_profiles=()):
     """Copy validated host region preferences without overwriting a box-local choice."""
     import hashlib
     import json
     from . import paths
-    from .atomicio import atomic_write_bytes, atomic_write_json, read_owned_file
+    from .atomicio import read_owned_file
     from .workflow_state import open_directory
 
-    for profile in forwarded_profiles():
+    root = Path(mcode_root)
+    for profile in forwarded_profiles(extra_profiles=extra_profiles):
         home = paths.mcode_profile_home(profile)
         try:
             resolved_home = home.resolve(strict=True) if home.is_symlink() else home
@@ -298,34 +400,40 @@ def sync_region_preferences(mcode_root):
         if host_raw is None or not _valid_region_preferences(host_raw):
             continue
         host_digest = hashlib.sha256(host_raw).hexdigest()
-        dest_dir = Path(mcode_root) / profile / "preferences"
-        dest = dest_dir / "mcode-region.json"
-        marker = dest_dir / REGION_SYNC_MARKER
-        if dest.is_symlink():
-            continue
-        if not dest.exists():
-            dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            atomic_write_bytes(dest, host_raw, 0o600)
-            atomic_write_json(marker, {"sha256": host_digest}, 0o600)
-            continue
+        marker_bytes = (json.dumps({"sha256": host_digest}, indent=2) + "\n").encode("utf-8")
         try:
-            with open_directory(dest_dir) as dir_fd:
-                box_raw = read_owned_file(dir_fd, "mcode-region.json")
-                marker_raw = read_owned_file(dir_fd, REGION_SYNC_MARKER)
+            if not root.exists():
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open_directory(root) as root_fd:
+                try:
+                    os.mkdir(profile, 0o700, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
+                with open_directory(profile, parent=root_fd) as profile_fd:
+                    try:
+                        os.mkdir("preferences", 0o700, dir_fd=profile_fd)
+                    except FileExistsError:
+                        pass
+                    with open_directory("preferences", parent=profile_fd) as dest_fd:
+                        box_raw = read_owned_file(dest_fd, "mcode-region.json")
+                        marker_raw = read_owned_file(dest_fd, REGION_SYNC_MARKER)
+                        if box_raw is None:
+                            _write_owned_file_at(dest_fd, "mcode-region.json", host_raw, 0o600)
+                            _write_owned_file_at(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
+                            continue
+                        box_digest = hashlib.sha256(box_raw).hexdigest()
+                        if box_digest == host_digest:
+                            continue
+                        try:
+                            parsed = json.loads(marker_raw) if marker_raw is not None else None
+                            recorded = parsed.get("sha256") if isinstance(parsed, dict) else None
+                        except (ValueError, UnicodeError, RecursionError):
+                            recorded = None
+                        if recorded == box_digest:
+                            _write_owned_file_at(dest_fd, "mcode-region.json", host_raw, 0o600)
+                            _write_owned_file_at(dest_fd, REGION_SYNC_MARKER, marker_bytes, 0o600)
         except (OSError, ValueError, AgentBoxError):
             continue
-        if box_raw is None:
-            continue
-        box_digest = hashlib.sha256(box_raw).hexdigest()
-        if box_digest == host_digest:
-            continue
-        try:
-            recorded = json.loads(marker_raw).get("sha256") if marker_raw is not None else None
-        except (ValueError, AttributeError, RecursionError):
-            recorded = None
-        if recorded == box_digest:
-            atomic_write_bytes(dest, host_raw, 0o600)
-            atomic_write_json(marker, {"sha256": host_digest}, 0o600)
 
 
 def interactive(args, *, batch=False):

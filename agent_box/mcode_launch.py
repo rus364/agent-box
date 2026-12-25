@@ -96,8 +96,8 @@ def builtin(profile, config, env, model, redactions):
     try:
         source = account.configured_environment(config)
         directory = account.profile_directory(source)
-    except account.MissingProfiles:
-        raise ProviderFailure(mcode.STATE_UNAVAILABLE, "unavailable", stage="preflight") from None
+    except account.MissingProfiles as exc:
+        raise ProviderFailure(str(exc), "unavailable", stage="preflight") from None
     except mcode.ProfileError as exc:
         raise ProviderFailure(str(exc), "configuration", stage="preflight") from None
     except AgentBoxError:

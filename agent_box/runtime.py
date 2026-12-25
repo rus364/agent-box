@@ -1057,6 +1057,25 @@ def git_snapshot_mounts(runtime_state):
     ]
 
 
+def _requested_mcode_profiles(config: Config) -> tuple[str, ...]:
+    profile = getattr(config, "_mcode_profile", None)
+    return (profile,) if profile else ()
+
+
+def _mcode_auth_source(profile: str):
+    source, reason = mcode.auth_source_status(profile)
+    if source is None or not (paths.mcode_profile_home(profile) / "auth").is_symlink():
+        return source, reason
+    # Only a symlink can point outside the profile, and collecting the boundaries slows every launch.
+    protected, destinations, _reservations, writable = _mount_boundary_policy(prune=False)
+    return mcode.auth_source_status(
+        profile,
+        protected_sources=protected,
+        reserved_destinations=destinations,
+        protected_writable_sources=writable,
+    )
+
+
 def prepare_container_lifetime_state(
     config: Config, *, runtime_state: WorkspaceRuntimeState | None = None,
     workflow_seed: Path | None = None,
@@ -1077,11 +1096,11 @@ def prepare_container_lifetime_state(
         agy_state_root(STATE_ROOT, runtime_state.root.name).mkdir(mode=0o700, parents=True, exist_ok=True)
         mcode_root = mcode_state_root(STATE_ROOT, runtime_state.root.name)
         mcode_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for profile in mcode.forwarded_profiles():
+        for profile in mcode.forwarded_profiles(extra_profiles=_requested_mcode_profiles(config)):
             profile_dir = mcode_root / profile
             profile_dir.mkdir(mode=0o700, exist_ok=True)
             (profile_dir / "auth").mkdir(mode=0o700, exist_ok=True)
-            auth_src = mcode.auth_source(profile)
+            auth_src, _ = _mcode_auth_source(profile)
             if auth_src is not None:
                 # Create missing auth/ directories private to the user so a login made
                 # inside the box is shared back to the host on later launches.
@@ -1939,12 +1958,12 @@ def workspace_binds(
             binds[target] = (runtime_state.notify_events, True)
     if mount_workspace_runtime_state:
         mcode_root = mcode_state_root(STATE_ROOT, runtime_state.root.name)
-        for profile in mcode.forwarded_profiles():
+        for profile in mcode.forwarded_profiles(extra_profiles=_requested_mcode_profiles(config)):
             profile_target = paths.mcode_profile_home(profile)
             if any(dst.is_relative_to(profile_target) or profile_target.is_relative_to(dst) for dst in binds):
                 raise AgentBoxError(f"A mount overlaps the managed MiniMax profile directory {profile_target}")
             binds[profile_target] = (mcode_root / profile, False)
-            auth_src = mcode.auth_source(profile)
+            auth_src, _ = _mcode_auth_source(profile)
             if auth_src is not None:
                 binds[profile_target / "auth"] = (auth_src, False)
         target = paths.CONTAINER_AGY_ROOT
@@ -2958,7 +2977,7 @@ def read_mount_reservation(stream):
     return map(Path, values)
 
 
-def active_mount_reservations():
+def active_mount_reservations(*, prune=True):
     from .paths import HOST_LOCK_ROOT
     for path in HOST_LOCK_ROOT.glob("mount-reservation-*"):
         try:
@@ -2972,28 +2991,39 @@ def active_mount_reservations():
                     yield from read_mount_reservation(stream)
                 else:
                     # A killed owner cannot remove its file, but no longer holds its lock.
-                    path.unlink(missing_ok=True)
+                    if prune:
+                        path.unlink(missing_ok=True)
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as exc:
             raise AgentBoxError(f"could not verify mount reservation {path}: {exc}") from exc
 
 
-def protect_mounts(binds, *, notify_workspace_source=None, freehand_state=False):
+def _mount_boundary_policy(*, prune=True):
     from .paths import HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT
-    freehand.check_state_mounts(binds, allow_home=freehand_state)
     sources, destinations = herdr.host_mount_boundaries()
     reservations = dict(herdr.recovery_reservations())
+    return (
+        sources.union((
+            HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT, paths.CONFIG_FILE, CONFIG_ROOT / "config.json",
+            CONFIG_ROOT / "projects",
+            NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE, paths.DEFAULT_HOST_CONFIG_FILE.parent / "projects",
+        )),
+        destinations,
+        reservations,
+        (*reservations, *active_mount_reservations(prune=prune)),
+    )
+
+
+def protect_mounts(binds, *, notify_workspace_source=None, freehand_state=False):
+    freehand.check_state_mounts(binds, allow_home=freehand_state)
+    protected, destinations, reservations, writable = _mount_boundary_policy()
     try:
         check_mount_boundaries(
             binds,
-            protected_sources=sources.union((
-                HOST_LOCK_ROOT, HOST_PRIVATE_STATE_ROOT, paths.CONFIG_FILE, CONFIG_ROOT / "config.json",
-                CONFIG_ROOT / "projects",
-                NOTIFY_CREDENTIALS, paths.DEFAULT_HOST_CONFIG_FILE, paths.DEFAULT_HOST_CONFIG_FILE.parent / "projects",
-            )),
+            protected_sources=protected,
             reserved_destinations=destinations,
-            protected_writable_sources=(*reservations, *active_mount_reservations()),
+            protected_writable_sources=writable,
             notify_workspace_source=notify_workspace_source,
         )
     except RecoveryOverlap as exc:
@@ -4074,14 +4104,18 @@ def launch_in_workspace_container(
             cleanup.push(finish_launch)
             if sync_logins:
                 agy_root = agy_state_root(STATE_ROOT, spec.runtime_state.root.name)
+                mcode_root = mcode_state_root(STATE_ROOT, spec.runtime_state.root.name)
                 agy_status = agy.sync_host_login(agy_root, host_login=host_agy_login)
-                mcode.sync_region_preferences(mcode_state_root(STATE_ROOT, spec.runtime_state.root.name))
-                if agy_status == "locked":
+                mcode.sync_region_preferences(mcode_root, extra_profiles=_requested_mcode_profiles(spec.creation_config))
+                candidate_problems = (
+                    check_candidates(agy_status, agy_root, mcode_root)
+                    if check_candidates is not None else []
+                )
+                if agy_status == "locked" and not any("keyring is locked" in line for line in candidate_problems):
                     warn("The host keyring is locked, so Antigravity login could not be forwarded. "
                          "Unlock the keyring and relaunch, or run agy login inside the box.")
-                if check_candidates is not None:
-                    for problem in check_candidates(agy_status, agy_root):
-                        warn(problem)
+                for problem in candidate_problems:
+                    warn(problem)
             if spec.setup_agy or spec.requires_agy_profile:
                 for line in prepare_agy_box_profile(spec, reconcile=spec.setup_agy):
                     warn(line)
@@ -4706,6 +4740,7 @@ def _runtime_main(
                                   container=True)
     config._freehand_state = requested_freehand
     config._freehand_state_mounted = has_freehand
+    config._mcode_profile = requested_mcode_profile if agent == "mcode" else None
     agy_call = agy.invocation(rest) if agent == "agy" else None
     if agy_call:
         agy.check_bundled_command(rest)
@@ -4727,7 +4762,7 @@ def _runtime_main(
         if not information_invocation(agent, rest):
             def profile_missing(profile):
                 profile_target = paths.mcode_profile_home(profile)
-                auth_src = mcode.auth_source(profile)
+                auth_src, _ = _mcode_auth_source(profile)
                 return (existing.binds.get(profile_target) != (mcode_root / profile, False)
                         or (auth_src is not None and existing.binds.get(profile_target / "auth") != (auth_src, False)))
 
@@ -4747,7 +4782,12 @@ def _runtime_main(
             if missing_state or named_missing:
                 workspace_arg = str(workspace.host_root) if options.workspace else ""
                 stop = herdr.launcher_command(False, workspace_arg, "stop")
-                relaunch = herdr.launcher_command(False, workspace_arg, agent)
+                relaunch_args = (
+                    (agent, "--profile", named_missing)
+                    if agent == "mcode" and named_missing
+                    else (agent,)
+                )
+                relaunch = herdr.launcher_command(False, workspace_arg, *relaunch_args)
                 required = (
                     (agent == "agy" and not has_agy_state)
                     or (agent == "mcode" and requested_mcode_profile == "default" and default_missing)
@@ -4840,7 +4880,17 @@ def _runtime_main(
     # Every launch, not only box creation: joining a running box with the
     # switch on and no socket leaves box identity unchanged and would say nothing.
     from .external_config import model_warnings
-    for problem in audio_warnings(config) + nested + k3s_warnings(config) + tool_warnings(config) + model_warnings(config):
+    mcode_auth_warnings = []
+    if not inside_box() and not information:
+        for profile in mcode.forwarded_profiles(extra_profiles=_requested_mcode_profiles(config)):
+            auth_src, auth_reason = _mcode_auth_source(profile)
+            if auth_src is None and auth_reason:
+                auth_path = paths.mcode_profile_home(profile) / "auth"
+                mcode_auth_warnings.append(
+                    f"MiniMax profile {profile!r} auth directory {auth_path} was not forwarded: {auth_reason}"
+                )
+    for problem in (audio_warnings(config) + nested + k3s_warnings(config) + tool_warnings(config)
+                    + model_warnings(config) + mcode_auth_warnings):
         warn(problem)
 
     desktop_created = desktop_launch(config, agent, rest) if desktop_recovery else None
@@ -5138,9 +5188,11 @@ def _runtime_main(
         if not inside_box() and not information:
             launch_args["sync_logins"] = True
             if config.workflow.enabled:
-                def check_candidates(agy_status, agy_root):
+                def check_candidates(agy_status, agy_root, mcode_root=None):
                     from . import workflow
-                    return workflow.candidate_warnings(config, agy_login_status=agy_status, agy_state_root=agy_root)
+                    return workflow.candidate_warnings(
+                        config, agy_login_status=agy_status, agy_state_root=agy_root, mcode_state_root=mcode_root,
+                    )
                 launch_args["check_candidates"] = check_candidates
         bundled = BUNDLED_AGENTS.get(agent)
         if bundled:
@@ -6645,8 +6697,10 @@ def _host_main(
             data = {} if api_provider else mcode.workspace_environment(rest, env, cwd=workspace.cwd, explicit=explicit)
             if mcode.PROFILE_DIR_ENV in data:
                 profile = paths.mcode_profile_name(Path(data[mcode.PROFILE_DIR_ENV]))
-                if not profile or not mcode.profile_mounted(profile):
-                    raise AgentBoxError(mcode.profile_unavailable_error(profile or "default"))
+                if not profile:
+                    raise AgentBoxError(mcode.profile_unavailable_error("default"))
+                if not mcode.profile_mounted(profile):
+                    raise AgentBoxError(mcode.profile_mount_error(profile))
             # A managed MiniMax child otherwise ignores both directory aliases
             # with --profile and falls back to the native home outside box state.
             for key in ("__MAVIS_RUNTIME_MANAGED", "MAVIS_DATA_DIR", mcode.PROFILE_DIR_ENV):

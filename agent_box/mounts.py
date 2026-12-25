@@ -159,6 +159,7 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
         if (profile is not None and target == paths.mcode_profile_home(profile)
                 and (source is None or Path(source) != target)):
             managed_mcode_profiles[target] = profile
+    managed_mcode_auth = {target / "auth": profile for target, profile in managed_mcode_profiles.items()}
     event_target = paths.CONTAINER_NOTIFY_EVENTS
     resolved_entries = []
     for destination, (source, read_only) in binds.items():
@@ -180,6 +181,8 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
                 raise MountError("invalid managed Antigravity CLI state mount")
             if target in managed_mcode_profiles:
                 raise MountError("invalid managed MiniMax profile mount")
+            if target in managed_mcode_auth:
+                raise MountError("invalid managed MiniMax auth mount")
             continue
         original = Path(source)
         try:
@@ -208,6 +211,17 @@ def check_mount_boundaries(binds, *, protected_sources, reserved_destinations, p
                 raise MountError("invalid managed MiniMax profile mount")
             private = paths.HOST_PRIVATE_STATE_ROOT
             allowed = (private, private.resolve())
+        elif target in managed_mcode_auth:
+            from . import mcode
+            expected = mcode.auth_source(managed_mcode_auth[target])
+            if expected is None:
+                raise MountError("invalid managed MiniMax auth mount")
+            try:
+                expected_resolved = expected.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise MountError(f"invalid managed MiniMax auth mount: {exc}") from exc
+            if read_only or source != expected_resolved:
+                raise MountError("invalid managed MiniMax auth mount")
         if target == event_target:
             if (not read_only or original != notify_workspace_source
                     or not paths.is_workspace_private_root(original, source, event_target)):

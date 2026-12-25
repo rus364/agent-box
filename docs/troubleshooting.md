@@ -27,7 +27,9 @@ or inside the box. Every new box mounts private workspace state at each host
 profile path (`~/.minimax`, `~/.minimax-NAME`) with only the host's `auth/`
 directory bind-mounted read-write inside it. If the box was created before
 automatic login forwarding, save active sessions, run `agent-box stop`, and
-relaunch. See [sign-in and profile mounts](usage.md#minimax-code).
+relaunch. If the host launch warns that an `auth/` directory was not forwarded
+(for example a dangling symlink, non-directory, or protected target), fix that
+host path instead of relaunching. See [sign-in and profile mounts](usage.md#minimax-code).
 
 **Antigravity cannot find its account in a box.** Run
 `agent-box agy login --status` in the original workspace. Host launches forward

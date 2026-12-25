@@ -53,7 +53,11 @@ own lock coordinates refreshes across host and box without logging either side
 out. Host databases, sessions and settings stay separate per workspace; valid
 `preferences/mcode-region.json` files are copied at launch when absent or
 unchanged from the previous copy. Missing host `auth/` directories are created
-with mode `0700` so a login made inside the box is shared too.
+with mode `0700` so a login made inside the box is shared too. Creating a new
+box with `agent-box mcode --profile NAME` also prepares that profile even if it
+does not exist on the host yet. A user-owned symlinked `auth/` directory is
+followed when its target passes mount boundary checks; otherwise the host
+launch warns and omits that bind.
 
 The launcher passes per-session settings through a separate private directory.
 Each box mounts only its own handoffs at `/var/lib/agent-box/launch-env`.

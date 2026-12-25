@@ -4219,7 +4219,24 @@ def balance_changes_opener(settings, path, models):
     return len(weights) > 1 or bool(weights) and vendor(models[0]) not in weights
 
 
-def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=None):
+def _workspace_mcode_region(mcode_state_root, profile):
+    """Read a validated region preference from the private workspace copy without following symlinks."""
+    from . import mcode
+    from .atomicio import read_owned_file
+
+    try:
+        with (open_directory(Path(mcode_state_root)) as root_fd,
+              open_directory(profile, parent=root_fd) as profile_fd,
+              open_directory("preferences", parent=profile_fd) as prefs_fd):
+            raw = read_owned_file(prefs_fd, "mcode-region.json")
+    except (OSError, ValueError, AgentBoxError):
+        return None
+    if raw is None or not mcode._valid_region_preferences(raw):
+        return None
+    return json.loads(raw)["regions"]["prod"]
+
+
+def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None):
     """Return configured workflow candidates that cannot run here, with reason and fix.
 
     Reuses ``provider_runner.check_settings`` and local login checks without
@@ -4256,14 +4273,35 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
                     directory = mcode_account.profile_directory(env)
                     raw, _ = read_shared_file(directory / "config.yaml")
                     if not mcode_account.billing_key(raw or b"", env):
-                        mcode_account.login(directory, env, allow_expired=True)
+                        try:
+                            mcode_account.login(directory, env, allow_expired=True)
+                        except AgentBoxError:
+                            if mcode_state_root is None or mcode_account.selected_region(directory, env) is not None:
+                                raise
+                            # After a login inside the box, mcode-region.json exists only in the workspace copy.
+                            profile = paths.mcode_profile_name(directory)
+                            region = _workspace_mcode_region(mcode_state_root, profile) if profile else None
+                            if region is None:
+                                raise
+                            mcode_account.login(directory, {**env, "MAVIS_REGION": region}, allow_expired=True)
                 except mcode_account.MissingProfiles as exc:
                     reason = str(exc)
-                    fix = "Save active sessions, run agent-box stop, and relaunch."
+                    fix = ""
                 except (AgentBoxError, OSError, ValueError):
                     reason = "No MiniMax login or API key is configured."
                     fix = "Run mcode login on the host (or inside the box), or configure a MiniMax API key."
             elif provider == "agy":
+                if resolved_agy_status is None:
+                    agy_mounted = getattr(config, "_agy_state_mounted", None)
+                    if agy_mounted is False:
+                        resolved_agy_status = "unmounted"
+                    elif agy.in_managed_workspace():
+                        try:
+                            mounted = agy.state_mounted()
+                        except AgentBoxError:
+                            mounted = False
+                        if not mounted:
+                            resolved_agy_status = "unmounted"
                 if resolved_agy_status is None:
                     root = Path(agy_state_root) if agy_state_root is not None else paths.CONTAINER_AGY_ROOT
                     settings_raw = token_raw = None
@@ -4292,7 +4330,10 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
                     else:
                         resolved_agy_status = "missing"
                 status = resolved_agy_status
-                if status == "locked":
+                if status == "unmounted":
+                    reason = agy.STATE_UNAVAILABLE
+                    fix = ""
+                elif status == "locked":
                     reason = "The host keyring is locked, so Antigravity login could not be forwarded."
                     fix = "Unlock the keyring and relaunch, or run agy login inside the box."
                 elif status == "api-key":
@@ -4310,11 +4351,12 @@ def candidate_preflight_issues(config, *, agy_login_status=None, agy_state_root=
     return issues
 
 
-def candidate_warnings(config, *, agy_login_status=None, agy_state_root=None):
+def candidate_warnings(config, *, agy_login_status=None, agy_state_root=None, mcode_state_root=None):
     """Format ``candidate_preflight_issues`` as launch warning lines."""
     return [f"Workflow candidate {item['candidate']} cannot run here: {item['reason']}"
             for item in candidate_preflight_issues(config, agy_login_status=agy_login_status,
-                                                   agy_state_root=agy_state_root)]
+                                                   agy_state_root=agy_state_root,
+                                                   mcode_state_root=mcode_state_root)]
 
 
 def delegate_command(task_id, role, brief, *, model=None, managed=False, output="reference"):

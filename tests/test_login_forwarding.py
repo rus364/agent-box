@@ -126,23 +126,148 @@ class LoginForwardingTests(unittest.TestCase):
             self.assertNotIn("candidate_config", self.launch.call_args.kwargs)
             runtime.protect_mounts(spec.binds, notify_workspace_source=runtime_state.notify_events)
 
-    def test_lifetime_preparation_creates_private_auth_and_refuses_symlinks(self):
-        """Missing host auth/ dirs are created mode 0700 and symlinked auth/ dirs are never bound."""
+    def test_lifetime_preparation_creates_private_auth_and_follows_safe_symlinks(self):
+        """Missing host auth/ dirs are created mode 0700; safe symlink targets bind, unsafe ones warn once."""
         runtime_state = runtime.workspace_runtime_state(self.workspace)
         mcode_root = runtime.mcode_state_root(self.state, runtime_state.root.name)
         with (mock.patch.object(runtime, "ensure_state_dirs"),
               mock.patch.object(runtime, "seed_git_config"),
               mock.patch.object(runtime, "seed_state_dir")):
             runtime.prepare_container_lifetime_state(self.config, runtime_state=runtime_state)
-        default_auth = paths.mcode_profile_home("default") / "auth"
+        default_home = paths.mcode_profile_home("default")
+        default_auth = default_home / "auth"
         self.assertEqual(default_auth.stat().st_mode & 0o777, 0o700)
         self.assertEqual((mcode_root / "default" / "auth").stat().st_mode & 0o777, 0o700)
 
+        # User-owned symlinked auth/ target outside the profile dir is resolved and bound.
         outside = self.root / "outside-auth"
-        outside.mkdir()
+        outside.mkdir(mode=0o700)
         default_auth.rmdir()
         default_auth.symlink_to(outside, target_is_directory=True)
-        self.assertIsNone(mcode.auth_source("default"))
+        resolved = outside.resolve()
+        self.assertEqual(mcode.auth_source("default"), resolved)
+        spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)
+        self.assertEqual(spec.binds[default_auth], (resolved, False))
+        runtime.protect_mounts(spec.binds, notify_workspace_source=runtime_state.notify_events)
+
+        # Unsafe symlink targets are rejected with a reason and never bound.
+        inside_profile = default_home / "v2"
+        inside_profile.mkdir()
+        regular_file = self.root / "auth-file"
+        regular_file.write_text("not a dir")
+        protected = self.private / "secret-auth"
+        protected.mkdir(parents=True)
+        cases = (
+            (self.root / "missing-auth", "does not exist"),
+            (regular_file, "not a directory"),
+            (inside_profile, "overlaps the host MiniMax profile"),
+            (protected, "overlaps private host state"),
+        )
+        for target, expected in cases:
+            with self.subTest(target=target):
+                default_auth.unlink()
+                default_auth.symlink_to(target)
+                source, reason = runtime._mcode_auth_source("default")
+                self.assertIsNone(source)
+                self.assertIn(expected, reason)
+                spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)
+                self.assertNotIn(default_auth, spec.binds)
+
+        # Wrong owner is rejected.
+        default_auth.unlink()
+        default_auth.symlink_to(outside, target_is_directory=True)
+        fake_stat = os.stat_result((0o040700, 1, 1, 2, os.getuid() + 1, os.getgid(), 0, 0, 0, 0))
+        with mock.patch.object(Path, "stat", return_value=fake_stat):
+            source, reason = mcode.auth_source_status("default")
+        self.assertIsNone(source)
+        self.assertIn("not owned", reason)
+
+        # Dangling host auth/ warns once at host launch and does not tell the user a relaunch fixes it.
+        default_auth.unlink()
+        default_auth.symlink_to(self.root / "dangling-auth")
+        with mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit):
+            runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, launch_options.LaunchOptions(tmux=False))
+        warn.assert_called_once()
+        self.assertIn(str(default_auth), warn.call_args.args[0])
+        self.assertIn("does not exist", warn.call_args.args[0])
+
+        running = replace(
+            runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config),
+            admitted_id="box-dangling",
+        )
+        running.creation_config._box_policy = runtime.workspace_box_policy(running)
+        self.assertNotIn(default_auth, running.binds)
+        with (mock.patch.object(runtime, "existing_workspace_spec", return_value=running),
+              mock.patch.object(runtime, "warn") as warn,
+              self.assertRaises(SystemExit)):
+            runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, launch_options.LaunchOptions(tmux=False))
+        warn.assert_called_once()
+        self.assertNotIn("relaunch", warn.call_args.args[0].lower())
+        self.assertIn(str(default_auth), warn.call_args.args[0])
+
+        # Inside a box with the profile dir mounted rw and auth/ omitted, error does not suggest relaunch.
+        with tempfile.NamedTemporaryFile() as mountinfo:
+            mountinfo.write(f"123 10 1:2 / {default_home} rw,relatime - ext4 /dev/example rw\n".encode())
+            mountinfo.flush()
+            message = mcode.profile_mount_error("default", Path(mountinfo.name))
+        self.assertNotIn("relaunch", message.lower())
+        self.assertIn("auth/", message)
+
+        # Managed MiniMax launch preserves MissingProfiles message instead of substituting STATE_UNAVAILABLE.
+        from agent_box import mcode_launch, provider_runner
+        with (mock.patch.object(mcode_account, "configured_environment",
+                                side_effect=mcode_account.MissingProfiles(message)),
+              self.assertRaises(provider_runner.ProviderFailure) as failure):
+            mcode_launch.builtin(
+                self.root / "run", self.config, {}, "minimax/MiniMax-M4", [],
+            )
+        self.assertEqual(str(failure.exception), message)
+
+    def test_new_box_prepares_and_mounts_uncreated_named_mcode_profile(self):
+        """Launching mcode --profile NAME on a new box prepares it, and later launches without --profile match."""
+        work_home = paths.mcode_profile_home("work")
+        self.assertFalse(work_home.exists())
+        runtime_state = runtime.workspace_runtime_state(self.workspace)
+        mcode_root = runtime.mcode_state_root(self.state, runtime_state.root.name)
+
+        with self.assertRaises(SystemExit):
+            runtime.runtime_main(["mcode", "--profile", "work", "login"], runtime.PACKAGE_ROOT,
+                                 launch_options.LaunchOptions(tmux=False))
+        spec = self.launch.call_args.args[0]
+        self.assertEqual(spec.binds[work_home], (mcode_root / "work", False))
+        self.assertEqual(spec.binds[work_home / "auth"], (work_home / "auth", False))
+        runtime.protect_mounts(spec.binds, notify_workspace_source=runtime_state.notify_events)
+
+        with (mock.patch.object(runtime, "ensure_state_dirs"),
+              mock.patch.object(runtime, "seed_git_config"),
+              mock.patch.object(runtime, "seed_state_dir")):
+            runtime.prepare_container_lifetime_state(spec.creation_config, runtime_state=runtime_state)
+        self.assertEqual(work_home.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((work_home / "auth").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((mcode_root / "work").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((mcode_root / "work" / "auth").stat().st_mode & 0o777, 0o700)
+
+        # Later join or relaunch without --profile sees the now-existing host profile and matches.
+        later_spec = runtime.workspace_container_spec(
+            self.workspace, [], runtime.PACKAGE_ROOT, self.config, image="fixture:image",
+        )
+        self.assertEqual(later_spec.base_config_hash, spec.base_config_hash)
+        running = replace(spec, admitted_id="box-with-work")
+        running.creation_config._box_policy = runtime.workspace_box_policy(running)
+        with (mock.patch.object(runtime, "existing_workspace_spec", return_value=running),
+              mock.patch.object(runtime, "warn") as warn,
+              self.assertRaises(SystemExit)):
+            runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, launch_options.LaunchOptions(tmux=False))
+        warn.assert_not_called()
+
+        # sync_region_preferences also accepts extra_profiles.
+        host_prefs = paths.mcode_profile_home("extra") / "preferences"
+        host_prefs.mkdir(parents=True)
+        region_cn = json.dumps({"version": 1, "regions": {"prod": "cn"}}).encode()
+        (host_prefs / "mcode-region.json").write_bytes(region_cn)
+        sync_root = self.root / "sync-extra"
+        mcode.sync_region_preferences(sync_root, extra_profiles=("extra",))
+        self.assertEqual((sync_root / "extra" / "preferences" / "mcode-region.json").read_bytes(), region_cn)
 
     def test_minimax_credential_key_and_separate_lock_inodes(self):
         """Host-path mounting keeps credential keys equal while keeping workspace lock files distinct."""
@@ -177,11 +302,57 @@ class LoginForwardingTests(unittest.TestCase):
         mcode.sync_region_preferences(mcode_root)
         self.assertEqual(dest.read_bytes(), region_en)
 
+    def test_minimax_region_sync_refuses_symlinked_workspace_dirs(self):
+        """Region sync never creates or updates through symlinked profile, preferences, or file entries."""
+        host_prefs = paths.mcode_profile_home("default") / "preferences"
+        host_prefs.mkdir(parents=True)
+        region_en = json.dumps({"version": 1, "regions": {"prod": "en"}}).encode()
+        region_cn = json.dumps({"version": 1, "regions": {"prod": "cn"}}).encode()
+        (host_prefs / "mcode-region.json").write_bytes(region_cn)
+
+        # Create path: preferences/ is a symlink to outside dir.
+        outside = self.root / "outside-prefs"
+        outside.mkdir()
+        root_create = self.root / "mcode-sym-create"
+        (root_create / "default").mkdir(parents=True)
+        (root_create / "default" / "preferences").symlink_to(outside, target_is_directory=True)
+        mcode.sync_region_preferences(root_create)
+        self.assertEqual(list(outside.iterdir()), [])
+
+        # Update path: preferences/ is a symlink to outside dir containing a matching old file + marker.
+        old_digest = hashlib.sha256(region_en).hexdigest()
+        (outside / "mcode-region.json").write_bytes(region_en)
+        (outside / mcode.REGION_SYNC_MARKER).write_text(json.dumps({"sha256": old_digest}))
+        mcode.sync_region_preferences(root_create)
+        self.assertEqual((outside / "mcode-region.json").read_bytes(), region_en)
+
+        # Profile directory itself is a symlink to outside dir.
+        outside_profile = self.root / "outside-profile"
+        outside_profile.mkdir()
+        root_profile = self.root / "mcode-sym-profile"
+        root_profile.mkdir()
+        (root_profile / "default").symlink_to(outside_profile, target_is_directory=True)
+        mcode.sync_region_preferences(root_profile)
+        self.assertEqual(list(outside_profile.iterdir()), [])
+
+        # Dangling or valid symlink at mcode-region.json is never followed or replaced.
+        root_file = self.root / "mcode-sym-file"
+        prefs_dir = root_file / "default" / "preferences"
+        prefs_dir.mkdir(parents=True)
+        target_file = self.root / "outside-region.json"
+        target_file.write_bytes(region_en)
+        (prefs_dir / "mcode-region.json").symlink_to(target_file)
+        mcode.sync_region_preferences(root_file)
+        self.assertTrue((prefs_dir / "mcode-region.json").is_symlink())
+        self.assertEqual(target_file.read_bytes(), region_en)
+
     def test_mount_boundaries_validate_managed_minimax_profiles(self):
-        """Only the matching private workspace profile path may bind over ~/.minimax."""
+        """Only the matching private workspace profile path and expected writable host auth dir may bind."""
         workspace_id = runtime.workspace_identity(self.workspace)
         mcode_root = paths.mcode_state_root(self.state, workspace_id)
         target = paths.mcode_profile_home("default")
+        other = self.root / "other-auth"
+        other.mkdir()
         runtime.protect_mounts({target: (mcode_root / "default", False), target / "auth": (target / "auth", False)})
         with self.assertRaisesRegex(AgentBoxError, "MiniMax profile mount"):
             runtime.protect_mounts({target: (mcode_root, False)})
@@ -189,6 +360,18 @@ class LoginForwardingTests(unittest.TestCase):
             runtime.protect_mounts({target: (mcode_root / "default", True)})
         with self.assertRaisesRegex(AgentBoxError, "overlaps managed MiniMax profile"):
             runtime.protect_mounts({target: (mcode_root / "default", False), target / "v2": (target / "v2", False)})
+        with self.assertRaisesRegex(AgentBoxError, "MiniMax auth mount"):
+            runtime.protect_mounts({target: (mcode_root / "default", False), target / "auth": (target / "auth", True)})
+        with self.assertRaisesRegex(AgentBoxError, "MiniMax auth mount"):
+            runtime.protect_mounts({target: (mcode_root / "default", False), target / "auth": (other, False)})
+        with self.assertRaisesRegex(AgentBoxError, "MiniMax auth mount"):
+            runtime.protect_mounts({target: (mcode_root / "default", False), target / "auth": (None, False)})
+        # Dangling host auth/ fails auth mount exemption.
+        (target / "auth").parent.mkdir(parents=True, exist_ok=True)
+        (target / "auth").symlink_to(self.root / "missing-auth")
+        with self.assertRaisesRegex(AgentBoxError, "MiniMax auth mount"):
+            runtime.protect_mounts({target: (mcode_root / "default", False), target / "auth": (other, False)})
+        (target / "auth").unlink()
 
     def test_agy_keyring_checks_locked_before_secret_tool_and_never_prompts(self):
         """Locked items, missing busctl, or timeouts never invoke secret-tool or leak tokens."""
@@ -400,9 +583,146 @@ class LoginForwardingTests(unittest.TestCase):
             with mock.patch.object(runtime, "warn") as warn, self.assertRaises(SystemExit):
                 runtime.runtime_main(["claude"], runtime.PACKAGE_ROOT, launch_options.LaunchOptions(tmux=False))
             warn.assert_not_called()
-            with self.assertRaisesRegex(AgentBoxError, "MiniMax profile 'late'.*agent-box stop.*agent-box mcode"):
+            with self.assertRaisesRegex(AgentBoxError, "MiniMax profile 'late'.*agent-box stop.*agent-box mcode --profile late"):
                 runtime.runtime_main(["mcode", "--profile", "late"], runtime.PACKAGE_ROOT,
                                      launch_options.LaunchOptions(tmux=False))
+
+    def test_agy_preflight_reports_state_unavailable_without_mount(self):
+        """Unmounted Antigravity state reports stop/relaunch inside a box and on old-box host launches."""
+        config = Config.from_dict({
+            "workflow": {
+                "enabled": True,
+                "worker": {"models": [{"provider": "agy", "model": "gemini-2.5-pro"}]},
+            }
+        })
+        with (mock.patch.object(agy, "in_managed_workspace", return_value=True),
+              mock.patch.object(agy, "state_mounted", return_value=False)):
+            issues = workflow.candidate_preflight_issues(config, agy_state_root=self.root / "empty-agy")
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["reason"], agy.STATE_UNAVAILABLE)
+
+        # Even with API-key billing configured, missing mount still reports STATE_UNAVAILABLE.
+        keyed = self.root / "keyed-unmounted"
+        settings = paths.agy_settings_path(keyed)
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"modelProvider": "gemini"}')
+        with (mock.patch.object(agy, "in_managed_workspace", return_value=True),
+              mock.patch.object(agy, "state_mounted", return_value=False)):
+            issues = workflow.candidate_preflight_issues(config, agy_state_root=keyed)
+        self.assertEqual(issues[0]["reason"], agy.STATE_UNAVAILABLE)
+
+        # Host launch joining an old box (config._agy_state_mounted is False) gives the same reason.
+        config._agy_state_mounted = False
+        warnings = workflow.candidate_warnings(config, agy_login_status="locked", agy_state_root=self.root / "empty-agy")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(agy.STATE_UNAVAILABLE, warnings[0])
+
+    def test_mcode_preflight_reads_workspace_region_and_does_not_duplicate_relaunch(self):
+        """Host launch sees a box-made region preference and never repeats MiniMax's stop/relaunch text."""
+        config = Config.from_dict({
+            "workflow": {
+                "enabled": True,
+                "worker": {"models": [{"provider": "mcode", "model": "minimax/MiniMax-M4"}]},
+            }
+        })
+        default_home = paths.mcode_profile_home("default")
+        store = default_home / "auth" / "prod" / "en" / "mcode-public"
+        store.mkdir(parents=True)
+        key = mcode_account.credential_key(default_home, "en")
+        expires = 4_000_000_000_000
+        state_doc = {
+            "schemaVersion": 2, "status": "authenticated", "storeKind": "file",
+            "region": "en", "buildEnv": "prod", "clientId": "mcode-public",
+            "audience": "agent-backend", "scopes": ["agent.default"],
+            "generation": 1, "expiresAtMs": expires,
+        }
+        auth_doc = {
+            "schemaVersion": 1,
+            "records": {key: {
+                "schemaVersion": 1, "tokenType": "Bearer", "accessToken": "synthetic-access",
+                "refreshToken": "synthetic-refresh", "loginEpoch": "epoch-1",
+                "clientId": "mcode-public", "audience": "agent-backend",
+                "scopes": ["agent.default"], "generation": 1, "expiresAtMs": expires,
+            }},
+        }
+        (store / "auth-state.json").write_text(json.dumps(state_doc))
+        auth_file = store / "auth.json"
+        auth_file.write_text(json.dumps(auth_doc))
+        auth_file.chmod(0o600)
+
+        mcode_root = self.root / "ws-mcode"
+        prefs = mcode_root / "default" / "preferences"
+        prefs.mkdir(parents=True)
+        (prefs / "mcode-region.json").write_text(json.dumps({"version": 1, "regions": {"prod": "en"}}))
+
+        self.assertEqual(workflow.candidate_preflight_issues(config, mcode_state_root=mcode_root), [])
+        self.assertTrue(workflow.candidate_preflight_issues(config))
+
+        # Symlinked workspace preferences/ must not be trusted.
+        sym_root = self.root / "ws-mcode-sym"
+        (sym_root / "default").mkdir(parents=True)
+        (sym_root / "default" / "preferences").symlink_to(prefs, target_is_directory=True)
+        self.assertTrue(workflow.candidate_preflight_issues(config, mcode_state_root=sym_root))
+
+        # STATE_UNAVAILABLE already contains stop/relaunch; do not append it again.
+        with mock.patch.object(mcode_account, "configured_environment",
+                               side_effect=mcode_account.MissingProfiles(mcode.STATE_UNAVAILABLE)):
+            issues = workflow.candidate_preflight_issues(config)
+        self.assertEqual(issues[0]["reason"], mcode.STATE_UNAVAILABLE)
+        self.assertEqual(issues[0]["reason"].count("agent-box stop"), 1)
+
+    def test_locked_keyring_reported_once_with_agy_candidate(self):
+        """A locked keyring warning is not emitted twice when an agy candidate already reports it."""
+        spec = runtime.workspace_container_spec(self.workspace, [], runtime.PACKAGE_ROOT, self.config)
+        wf_config = Config.from_dict({
+            "workflow": {
+                "enabled": True,
+                "worker": {"models": [{"provider": "agy", "model": "gemini-2.5-pro"}]},
+            }
+        })
+
+        class StopAfterWarnings(Exception):
+            pass
+
+        with (mock.patch.object(runtime, "launch_in_workspace_container", self.real_launch),
+              mock.patch.object(runtime.host_k3s, "admission_lock", contextlib.nullcontext),
+              mock.patch.object(runtime, "workspace_transition_lock", lambda _ws: contextlib.nullcontext()),
+              mock.patch.object(runtime, "mount_admission_lock", contextlib.nullcontext),
+              mock.patch.object(runtime, "ensure_workspace_container"),
+              mock.patch.object(runtime.herdr, "check_recovery_admission"),
+              mock.patch.object(runtime.host_k3s, "verify"),
+              mock.patch.object(runtime, "confirm_k3s"),
+              mock.patch.object(runtime.agy, "read_host_login", return_value=(None, "locked")),
+              mock.patch.object(runtime, "warn") as warn,
+              mock.patch.object(runtime, "prepare_agy_box_profile", side_effect=StopAfterWarnings)):
+            with self.assertRaises(StopAfterWarnings):
+                runtime.launch_in_workspace_container(
+                    replace(spec, setup_agy=True), self.workspace, ["true"], sync_logins=True,
+                    check_candidates=lambda status, agy_root, mcode_root: workflow.candidate_warnings(
+                        wf_config, agy_login_status=status, agy_state_root=agy_root, mcode_state_root=mcode_root,
+                    ),
+                )
+        locked_lines = [call.args[0] for call in warn.call_args_list if "keyring is locked" in call.args[0]]
+        self.assertEqual(len(locked_lines), 1)
+        self.assertIn("Workflow candidate", locked_lines[0])
+
+        with (mock.patch.object(runtime, "launch_in_workspace_container", self.real_launch),
+              mock.patch.object(runtime.host_k3s, "admission_lock", contextlib.nullcontext),
+              mock.patch.object(runtime, "workspace_transition_lock", lambda _ws: contextlib.nullcontext()),
+              mock.patch.object(runtime, "mount_admission_lock", contextlib.nullcontext),
+              mock.patch.object(runtime, "ensure_workspace_container"),
+              mock.patch.object(runtime.herdr, "check_recovery_admission"),
+              mock.patch.object(runtime.host_k3s, "verify"),
+              mock.patch.object(runtime, "confirm_k3s"),
+              mock.patch.object(runtime.agy, "read_host_login", return_value=(None, "locked")),
+              mock.patch.object(runtime, "warn") as warn,
+              mock.patch.object(runtime, "prepare_agy_box_profile", side_effect=StopAfterWarnings)):
+            with self.assertRaises(StopAfterWarnings):
+                runtime.launch_in_workspace_container(
+                    replace(spec, setup_agy=True), self.workspace, ["true"], sync_logins=True,
+                )
+        locked_lines = [call.args[0] for call in warn.call_args_list if "keyring is locked" in call.args[0]]
+        self.assertEqual(len(locked_lines), 1)
 
     def test_candidate_warnings_report_missing_or_locked_logins(self):
         """Workflow launch warnings reuse preflight checks and name the reason and fix."""
