@@ -729,6 +729,35 @@ class WorkflowTextDeliveryTests(WorkflowCase):
             self.assertEqual(self.run_workflow(*args)["response"], "Done")
             self.assertEqual(len(run.call_args.args[3].encode()), 65536)
 
+    def test_brief_reduction_accounts_for_the_scope_instructions_of_a_granted_worker(self):
+        """Following the stated cut once must be enough when write grants add their own mandatory text."""
+        self.config.workflow.scout.models = []
+        self.review_brief.write_text("x" * 70000)
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--write-path", "docs/")
+        with patch.object(workflow, "run", return_value="Done") as run:
+            with self.assertRaisesRegex(AgentBoxError, "TEXT_LIMIT_EXCEEDED") as error:
+                self.run_workflow(*args)
+            cut = int(re.search(r"cut at least (\d+) UTF-8 bytes", str(error.exception))[1])
+            self.review_brief.write_text("x" * (70000 - cut))
+            self.assertEqual(self.run_workflow(*args)["response"], "Done")
+        run.assert_called_once()
+
+    def test_an_uninstalled_fallback_does_not_hide_the_usable_brief_cut(self):
+        """Selection skips a missing CLI, so its longer instructions must not decide the hint."""
+        self.config.workflow.scout.models = []
+        self.review_brief.write_text("x")
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief), "--managed")
+        with patch.object(workflow, "run", return_value="Done") as run:
+            self.run_workflow(*args)
+            self.config.workflow.text_max_bytes = len(run.call_args.args[3].encode()) - 1 + 200
+            run.reset_mock()
+            self.config.workflow.worker.models.append(candidate("freehand", "absent", "high"))
+            self.review_brief.write_text("x" * 500)
+            with (patch.object(workflow, "available_providers", return_value={"codex", "claude"}),
+                  self.assertRaisesRegex(AgentBoxError, "cut at least 300 UTF-8 bytes")):
+                self.run_workflow(*args)
+            run.assert_not_called()
+
     def test_no_brief_cut_when_required_text_leaves_zero_bytes(self):
         """A worker needs a nonempty brief, so deleting the whole brief cannot fix this limit."""
         self.config.workflow.scout.models = []
@@ -772,6 +801,26 @@ class WorkflowTextDeliveryTests(WorkflowCase):
         self.assertEqual(run.call_count, 2)
         self.assertTrue(all(not path.exists() for path in paths))
         self.assertEqual(self.review_brief.read_text(), source)
+
+    def test_early_size_check_assumes_the_managed_limit_line_only_for_a_known_managed_route(self):
+        """A native brief keeps its summary route, and a hopeless managed one never advances vendor rotation."""
+        self.run_as("codex")
+        self.review_brief.write_text("x")
+        args = ("delegate", "1", "--role", "worker", "--brief", str(self.review_brief))
+        native = self.run_workflow(*args)
+        self.assertEqual(native["launch"], "native")
+        required = len(delivered_bytes(native["input"])) - 1
+        self.review_brief.write_text("Long supplemental notes. " * 40)
+        self.config.workflow.text_max_bytes = required + 400
+        with patch.object(workflow, "run", return_value="Scope: verify the documented boundary.") as run:
+            native = self.run_workflow(*args)
+        self.assertEqual(native["launch"], "native")
+        self.assertEqual([call.args[1] for call in run.call_args_list], ["scout"])
+        self.config.workflow.text_max_bytes = required + 10
+        with patch.object(workflow, "candidates", wraps=workflow.candidates) as selected, \
+                self.assertRaisesRegex(AgentBoxError, "worker mandatory assignment"):
+            self.run_workflow(*args, "--managed")
+        selected.assert_not_called()
 
     def test_scoped_native_review_reads_the_same_protected_text_as_its_round(self):
         """A writable checkout must never contain the assignment pages that decide review acceptance."""
