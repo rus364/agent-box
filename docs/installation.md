@@ -3,96 +3,76 @@
 ## Requirements
 
 - Linux.
-- Python 3.11 or newer. The installed package has no runtime dependencies.
-- For the PyPI/Git route, [uv](https://docs.astral.sh/uv/guides/tools/) or
-  [pipx](https://pipx.pypa.io/stable/), which manages the isolated Python environment
-  and the command on PATH.
-- Local rootless Podman 5.0 or newer, with a subordinate UID/GID range for your user
-  in `/etc/subuid` and `/etc/subgid` (most distributions add one when the user
-  is created).
-- Git. agent-box asks it for the repository root to decide what to mount, and
-  reads it for the status line and the auto-push safety checks.
-- `gh` is optional, and only needed for passing a GitHub token into the box.
+- Python 3.11 or newer. The package has no runtime dependencies.
+- [uv](https://docs.astral.sh/uv/guides/tools/) or [pipx](https://pipx.pypa.io/stable/)
+  for the PyPI and Git routes.
+- Local rootless Podman 5.0 or newer, with a subordinate UID/GID range for your
+  user in `/etc/subuid` and `/etc/subgid` (most distributions add one with the user).
+- Git, which decides what to mount and feeds the status line and push checks.
+- `gh` only if you pass a GitHub token into the box.
 
-**Why Podman and not Docker.** `--userns=keep-id` keeps every file an agent
-writes owned by you on the host, and rootless Docker has no per-container
-equivalent, so agent-box does not fall back to Docker. Podman installs
-alongside Docker without conflict — separate storage, configuration and
-sockets — as long as you install the `podman` package and not
-`podman-docker`, which replaces the `docker` command.
+Docker is not supported: rootless Docker has no `--userns=keep-id`, which keeps
+files an agent writes owned by you. Podman installs beside Docker; install the
+`podman` package, not `podman-docker`, which replaces the `docker` command.
 
-Every command that starts a box checks these requirements first and prints the
-exact command that fixes what is missing. Distributions that ship Podman 4.x
-(Ubuntu 24.04, Debian 12) need a newer build; see the
+Every command that starts a box checks these requirements and prints the command
+that fixes what is missing. Distributions that ship Podman 4.x (Ubuntu 24.04,
+Debian 12) need a newer build, see the
 [Podman installation guide](https://podman.io/docs/installation).
 
 ## Install
 
-**1. Install from PyPI.** The Python distribution is `agent-box-tool`; the
-command and product name remain `agent-box`:
+The distribution is `agent-box-tool`, the command is `agent-box`.
 
 ```bash
 uv tool install agent-box-tool
 uv tool update-shell   # if the installer reports its bin directory is not on PATH
 ```
 
-Or use pipx:
+With pipx:
 
 ```bash
 pipx install agent-box-tool
 pipx ensurepath
 ```
 
-Reopen the shell after changing PATH. Running the installed command needs no
-source checkout. To pin the experimental release, use `agent-box-tool==0.1.0`.
-
-Public Git installation is also supported, without a GitHub account:
-
-```bash
-uv tool install 'git+https://github.com/rus364/agent-box.git@v0.1.0'
-# or:
-pipx install 'git+https://github.com/rus364/agent-box.git@v0.1.0'
-```
-
-Omit `@v0.1.0` only when you deliberately want the development branch.
-
-**2. Configure integrations.**
+Reopen the shell after changing PATH. To pin a release, install
+`agent-box-tool==X.Y.Z`. You can also install from public Git without a GitHub
+account; omit the tag only if you want the development branch:
 
 ```bash
-agent-box config
+uv tool install 'git+https://github.com/rus364/agent-box.git@vX.Y.Z'
+# or: pipx install 'git+https://github.com/rus364/agent-box.git@vX.Y.Z'
 ```
 
-Save applies the integrations you select; see [Configuration](configuration.md)
-and the [integrations](integrations/README.md). Package installation itself does
-not edit Claude or Codex settings.
+Then:
 
-**3. Sign in to the agent you use.** agent-box mounts your existing
-`~/.claude` and `~/.codex` rather than keeping a second credential store, so
-log in with `claude` or `codex` before the first launch. For separate workspace
-accounts, see [MiniMax Code](usage.md#minimax-code) or
-[Antigravity CLI](usage.md#antigravity-cli).
-
-**4. Start a session.** The workspace image is built automatically on first
-use, which takes a few minutes once:
+1. Run `agent-box config`. Saving applies the integrations you select; see
+   [Configuration](configuration.md). Installing the package does not edit Claude
+   or Codex settings.
+2. Log in with `claude` or `codex` on the host; the box uses `~/.claude` and
+   `~/.codex`. For the others see [MiniMax Code](usage.md#minimax-code) and
+   [Antigravity CLI](usage.md#antigravity-cli).
+3. Start a session. The first use builds the workspace image, which takes a few
+   minutes once.
 
 ```bash
 cd ~/code/my-project
-agent-box claude          # or: agent-box codex, agent-box mcode, agent-box agy
+agent-box claude          # or codex, mcode, agy
 ```
 
-Ask the agent “set up agent-box here” to configure this project. See
-[project setup](configuration.md#set-up-a-project-with-an-agent).
+Ask the agent "set up agent-box here" to
+[configure the project](configuration.md#set-up-a-project-with-an-agent).
 
 ## Arch Linux / AUR
 
-The AUR package is `agent-box`; its Python distribution is still
-`agent-box-tool`. Install it with an AUR helper, for example:
+The AUR package is `agent-box`:
 
 ```bash
 yay -S agent-box
 ```
 
-Or review and build the recipe directly:
+Or review and build the recipe:
 
 ```bash
 git clone https://aur.archlinux.org/agent-box.git
@@ -100,36 +80,25 @@ cd agent-box
 makepkg -si
 ```
 
-The package uses system Python and declares Podman and Git dependencies. pacman
-owns `/usr/bin/agent-box`; uv/pipx are not needed for this installation route.
-The development test suite runs in release CI, not during AUR installation.
-Rootless Podman still needs the user setup described under [Requirements](#requirements).
-Run `agent-box config` as your normal user to select integrations. Package
-installation/removal scripts never configure integrations or edit users' homes.
+It uses system Python and depends on Podman and Git; pacman owns
+`/usr/bin/agent-box`. Set up rootless Podman as under
+[Requirements](#requirements), then run `agent-box config` as your normal user.
+Package scripts never edit users' homes.
 
-To switch an existing uv/pipx installation to AUR, install the Arch package,
-then remove only the old tool environment and refresh your shell's command cache:
+To switch from uv or pipx, install the Arch package, remove the old tool and
+refresh the shell's command cache. Do not run `agent-box uninstall`: you keep
+the integrations, settings and workspace data.
 
 ```bash
 uv tool uninstall agent-box-tool  # or: pipx uninstall agent-box-tool
 hash -r
-command -v agent-box             # should print /usr/bin/agent-box
+command -v agent-box              # should print /usr/bin/agent-box
 ```
 
-Do not run `agent-box uninstall` during this switch: you are retaining the
-application and its integrations. Saved settings and workspace data remain in
-place. If a shell alias or another installation still shadows `/usr/bin/agent-box`,
-resolve that before using the new installation.
-
-Update through your AUR helper (for example `yay -Syu`), or rebuild the updated
-recipe with `makepkg -si`. When Arch changes Python's minor version, rebuild the
-AUR package for the new system Python; see [Arch's Python guidance](https://wiki.archlinux.org/title/Python#Module_not_found_after_Python_version_update).
-The next host launch reconciles integrations automatically; active workspaces
-keep their saved runtime until explicitly stopped and relaunched.
-
-For removal, run `agent-box uninstall` as your normal user first if you want to
-remove its integrations, then `sudo pacman -R agent-box`. Configuration and
-state remain unless you explicitly choose `agent-box uninstall --purge`.
+Update with your AUR helper (`yay -Syu`) or rebuild with `makepkg -si`. When Arch
+changes Python's minor version,
+[rebuild the package](https://wiki.archlinux.org/title/Python#Module_not_found_after_Python_version_update).
+To remove it, run `agent-box uninstall` first, then `sudo pacman -R agent-box`.
 
 ## Shell completion
 
@@ -139,87 +108,64 @@ Add one line to `~/.bashrc`, or to `~/.zshrc` after `compinit`:
 source <(agent-box completion bash)   # zsh: source <(agent-box completion zsh)
 ```
 
-Candidates are computed on every Tab from the same tables that parse the
-command line, so new options and commands complete without regenerating the
-script.
+Candidates are computed on each Tab, so you never regenerate the script.
 
 ## Updating
 
-Use the installer that owns the package:
-
 ```bash
-uv tool upgrade agent-box-tool
+uv tool upgrade agent-box-tool    # or: pipx upgrade agent-box-tool
 ```
 
-With pipx, use `pipx upgrade agent-box-tool`. These commands replace the package;
-0.x does not guarantee that existing settings or stored data remain usable.
-There is no automatic migration or supported transition from the former 1.x–4.x
-line. A fresh installation and configuration may be necessary; reinstalling alone
-does not remove old settings. Preserve any data you need before setting up again.
+0.x gives no compatibility guarantee and no migration, so you may need to
+configure again; see the [experimental release policy](compatibility.md). A
+reinstall alone does not remove old settings. A pinned Git tag or commit stays
+pinned until you select another, for example
+`uv tool install --force 'git+https://github.com/rus364/agent-box.git@vX.Y.Z'`
+(`pipx install --force` likewise). Do not use TestPyPI for normal installations.
 
-When the saved format is supported, the next host agent launch refreshes configured
-integrations automatically. Unchanged launches do not reapply them. Use
-`agent-box config apply` for current-format edits or to retry a failed application.
-See the [experimental release policy](compatibility.md).
+After an update:
 
-For a Git installation the installer retains its selected source. A pinned tag
-or commit stays pinned; select the new reference explicitly, for example
-`uv tool install --force 'git+https://github.com/rus364/agent-box.git@v0.1.0'`
-or `pipx install --force 'git+https://github.com/rus364/agent-box.git@v0.1.0'`
-once that version is released. Do not use TestPyPI for normal installations.
-
-Running boxes retain an immutable copy of their launcher resources while the
-package is replaced. If a new invocation reports a different runtime, end that
-workspace's sessions with `agent-box stop` and launch again. Copies are retained
-in agent-box state until `agent-box uninstall --purge` removes that state.
-
-Updating the Python package does not run an image build inside the installer.
-Before the next new workspace starts, agent-box automatically builds with cache
-if the build inputs changed (or the image predates input labels). Unchanged inputs
-reuse the image. A running workspace still needs an explicit stop/relaunch.
-Use `agent-box build` to prepare ahead of time, `agent-box update` for fresh tools,
-or `agent-box rebuild` for base/OS refresh; see [the image lifecycle](image.md#building-and-refreshing).
+- The next host agent launch refreshes configured integrations when the saved
+  format is supported. `agent-box config apply` does it by hand or retries.
+- Running boxes keep their launcher version. If a launch reports a different
+  runtime, run `agent-box stop` and launch again.
+- The next new box rebuilds the image automatically if its inputs changed. See
+  [building and refreshing](image.md#building-and-refreshing).
 
 ## Uninstalling
 
-Clean up integrations before removing the executable:
+Remove the integrations before the package:
 
 ```bash
-agent-box uninstall       # add --purge to delete configuration and state too
-uv tool uninstall agent-box-tool
-# pipx users: pipx uninstall agent-box-tool
+agent-box uninstall       # --purge also deletes configuration and state
+uv tool uninstall agent-box-tool   # or: pipx uninstall agent-box-tool
 ```
 
-`agent-box uninstall` removes its status line and hooks, managed delegation
-grants, owned skills and skill links, rendered credentials and workspace boxes.
-User-owned integrations and hand-written grants stay.
-If workspace box state exists, keep local Podman available until uninstall
-confirms that all boxes have stopped, even if no agent is currently running.
-Unset `CONTAINER_HOST` and `CONTAINER_CONNECTION` and check that `podman info`
-reports a local rootless engine. Uninstall refuses remote connections.
-If k3s cleanup fails, retry uninstall from the same state profile. Purge
-keeps the profile until cluster cleanup succeeds.
-`--purge` also deletes configuration and state, including stored tokens.
-Before asking for confirmation it lists the k3s and nested Podman volumes
-it will delete. Projects share these volumes across `AGENT_BOX_STATE_DIR`
-profiles. Volumes created by another state directory or missing the state
-directory label appear separately. Confirmation or `--yes` deletes both groups.
+`agent-box uninstall` removes its status line, hooks, delegation grants, skills
+and skill links, rendered credentials and boxes. Your own integrations and
+hand-written grants stay. So do the container image (the report prints the
+command that removes it), the installer's command and your shell PATH.
 
-The installer owns its command and shell PATH setup, which agent-box leaves
-untouched. The container image also stays; the cleanup report prints its
-explicit removal command.
+- Keep local Podman available until uninstall confirms that all boxes have
+  stopped. It refuses remote connections: unset `CONTAINER_HOST` and
+  `CONTAINER_CONNECTION` and check that `podman info` shows a local rootless engine.
+- If k3s cleanup fails, retry from the same state profile. Purge keeps the
+  profile until the cluster is gone.
+- `--purge` also deletes configuration and state, including stored tokens. It
+  lists the k3s and nested Podman volumes before asking; `--yes` skips the
+  question. These volumes are shared across `AGENT_BOX_STATE_DIR` profiles, and
+  volumes of another or unknown state directory are listed separately but
+  deleted too.
 
 ## Contributor installation
 
-From a clone, install editable so the command uses your working tree:
+From a clone, install editable:
 
 ```bash
 uv tool install --editable .
 agent-box selftest
-python3 tests/run_suite.py
+python3 tests/run_suite.py   # full suite, isolated from your real configuration
 ```
 
-The next host launch detects changed package contents and refreshes configured
-integrations. `agent-box config apply` can apply them explicitly during development.
-For development inside a box, use the separate environment described in
+The next host launch picks up changed package contents. To work inside a box, see
 [Developing agent-box inside agent-box](design/integrations.md#developing-agent-box-inside-agent-box).
