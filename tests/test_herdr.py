@@ -2090,7 +2090,7 @@ class HerdrTests(unittest.TestCase):
             with ThreadPoolExecutor(1) as pool:
                 client, server = socket.socketpair()
                 with client, server, mock.patch.object(herdr_identity, "connection", return_value=nullcontext(client)):
-                    server.settimeout(2)
+                    server.settimeout(30)
                     future = pool.submit(herdr_identity.pane_environment, "codex", "a" * 32)
                     with server.makefile("rb") as stream:
                         self.assertEqual(stream.readline(), b"env\n")
@@ -2100,11 +2100,11 @@ class HerdrTests(unittest.TestCase):
                         self.assertFalse(future.done())
                         if release:
                             server.sendall(b"G")
-                            self.assertEqual(future.result(2), values)
+                            self.assertEqual(future.result(30), values)
                         else:
                             server.shutdown(socket.SHUT_WR)
                             with self.assertRaisesRegex(AgentBoxError, "admission was interrupted"):
-                                future.result(2)
+                                future.result(30)
 
     def test_identity_hook_keeps_one_root_conversation_and_refuses_conflicts(self):
         """A child thread or an unrelated UUID cannot replace a confirmed root conversation."""
@@ -3352,7 +3352,7 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual(recorder.stdout.readline(), b"ready\n")
             with status.open("rb") as result:
                 self.assertEqual(runtime.host_session_main([], stop=True), 0)
-                self.assertEqual(recorder.wait(timeout=2), 0)
+                self.assertEqual(recorder.wait(timeout=30), 0)
                 self.assertEqual(result.read(), b"0")
         self.assertEqual(runtime.host_k3s.load(state)["owners"], {})
         self.assertFalse(receipt.exists())

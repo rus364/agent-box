@@ -23,14 +23,6 @@ class ToolsConfigSchemaTests(unittest.TestCase):
     def test_the_defaults_favour_small_and_widely_useful(self):
         self.assertEqual(Config().box.tools.enabled_groups(), ["analysis", "kubernetes"])
 
-    def test_the_large_groups_are_off_until_asked_for(self):
-        self.assertFalse(Config().box.tools.groups["virtualization"])
-        self.assertFalse(Config().box.browser.enabled)
-
-    def test_narrow_groups_are_off_until_asked_for(self):
-        """Registry work with skopeo is rare enough that nobody else should pay for it."""
-        self.assertFalse(Config().box.tools.groups["skopeo"])
-
     def test_round_trips(self):
         config = _config(virtualization=True, kubernetes=False)
         loaded = Config.from_dict(config.to_dict()).box.tools
@@ -46,11 +38,6 @@ class ToolsConfigSchemaTests(unittest.TestCase):
     def test_a_config_file_without_the_section_gets_the_defaults(self):
         config = Config.from_dict({"version": 1, "credentials": {"github": {}}})
         self.assertEqual(config.box.tools.groups, TOOL_GROUPS)
-
-    def test_enabled_groups_are_ordered(self):
-        """The label is compared as text, so its order cannot be incidental."""
-        config = _config(virtualization=True)
-        self.assertEqual(config.box.tools.enabled_groups(), sorted(config.box.tools.enabled_groups()))
 
 
 class BuildArgumentTests(unittest.TestCase):

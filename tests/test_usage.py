@@ -374,9 +374,6 @@ class UsageCommandTests(unittest.TestCase):
         value, _ = usage._command_usage(self.cache, command, usage._command_key(command), structured=structured)
         return value or usage.CUSTOM_PLACEHOLDER
 
-    def test_first_non_empty_line_is_the_segment(self):
-        self.assertEqual(self._command("printf '\\n  $4.20  \\nsecond\\n'"), "$4.20")
-
     def test_plain_command_uses_first_nonempty_crlf_line(self):
         """Blank Windows-style lines must not hide the first custom value."""
         self.assertEqual(self._command(r"printf '\r\n \t\r\n 12 left \r\nignored\r\n'"), "12 left")

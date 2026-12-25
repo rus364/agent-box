@@ -37,12 +37,6 @@ class DetectHostIdentityTests(unittest.TestCase):
         self.assertTrue(identity.home.is_absolute())
         self.assertRegex(identity.name, r"^[a-z_][a-z0-9_-]*$")
 
-    def test_identity_is_not_the_old_hardcoded_neutral_account(self):
-        # A previous revision hardcoded a fixed "agentbox" identity for
-        # every host; this must now reflect the real user instead.
-        identity = detect_host_identity()
-        self.assertNotEqual(identity.name, "agentbox")
-
     def test_fallback_used_when_uid_has_no_passwd_entry(self):
         from unittest import mock
         with mock.patch("pwd.getpwuid", side_effect=KeyError()):

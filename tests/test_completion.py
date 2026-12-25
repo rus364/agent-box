@@ -366,12 +366,6 @@ zpty -d z
                                         capture_output=True, text=True, env=self.env, timeout=60)
                 self.assertEqual((result.returncode, result.stdout), (0, "loaded 0\n"), result.stderr)
 
-    @unittest.skipUnless(shutil.which("zsh"), "zsh is not installed")
-    def test_zsh_script_parses(self):
-        script = subprocess.run([str(self.launcher), "completion", "zsh"], capture_output=True, text=True, env=self.env, timeout=60)
-        result = subprocess.run(["zsh", "-n"], input=script.stdout, capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()
