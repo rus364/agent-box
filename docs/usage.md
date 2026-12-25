@@ -296,8 +296,9 @@ box, which would otherwise receive your whole host environment.
 `NODE_EXTRA_CA_CERTS`), and Claude, Codex, `shell` and `doctor` also get the
 Anthropic endpoint, Bedrock and Vertex settings. `agents.host_env.api_keys` (off)
 forwards `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` to Claude, Codex, `shell`
-and `doctor`, not to MiniMax or Antigravity: use `--env NAME` to share one with them. Antigravity
-launched from inside a box needs `--env GEMINI_API_KEY` again. All processes in a
+and `doctor`, not to MiniMax, Antigravity or Freehand: use `--env NAME` to share one
+with them. Inside a box, Antigravity needs `--env GEMINI_API_KEY` again, and
+`--host freehand` needs `--env NAME` for each provider key. All processes in a
 box share one trust boundary.
 
 ## Host mode

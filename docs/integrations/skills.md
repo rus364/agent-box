@@ -40,7 +40,7 @@ message. Native agent profiles follow the same rule.
   `~/.gemini/config/skills.json`, removed when unchanged. A box keeps the tree it
   was created with.
 - **Freehand** reads `~/.freehand/skills` and `~/.freehand/AGENTS.md`. Host apply
-  puts marked copies there when the profile or `box.tools.freehand` exists. Trust a
+  puts marked copies there when the profile exists or `box.tools.freehand` is on. Trust a
   folder to load its `AGENTS.md` (or `CLAUDE.md`) and project skills. Check with
   `agent-box freehand skills`.
 
