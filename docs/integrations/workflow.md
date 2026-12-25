@@ -1557,6 +1557,15 @@ same session to verify the scout and retrieve the final text from its own turn. 
 agent-box Codex launch prunes each archive independently, including those of retired
 checkouts. Busy archives are retried on a later launch. Small reports retain the existing `inline` behavior; a summarized report adds `summary` metadata.
 Delegate CLI stdout remains the answer/instruction; metadata stays on stderr.
+For workers and non-summary scouts, a finished terminal success with answer text
+is returned even if the stream had inconsistencies, unknown events, refused tools
+or hit the time limit after writing the final result; `warnings` lists one compact
+sentence per issue so the coordinator checks the working tree. Unknown non-tool
+event or step types never fail any role by themselves, while reviewer, sync and
+pages-only scout evidence stays strict. When a run ends without a terminal success
+and produced answer text, the redacted text is saved privately and named in the
+failure message and `last_answer_path`; stream failures also record the event type
+and sorted field names without values or secrets.
 Scoped managed Codex workers discard successful `inspect_path` result content
 from the stdout capture as events arrive. The worker still receives the full
 tool reply. The capture retains tool identifiers, status, failures, usage and

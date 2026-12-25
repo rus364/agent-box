@@ -587,15 +587,15 @@ print(pathlib.Path(__file__).parent / "freehand")
         self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
 
     def test_scope_denial_invalidates_exit_zero_even_after_a_real_write(self):
-        """A plausible answer cannot erase an out-of-grant write."""
+        """An out-of-grant write is blocked; a finished worker still returns its report with a warning."""
         self.assertEqual(self.launch("worker", "write"), "complete <redacted credential>")
         self.assertEqual((self.repo / "ok.txt").read_text(), "saved")
-        with self.assertRaises(provider_runner.ProviderFailure) as caught:
-            self.launch("worker", "outside")
-        self.assertEqual(caught.exception.category, "denied")
-        self.assertEqual(caught.exception.diagnostic["exit_code"], 0)
-        self.assertTrue(caught.exception.diagnostic["provider_tool_issues"])
-        self.assertNotIn(SECRET, str(caught.exception.diagnostic))
+        diagnostics = {}
+        self.assertEqual(self.launch("worker", "outside", diagnostics=diagnostics), "complete <redacted credential>")
+        self.assertTrue(diagnostics["warnings"])
+        self.assertIn("category=denied", diagnostics["warnings"][0])
+        self.assertTrue(diagnostics["provider_tool_issues"])
+        self.assertNotIn(SECRET, str(diagnostics))
         self.assertFalse((self.repo / "outside.txt").exists())
 
     def test_a_refused_shell_command_never_runs_and_does_not_fail_the_role(self):
@@ -634,11 +634,12 @@ print(pathlib.Path(__file__).parent / "freehand")
 
     def test_heredoc_arguments_must_match_the_scope_receipt(self):
         """A successful read of another file cannot confirm the path in the event."""
-        with self.assertRaises(provider_runner.ProviderFailure) as caught:
-            self.launch("worker", "misreported-read")
-        self.assertEqual(caught.exception.category, "denied")
+        diagnostics = {}
+        self.assertEqual(self.launch("worker", "misreported-read", diagnostics=diagnostics),
+                         "complete <redacted credential>")
+        self.assertIn("category=denied", diagnostics["warnings"][0])
         self.assertIn({"category": "operation_failed", "tool": "inspect_path"},
-                      caught.exception.diagnostic["provider_tool_issues"])
+                      diagnostics["provider_tool_issues"])
 
     def test_bad_heredocs_are_counted_without_running_or_treating_data_as_commands(self):
         """Even a valid JSON value on its own line can close stdin and expose the rest to Bash."""
@@ -679,23 +680,26 @@ print(pathlib.Path(__file__).parent / "freehand")
                         command.replace("<<'END'", "<<END") + "\nfreehand mcp call other read",
                         command.replace("<<'END'", '<<-"END"').replace("\nEND", "\n\tEND")
                         + "\nfreehand mcp call other read"):
-            with self.subTest(command=refused), self.assertRaises(provider_runner.ProviderFailure) as caught:
-                self.launch("worker", "bash " + json.dumps([refused]))
-            self.assertEqual(caught.exception.category, "denied")
-            self.assertEqual(caught.exception.diagnostic["refused_commands"], 1)
-            self.assertIn({"category": "out_of_scope", "tool": "bash"},
-                          caught.exception.diagnostic["provider_tool_issues"])
+            with self.subTest(command=refused):
+                diagnostics = {}
+                self.assertEqual(self.launch("worker", "bash " + json.dumps([refused]), diagnostics=diagnostics),
+                                 "complete <redacted credential>")
+                self.assertIn("category=denied", diagnostics["warnings"][0])
+                self.assertEqual(diagnostics["refused_commands"], 1)
+                self.assertIn({"category": "out_of_scope", "tool": "bash"},
+                              diagnostics["provider_tool_issues"])
 
     def test_empty_scoped_reads_require_a_confirmed_tool_result(self):
-        """An empty read is valid when the scope server confirms it, while a lost reply remains fatal."""
+        """An empty read confirms cleanly; a lost reply warns for scouts."""
         (self.repo / "empty.txt").touch()
         (self.repo / "empty-dir").mkdir()
         self.assertEqual(self.launch("scout", "empty"), "complete <redacted credential>")
         for action in ("lost-read", "missing-read-result"):
-            with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
-                self.launch("scout", action)
-            self.assertEqual(caught.exception.category, "denied")
-            self.assertFalse(caught.exception.before_work)
+            with self.subTest(action=action):
+                diagnostics = {}
+                self.assertEqual(self.launch("scout", action, diagnostics=diagnostics),
+                                 "complete <redacted credential>")
+                self.assertIn("category=denied", diagnostics["warnings"][0])
 
     def test_project_wide_worker_cannot_replace_the_verified_mcp_client(self):
         """Even a project-local executable is part of the permission boundary across Bash calls."""
@@ -724,10 +728,12 @@ print(pathlib.Path(__file__).parent / "freehand")
                     # The usual venv layout links out of the tree; pyvenv.cfg stays inside.
                     python.symlink_to(sys.executable)
                 (environment / "pyvenv.cfg").write_text("original")
-                with (patch.object(sys, "executable", str(python)),
-                      self.assertRaises(provider_runner.ProviderFailure) as caught):
-                    self.launch("worker", "replace-interpreter", route=dict(ROUTE, assignment={"writes": ["."]}))
-                self.assertEqual(caught.exception.category, "denied")
+                with patch.object(sys, "executable", str(python)):
+                    diagnostics = {}
+                    self.assertEqual(self.launch("worker", "replace-interpreter",
+                                                 route=dict(ROUTE, assignment={"writes": ["."]}),
+                                                 diagnostics=diagnostics), "complete <redacted credential>")
+                self.assertIn("category=denied", diagnostics["warnings"][0])
                 self.assertEqual((environment / "pyvenv.cfg").read_text(), "original")
 
     def test_worker_refuses_a_writable_checkout_bin_freehand_before_work_without_fallback(self):
@@ -802,9 +808,17 @@ print(pathlib.Path(__file__).parent / "freehand")
         binary.chmod(0o700)
         with patch.dict(os.environ, PATH=str(environment / "bin") + os.pathsep + os.defpath):
             for grant, category in ((".", "configuration"), (".venv/lib/", "denied")):
-                with self.subTest(grant=grant), self.assertRaises(provider_runner.ProviderFailure) as caught:
-                    self.launch("worker", "replace-runtime", route=dict(ROUTE, assignment={"writes": [grant]}))
-                self.assertEqual(caught.exception.category, category)
+                with self.subTest(grant=grant):
+                    if category == "configuration":
+                        with self.assertRaises(provider_runner.ProviderFailure) as caught:
+                            self.launch("worker", "replace-runtime", route=dict(ROUTE, assignment={"writes": [grant]}))
+                        self.assertEqual(caught.exception.category, category)
+                    else:
+                        diagnostics = {}
+                        self.assertEqual(self.launch("worker", "replace-runtime",
+                                                     route=dict(ROUTE, assignment={"writes": [grant]}),
+                                                     diagnostics=diagnostics), "complete <redacted credential>")
+                        self.assertIn("category=denied", diagnostics["warnings"][0])
                 self.assertEqual(module.read_text(), "original")
 
     def test_an_interpreter_link_into_the_checkout_protects_the_environment_it_reaches(self):
@@ -823,15 +837,23 @@ print(pathlib.Path(__file__).parent / "freehand")
         binary = tool / "freehand"
         binary.write_text(f"#!{tool / 'python'}\n" + FAKE)
         binary.chmod(0o700)
-        with (patch.dict(os.environ, PATH=str(tool) + os.pathsep + os.defpath),
-              self.assertRaises(provider_runner.ProviderFailure) as caught):
-            self.launch("worker", "replace-runtime", route=dict(ROUTE, assignment={"writes": ["."]}))
-        self.assertEqual(caught.exception.category, "denied")
+        with patch.dict(os.environ, PATH=str(tool) + os.pathsep + os.defpath):
+            diagnostics = {}
+            self.assertEqual(self.launch("worker", "replace-runtime",
+                                         route=dict(ROUTE, assignment={"writes": ["."]}),
+                                         diagnostics=diagnostics), "complete <redacted credential>")
+        self.assertIn("category=denied", diagnostics["warnings"][0])
         self.assertEqual(module.read_text(), "original")
 
     def test_malformed_incomplete_and_inconsistent_turns_stop_before_any_switch(self):
-        """A missing terminal event, tool completion or model binding leaves the effects uncertain."""
-        for action in ("malformed", "missing", "incomplete", "wrong-model", "activity", "late", "conflict"):
+        """A terminal success recovers with a warning for scouts; failures without one stay fatal."""
+        for action in ("malformed", "incomplete", "wrong-model"):
+            with self.subTest(action=action):
+                diagnostics = {}
+                self.assertEqual(self.launch("scout", action, diagnostics=diagnostics),
+                                 "complete <redacted credential>")
+                self.assertTrue(diagnostics["warnings"])
+        for action in ("missing", "activity", "late", "conflict"):
             with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as caught:
                 self.launch("scout", action)
             self.assertFalse(caught.exception.before_work)
@@ -891,10 +913,16 @@ print(pathlib.Path(__file__).parent / "freehand")
         for role in ("worker", "scout", "reviewer", "sync"):
             selected = dict(ROUTE, fallbacks=[FALLBACK])
             for failure in ("late", "malformed", "reject-cost", "reject-turn", "reject-extra-call"):
-                with (self.subTest(role=role, failure=failure),
-                      patch.object(workflow, "run", side_effect=run_only_freehand) as launch,
-                      self.assertRaises(workflow.ProviderFailures)):
-                    workflow.execute(policy, selected, role, self.repo, failure, assignment=self.route["assignment"])
+                with self.subTest(role=role, failure=failure), patch.object(
+                        workflow, "run", side_effect=run_only_freehand) as launch:
+                    if failure == "malformed" and role in ("worker", "scout"):
+                        result = workflow.execute(policy, selected, role, self.repo, failure,
+                                                  assignment=self.route["assignment"])
+                        self.assertTrue(result["diagnostics"]["warnings"])
+                    else:
+                        with self.assertRaises(workflow.ProviderFailures):
+                            workflow.execute(policy, selected, role, self.repo, failure,
+                                             assignment=self.route["assignment"])
                 self.assertEqual(launch.call_count, 1)
             with (patch.object(workflow, "run", side_effect=provider_runner.ProviderFailure("late", "timeout")) as launch,
                   self.assertRaises(workflow.ProviderFailures)):

@@ -4596,7 +4596,7 @@ def _launch_delegate(args, root, slots, config, task, *, tier, model_source, bri
             **({"response_text": artifact} if artifact else {}), "route": output["route"],
             "failures": [diagnostic_path(item) for item in output["failures"]],
             "usage": diagnostics["usage"], "response_path": response_path,
-            **{key: diagnostics[key] for key in ("provider_tool_issues", "tool_diagnostics") if diagnostics.get(key)},
+            **{key: diagnostics[key] for key in ("provider_tool_issues", "tool_diagnostics", "warnings") if diagnostics.get(key)},
             **({"refused_commands": diagnostics["refused_commands"]} if "refused_commands" in diagnostics else {}),
             **({"summary": report_summary} if report_summary else {}),
             **({"assignment_summary": brief_summary} if brief_summary else {})}
@@ -5054,7 +5054,7 @@ def private_path(reference):
 
 def diagnostic_path(failure):
     """Expose the private artifact path and the worker runner's safe tool evidence."""
-    keys = ("provider", "api_provider", "model", "category", "stage", "reason")
+    keys = ("provider", "api_provider", "model", "category", "stage", "reason", "last_answer_path", "stream_failure")
     if failure.get("role") == "worker":
         keys += ("tool_diagnostics", "provider_tool_issues")
     public = {key: failure[key] for key in keys if failure.get(key) is not None}

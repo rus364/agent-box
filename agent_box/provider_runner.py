@@ -264,13 +264,30 @@ def _claude_stream_communicate(process, stdout, prompt, timeout):
         close_stdin()
 
 
-def claude_stream_result(stream):
+_CLAUDE_STREAM_EVENTS = frozenset((
+    "system", "assistant", "user", "result", "stream_event", "rate_limit_event",
+    "control_request", "control_response", "tool_progress", "tool_use_summary", "auth_status",
+))
+_CODEX_EVENTS = frozenset((
+    "thread.started", "turn.started", "turn.completed", "turn.failed", "error",
+    "item.started", "item.updated", "item.completed",
+))
+_CODEX_ITEMS = frozenset((
+    "agent_message", "reasoning", "command_execution", "file_change", "tool_call",
+    "mcp_tool_call", "web_search", "todo_list", "error",
+))
+
+
+def claude_stream_result(stream, *, metadata=None):
     """Extract the final result event from a Claude stream-json capture."""
     result = None
     # A UTF-8 byte in the answer can occupy up to six bytes in the JSON string.
     for event in json_events(stream, 6 * RESPONSE_LIMIT + 4096):
-        if event.get("type") == "result":
+        kind = event.get("type")
+        if kind == "result":
             result = event
+        elif isinstance(kind, str) and kind and kind not in _CLAUDE_STREAM_EVENTS:
+            note_unknown_event(metadata, kind)
     if result is None:
         return b""
     try:
@@ -404,9 +421,84 @@ class ProviderFailure(AgentBoxError):
         return self.stage in ("preflight", "launch", "initial-rejection")
 
 
-def invalid(stage, reason):
-    raise ProviderFailure(f"Invalid provider report ({stage}: {reason}); no acceptance recorded",
+_SAFE_KEY = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_MAX_SHAPE_KEYS = 32
+
+
+def _safe_label(value):
+    if isinstance(value, str) and _SAFE_KEY.match(value):
+        return value
+    return f"<{type(value).__name__}>" if value is not None else None
+
+
+def _safe_keys(mapping):
+    if not isinstance(mapping, dict):
+        return []
+    keys = sorted(key for key in mapping if isinstance(key, str) and _SAFE_KEY.match(key))
+    result = keys[:_MAX_SHAPE_KEYS]
+    if len(keys) > _MAX_SHAPE_KEYS:
+        result.append(f"...(+{len(keys) - _MAX_SHAPE_KEYS})")
+    return result
+
+
+def event_shape(event, *, nested=None, nested_type_key="type"):
+    """Capture event/item types and sorted top-level field names without values or secrets."""
+    if not isinstance(event, dict):
+        return {"type": f"<{type(event).__name__}>", "fields": []}
+    kind = event.get("type") if "type" in event else event.get("event")
+    shape = {"type": _safe_label(kind), "fields": _safe_keys(event)}
+    if isinstance(nested, dict):
+        if nested_type_key in nested:
+            shape[nested_type_key if nested_type_key != "type" else "item_type"] = _safe_label(nested.get(nested_type_key))
+        shape["item_fields" if nested_type_key == "type" else "step_fields"] = _safe_keys(nested)
+    return shape
+
+
+def note_unknown_event(metadata, kind, *, nested_kind=None):
+    """Record a skipped unknown event or step/item type without storing payload values."""
+    if metadata is None:
+        return
+    item = {"type": _safe_label(kind)}
+    if nested_kind is not None:
+        item["nested"] = _safe_label(nested_kind)
+    entries = metadata.setdefault("unknown_events", [])
+    if item not in entries and len(entries) < 20:
+        entries.append(item)
+
+
+def _issue_labels(issues):
+    return [f"{item['category']}:{item['tool']}" if item.get("tool") else item["category"]
+            for item in issues[:5]]
+
+
+def stream_warnings(metadata, *, include_tool_issues=True):
+    """Build compact warning sentences for stream oddities and tool issues."""
+    warnings = []
+    if unknown := metadata.get("unknown_events"):
+        labels = [f"{item['type']}:{item['nested']}" if item.get("nested") else str(item["type"])
+                  for item in unknown[:5]]
+        warnings.append(f"Ignored unknown stream events ({', '.join(labels)}); "
+                        "check the effects in the working tree.")
+    if include_tool_issues and (issues := metadata.get("provider_tool_issues")):
+        warnings.append(f"Provider reported tool issues ({', '.join(_issue_labels(issues))}); "
+                        "check the effects in the working tree.")
+    return warnings
+
+
+def _recovery_warning(exc, metadata):
+    parts = [f"category={exc.category}", f"reason={exc.reason}"]
+    if issues := metadata.get("provider_tool_issues"):
+        parts.append("tool_issues=" + ",".join(_issue_labels(issues)))
+    return (f"Recovered finished answer after stream warning ({'; '.join(parts)}); "
+            "check the effects in the working tree.")
+
+
+def invalid(stage, reason, *, event=None, nested=None, nested_type_key="type"):
+    exc = ProviderFailure(f"Invalid provider report ({stage}: {reason}); no acceptance recorded",
                           "invalid-report", stage=stage, reason=reason)
+    if event is not None:
+        exc.stream_failure = event_shape(event, nested=nested, nested_type_key=nested_type_key)
+    raise exc
 
 
 VERDICT_LINE = re.compile(r"^[ \t>#*_`]*Verdict[*_`]*[ \t]*:")
@@ -1041,7 +1133,7 @@ def parse_result(provider, returncode, output, stderr, *, metadata=None, on_deni
             raise ProviderFailure("Claude Code reported denied tool calls; inspect effects", "denied",
                                   reason=tool_failure_reason(metadata))
         if not isinstance(result, dict) or not isinstance(result.get("result"), str):
-            invalid("envelope", "Claude envelope has no result text")
+            invalid("envelope", "Claude envelope has no result text", event=result)
         metadata["response_source"] = "stdout.result"
         output = result["result"]
     if not output.strip():
@@ -1172,7 +1264,7 @@ def prune_delegate_responses(state, *, default_state=None):
     with contextlib.suppress(AgentBoxError, OSError), owned_storage_directory(state, state, default_state) as root:
         for parent in storage_directories(root):
             # Managed task worktrees keep their own failure archives beside their replies.
-            for kind, suffix in (("delegate-responses", ".md"), ("provider-failures", ".json")):
+            for kind, suffix in (("delegate-responses", ".md"), ("provider-failures", ".json"), ("provider-failures", ".md")):
                 with contextlib.suppress(OSError), open_directory(kind, parent) as directory:
                     with _archive_lock(directory, saving=False):
                         _prune_archive(directory, suffix, DIAGNOSTIC_MAX_FILES)
@@ -1198,6 +1290,14 @@ def save_private(kind, suffix, write, *, checkout_key=""):
             reference = str((target / ident).relative_to(WORKFLOW_STATE))
             write(Path("/proc/self/fd") / str(directory) / ident, reference)
             return reference
+
+
+def save_last_answer(text, *, checkout_key=""):
+    """Save extracted answer text privately beside other failure evidence."""
+    raw = text.encode("utf-8", errors="replace")
+    return save_private("provider-failures", ".md",
+                        lambda path, _: atomic_write_bytes(path, raw, 0o600),
+                        checkout_key=checkout_key)
 
 
 def save_failure(metadata, directory=None, *, checkout_key=""):
@@ -1414,7 +1514,7 @@ def json_events(stream, limit, *, decode=_json_event):
         yield decode(line)
 
 
-def codex_final_message(stream):
+def codex_final_message(stream, *, metadata=None):
     """Codex exec JSONL carries the last completed agent message and the turn outcome."""
     message = completed = None
     # A UTF-8 byte in the answer can occupy up to six bytes in the JSON string.
@@ -1427,8 +1527,12 @@ def codex_final_message(stream):
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 message = item.get("text")
                 completed = None
+            elif isinstance(item, dict) and isinstance(item.get("type"), str) and item["type"] not in _CODEX_ITEMS:
+                note_unknown_event(metadata, kind, nested_kind=item["type"])
         elif kind == "turn.completed":
             completed, message = message, None
+        elif isinstance(kind, str) and kind not in _CODEX_EVENTS:
+            note_unknown_event(metadata, kind)
     if not isinstance(completed, str):
         invalid("response", "Codex wrote no final message")
     try:
@@ -1496,6 +1600,12 @@ def codex_usage(stream, *, scope_tools=None, write_possible=unverified_write):
     for event in json_events(stream, RESPONSE_LIMIT):
         kind = event.get("type")
         item = event.get("item")
+        if isinstance(kind, str) and kind and kind not in _CODEX_EVENTS:
+            note_unknown_event(issues, kind)
+        elif (kind in ("item.started", "item.updated", "item.completed")
+              and isinstance(item, dict) and isinstance(item.get("type"), str)
+              and item["type"] not in _CODEX_ITEMS):
+            note_unknown_event(issues, kind, nested_kind=item["type"])
         if (scope_tools is not None and kind in ("item.started", "item.completed")
                 and isinstance(item, dict) and item.get("type") == "mcp_tool_call"):
             index, name = item.get("id"), item.get("tool")
@@ -1960,6 +2070,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
             return evidence
 
         def record(exc, stdout=None, stderr=None):
+            if getattr(exc, "stream_failure", None) and "stream_failure" not in metadata:
+                metadata["stream_failure"] = exc.stream_failure
             if role == "worker" and exc.category == "denied":
                 entries = [item for item in metadata.get("tool_diagnostics", ())
                            if not role_tools.read_scope_hint(item["tool"], item["code"], item.get("path"))]
@@ -2137,6 +2249,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
         with capture("stdout") as stdout, capture("stderr") as stderr:
             counters = None
             parsed = False
+            hit_time_limit = False
             sampled_bytes, next_sample, saved_issues = 0, 0.0, []
 
             def checkpoint_tool_issues():
@@ -2209,6 +2322,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         stderr.flush()
                         _check_captures(stdout, stderr, result)
                     except TimeoutExpired:
+                        hit_time_limit = True
                         raise ProviderFailure(timeout_error_message(timeout, role=role), "timeout") from None
                     except OSError:
                         raise ProviderFailure(f"Cannot communicate with {route['provider']} CLI", "unavailable") from None
@@ -2251,6 +2365,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     metadata["usage"] = counters["usage"]
                     if issues := counters.get("provider_tool_issues"):
                         metadata["provider_tool_issues"] = issues
+                    if unknown := counters.get("unknown_events"):
+                        metadata["unknown_events"] = unknown
                     if counters.get("scope_failed"):
                         denial = "Codex reported a scoped tool failure; inspect effects"
                     elif counters.get("incomplete_read") and not denial and not (
@@ -2284,7 +2400,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                                               if antigravity else {}))
                 elif json_reply and not process.returncode:
                     metadata["response_source"] = "stdout.agent_message"
-                    output = codex_final_message(stdout.buffer)
+                    output = codex_final_message(stdout.buffer, metadata=metadata)
                 elif route["provider"] == "codex" and not json_reply and result.exists():
                     metadata["response_source"] = "result-file"
                     with result.open("rb") as stream:
@@ -2293,7 +2409,7 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                     invalid("response", "Codex wrote no final message")
                 elif claude_stream:
                     metadata["response_source"] = "stdout.result"
-                    output = claude_stream_result(stdout.buffer)
+                    output = claude_stream_result(stdout.buffer, metadata=metadata)
                 else:
                     metadata["response_source"] = "stdout"
                     stdout.buffer.seek(0)
@@ -2361,6 +2477,8 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         diagnostics["refused_commands"] = refused
                     if scoped and role != "sync" and (entries := metadata.get("tool_diagnostics")):
                         diagnostics["tool_diagnostics"] = entries
+                    if warnings := stream_warnings(metadata, include_tool_issues=role in ("worker", "scout") and not summary):
+                        diagnostics["warnings"] = warnings
                 if reviewer:
                     # A format-only turn cannot establish that the original reviewer read the evidence.
                     evidence_error = repair.evidence_error if repair else None
@@ -2415,7 +2533,10 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                         if stream_diagnostics and size <= CAPTURE_LIMIT:
                             issues = stream_tool_issues(stdout.buffer)
                         elif route["provider"] == "codex" and counters is None and 0 < size <= CAPTURE_LIMIT:
-                            issues = codex_usage(stdout.buffer, scope_tools=scope_tools).get("provider_tool_issues")
+                            usage_info = codex_usage(stdout.buffer, scope_tools=scope_tools)
+                            issues = usage_info.get("provider_tool_issues")
+                            if unknown := usage_info.get("unknown_events"):
+                                metadata["unknown_events"] = unknown
                         elif route["provider"] == "claude" and not checkpoint_report:
                             if claude_stream and size <= CAPTURE_LIMIT:
                                 result_line = claude_stream_result(stdout.buffer)
@@ -2445,6 +2566,54 @@ def _run_once(route, role, root, prompt, *, timeout, read_paths, diagnostics, on
                             recovered = {}
                         if "report" in recovered:
                             checkpoint_report(recovered["report"])
+                from . import answer_recovery
+                stdout_stat = os.fstat(stdout.fileno())
+                if stat.S_ISREG(stdout_stat.st_mode) and 0 < stdout_stat.st_size <= CAPTURE_LIMIT:
+                    recovered_text, recovered_ok = answer_recovery.recover(route["provider"], stdout.buffer)
+                else:
+                    recovered_text, recovered_ok = None, False
+                eligible = (role in ("worker", "scout") and not summary
+                            and exc.category in ("invalid-report", "denied", "timeout")
+                            and not exc.before_work
+                            and (hit_time_limit or (process is not None and process.returncode == 0))
+                            and recovered_ok and recovered_text)
+                if eligible:
+                    report = recovered_text
+                    if confidential:
+                        try:
+                            report = clean_report(report)
+                        except ProviderFailure:
+                            eligible = False
+                if eligible:
+                    if diagnostics is not None:
+                        diagnostics["repair_usage" if repair else "usage"] = metadata["usage"]
+                        if issues := metadata.get("provider_tool_issues"):
+                            diagnostics["provider_tool_issues"] = issues
+                        if refused := metadata.get("refused_commands"):
+                            diagnostics["refused_commands"] = refused
+                        if scoped and role != "sync" and (entries := metadata.get("tool_diagnostics")):
+                            diagnostics["tool_diagnostics"] = entries
+                        warnings = [_recovery_warning(exc, metadata)]
+                        for extra in stream_warnings(metadata, include_tool_issues=False):
+                            if extra not in warnings:
+                                warnings.append(extra)
+                        diagnostics["warnings"] = warnings
+                    if on_completed is not None:
+                        on_completed(report)
+                    return report
+                if recovered_text:
+                    saved_text = recovered_text
+                    if confidential:
+                        try:
+                            saved_text = clean_report(saved_text)
+                        except ProviderFailure:
+                            saved_text = None
+                    if saved_text is not None:
+                        with contextlib.suppress(OSError, AgentBoxError):
+                            ref = save_last_answer(saved_text, checkout_key=managed_key or "")
+                            answer_path = str(WORKFLOW_STATE / ref)
+                            metadata["last_answer_path"] = answer_path
+                            exc.args = (f"{exc} Last answer text saved to {answer_path}.",)
                 if exc.sync_read_only and (failed.exists() or exc.category == "denied"):
                     # A scope violation or an unaccounted provider operation
                     # cannot be cleared by an automatic provider switch.

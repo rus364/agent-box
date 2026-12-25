@@ -147,6 +147,33 @@ class AntigravityResultTests(unittest.TestCase):
                 self.assertEqual(metadata["provider_tool_issues"], [{"category": "out_of_scope", **expected}])
                 self.assertNotIn("private tracker contents", repr(metadata))
 
+    def test_a_refused_tool_does_not_discard_a_read_only_answer(self):
+        """A reviewer may try a tool it lacks. Only a completed or open call can have had effects."""
+        terminal = dict(status="SUCCESS", response="Verdict: PASS", num_turns=1, usage=USAGE)
+        answer = dict(step_type="agent_response", state="DONE", step_index=2)
+        start = dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="view_file",
+                     tool_info=dict(name="view_file", parameters={"path": "private"}))
+        malformed = dict(start, tool_name="call_mcp_tool", tool_info=dict(name="call_mcp_tool", parameters="private"))
+        for role, steps, accepted in (("reviewer", [start, dict(start, state="ERROR")], True),
+                                      ("scout", [dict(start, state="ERROR")], True),
+                                      ("reviewer", [malformed, dict(malformed, state="ERROR")], True),
+                                      ("reviewer", [start, dict(start, state="DONE")], False),
+                                      ("reviewer", [start], False),
+                                      ("reviewer", [dict(start, step_type="subagent", state="ERROR")], False),
+                                      ("sync", [start, dict(start, state="ERROR")], False)):
+            with self.subTest(role=role, steps=[step["state"] for step in steps], accepted=accepted):
+                metadata = {"role": role}
+                def read():
+                    return agy_result.final_message(events(steps=[*steps, answer], result=terminal), 0, "", ROUTE["model"],
+                                                    "/private/work", {"inspect_path"}, metadata)
+                if accepted:
+                    self.assertEqual(read(), b"Verdict: PASS")
+                else:
+                    with self.assertRaises(provider_runner.ProviderFailure):
+                        read()
+                self.assertEqual(metadata["provider_tool_issues"][0],
+                                 {"category": "out_of_scope", "tool": steps[0]["tool_name"]})
+
     def test_terminal_denials_keep_only_bounded_tool_identifiers(self):
         """A terminal refusal identifies the attempted tool without exposing its arguments."""
         names = ["mcp__scope__tracker", "inspect_path", "save_file", "private-tool", "unsafe\nname"]
@@ -392,8 +419,15 @@ class AntigravityManagedTests(unittest.TestCase):
             self.assertEqual(provider_runner.run(route, "scout", self.repo, "named", timeout=10,
                                                  diagnostics=diagnostics), "final <redacted credential>")
             for action, category in (("wrong-alias", "invalid-report"), ("child", "denied")):
-                with self.subTest(action=action), self.assertRaises(provider_runner.ProviderFailure) as failure:
-                    provider_runner.run(route, "scout", self.repo, action, timeout=10)
+                with self.subTest(action=action, role="scout"):
+                    scout_diag = {}
+                    self.assertEqual(provider_runner.run(route, "scout", self.repo, action, timeout=10,
+                                                         diagnostics=scout_diag), "final <redacted credential>")
+                    self.assertIn(f"category={category}", scout_diag["warnings"][0])
+                with self.subTest(action=action, role="reviewer"), self.assertRaises(provider_runner.ProviderFailure) as failure:
+                    provider_runner.run(
+                        dict(route, assignment={"required_reads": {"pages": [], "changes": False}}),
+                        "reviewer", self.repo, action, timeout=10)
                 self.assertEqual(failure.exception.category, category)
                 self.assertFalse(failure.exception.before_work)
         self.assertEqual(token.read_text(), "native-oauth-token")
@@ -429,17 +463,21 @@ class AntigravityManagedTests(unittest.TestCase):
             self.assertEqual(provider_runner.run(self.route, "worker", self.repo, "Glück\nallowed", **options),
                              "final <redacted credential>")
             self.assertEqual((self.repo / "allowed.txt").read_text(), "written")
-            with self.assertRaises(provider_runner.ProviderFailure) as failure:
-                provider_runner.run(self.route, "worker", self.repo, "outside", **options)
-            self.assertEqual(failure.exception.category, "denied")
+            outside_diag = {}
+            self.assertEqual(provider_runner.run(self.route, "worker", self.repo, "outside",
+                                                 diagnostics=outside_diag, **options), "final <redacted credential>")
+            self.assertIn("category=denied", outside_diag["warnings"][0])
             self.assertFalse((self.base / "outside.txt").exists())
 
     def test_child_denial_and_timeout_cannot_fall_back(self):
-        """Exit zero after a child dispatch and an interrupted run have no usable verdict."""
-        for prompt, category in (("child", "denied"), ("timeout", "timeout")):
-            with self.assertRaises(provider_runner.ProviderFailure) as failure:
-                provider_runner.run(self.route, "scout", self.repo, prompt, timeout=0.5)
-            self.assertEqual((failure.exception.category, failure.exception.before_work), (category, False))
+        """Exit zero after a child dispatch warns for scouts and rejects strict roles; timeout fails."""
+        scout_diag = {}
+        self.assertEqual(provider_runner.run(self.route, "scout", self.repo, "child", timeout=0.5,
+                                             diagnostics=scout_diag), "final <redacted credential>")
+        self.assertIn("category=denied", scout_diag["warnings"][0])
+        with self.assertRaises(provider_runner.ProviderFailure) as failure:
+            provider_runner.run(self.route, "scout", self.repo, "timeout", timeout=0.5)
+        self.assertEqual((failure.exception.category, failure.exception.before_work), ("timeout", False))
 
     def test_only_confirmed_initial_http_rejections_switch_providers(self):
         """An internal retry, tool activity or a timeout cannot authorize fallback."""
@@ -696,10 +734,15 @@ class AntigravityManagedTests(unittest.TestCase):
             dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="invoke_subagent"),
             dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="call_mcp_tool"),
             dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="mcp__other__tool"),
-            dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="run_command"),
         ):
             with self.subTest(forbidden=forbidden), self.assertRaises(provider_runner.ProviderFailure) as caught:
                 agy_result.final_message(stream_for([forbidden], valid), 0, "", ROUTE["model"],
                                          self.repo, None, {}, ordinary=True)
             self.assertEqual(caught.exception.category, "denied")
             self.assertFalse(caught.exception.before_work)
+        active_meta = {}
+        active_steps = [dict(step_type="tool", state="ACTIVE", step_index=1, tool_name="run_command"),
+                        dict(step_type="agent_response", state="DONE", step_index=2, text_delta="Done\n")]
+        self.assertEqual(agy_result.final_message(stream_for(active_steps, valid), 0, "", ROUTE["model"],
+                                                  self.repo, None, active_meta, ordinary=True), b"Done\n")
+        self.assertEqual(active_meta["provider_tool_issues"], [{"category": "operation_incomplete"}])

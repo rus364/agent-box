@@ -4,9 +4,12 @@ import re
 from .mcode_launch import DENIED_BUILTINS, ORDINARY_DENIED_BUILTINS
 from .role_tools import read_only_call
 from .provider_runner import (
-    REVIEWER_HTTP, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, response_metadata,
-    tool_failure_reason, unverified_write,
+    REVIEWER_HTTP, RESPONSE_LIMIT, ProviderFailure, invalid, json_events, note_tool_issue, note_unknown_event,
+    response_metadata, tool_failure_reason, unverified_write,
 )
+
+
+_TOOL_KEYS = frozenset(("toolCall", "tool_name", "tool_call", "tool"))
 
 
 def _identity(event):
@@ -63,25 +66,25 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
             if number == 1:
                 ids = _identity(event)
                 if not all(isinstance(value, str) and value for value in ids):
-                    invalid("stream", "missing MiniMax run identity")
+                    invalid("stream", "missing MiniMax run identity", event=event)
             if (not _matches(event, ids) or type(event.get("sequence")) is not int
                     or event["sequence"] != number or result is not None):
-                invalid("stream", "inconsistent MiniMax event sequence")
+                invalid("stream", "inconsistent MiniMax event sequence", event=event)
             kind = event.get("type")
             if number <= len(prefix):
                 if kind != prefix[number - 1]:
-                    invalid("stream", "unexpected MiniMax startup")
+                    invalid("stream", "unexpected MiniMax startup", event=event)
             elif turn is not None:
                 result = event.get("result")
                 if (kind != "exec.completed" or not isinstance(result, dict)
                         or result.get("type") != "exec.result" or not _matches(result, ids)):
-                    invalid("stream", "invalid MiniMax terminal event")
+                    invalid("stream", "invalid MiniMax terminal event", event=event, nested=result)
             elif kind in ("turn.completed", "turn.failed"):
                 turn = event
             elif kind in ("item.started", "item.updated", "item.completed"):
                 item = event.get("item")
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
-                    invalid("stream", "invalid MiniMax item")
+                    invalid("stream", "invalid MiniMax item", event=event, nested=item)
                 name = arguments = None
                 if item.get("type") == "tool_call":
                     call = item.get("toolCall")
@@ -106,13 +109,20 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                             note_tool_issue(metadata, "operation_failed", name)
                     elif not isinstance(name, str) or name not in allowed_tools:
                         note_tool_issue(metadata, "out_of_scope", name)
-                        denial = "MiniMax attempted a tool outside the role"
+                        # The scope server refuses a name it does not offer, so a read-only role can go on.
+                        if not (metadata.get("role") in ("reviewer", "scout") and isinstance(name, str)
+                                and name.startswith("mcp__scope__")
+                                and (kind != "item.completed" or call.get("status") == 3)):
+                            denial = "MiniMax attempted a tool outside the role"
                     elif kind == "item.completed" and call.get("status") != 2:
                         note_tool_issue(metadata, "operation_failed", name)
                         if call.get("status") != 3 or write_possible(name.removeprefix("mcp__scope__"), arguments):
                             denial = denial or "MiniMax role operation did not succeed"
                 elif item.get("type") not in ("agent_message", "reasoning"):
-                    invalid("stream", "unknown MiniMax item")
+                    if not ordinary and item.keys() & _TOOL_KEYS:
+                        invalid("stream", "unknown MiniMax item", event=event, nested=item)
+                    note_unknown_event(metadata, kind, nested_kind=item.get("type"))
+                    continue
                 key = item["id"]
                 signature = (item["type"], name)
                 if kind == "item.started" and key not in active:
@@ -120,12 +130,16 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                         name.removeprefix("mcp__scope__"), arguments)
                     active[key] = (signature, read_only)
                 elif kind == "item.started" or key not in active or active[key][0] != signature:
-                    invalid("stream", "inconsistent MiniMax item")
+                    invalid("stream", "inconsistent MiniMax item", event=event, nested=item)
                 if kind == "item.completed":
                     del active[key]
                     message = item.get("content") if item["type"] == "agent_message" else None
+            elif not isinstance(kind, str) or not kind or (
+                    not ordinary and (event.keys() & _TOOL_KEYS
+                                      or isinstance(event.get("item"), dict) and event["item"].keys() & _TOOL_KEYS)):
+                invalid("stream", "unknown MiniMax event", event=event)
             else:
-                invalid("stream", "unknown MiniMax event")
+                note_unknown_event(metadata, kind)
     except ProviderFailure as exc:
         # A truncated final line can fail validation while a write is still active.
         stream_error = exc
@@ -138,6 +152,8 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
                 note_tool_issue(metadata, "operation_incomplete", name)
                 if not ordinary and not read_only:
                     denial = denial or "MiniMax did not complete a role operation"
+            elif item_type == "tool_call":
+                denial = denial or "MiniMax did not complete a call outside the role"
     if not diagnostics_only and denial and (stream_error or result is None):
         raise ProviderFailure(denial, "denied", reason=tool_failure_reason(metadata))
     if stream_error:
@@ -175,7 +191,8 @@ def final_message(stream, exit_code, expected, allowed_tools, metadata, *, on_de
     if (active or "modelReplacement" in result or "error" in result or "error" in turn or result.get("model") != actual
             or result.get("requestedModel") != expected or turn.get("model") != actual
             or not agreed):
-        invalid("envelope", "inconsistent MiniMax turn or model")
+        invalid("envelope", "inconsistent MiniMax turn or model",
+                event={"type": "exec.completed", "result": result}, nested=result)
     if not isinstance(message, str) or message != result.get("output"):
         invalid("response", "inconsistent MiniMax final message")
     try:

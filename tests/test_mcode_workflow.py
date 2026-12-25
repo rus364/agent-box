@@ -187,6 +187,28 @@ class MiniMaxTests(unittest.TestCase):
                     self.assertEqual(caught.exception.category, "denied")
                 self.assertNotIn("private", repr(meta))
 
+    def test_a_refused_scope_name_does_not_discard_a_read_only_answer(self):
+        """The scope server refuses a name it does not offer, so a reviewer can go on without it."""
+        model = {"modelId": "fixture"}
+        for role, name, status, accepted in (("reviewer", "mcp__scope__missing", 3, True), ("scout", "mcp__scope__missing", 3, True),
+                                             ("reviewer", "mcp__scope__missing", 2, False), ("reviewer", "mcp__scope__missing", None, False),
+                                             ("reviewer", "mcp__other__read", 3, False), ("sync", "mcp__scope__missing", 3, False)):
+            with self.subTest(role=role, name=name, status=status):
+                rows = events(model, "Verdict: PASS")
+                item = dict(id="tool", type="tool_call", toolCall=dict(name=name, status=1))
+                calls = [dict(rows[3], item=item)]
+                if status is not None:
+                    calls.append(dict(rows[4], item=dict(item, toolCall=dict(name=name, status=status))))
+                rows[3:3] = calls
+                data = io.BytesIO(stream([dict(row, sequence=i) for i, row in enumerate(rows, 1)]))
+                metadata = {"role": role}
+                if accepted:
+                    self.assertEqual(mcode_result.final_message(data, 0, model, {"mcp__scope__inspect_path"}, metadata), b"Verdict: PASS")
+                else:
+                    with self.assertRaises(provider_runner.ProviderFailure):
+                        mcode_result.final_message(data, 0, model, {"mcp__scope__inspect_path"}, metadata)
+                self.assertEqual(metadata["provider_tool_issues"][0]["category"], "out_of_scope")
+
     def test_successful_sync_envelope_does_not_erase_safe_failed_tool_evidence(self):
         """Exit zero still preserves a denial, using tool identifiers without recording tool arguments."""
         model = {"modelId": "fixture"}

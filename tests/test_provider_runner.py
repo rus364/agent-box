@@ -210,7 +210,7 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
     def test_worker_cancellation_requires_proof_the_write_never_reached_the_server(self):
         """Only a completed refusal with no dispatch can keep the answer after a failed save."""
         import tomllib
-        from agent_box import config, provider_runner as runner, role_tools, workflow
+        from agent_box import config, provider_runner as runner, role_tools
 
         def launch(command, **kwargs):
             self.assertNotIn("workspace-write", command)
@@ -252,13 +252,15 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             self.assertEqual(diagnostics["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
             self.assertFalse((root / "docs").exists())
             for mode in ("unfinished", "lost", "damaged", "dispatched"):
-                with self.subTest(mode=mode), self.assertRaises(runner.ProviderFailure) as caught:
-                    runner.run(route, "worker", root, "brief")
-                self.assertEqual(caught.exception.category, "denied")
-                self.assertFalse(caught.exception.before_work)
+                with self.subTest(mode=mode):
+                    diagnostics = {}
+                    self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics),
+                                     "Worker report")
+                    self.assertIn("category=denied", diagnostics["warnings"][0])
+                    if mode == "dispatched":
+                        self.assertEqual(diagnostics["provider_tool_issues"],
+                                         [{"category": "operation_failed", "tool": "save_file"}])
             self.assertEqual((root / "docs").read_text(), "saved")
-            diagnostic = workflow.diagnostic_path(caught.exception.diagnostic)
-            self.assertEqual(diagnostic["provider_tool_issues"], [{"category": "operation_failed", "tool": "save_file"}])
 
     def test_worker_refusal_is_checked_against_the_edit_that_reached_the_server(self):
         """Saving one file must not make a cancelled removal or a different save look dispatched."""
@@ -324,9 +326,9 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     with self.subTest(provider=provider, tool=tool, entry=arguments["entry"]):
                         scope, diagnostics = {}, {}
                         if uncertain:
-                            with self.assertRaises(runner.ProviderFailure) as caught:
-                                runner.run(route, "worker", root, "brief")
-                            self.assertEqual(caught.exception.category, "denied")
+                            self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics),
+                                             "Report")
+                            self.assertIn("category=denied", diagnostics["warnings"][0])
                         else:
                             self.assertEqual(runner.run(route, "worker", root, "brief", diagnostics=diagnostics), "Report")
                             self.assertEqual(diagnostics["provider_tool_issues"],
@@ -346,7 +348,8 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
             if provider == "mcode":
                 rows = events({"modelId": "fixture"}, "report")
                 item = dict(id="child", type="tool_call", toolCall=dict(name="task", arguments={"prompt": "private"}, status=1))
-                written = [*rows[:3], dict(rows[3], item=item)]
+                bash = dict(id="cmd", type="tool_call", toolCall=dict(name="bash", arguments={"command": "sleep 999"}, status=1))
+                written = [*rows[:3], dict(rows[3], item=item), dict(rows[3], sequence=5, item=bash)]
             else:
                 step = dict(conversation_id="turn", step_type="tool", tool_name="invoke_subagent", state="ERROR", step_index=1)
                 written = [dict(event="init", conversation_id="turn", init=dict(cwd=str(kwargs["cwd"]), model=model)),
@@ -372,6 +375,9 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                 public = workflow.diagnostic_path(caught.exception.failures[0])
                 self.assertEqual(public["category"], "timeout")
                 self.assertIn({"category": "out_of_scope", "tool": tool}, public["provider_tool_issues"])
+                if provider == "mcode":
+                    self.assertIn({"category": "operation_incomplete"}, public["provider_tool_issues"])
+                    self.assertNotIn({"category": "out_of_scope", "tool": "bash"}, public["provider_tool_issues"])
                 self.assertNotIn("private", json.dumps(public["provider_tool_issues"]))
 
     def test_scoped_worker_timeout_preserves_safe_provider_tool_issues(self):
@@ -445,6 +451,18 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     popen.reset_mock()
                     checkpoint = unittest.mock.Mock()
                     selected = dict(provider=provider, model=model, effort="default", fallbacks=[fallback])
+                    if provider in ("codex", "claude"):
+                        # Complete terminal success in the stream returns the report with a warning on timeout.
+                        recovered = workflow.execute(settings.workflow, selected, "worker", root, "brief",
+                                                     assignment={"writes": ["docs"]}, on_sync_checkpoint=checkpoint)
+                        self.assertEqual(recovered["report"], report)
+                        self.assertIn("category=timeout", recovered["diagnostics"]["warnings"][0])
+                        self.assertEqual(recovered["diagnostics"]["provider_tool_issues"],
+                                         [{"category": expected_issue, "tool": "save_file"}])
+                        popen.assert_called_once()
+                        self.assertIsNone(monitor.call_args.kwargs["checkpoint"])
+                        checkpoint.assert_not_called()
+                        continue
                     with self.assertRaises(workflow.ProviderFailures) as caught:
                         workflow.execute(settings.workflow, selected, "worker", root, "brief",
                                          assignment={"writes": ["docs"]}, on_sync_checkpoint=checkpoint)
@@ -534,22 +552,18 @@ emit(dict(type="turn.completed", usage=dict(input_tokens=123, output_tokens=45))
                     popen.reset_mock()
                     (root / "change.txt").unlink(missing_ok=True)
                     if rejection:
-                        with self.assertRaises(workflow.ProviderFailures) as failed:
-                            workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
-                        diagnostic = workflow.diagnostic_path(failed.exception.failures[0])
-                        self.assertEqual(diagnostic["category"], "denied")
+                        result = workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
+                        self.assertEqual(result["report"], "worker report")
+                        self.assertIn("category=denied", result["diagnostics"]["warnings"][0])
                         expected = {"tool": rejection[0], "code": "tool_outside_scope"}
                         if rejection[2]:
                             expected.update(code="path_outside_scope", path=rejection[2])
-                            self.assertIn(json.dumps(rejection[2]), str(failed.exception))
-                        else:
-                            self.assertEqual(diagnostic["reason"], "Operation is outside the role")
-                        self.assertEqual(diagnostic["tool_diagnostics"], [hint, expected])
+                        self.assertEqual(result["diagnostics"]["tool_diagnostics"], [hint, expected])
                         for private in (outside, str(root / "docs/denied.txt"), "private-write.txt",
-                                        "private argument", "worker report"):
-                            self.assertNotIn(private, json.dumps(diagnostic))
-                            self.assertNotIn(private, str(failed.exception))
+                                        "private argument"):
+                            self.assertNotIn(private, json.dumps(result["diagnostics"]))
                         self.assertFalse((root / "private-write.txt").exists())
+                        popen.assert_called_once()
                     else:
                         result = workflow.execute(settings.workflow, route, "worker", root, "brief", assignment=assignment)
                         self.assertEqual(result["report"], "worker report")

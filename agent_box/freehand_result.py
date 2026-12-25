@@ -8,10 +8,21 @@ import shlex
 from . import freehand, role_tools
 from .freehand_gate import json_object, parse_command
 from .provider_runner import (HTTP_REJECTIONS, RESPONSE_LIMIT, ProviderFailure, invalid, json_events,
-                              note_tool_issue, response_metadata, tool_failure_reason)
+                              note_tool_issue, note_unknown_event, response_metadata, tool_failure_reason)
 
 
 _HTTP = re.compile(r"^(?:error:\s*)?(?:HTTP(?: error)?|API error|error code|status code)[: ]+(\d{3})\b", re.I)
+# Freehand 0.1.6 appends one trailing status line to every tool output, including empty replies.
+_EXIT_STATUS_LINE = re.compile(r"(?:\A|\r?\n)\[exit (\d+), [0-9]+(?:\.[0-9]+)?s\]\r?\n?\Z")
+_KNOWN_ACTIVITY = frozenset(("text", "thinking", "reasoning", "context_edit"))
+_TOOL_KEYS = frozenset(("tool_name", "tool_call", "toolCall", "tool"))
+
+
+def _strip_exit_status(output):
+    match = _EXIT_STATUS_LINE.search(output)
+    if not match:
+        return output, 0
+    return output[:match.start()], int(match[1])
 
 
 def _rejection(status, exit_code, summary, stderr):
@@ -124,6 +135,9 @@ def _confirmed(receipts, name, args, output):
         digest, evidence = json.loads(receipts.readline())
         if digest != role_tools.call_digest(name, args):
             return False
+        output, status = _strip_exit_status(output)
+        if status != 0:
+            return False
         if not output.strip():
             return evidence is not None and not evidence.strip()
         if evidence is None:
@@ -157,32 +171,32 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
         for event in json_events(stream, 6 * RESPONSE_LIMIT + 65536, decode=_event):
             kind = event.get("type")
             if not isinstance(kind, str) or not kind or result is not None:
-                invalid("stream", "invalid event or data after Freehand result")
+                invalid("stream", "invalid event or data after Freehand result", event=event)
             if session is None:
                 identifier = event.get("id")
                 if (kind != "session" or type(event.get("schema")) is not int or event["schema"] != 1
                         or event.get("resumed") is not False or event.get("version") != freehand.IMAGE_VERSION
                         or not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", identifier)
                         or event.get("path") != str(private / "profile" / "sessions" / identifier)):
-                    invalid("stream", "Freehand did not open a fresh private session")
+                    invalid("stream", "Freehand did not open a fresh private session", event=event)
                 session = event["path"]
             elif kind == "session":
-                invalid("stream", "repeated Freehand session")
+                invalid("stream", "repeated Freehand session", event=event)
             elif kind == "result":
                 result = event
             elif kind == "model_call":
                 if type(event.get("turn")) is not int or event["turn"] < 0 or active is not None:
-                    invalid("stream", "invalid Freehand model call")
+                    invalid("stream", "invalid Freehand model call", event=event)
                 turn = event["turn"]
                 calls += 1
             elif kind == "tool_start":
                 if active is not None or not calls:
-                    invalid("stream", "unmatched Freehand tool start")
+                    invalid("stream", "unmatched Freehand tool start", event=event)
                 tools += 1
                 args = event.get("args")
                 # Freehand's only tool is bash; anything else is not its stream.
                 if event.get("name") != "bash" or not isinstance(args, dict):
-                    invalid("stream", "unexpected Freehand tool")
+                    invalid("stream", "unexpected Freehand tool", event=event)
                 try:
                     active = parse_command(args.get("command"), allowed)
                 except (ValueError, RecursionError):
@@ -194,7 +208,7 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
             elif kind == "tool_end":
                 output = event.get("result")
                 if active is None or event.get("name") != "bash" or not isinstance(output, str):
-                    invalid("stream", "unmatched Freehand tool result")
+                    invalid("stream", "unmatched Freehand tool result", event=event)
                 if _NOT_RUN.fullmatch(output):
                     # Freehand rejected the arguments before the hook or the command ran.
                     not_run += 1
@@ -211,14 +225,24 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
                 name, args = active
                 if output.startswith("bash: blocked by hook:"):
                     note_tool_issue(metadata, "permission_denied", name)
-                elif (output.startswith("bash: ") or name is None and not output.strip()
-                      or name is not None and not diagnostics_only and not _confirmed(receipts, name, args, output)):
+                elif output.startswith("bash: "):
+                    note_tool_issue(metadata, "operation_failed", name)
+                elif name is None:
+                    stripped, status = _strip_exit_status(output)
+                    if status != 0 or not stripped.strip():
+                        note_tool_issue(metadata, "operation_failed", name)
+                elif not diagnostics_only and not _confirmed(receipts, name, args, output):
                     note_tool_issue(metadata, "operation_failed", name)
                 active = None
             elif kind in ("error", "fatal") or kind.startswith("tool") or (
                     "delta" in event and not isinstance(event["delta"], str)):
-                invalid("stream", "unexpected Freehand error, tool or malformed delta")
+                invalid("stream", "unexpected Freehand error, tool or malformed delta", event=event)
             else:
+                if kind not in _KNOWN_ACTIVITY:
+                    if event.keys() & _TOOL_KEYS:
+                        invalid("stream", "unexpected Freehand error, tool or malformed delta",
+                                event=event)
+                    note_unknown_event(metadata, kind)
                 # Context edits, deltas and other activity cannot establish
                 # that a subsequent error rejected the initial request.
                 activity = True
@@ -228,13 +252,13 @@ def _parse(stream, exit_code, stderr, model, private, allowed, metadata, receipt
     if diagnostics_only:
         return
     if result is None or result.get("session") != session or result.get("model") != model:
-        invalid("stream", "missing Freehand result or mismatched session or model")
+        invalid("stream", "missing Freehand result or mismatched session or model", event=result)
     summary, status, usage = result.get("summary"), result.get("status"), result.get("usage")
     if not isinstance(summary, str) or not isinstance(status, str) or not isinstance(usage, dict):
-        invalid("envelope", "malformed Freehand result")
+        invalid("envelope", "malformed Freehand result", event=result)
     counters = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens")
     if any(type(usage.get(key)) is not int or usage[key] < 0 for key in (*counters, "model_calls", "tool_calls")):
-        invalid("envelope", "invalid Freehand usage counters")
+        invalid("envelope", "invalid Freehand usage counters", event=result)
     metadata.update(response_source="stdout.result.summary", **response_metadata({"usage": {
         "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
         "cached_input_tokens": usage["cached_tokens"], "cache_write_input_tokens": usage["cache_write_tokens"],

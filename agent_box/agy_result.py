@@ -5,7 +5,7 @@ import re
 from .agy_launch import ORDINARY_DENIED_TOOLS
 from .provider_runner import (
     HTTP_REJECTIONS, RESPONSE_LIMIT, REVIEWER_HTTP, ProviderFailure, invalid, json_events, note_tool_issue,
-    response_metadata, unverified_denials, unverified_write,
+    note_unknown_event, response_metadata, unverified_denials, unverified_write,
 )
 from .role_tools import DIAGNOSTIC_TOOLS, read_only_call
 
@@ -174,7 +174,7 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
         for number, event in enumerate(json_events(stream, 6 * RESPONSE_LIMIT + 65536), 1):
             kind = event.get("event")
             if result is not None:
-                invalid("stream", "events after the Antigravity terminal result")
+                invalid("stream", "events after the Antigravity terminal result", event=event)
             if kind == "init" and number == 1:
                 conversation = event.get("conversation_id")
                 init = event.get("init")
@@ -183,18 +183,21 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                         or (not ordinary and init.get("agent") != "scope")):
                     reason = ("Antigravity did not start the assigned model and directory" if ordinary else
                               "Antigravity did not start the assigned model, directory and scope agent")
-                    invalid("stream", reason)
+                    invalid("stream", reason, event=event, nested=init)
             elif kind == "result":
                 result = event.get("result")
                 if not isinstance(result, dict) or result.get("conversation_id") != (conversation or ""):
-                    invalid("stream", "Antigravity result has the wrong conversation")
+                    invalid("stream", "Antigravity result has the wrong conversation",
+                            event=event, nested=result)
                 if conversation is None and result.get("status") == "SUCCESS":
-                    invalid("stream", "Antigravity success has no matching initialization")
+                    invalid("stream", "Antigravity success has no matching initialization",
+                            event=event, nested=result)
                 _note_permission_denials(result, metadata, allowed, ordinary=ordinary)
             elif kind == "step_update" and conversation:
                 step = event.get("step_update")
                 if not isinstance(step, dict) or step.get("conversation_id") != conversation:
-                    invalid("stream", "Antigravity step has the wrong conversation")
+                    invalid("stream", "Antigravity step has the wrong conversation",
+                            event=event, nested=step, nested_type_key="step_type")
                 step_type, state = step.get("step_type"), step.get("state")
                 if step_type == "user_input" and not (user_done or activity or failed_step) and state == "DONE":
                     user_done = True
@@ -232,7 +235,6 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                             denial = True
                         elif type(index) is not int or state not in ("ACTIVE", "DONE", "ERROR"):
                             note_tool_issue(metadata, "operation_incomplete", name)
-                            denial = True
                         elif state == "ERROR":
                             # An ordinary worker may hit a failing command (e.g. tests)
                             # and recover in the same turn. Record without denying.
@@ -241,18 +243,26 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                         elif state == "ACTIVE":
                             if active_tools.setdefault(index, (name, False)) != (name, False):
                                 note_tool_issue(metadata, "operation_incomplete", name)
-                                denial = True
                         elif active_tools.pop(index, None) != (name, False):
+                            # An ordinary worker can report DONE without a paired ACTIVE event.
                             note_tool_issue(metadata, "operation_incomplete", name)
-                            denial = True
                         continue
                     name, scoped = (_scoped_tool(step, allowed) if step_type == "tool"
                                     else (step.get("tool_name"), False))
                     arguments = step["tool_info"]["parameters"]["Arguments"] if scoped else None
                     signature = (name, read_only_call(name, arguments))
                     if not scoped:
-                        note_tool_issue(metadata, "out_of_scope", name)
-                        denial = True
+                        note_tool_issue(metadata, "out_of_scope", name if name is not None else step.get("tool_name"))
+                        # Permissions refuse every tool but the scope server's. A read-only role
+                        # may try one and go on, so only a completed or open call spoils its answer.
+                        if (metadata.get("role") in ("reviewer", "scout") and step_type == "tool" and type(index) is int
+                                and step.get("tool_name") not in ORDINARY_DENIED_TOOLS and state in ("ACTIVE", "ERROR")):
+                            if state == "ACTIVE":
+                                active_tools[index] = (name, False)
+                            else:
+                                active_tools.pop(index, None)
+                        else:
+                            denial = True
                     elif state == "ERROR":
                         note_tool_issue(metadata, "operation_failed", name)
                         denial |= write_possible(name, arguments) or type(index) is not int
@@ -275,16 +285,23 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
                         if not matched:
                             note_tool_issue(metadata, "operation_incomplete", name)
                             denial = True
-                elif step_type == "user_input" or not isinstance(step_type, str) or step.keys() & {"tool_name", "tool_info"}:
-                    invalid("stream", "unrecognized Antigravity step")
-                # Other steps only inform, such as system_message. Rejecting them
-                # would discard a finished report when agy adds a new kind.
+                elif step_type == "user_input" or not isinstance(step_type, str) or (
+                        not ordinary and step.keys() & {"tool_name", "tool_info"}):
+                    invalid("stream", "unrecognized Antigravity step",
+                            event=event, nested=step, nested_type_key="step_type")
+                elif step_type != "system_message":
+                    # Unknown steps are recorded, not fatal.
+                    note_unknown_event(metadata, "step_update", nested_kind=step_type)
+            elif kind in ("init", "step_update") or not isinstance(kind, str) or not kind or (
+                    not ordinary and event.keys() & {"tool_name", "tool_info", "tool_call", "toolCall"}):
+                invalid("stream", "unrecognized Antigravity event", event=event)
             else:
-                invalid("stream", "unrecognized Antigravity event")
+                note_unknown_event(metadata, kind)
     finally:
         for name, read_only in active_tools.values():
             note_tool_issue(metadata, "operation_incomplete", name)
-            denial |= not read_only
+            if not ordinary and not read_only:
+                denial = True
     if diagnostics_only:
         return
     if result is None:
@@ -293,8 +310,10 @@ def final_message(stream, exit_code, stderr, model, cwd, allowed, metadata, *, o
             raise ProviderFailure(f"Antigravity reported a {label}; inspect effects", "denied")
         invalid("stream", "missing Antigravity terminal result")
     if not denial and result.get("status") == "SUCCESS" and (
-            active_tools or active_responses or not user_done or not response_done or failed_step or unrecovered_error):
-        invalid("stream", "incomplete or failed Antigravity turn")
+            (active_tools and not ordinary) or active_responses or not user_done or not response_done
+            or failed_step or unrecovered_error):
+        invalid("stream", "incomplete or failed Antigravity turn",
+                event={"event": "result", "result": result}, nested=result)
     initial_turns = 0 if conversation is None else 1 if initial_error and not (activity or failed_step or unrecovered_error) else None
     return _accept(result, exit_code, stderr, metadata, source="stdout.result.response", initial_turns=initial_turns,
                    denial=denial, on_denied_report=on_denied_report, ordinary=ordinary).encode("utf-8")
