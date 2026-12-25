@@ -3041,18 +3041,26 @@ class FinalReviewTests(WorkflowCase):
         self.assertEqual(inspected["budget"]["used"], 1)
         self.assertEqual(inspected["final_review"]["stage"], "final")
 
-    def test_final_reviewer_quota_during_run_reads_cached_reset_and_keeps_first_pass(self):
-        """A runtime quota failure reads cached reset time without spending a paid call or attempt."""
+    def test_final_reviewer_quota_during_run_reads_current_limits_and_keeps_first_pass(self):
+        """The launch cached the limits from before the round; only a new read knows the reset and rules out siblings."""
         reset_at = int(workflow.time.time()) + 7200
-        cached = {"provider": "codex", "windows": [{"remaining": 0, "reset_at": reset_at}]}
+        self.config.workflow.review.models.append(candidate("codex", "sibling", "high"))
+        limits = {"provider": "codex", "windows": [{"remaining": 60, "reset_at": reset_at}]}
         with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
                 lambda *args, **kwargs: answer())):
             self.run_workflow("review", "1", "--managed")
 
+        cache = {}
+
         def usage_for(provider, no_cache=False, _cache_only=False):
-            return cached if provider == "codex" and _cache_only else {}
+            if provider != "codex":
+                return {}
+            if no_cache:
+                cache.update(json.loads(json.dumps(limits)))
+            return cache
 
         def quota_error(*_args, **_kwargs):
+            limits["windows"][0]["remaining"] = 0
             raise workflow.ProviderFailure("429 quota exceeded", "quota")
 
         with (routing_session("claude"),
@@ -3063,9 +3071,47 @@ class FinalReviewTests(WorkflowCase):
         info = caught.exception.details["final_reviewer_unavailable"]
         self.assertEqual(info["category"], "quota")
         self.assertIn("reset_at", info)
+        self.assertEqual([item["model"] for item in info["choices"]["unavailable_models"]], ["codex:sibling:high"])
         self.assertIn("first reviewer's PASS is kept and no attempt was spent", caught.exception.message)
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["used"], 1)
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["final_review"]["stage"], "final")
+
+    def test_final_reviewer_rejected_login_leaves_out_models_that_share_it_or_have_none(self):
+        """Offering a model that is known to fail at sign-in would only repeat the failure."""
+        mcode = candidate("mcode", "minimax/MiniMax-M4", "high")
+        self.config.workflow.review.models.extend([candidate("codex", "sibling", "high"), mcode])
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        issue = {"candidate": workflow.candidate_label(mcode), "provider": "mcode", "reason": "No MiniMax login"}
+        with (routing_session("claude"),
+              patch.object(workflow, "candidate_preflight_issues", return_value=[issue]),
+              patch.object(workflow, "run", side_effect=workflow.ProviderFailure("Sign in again", "authentication"))):
+            with self.assertRaises(workflow.ProviderFailures) as caught:
+                self.run_workflow("review", "1", "--managed")
+        choices = caught.exception.details["final_reviewer_unavailable"]["choices"]
+        self.assertEqual([item["model"] for item in choices["models"]], ["claude:m:high"])
+        self.assertEqual({item["model"]: item["reason"] for item in choices["unavailable_models"]},
+                         {"codex:sibling:high": "same login as the final reviewer, which was rejected",
+                          "mcode:minimax/MiniMax-M4:high": "No MiniMax login"})
+
+    def test_final_reviewer_api_connection_without_a_key_offers_choices(self):
+        """A named connection that lost its key is a missing sign-in, not a reason to leave the user with a bare error."""
+        with routing_session("claude"), patch.object(workflow, "run", side_effect=managed_runner(
+                lambda *args, **kwargs: answer())):
+            self.run_workflow("review", "1", "--managed")
+        def keyless(route, _config):
+            if route["provider"] == "codex":
+                raise AgentBoxError("External provider lab requires an API key")
+
+        with (routing_session("claude"), patch.object(workflow, "bind_api_route", side_effect=keyless),
+              patch.object(workflow, "run") as run):
+            with self.assertRaises(workflow.ProviderFailures) as caught:
+                self.run_workflow("review", "1", "--managed")
+        run.assert_not_called()
+        info = caught.exception.details["final_reviewer_unavailable"]
+        self.assertIn("requires an API key", info["reason"])
+        self.assertEqual([item["model"] for item in info["choices"]["models"]], ["claude:m:high"])
 
     def test_final_reviewer_missing_cli_offers_choices_and_empty_alternatives(self):
         """A missing final CLI reports no available alternatives while keeping rerun and approve."""
@@ -3137,10 +3183,12 @@ class FinalReviewTests(WorkflowCase):
               patch.object(workflow, "usage_snapshot",
                            side_effect=lambda p, **_: exhausted if p == "codex" else {})):
             with self.assertRaises(workflow.ProviderFailures) as caught:
-                self.run_workflow("review", "1", "--native")
+                self.run_workflow("review", "1", "--native", "--provider", "codex", "--project-native", "m", "high")
         info = caught.exception.details["final_reviewer_unavailable"]
         self.assertEqual(info["category"], "quota")
-        self.assertIn("--native", info["choices"]["rerun"])
+        # A project profile refuses a native launch without the confirmed pairs.
+        self.assertIn("--native --provider codex --project-native m high", info["choices"]["rerun"])
+        self.assertNotIn("native", info["choices"]["models"][0]["command"])
         self.assertIn("reset_at", info)
         self.assertEqual(self.run_workflow("inspect", "1")["review"]["budget"]["used"], 1)
 

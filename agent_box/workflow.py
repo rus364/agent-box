@@ -2611,6 +2611,10 @@ def ordinary_review_command(task_id, args, *, managed=False, native=False, final
     parts = ["agent-box", "workflow", "review", task_id]
     if native:
         parts.append("--native")
+        if args.provider:
+            parts.extend(["--provider", args.provider])
+        for pair in args.project_native:
+            parts.extend(["--project-native", *pair])
     elif managed:
         parts.append("--managed")
     if final_model is not None:
@@ -2637,9 +2641,9 @@ def _format_reset_time(reset_at, now):
     return stamp, compact_time(reset_at - now)
 
 
-def _cached_usage_snapshot(provider):
+def _usage_or_empty(provider, **options):
     try:
-        return usage_snapshot(provider, _cache_only=True)
+        return usage_snapshot(provider, **options)
     except (AgentBoxError, OSError, ValueError):
         return {}
 
@@ -2674,10 +2678,12 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
     available = set(available) if available is not None else available_providers()
     failed_spec = model_spec(reviewer)
     failed_provider = reviewer["provider"]
-    if not reviewer.get("api_provider") and failed_provider in USAGE_PROVIDERS and failed_provider not in usage:
-        usage[failed_provider] = _cached_usage_snapshot(failed_provider)
+    out_of_quota = category in ("quota", "limit") and not reviewer.get("api_provider")
+    if out_of_quota and failed_provider in USAGE_PROVIDERS and failed_provider not in usage:
+        # The launch cached the limits from before this round, which still showed room.
+        usage[failed_provider] = _usage_or_empty(failed_provider, no_cache=True)
     reset_at = None
-    if category in ("quota", "limit") and not reviewer.get("api_provider"):
+    if out_of_quota:
         snap = usage.get(failed_provider, {})
         reset_at = (_quota_reset_at(reviewer, snap, 0, now=now)
                     or _quota_reset_at(reviewer, snap, config.workflow.reserve_percent, now=now))
@@ -2691,6 +2697,7 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
     approve_cmd = f"agent-box workflow approve {shlex.quote(task.id)} --reason TEXT"
     first_pass_route, first_pass_native = _first_pass_reviewer(root, binding, task, saved)
     _, configured_models = config.workflow.models_for("reviewer", tier, authors)
+    login_issues = {item["candidate"]: item["reason"] for item in candidate_preflight_issues(config)}
     seen = set()
     offered, unavailable_models = [], []
     for spec in configured_models:
@@ -2707,9 +2714,18 @@ def final_reviewer_unavailable_error(root, binding, config, task, args, tier, au
             unavailable_models.append({"model": label, "first_pass": is_first_pass,
                                        "reason": "CLI not installed"})
             continue
+        # A named API shares its key across CLIs; a built-in login belongs to one CLI.
+        api = spec.get("api_provider")
+        same_login = api == reviewer.get("api_provider") if api else (
+            not reviewer.get("api_provider") and provider == failed_provider)
+        if issue := ("same login as the final reviewer, which was rejected"
+                     if category == "authentication" and same_login else login_issues.get(candidate_label(spec))):
+            unavailable_models.append({"model": label, "first_pass": is_first_pass,
+                                       "reason": _short_reason(issue)})
+            continue
         if not spec.get("api_provider") and provider in USAGE_PROVIDERS:
             if provider not in usage:
-                usage[provider] = _cached_usage_snapshot(provider)
+                usage[provider] = _usage_or_empty(provider, _cache_only=True)
             if reserve_excluded(spec, usage[provider], config.workflow.reserve_percent, now=now):
                 cand_reset = _quota_reset_at(spec, usage[provider], config.workflow.reserve_percent, now=now)
                 note = f"at or below {config.workflow.reserve_percent}% usage reserve"
@@ -2802,13 +2818,15 @@ def candidates(config, role, tier, authors=(), *, final_reviewer=None, unavailab
             ):
                 raise _FinalReviewerSelectionFailure(str(exc), "quota", usage, available) from None
         raise
-    for candidate in [result, *result["fallbacks"]]:
-        bind_api_route(candidate, config)
+    category = "configuration"
     try:
+        for candidate in [result, *result["fallbacks"]]:
+            bind_api_route(candidate, config)
+        category = "unsupported"
         check_model_effort(config, result)
     except AgentBoxError as exc:
         if final_reviewer is not None:
-            raise _FinalReviewerSelectionFailure(str(exc), "unsupported", usage, available) from None
+            raise _FinalReviewerSelectionFailure(str(exc), category, usage, available) from None
         raise
     return result
 

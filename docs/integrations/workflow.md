@@ -980,7 +980,7 @@ the merged fork from GitHub. Cloud opening verdicts also check the live fork
 and retain their original model and effort pins.
 
 When the configured final reviewer cannot run because of quota, usage reserve,
-sign-in, a missing or unsupported CLI, an outage, a crash or a timeout, nothing
+sign-in, an API connection without a key, a missing or unsupported CLI, an outage, a crash or a timeout, nothing
 switches automatically. `workflow review` exits non-zero, keeps the first
 reviewer's PASS, spends no attempt, prints any known quota reset time, and
 includes the same facts under `final_reviewer_unavailable`. It lists three
